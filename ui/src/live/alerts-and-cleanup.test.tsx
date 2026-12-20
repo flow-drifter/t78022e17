@@ -374,23 +374,30 @@ describe("alert inspector network navigation (#1174)", () => {
     { edge: "e1", generation: "g1", id: "iot", name: "IoT VLAN", enabled: true, vlan: 20, subnets: [], bindings: [] },
   ];
 
+  function makeAlert(fields: Record<string, unknown>) {
+    return {
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: "e1",
+      first_seen: "2026-12-19T05:01:00Z",
+      last_seen: "2026-12-19T05:01:00Z",
+      count: 1,
+      state: "open",
+      resolved_by_hand: false,
+      ...fields,
+    };
+  }
+
   it("links dns_redirect_exposure and dns_redirect_repaired to distinct gateway:network routes for identical IDs", async () => {
     mockApi(
       baseAlertRoutes(
-        {
+        makeAlert({
           id: 501,
           kind: "dns_redirect_exposure",
           dedupe_key: "dns_redirect_exposure:e1:lan:ipv4:2026-12-19T05:00:00Z",
           title: "Home gateway · DNS protection interrupted (IPV4)",
           type: "security",
-          area: "health",
-          severity: "warning",
-          edge: "e1",
-          first_seen: "2026-12-19T05:01:00Z",
-          last_seen: "2026-12-19T05:01:00Z",
-          count: 1,
-          state: "open",
-          resolved_by_hand: false,
           details: {
             family: "ipv4",
             network: "lan",
@@ -401,7 +408,7 @@ describe("alert inspector network navigation (#1174)", () => {
             uninterrupted_protection: false,
             steps: ["Detected missing rule"],
           },
-        },
+        }),
         sharedInventory,
       ),
     );
@@ -414,20 +421,14 @@ describe("alert inspector network navigation (#1174)", () => {
 
     mockApi(
       baseAlertRoutes(
-        {
+        makeAlert({
           id: 502,
           kind: "dns_redirect_repaired",
           dedupe_key: "dns_redirect_repaired:e2:lan:ipv6:2026-12-19T05:00:00Z",
           title: "Office gateway · IPV6 DNS redirect restored",
-          type: "operational",
-          area: "health",
           severity: "info",
           edge: "e2",
-          first_seen: "2026-12-19T05:01:00Z",
-          last_seen: "2026-12-19T05:01:00Z",
-          count: 1,
           state: "resolved",
-          resolved_by_hand: false,
           details: {
             family: "ipv6",
             network: "lan",
@@ -437,7 +438,7 @@ describe("alert inspector network navigation (#1174)", () => {
             uninterrupted_protection: true,
             steps: ["Recreated IPv6 DNAT redirect rule"],
           },
-        },
+        }),
         sharedInventory,
       ),
     );
@@ -451,20 +452,11 @@ describe("alert inspector network navigation (#1174)", () => {
   it("shows network, family, reason, and network link on network_cleanup_failed alerts", async () => {
     mockApi(
       baseAlertRoutes(
-        {
+        makeAlert({
           id: 503,
           kind: "network_cleanup_failed",
           dedupe_key: "network_cleanup_failed:e1:iot:ipv6",
           title: "Home gateway couldn't remove an obsolete IPV6 DNS redirect",
-          type: "operational",
-          area: "health",
-          severity: "warning",
-          edge: "e1",
-          first_seen: "2026-12-19T05:01:00Z",
-          last_seen: "2026-12-19T05:01:00Z",
-          count: 1,
-          state: "open",
-          resolved_by_hand: false,
           details: {
             edge: "e1",
             network: "iot",
@@ -472,7 +464,7 @@ describe("alert inspector network navigation (#1174)", () => {
             reason: "controller returned 403 forbidden",
             steps: ["Verify UniFi controller write permissions for Home gateway."],
           },
-        },
+        }),
         sharedInventory,
       ),
     );
@@ -492,27 +484,19 @@ describe("alert inspector network navigation (#1174)", () => {
   it("links edge_redirect_missing alerts with details.network and falls back cleanly when network is absent from inventory", async () => {
     const api1 = mockApi(
       baseAlertRoutes(
-        {
+        makeAlert({
           id: 504,
           kind: "edge_redirect_missing",
           dedupe_key: "edge_redirect_missing:e1:ipv4",
           title: "Home gateway: ipv4 DNS protection unverified after redirect gap",
-          type: "operational",
-          area: "health",
           severity: "critical",
-          edge: "e1",
-          first_seen: "2026-12-19T05:01:00Z",
-          last_seen: "2026-12-19T05:01:00Z",
-          count: 1,
-          state: "open",
-          resolved_by_hand: false,
           details: {
             edge: "e1",
             network: "lan",
             family: "ipv4",
             rule: "PicketEdge:DNS:Home:IPv4",
           },
-        },
+        }),
         sharedInventory,
       ),
     );
@@ -526,27 +510,19 @@ describe("alert inspector network navigation (#1174)", () => {
     // Fallback when network is missing from inventory (e.g. deleted edge or removed network).
     const api2 = mockApi(
       baseAlertRoutes(
-        {
+        makeAlert({
           id: 505,
           kind: "network_cleanup_failed",
           dedupe_key: "network_cleanup_failed:e-gone:net-removed:ipv4",
           title: "Old gateway couldn't remove an obsolete IPV4 DNS redirect",
-          type: "operational",
-          area: "health",
-          severity: "warning",
           edge: "e-gone",
-          first_seen: "2026-12-19T05:01:00Z",
-          last_seen: "2026-12-19T05:01:00Z",
-          count: 1,
-          state: "open",
-          resolved_by_hand: false,
           details: {
             edge: "e-gone",
             network: "net-removed",
             family: "ipv4",
             reason: "edge removed before cleanup completed",
           },
-        },
+        }),
         [],
       ),
     );
@@ -564,22 +540,13 @@ describe("alert inspector network navigation (#1174)", () => {
   it("does not query UniFi networks or render a Network link for alerts without details.network", async () => {
     const api = mockApi(
       baseAlertRoutes(
-        {
+        makeAlert({
           id: 506,
           kind: "guard_missing",
           dedupe_key: "guard_missing:e1",
           title: "Picket Guard is not installed on Home gateway",
-          type: "operational",
-          area: "health",
-          severity: "warning",
-          edge: "e1",
-          first_seen: "2026-12-19T05:01:00Z",
-          last_seen: "2026-12-19T05:01:00Z",
-          count: 1,
-          state: "open",
-          resolved_by_hand: false,
           details: {},
-        },
+        }),
         sharedInventory,
       ),
     );

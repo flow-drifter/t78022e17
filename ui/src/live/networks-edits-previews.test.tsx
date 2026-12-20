@@ -19,6 +19,27 @@ async function selectChoice(label: RegExp | string, optionName: RegExp | string)
   fireEvent.click(option);
 }
 
+function makeBinding(overrides: {
+  id: string;
+  profile: string;
+  additional?: boolean;
+  state?: string;
+}) {
+  return {
+    id: overrides.id,
+    edge: "e1",
+    object: "lan",
+    profile: overrides.profile,
+    additional: overrides.additional ?? false,
+    name: "Home LAN",
+    name_at_bind: "Home LAN",
+    renamed: false,
+    state: overrides.state ?? "active",
+    created_at: "2026-12-19T04:00:00Z",
+    updated_at: "2026-12-19T04:00:00Z",
+  };
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -248,32 +269,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
   it("explains DNS loss impact before removing a network default profile and supports Cancel (#1168)", async () => {
     let bindings = [
-      {
-        id: "b1",
-        edge: "e1",
-        object: "lan",
-        profile: "home",
-        additional: false,
-        name: "Home LAN",
-        name_at_bind: "Home LAN",
-        renamed: false,
-        state: "active",
-        created_at: "2026-12-19T04:00:00Z",
-        updated_at: "2026-12-19T04:00:00Z",
-      },
-      {
-        id: "b2",
-        edge: "e1",
-        object: "lan",
-        profile: "kids",
-        additional: true,
-        name: "Home LAN",
-        name_at_bind: "Home LAN",
-        renamed: false,
-        state: "active",
-        created_at: "2026-12-19T04:00:00Z",
-        updated_at: "2026-12-19T04:00:00Z",
-      },
+      makeBinding({ id: "b1", profile: "home" }),
+      makeBinding({ id: "b2", profile: "kids", additional: true }),
     ];
     const api = mockApi(
       baseNetworkRoutes({
@@ -464,21 +461,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
   });
 
   it("renders named-only changes with readable names, local >10 overflow and Core truncated notice (#1169)", async () => {
-    let bindings = [
-      {
-        id: "b1",
-        edge: "e1",
-        object: "lan",
-        profile: "home",
-        additional: false,
-        name: "Home LAN",
-        name_at_bind: "Home LAN",
-        renamed: false,
-        state: "active",
-        created_at: "2026-12-19T04:00:00Z",
-        updated_at: "2026-12-19T04:00:00Z",
-      },
-    ];
+    let bindings = [makeBinding({ id: "b1", profile: "home" })];
     const twelveChanges = Array.from({ length: 12 }, (_, i) => ({
       kind: "client",
       id: `aa:bb:cc:dd:ee:${String(i + 1).padStart(2, "0")}`,
@@ -573,32 +556,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
   it("separates pending confirmation from unsaved edits, guards real edits, and shows held configuration (#1170)", async () => {
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
     let bindings = [
-      {
-        id: "b1",
-        edge: "e1",
-        object: "lan",
-        profile: "home",
-        additional: false,
-        name: "Home LAN",
-        name_at_bind: "Home LAN",
-        renamed: false,
-        state: "controller_changed",
-        created_at: "2026-12-19T04:00:00Z",
-        updated_at: "2026-12-19T04:00:00Z",
-      },
-      {
-        id: "b2",
-        edge: "e1",
-        object: "lan",
-        profile: "kids",
-        additional: true,
-        name: "Home LAN",
-        name_at_bind: "Home LAN",
-        renamed: false,
-        state: "controller_changed",
-        created_at: "2026-12-19T04:00:00Z",
-        updated_at: "2026-12-19T04:00:00Z",
-      },
+      makeBinding({ id: "b1", profile: "home", state: "controller_changed" }),
+      makeBinding({ id: "b2", profile: "kids", additional: true, state: "controller_changed" }),
     ];
     let policySuspended: string | null = "Controller changed since this policy was confirmed.";
     const api = mockApi(
@@ -799,19 +758,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     // Resolve bindings with an orphaned additional binding and no primary.
     releaseBindings([
-      {
-        id: "b-orphan",
-        edge: "e1",
-        object: "lan",
-        profile: "kids",
-        additional: true,
-        name: "Home LAN",
-        name_at_bind: "Home LAN",
-        renamed: false,
-        state: "needs_network_profile",
-        created_at: "2026-12-19T00:00:00Z",
-        updated_at: "2026-12-19T00:00:00Z",
-      },
+      makeBinding({ id: "b-orphan", profile: "kids", additional: true, state: "needs_network_profile" }),
     ]);
 
     const orphanCheckbox = await screen.findByRole("checkbox", { name: /Kids Strict/i });

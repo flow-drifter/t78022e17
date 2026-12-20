@@ -858,6 +858,35 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     unmount();
 
     // Conditional network settings appear only for networks whose policy enables them.
+    const makeFinderPolicy = (
+      network: string,
+      name: string,
+      overrides: {
+        destination?: "off" | "monitor" | "enforce";
+        add_entries?: boolean;
+        granularity?: "per_device" | "global";
+        confirm_before_answer?: boolean;
+        redirect?: boolean;
+      } = {},
+    ) => ({
+      edge: "e1",
+      network,
+      name,
+      generation: "g1",
+      policy: {
+        network,
+        ipv6: "reject" as const,
+        destination: overrides.destination ?? ("off" as const),
+        add_entries: overrides.add_entries ?? true,
+        granularity: overrides.granularity ?? ("per_device" as const),
+        on_full: "reply_anyway" as const,
+        confirm_before_answer: overrides.confirm_before_answer ?? false,
+      },
+      redirect: overrides.redirect ?? true,
+      nat: [],
+      editable: true,
+      off_only: false,
+    });
     const networkFixtures: Parameters<typeof buildFinderResults>[1] = {
       edges: [{ id: "e1", name: "Home gateway" }],
       networks: [
@@ -885,101 +914,15 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
         },
       ],
       networkPolicies: [
-        {
-          edge: "e1",
-          network: "lan-off",
-          name: "LAN Off",
-          generation: "g1",
-          policy: {
-            network: "lan-off",
-            ipv6: "reject",
-            destination: "off",
-            add_entries: true,
-            granularity: "per_device",
-            on_full: "reply_anyway",
-            confirm_before_answer: false,
-          },
-          redirect: false,
-          nat: [],
-          editable: true,
-          off_only: false,
-        },
-        {
-          edge: "e1",
-          network: "lan-no-entries",
-          name: "LAN No Entries",
-          generation: "g1",
-          policy: {
-            network: "lan-no-entries",
-            ipv6: "reject",
-            destination: "enforce",
-            add_entries: false,
-            granularity: "per_device",
-            on_full: "reply_anyway",
-            confirm_before_answer: false,
-          },
-          redirect: true,
-          nat: [],
-          editable: true,
-          off_only: false,
-        },
-        {
-          edge: "e1",
-          network: "lan-monitor",
-          name: "LAN Monitor",
-          generation: "g1",
-          policy: {
-            network: "lan-monitor",
-            ipv6: "reject",
-            destination: "monitor",
-            add_entries: true,
-            granularity: "global",
-            on_full: "reply_anyway",
-            confirm_before_answer: false,
-          },
-          redirect: true,
-          nat: [],
-          editable: true,
-          off_only: false,
-        },
-        {
-          edge: "e1",
-          network: "lan-enforce",
-          name: "LAN Enforce",
-          generation: "g1",
-          policy: {
-            network: "lan-enforce",
-            ipv6: "reject",
-            destination: "enforce",
-            add_entries: true,
-            granularity: "per_device",
-            on_full: "reply_anyway",
-            confirm_before_answer: false,
-          },
-          redirect: true,
-          nat: [],
-          editable: true,
-          off_only: false,
-        },
-        {
-          edge: "e1",
-          network: "lan-confirm",
-          name: "LAN Confirm",
-          generation: "g1",
-          policy: {
-            network: "lan-confirm",
-            ipv6: "reject",
-            destination: "enforce",
-            add_entries: true,
-            granularity: "global",
-            on_full: "reply_anyway",
-            confirm_before_answer: true,
-          },
-          redirect: true,
-          nat: [],
-          editable: true,
-          off_only: false,
-        },
+        makeFinderPolicy("lan-off", "LAN Off", { destination: "off", redirect: false }),
+        makeFinderPolicy("lan-no-entries", "LAN No Entries", { destination: "enforce", add_entries: false }),
+        makeFinderPolicy("lan-monitor", "LAN Monitor", { destination: "monitor", granularity: "global" }),
+        makeFinderPolicy("lan-enforce", "LAN Enforce", { destination: "enforce" }),
+        makeFinderPolicy("lan-confirm", "LAN Confirm", {
+          destination: "enforce",
+          granularity: "global",
+          confirm_before_answer: true,
+        }),
       ],
     };
     const confirmHit = buildFinderResults("Confirm before answering", networkFixtures).find(

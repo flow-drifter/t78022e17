@@ -993,11 +993,8 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     });
   });
 
-  it("validates firewall grace strictly, saves explicit 0 across reload, supports Cancel, and preserves Overrides only reset flow", async () => {
-    let version = "v1";
-    let graceS = 120;
-    let stored: string[] = [];
-
+  function setupFirewallGraceApi(opts: { enforceVersion?: boolean } = {}) {
+    const state = { version: "v1", graceS: 120, stored: [] as string[] };
     const api = mockApi([
       { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
       {
@@ -1005,32 +1002,42 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
         path: "/settings",
         pure: true,
         body: () => {
-          const v = baseSettingsView({ version, stored });
-          v.settings.firewall.grace_s = graceS;
+          const v = baseSettingsView({ version: state.version, stored: state.stored });
+          v.settings.firewall.grace_s = state.graceS;
           return v;
         },
       },
       {
         method: "PUT",
         path: "/settings",
+        refuses: opts.enforceVersion,
         body: (c: Call) => {
+          const base = c.query.get("base_version");
+          if (opts.enforceVersion && base !== null && base !== state.version) {
+            return reply(409, { error: { code: "settings_changed", message: "settings changed elsewhere" } });
+          }
           const b = c.body as { firewall?: { grace_s?: number | null } };
           if (b.firewall && Object.hasOwn(b.firewall, "grace_s")) {
             if (b.firewall.grace_s === null) {
-              graceS = 120;
-              stored = stored.filter((k) => k !== "firewall.grace_s");
+              state.graceS = 120;
+              state.stored = state.stored.filter((k) => k !== "firewall.grace_s");
             } else if (typeof b.firewall.grace_s === "number") {
-              graceS = b.firewall.grace_s;
-              if (!stored.includes("firewall.grace_s")) stored = [...stored, "firewall.grace_s"];
+              state.graceS = b.firewall.grace_s;
+              if (!state.stored.includes("firewall.grace_s")) state.stored = [...state.stored, "firewall.grace_s"];
             }
           }
-          version = `v${Number(version.slice(1)) + 1}`;
-          const v = baseSettingsView({ version, stored });
-          v.settings.firewall.grace_s = graceS;
+          state.version = `v${Number(state.version.slice(1)) + 1}`;
+          const v = baseSettingsView({ version: state.version, stored: state.stored });
+          v.settings.firewall.grace_s = state.graceS;
           return v;
         },
       },
     ]);
+    return { api, state };
+  }
+
+  it("validates firewall grace strictly, saves explicit 0 across reload, supports Cancel, and preserves Overrides only reset flow", async () => {
+    const { api, state } = setupFirewallGraceApi();
 
     const firstRender = renderLive("/settings");
     const graceInput = await screen.findByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
@@ -1065,7 +1072,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     const saveZeroCall = api.calls.find((c) => c.method === "PUT" && c.path === "/settings");
     expect(saveZeroCall?.query.get("base_version")).toBe("v1");
     expect(saveZeroCall?.body).toEqual({ firewall: { grace_s: 0 } });
-    expect(graceS).toBe(0);
+    expect(state.graceS).toBe(0);
     firstRender.unmount();
 
     // Reloading /settings preserves explicit 0 (does not revert to 120) and marks it Overridden once.
@@ -1097,8 +1104,8 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(putCalls).toHaveLength(2);
     expect(putCalls[1]?.query.get("base_version")).toBe("v2");
     expect(putCalls[1]?.body).toEqual({ firewall: { grace_s: null } });
-    expect(stored).toEqual([]);
-    expect(graceS).toBe(120);
+    expect(state.stored).toEqual([]);
+    expect(state.graceS).toBe(120);
 
     // Show all settings confirms restored default state and accepts the upper bound 86400.
     fireEvent.click(screen.getByRole("button", { name: "Show all settings" }));
@@ -1109,50 +1116,14 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
 
     fireEvent.change(restoredInput, { target: { value: "86400" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(graceS).toBe(86400));
+    await waitFor(() => expect(state.graceS).toBe(86400));
     expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/settings")[2]?.body).toEqual({
       firewall: { grace_s: 86400 },
     });
   });
 
   it("protects firewall grace edits across concurrent background refresh and 409 settings_changed conflicts", async () => {
-    let version = "v1";
-    let graceS = 120;
-    let stored: string[] = [];
-
-    const api = mockApi([
-      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: () => {
-          const v = baseSettingsView({ version, stored });
-          v.settings.firewall.grace_s = graceS;
-          return v;
-        },
-      },
-      {
-        method: "PUT",
-        path: "/settings",
-        refuses: true,
-        body: (c: Call) => {
-          const base = c.query.get("base_version");
-          if (base !== null && base !== version) {
-            return reply(409, { error: { code: "settings_changed", message: "settings changed elsewhere" } });
-          }
-          const b = c.body as { firewall?: { grace_s?: number | null } };
-          if (typeof b.firewall?.grace_s === "number") {
-            graceS = b.firewall.grace_s;
-            if (!stored.includes("firewall.grace_s")) stored = [...stored, "firewall.grace_s"];
-          }
-          version = `v${Number(version.slice(1)) + 1}`;
-          const v = baseSettingsView({ version, stored });
-          v.settings.firewall.grace_s = graceS;
-          return v;
-        },
-      },
-    ]);
+    const { api, state } = setupFirewallGraceApi({ enforceVersion: true });
 
     const { qc } = renderLive("/settings");
     const graceInput = await screen.findByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
@@ -1162,9 +1133,9 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     fireEvent.change(graceInput, { target: { value: "240" } });
 
     // Concurrent edit by another admin advances Core to v2 and triggers a background refresh.
-    version = "v2";
-    graceS = 360;
-    stored = ["firewall.grace_s"];
+    state.version = "v2";
+    state.graceS = 360;
+    state.stored = ["firewall.grace_s"];
     await qc.refetchQueries({ queryKey: qk.settings });
 
     // Local draft stays intact instead of being wiped by the refresh.
@@ -1176,7 +1147,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     const alertBox = conflictTitle.closest("[role=alert]") as HTMLElement;
     const firstPut = api.calls.find((c) => c.method === "PUT" && c.path === "/settings");
     expect(firstPut?.query.get("base_version")).toBe("v1");
-    expect(graceS).toBe(360);
+    expect(state.graceS).toBe(360);
 
     // Reloading adopts Core's newer value (360) and clears the conflict.
     fireEvent.click(within(alertBox).getByRole("button", { name: "Reload settings" }));
@@ -1185,13 +1156,13 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
 
     // A second conflict can be resolved explicitly with "Save mine over it".
     fireEvent.change(graceInput, { target: { value: "180" } });
-    version = "v3";
-    graceS = 500;
+    state.version = "v3";
+    state.graceS = 500;
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     const secondConflict = (await screen.findByText("Settings changed elsewhere")).closest("[role=alert]") as HTMLElement;
     fireEvent.click(within(secondConflict).getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
-    expect(graceS).toBe(180);
+    expect(state.graceS).toBe(180);
 
     const putCalls = api.calls.filter((c) => c.method === "PUT" && c.path === "/settings");
     expect(putCalls).toHaveLength(3);

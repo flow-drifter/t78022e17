@@ -243,6 +243,77 @@ function summarizeNatFault(
   return null;
 }
 
+type HelperFamilyEntry = NonNullable<NonNullable<PolicyRow["status"]>["families"]>[number];
+
+function isHelperDnsFailure(dns: string | undefined): boolean {
+  return dns === "missing" || dns === "unavailable";
+}
+
+function checkIpv4HelperDns(v4: HelperFamilyEntry | undefined): {
+  missing: boolean;
+  failed: boolean;
+  issue: string | null;
+} {
+  if (v4?.dns === "redirect") return { missing: false, failed: false, issue: null };
+  if (isHelperDnsFailure(v4?.dns)) {
+    return {
+      missing: true,
+      failed: true,
+      issue: v4?.dns_reason ?? `IPv4 DNS helper verification is ${dnsStateLabel(v4?.dns).toLowerCase()}.`,
+    };
+  }
+  return { missing: true, failed: false, issue: null };
+}
+
+function checkIpv6HelperDns(
+  v6: HelperFamilyEntry | undefined,
+  effectiveIpv6: NetworkPolicy["ipv6"],
+): { missing: boolean; failed: boolean; issue: string | null } {
+  const expected = effectiveIpv6 === "redirect" ? "redirect" : "reject";
+  if (v6?.dns === expected) return { missing: false, failed: false, issue: null };
+  if (!v6) {
+    const missingLabel = expected === "redirect" ? "redirect" : "rejection";
+    return {
+      missing: true,
+      failed: false,
+      issue: `Gateway helper did not report IPv6 DNS ${missingLabel} status.`,
+    };
+  }
+  if (isHelperDnsFailure(v6.dns)) {
+    const fallback =
+      expected === "redirect"
+        ? `IPv6 DNS helper verification is ${dnsStateLabel(v6.dns).toLowerCase()}.`
+        : `IPv6 DNS rejection could not be verified (${dnsStateLabel(v6.dns).toLowerCase()}).`;
+    return { missing: true, failed: true, issue: v6.dns_reason ?? fallback };
+  }
+  const actualLabel = dnsStateLabel(v6.dns).toLowerCase();
+  const expectedDesc = expected === "redirect" ? "redirected" : "rejected at the gateway";
+  return {
+    missing: true,
+    failed: false,
+    issue: v6.dns_reason ?? `IPv6 DNS is ${actualLabel} instead of ${expectedDesc}.`,
+  };
+}
+
+function checkHelperDestination(
+  families: readonly HelperFamilyEntry[],
+  effectiveDestination: NetworkPolicy["destination"],
+): { destProblem: boolean; issue: string | null } {
+  if (effectiveDestination === "off") return { destProblem: false, issue: null };
+  const badDest = families.find(
+    (f) => f.destination === "no_block" || f.destination === "partial" || f.destination === "unavailable",
+  );
+  if (badDest) {
+    return {
+      destProblem: true,
+      issue:
+        badDest.destination_reason ??
+        `${(badDest.family ?? "ipv4").toUpperCase()} destination firewall is ${destinationStateLabel(badDest.destination).toLowerCase()}.`,
+    };
+  }
+  return { destProblem: families.length === 0, issue: null };
+}
+
 function checkHelperVerification(
   policyRow: PolicyRow,
   effectiveIpv6: NetworkPolicy["ipv6"],
@@ -254,13 +325,9 @@ function checkHelperVerification(
   destProblem: boolean;
 } {
   const status = policyRow.status;
-  const missingHelperFamilies: ("ipv4" | "ipv6")[] = [];
   if (!status) {
-    if (policyRow.redirect) {
-      missingHelperFamilies.push("ipv4", "ipv6");
-    }
     return {
-      missingHelperFamilies,
+      missingHelperFamilies: policyRow.redirect ? ["ipv4", "ipv6"] : [],
       helperFailed: false,
       helperIssue: policyRow.redirect
         ? "No matching gateway helper verification report yet for this configuration."
@@ -270,105 +337,119 @@ function checkHelperVerification(
   }
   if (status.ingress_reason) {
     return {
-      missingHelperFamilies,
+      missingHelperFamilies: [],
       helperFailed: true,
       helperIssue: status.ingress_reason,
       destProblem: effectiveDestination !== "off",
     };
   }
   const families = status.families ?? [];
-  const v4 = families.find((f) => f.family === "ipv4");
-  const v6 = families.find((f) => f.family === "ipv6");
+  const missingHelperFamilies: ("ipv4" | "ipv6")[] = [];
   let helperFailed = false;
   let helperIssue: string | null = null;
 
   if (policyRow.redirect) {
-    if (!v4 || v4.dns !== "redirect") {
-      missingHelperFamilies.push("ipv4");
-      if (v4 && (v4.dns === "missing" || v4.dns === "unavailable")) {
-        helperFailed = true;
-        helperIssue = v4.dns_reason ?? `IPv4 DNS helper verification is ${dnsStateLabel(v4.dns).toLowerCase()}.`;
-      }
-    }
-    if (effectiveIpv6 === "redirect") {
-      if (!v6 || v6.dns !== "redirect") {
-        missingHelperFamilies.push("ipv6");
-        if (v6 && (v6.dns === "missing" || v6.dns === "unavailable")) {
-          helperFailed = true;
-          helperIssue ??= v6.dns_reason ?? `IPv6 DNS helper verification is ${dnsStateLabel(v6.dns).toLowerCase()}.`;
-        } else if (v6) {
-          helperIssue ??= v6.dns_reason ?? `IPv6 DNS is ${dnsStateLabel(v6.dns).toLowerCase()} instead of redirected.`;
-        } else {
-          helperIssue ??= "Gateway helper did not report IPv6 DNS redirect status.";
-        }
-      }
-    } else if (!v6 || v6.dns !== "reject") {
-      missingHelperFamilies.push("ipv6");
-      if (v6 && (v6.dns === "missing" || v6.dns === "unavailable")) {
-        helperFailed = true;
-        helperIssue ??= v6.dns_reason ?? `IPv6 DNS rejection could not be verified (${dnsStateLabel(v6.dns).toLowerCase()}).`;
-      } else if (v6) {
-        helperIssue ??=
-          v6.dns_reason ?? `IPv6 DNS is ${dnsStateLabel(v6.dns).toLowerCase()} instead of rejected at the gateway.`;
-      } else {
-        helperIssue ??= "Gateway helper did not report IPv6 DNS rejection status.";
-      }
-    }
+    const v4Check = checkIpv4HelperDns(families.find((f) => f.family === "ipv4"));
+    if (v4Check.missing) missingHelperFamilies.push("ipv4");
+    helperFailed ||= v4Check.failed;
+    helperIssue ??= v4Check.issue;
+
+    const v6Check = checkIpv6HelperDns(
+      families.find((f) => f.family === "ipv6"),
+      effectiveIpv6,
+    );
+    if (v6Check.missing) missingHelperFamilies.push("ipv6");
+    helperFailed ||= v6Check.failed;
+    helperIssue ??= v6Check.issue;
   }
 
-  const badDest =
-    effectiveDestination !== "off"
-      ? families.find(
-          (f) => f.destination === "no_block" || f.destination === "partial" || f.destination === "unavailable",
-        )
-      : undefined;
-  const destProblem = Boolean(badDest) || (effectiveDestination !== "off" && families.length === 0);
-  if (badDest) {
-    helperIssue ??=
-      badDest.destination_reason ??
-      `${(badDest.family ?? "ipv4").toUpperCase()} destination firewall is ${destinationStateLabel(badDest.destination).toLowerCase()}.`;
-  }
+  const dest = checkHelperDestination(families, effectiveDestination);
+  helperIssue ??= dest.issue;
+  return { missingHelperFamilies, helperFailed, helperIssue, destProblem: dest.destProblem };
+}
 
-  return { missingHelperFamilies, helperFailed, helperIssue, destProblem };
+function makeProtectionSummary(
+  label: string,
+  tone: string,
+  opts: Partial<Omit<NetworkProtectionSummary, "label" | "tone">> = {},
+): NetworkProtectionSummary {
+  return {
+    label,
+    tone,
+    verified: opts.verified ?? false,
+    needsAttention: opts.needsAttention ?? false,
+    missingNatFamilies: opts.missingNatFamilies ?? [],
+    missingHelperFamilies: opts.missingHelperFamilies ?? [],
+    helperIssue: opts.helperIssue ?? null,
+  };
+}
+
+function requiredNatFamiliesFor(redirect: boolean, effectiveIpv6: NetworkPolicy["ipv6"]): ("ipv4" | "ipv6")[] {
+  if (!redirect) return [];
+  return effectiveIpv6 === "redirect" ? ["ipv4", "ipv6"] : ["ipv4"];
+}
+
+function pendingNatLabel(
+  nat: readonly NatRuleView[],
+  missingNatFamilies: readonly ("ipv4" | "ipv6")[],
+): string {
+  const onlyIpv6Missing =
+    missingNatFamilies.length === 1 &&
+    missingNatFamilies[0] === "ipv6" &&
+    nat.some((n) => n.family === "ipv4" && n.state === "verified");
+  if (onlyIpv6Missing) return "IPv6 unverified";
+  if (nat.some((n) => n.state === "accepted")) return "Accepted (unverified)";
+  return "Pending";
+}
+
+function summarizeRedirectVerification(
+  policyRow: PolicyRow,
+  stale: boolean,
+  staleSuffix: string,
+  missingNatFamilies: readonly ("ipv4" | "ipv6")[],
+  helper: ReturnType<typeof checkHelperVerification>,
+): NetworkProtectionSummary {
+  const base = {
+    needsAttention: true,
+    missingNatFamilies,
+    missingHelperFamilies: helper.missingHelperFamilies,
+    helperIssue: helper.helperIssue,
+  };
+  if (helper.helperFailed) {
+    return makeProtectionSummary("Helper failed" + staleSuffix, "red", base);
+  }
+  const hasUnverifiedRepair = policyRow.nat.some((n) => n.repaired?.fully_verified === false);
+  if (missingNatFamilies.length > 0 || hasUnverifiedRepair) {
+    return makeProtectionSummary(pendingNatLabel(policyRow.nat, missingNatFamilies) + staleSuffix, "amber", base);
+  }
+  if (!policyRow.status) {
+    return makeProtectionSummary("Awaiting helper" + staleSuffix, "amber", base);
+  }
+  if (helper.missingHelperFamilies.length > 0) {
+    const onlyIpv6 = helper.missingHelperFamilies.length === 1 && helper.missingHelperFamilies[0] === "ipv6";
+    return makeProtectionSummary((onlyIpv6 ? "IPv6 unverified" : "Unverified") + staleSuffix, "amber", base);
+  }
+  if (helper.destProblem) {
+    return makeProtectionSummary("Firewall unverified" + staleSuffix, "amber", base);
+  }
+  return makeProtectionSummary("Verified" + staleSuffix, stale ? "amber" : "green", {
+    verified: !stale,
+    needsAttention: stale,
+  });
 }
 
 export function networkProtectionSummary(
   policyRow: PolicyRow | undefined,
   opts: { loading: boolean; error: boolean; hasData: boolean },
 ): NetworkProtectionSummary {
-  if (opts.loading && !opts.hasData) {
-    return {
-      label: "Loading…",
-      tone: "gray",
-      verified: false,
-      needsAttention: false,
-      missingNatFamilies: [],
-      missingHelperFamilies: [],
-      helperIssue: null,
-    };
-  }
+  if (opts.loading && !opts.hasData) return makeProtectionSummary("Loading…", "gray");
   if (opts.error && !opts.hasData) {
-    return {
-      label: "Unavailable",
-      tone: "red",
-      verified: false,
+    return makeProtectionSummary("Unavailable", "red", {
       needsAttention: true,
-      missingNatFamilies: [],
-      missingHelperFamilies: [],
       helperIssue: "Could not load network policy and verification status.",
-    };
+    });
   }
-  if (!policyRow) {
-    return {
-      label: "—",
-      tone: "gray",
-      verified: false,
-      needsAttention: false,
-      missingNatFamilies: [],
-      missingHelperFamilies: [],
-      helperIssue: null,
-    };
-  }
+  if (!policyRow) return makeProtectionSummary("—", "gray");
 
   const stale = opts.error && opts.hasData;
   const staleSuffix = stale ? " (stale)" : "";
@@ -377,12 +458,7 @@ export function networkProtectionSummary(
     ? "off"
     : (policyRow.policy.destination ?? "off");
 
-  const requiredNatFamilies: ("ipv4" | "ipv6")[] = policyRow.redirect
-    ? effectiveIpv6 === "redirect"
-      ? ["ipv4", "ipv6"]
-      : ["ipv4"]
-    : [];
-  const missingNatFamilies = requiredNatFamilies.filter(
+  const missingNatFamilies = requiredNatFamiliesFor(policyRow.redirect, effectiveIpv6).filter(
     (fam) => !policyRow.nat.some((n) => n.family === fam && n.state === "verified" && n.repaired?.fully_verified !== false),
   );
   const helper = checkHelperVerification(policyRow, effectiveIpv6, effectiveDestination);
@@ -392,107 +468,17 @@ export function networkProtectionSummary(
 
   if (!policyRow.redirect) {
     if (helper.destProblem) {
-      return {
-        label: "Firewall unverified" + staleSuffix,
-        tone: "amber",
-        verified: false,
+      return makeProtectionSummary("Firewall unverified" + staleSuffix, "amber", {
         needsAttention: true,
         missingNatFamilies,
         missingHelperFamilies: helper.missingHelperFamilies,
         helperIssue: helper.helperIssue,
-      };
+      });
     }
-    return {
-      label: "Off" + staleSuffix,
-      tone: stale ? "amber" : "gray",
-      verified: false,
-      needsAttention: stale,
-      missingNatFamilies: [],
-      missingHelperFamilies: [],
-      helperIssue: null,
-    };
+    return makeProtectionSummary("Off" + staleSuffix, stale ? "amber" : "gray", { needsAttention: stale });
   }
 
-  if (helper.helperFailed) {
-    return {
-      label: "Helper failed" + staleSuffix,
-      tone: "red",
-      verified: false,
-      needsAttention: true,
-      missingNatFamilies,
-      missingHelperFamilies: helper.missingHelperFamilies,
-      helperIssue: helper.helperIssue,
-    };
-  }
-
-  const hasUnverifiedRepair = policyRow.nat.some((n) => n.repaired && n.repaired.fully_verified === false);
-  if (missingNatFamilies.length > 0 || hasUnverifiedRepair) {
-    const onlyIpv6Missing =
-      missingNatFamilies.length === 1 &&
-      missingNatFamilies[0] === "ipv6" &&
-      policyRow.nat.some((n) => n.family === "ipv4" && n.state === "verified");
-    const label = onlyIpv6Missing
-      ? "IPv6 unverified"
-      : policyRow.nat.some((n) => n.state === "accepted")
-        ? "Accepted (unverified)"
-        : "Pending";
-    return {
-      label: label + staleSuffix,
-      tone: "amber",
-      verified: false,
-      needsAttention: true,
-      missingNatFamilies,
-      missingHelperFamilies: helper.missingHelperFamilies,
-      helperIssue: helper.helperIssue,
-    };
-  }
-
-  if (!policyRow.status) {
-    return {
-      label: "Awaiting helper" + staleSuffix,
-      tone: "amber",
-      verified: false,
-      needsAttention: true,
-      missingNatFamilies,
-      missingHelperFamilies: helper.missingHelperFamilies,
-      helperIssue: helper.helperIssue,
-    };
-  }
-
-  if (helper.missingHelperFamilies.length > 0) {
-    const onlyIpv6 = helper.missingHelperFamilies.length === 1 && helper.missingHelperFamilies[0] === "ipv6";
-    return {
-      label: (onlyIpv6 ? "IPv6 unverified" : "Unverified") + staleSuffix,
-      tone: "amber",
-      verified: false,
-      needsAttention: true,
-      missingNatFamilies,
-      missingHelperFamilies: helper.missingHelperFamilies,
-      helperIssue: helper.helperIssue,
-    };
-  }
-
-  if (helper.destProblem) {
-    return {
-      label: "Firewall unverified" + staleSuffix,
-      tone: "amber",
-      verified: false,
-      needsAttention: true,
-      missingNatFamilies,
-      missingHelperFamilies: helper.missingHelperFamilies,
-      helperIssue: helper.helperIssue,
-    };
-  }
-
-  return {
-    label: "Verified" + staleSuffix,
-    tone: stale ? "amber" : "green",
-    verified: !stale,
-    needsAttention: stale,
-    missingNatFamilies: [],
-    missingHelperFamilies: [],
-    helperIssue: null,
-  };
+  return summarizeRedirectVerification(policyRow, stale, staleSuffix, missingNatFamilies, helper);
 }
 
 export function buildUnifiedNetworkRows(params: {
@@ -614,6 +600,11 @@ export function networkSearchTokens(
   return tokens.filter((v): v is string => typeof v === "string" && v.length > 0);
 }
 
+function profileSortRank(primary: BindingView | undefined): string {
+  if (!primary) return "0";
+  return primary.profile === NONE_PROFILE ? "1" : "2";
+}
+
 export function displayedProfileSortKey(
   row: UnifiedNetworkRow,
   profiles: readonly ProfileDef[],
@@ -622,7 +613,7 @@ export function displayedProfileSortKey(
   if (bindingsUnavailable) return "";
   const base = row.primary ? profileDisplayName(profiles, row.primary.profile) : "Unmanaged";
   const badge = assignmentStatusBadge(row.primary, row.additional, row.edgeUnifi);
-  const rank = !row.primary ? "0" : row.primary.profile === NONE_PROFILE ? "1" : "2";
+  const rank = profileSortRank(row.primary);
   return `${rank}:${base.toLowerCase()}:${badge?.label.toLowerCase() ?? ""}`;
 }
 
