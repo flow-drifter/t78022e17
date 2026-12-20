@@ -762,14 +762,13 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.locator('html[data-theme="dark"]').waitFor();
 
   // Only the expected 401s (initial unauthenticated GET /session + intentional wrong-password POST /session)
-  // and the expected 422s (intentional invalid PUT /settings + intentional out-of-retention 2020 /metrics & /queues)
-  // should appear.
+  // and the expected 422s (intentional out-of-retention 2020 /metrics & /queues; invalid session limits are
+  // caught client-side before PUT /settings) should appear.
   assert.deepEqual(status401, ["GET /api/ui/v1/session", "POST /api/ui/v1/session"]);
   const unique422 = new Set(status422);
   assert.deepEqual(
     unique422,
     new Set([
-      "PUT /api/ui/v1/settings",
       "GET /api/ui/v1/metrics (outside retention)",
       "GET /api/ui/v1/queues (outside retention)",
     ]),
@@ -1663,7 +1662,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
 
   assert.equal(new URL(tab1.url()).pathname, "/admin");
   assert.equal(await tab1.getByRole("dialog").count(), 0);
-  assert.equal(await idleInput.inputValue(), "95");
+  assert.equal(await idleInput.inputValue(), "95m");
   await tab1.getByRole("button", { name: "Cancel" }).click();
 
   // (b.1) Multi-tab session replacement: tab1 replaces the browser's session via a password change while
@@ -2771,9 +2770,9 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
 
   await openTab.goto(adminUrl + "/admin");
   await openTab.getByRole("heading", { name: "Administration" }).waitFor();
-  const idleInput = openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" });
+  const idleInput = openTab.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
-  await idleInput.fill("45");
+  await idleInput.fill("45m");
   await openTab.getByRole("button", { name: "Apply Changes" }).click();
   await openTab.getByText("Changes saved").waitFor();
 
@@ -2821,8 +2820,8 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   // Leave an unsaved draft open on openTab (still carrying datasetBefore) before stopping Core for recovery.
   await openTab.goto(adminUrl + "/admin");
   await openTab.getByRole("heading", { name: "Administration" }).waitFor();
-  assert.equal(await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(), "45");
-  await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).fill("75");
+  assert.equal(await openTab.getByRole("textbox", { name: "Idle timeout" }).inputValue(), "45m");
+  await openTab.getByRole("textbox", { name: "Idle timeout" }).fill("75m");
 
   // Hold GET /identity on openTab across recovery + re-sign-in so the stale write arrives before identity refreshes.
   let holdIdentityRefresh = true;
@@ -2863,7 +2862,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   await openTab.getByRole("heading", { name: "Session expired" }).waitFor({ state: "detached" });
 
   // Stale draft survived expiry, and GET /identity is still held; submitting must be refused with 409 dataset_replaced.
-  assert.equal(await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(), "75");
+  assert.equal(await openTab.getByRole("textbox", { name: "Idle timeout" }).inputValue(), "75m");
   const refusedWritePromise = openTab.waitForResponse(
     (res) => res.request().method() === "PUT" && pathnameOf(res.url()) === "/api/ui/v1/settings",
   );
@@ -2897,8 +2896,8 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   assert.notEqual(datasetAfter, datasetBefore, "recovery must issue a new dataset id");
 
   assert.equal(
-    await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(),
-    "45",
+    await openTab.getByRole("textbox", { name: "Idle timeout" }).inputValue(),
+    "45m",
     "stale draft must not have overwritten recovered settings",
   );
 
@@ -2922,7 +2921,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   // Fresh write after reload carries datasetAfter and succeeds.
   await openTab.goto(adminUrl + "/admin");
   await openTab.getByRole("heading", { name: "Administration" }).waitFor();
-  await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).fill("50");
+  await openTab.getByRole("textbox", { name: "Idle timeout" }).fill("50m");
   const freshWritePromise = openTab.waitForResponse(
     (res) => res.request().method() === "PUT" && pathnameOf(res.url()) === "/api/ui/v1/settings",
   );
