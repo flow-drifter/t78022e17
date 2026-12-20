@@ -1306,6 +1306,8 @@ pub struct IdentityInfo {
     /// True when this request came over plain HTTP (`web.tls` `off` when core started; a saved
     /// change applies at the next start): credentials cross the network in clear.
     pub plain_http: bool,
+    /// Stable for one Core process, even when a clock correction changes the start time estimate.
+    pub boot_id: String,
     /// When this core process started (A-51): no delay that core counts itself (an edge
     /// offline, a condition it watches) is counted from before it.
     pub started_at: String,
@@ -1332,6 +1334,7 @@ async fn identity(
         version: picket_api::release_version().into(),
         lanca_zones,
         lanca_fingerprint: lanca.fingerprint(),
+        boot_id: s.metrics.core_boot.clone(),
         started_at: crate::util::ts(&s.edges.core_started_at(&s.clock)),
         lanca_download: "/lanca/ca.crt".into(),
         services: super::service_urls(&s, authority.as_deref(), tls),

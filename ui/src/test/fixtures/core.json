@@ -3724,6 +3724,7 @@
       "downloads_http": null,
       "metrics": null
     },
+    "boot_id": "000000000001",
     "lanca_download": "/lanca/ca.crt",
     "lanca_fingerprint": "SHA256:5b23f5292fe850ed0bc91cddd56f43034ab8e2e4d4921baff9530c3442953f9c",
     "lanca_zones": [

@@ -1421,7 +1421,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   const qc = useQueryClient();
   const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
-  const recorded = useRecordedRestartGuidance(identity?.started_at);
+  const recorded = useRecordedRestartGuidance(identity?.boot_id);
   const {
     draft,
     setDraft,
@@ -1457,12 +1457,12 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   const flags = computeAccessDirty(draft, saved, stored);
   const { tlsDirty, certDirty, keyDirty, namesDirty, addressesDirty, dirty } = flags;
 
-  const fallbackReconnect = computeNextConsoleOrigin(saved.tls, saved.names, saved.port, openedLoc);
+  const savedConsoleUrl = computeNextConsoleOrigin(saved.tls, saved.names, saved.port, openedLoc);
   const pendingRestart = computePendingRestartSummary(
     view,
     identity,
     recorded,
-    fallbackReconnect && fallbackReconnect !== openedLoc.origin ? fallbackReconnect : null,
+    savedConsoleUrl && savedConsoleUrl !== openedLoc.origin ? savedConsoleUrl : null,
   );
 
   function updateDraft(patch: Partial<AccessDraft>, errorKeys: readonly string[]) {
@@ -1523,9 +1523,8 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
       });
       const changes = buildAccessRestartChanges(flags, saved, currentTls, currentCert, currentKey);
       const needsRestart = changes.length > 0;
-      recordSavedRestartGuidance(qc, identity?.started_at, {
+      recordSavedRestartGuidance(qc, identity?.boot_id, {
         ...(namesDirty ? { immediateHostUrl: immediateHostUrl ?? null } : {}),
-        ...(tlsChanged ? { reconnectUrl: postRestartUrl ?? null } : {}),
         changes,
       });
       clearDraft();
@@ -2147,7 +2146,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
   const qc = useQueryClient();
   const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
-  const recorded = useRecordedRestartGuidance(identity?.started_at);
+  const recorded = useRecordedRestartGuidance(identity?.boot_id);
   const {
     draft,
     setDraft,
@@ -2252,12 +2251,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
         patch,
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
-      recordSavedRestartGuidance(qc, identity?.started_at, {
-        ...(webChanged
-          ? { reconnectUrl: nextConsoleUrl && nextConsoleUrl !== openedLoc.origin ? nextConsoleUrl : null }
-          : {}),
-        changes,
-      });
+      recordSavedRestartGuidance(qc, identity?.boot_id, { changes });
       clearDraft();
       notify(
         anyPortChanged

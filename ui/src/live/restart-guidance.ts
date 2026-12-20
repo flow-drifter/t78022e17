@@ -47,14 +47,13 @@ export interface RestartSettingChange {
 }
 
 export interface RecordedRestartNotice {
-  startedAt: string | null;
+  bootId: string | null;
   immediateHostUrl: string | null;
-  reconnectUrl: string | null;
   restartPaths: readonly string[];
 }
 
 interface StoreEntry {
-  startedAt: string | null;
+  bootId: string | null;
   baselines: Record<string, string>;
   notice: RecordedRestartNotice | null;
   listeners: Set<() => void>;
@@ -65,7 +64,7 @@ const restartStores = new WeakMap<QueryClient, StoreEntry>();
 function getStore(qc: QueryClient): StoreEntry {
   let entry = restartStores.get(qc);
   if (!entry) {
-    entry = { startedAt: null, baselines: {}, notice: null, listeners: new Set() };
+    entry = { bootId: null, baselines: {}, notice: null, listeners: new Set() };
     restartStores.set(qc, entry);
   }
   return entry;
@@ -99,19 +98,18 @@ function applyRestartPathUpdates(
 
 export function recordSavedRestartGuidance(
   qc: QueryClient,
-  startedAt: string | null | undefined,
+  bootId: string | null | undefined,
   update: {
     immediateHostUrl?: string | null;
-    reconnectUrl?: string | null;
     restartPaths?: readonly string[];
     changes?: readonly RestartSettingChange[];
   },
 ) {
   const entry = getStore(qc);
-  const runKey = startedAt ?? null;
-  const sameRun = entry.startedAt === runKey;
+  const runKey = bootId ?? null;
+  const sameRun = entry.bootId === runKey;
   if (!sameRun) {
-    entry.startedAt = runKey;
+    entry.bootId = runKey;
     entry.baselines = {};
   }
   const prev = sameRun ? entry.notice : null;
@@ -119,13 +117,11 @@ export function recordSavedRestartGuidance(
   applyRestartPathUpdates(mergedPaths, entry.baselines, update.restartPaths, update.changes);
   const immediateHostUrl =
     update.immediateHostUrl === undefined ? (prev?.immediateHostUrl ?? null) : update.immediateHostUrl;
-  const reconnectUrl = update.reconnectUrl === undefined ? (prev?.reconnectUrl ?? null) : update.reconnectUrl;
   entry.notice =
-    immediateHostUrl || reconnectUrl || mergedPaths.size > 0
+    immediateHostUrl || mergedPaths.size > 0
       ? {
-          startedAt: runKey,
+          bootId: runKey,
           immediateHostUrl,
-          reconnectUrl,
           restartPaths: [...mergedPaths],
         }
       : null;
@@ -140,7 +136,7 @@ export function clearRecordedRestartGuidance(qc: QueryClient) {
   for (const listener of entry.listeners) listener();
 }
 
-export function useRecordedRestartGuidance(startedAt: string | null | undefined): RecordedRestartNotice | null {
+export function useRecordedRestartGuidance(bootId: string | null | undefined): RecordedRestartNotice | null {
   const qc = useQueryClient();
   const entry = getStore(qc);
   const raw = useSyncExternalStore(
@@ -154,8 +150,8 @@ export function useRecordedRestartGuidance(startedAt: string | null | undefined)
     () => null,
   );
   if (!raw) return null;
-  const runKey = startedAt ?? null;
-  if (raw.startedAt !== null && runKey !== null && raw.startedAt !== runKey) return null;
+  const runKey = bootId ?? null;
+  if (raw.bootId !== null && runKey !== null && raw.bootId !== runKey) return null;
   return raw;
 }
 
@@ -234,14 +230,14 @@ function hasAnyPath(pending: ReadonlySet<string>, paths: readonly string[]): boo
 
 /**
  * Combines authoritative running-state diffs from `GET /identity` with session-recorded restart
- * edits (scoped to `identity.started_at`) so restart guidance and copyable reconnect URLs stay
+ * edits (scoped to `identity.boot_id`) so restart guidance and copyable reconnect URLs stay
  * visible across return visits before Core restarts and clear automatically after restart or revert.
  */
 export function computePendingRestartSummary(
   view: SettingsView,
   identity: IdentityInfo | undefined,
   recorded: RecordedRestartNotice | null,
-  fallbackReconnectUrl?: string | null,
+  savedConsoleUrl: string | null = null,
 ): PendingRestartSummary {
   const pending = new Set<string>(recorded?.restartPaths ?? []);
   if (identity) {
@@ -254,8 +250,8 @@ export function computePendingRestartSummary(
   const downloadsPending = hasAnyPath(pending, ["downloads.port", "downloads.bind", "downloads.http_port"]);
   const edgeApiPending = hasAnyPath(pending, ["edge_api.port", "edge_api.bind"]);
   const metricsPending = hasAnyPath(pending, ["metrics.enabled", "metrics.port", "metrics.bind"]);
-  const reconnectUrl =
-    recorded?.reconnectUrl ?? (webTlsPending || webPortPending ? (fallbackReconnectUrl ?? null) : null);
+  // A later hostname save can invalidate the address shown when the listener change was saved.
+  const reconnectUrl = webTlsPending || webPortPending || webBindPending ? savedConsoleUrl : null;
 
   return {
     pendingPaths: [...pending],

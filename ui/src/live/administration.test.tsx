@@ -64,6 +64,7 @@ function adminIdentity(overrides: Record<string, unknown> = {}) {
     instance_id: "inst-admin-1",
     version: "0.2.0",
     dataset: "ds-admin-1",
+    boot_id: "boot-a",
     started_at: "2026-12-20T00:00:00Z",
     fingerprint: "SHA256:corefingerprint1234",
     lanca_fingerprint: "SHA256:rootfp1",
@@ -394,7 +395,7 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
   });
 
   it("persists TLS restart guidance and reconnect URL across return visits and clears after Core restarts", async () => {
-    let startedAt = "2026-12-20T00:00:00Z";
+    let bootId = "boot-a";
     let plainHttp = true;
     let state = adminSettings({ stored: ["web.tls"] });
     state.settings.web.tls = "off";
@@ -404,7 +405,7 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
         method: "GET",
         path: "/identity",
         pure: true,
-        body: () => adminIdentity({ started_at: startedAt, plain_http: plainHttp }),
+        body: () => adminIdentity({ boot_id: bootId, plain_http: plainHttp }),
       },
       { method: "GET", path: "/settings", pure: true, body: () => state },
       {
@@ -445,8 +446,8 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
     await screen.findByRole("heading", { name: "Administration", level: 1 });
     expect(await screen.findByText("Restart Core to apply certificate changes")).toBeInTheDocument();
 
-    // Once Core restarts (started_at advances and plain_http matches), pending restart guidance clears automatically.
-    startedAt = "2026-12-20T01:00:00Z";
+    // Once Core restarts (boot ID changes and plain_http matches), pending restart guidance clears automatically.
+    bootId = "boot-b";
     plainHttp = false;
     await act(async () => {
       await qc.invalidateQueries();
@@ -586,6 +587,46 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
 
       rendered.unmount();
     }
+  });
+
+  it.each(["port", "hostname"])("uses the final saved hostname and port for reconnect when saving the %s first", async (first) => {
+    let state = adminSettings({ stored: ["web.names"] });
+    let startedAt = "2026-12-20T00:00:00Z";
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => adminIdentity({ started_at: startedAt }) },
+      { method: "GET", path: "/settings", pure: true, body: () => state },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          const next = structuredClone(state);
+          next.version = state.version === "v1" ? "v2" : "v3";
+          Object.assign(next.settings.web, (c.body as { web: { port?: number; names?: string[] } }).web);
+          state = next;
+          return next;
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/admin");
+    const port = await screen.findByLabelText("Administration port");
+    const hostname = screen.getByLabelText("Core hostnames");
+    fireEvent.change(port, { target: { value: "9443" } });
+    fireEvent.change(hostname, { target: { value: "new.home.arpa" } });
+    for (const field of first === "port" ? [port, hostname] : [hostname, port]) {
+      const form = within(field.closest("form")!);
+      fireEvent.click(form.getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => expect(form.queryByRole("button", { name: "Apply Changes" })).toBeNull());
+    }
+
+    // The wall-clock estimate can drift within the same process.
+    startedAt = "2026-12-20T00:00:00.000001Z";
+    await act(async () => {
+      await qc.invalidateQueries();
+    });
+    const ports = within(port.closest("section")!);
+    expect(await ports.findByText("https://new.home.arpa:9443")).toBeInTheDocument();
+    expect(ports.queryByText("https://picket.home.arpa:9443")).not.toBeInTheDocument();
   });
 
   it("does not show false restart banners when downloads.public_url is configured and clears restart guidance when a change is reverted", async () => {
