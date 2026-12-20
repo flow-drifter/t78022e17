@@ -1013,6 +1013,159 @@ fn copy_and_scan_existing(
     Ok((last, scanner.hits))
 }
 
+struct DedupBatch {
+    file: StagedFile,
+    candidate_hashes: std::collections::HashSet<blake3::Hash>,
+    max_candidate_len: usize,
+}
+
+fn stage_deduped_batch(
+    reader: Box<dyn Read + Send>,
+    staging: &std::path::Path,
+    feed: &str,
+    max: u64,
+    pre_check: Option<&AppendPrecondition>,
+) -> Result<Option<DedupBatch>, SaveError> {
+    let mut lines = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
+    let mut rule_err: Option<SaveError> = None;
+    let mut candidate_hashes = std::collections::HashSet::new();
+    let mut max_candidate_len = 0usize;
+    let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |l| {
+        if let Some(pre) = pre_check
+            && rule_err.is_none()
+            && let Err(e) = validate_appended_rule_line(
+                std::str::from_utf8(l).unwrap_or(""),
+                pre.action.as_deref(),
+                pre.rule_type,
+            )
+        {
+            rule_err = Some(e);
+        }
+        if let Some((key, len)) = line_dedup_key(l) {
+            if candidate_hashes.contains(&key) {
+                return Ok(());
+            }
+            if candidate_hashes.len() < MAX_DEDUP_CANDIDATES {
+                candidate_hashes.insert(key);
+                max_candidate_len = max_candidate_len.max(len);
+            }
+        }
+        lines.write(l).map_err(BodyError::from)?;
+        lines.write(b"\n").map_err(BodyError::from)
+    })
+    .map_err(|e| body_err(e, max))?;
+    if let Some(e) = rule_err {
+        return Err(e);
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    Ok(Some(DedupBatch {
+        file: lines.finish().map_err(anyhow::Error::from)?,
+        candidate_hashes,
+        max_candidate_len,
+    }))
+}
+
+fn copy_file_bytes(
+    src: &mut std::fs::File,
+    out: &mut crate::modules::download::ctx::SyncStageWriter,
+    max: u64,
+) -> Result<(), SaveError> {
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let k = src.read(&mut buf).map_err(anyhow::Error::from)?;
+        if k == 0 {
+            return Ok(());
+        }
+        out.write(&buf[..k])
+            .map_err(|e| body_err(BodyError::from(e), max))?;
+    }
+}
+
+fn copy_filtered_lines(
+    src: std::fs::File,
+    out: &mut crate::modules::download::ctx::SyncStageWriter,
+    max: u64,
+    cur_last: Option<u8>,
+    existing_hits: &std::collections::HashSet<blake3::Hash>,
+) -> Result<u64, SaveError> {
+    use std::io::BufRead;
+
+    let mut added_reader = std::io::BufReader::with_capacity(64 * 1024, src);
+    let mut line_buf = Vec::new();
+    let mut wrote_added = 0u64;
+    loop {
+        line_buf.clear();
+        let k = added_reader
+            .read_until(b'\n', &mut line_buf)
+            .map_err(anyhow::Error::from)?;
+        if k == 0 {
+            return Ok(wrote_added);
+        }
+        let raw = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+        if line_dedup_key(raw).is_some_and(|(key, _)| existing_hits.contains(&key)) {
+            continue;
+        }
+        if wrote_added == 0 && cur_last.is_some_and(|b| b != b'\n') {
+            out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
+        }
+        out.write(&line_buf)
+            .map_err(|e| body_err(BodyError::from(e), max))?;
+        wrote_added += 1;
+    }
+}
+
+struct AppendStageParams {
+    spool_path: std::path::PathBuf,
+    gzip: bool,
+    body_max: u64,
+    max: u64,
+    staging: std::path::PathBuf,
+    feed: String,
+    data_dir: std::path::PathBuf,
+    current_blob: Option<String>,
+    pre_check: Option<AppendPrecondition>,
+    track_conditionals: bool,
+    dropped: Arc<AtomicBool>,
+    shutdown: tokio_util::sync::CancellationToken,
+}
+
+fn stage_append_file(p: AppendStageParams) -> Result<Option<StagedFile>, SaveError> {
+    let reader = spool_reader(&p.spool_path, p.gzip, p.body_max, p.dropped, p.shutdown)
+        .map_err(anyhow::Error::from)?;
+    let Some(batch) = stage_deduped_batch(reader, &p.staging, &p.feed, p.max, p.pre_check.as_ref())? else {
+        return Ok(None);
+    };
+    let mut out = stage_sync_in(&p.staging, &p.feed, p.max).map_err(anyhow::Error::from)?;
+    let (cur_last, existing_hits) = if let Some(blob) = &p.current_blob {
+        let mut text = crate::blobs::open_text(&p.data_dir, blob).map_err(anyhow::Error::from)?;
+        copy_and_scan_existing(
+            &mut text,
+            &mut out,
+            p.max,
+            &batch.candidate_hashes,
+            batch.max_candidate_len,
+            p.track_conditionals,
+        )?
+    } else {
+        (None, std::collections::HashSet::new())
+    };
+    let mut added = std::fs::File::open(batch.file.path()).map_err(anyhow::Error::from)?;
+    if existing_hits.is_empty() {
+        if cur_last.is_some_and(|b| b != b'\n') {
+            out.write(b"\n")
+                .map_err(|e| body_err(BodyError::from(e), p.max))?;
+        }
+        copy_file_bytes(&mut added, &mut out, p.max)?;
+        return Ok(Some(out.finish().map_err(anyhow::Error::from)?));
+    }
+    if copy_filtered_lines(added, &mut out, p.max, cur_last, &existing_hits)? == 0 {
+        return Ok(None);
+    }
+    Ok(Some(out.finish().map_err(anyhow::Error::from)?))
+}
+
 pub async fn append(
     state: &SharedState,
     feed: &str,
@@ -1046,114 +1199,25 @@ pub async fn append(
         Needs::Lines
     };
     let (current, base) = observe(state, feed, accepted.source_gen, needs).await?;
-    let staging = state.data_dir.join("staging");
-    let f = feed.to_string();
-    let cur = current.clone();
-    let data_dir = state.data_dir.clone();
     let dropped = Arc::new(AtomicBool::new(false));
     let _cancel = CancelOnDrop(dropped.clone());
-    let shutdown = state.shutdown.clone();
-    let pre_check = precondition.clone();
-    let track_conditionals = accepted.def.format == crate::config::model::FeedFormat::Adblock;
-    let out = tokio::task::spawn_blocking(move || -> Result<Option<StagedFile>, SaveError> {
-        use std::io::BufRead;
-
-        // The lines first (validated whole before anything changes), deduplicated within the batch,
-        // then merged with the existing file while skipping lines already present there.
-        let reader =
-            spool_reader(spool.path(), gzip, body_max, dropped, shutdown).map_err(anyhow::Error::from)?;
-        let mut lines = stage_sync_in(&staging, &f, max).map_err(anyhow::Error::from)?;
-        let mut rule_err: Option<SaveError> = None;
-        let mut candidate_hashes = std::collections::HashSet::new();
-        let mut max_candidate_len = 0usize;
-        let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |l| {
-            if let Some(pre) = &pre_check
-                && rule_err.is_none()
-            {
-                let text = std::str::from_utf8(l).unwrap_or("");
-                if let Err(e) = validate_appended_rule_line(text, pre.action.as_deref(), pre.rule_type) {
-                    rule_err = Some(e);
-                }
-            }
-            if let Some((key, len)) = line_dedup_key(l) {
-                if candidate_hashes.contains(&key) {
-                    return Ok(());
-                }
-                if candidate_hashes.len() < MAX_DEDUP_CANDIDATES {
-                    candidate_hashes.insert(key);
-                    max_candidate_len = max_candidate_len.max(len);
-                }
-            }
-            lines.write(l).map_err(BodyError::from)?;
-            lines.write(b"\n").map_err(BodyError::from)
-        })
-        .map_err(|e| body_err(e, max))?;
-        if let Some(e) = rule_err {
-            return Err(e);
-        }
-        if n == 0 {
-            return Ok(None);
-        }
-        let lines = lines.finish().map_err(anyhow::Error::from)?;
-        let mut out = stage_sync_in(&staging, &f, max).map_err(anyhow::Error::from)?;
-        let (cur_last, existing_hits) = if let Some(c) = &cur {
-            let mut text = crate::blobs::open_text(&data_dir, &c.blake3).map_err(anyhow::Error::from)?;
-            copy_and_scan_existing(
-                &mut text,
-                &mut out,
-                max,
-                &candidate_hashes,
-                max_candidate_len,
-                track_conditionals,
-            )?
-        } else {
-            (None, std::collections::HashSet::new())
-        };
-        let mut added = std::fs::File::open(lines.path()).map_err(anyhow::Error::from)?;
-        if existing_hits.is_empty() {
-            if cur_last.is_some_and(|b| b != b'\n') {
-                out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
-            }
-            let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                let k = added.read(&mut buf).map_err(anyhow::Error::from)?;
-                if k == 0 {
-                    break;
-                }
-                out.write(&buf[..k])
-                    .map_err(|e| body_err(BodyError::from(e), max))?;
-            }
-            return Ok(Some(out.finish().map_err(anyhow::Error::from)?));
-        }
-        let mut added_reader = std::io::BufReader::with_capacity(64 * 1024, added);
-        let mut line_buf = Vec::new();
-        let mut wrote_added = 0u64;
-        loop {
-            line_buf.clear();
-            let k = added_reader
-                .read_until(b'\n', &mut line_buf)
-                .map_err(anyhow::Error::from)?;
-            if k == 0 {
-                break;
-            }
-            let raw = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
-            if line_dedup_key(raw).is_some_and(|(key, _)| existing_hits.contains(&key)) {
-                continue;
-            }
-            if wrote_added == 0 && cur_last.is_some_and(|b| b != b'\n') {
-                out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
-            }
-            out.write(&line_buf)
-                .map_err(|e| body_err(BodyError::from(e), max))?;
-            wrote_added += 1;
-        }
-        if wrote_added == 0 {
-            return Ok(None);
-        }
-        Ok(Some(out.finish().map_err(anyhow::Error::from)?))
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("the append failed: {e}"))??;
+    let params = AppendStageParams {
+        spool_path: spool.path().to_path_buf(),
+        gzip,
+        body_max,
+        max,
+        staging: state.data_dir.join("staging"),
+        feed: feed.to_string(),
+        data_dir: state.data_dir.clone(),
+        current_blob: current.as_ref().map(|c| c.blake3.clone()),
+        pre_check: precondition,
+        track_conditionals: accepted.def.format == crate::config::model::FeedFormat::Adblock,
+        dropped,
+        shutdown: state.shutdown.clone(),
+    };
+    let out = tokio::task::spawn_blocking(move || stage_append_file(params))
+        .await
+        .map_err(|e| anyhow::anyhow!("the append failed: {e}"))??;
     match out {
         None => unchanged(state, feed, base, current.is_some()).await,
         Some(file) => store_and_check(state, feed, file, current, base, actor).await,

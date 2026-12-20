@@ -1,158 +1,96 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
 import { session } from "@/api/session";
-import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { localTime, parseRangeSearchOptional, presetRange } from "../../console/time-span";
-import { LiveApp } from "./app";
 import { readLiveQueryWindow } from "./queries";
-
-function renderLive(path: string) {
-  window.history.replaceState(null, "", path);
-  const qc = makeQueryClient({ retry: false });
-  return { qc, ...render(<LiveApp queryClient={qc} />) };
-}
-
-function makeLog(overrides: Partial<Record<string, unknown>> & { id: string; qname: string; decision: string }) {
-  return {
-    ts: "2026-11-24T01:30:00Z",
-    edge: "e-home",
-    boot: "boot1",
-    seq: 1,
-    listener: "lan",
-    proto: "udp",
-    source_addr: "192.0.2.15",
-    device: "aa:bb:cc:dd:ee:01",
-    device_key: "mac:aa:bb:cc:dd:ee:01",
-    mac: "aa:bb:cc:dd:ee:01",
-    network: "net-lan",
-    profile: "family",
-    selected: "network_profile",
-    assignment: null,
-    refusal: null,
-    qtype: "A",
-    rcode: "NOERROR",
-    reason: null,
-    answers: [],
-    cname: [],
-    targets: [],
-    tc: false,
-    do: false,
-    truncated: false,
-    answer_missing: false,
-    incomplete: false,
-    answer_id: null,
-    cold_unchecked: [],
-    ...overrides,
-  };
-}
-
-function makeTotals(fromIso: string, toIso: string, counts: Partial<Record<string, number>> = {}) {
-  const fromSec = Math.floor(Date.parse(fromIso) / 1000);
-  const toSec = Math.floor(Date.parse(toIso) / 1000);
-  const stepS = Math.max(60, Math.floor((toSec - fromSec) / 4));
-  const byDecision = {
-    allow: counts.allow ?? 4,
-    block: counts.block ?? 3,
-    refused: counts.refused ?? 1,
-    servfail: counts.servfail ?? 2,
-    rewrite: counts.rewrite ?? 0,
-  };
-  const total = Object.values(byDecision).reduce((sum, n) => sum + n, 0);
-  const buckets = [fromSec, fromSec + stepS, fromSec + stepS * 2, fromSec + stepS * 3, toSec];
-  return {
-    total,
-    by_decision: byDecision,
-    complete: true,
-    from: fromIso,
-    to: toIso,
-    step_s: stepS,
-    most: null,
-    over_time: Object.entries(byDecision).map(([decision, count]) => ({
-      name: "decisions",
-      labels: { decision },
-      edge: null,
-      points: buckets.map((t, idx) => [t, idx === 1 ? count : 0]),
-    })),
-  };
-}
+import { baseQueryRoutes, makeLog, makeTotals, renderLive } from "./queries-test-helpers";
 
 function baseRoutes(extra: Route[] = []): Route[] {
-  return [
-    ...extra,
-    {
-      method: "GET",
-      path: "/coverage",
-      body: {
-        query_logs: { retained_from: "2026-11-23T00:00:00Z", retention_s: 259200, sample_s: null },
-        dnssec_results: { retained_from: "2026-11-23T00:00:00Z", retention_s: 259200, sample_s: null },
-        metrics: { retained_from: "2026-11-20T00:00:00Z", retention_s: 2592000, sample_s: 300 },
-        alerts: { retained_from: null, retention_s: null, sample_s: null },
+  return baseQueryRoutes(extra, {
+    prependExtra: true,
+    edges: [
+      {
+        id: "e-home",
+        name: "Home gateway",
+        status: { edge: "e-home", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
       },
-    },
-    {
-      method: "GET",
-      path: "/edges",
-      body: {
-        items: [
-          {
-            id: "e-home",
-            name: "Home gateway",
-            status: { edge: "e-home", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
-          },
-          {
-            id: "e-office",
-            name: "Office gateway",
-            status: { edge: "e-office", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
-          },
-        ],
-        next_cursor: null,
+      {
+        id: "e-office",
+        name: "Office gateway",
+        status: { edge: "e-office", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
       },
-    },
-    {
-      method: "GET",
-      path: "/profiles",
-      body: {
-        items: [
-          { id: "family", name: "Family", dns_name: "family", trial_bundles: ["trial-strict"] },
-          { id: "guest", name: "Guest", dns_name: "guest" },
-        ],
-        next_cursor: null,
+    ],
+    profiles: [
+      { id: "family", name: "Family", dns_name: "family", trial_bundles: ["trial-strict"] },
+      { id: "guest", name: "Guest", dns_name: "guest" },
+    ],
+    bundles: [
+      { id: "block-common", name: "Block common", purpose: "block", feeds: [] },
+      { id: "trial-strict", name: "Trial strict", purpose: "block", feeds: [] },
+      { id: "ended-trial", name: "Ended strict", purpose: "block", feeds: [] },
+    ],
+    knownDevices: [
+      { id: "dev-tablet", edge: "e-home", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet", unifi_device: false },
+      { id: "dev-shared", edge: "e-home", mac: "aa:bb:cc:dd:ee:02", name: null, unifi_device: false },
+      { id: "dev-shared", edge: "e-home", mac: "aa:bb:cc:dd:ee:02", name: "Apple TV", unifi_device: false },
+      { id: "dev-shared", edge: "e-office", mac: "aa:bb:cc:dd:ee:03", name: "Conference TV", unifi_device: false },
+    ],
+  });
+}
+
+function setupHeldExport(logId: string, qname: string) {
+  const saveSpy = vi.spyOn(http, "saveBlob").mockImplementation(() => undefined);
+  const held = deferred<unknown>();
+  const exportSignals: AbortSignal[] = [];
+
+  mockApi(
+    baseRoutes([
+      {
+        method: "GET",
+        path: "/logs",
+        body: (c: Call) => {
+          if (c.query.get("limit") === "500") return held.promise;
+          return { items: [makeLog({ id: logId, qname, decision: "allow" })], next_cursor: null };
+        },
       },
-    },
-    {
-      method: "GET",
-      path: "/lookup-providers",
-      body: {
-        items: [{ id: "q9", name: "Quad9 Threat", module: "dns", category: "security" }],
-        next_cursor: null,
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
       },
-    },
-    {
-      method: "GET",
-      path: "/bundles",
-      body: {
-        items: [
-          { id: "block-common", name: "Block common", purpose: "block", feeds: [] },
-          { id: "trial-strict", name: "Trial strict", purpose: "block", feeds: [] },
-          { id: "ended-trial", name: "Ended strict", purpose: "block", feeds: [] },
-        ],
-        next_cursor: null,
+    ]),
+  );
+  const baseFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const signal = input instanceof Request ? input.signal : init?.signal;
+    if (url.includes("/logs?") && url.includes("limit=500") && signal) {
+      exportSignals.push(signal);
+    }
+    return baseFetch(input, init);
+  });
+  return { saveSpy, held, exportSignals };
+}
+
+function setupFollowClockLogs(logId: string, qname: string) {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
+  mockApi(
+    baseRoutes([
+      {
+        method: "GET",
+        path: "/logs",
+        body: { items: [makeLog({ id: logId, qname, decision: "allow" })], next_cursor: null },
       },
-    },
-    {
-      method: "GET",
-      path: "/unifi/known-devices",
-      body: [
-        { id: "dev-tablet", edge: "e-home", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet", unifi_device: false },
-        { id: "dev-shared", edge: "e-home", mac: "aa:bb:cc:dd:ee:02", name: null, unifi_device: false },
-        { id: "dev-shared", edge: "e-home", mac: "aa:bb:cc:dd:ee:02", name: "Apple TV", unifi_device: false },
-        { id: "dev-shared", edge: "e-office", mac: "aa:bb:cc:dd:ee:03", name: "Conference TV", unifi_device: false },
-      ],
-    },
-    { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-  ];
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
+      },
+    ]),
+  );
 }
 
 function deferred<T>() {
@@ -375,36 +313,7 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
 
 describe("Queries export cancellation, partial reporting, and click-time stability (#1244)", () => {
   it("aborts in-flight export on unmount and prevents late saveBlob even if a response wins the race", async () => {
-    const saveSpy = vi.spyOn(http, "saveBlob").mockImplementation(() => undefined);
-    const held = deferred<unknown>();
-    const exportSignals: AbortSignal[] = [];
-
-    mockApi(
-      baseRoutes([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            if (c.query.get("limit") === "500") return held.promise;
-            return { items: [makeLog({ id: "q-e1", qname: "exp.example", decision: "allow" })], next_cursor: null };
-          },
-        },
-        {
-          method: "GET",
-          path: "/logs/totals",
-          body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
-        },
-      ]),
-    );
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = input instanceof Request ? input.url : String(input);
-      const signal = input instanceof Request ? input.signal : init?.signal;
-      if (url.includes("/logs?") && url.includes("limit=500") && signal) {
-        exportSignals.push(signal);
-      }
-      return baseFetch(input, init);
-    });
+    const { saveSpy, held, exportSignals } = setupHeldExport("q-e1", "exp.example");
 
     const view = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z");
     expect(await screen.findByText("exp.example")).toBeInTheDocument();
@@ -424,36 +333,7 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
   });
 
   it("stops export on session expiry without saving or leaving a stale error", async () => {
-    const saveSpy = vi.spyOn(http, "saveBlob").mockImplementation(() => undefined);
-    const held = deferred<unknown>();
-    const exportSignals: AbortSignal[] = [];
-
-    mockApi(
-      baseRoutes([
-        {
-          method: "GET",
-          path: "/logs",
-          body: (c: Call) => {
-            if (c.query.get("limit") === "500") return held.promise;
-            return { items: [makeLog({ id: "q-s1", qname: "sess.example", decision: "allow" })], next_cursor: null };
-          },
-        },
-        {
-          method: "GET",
-          path: "/logs/totals",
-          body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
-        },
-      ]),
-    );
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = input instanceof Request ? input.url : String(input);
-      const signal = input instanceof Request ? input.signal : init?.signal;
-      if (url.includes("/logs?") && url.includes("limit=500") && signal) {
-        exportSignals.push(signal);
-      }
-      return baseFetch(input, init);
-    });
+    const { saveSpy, held, exportSignals } = setupHeldExport("q-s1", "sess.example");
 
     renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z");
     expect(await screen.findByText("sess.example")).toBeInTheDocument();
@@ -929,23 +809,7 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
   });
 
   it("preserves zoomed interval for Back when enabling Follow and keeps ticks out of history", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
-
-    mockApi(
-      baseRoutes([
-        {
-          method: "GET",
-          path: "/logs",
-          body: { items: [makeLog({ id: "q-z1", qname: "zoomed.example", decision: "allow" })], next_cursor: null },
-        },
-        {
-          method: "GET",
-          path: "/logs/totals",
-          body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
-        },
-      ]),
-    );
+    setupFollowClockLogs("q-z1", "zoomed.example");
 
     const zoomedUrl =
       "/queries?window=6h&from=2026-11-23T20%3A00%3A00Z&to=2026-11-23T23%3A00%3A00Z&parentFrom=2026-11-23T20%3A00%3A00Z&parentTo=2026-11-24T02%3A00%3A00Z";
@@ -978,23 +842,7 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
   });
 
   it("preserves custom and zoomed intervals for Back on Follow, keeps ticks out of history, and handles Custom cancel & local-time validation", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
-
-    mockApi(
-      baseRoutes([
-        {
-          method: "GET",
-          path: "/logs",
-          body: { items: [makeLog({ id: "q-h1", qname: "hist.example", decision: "allow" })], next_cursor: null },
-        },
-        {
-          method: "GET",
-          path: "/logs/totals",
-          body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
-        },
-      ]),
-    );
+    setupFollowClockLogs("q-h1", "hist.example");
 
     // Reopening a dated 1-hour bookmark shows Custom (not Last hour).
     renderLive("/queries?window=1h&from=2026-11-20T01:00:00Z&to=2026-11-20T02:00:00Z");

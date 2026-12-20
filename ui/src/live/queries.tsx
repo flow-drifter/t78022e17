@@ -7,7 +7,7 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import { session } from "@/api/session";
+import { session, type SessionMark } from "@/api/session";
 import type {
   BundleDef,
   Coverage,
@@ -129,6 +129,59 @@ export function buildQueryWindowFilters(filters: LiveFilters | undefined, range:
   });
 }
 
+function isRecentInstant(toMs: number, nowMs: number): boolean {
+  return nowMs - toMs <= SHORTEST_RANGE_MS && toMs <= nowMs + SHORTEST_RANGE_MS;
+}
+
+function buildValidatedSpan(
+  fromMs: number,
+  toMs: number,
+  rawPresetHours: number | undefined,
+  nowMs: number,
+): { span: TimeSpan; presetHours?: number } {
+  const matchesDuration = rawPresetHours !== undefined && toMs - fromMs === rawPresetHours * 3_600_000;
+  const recent = isRecentInstant(toMs, nowMs);
+  return {
+    span: {
+      from: fromMs,
+      to: toMs,
+      ...(matchesDuration && recent ? { hours: rawPresetHours } : {}),
+    },
+    ...(matchesDuration ? { presetHours: rawPresetHours } : {}),
+  };
+}
+
+function resolveZoomedWindow(params: {
+  rawFrom: string;
+  rawTo: string;
+  fromMs: number;
+  toMs: number;
+  pFrom: string | undefined;
+  pTo: string | undefined;
+  rawPresetHours: number | undefined;
+  nowMs: number;
+}): ResolvedLiveQueryWindow | null {
+  const { rawFrom, rawTo, fromMs, toMs, pFrom, pTo, rawPresetHours, nowMs } = params;
+  if (!pFrom || !pTo || !isValidBounds(pFrom, pTo)) return null;
+  const pFromMs = Date.parse(pFrom);
+  const pToMs = Date.parse(pTo);
+  const containsChild = pFromMs <= fromMs && toMs <= pToMs && (pFromMs < fromMs || pToMs > toMs);
+  if (!containsChild) return null;
+  const parent = buildValidatedSpan(pFromMs, pToMs, rawPresetHours, nowMs);
+  return {
+    from: rawFrom,
+    to: rawTo,
+    hasExplicitBounds: true,
+    validBounds: true,
+    activeSpan: { from: fromMs, to: toMs },
+    period: parent.span,
+    ...(parent.presetHours !== undefined ? { presetHours: parent.presetHours } : {}),
+    zoomed: true,
+    parentFrom: pFrom,
+    parentTo: pTo,
+  };
+}
+
 export function readLiveQueryWindow(
   filters: LiveFilters | undefined,
   fallbackSpan: TimeSpan,
@@ -170,54 +223,27 @@ export function readLiveQueryWindow(
 
   const fromMs = Date.parse(rawFrom);
   const toMs = Date.parse(rawTo);
-  const pFrom = filters.parentFrom;
-  const pTo = filters.parentTo;
-  if (pFrom && pTo && isValidBounds(pFrom, pTo)) {
-    const pFromMs = Date.parse(pFrom);
-    const pToMs = Date.parse(pTo);
-    const containsChild =
-      pFromMs <= fromMs && toMs <= pToMs && (pFromMs < fromMs || pToMs > toMs);
-    if (containsChild) {
-      const parentMatchesDuration =
-        rawPresetHours !== undefined && pToMs - pFromMs === rawPresetHours * 3_600_000;
-      const parentIsRecent =
-        nowMs - pToMs <= SHORTEST_RANGE_MS && pToMs <= nowMs + SHORTEST_RANGE_MS;
-      const period: TimeSpan = {
-        from: pFromMs,
-        to: pToMs,
-        ...(parentMatchesDuration && parentIsRecent ? { hours: rawPresetHours } : {}),
-      };
-      return {
-        from: rawFrom,
-        to: rawTo,
-        hasExplicitBounds: true,
-        validBounds: true,
-        activeSpan: { from: fromMs, to: toMs },
-        period,
-        ...(parentMatchesDuration ? { presetHours: rawPresetHours } : {}),
-        zoomed: true,
-        parentFrom: pFrom,
-        parentTo: pTo,
-      };
-    }
-  }
+  const zoomed = resolveZoomedWindow({
+    rawFrom,
+    rawTo,
+    fromMs,
+    toMs,
+    pFrom: filters.parentFrom,
+    pTo: filters.parentTo,
+    rawPresetHours,
+    nowMs,
+  });
+  if (zoomed) return zoomed;
 
-  const matchesDuration =
-    rawPresetHours !== undefined && toMs - fromMs === rawPresetHours * 3_600_000;
-  const isRecent = nowMs - toMs <= SHORTEST_RANGE_MS && toMs <= nowMs + SHORTEST_RANGE_MS;
-  const span: TimeSpan = {
-    from: fromMs,
-    to: toMs,
-    ...(matchesDuration && isRecent ? { hours: rawPresetHours } : {}),
-  };
+  const direct = buildValidatedSpan(fromMs, toMs, rawPresetHours, nowMs);
   return {
     from: rawFrom,
     to: rawTo,
     hasExplicitBounds: true,
     validBounds: true,
-    activeSpan: span,
-    period: span,
-    ...(matchesDuration ? { presetHours: rawPresetHours } : {}),
+    activeSpan: direct.span,
+    period: direct.span,
+    ...(direct.presetHours !== undefined ? { presetHours: direct.presetHours } : {}),
     zoomed: false,
   };
 }
@@ -869,7 +895,7 @@ function QueriesVolumeChart({
   points: readonly ChartPoint[];
   totals: LogTotals | undefined;
   range: TimeSpan;
-  selectedDecisions: readonly DecisionValue[];
+  selectedDecisions: DecisionValue[];
   visibleTotal: number;
   zoomed: boolean;
   canZoom: boolean;
@@ -1036,45 +1062,546 @@ function QueriesNotices({
   );
 }
 
-export function LiveQueriesPage({
+function buildDeviceFilterPatch(
+  id: string,
+  activeDeviceKey: string,
+  edge: string,
+  ambiguousIds: ReadonlySet<string>,
+): Partial<LiveFilters> {
+  if (!id || id === activeDeviceKey) {
+    return { device: undefined };
+  }
+  const decoded = decodeDeviceOptionId(id);
+  const needsEdge = Boolean(decoded.edge) && (ambiguousIds.has(decoded.id) || (Boolean(edge) && edge !== decoded.edge));
+  return {
+    device: decoded.id,
+    exclude_device: undefined,
+    ...(needsEdge && decoded.edge ? { edge: decoded.edge } : {}),
+  };
+}
+
+function buildPopoverFilterPatch(params: {
+  kind: FilterKind;
+  id: string;
+  activeDeviceKey: string;
+  edge: string;
+  ambiguousIds: ReadonlySet<string>;
+  profile: string;
+  lookupProvider: string;
+  wouldBlock: string;
+}): Partial<LiveFilters> | null {
+  switch (params.kind) {
+    case "device":
+      return buildDeviceFilterPatch(params.id, params.activeDeviceKey, params.edge, params.ambiguousIds);
+    case "profile":
+      return { profile: !params.id || params.id === params.profile ? undefined : params.id };
+    case "lookup":
+      return { lookup_provider: !params.id || params.id === params.lookupProvider ? undefined : params.id };
+    case "trial":
+      return { would_block: !params.id || params.id === params.wouldBlock ? undefined : params.id };
+    default:
+      return null;
+  }
+}
+
+function snapshotScopeMatches(
+  snap: FollowSnapshot,
+  sessionKey: string,
+  listScopeKey: string,
+  totalsScopeKey: string,
+): boolean {
+  return (
+    Boolean(sessionKey) &&
+    snap.sessionKey === sessionKey &&
+    snap.listScopeKey === listScopeKey &&
+    snap.totalsScopeKey === totalsScopeKey
+  );
+}
+
+function nextFollowSnapshot(params: {
+  current: FollowSnapshot | null;
+  sessionKey: string;
+  validBounds: boolean;
+  listScopeKey: string;
+  totalsScopeKey: string;
+  from: string;
+  to: string;
+  activeSpan: TimeSpan;
+  logsPlaceholder: boolean;
+  logsError: unknown;
+  hasLogsData: boolean;
+  liveRows: LogRecord[];
+  totalsPlaceholder: boolean;
+  totalsError: unknown;
+  totalsData: LogTotals | undefined;
+}): FollowSnapshot | null | undefined {
+  if (
+    params.current !== null &&
+    !snapshotScopeMatches(params.current, params.sessionKey, params.listScopeKey, params.totalsScopeKey)
+  ) {
+    return null;
+  }
+  const freshTotals = !params.totalsPlaceholder && !params.totalsError ? (params.totalsData ?? null) : null;
+  if (!params.sessionKey || !params.validBounds || params.logsPlaceholder || params.logsError || !params.hasLogsData || !freshTotals) {
+    return undefined;
+  }
+  const same =
+    params.current !== null &&
+    params.current.from === params.from &&
+    params.current.to === params.to &&
+    params.current.rows === params.liveRows &&
+    params.current.totals === freshTotals;
+  if (same) return undefined;
+  return {
+    sessionKey: params.sessionKey,
+    listScopeKey: params.listScopeKey,
+    totalsScopeKey: params.totalsScopeKey,
+    from: params.from,
+    to: params.to,
+    activeSpan: params.activeSpan,
+    rows: params.liveRows,
+    totals: freshTotals,
+  };
+}
+
+function buildStaleFollowNotice(params: {
+  snapshot: FollowSnapshot | null;
+  logsError: unknown;
+  totalsError: unknown;
+  onRefetchLogs: () => void;
+  onRefetchTotals: () => void;
+}): { from: string; to: string; detail: string; onRetry: () => void } | null {
+  if (!params.snapshot) return null;
+  const parts: string[] = [];
+  if (params.logsError) parts.push(`Queries: ${errorMessage(params.logsError)}`);
+  if (params.totalsError) parts.push(`Totals: ${errorMessage(params.totalsError)}`);
+  return {
+    from: params.snapshot.from,
+    to: params.snapshot.to,
+    detail: parts.join(" · "),
+    onRetry: () => {
+      if (params.logsError) params.onRefetchLogs();
+      if (params.totalsError) params.onRefetchTotals();
+    },
+  };
+}
+
+interface ExportSnapshotResult {
+  exportTotals: LogTotals;
+  collected: LogRecord[];
+  cursor: string | null;
+}
+
+async function fetchExportSnapshot(
+  exportFilter: LiveQueryFilters,
+  signal: AbortSignal,
+  isActive: () => boolean,
+): Promise<ExportSnapshotResult | null> {
+  const fetchPage = (cursor?: string) =>
+    unwrap(
+      client.GET("/api/ui/v1/logs", {
+        params: { query: { ...buildLogApiQuery(exportFilter, cursor), limit: 500 } },
+        signal,
+      }),
+    );
+  // Use the same click-time filter and window for both requests even as Follow advances.
+  const [exportTotals, firstPage] = await Promise.all([
+    unwrap(
+      client.GET("/api/ui/v1/logs/totals", {
+        params: { query: buildLogApiQuery(exportFilter) },
+        signal,
+      }),
+    ),
+    fetchPage(),
+  ]);
+  if (!isActive()) return null;
+  const collected = [...firstPage.items];
+  let cursor = firstPage.next_cursor ?? null;
+  for (let page = 1; cursor && page < MAX_EXPORT_PAGES; page++) {
+    if (!isActive()) return null;
+    const res = await fetchPage(cursor);
+    if (!isActive()) return null;
+    collected.push(...res.items);
+    cursor = res.next_cursor ?? null;
+  }
+  return isActive() ? { exportTotals, collected, cursor } : null;
+}
+
+function namedLabelMap(items: readonly { id?: string; name?: string }[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const item of items ?? []) {
+    if (item.id) map.set(item.id, escapeControl(item.name || item.id));
+  }
+  return map;
+}
+
+function QueriesToolbar({
+  selectedDecisions,
+  totals,
+  scopeTotal,
+  visibleTotal,
+  showZoomActions,
+  canZoom,
+  zoomed,
+  onResetZoom,
+  onChangeDecisions,
+  allChipsCount,
+  popoverScopeChips,
+  filterGroups,
+  popoverSelected,
+  onPopoverChange,
+  onClearPopover,
+  qname,
+  onQnameChange,
+  exportDisabled,
+  onExport,
+}: Readonly<{
+  selectedDecisions: DecisionValue[];
+  totals: LogTotals | undefined;
+  scopeTotal: number;
+  visibleTotal: number;
+  showZoomActions: boolean;
+  canZoom: boolean;
+  zoomed: boolean;
+  onResetZoom: () => void;
+  onChangeDecisions: (next: string[]) => void;
+  allChipsCount: number;
+  popoverScopeChips: readonly FilterChipItem[];
+  filterGroups: FilterGroup[];
+  popoverSelected: Selections;
+  onPopoverChange: (kind: FilterKind, id: string) => void;
+  onClearPopover: () => void;
+  qname: string;
+  onQnameChange: (value: string) => void;
+  exportDisabled: boolean;
+  onExport: () => void;
+}>) {
+  return (
+    <div className="toolbar">
+      <ChartFilters
+        className="decisions"
+        label="Filter by decision"
+        items={DECISION_ITEMS}
+        selected={selectedDecisions}
+        onChange={onChangeDecisions}
+        summary={<ChartTotal total={scopeTotal} visible={visibleTotal} />}
+      >
+        {(id) => {
+          const count = fmt(totals?.by_decision[id] ?? 0);
+          const label = (names[id] ?? id).toLowerCase();
+          return (
+            <>
+              <i className="chart-key" />
+              {count} {label}
+            </>
+          );
+        }}
+      </ChartFilters>
+      <div className="tools">
+        {showZoomActions && (
+          <div className="zoom-actions">
+            <small>{canZoom ? "Drag to zoom" : "1 min minimum"}</small>
+            {zoomed && (
+              <button type="button" className="text-link" onClick={onResetZoom}>
+                Reset zoom
+              </button>
+            )}
+          </div>
+        )}
+        <Pop label="Filter" active={allChipsCount > 0} trigger={<Funnel size={16} />} buttonClass="tool">
+          {popoverScopeChips.length > 0 && <div className="filter-chips">{renderChips(popoverScopeChips)}</div>}
+          <FilterPanel
+            groups={filterGroups}
+            selected={popoverSelected}
+            onChange={onPopoverChange}
+            clear={onClearPopover}
+            search={
+              <ListSearch
+                className="table-search"
+                label="Filter by domain"
+                placeholder="Filter by domain (e.g. ads.example)"
+                value={qname}
+                onChange={(e) => onQnameChange(e.target.value)}
+              />
+            }
+          />
+        </Pop>
+        <button
+          type="button"
+          className="tool"
+          title="Export matching queries"
+          aria-label="Export matching queries"
+          disabled={exportDisabled}
+          onClick={onExport}
+        >
+          <Download size={16} />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function QueriesResultsTable({
+  rows,
   selectedId,
-  search,
-  filters,
-  fallbackSpan,
-  following,
-  onPauseFollow,
-  onRouteChange,
+  flagged,
+  deviceByMacEdge,
+  edgeMap,
   rowLink,
   selectRow,
+  isPending,
+  hasError,
+  validBounds,
 }: Readonly<{
+  rows: readonly LogRecord[];
   selectedId?: string;
-  search: string;
-  filters?: LiveFilters;
-  fallbackSpan: TimeSpan;
-  following: boolean;
-  onPauseFollow: () => void;
-  onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
+  flagged: ReadonlySet<string>;
+  deviceByMacEdge: ReadonlyMap<string, string>;
+  edgeMap: ReadonlyMap<string, string>;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
+  isPending: boolean;
+  hasError: boolean;
+  validBounds: boolean;
 }>) {
-  const { signedIn, sessionState, sessionView, account, notify } = useLiveSession();
-  const sessionKey =
-    signedIn && sessionState === "ok"
-      ? `${sessionView?.id ?? ""}|${account?.provider ?? ""}:${account?.user ?? ""}`
-      : "";
+  return (
+    <>
+      <table aria-label="Queries" className="grid queries">
+        <thead>
+          <tr>
+            <th>Domain</th>
+            <th className="col-status">Decision</th>
+            <th className="col-secondary">Client</th>
+            <th className="col-secondary">Gateway</th>
+            <th className="col-time">Time</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => {
+            const clientLabel =
+              (r.device ? deviceByMacEdge.get(`${r.edge}\0${r.device}`) : undefined) ??
+              escapeControl(r.device || r.source_addr);
+            return (
+              <tr
+                key={r.id}
+                aria-selected={selectedId === r.id || undefined}
+                onClick={(event) => {
+                  if (shouldSelectLiveRow(event)) selectRow(r.id);
+                }}
+              >
+                <td>
+                  <a className="row-link" {...rowLink(r.id)}>
+                    <Globe size={16} />
+                    <span>{displayText(r.qname, flagged)}</span>
+                    <small>{escapeControl(r.qtype)}</small>
+                  </a>
+                </td>
+                <td>
+                  <State tone={decisionTone(r.decision)}>{names[r.decision] ?? escapeControl(r.decision)}</State>
+                </td>
+                <td className="col-secondary">{clientLabel}</td>
+                <td className="col-secondary">{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>
+                <td>{relativeTime(r.ts, undefined, { inline: true })}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      {!isPending && !hasError && validBounds && rows.length === 0 && (
+        <p className="log-empty">No matching queries in this interval.</p>
+      )}
+      {isPending && validBounds && <p className="log-empty">Loading queries…</p>}
+    </>
+  );
+}
 
+function buildSessionKey(
+  signedIn: boolean,
+  sessionState: string,
+  sessionView: { id?: string } | null | undefined,
+  account: { provider?: string; user?: string } | null | undefined,
+): string {
+  if (!signedIn || sessionState !== "ok") return "";
+  return `${sessionView?.id ?? ""}|${account?.provider ?? ""}:${account?.user ?? ""}`;
+}
+
+function resolveActiveDeviceKey(
+  device: string,
+  edge: string,
+  deviceIndex: ReturnType<typeof indexKnownDevices>,
+): string {
+  if (!device) return "";
+  if (edge) return encodeDeviceOptionId(edge, device);
+  const onlyEdge = deviceIndex.edgeByUnambiguousId.get(device);
+  return onlyEdge ? encodeDeviceOptionId(onlyEdge, device) : device;
+}
+
+function buildDeviceByMacEdge(devices: readonly KnownDevice[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const d of devices ?? []) {
+    if (d.name) map.set(`${d.edge}\0${d.mac}`, escapeControl(d.name));
+  }
+  return map;
+}
+
+function buildPopoverSelected(
+  activeDeviceKey: string,
+  profile: string,
+  lookupProvider: string,
+  wouldBlock: string,
+): Selections {
+  const selected: Selections = {};
+  if (activeDeviceKey) selected.device = [activeDeviceKey];
+  if (profile) selected.profile = [profile];
+  if (lookupProvider) selected.lookup = [lookupProvider];
+  if (wouldBlock) selected.trial = [wouldBlock];
+  return selected;
+}
+
+function computeVisibleTotal(totals: LogTotals | undefined, selectedDecisions: readonly DecisionValue[]): number {
+  if (!totals) return 0;
+  if (selectedDecisions.length === 0) return totals.total;
+  return selectedDecisions.reduce((sum, id) => sum + (totals.by_decision[id] ?? 0), 0);
+}
+
+function buildZoomFilterPatch(win: ResolvedLiveQueryWindow, nextSpan?: TimeSpan): Partial<LiveFilters> | null {
+  if (!nextSpan) {
+    if (!win.zoomed || !win.parentFrom || !win.parentTo) return null;
+    return { from: win.parentFrom, to: win.parentTo, parentFrom: undefined, parentTo: undefined };
+  }
+  return {
+    from: toQueryInstant(nextSpan.from),
+    to: toQueryInstant(nextSpan.to),
+    parentFrom: win.zoomed ? win.parentFrom : win.from,
+    parentTo: win.zoomed ? win.parentTo : win.to,
+  };
+}
+
+function buildNextQueryFilters(
+  filters: LiveFilters | undefined,
+  win: ResolvedLiveQueryWindow,
+  patch: Partial<LiveFilters>,
+): LiveFilters | undefined {
+  const windowPatch = win.hasExplicitBounds ? {} : { window: `${win.activeSpan.hours ?? DEFAULT_PRESET_HOURS}h` };
+  return cleanLiveFilters({
+    ...filters,
+    ...windowPatch,
+    from: win.from,
+    to: win.to,
+    ...patch,
+  });
+}
+
+function buildExportPayload(exportFilter: LiveQueryFilters, result: ExportSnapshotResult) {
+  return {
+    exported_at: new Date().toISOString(),
+    filter: exportFilter,
+    totals: result.exportTotals,
+    truncated: Boolean(result.cursor),
+    ...(result.cursor ? { next_cursor: result.cursor } : {}),
+    items: result.collected,
+  };
+}
+
+function finalizeExportFile(
+  exportFilter: LiveQueryFilters,
+  result: ExportSnapshotResult,
+  notify: (message: string) => void,
+  setExportNotice: (notice: PartialExportNotice | null) => void,
+) {
+  const blob = new Blob([JSON.stringify(buildExportPayload(exportFilter, result), null, 2)], {
+    type: "application/json",
+  });
+  saveBlob(blob, "picket-queries.json");
+  if (result.cursor) {
+    setExportNotice({ exportedCount: result.collected.length, nextCursor: result.cursor });
+    return;
+  }
+  setExportNotice(null);
+  notify(`Exported ${fmt(result.collected.length)} ${result.collected.length === 1 ? "query" : "queries"}`);
+}
+
+async function runQueryExport(params: {
+  controller: AbortController;
+  reqId: number;
+  clickMark: SessionMark;
+  clickSessionKey: string;
+  exportFilter: LiveQueryFilters;
+  mountedRef: { current: boolean };
+  exportAbortRef: { current: AbortController | null };
+  exportSeqRef: { current: number };
+  sessionKeyRef: { current: string };
+  notify: (message: string) => void;
+  setExportError: (message: string) => void;
+  setExportNotice: (notice: PartialExportNotice | null) => void;
+  setExporting: (exporting: boolean) => void;
+}) {
+  const {
+    controller,
+    reqId,
+    clickMark,
+    clickSessionKey,
+    exportFilter,
+    mountedRef,
+    exportAbortRef,
+    exportSeqRef,
+    sessionKeyRef,
+    notify,
+    setExportError,
+    setExportNotice,
+    setExporting,
+  } = params;
+
+  const isActive = () =>
+    mountedRef.current &&
+    !controller.signal.aborted &&
+    exportSeqRef.current === reqId &&
+    session.get() === "ok" &&
+    session.stillSignedIn(clickMark) &&
+    sessionKeyRef.current === clickSessionKey;
+
+  const unsubSession = session.subscribe(() => {
+    if (session.get() !== "ok" || !session.stillSignedIn(clickMark)) {
+      controller.abort();
+    }
+  });
+
+  setExportError("");
+  setExportNotice(null);
+  setExporting(true);
+  try {
+    const result = await fetchExportSnapshot(exportFilter, controller.signal, isActive);
+    if (!result || !isActive()) return;
+    finalizeExportFile(exportFilter, result, notify, setExportNotice);
+  } catch (e) {
+    const stillCurrent = isActive();
+    controller.abort();
+    if (stillCurrent) setExportError(errorMessage(e));
+  } finally {
+    unsubSession();
+    if (exportAbortRef.current === controller) exportAbortRef.current = null;
+    if (mountedRef.current && exportSeqRef.current === reqId) setExporting(false);
+  }
+}
+
+function useQueryExport(params: {
+  validBounds: boolean;
+  sessionKey: string;
+  listFilter: LiveQueryFilters;
+  notify: (message: string) => void;
+}) {
+  const { validBounds, sessionKey, listFilter, notify } = params;
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState("");
   const [exportNotice, setExportNotice] = useState<PartialExportNotice | null>(null);
-  const [followSnapshot, setFollowSnapshot] = useState<FollowSnapshot | null>(null);
   const [prevSessionKey, setPrevSessionKey] = useState(sessionKey);
   if (sessionKey !== prevSessionKey) {
     setPrevSessionKey(sessionKey);
-    if (exporting) setExporting(false);
-    if (exportError) setExportError("");
-    if (exportNotice) setExportNotice(null);
+    setExporting(false);
+    setExportError("");
+    setExportNotice(null);
   }
-  const scrollFrame = useRef<HTMLDivElement>(null);
+
   const mountedRef = useRef(true);
   const exportAbortRef = useRef<AbortController | null>(null);
   const exportSeqRef = useRef(0);
@@ -1100,19 +1627,62 @@ export function LiveQueriesPage({
     }
   }, [sessionKey]);
 
-  const win = useMemo(() => readLiveQueryWindow(filters, fallbackSpan), [filters, fallbackSpan]);
-  const { from, to, validBounds, activeSpan, zoomed } = win;
+  function startExport() {
+    if (!validBounds || !sessionKey) return;
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const reqId = ++exportSeqRef.current;
+    void runQueryExport({
+      controller,
+      reqId,
+      clickMark: session.mark(),
+      clickSessionKey: sessionKey,
+      exportFilter: listFilter,
+      mountedRef,
+      exportAbortRef,
+      exportSeqRef,
+      sessionKeyRef,
+      notify,
+      setExportError,
+      setExportNotice,
+      setExporting,
+    });
+  }
+
+  return {
+    exporting,
+    exportError: sessionKey ? exportError : "",
+    exportNotice: sessionKey ? exportNotice : null,
+    dismissExportNotice: () => setExportNotice(null),
+    startExport,
+  };
+}
+
+function followPlaceholderValue<T>(
+  enabled: boolean,
+  scopeKey: string,
+  prev: T | undefined,
+  prevQuery: { queryKey: readonly unknown[] } | undefined,
+): T | undefined {
+  return enabled && matchesNonTimeQueryKey(prevQuery?.queryKey, scopeKey) ? prev : undefined;
+}
+
+function useQueryWindowEffects(params: {
+  win: ResolvedLiveQueryWindow;
+  filters: LiveFilters | undefined;
+  following: boolean;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
+}) {
+  const { win, filters, following, onRouteChange } = params;
+  const { from, to, activeSpan } = win;
+  const scrollFrame = useRef<HTMLDivElement>(null);
 
   // Pin initial explicit UTC [from, to) into the URL once when omitted so reload keeps exact bounds.
   useEffect(() => {
     if (win.hasExplicitBounds) return;
     const hours = activeSpan.hours ?? DEFAULT_PRESET_HOURS;
-    const next = cleanLiveFilters({
-      ...filters,
-      window: `${hours}h`,
-      from,
-      to,
-    });
+    const next = cleanLiveFilters({ ...filters, window: `${hours}h`, from, to });
     onRouteChange({ filters: next }, true);
   }, [win.hasExplicitBounds, activeSpan.hours, filters, from, to, onRouteChange]);
 
@@ -1124,6 +1694,223 @@ export function LiveQueriesPage({
     prevWindowKey.current = nextKey;
     if (!following && scrollFrame.current) scrollFrame.current.scrollTop = 0;
   }, [from, to, following]);
+
+  return scrollFrame;
+}
+
+function QueriesLogsErrorBanner({
+  error,
+  usingFollowFallback,
+  isFetchNextPageError,
+  isFetching,
+  onRetry,
+}: Readonly<{
+  error: unknown;
+  usingFollowFallback: boolean;
+  isFetchNextPageError: boolean;
+  isFetching: boolean;
+  onRetry: () => void;
+}>) {
+  if (!error || usingFollowFallback) return null;
+  return (
+    <div className="log-gap" role="alert">
+      <Note
+        severity="critical"
+        title={isFetchNextPageError ? "Could not load more queries" : "Could not load queries"}
+      >
+        <p>{errorMessage(error)}</p>
+        <div className="live-banner-actions">
+          <button type="button" className="action secondary" disabled={isFetching} onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      </Note>
+    </div>
+  );
+}
+
+function QueriesPagerFooter({
+  rowCount,
+  usingFollowFallback,
+  hasNextPage,
+  isFetching,
+  onLoadMore,
+}: Readonly<{
+  rowCount: number;
+  usingFollowFallback: boolean;
+  hasNextPage: boolean;
+  isFetching: boolean;
+  onLoadMore: () => void;
+}>) {
+  const showMore = !usingFollowFallback && hasNextPage;
+  return (
+    <footer className="live-pager">
+      <output>
+        Showing {fmt(rowCount)} {usingFollowFallback ? "stale " : ""}
+        {rowCount === 1 ? "query" : "queries"}
+        {showMore ? " (more available)" : ""}
+      </output>
+      {showMore && (
+        <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
+          {isFetching ? "Loading…" : "Load more"}
+        </button>
+      )}
+    </footer>
+  );
+}
+
+function trimUnfang(value: string): string | undefined {
+  return value.trim() ? unfangDomain(value.trim()) : undefined;
+}
+
+function canZoomQuerySpan(validBounds: boolean, usingFollowFallback: boolean, span: TimeSpan): boolean {
+  return validBounds && !usingFollowFallback && span.to - span.from > SHORTEST_RANGE_MS;
+}
+
+function showQueryZoomActions(chartPointCount: number, visibleTotal: number, zoomed: boolean): boolean {
+  return zoomed || (chartPointCount > 0 && visibleTotal > 0);
+}
+
+function withOptionalDecision(
+  scopeFilter: LiveQueryFilters,
+  serializedDecision: string | undefined,
+): LiveQueryFilters {
+  return serializedDecision ? { ...scopeFilter, decision: serializedDecision } : scopeFilter;
+}
+
+function applyQueryRoutePatch(
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void,
+  filters: LiveFilters | undefined,
+  win: ResolvedLiveQueryWindow,
+  patch: Partial<LiveFilters>,
+  options?: { clearSearch?: boolean; replace?: boolean },
+) {
+  const next = buildNextQueryFilters(filters, win, patch);
+  onRouteChange(options?.clearSearch ? { search: "", filters: next } : { filters: next }, options?.replace ?? false);
+}
+
+function retryQueryLogs(
+  isFetchNextPageError: boolean,
+  following: boolean,
+  onPauseFollow: () => void,
+  fetchNext: () => void,
+  refetch: () => void,
+) {
+  if (!isFetchNextPageError) {
+    refetch();
+    return;
+  }
+  if (following) onPauseFollow();
+  fetchNext();
+}
+
+function loadMoreQueryLogs(following: boolean, onPauseFollow: () => void, fetchNext: () => void) {
+  if (following) onPauseFollow();
+  fetchNext();
+}
+
+function pauseFollowOnScroll(following: boolean, scrollTop: number, onPauseFollow: () => void) {
+  if (following && scrollTop > 0) onPauseFollow();
+}
+
+function useQueryFollowView(params: {
+  following: boolean;
+  sessionKey: string;
+  validBounds: boolean;
+  listScopeKey: string;
+  totalsScopeKey: string;
+  from: string;
+  to: string;
+  activeSpan: TimeSpan;
+  logsPlaceholder: boolean;
+  logsError: unknown;
+  isFetchNextPageError: boolean;
+  hasLogsData: boolean;
+  liveRows: LogRecord[];
+  totalsPlaceholder: boolean;
+  totalsError: unknown;
+  totalsData: LogTotals | undefined;
+  onRefetchLogs: () => void;
+  onRefetchTotals: () => void;
+}) {
+  const [followSnapshot, setFollowSnapshot] = useState<FollowSnapshot | null>(null);
+  const snapshotUpdate = nextFollowSnapshot({
+    current: followSnapshot,
+    sessionKey: params.sessionKey,
+    validBounds: params.validBounds,
+    listScopeKey: params.listScopeKey,
+    totalsScopeKey: params.totalsScopeKey,
+    from: params.from,
+    to: params.to,
+    activeSpan: params.activeSpan,
+    logsPlaceholder: params.logsPlaceholder,
+    logsError: params.logsError,
+    hasLogsData: params.hasLogsData,
+    liveRows: params.liveRows,
+    totalsPlaceholder: params.totalsPlaceholder,
+    totalsError: params.totalsError,
+    totalsData: params.totalsData,
+  });
+  if (snapshotUpdate !== undefined) {
+    setFollowSnapshot(snapshotUpdate);
+  }
+
+  const compatible =
+    params.following &&
+    followSnapshot !== null &&
+    snapshotScopeMatches(followSnapshot, params.sessionKey, params.listScopeKey, params.totalsScopeKey) &&
+    (followSnapshot.from !== params.from || followSnapshot.to !== params.to)
+      ? followSnapshot
+      : null;
+
+  const usingFollowFallback = Boolean(
+    compatible && !params.isFetchNextPageError && (Boolean(params.logsError) || Boolean(params.totalsError)),
+  );
+  const fallbackView = usingFollowFallback ? compatible : null;
+  const staleFollowNotice = buildStaleFollowNotice({
+    snapshot: fallbackView,
+    logsError: params.logsError,
+    totalsError: params.totalsError,
+    onRefetchLogs: params.onRefetchLogs,
+    onRefetchTotals: params.onRefetchTotals,
+  });
+
+  return {
+    usingFollowFallback,
+    rows: fallbackView ? fallbackView.rows : params.liveRows,
+    displayedSpan: fallbackView ? fallbackView.activeSpan : params.activeSpan,
+    displayedTotals: fallbackView ? (fallbackView.totals ?? undefined) : params.totalsData,
+    staleFollowNotice,
+  };
+}
+
+export function LiveQueriesPage({
+  selectedId,
+  search,
+  filters,
+  fallbackSpan,
+  following,
+  onPauseFollow,
+  onRouteChange,
+  rowLink,
+  selectRow,
+}: Readonly<{
+  selectedId?: string;
+  search: string;
+  filters?: LiveFilters;
+  fallbackSpan: TimeSpan;
+  following: boolean;
+  onPauseFollow: () => void;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
+  rowLink: (id: string) => LinkProps;
+  selectRow: (id: string) => void;
+}>) {
+  const { signedIn, sessionState, sessionView, account, notify } = useLiveSession();
+  const sessionKey = buildSessionKey(signedIn, sessionState, sessionView, account);
+
+  const win = useMemo(() => readLiveQueryWindow(filters, fallbackSpan), [filters, fallbackSpan]);
+  const { from, to, validBounds, activeSpan, zoomed } = win;
+  const scrollFrame = useQueryWindowEffects({ win, filters, following, onRouteChange });
 
   const edge = filters?.edge ?? "";
   const device = filters?.device ?? "";
@@ -1139,46 +1926,17 @@ export function LiveQueriesPage({
   const lookupProvider = filters?.lookup_provider ?? "";
 
   function updateFilters(patch: Partial<LiveFilters>, options?: { clearSearch?: boolean; replace?: boolean }) {
-    const merged: LiveFilters = {
-      ...filters,
-      ...(win.hasExplicitBounds ? {} : { window: `${activeSpan.hours ?? DEFAULT_PRESET_HOURS}h` }),
-      from,
-      to,
-      ...patch,
-    };
-    const next = cleanLiveFilters(merged);
-    onRouteChange(options?.clearSearch ? { search: "", filters: next } : { filters: next }, options?.replace ?? false);
+    applyQueryRoutePatch(onRouteChange, filters, win, patch, options);
   }
 
   function handleZoom(nextSpan?: TimeSpan) {
-    if (!nextSpan) {
-      if (!win.zoomed || !win.parentFrom || !win.parentTo) return;
-      updateFilters(
-        {
-          from: win.parentFrom,
-          to: win.parentTo,
-          parentFrom: undefined,
-          parentTo: undefined,
-        },
-        { replace: false },
-      );
-      return;
-    }
-    onPauseFollow();
-    const baseParentFrom = win.zoomed ? win.parentFrom : win.from;
-    const baseParentTo = win.zoomed ? win.parentTo : win.to;
-    updateFilters(
-      {
-        from: toQueryInstant(nextSpan.from),
-        to: toQueryInstant(nextSpan.to),
-        parentFrom: baseParentFrom,
-        parentTo: baseParentTo,
-      },
-      { replace: false },
-    );
+    const patch = buildZoomFilterPatch(win, nextSpan);
+    if (!patch) return;
+    if (nextSpan) onPauseFollow();
+    updateFilters(patch, { replace: false });
   }
 
-  const normalizedQname = qname.trim() ? unfangDomain(qname.trim()) : undefined;
+  const normalizedQname = trimUnfang(qname);
   const scopeFilter = useMemo<LiveQueryFilters>(
     () =>
       buildScopeFilters({
@@ -1198,7 +1956,7 @@ export function LiveQueriesPage({
     [from, to, edge, device, excludeDevice, sourceAddr, normalizedQname, match, profile, bundle, wouldBlock, lookupProvider],
   );
   const listFilter = useMemo<LiveQueryFilters>(
-    () => (serializedDecision ? { ...scopeFilter, decision: serializedDecision } : scopeFilter),
+    () => withOptionalDecision(scopeFilter, serializedDecision),
     [scopeFilter, serializedDecision],
   );
 
@@ -1218,6 +1976,8 @@ export function LiveQueriesPage({
 
   const listScopeKey = useMemo(() => nonTimeFilterSignature(listFilter), [listFilter]);
   const totalsScopeKey = useMemo(() => nonTimeFilterSignature(scopeFilter), [scopeFilter]);
+  const followPlaceholder = following && Boolean(sessionKey);
+  const queryEnabled = validBounds && Boolean(sessionKey);
 
   const logsQuery = useInfiniteQuery({
     queryKey: qk.logs(listFilter),
@@ -1230,11 +1990,8 @@ export function LiveQueriesPage({
       ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor ?? undefined,
-    placeholderData:
-      following && sessionKey
-        ? (prev, prevQuery) => (matchesNonTimeQueryKey(prevQuery?.queryKey, listScopeKey) ? prev : undefined)
-        : undefined,
-    enabled: validBounds && Boolean(sessionKey),
+    placeholderData: (prev, prevQuery) => followPlaceholderValue(followPlaceholder, listScopeKey, prev, prevQuery),
+    enabled: queryEnabled,
   });
 
   // Fetch totals without `decision` so all five decision counts stay visible while toggling decisions.
@@ -1247,11 +2004,8 @@ export function LiveQueriesPage({
           signal,
         }),
       ),
-    placeholderData:
-      following && sessionKey
-        ? (prev, prevQuery) => (matchesNonTimeQueryKey(prevQuery?.queryKey, totalsScopeKey) ? prev : undefined)
-        : undefined,
-    enabled: validBounds && Boolean(sessionKey),
+    placeholderData: (prev, prevQuery) => followPlaceholderValue(followPlaceholder, totalsScopeKey, prev, prevQuery),
+    enabled: queryEnabled,
   });
 
   const flagged = useMemo(() => flaggedDomainsOf(openAlertsQuery.data), [openAlertsQuery.data]);
@@ -1260,128 +2014,44 @@ export function LiveQueriesPage({
     [logsQuery.data],
   );
 
-  // Clear or update the last successful view for transient Follow failures within the exact same
-  // session and non-time scope, never pairing rows and totals from different time bounds.
-  if (
-    followSnapshot !== null &&
-    (!sessionKey ||
-      followSnapshot.sessionKey !== sessionKey ||
-      followSnapshot.listScopeKey !== listScopeKey ||
-      followSnapshot.totalsScopeKey !== totalsScopeKey)
-  ) {
-    setFollowSnapshot(null);
-  } else if (
-    sessionKey &&
-    validBounds &&
-    !logsQuery.isPlaceholderData &&
-    !logsQuery.error &&
-    logsQuery.data
-  ) {
-    const freshTotals =
-      !totalsQuery.isPlaceholderData && !totalsQuery.error ? (totalsQuery.data ?? null) : null;
-    if (
-      freshTotals !== null &&
-      (followSnapshot === null ||
-        followSnapshot.from !== from ||
-        followSnapshot.to !== to ||
-        followSnapshot.rows !== liveRows ||
-        followSnapshot.totals !== freshTotals)
-    ) {
-      setFollowSnapshot({
-        sessionKey,
-        listScopeKey,
-        totalsScopeKey,
-        from,
-        to,
-        activeSpan,
-        rows: liveRows,
-        totals: freshTotals,
-      });
-    }
-  }
+  const { usingFollowFallback, rows, displayedSpan, displayedTotals, staleFollowNotice } = useQueryFollowView({
+    following,
+    sessionKey,
+    validBounds,
+    listScopeKey,
+    totalsScopeKey,
+    from,
+    to,
+    activeSpan,
+    logsPlaceholder: logsQuery.isPlaceholderData,
+    logsError: logsQuery.error,
+    isFetchNextPageError: logsQuery.isFetchNextPageError,
+    hasLogsData: Boolean(logsQuery.data),
+    liveRows,
+    totalsPlaceholder: totalsQuery.isPlaceholderData,
+    totalsError: totalsQuery.error,
+    totalsData: totalsQuery.data,
+    onRefetchLogs: () => void logsQuery.refetch(),
+    onRefetchTotals: () => void totalsQuery.refetch(),
+  });
 
-  const compatibleFollowSnapshot =
-    following &&
-    sessionKey &&
-    followSnapshot?.sessionKey === sessionKey &&
-    followSnapshot.listScopeKey === listScopeKey &&
-    followSnapshot.totalsScopeKey === totalsScopeKey &&
-    (followSnapshot.from !== from || followSnapshot.to !== to)
-      ? followSnapshot
-      : null;
+  const { exporting, exportError, exportNotice, dismissExportNotice, startExport } = useQueryExport({
+    validBounds,
+    sessionKey,
+    listFilter,
+    notify,
+  });
 
-  const usingFollowFallback = Boolean(
-    compatibleFollowSnapshot &&
-      !logsQuery.isFetchNextPageError &&
-      (Boolean(logsQuery.error) || Boolean(totalsQuery.error)),
+  const edgeMap = useMemo(() => namedLabelMap(edgesQuery.data), [edgesQuery.data]);
+  const deviceIndex = useMemo(() => indexKnownDevices(devicesQuery.data, edgeMap), [devicesQuery.data, edgeMap]);
+  const activeDeviceKey = useMemo(
+    () => resolveActiveDeviceKey(device, edge, deviceIndex),
+    [device, edge, deviceIndex],
   );
-
-  const rows = usingFollowFallback && compatibleFollowSnapshot ? compatibleFollowSnapshot.rows : liveRows;
-  const displayedSpan =
-    usingFollowFallback && compatibleFollowSnapshot ? compatibleFollowSnapshot.activeSpan : activeSpan;
-  const displayedTotals =
-    usingFollowFallback && compatibleFollowSnapshot
-      ? (compatibleFollowSnapshot.totals ?? undefined)
-      : totalsQuery.data;
-
-  let staleFollowNotice: { from: string; to: string; detail: string; onRetry: () => void } | null = null;
-  if (usingFollowFallback && compatibleFollowSnapshot) {
-    const parts: string[] = [];
-    if (logsQuery.error) parts.push(`Queries: ${errorMessage(logsQuery.error)}`);
-    if (totalsQuery.error) parts.push(`Totals: ${errorMessage(totalsQuery.error)}`);
-    staleFollowNotice = {
-      from: compatibleFollowSnapshot.from,
-      to: compatibleFollowSnapshot.to,
-      detail: parts.join(" · "),
-      onRetry: () => {
-        if (logsQuery.error) void logsQuery.refetch();
-        if (totalsQuery.error) void totalsQuery.refetch();
-      },
-    };
-  }
-
-  const edgeMap = useMemo(
-    () => new Map((edgesQuery.data ?? []).map((e) => [e.id ?? "", escapeControl(e.name || e.id || "")])),
-    [edgesQuery.data],
-  );
-  const deviceIndex = useMemo(
-    () => indexKnownDevices(devicesQuery.data, edgeMap),
-    [devicesQuery.data, edgeMap],
-  );
-  const activeDeviceKey = useMemo(() => {
-    if (!device) return "";
-    if (edge) return encodeDeviceOptionId(edge, device);
-    const onlyEdge = deviceIndex.edgeByUnambiguousId.get(device);
-    return onlyEdge ? encodeDeviceOptionId(onlyEdge, device) : device;
-  }, [device, edge, deviceIndex]);
-  const profileLabelById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of profilesQuery.data ?? []) {
-      if (p.id) map.set(p.id, escapeControl(p.name || p.id));
-    }
-    return map;
-  }, [profilesQuery.data]);
-  const lookupLabelById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of lookupsQuery.data ?? []) {
-      if (p.id) map.set(p.id, escapeControl(p.name || p.id));
-    }
-    return map;
-  }, [lookupsQuery.data]);
-  const bundleLabelById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const b of bundlesQuery.data ?? []) {
-      if (b.id) map.set(b.id, escapeControl(b.name || b.id));
-    }
-    return map;
-  }, [bundlesQuery.data]);
-  const deviceByMacEdge = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const d of devicesQuery.data ?? []) {
-      if (d.name) map.set(`${d.edge}\0${d.mac}`, escapeControl(d.name));
-    }
-    return map;
-  }, [devicesQuery.data]);
+  const profileLabelById = useMemo(() => namedLabelMap(profilesQuery.data), [profilesQuery.data]);
+  const lookupLabelById = useMemo(() => namedLabelMap(lookupsQuery.data), [lookupsQuery.data]);
+  const bundleLabelById = useMemo(() => namedLabelMap(bundlesQuery.data), [bundlesQuery.data]);
+  const deviceByMacEdge = useMemo(() => buildDeviceByMacEdge(devicesQuery.data), [devicesQuery.data]);
 
   const filterGroups = useMemo(
     () =>
@@ -1413,40 +2083,23 @@ export function LiveQueriesPage({
     ],
   );
 
-  const popoverSelected: Selections = useMemo(
-    () => ({
-      ...(activeDeviceKey ? { device: [activeDeviceKey] } : {}),
-      ...(profile ? { profile: [profile] } : {}),
-      ...(lookupProvider ? { lookup: [lookupProvider] } : {}),
-      ...(wouldBlock ? { trial: [wouldBlock] } : {}),
-    }),
+  const popoverSelected = useMemo(
+    () => buildPopoverSelected(activeDeviceKey, profile, lookupProvider, wouldBlock),
     [activeDeviceKey, profile, lookupProvider, wouldBlock],
   );
 
   function handlePopoverFilterChange(kind: FilterKind, id: string) {
-    if (kind === "device") {
-      if (!id || id === activeDeviceKey) {
-        updateFilters({ device: undefined });
-        return;
-      }
-      const decoded = decodeDeviceOptionId(id);
-      const isAmbiguous = deviceIndex.ambiguousIds.has(decoded.id);
-      const nextEdgePatch: Partial<LiveFilters> =
-        decoded.edge && (isAmbiguous || (edge && edge !== decoded.edge))
-          ? { edge: decoded.edge }
-          : {};
-      updateFilters({
-        device: decoded.id,
-        exclude_device: undefined,
-        ...nextEdgePatch,
-      });
-    } else if (kind === "profile") {
-      updateFilters({ profile: !id || id === profile ? undefined : id });
-    } else if (kind === "lookup") {
-      updateFilters({ lookup_provider: !id || id === lookupProvider ? undefined : id });
-    } else if (kind === "trial") {
-      updateFilters({ would_block: !id || id === wouldBlock ? undefined : id });
-    }
+    const patch = buildPopoverFilterPatch({
+      kind,
+      id,
+      activeDeviceKey,
+      edge,
+      ambiguousIds: deviceIndex.ambiguousIds,
+      profile,
+      lookupProvider,
+      wouldBlock,
+    });
+    if (patch) updateFilters(patch);
   }
 
   function handleClearPopover() {
@@ -1489,175 +2142,42 @@ export function LiveQueriesPage({
 
   const totals = displayedTotals;
   const scopeTotal = totals?.total ?? 0;
-  const visibleTotal = useMemo(() => {
-    if (!totals) return 0;
-    if (selectedDecisions.length === 0) return totals.total;
-    return selectedDecisions.reduce((sum, id) => sum + (totals.by_decision[id] ?? 0), 0);
-  }, [totals, selectedDecisions]);
-
+  const visibleTotal = useMemo(
+    () => computeVisibleTotal(totals, selectedDecisions),
+    [totals, selectedDecisions],
+  );
   const chartPoints = useMemo(
     () => (validBounds ? buildQueryChartPoints(totals, displayedSpan, selectedDecisions) : []),
     [validBounds, totals, displayedSpan, selectedDecisions],
   );
-  const canZoom = validBounds && !usingFollowFallback && displayedSpan.to - displayedSpan.from > SHORTEST_RANGE_MS;
+  const canZoom = canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
   const covNote = coverageWarning(coverageQuery.data, from, to);
-
-  async function handleExport() {
-    if (!validBounds || !sessionKey) return;
-    exportAbortRef.current?.abort();
-    const controller = new AbortController();
-    exportAbortRef.current = controller;
-    const reqId = ++exportSeqRef.current;
-    const clickMark = session.mark();
-    const clickSessionKey = sessionKey;
-    const exportFilter = listFilter;
-
-    const isActive = () =>
-      mountedRef.current &&
-      !controller.signal.aborted &&
-      exportSeqRef.current === reqId &&
-      session.get() === "ok" &&
-      session.stillSignedIn(clickMark) &&
-      sessionKeyRef.current === clickSessionKey;
-
-    const unsubSession = session.subscribe(() => {
-      if (session.get() !== "ok" || !session.stillSignedIn(clickMark)) {
-        controller.abort();
-      }
-    });
-
-    setExportError("");
-    setExportNotice(null);
-    setExporting(true);
-    try {
-      const fetchPage = (cursor?: string) =>
-        unwrap(
-          client.GET("/api/ui/v1/logs", {
-            params: { query: { ...buildLogApiQuery(exportFilter, cursor), limit: 500 } },
-            signal: controller.signal,
-          }),
-        );
-      // Use the same click-time filter and window for both requests even as Follow advances.
-      const [exportTotals, firstPage] = await Promise.all([
-        unwrap(
-          client.GET("/api/ui/v1/logs/totals", {
-            params: { query: buildLogApiQuery(exportFilter) },
-            signal: controller.signal,
-          }),
-        ),
-        fetchPage(),
-      ]);
-      if (!isActive()) return;
-      const collected = [...firstPage.items];
-      let cursor = firstPage.next_cursor;
-      for (let page = 1; cursor && page < MAX_EXPORT_PAGES; page++) {
-        if (!isActive()) return;
-        const res = await fetchPage(cursor);
-        if (!isActive()) return;
-        collected.push(...res.items);
-        cursor = res.next_cursor;
-      }
-      if (!isActive()) return;
-      const truncated = Boolean(cursor);
-      const payload = {
-        exported_at: new Date().toISOString(),
-        filter: exportFilter,
-        totals: exportTotals,
-        truncated,
-        ...(cursor ? { next_cursor: cursor } : {}),
-        items: collected,
-      };
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-      if (!isActive()) return;
-      saveBlob(blob, "picket-queries.json");
-      if (cursor) {
-        setExportNotice({ exportedCount: collected.length, nextCursor: cursor });
-      } else {
-        setExportNotice(null);
-        notify(`Exported ${fmt(collected.length)} ${collected.length === 1 ? "query" : "queries"}`);
-      }
-    } catch (e) {
-      const stillCurrent = isActive();
-      controller.abort();
-      if (!stillCurrent) return;
-      setExportError(errorMessage(e));
-    } finally {
-      unsubSession();
-      if (exportAbortRef.current === controller) {
-        exportAbortRef.current = null;
-      }
-      if (mountedRef.current && exportSeqRef.current === reqId) {
-        setExporting(false);
-      }
-    }
-  }
 
   return (
     <>
-      <div className="toolbar">
-        <ChartFilters
-          className="decisions"
-          label="Filter by decision"
-          items={DECISION_ITEMS}
-          selected={selectedDecisions}
-          onChange={(next) => updateFilters({ decision: serializeDecisionList(next) }, { replace: false })}
-          summary={<ChartTotal total={scopeTotal} visible={visibleTotal} />}
-        >
-          {(id) => {
-            const count = fmt(totals?.by_decision[id] ?? 0);
-            const label = (names[id] ?? id).toLowerCase();
-            return (
-              <>
-                <i className="chart-key" />
-                {count} {label}
-              </>
-            );
-          }}
-        </ChartFilters>
-        <div className="tools">
-          {(chartPoints.length > 0 && (visibleTotal > 0 || zoomed)) || zoomed ? (
-            <div className="zoom-actions">
-              <small>{canZoom ? "Drag to zoom" : "1 min minimum"}</small>
-              {zoomed && (
-                <button type="button" className="text-link" onClick={() => handleZoom()}>
-                  Reset zoom
-                </button>
-              )}
-            </div>
-          ) : null}
-          <Pop label="Filter" active={allChips.length > 0} trigger={<Funnel size={16} />} buttonClass="tool">
-            {popoverScopeChips.length > 0 && <div className="filter-chips">{renderChips(popoverScopeChips)}</div>}
-            <FilterPanel
-              groups={filterGroups}
-              selected={popoverSelected}
-              onChange={handlePopoverFilterChange}
-              clear={handleClearPopover}
-              search={
-                <ListSearch
-                  className="table-search"
-                  label="Filter by domain"
-                  placeholder="Filter by domain (e.g. ads.example)"
-                  value={qname}
-                  onChange={(e) => {
-                    const clean = e.target.value.trim() ? unfangDomain(e.target.value) : undefined;
-                    updateFilters({ qname: clean, match: undefined }, { clearSearch: true, replace: true });
-                  }}
-                />
-              }
-            />
-          </Pop>
-          <button
-            type="button"
-            className="tool"
-            title="Export matching queries"
-            aria-label="Export matching queries"
-            disabled={exporting || !validBounds}
-            onClick={() => void handleExport()}
-          >
-            <Download size={16} />
-          </button>
-        </div>
-      </div>
+      <QueriesToolbar
+        selectedDecisions={selectedDecisions}
+        totals={totals}
+        scopeTotal={scopeTotal}
+        visibleTotal={visibleTotal}
+        showZoomActions={showQueryZoomActions(chartPoints.length, visibleTotal, zoomed)}
+        canZoom={canZoom}
+        zoomed={zoomed}
+        onResetZoom={() => handleZoom()}
+        onChangeDecisions={(next) => updateFilters({ decision: serializeDecisionList(next) }, { replace: false })}
+        allChipsCount={allChips.length}
+        popoverScopeChips={popoverScopeChips}
+        filterGroups={filterGroups}
+        popoverSelected={popoverSelected}
+        onPopoverChange={handlePopoverFilterChange}
+        onClearPopover={handleClearPopover}
+        qname={qname}
+        onQnameChange={(value) => {
+          updateFilters({ qname: trimUnfang(value), match: undefined }, { clearSearch: true, replace: true });
+        }}
+        exportDisabled={exporting || !validBounds}
+        onExport={startExport}
+      />
 
       <div className="filter-chips">{renderChips(allChips)}</div>
 
@@ -1667,46 +2187,32 @@ export function LiveQueriesPage({
         totalsError={totalsQuery.error}
         onRetryTotals={() => void totalsQuery.refetch()}
         covNote={covNote}
-        exportError={sessionKey ? exportError : ""}
-        exportNotice={sessionKey ? exportNotice : null}
-        onDismissExportNotice={() => setExportNotice(null)}
+        exportError={exportError}
+        exportNotice={exportNotice}
+        onDismissExportNotice={dismissExportNotice}
         staleFollow={staleFollowNotice}
       />
 
-      {logsQuery.error && !usingFollowFallback && (
-        <div className="log-gap" role="alert">
-          <Note
-            severity="critical"
-            title={logsQuery.isFetchNextPageError ? "Could not load more queries" : "Could not load queries"}
-          >
-            <p>{errorMessage(logsQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button
-                type="button"
-                className="action secondary"
-                disabled={logsQuery.isFetching}
-                onClick={() => {
-                  if (logsQuery.isFetchNextPageError) {
-                    if (following) onPauseFollow();
-                    void logsQuery.fetchNextPage();
-                  } else {
-                    void logsQuery.refetch();
-                  }
-                }}
-              >
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
+      <QueriesLogsErrorBanner
+        error={logsQuery.error}
+        usingFollowFallback={usingFollowFallback}
+        isFetchNextPageError={logsQuery.isFetchNextPageError}
+        isFetching={logsQuery.isFetching}
+        onRetry={() =>
+          retryQueryLogs(
+            logsQuery.isFetchNextPageError,
+            following,
+            onPauseFollow,
+            () => void logsQuery.fetchNextPage(),
+            () => void logsQuery.refetch(),
+          )
+        }
+      />
 
       <div
         className="grid-scroll"
         ref={scrollFrame}
-        onScroll={(e) => {
-          if (following && e.currentTarget.scrollTop > 0) onPauseFollow();
-        }}
+        onScroll={(e) => pauseFollowOnScroll(following, e.currentTarget.scrollTop, onPauseFollow)}
       >
         <QueriesVolumeChart
           points={chartPoints}
@@ -1720,73 +2226,27 @@ export function LiveQueriesPage({
           onZoom={(span) => handleZoom(span)}
         />
 
-        <table aria-label="Queries" className="grid queries">
-          <thead>
-            <tr>
-              <th>Domain</th>
-              <th className="col-status">Decision</th>
-              <th className="col-secondary">Client</th>
-              <th className="col-secondary">Gateway</th>
-              <th className="col-time">Time</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => {
-              const clientLabel =
-                (r.device ? deviceByMacEdge.get(`${r.edge}\0${r.device}`) : undefined) ??
-                escapeControl(r.device || r.source_addr);
-              return (
-                <tr
-                  key={r.id}
-                  aria-selected={selectedId === r.id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(r.id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(r.id)}>
-                      <Globe size={16} />
-                      <span>{displayText(r.qname, flagged)}</span>
-                      <small>{escapeControl(r.qtype)}</small>
-                    </a>
-                  </td>
-                  <td>
-                    <State tone={decisionTone(r.decision)}>{names[r.decision] ?? escapeControl(r.decision)}</State>
-                  </td>
-                  <td className="col-secondary">{clientLabel}</td>
-                  <td className="col-secondary">{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>
-                  <td>{relativeTime(r.ts, undefined, { inline: true })}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {!logsQuery.isPending && !logsQuery.error && validBounds && rows.length === 0 && (
-          <p className="log-empty">No matching queries in this interval.</p>
-        )}
-        {logsQuery.isPending && validBounds && <p className="log-empty">Loading queries…</p>}
+        <QueriesResultsTable
+          rows={rows}
+          selectedId={selectedId}
+          flagged={flagged}
+          deviceByMacEdge={deviceByMacEdge}
+          edgeMap={edgeMap}
+          rowLink={rowLink}
+          selectRow={selectRow}
+          isPending={logsQuery.isPending}
+          hasError={Boolean(logsQuery.error)}
+          validBounds={validBounds}
+        />
       </div>
 
-      <footer className="live-pager">
-        <output>
-          Showing {fmt(rows.length)} {usingFollowFallback ? "stale " : ""}
-          {rows.length === 1 ? "query" : "queries"}
-          {!usingFollowFallback && logsQuery.hasNextPage ? " (more available)" : ""}
-        </output>
-        {!usingFollowFallback && logsQuery.hasNextPage && (
-          <button
-            type="button"
-            className="action secondary"
-            disabled={logsQuery.isFetching}
-            onClick={() => {
-              if (following) onPauseFollow();
-              void logsQuery.fetchNextPage();
-            }}
-          >
-            {logsQuery.isFetching ? "Loading…" : "Load more"}
-          </button>
-        )}
-      </footer>
+      <QueriesPagerFooter
+        rowCount={rows.length}
+        usingFollowFallback={usingFollowFallback}
+        hasNextPage={logsQuery.hasNextPage}
+        isFetching={logsQuery.isFetching}
+        onLoadMore={() => loadMoreQueryLogs(following, onPauseFollow, () => void logsQuery.fetchNextPage())}
+      />
     </>
   );
 }

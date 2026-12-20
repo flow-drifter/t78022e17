@@ -988,7 +988,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     fireEvent.click(screen.getByRole("button", { name: /Search/i }));
     const searchInput = await screen.findByLabelText("Search everywhere");
     fireEvent.change(searchInput, { target: { value: "Grace after DNS expiry" } });
-    fireEvent.click(await screen.findByRole("link", { name: /Grace after DNS expiry/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /^Grace after DNS expiry/i }));
     await waitFor(() => {
       expect(screen.getByLabelText("Grace after DNS expiry (seconds)")).toHaveFocus();
     });
