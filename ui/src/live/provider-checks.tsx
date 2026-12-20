@@ -228,9 +228,11 @@ export function ProviderCheckHistorySection({
       )}
       {latest && (
         <div className="check-history">
-          <div aria-label="Latest check">
-            <CheckRowContent check={latest} />
-          </div>
+          <ol aria-label="Latest check">
+            <li>
+              <CheckRowContent check={latest} />
+            </li>
+          </ol>
           <PreviousChecksHistory
             key={latest.id}
             providerId={providerId}
