@@ -313,10 +313,11 @@ assemble() {
 }
 
 package_browser_extension() { # version
+	pbe_version=$1
 	(
 		cd "$root/browser-extension" &&
 			npm ci --ignore-scripts --no-audit --no-fund &&
-			PICKET_VERSION="$1" npm run package
+			PICKET_VERSION="$pbe_version" npm run package
 	)
 }
 
@@ -827,7 +828,10 @@ has_entry() { # listing, mode, path
 # archives (matching build outputs and docs/decisions/0012-unsigned-firefox-extension.md) under
 # /usr/share/picket-core/browser-extension/ as 0644 root:root, with no .sha256 sidecars or extras.
 verify_deb_browser_extensions() { # deb, version, ext_dir
-	python3 -I - "$1" "$2" "$3" <<'EOF'
+	vdb_deb=$1
+	vdb_version=$2
+	vdb_ext_dir=$3
+	python3 -I - "$vdb_deb" "$vdb_version" "$vdb_ext_dir" <<'EOF'
 import hashlib
 import json
 import pathlib
@@ -971,7 +975,10 @@ EOF
 }
 
 verify_installed_browser_extension_files() { # dir, version, ext_dir
-	verify_installed_browser_extension_files_py | python3 -I - "$1" "$2" "$3"
+	vib_dir=$1
+	vib_version=$2
+	vib_ext_dir=$3
+	verify_installed_browser_extension_files_py | python3 -I - "$vib_dir" "$vib_version" "$vib_ext_dir"
 }
 
 verify_served_browser_extensions_py() {
@@ -1088,10 +1095,15 @@ EOF
 }
 
 verify_served_browser_extensions() { # admin_base, downloads_base, cookies, ext_dir, version [, curl_cmd]
+	vbe_admin=$1
+	vbe_downloads=$2
+	vbe_cookies=$3
+	vbe_ext_dir=$4
+	vbe_version=$5
 	vbe_curl=${6:-$root/scripts/core-curl.sh}
 	core_tls || return 1
 	verify_served_browser_extensions_py |
-		PICKET_CORE_TLS="$work/core-tls" python3 -I - "$vbe_curl" "$1" "$2" "$3" "$4" "$5"
+		PICKET_CORE_TLS="$work/core-tls" python3 -I - "$vbe_curl" "$vbe_admin" "$vbe_downloads" "$vbe_cookies" "$vbe_ext_dir" "$vbe_version"
 }
 
 contents() {
@@ -2857,8 +2869,10 @@ wait_container_core() { # container_name, url, seconds
 }
 
 verify_container_browser_extension_files() { # image, version
+	vcbe_image=$1
+	vcbe_version=$2
 	# shellcheck disable=SC2016 # expanded inside the container shell
-	docker run --rm --entrypoint /bin/sh "$1" -c '
+	docker run --rm --entrypoint /bin/sh "$vcbe_image" -c '
 		set -eu
 		v=$1
 		d=/usr/share/picket-core/browser-extension
@@ -2870,7 +2884,7 @@ verify_container_browser_extension_files() { # image, version
 			[ -f "$d/$f" ] && [ ! -L "$d/$f" ]
 			[ "$(stat -c "%a %u:%g" "$d/$f")" = "644 0:0" ]
 		done
-	' sh "$2"
+	' sh "$vcbe_version"
 }
 
 # shellcheck disable=SC2329 # run by the EXIT trap
