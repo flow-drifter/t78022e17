@@ -42,7 +42,10 @@ export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
     enabled: Boolean(bundle && feed),
   });
   const items = query.data?.pages.flatMap((p) => p.items) ?? [];
-  const total = query.data?.pages[0]?.total;
+  // No build of the bundle as defined now has completed (a bundle id reused, or only failed builds
+  // since it was created): an empty list is not a clean scan.
+  const unscanned = query.data?.pages[0]?.scanned === false;
+  const total = unscanned ? undefined : query.data?.pages[0]?.total;
   let body: ReactNode = null;
   if (items.length > 0) {
     body = (
@@ -64,6 +67,13 @@ export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
     );
   } else if (query.isPending) {
     body = <p>Loading…</p>;
+  } else if (unscanned) {
+    body = (
+      <p>
+        No build of bundle <strong>{escapeControl(bundle)}</strong> has completed since it was created, so its current
+        cancelling rules are not known yet.
+      </p>
+    );
   } else if (!query.error) {
     body = <p>No cancelling rules are left.</p>;
   }

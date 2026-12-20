@@ -633,6 +633,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
           ],
           total: 2,
           next_cursor: null,
+          scanned: true,
         },
       },
       {

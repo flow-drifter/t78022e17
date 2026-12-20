@@ -229,6 +229,10 @@ pub struct PublicSuffixes {
     pub items: Vec<PublicSuffixView>,
     /// Pass as `cursor` for the next page; null on the last page.
     pub next_cursor: Option<String>,
+    /// False when no build of the bundle as defined now has completed (none yet, or only
+    /// failed ones since it was created): the list is empty because nothing scanned it, not
+    /// because a scan found nothing.
+    pub scanned: bool,
 }
 
 /// `?feed=…&cursor=…&limit=…`
@@ -274,6 +278,10 @@ pub struct Cancellations {
     pub items: Vec<CancellerView>,
     /// Pass as `cursor` for the next page; null on the last page.
     pub next_cursor: Option<String>,
+    /// False when no build of the bundle as defined now has completed (none yet, or only
+    /// failed ones since it was created): the list is empty because nothing scanned it, not
+    /// because a scan found nothing.
+    pub scanned: bool,
 }
 
 /// `?name=…&qtype=…&source_addr=…&client=…&tags=…`
@@ -699,6 +707,12 @@ fn psl_rules(
     Ok((rules, cursor))
 }
 
+/// Whether a build of the bundle defined as `bundle` now has completed: its guardrail scan ran
+/// (a successful build writes its findings with its build row).
+fn scanned(c: &rusqlite::Connection, bundle: &str) -> rusqlite::Result<bool> {
+    Ok(super::store::live_build_row(c, bundle)?.is_some_and(|r| r.built_at.is_some()))
+}
+
 async fn public_suffixes(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
@@ -725,8 +739,9 @@ async fn public_suffixes(
     });
     let feed = q.feed.clone();
     let entries = s.entries.clone();
-    let (total, more, items) =
+    let (total, more, items, scanned) =
         s.db.read(move |c| {
+            let scanned = scanned(c, &id)?;
             let total: i64 = c.query_row(
                 "SELECT count(*) FROM (SELECT DISTINCT feed_id, suffix FROM bundle_psl_hits
                    WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)
@@ -766,7 +781,7 @@ async fn public_suffixes(
                     rules_cursor,
                 });
             }
-            Ok::<_, anyhow::Error>((total, more, items))
+            Ok::<_, anyhow::Error>((total, more, items, scanned))
         })
         .await?;
     let next_cursor = more
@@ -780,6 +795,7 @@ async fn public_suffixes(
         total: u64::try_from(total).unwrap_or(0),
         items,
         next_cursor,
+        scanned,
     }))
 }
 
@@ -841,9 +857,10 @@ async fn cancellations(
     };
     let feed = q.feed.clone();
     let entries = s.entries.clone();
-    let (total, items, next_cursor) = s
+    let (total, items, next_cursor, scanned) = s
         .db
         .read(move |c| {
+            let scanned = scanned(c, &id)?;
             let total: i64 = c.query_row(
                 "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)",
                 rusqlite::params![id, feed],
@@ -887,13 +904,14 @@ async fn cancellations(
                     sample: serde_json::from_str(&sample).unwrap_or_default(),
                 });
             }
-            Ok::<_, anyhow::Error>((total, items, next_cursor))
+            Ok::<_, anyhow::Error>((total, items, next_cursor, scanned))
         })
         .await?;
     Ok(Json(Cancellations {
         total: u64::try_from(total).unwrap_or(0),
         items,
         next_cursor,
+        scanned,
     }))
 }
 

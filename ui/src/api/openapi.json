@@ -2977,6 +2977,10 @@
               "null"
             ]
           },
+          "scanned": {
+            "description": "False when no build of the bundle as defined now has completed (none yet, or only\nfailed ones since it was created): the list is empty because nothing scanned it, not\nbecause a scan found nothing.",
+            "type": "boolean"
+          },
           "total": {
             "description": "Cancelling rules in all, over every page.",
             "format": "uint64",
@@ -2986,7 +2990,8 @@
         },
         "required": [
           "total",
-          "items"
+          "items",
+          "scanned"
         ],
         "type": "object"
       },
@@ -18000,6 +18005,10 @@
               "null"
             ]
           },
+          "scanned": {
+            "description": "False when no build of the bundle as defined now has completed (none yet, or only\nfailed ones since it was created): the list is empty because nothing scanned it, not\nbecause a scan found nothing.",
+            "type": "boolean"
+          },
           "total": {
             "description": "Distinct (feed, suffix) pairs in all, over every page.",
             "format": "uint64",
@@ -18009,7 +18018,8 @@
         },
         "required": [
           "total",
-          "items"
+          "items",
+          "scanned"
         ],
         "type": "object"
       },

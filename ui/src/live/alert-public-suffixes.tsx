@@ -324,7 +324,10 @@ export function PublicSuffixGuardrail({
   });
 
   const items = suffixesQuery.data?.pages.flatMap((p) => p.items) ?? [];
-  const liveTotal = suffixesQuery.data?.pages[0]?.total;
+  // No build of the bundle as defined now has completed (a bundle id reused, or only failed builds
+  // since it was created): an empty list is not a clean scan.
+  const unscanned = suffixesQuery.data?.pages[0]?.scanned === false;
+  const liveTotal = unscanned ? undefined : suffixesQuery.data?.pages[0]?.total;
   const notFound = suffixesQuery.error instanceof ApiError && suffixesQuery.error.status === 404;
   const recordedFacts = buildRecordedFacts(bundleLabel, feedLabel, section, recordedSuffixes, recordedRules, addedCount);
 
@@ -344,6 +347,13 @@ export function PublicSuffixGuardrail({
     );
   } else if (suffixesQuery.isPending) {
     liveBody = <p>Loading current public suffixes…</p>;
+  } else if (unscanned) {
+    liveBody = (
+      <p>
+        No build of bundle <strong>{bundleLabel}</strong> has completed since it was created, so its current public
+        suffixes are not known yet. The recorded alert snapshot above is preserved.
+      </p>
+    );
   } else if (!suffixesQuery.error) {
     liveBody = <p>No public suffixes in this group are currently blocked by this feed in this bundle.</p>;
   }

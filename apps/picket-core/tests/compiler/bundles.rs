@@ -3255,6 +3255,180 @@ async fn reused_bundle_id_clears_guardrail_rows_and_survives_late_retirement() {
     assert_eq!((row.incarnation, row.status.as_str()), (inc3, "ok"));
 }
 
+/// A bundle id reused before the deleted incarnation retires, whose replacement's first build
+/// fails: the old public-suffix (ICANN and private) and cancellation warnings resolve, keeping
+/// their recorded details, and can't be reopened; the lists say no build of the bundle as defined
+/// now has scanned it instead of reading as a clean scan. A late retirement of the old
+/// incarnation leaves the replacement alone, its first good build raises its own warnings, and a
+/// failed rebuild keeps that build's results.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_first_build_after_id_reuse_is_not_a_clean_guardrail_scan() {
+    use picket_core::compiler::{BuildCx, BuildEvent, Request, store as cstore};
+    use picket_core::config::model::EntityKind;
+    use picket_core::config::store::{self as cfg_store, Actor, Op, SaveOpts};
+    use picket_core::scheduler::Priority;
+
+    let c = core().await;
+    for f in ["pa", "ca", "cb"] {
+        manual_feed(&c, f, json!({})).await;
+    }
+    save(&c, "pa", "||co.uk^\n||duckdns.org^\n").await;
+    save(&c, "ca", "||ads.example^\n").await;
+    save(&c, "cb", "@@||ads.example^\n").await;
+    let body = json!({
+        "id": "re2",
+        "name": "re2",
+        "feeds": [{"feed": "pa"}, {"feed": "ca"}, {"feed": "cb"}],
+    });
+    put_entity(&c, "bundles", "re2", body.clone()).await;
+    build(&c, "re2").await.unwrap();
+
+    let icann_key = psl_key("re2", "pa");
+    let private_key = psl_private_key("re2", "pa");
+    let cancel = cancel_key("re2", "cb");
+    // (scanned, total) of each list.
+    async fn read_lists(c: &Core) -> Vec<(Value, Value)> {
+        let mut out = Vec::new();
+        for path in [
+            "/bundles/re2/public-suffixes?section=icann",
+            "/bundles/re2/public-suffixes?section=private",
+            "/bundles/re2/cancellations",
+        ] {
+            let (st, v) = get(c, path).await;
+            assert_eq!(st, StatusCode::OK, "{path}: {v}");
+            out.push((v["scanned"].clone(), v["total"].clone()));
+        }
+        out
+    }
+    // Each alert resolved, not by hand, with the details it recorded, and can't be reopened.
+    async fn check_old_resolved(c: &Core, keys: &[&String], recorded: &[Value]) {
+        for (k, details) in keys.iter().zip(recorded) {
+            let a = alert_of(c, k).await;
+            assert!(!is_open(&a) && !a.resolved_by_hand, "{k}: {a:?}");
+            assert_eq!(&a.details, details, "{k} keeps what it recorded");
+            assert_eq!(reopen_alert(c, a.id).await, StatusCode::CONFLICT, "{k}");
+        }
+    }
+    let scanned = vec![(json!(true), json!(1)); 3];
+    assert_eq!(read_lists(&c).await, scanned);
+    // The ICANN warning stays open; the private and cancellation ones are resolved by hand.
+    for k in [&icann_key, &private_key, &cancel] {
+        assert!(is_open(&alert_of(&c, k).await), "{k}");
+    }
+    resolve_by_hand(&c, &private_key).await;
+    resolve_by_hand(&c, &cancel).await;
+    let recorded: Vec<Value> = {
+        let mut v = Vec::new();
+        for k in [&icann_key, &private_key, &cancel] {
+            v.push(alert_of(&c, k).await.details);
+        }
+        v
+    };
+    let inc1 = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(cstore::incarnation(db, "re2")?.unwrap()))
+        .await
+        .unwrap();
+
+    // Delete and create `re2` again in one change, before the old incarnation retires; the
+    // replacement's first build fails before it scans anything.
+    let mut events = c.state.compiler.events();
+    c.state.compiler.fail_next_build("re2", "first failure");
+    let modules = c.state.config.modules.clone();
+    let clock = c.state.clock.clone();
+    let inc2 = c
+        .state
+        .config
+        .change(move |tx| {
+            let now = clock.now();
+            for op in [Op::Delete("re2".into()), Op::Create(body)] {
+                cfg_store::apply_selected(
+                    tx,
+                    now,
+                    EntityKind::Bundle,
+                    op,
+                    &Actor::cli(),
+                    SaveOpts::default(),
+                    &modules,
+                )?;
+            }
+            Ok(cstore::incarnation(tx, "re2")?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_ne!(inc1, inc2);
+    assert!(matches!(
+        common::wait::next_build(&c, &mut events, "re2").await,
+        BuildEvent::Failed { .. }
+    ));
+    let unscanned = vec![(json!(false), json!(0)); 3];
+    assert_eq!(read_lists(&c).await, unscanned);
+    let old_keys = [&icann_key, &private_key, &cancel];
+    check_old_resolved(&c, &old_keys, &recorded).await;
+
+    // A late retirement of the old incarnation leaves the replacement and its failure alone.
+    let cx = BuildCx::of(&c.state);
+    picket_core::compiler::retire(&cx, "re2", Some(inc1))
+        .await
+        .unwrap();
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(ev, BuildEvent::Retired { ref bundle } if bundle == "re2"),
+            "a late retire of the old incarnation must not retire the replacement: {ev:?}"
+        );
+    }
+    let row = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(cstore::build_row(db, "re2")?))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.incarnation, row.status.as_str()), (inc2, "failed"));
+    assert!(is_open(&alert_of(&c, "bundle_build_failed:re2").await));
+    assert_eq!(read_lists(&c).await, unscanned);
+    check_old_resolved(&c, &old_keys, &recorded).await;
+
+    // The replacement's first good build scans it and raises its own warnings.
+    let request = |c: &Core| {
+        c.state.compiler.request(
+            &BuildCx::of(&c.state),
+            "re2",
+            Request {
+                reasons: ["test".to_string()].into(),
+                ..Request::default()
+            },
+            Priority::P0,
+        );
+    };
+    request(&c);
+    assert!(matches!(
+        common::wait::next_build(&c, &mut events, "re2").await,
+        BuildEvent::Built { .. }
+    ));
+    assert_eq!(read_lists(&c).await, scanned);
+    for k in [&icann_key, &private_key, &cancel] {
+        let a = alert_of(&c, k).await;
+        assert!(is_open(&a) && !a.resolved_by_hand, "{k}: {a:?}");
+    }
+    resolve_by_hand(&c, &private_key).await;
+
+    // A failed rebuild keeps the scan of the same incarnation and its warnings.
+    c.state.compiler.fail_next_build("re2", "second failure");
+    request(&c);
+    assert!(matches!(
+        common::wait::next_build(&c, &mut events, "re2").await,
+        BuildEvent::Failed { .. }
+    ));
+    assert_eq!(read_lists(&c).await, scanned);
+    assert!(is_open(&alert_of(&c, &icann_key).await));
+    assert!(is_open(&alert_of(&c, &cancel).await));
+    let a = alert_of(&c, &private_key).await;
+    assert!(!is_open(&a) && a.resolved_by_hand, "{a:?}");
+    assert_eq!(reopen_alert(&c, a.id).await, StatusCode::OK);
+}
+
 /// Stops `c` and starts a core on a copy of its data directory.
 async fn restarted(c: Core) -> Core {
     c.stop.cancel();
