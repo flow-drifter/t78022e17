@@ -5386,14 +5386,21 @@ fn set_helper_redirect(h: &crate::helperkit::Helper, iface: &str, port: u16) {
     );
 }
 
+/// The port is unbound during startup and restarts. Stay below the ephemeral range so
+/// an outgoing socket cannot take it in the meantime. Vary the search across parallel tests.
 fn free_dualstack_port_excluding(exclude: &[u16]) -> u16 {
-    loop {
-        let udp = std::net::UdpSocket::bind("[::]:0").unwrap();
-        let at = udp.local_addr().unwrap();
-        if !exclude.contains(&at.port()) && std::net::TcpListener::bind(at).is_ok() {
-            return at.port();
+    use std::net::{Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+
+    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
+    let low: u16 = range.split_whitespace().next().unwrap().parse().unwrap();
+    let start = rand::random_range(1024..low);
+    for port in (start..low).chain(1024..start) {
+        let at = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
+        if !exclude.contains(&port) && UdpSocket::bind(at).is_ok() && TcpListener::bind(at).is_ok() {
+            return port;
         }
     }
+    panic!("no free dual-stack DNS port below the ephemeral range");
 }
 
 fn free_dualstack_port() -> u16 {
@@ -6069,7 +6076,6 @@ async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_
     let make_tuning = |max_conns: usize| {
         let mut t = tuning(&d);
         t.firewall.socket = h.path.clone();
-        t.session.heartbeat = Duration::from_secs(60);
         t.dns.watchdog_every = Duration::from_secs(60);
         t.dns.listener_limits.max_connections = max_conns;
         t
@@ -6094,7 +6100,11 @@ async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_
                     .flat_map(|hb| hb.unifi_networks.iter().flat_map(|n| &n.families))
                     .any(|f| f.target == Some(target(port_a)))
             }))
-        .await
+        .await,
+        "initial DNS target not reported: live={}, bound={}, proven={}",
+        crate::support::live(&r1.edge, &id_a),
+        r1.edge.dns.listeners.all_bound(),
+        r1.edge.dns.listeners.proven_targets().contains(&target(port_a))
     );
     let iface = core
         .with(|s| {
