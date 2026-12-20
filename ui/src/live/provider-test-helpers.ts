@@ -49,6 +49,7 @@ export function makeProviderStatus(
     k_choice: null,
     sqs: null,
     nudged_at: null,
+    source_version: "1",
     ...overrides,
   };
 }

@@ -5,7 +5,7 @@ import type {
   ReviewAction,
   ReviewResult,
 } from "@/api/types";
-import { errorMessage } from "@/api/errors";
+import { ApiError, errorMessage } from "@/api/errors";
 import { useReviewProviderDiscoveries } from "@/api/queries/lists";
 import { escapeControl } from "@/lib/text";
 import { Choice, Note, Section, State } from "../../console/primitives";
@@ -77,6 +77,8 @@ export function ProviderDiscoveryReviewSection({
   bundles,
   go,
   writesBlocked,
+  sourceVersion,
+  onSourceConflict,
   state,
   onStateChange,
 }: Readonly<{
@@ -89,6 +91,8 @@ export function ProviderDiscoveryReviewSection({
   bundles: readonly BundleDef[];
   go: Go;
   writesBlocked: boolean;
+  sourceVersion?: string | null;
+  onSourceConflict?: () => void;
   state: DiscoveryReviewState;
   onStateChange: (updater: (prev: DiscoveryReviewState) => DiscoveryReviewState) => void;
 }>) {
@@ -154,7 +158,11 @@ export function ProviderDiscoveryReviewSection({
     try {
       const result = await reviewMutation.mutateAsync({
         id: providerId,
-        body: { feeds: targetIds, action: actionPayload },
+        body: {
+          feeds: targetIds,
+          action: actionPayload,
+          ...(sourceVersion ? { source_version: sourceVersion } : {}),
+        },
       });
       const failed = result.results.filter((r) => !r.ok);
       const succeeded = result.results.length - failed.length;
@@ -177,6 +185,10 @@ export function ProviderDiscoveryReviewSection({
         notify(reviewSuccessNotice(state.action, succeeded || targetIds.length, validBundleName));
       }
     } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === "source_changed" && onSourceConflict) {
+        onSourceConflict();
+        return;
+      }
       onStateChange((prev) => ({ ...prev, error: mapWriteError(e).message }));
     }
   }

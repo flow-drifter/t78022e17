@@ -388,6 +388,14 @@
           },
           "file": {
             "type": "string"
+          },
+          "source_version": {
+            "default": null,
+            "description": "Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)\nif the provider's source changed since that read.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -1384,6 +1392,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "source_version": {
+            "default": null,
+            "description": "Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)\nif the provider's source changed since that read.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "unignore": {
             "default": [],
@@ -10619,11 +10635,16 @@
               "$ref": "#/components/schemas/FilePrefix"
             },
             "type": "array"
+          },
+          "source_version": {
+            "description": "Opaque token identifying the provider's source generation when this listing was read.\nPass as `source_version` to `/files/apply`, `/files/probe`, `/files`, or `/discoveries/review`.",
+            "type": "string"
           }
         },
         "required": [
           "prefixes",
-          "items"
+          "items",
+          "source_version"
         ],
         "type": "object"
       },
@@ -16910,6 +16931,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "source_version": {
+            "default": null,
+            "description": "Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)\nif the provider's source changed since that read.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -17577,6 +17606,10 @@
             "$ref": "#/components/schemas/SkippedCounts",
             "description": "Its selected files without a feed, by reason (A-41), from the provider's own state, not\nfrom alerts: `GET feed-providers/{id}/skipped` lists them."
           },
+          "source_version": {
+            "description": "Opaque token identifying the provider's current source generation (module, config, route).",
+            "type": "string"
+          },
           "sqs": {
             "anyOf": [
               {
@@ -17606,7 +17639,8 @@
           "lists_files",
           "listing_incomplete",
           "skipped",
-          "pending_review"
+          "pending_review",
+          "source_version"
         ],
         "type": "object"
       },
@@ -19564,6 +19598,14 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "source_version": {
+            "default": null,
+            "description": "Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)\nif the provider's source changed since that read.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -31629,7 +31671,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and review again. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -31705,7 +31754,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -31781,7 +31837,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -31857,7 +31920,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and probe again. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"

@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it } from "vitest";
 import type { BundleDef, FeedDef, FeedProviderDef, ProviderFile } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import {
   chooseComboboxOption as choose,
@@ -67,6 +67,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
           prefixes: [],
           next_cursor: null,
           listing: { files: manyFiles.length, whole: true },
+          source_version: "1",
         }),
       },
       {
@@ -109,6 +110,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     await waitFor(() => {
       const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh/files/apply");
       expect(apply?.body).toEqual({
+        source_version: "1",
         add: [
           { file: "lists/custom.txt", bundles: ["block-main"] },
           { file: "lists/new.txt", format: "hosts", bundles: ["block-main"] },
@@ -184,6 +186,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
           prefixes: [],
           next_cursor: null,
           listing: { files: 4, whole: true },
+          source_version: "1",
         }),
       },
       {
@@ -232,7 +235,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         (c) =>
           c.method === "POST" &&
           c.path === "/feed-providers/ex/files/apply" &&
-          JSON.stringify(c.body) === JSON.stringify({ unignore: ["lists/*.bak"] }),
+          JSON.stringify(c.body) === JSON.stringify({ unignore: ["lists/*.bak"], source_version: "1" }),
       );
       expect(call).toBeDefined();
     });
@@ -270,7 +273,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         (c) =>
           c.method === "POST" &&
           c.path === "/feed-providers/ex/files/apply" &&
-          JSON.stringify(c.body) === JSON.stringify({ remove: ["ex-active"] }),
+          JSON.stringify(c.body) === JSON.stringify({ source_version: "1", remove: ["ex-active"] }),
       );
       expect(call).toBeDefined();
     });
@@ -286,7 +289,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         (c) =>
           c.method === "POST" &&
           c.path === "/feed-providers/ex/files/apply" &&
-          JSON.stringify(c.body) === JSON.stringify({ inclusion_pattern: "" }),
+          JSON.stringify(c.body) === JSON.stringify({ inclusion_pattern: "", source_version: "1" }),
       );
       expect(clearCall).toBeDefined();
     });
@@ -306,5 +309,415 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
     expect(screen.getByText(/lists\/\*\.txt/)).toBeVisible();
     expect(screen.getByText(/rules\/\*\.rules/)).toBeVisible();
+  });
+
+  it("resets stale file selections on source change and recovers from concurrent 409 source_changed including identical paths (#1427)", async () => {
+    let sourceVersion = "1";
+    let provider: FeedProviderDef = {
+      id: "src",
+      name: "Archive Provider",
+      module: "http",
+      enabled: true,
+      config: { url: "https://lists.example/s1.tar", archive: "tar" },
+      files: [],
+      exclude: [],
+    };
+    const listingItems = () =>
+      sourceVersion === "1"
+        ? [makeFile({ file: "only-s1.txt" }), makeFile({ file: "common.txt" })]
+        : [makeFile({ file: "only-s2.txt" }), makeFile({ file: "common.txt" })];
+
+    const api = mockApi([
+      { path: "/download-modules", body: [{ id: "http", lists_files: true, formats: ["adblock", "hosts", "plain"] }] },
+      { path: "/feed-providers", body: () => ({ items: [provider] }) },
+      { path: "/feed-provider-status", body: { items: [] } },
+      {
+        path: "/feed-providers/src/resolved",
+        body: () => ({ stored: provider, effective: provider, revision: `rev-${sourceVersion}` }),
+      },
+      {
+        path: "/feed-providers/src/status",
+        body: () =>
+          makeProviderStatus({
+            provider: "src",
+            name: "Archive Provider",
+            module: "http",
+            listing: { files: 2, whole: true },
+            source_version: sourceVersion,
+          }),
+      },
+      {
+        path: "/feed-providers/src/listing",
+        body: () => ({
+          items: listingItems(),
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 2, whole: true },
+          source_version: sourceVersion,
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/feed-providers/src",
+        body: (c: Call) => {
+          const next = c.body as FeedProviderDef;
+          provider = { ...provider, ...next };
+          sourceVersion = "2";
+          return { id: "src", entity: provider, warnings: [] };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/src/files/apply",
+        body: (c: Call) => {
+          const req = c.body as { source_version?: string; ignore?: string[] };
+          if (req.source_version !== sourceVersion) {
+            return reply(409, {
+              error: {
+                code: "source_changed",
+                message: "this feed provider's source changed since its files were read",
+              },
+            });
+          }
+          provider = { ...provider, exclude: [...(provider.exclude ?? []), ...(req.ignore ?? [])] };
+          return {
+            added: [],
+            removed: [],
+            ignored: req.ignore ?? [],
+            unignored: [],
+            bundles_updated: [],
+            outcome: { revision: 3, warnings: [], effects: [] },
+          };
+        },
+      },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/secrets", body: { items: [] } },
+      { path: "/proxies", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
+    ]);
+
+    window.history.replaceState(null, "", "/providers/src/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+
+    // 1. Select Source 1 file and choose Ignore files, then switch URL in Settings and save.
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select only-s1.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+    await choose("File action", "Ignore files");
+
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    fireEvent.change(await screen.findByLabelText("Download URL"), {
+      target: { value: "https://lists.example/s2.tar" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await screen.findByText("Provider saved");
+
+    // Returning to Files must show Source 2's refreshed listing with Source 1's selection cleared.
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    expect(await screen.findByText("only-s2.txt")).toBeVisible();
+    expect(screen.queryByRole("button", { name: /selected/ })).toBeNull();
+
+    // 2. Select identical path `common.txt` under source_version "2", then another session changes source to "3".
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select common.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+    await choose("File action", "Ignore files");
+
+    sourceVersion = "3";
+    provider = { ...provider, config: { url: "https://lists.example/s3.tar", archive: "tar" } };
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+
+    // Core rejects stale source_version with 409 source_changed; UI clears stale selection and refreshes listing.
+    expect(await screen.findByText(/provider's source changed/i)).toBeVisible();
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /selected/ })).toBeNull();
+    });
+    expect(provider.exclude).toEqual([]);
+    const firstApply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/src/files/apply");
+    expect((firstApply?.body as { source_version?: string } | undefined)?.source_version).toBe("2");
+  });
+
+  function makeHttpTarProvider(id: string, name: string, url: string): FeedProviderDef {
+    return {
+      id,
+      name,
+      module: "http",
+      enabled: true,
+      config: { url, archive: "tar" },
+      files: [],
+      exclude: [],
+    };
+  }
+
+  function makeVanishedApplyHandler(vanishedPath: string, isRemoved: () => boolean, addedFeedId: string) {
+    return (c: Call) => {
+      const req = c.body as { add?: Array<{ file: string; format?: string }> };
+      if (isRemoved() && req.add?.some((item) => item.file === vanishedPath)) {
+        const msg = `file "${vanishedPath}" is not in the provider's listing`;
+        return reply(422, {
+          error: {
+            code: "validation",
+            message: msg,
+            issues: [{ field: "add[1]", code: "unknown_file", message: msg }],
+          },
+        });
+      }
+      return {
+        added: [addedFeedId],
+        removed: [],
+        ignored: [],
+        unignored: [],
+        bundles_updated: [],
+        outcome: { revision: 2, warnings: [], effects: [] },
+      };
+    };
+  }
+
+  function baseHttpTarRoutes(provider: FeedProviderDef) {
+    return [
+      { path: "/download-modules", body: [{ id: "http", lists_files: true, formats: ["adblock", "hosts", "plain"] }] },
+      { path: "/feed-providers", body: { items: [provider] } },
+      { path: "/feed-provider-status", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ];
+  }
+
+  it("allows individually removing a vanished file without losing manual formats on surviving files while keeping filtered/paged selections (#1427)", async () => {
+    let vanishRemoved = false;
+    const provider = makeHttpTarProvider("ghost", "Ghost Provider", "https://lists.example/archive.tar");
+    const api = mockApi([
+      ...baseHttpTarRoutes(provider),
+      {
+        path: "/feed-providers/ghost/status",
+        body: makeProviderStatus({
+          provider: "ghost",
+          name: "Ghost Provider",
+          module: "http",
+          listing: { files: 2, whole: true },
+        }),
+      },
+      {
+        path: "/feed-providers/ghost/listing",
+        body: (c: Call) => {
+          const q = (c.query.get("q") ?? "").toLowerCase();
+          const all = vanishRemoved
+            ? [makeFile({ file: "dir/keep.txt" })]
+            : [makeFile({ file: "dir/keep.txt" }), makeFile({ file: "dir/vanish.txt" })];
+          return {
+            items: all.filter((f) => (q ? f.file.toLowerCase().includes(q) : true)),
+            prefixes: [],
+            next_cursor: null,
+            listing: { files: all.length, whole: true },
+            source_version: "1",
+          };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/ghost/files/apply",
+        body: makeVanishedApplyHandler("dir/vanish.txt", () => vanishRemoved, "ghost-keep"),
+      },
+    ]);
+
+    window.history.replaceState(null, "", "/providers/ghost/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+
+    // Select both files and set manual formats.
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select dir/keep.txt" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select dir/vanish.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /2 selected/ }));
+    await choose("Format for dir/keep.txt", "Adblock");
+    await choose("Format for dir/vanish.txt", "Hosts");
+
+    // Filtering out dir/keep.txt with a non-matching query must NOT mark it missing.
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search files" }), { target: { value: "vanish" } });
+    await waitFor(() => {
+      expect(screen.queryByRole("checkbox", { name: "Select dir/keep.txt" })).toBeNull();
+    });
+    expect(screen.queryByText(/no longer in this provider's listing/i)).toBeNull();
+
+    // Now dir/vanish.txt disappears from the listing and the user refreshes via search "dir/".
+    vanishRemoved = true;
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search files" }), { target: { value: "dir/" } });
+    await waitFor(() => {
+      expect(screen.queryByRole("checkbox", { name: "Select dir/vanish.txt" })).toBeNull();
+      expect(screen.getByRole("checkbox", { name: "Select dir/keep.txt" })).toBeChecked();
+    });
+
+    // Vanished file is flagged and individually removable without discarding dir/keep.txt's manual format.
+    expect(await screen.findByText("Not in listing")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Remove dir/vanish.txt from selection" }));
+
+    expect(screen.getByRole("button", { name: /1 selected/ })).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Format for dir/keep.txt" })).toHaveTextContent("Adblock");
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    await waitFor(() => {
+      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/ghost/files/apply");
+      expect(apply?.body).toEqual({
+        source_version: "1",
+        add: [{ file: "dir/keep.txt", format: "adblock" }],
+      });
+    });
+  });
+
+  it("flags an off-page vanished file on 422 unknown_file and recovers without discarding surviving page selections or manual formats (#1427)", async () => {
+    const page2Cursor = Buffer.from("kp1/keep.txt", "utf8").toString("base64url");
+    let page2Removed = false;
+    const provider = makeHttpTarProvider("paged", "Paged Provider", "https://lists.example/paged.tar");
+    const api = mockApi([
+      ...baseHttpTarRoutes(provider),
+      {
+        path: "/feed-providers/paged/status",
+        body: makeProviderStatus({
+          provider: "paged",
+          name: "Paged Provider",
+          module: "http",
+          listing: { files: 2, whole: true },
+          source_version: "1",
+        }),
+      },
+      {
+        path: "/feed-providers/paged/listing",
+        body: (c: Call) => {
+          if (c.query.get("cursor") === page2Cursor) {
+            return {
+              items: page2Removed ? [] : [makeFile({ file: "p2/vanish.txt" })],
+              prefixes: [],
+              next_cursor: null,
+              listing: { files: page2Removed ? 1 : 2, whole: true },
+              source_version: "1",
+            };
+          }
+          return {
+            items: [makeFile({ file: "p1/keep.txt" })],
+            prefixes: [],
+            next_cursor: page2Cursor,
+            listing: { files: page2Removed ? 1 : 2, whole: true },
+            source_version: "1",
+          };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/paged/files/apply",
+        body: makeVanishedApplyHandler("p2/vanish.txt", () => page2Removed, "paged-p1-keep"),
+      },
+    ]);
+
+    window.history.replaceState(null, "", "/providers/paged/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+
+    // Select p1/keep.txt on page 1, go to page 2, select p2/vanish.txt, return to page 1.
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select p1/keep.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next files page" }));
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select p2/vanish.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Previous files page" }));
+    await screen.findByRole("checkbox", { name: "Select p1/keep.txt" });
+
+    // Open batch drawer and choose manual formats; p2/vanish.txt is off-page so must NOT be falsely flagged yet.
+    fireEvent.click(screen.getByRole("button", { name: /2 selected/ }));
+    expect(screen.queryByText("Not in listing")).toBeNull();
+    await choose("Format for p1/keep.txt", "Adblock");
+    await choose("Format for p2/vanish.txt", "Hosts");
+
+    // p2/vanish.txt disappears upstream; applying from page 1 hits 422 unknown_file.
+    page2Removed = true;
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+
+    expect(await screen.findByText("Not in listing")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Apply selection" })).toBeDisabled();
+
+    // If only vanished files remain selected, Probe formats stays disabled instead of probing the whole page.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select p1/keep.txt" }));
+    expect(screen.getByRole("button", { name: "Probe formats" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select p1/keep.txt" }));
+
+    // Remove unavailable preserves p1/keep.txt and its Adblock manual format.
+    fireEvent.click(screen.getByRole("button", { name: /Remove unavailable \(1\)/ }));
+    expect(screen.getByRole("button", { name: /1 selected/ })).toBeVisible();
+    expect(screen.getByRole("combobox", { name: "Format for p1/keep.txt" })).toHaveTextContent("Adblock");
+    expect(screen.getByRole("button", { name: "Apply selection" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    await waitFor(() => {
+      const applyCalls = api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/paged/files/apply");
+      expect(applyCalls).toHaveLength(2);
+      expect(applyCalls[1]?.body).toEqual({
+        source_version: "1",
+        add: [{ file: "p1/keep.txt", format: "adblock" }],
+      });
+    });
+  });
+
+  it("rebinds source_version on a subsequent selection after apply even when status is unavailable (#1427)", async () => {
+    let sourceVersion = "1";
+    const provider = makeHttpTarProvider("rebind", "Rebind Provider", "https://lists.example/rebind.tar");
+    const api = mockApi([
+      ...baseHttpTarRoutes(provider),
+      {
+        path: "/feed-providers/rebind/status",
+        body: () => reply(500, { error: { code: "internal", message: "status unavailable" } }),
+      },
+      {
+        path: "/feed-providers/rebind/listing",
+        body: () => ({
+          items: [
+            makeFile({
+              file: sourceVersion === "1" ? "v1.txt" : "v2.txt",
+              detect_outcome: "detected",
+              detected_format: "adblock",
+            }),
+          ],
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 1, whole: true },
+          source_version: sourceVersion,
+        }),
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/rebind/files/apply",
+        body: () => ({
+          added: [],
+          removed: [],
+          ignored: [sourceVersion === "1" ? "v1.txt" : "v2.txt"],
+          unignored: [],
+          bundles_updated: [],
+          outcome: { revision: 2, warnings: [], effects: [] },
+        }),
+      },
+    ]);
+
+    const qc = makeQueryClient({ retry: false });
+    window.history.replaceState(null, "", "/providers/rebind/files");
+    render(<LiveApp queryClient={qc} />);
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select v1.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+    await choose("File action", "Ignore files");
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+
+    await waitFor(() => {
+      const applyCalls = api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/rebind/files/apply");
+      expect(applyCalls).toHaveLength(1);
+      expect(applyCalls[0]?.body).toEqual({ source_version: "1", ignore: ["v1.txt"] });
+    });
+
+    // Source changes to v2 while /status remains unavailable; next selection must bind to v2.
+    sourceVersion = "2";
+    await qc.invalidateQueries({ queryKey: ["feed-providers", "rebind", "listing"] });
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select v2.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+    await choose("File action", "Ignore files");
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+
+    await waitFor(() => {
+      const applyCalls = api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/rebind/files/apply");
+      expect(applyCalls).toHaveLength(2);
+      expect(applyCalls[1]?.body).toEqual({ source_version: "2", ignore: ["v2.txt"] });
+    });
   });
 });

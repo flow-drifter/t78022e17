@@ -341,6 +341,10 @@ pub struct ReviewBody {
     /// The provider's feeds, 1 to 256.
     pub feeds: Vec<String>,
     pub action: ReviewAction,
+    /// Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+    /// if the provider's source changed since that read.
+    #[serde(default)]
+    pub source_version: Option<String>,
 }
 
 /// What a review did to one feed.
@@ -489,6 +493,13 @@ async fn review(
     {
         return Err(ApiError::not_found(format!("no feed provider {id:?}")));
     }
+    if b.source_version.is_some() {
+        let pid = id.clone();
+        let current_gen =
+            s.db.read(move |c| Ok::<_, anyhow::Error>(super::store::provider_source_gen(c, &pid)?))
+                .await?;
+        super::api::check_source_version(b.source_version.as_deref(), current_gen)?;
+    }
     let mut results = Vec::with_capacity(b.feeds.len());
     let mut seen = BTreeSet::new();
     for feed in b.feeds {
@@ -535,7 +546,11 @@ pub fn routes() -> Routes {
                 "feeds",
             )
             .body::<ReviewBody>()
-            .ok::<Reviewed>(),
+            .ok::<Reviewed>()
+            .err(
+                "409",
+                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and review again.",
+            ),
             review,
         )
         .route(

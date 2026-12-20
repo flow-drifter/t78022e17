@@ -325,6 +325,8 @@ pub struct ProviderState {
     /// The last SQS nudge and the id of the message that made it.
     pub last_nudge_at: Option<Timestamp>,
     pub last_nudge_message: Option<String>,
+    pub creation_gen: Option<i64>,
+    pub proxy_gen: i64,
     pub source_gen: Option<i64>,
     pub last_check_at: Option<Timestamp>,
     pub last_ok_at: Option<Timestamp>,
@@ -349,7 +351,7 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
     Ok(c.query_row(
         "SELECT state_json, listing_json, next_check_at, due_cause, nudged_at, k, last_nudge_at, source_gen,
                 last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty, last_nudge_message,
-                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at
+                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at, creation_gen, coalesce(proxy_gen, 0)
          FROM feed_provider_state WHERE provider_id = ?1",
         [provider],
         |r| {
@@ -364,6 +366,8 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
                 k: r.get(5)?,
                 last_nudge_at: t(r.get(6)?),
                 last_nudge_message: r.get(13)?,
+                creation_gen: r.get(18)?,
+                proxy_gen: r.get(19)?,
                 source_gen: r.get(7)?,
                 last_check_at: t(r.get(8)?),
                 last_ok_at: t(r.get(9)?),
@@ -482,6 +486,22 @@ pub fn provider_source_current(
         params![provider, source_gen],
         |r| r.get(0),
     )
+}
+
+/// The provider's current source generation from SQLite (`None` when unset or absent).
+pub fn provider_source_gen(c: &Connection, provider: &str) -> rusqlite::Result<Option<i64>> {
+    c.query_row(
+        "SELECT source_gen FROM feed_provider_state WHERE provider_id = ?1",
+        [provider],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
+/// Opaque token identifying a provider's source generation (compare for equality only).
+pub fn source_version_of(source_gen: Option<i64>) -> String {
+    source_gen.map_or_else(|| "0".to_string(), |g| g.to_string())
 }
 
 /// A provider as stored, with its generations, read in one statement so they agree.
