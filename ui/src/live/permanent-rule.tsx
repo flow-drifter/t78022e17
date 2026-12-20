@@ -6,7 +6,7 @@ import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import { useAppendFeedLines, useFeedFile } from "@/api/queries/lists";
+import { useAppendFeedLines, useFeedFile, useFeedStatuses } from "@/api/queries/lists";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
 import { outcomeName } from "@/features/check/preview";
@@ -1026,12 +1026,17 @@ function useExistingFeedRuleCheck(
   line: string,
   opened: boolean,
 ): ExistingRuleState {
-  const feedFileQuery = useFeedFile(feedId, opened && Boolean(feedId));
+  const active = opened && Boolean(feedId);
+  const feedStatusesQuery = useFeedStatuses(undefined, { enabled: active });
+  const feedStatus = feedStatusesQuery.data?.find((entry) => entry.feed === feedId);
+  const knownEmptyFile = feedStatusesQuery.isSuccess && feedStatus !== undefined && !feedStatus.version;
+  const shouldFetchFile = active && !feedStatusesQuery.isPending && !knownEmptyFile;
+  const feedFileQuery = useFeedFile(feedId, shouldFetchFile);
   const fileNotCreated = feedFileQuery.error instanceof ApiError && feedFileQuery.error.status === 404;
   return {
-    checking: opened && Boolean(feedId) && feedFileQuery.isPending,
-    exists: opened && feedFileQuery.isSuccess && feedFileContainsRule(feedFileQuery.data.content, line),
-    error: feedFileQuery.error && !fileNotCreated ? feedFileQuery.error : null,
+    checking: active && (feedStatusesQuery.isPending || (shouldFetchFile && feedFileQuery.isPending)),
+    exists: shouldFetchFile && feedFileQuery.isSuccess && feedFileContainsRule(feedFileQuery.data.content, line),
+    error: shouldFetchFile && feedFileQuery.error && !fileNotCreated ? feedFileQuery.error : null,
     onRetry: () => void feedFileQuery.refetch(),
   };
 }

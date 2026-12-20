@@ -240,6 +240,11 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
       { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
       {
         method: "GET",
+        path: "/feed-status",
+        body: { items: [{ feed: "manual-allow", name: "Manual Allow", manual: true, version: "v1" }], next_cursor: null },
+      },
+      {
+        method: "GET",
         path: "/feeds/manual-allow/file",
         body: { content: "@@||sub.shop.example^\n", version: "v1" },
       },
