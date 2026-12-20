@@ -2545,7 +2545,8 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
 
 /// #1345: an incremental build whose exception pattern meets only the changed keys still drops
 /// the rules it checked in full and found cancelling nothing (so their feed's warning resolves),
-/// and an exception pattern's count it can't recount becomes a lower bound.
+/// and keeps every count it stores true: what the changed keys show, as a lower bound; the old
+/// count when only rules were added; unproven once rules of other feeds left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
     let c = core().await;
@@ -2559,7 +2560,7 @@ async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
         json!({"id": "i1", "name": "i1", "feeds": [{"feed": "ia"}, {"feed": "ib"}, {"feed": "ic"}]}),
     )
     .await;
-    save(&c, "ia", "||ads.example^\n||p1.example^\n").await;
+    save(&c, "ia", "||ads.example^\n||p1.example^\n||p2.example^\n").await;
     save(&c, "ib", "@@||ads.example^\n").await;
     save(&c, "ic", "@@/^p[0-9]\\.example$/\n").await;
     build(&c, "i1").await.unwrap();
@@ -2568,31 +2569,53 @@ async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
         assert!(is_open(&a), "{a:?}");
         assert_eq!(a.details["exhaustive"], true, "{}", a.details);
     }
+    let pattern = r"@@/^p[0-9]\.example$/";
+    assert_eq!(cancellations(&c, "i1").await[pattern]["cancelled"], 2);
+    // (proven, cancelled, exhaustive) of the exception pattern.
+    let of = |found: &BTreeMap<String, Value>| {
+        let p = &found[pattern];
+        (
+            p["proven"].clone(),
+            p["cancelled"].clone(),
+            p["exhaustive"].clone(),
+        )
+    };
 
-    // A key added: the exception pattern meets only the changed keys, so its count can't be
-    // exact any more; the keyed exception is checked in full again.
-    save(&c, "ia", "||ads.example^\n||p1.example^\n||p2.example^\n").await;
+    // Only a rule added, none it cancels: the exception pattern meets only the changed keys and
+    // finds nothing there, so its count stands, no longer exact; the keyed exception is checked
+    // in full again.
+    save(
+        &c,
+        "ia",
+        "||ads.example^\n||p1.example^\n||p2.example^\n||zz.example^\n",
+    )
+    .await;
     build(&c, "i1").await.unwrap();
     let found = cancellations(&c, "i1").await;
-    let p = &found[r"@@/^p[0-9]\.example$/"];
-    assert_eq!(
-        (p["proven"].clone(), p["exhaustive"].clone()),
-        (json!(true), json!(false)),
-        "{p}"
-    );
-    assert!(p["cancelled"].as_u64().unwrap() >= 1, "{p}");
+    assert_eq!(of(&found), (json!(true), json!(2), json!(false)), "{found:?}");
     assert_eq!(found["@@||ads.example^"]["exhaustive"], true);
     let a = alert_of(&c, &cancel_key("i1", "ic")).await;
     assert!(a.title.contains("at least"), "{}", a.title);
 
+    // p1 and p2 replaced by p3: its count is what the changed keys show, a lower bound (not the
+    // 2 it counted before).
+    save(&c, "ia", "||ads.example^\n||p3.example^\n||zz.example^\n").await;
+    build(&c, "i1").await.unwrap();
+    assert_eq!(
+        of(&cancellations(&c, "i1").await),
+        (json!(true), json!(1), json!(false))
+    );
+
     // The only rule the keyed exception cancelled leaves, on an incremental build that doesn't
-    // sweep every key: its feed's warning resolves; the pattern's stands.
-    save(&c, "ia", "||p1.example^\n||p2.example^\n").await;
+    // sweep every key: its feed's warning resolves. What the pattern counted may have left with
+    // it, so the pattern may cancel (unproven), and its warning stands.
+    save(&c, "ia", "||p3.example^\n||zz.example^\n").await;
     build(&c, "i1").await.unwrap();
     assert!(!is_open(&alert_of(&c, &cancel_key("i1", "ib")).await));
     assert!(is_open(&alert_of(&c, &cancel_key("i1", "ic")).await));
     let found = cancellations(&c, "i1").await;
     assert_eq!(found.len(), 1, "{:?}", found.keys());
+    assert_eq!(of(&found), (json!(false), json!(0), json!(false)), "{found:?}");
 }
 
 /// Issue 115: a suffix named by many rules lists only the first few of them in the suffix page,

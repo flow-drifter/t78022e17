@@ -6,6 +6,7 @@ import type { ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
+import { ALERT_PAGES_GAP_MS, useLoadedPagesRefresh } from "@/api/queries";
 import type { Alert, CancellerItem } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { Note, Section } from "../../console/primitives";
@@ -24,8 +25,11 @@ export function cancelledLabel(item: Pick<CancellerItem, "cancelled" | "proven" 
 export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
   const bundle = alert.bundle ?? "";
   const feed = alert.feed ?? "";
+  const queryKey = ["bundleCancellations", bundle, feed];
+  // A build's alert or bundle_version event re-reads a list with more than one page loaded: deferred.
+  useLoadedPagesRefresh(queryKey, ALERT_PAGES_GAP_MS);
   const query = useInfiniteQuery({
-    queryKey: ["bundleCancellations", bundle, feed],
+    queryKey,
     queryFn: ({ pageParam, signal }) =>
       unwrap(
         client.GET("/api/ui/v1/bundles/{id}/cancellations", {

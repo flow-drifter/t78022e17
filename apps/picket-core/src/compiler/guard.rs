@@ -191,6 +191,20 @@ pub fn cancel_key(bundle: &str, feed: &str) -> String {
     format!("bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}")
 }
 
+/// How much of the bundle a build's cross-feed scan covered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Coverage {
+    /// No scan: nothing a cancellation depends on changed, so the stored rows stand as they are.
+    #[default]
+    Unchanged,
+    /// A scan that left something unchecked or met only the changed keys: a stored row it didn't
+    /// check stays, its count no longer exact.
+    Partial,
+    /// The whole bundle with everything checked (or nothing that could cancel): the stored rows
+    /// it didn't find go.
+    Whole,
+}
+
 /// What a build found; applied in its commit.
 #[derive(Clone, Debug, Default)]
 pub struct Findings {
@@ -205,12 +219,11 @@ pub struct Findings {
     /// Cancelling rules the scan checked against every rule they can cancel and found
     /// cancelling nothing: their rows go, whether or not the scan was complete.
     pub cleared: Vec<Identity>,
-    /// Exception patterns that met only the changed keys and found nothing there: a listed one's
-    /// count may have dropped with the keys that changed, so it is no longer exact.
-    pub inexact: Vec<Identity>,
-    /// The scan covered the whole bundle and checked everything (or there was nothing to cancel):
-    /// the stored rows it didn't find go.
-    pub cancellers_complete: bool,
+    /// Exception patterns that met only the changed keys and found nothing there while rules of
+    /// other feeds left the bundle: what a listed one counted may have left, so it reads unproven.
+    pub unproven: Vec<Identity>,
+    /// How much of the bundle the scan covered.
+    pub cancel_coverage: Coverage,
     /// Aggregate conditions: dedupe key → the alert to raise (`None`: resolve).
     pub conditions: BTreeMap<String, Option<RaiseSpec>>,
 }
@@ -451,7 +464,7 @@ impl Pending {
 
     /// What the scan reports for it: nothing when it was found to cancel nothing in a complete
     /// scan. Its count is exact only when the sweep read every key (`whole`): a sweep of the
-    /// changed keys finds what they add, so its count is a lower bound, and `partial`.
+    /// changed keys finds what they add, so its count is a lower bound.
     fn into_found(self, whole: bool) -> Option<Found> {
         if self.count == 0 && self.complete {
             return None;
@@ -461,7 +474,6 @@ impl Pending {
             count: self.count,
             proven: self.count > 0,
             exhaustive: self.complete && whole,
-            partial: !whole,
             sample: self.sample,
         })
     }
@@ -512,7 +524,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         if ctx.spec.members.len() < 2 || !ctx.spec.compiles() {
             ctx.findings.condition(skip_key, None);
             ctx.findings.condition(incomplete_key(&bundle), None);
-            ctx.findings.cancellers_complete = true;
+            ctx.findings.cancel_coverage = Coverage::Whole;
             return Ok(true);
         }
         // Nothing a cancellation depends on changed: the warnings stand as they are.
@@ -540,6 +552,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         match read {
             Err(n) => {
                 // A skipped scan says so in its own warning.
+                ctx.findings.cancel_coverage = Coverage::Partial;
                 ctx.findings.condition(incomplete_key(&bundle), None);
                 ctx.findings.condition(
                     skip_key.clone(),
@@ -562,7 +575,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                 ctx.findings.condition(skip_key, None);
                 if cancellers.is_empty() {
                     ctx.findings.condition(incomplete_key(&bundle), None);
-                    ctx.findings.cancellers_complete = true;
+                    ctx.findings.cancel_coverage = Coverage::Whole;
                     return Ok(true);
                 }
                 let incremental = ctx.mode == super::build::Mode::Incremental;
@@ -786,10 +799,19 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         match p.into_found(whole) {
             Some(f) => ctx.findings.cancellers.push(f),
             None if whole => ctx.findings.cleared.push(ident),
-            None => ctx.findings.inexact.push(ident),
+            // Nothing among the changed keys: added rules can't lower what it was counted to
+            // cancel, but ones of other feeds that left may have been what it counted.
+            None if ctx.touched.removed_from.iter().any(|f| *f != ident.feed) => {
+                ctx.findings.unproven.push(ident);
+            }
+            None => {}
         }
     }
-    ctx.findings.cancellers_complete = whole && scan.gaps.is_empty();
+    ctx.findings.cancel_coverage = if whole && scan.gaps.is_empty() {
+        Coverage::Whole
+    } else {
+        Coverage::Partial
+    };
     if let Some(spec) = incomplete_condition(&bundle, &scan.gaps, scan.covers_all) {
         ctx.findings.condition(incomplete_key(&bundle), spec);
     }
@@ -826,16 +848,15 @@ fn incomplete_condition(
 
 /// What the scan found for one cancelling rule: whether it was found cancelling rules of other
 /// feeds (`proven`; else it may, unchecked), how many (all of them when `exhaustive`, else at
-/// least these), and a sample of what it cancels. `partial`: an exception pattern that met only
-/// the changed keys, whose count is only what they add: it lists a rule not listed yet, but
-/// leaves a listed one as it stands.
+/// least these), and a sample of what it cancels. What an exception pattern that met only the
+/// changed keys found replaces what its row said, as a lower bound: what it counted before may
+/// have left with them.
 #[derive(Clone, Debug)]
 pub struct Found {
     ident: Identity,
     count: u64,
     proven: bool,
     exhaustive: bool,
-    partial: bool,
     sample: Vec<String>,
 }
 
@@ -847,7 +868,6 @@ impl Found {
             count: 0,
             proven: false,
             exhaustive: false,
-            partial: false,
             sample: Vec::new(),
         }
     }
@@ -1100,7 +1120,6 @@ fn scan_chunk(
                 count: rep.count,
                 proven: rep.proven,
                 exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
-                partial: false,
                 sample,
             });
         }
@@ -1731,21 +1750,12 @@ const CANCELLER_UPSERT: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET cancelled = excluded.cancelled,
        proven = excluded.proven, exhaustive = excluded.exhaustive, sample_json = excluded.sample_json";
 
-/// Stores what a partial scan found for a cancelling rule: what the changed keys add to a listed
-/// one makes its count a lower bound, at least what either read found.
-const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
-       cancelled, proven, exhaustive, sample_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-     ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET exhaustive = 0,
-       proven = proven OR excluded.proven, cancelled = max(cancelled, excluded.cancelled),
-       sample_json = CASE WHEN proven = 0 OR sample_json = '[]' THEN excluded.sample_json
-                     ELSE sample_json END";
-
 /// The cross-feed cancellation step of a build's commit (#1345): the cancelling rules the scan
-/// found go into `bundle_cancellers`, replacing every row when the scan was complete
-/// ([`Findings::cancellers_complete`]) and adding to them otherwise (a rule the scan didn't check
-/// isn't gone); rows of rules it checked in full and found cancelling nothing, and of rules that
-/// left the bundle, go; and each (bundle, feed) pair's grouped warning is brought in line with
-/// its rows ([`cancel_summarise`]). `compiled`: per member feed, the rule types the bundle
+/// found go into `bundle_cancellers`, replacing every row when the scan covered the whole bundle
+/// ([`Coverage::Whole`]) and adding to them otherwise: a rule the scan didn't check isn't gone,
+/// but its count is no longer exact. Rows of rules it checked in full and found cancelling
+/// nothing, and of rules that left the bundle, go; and each (bundle, feed) pair's grouped warning
+/// is brought in line with its rows ([`cancel_summarise`]). `compiled`: per member feed, the rule types the bundle
 /// compiles from it.
 #[expect(
     clippy::too_many_arguments,
@@ -1769,21 +1779,17 @@ fn apply_cancellations(
         .execute(rusqlite::params![bundle, i.feed, i.short()])?;
         feeds.insert(i.feed.clone());
     }
-    for i in &findings.inexact {
+    for i in &findings.unproven {
         tx.prepare_cached(
-            "UPDATE bundle_cancellers SET exhaustive = 0 WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
+            "UPDATE bundle_cancellers SET proven = 0, cancelled = 0, exhaustive = 0, sample_json = '[]'
+              WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
         )?
         .execute(rusqlite::params![bundle, i.feed, i.short()])?;
     }
     let mut found: HashSet<(String, String)> = HashSet::new();
     for f in &findings.cancellers {
         let hash = f.ident.short();
-        tx.prepare_cached(if f.partial {
-            CANCELLER_MERGE
-        } else {
-            CANCELLER_UPSERT
-        })?
-        .execute(rusqlite::params![
+        tx.prepare_cached(CANCELLER_UPSERT)?.execute(rusqlite::params![
             bundle,
             f.ident.feed,
             hash,
@@ -1803,8 +1809,9 @@ fn apply_cancellations(
             .collect::<rusqlite::Result<_>>()?
     };
     for (feed, hash, ij) in rows {
-        let keep = if findings.cancellers_complete {
-            found.contains(&(feed.clone(), hash.clone()))
+        let checked = found.contains(&(feed.clone(), hash.clone()));
+        let keep = if findings.cancel_coverage == Coverage::Whole {
+            checked
         } else {
             // Kept while the bundle still compiles the rule: its feed is a member the bundle
             // compiles the rule's type from, and the rule is still in the feed.
@@ -1823,6 +1830,13 @@ fn apply_cancellations(
                 "DELETE FROM bundle_cancellers WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
                 rusqlite::params![bundle, feed, hash],
             )?;
+        } else if !checked && findings.cancel_coverage == Coverage::Partial {
+            // Kept without this scan checking it: the bundle changed since its count was exact.
+            tx.prepare_cached(
+                "UPDATE bundle_cancellers SET exhaustive = 0
+                  WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3 AND exhaustive = 1",
+            )?
+            .execute(rusqlite::params![bundle, feed, hash])?;
         }
         feeds.insert(feed);
     }
@@ -2098,8 +2112,8 @@ mod tests {
         assert!(!f.proven && !f.exhaustive);
         let f = pending(3, true).into_found(false).unwrap();
         assert!(
-            f.proven && !f.exhaustive && f.partial,
-            "the changed keys' count is a lower bound, and leaves a listed rule's as it stands"
+            f.proven && !f.exhaustive,
+            "the changed keys' count is a lower bound"
         );
         let f = pending(3, false).into_found(true).unwrap();
         assert!(
@@ -2107,7 +2121,7 @@ mod tests {
             "a count of a cut scan is a lower bound"
         );
         let f = pending(3, true).into_found(true).unwrap();
-        assert!(f.proven && f.exhaustive && !f.partial);
+        assert!(f.proven && f.exhaustive);
         // Samples gather across sweep pages, bounded.
         let mut p = pending(0, true);
         for _ in 0..3 {

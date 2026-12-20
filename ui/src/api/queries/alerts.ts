@@ -1,11 +1,10 @@
 // Alerts. (Investigate area.)
-import * as React from "react";
-import { hashKey, keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "../http";
 import { fetchAllPages } from "../entities";
 import type { Alert, AlertKindView, Page, QueryParams } from "../types";
 import { qk } from "./keys";
-import { pagesLoaded } from "./paged";
+import { pagesLoaded, useLoadedPagesRefresh } from "./paged";
 
 /** Refreshes single-page alert views immediately while letting multi-page lists refresh on their own timer. */
 export function invalidateAlerts(qc: QueryClient) {
@@ -43,35 +42,8 @@ export const ALERT_PAGES_GAP_MS = 15_000;
  * moves to the top and one resolved or deleted leaves its place, anywhere in the list.
  */
 export function useAlerts(filter: AlertFilter, opts: { enabled?: boolean } = {}) {
-  const qc = useQueryClient();
   const queryKey = qk.alerts(filter);
-  const hash = hashKey(queryKey);
-  React.useEffect(() => {
-    // Whether a change was marked after the last read of the whole list was sent: by order, not by time.
-    let seq = 0;
-    let marked = 0;
-    let sent = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const read = () => {
-      timer = undefined;
-      const query = qc.getQueryCache().get(hash);
-      if (!query || marked < sent || pagesLoaded(query) <= 1) return;
-      // A read that is out (a next page, or one sent before the change) does not cover it: after it.
-      if (query.state.fetchStatus !== "idle") timer = setTimeout(read, 1_000);
-      else void qc.refetchQueries({ queryKey: query.queryKey, exact: true });
-    };
-    const unsubscribe = qc.getQueryCache().subscribe((e) => {
-      if (e.type !== "updated" || e.query.queryHash !== hash) return;
-      if (e.action.type === "fetch" && !e.action.meta?.fetchMore) sent = ++seq;
-      if (e.action.type !== "invalidate") return;
-      marked = ++seq;
-      if (timer === undefined && pagesLoaded(e.query) > 1) timer = setTimeout(read, Math.max(0, e.query.state.dataUpdatedAt + ALERT_PAGES_GAP_MS - Date.now()));
-    });
-    return () => {
-      unsubscribe();
-      clearTimeout(timer);
-    };
-  }, [qc, hash]);
+  useLoadedPagesRefresh(queryKey, ALERT_PAGES_GAP_MS);
   return useInfiniteQuery({
     enabled: opts.enabled,
     queryKey,
