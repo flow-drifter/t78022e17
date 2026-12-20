@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 import { useSecrets } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import type { FeedProviderDef, ProxyDef, ResolvedView, SecretView } from "@/api/types";
@@ -62,6 +62,7 @@ export interface SourceDraft {
   config?: Partial<Record<Field, string>>;
   resetConfig?: readonly string[];
   misp?: MispDraft;
+  pendingAuthScheme?: string;
   headers?: { base: Record<string, unknown>; rows: Header[] };
   proxy?: string;
   trust_store?: string;
@@ -559,7 +560,6 @@ function ProviderHeadersSection({
   onResetHeaders: () => void;
   onOpenNested?: (request: Dependency) => void;
 }>) {
-  const [pendingAuthScheme, setPendingAuthScheme] = useState("");
   const headersInfo = fieldInheritanceInfo("headers", inheritance, draft);
   const effectiveBaseHeaders = headersInfo.resetInDraft
     ? asRecord(headersInfo.baselineValue)
@@ -577,11 +577,13 @@ function ProviderHeadersSection({
   const headers = draft.headers?.rows ?? savedHeaders;
   const auth = headers.find((h) => h.authorization);
 
-  function changeHeaders(rows: Header[]) {
+  function changeHeaders(rows: Header[], pendingScheme = draft.pendingAuthScheme) {
     const nextReset = (draft.resetConfig ?? []).filter((k) => k !== "headers");
     const nextDraft: SourceDraft = { ...draft };
     if (nextReset.length > 0) nextDraft.resetConfig = nextReset;
     else delete nextDraft.resetConfig;
+    if (pendingScheme && !rows.some((row) => row.authorization)) nextDraft.pendingAuthScheme = pendingScheme;
+    else delete nextDraft.pendingAuthScheme;
     if (deepEqual(normalizedHeaders(rows), normalizedHeaders(savedHeaders))) {
       delete nextDraft.headers;
       onChange(nextDraft);
@@ -592,14 +594,13 @@ function ProviderHeadersSection({
   }
 
   function updateAuthRow(nextValue: string, nextScheme: string) {
-    setPendingAuthScheme(nextScheme);
     if (!auth) {
       if (!nextValue) return;
       changeHeaders([...headers, { id: ":auth", name: "Authorization", value: nextValue, scheme: nextScheme, authorization: true }]);
       return;
     }
     if (!nextValue && !Object.hasOwn(effectiveBaseHeaders, auth.id)) {
-      changeHeaders(headers.filter((h) => h !== auth));
+      changeHeaders(headers.filter((h) => h !== auth), nextScheme);
       return;
     }
     changeHeaders(headers.map((h) => (h === auth ? { ...h, value: nextValue, scheme: nextScheme } : h)));
@@ -624,17 +625,15 @@ function ProviderHeadersSection({
           label="Credential secret"
           schemeLabel="Authorization scheme"
           raw={auth?.value ?? ""}
-          rememberedScheme={auth?.scheme ?? pendingAuthScheme}
+          rememberedScheme={auth?.scheme ?? draft.pendingAuthScheme ?? ""}
           optional
           original={auth && effectiveBaseHeaders[auth.id]}
           secrets={secrets}
           secretsConfirmed={secretsConfirmed}
           onChangeValue={updateAuthRow}
           onChangeScheme={(nextScheme, nextValue) => {
-            setPendingAuthScheme(nextScheme);
-            if (auth) {
-              changeHeaders(headers.map((h) => (h === auth ? { ...h, value: nextValue, scheme: nextScheme } : h)));
-            }
+            if (auth) updateAuthRow(nextValue, nextScheme);
+            else onChange({ ...draft, pendingAuthScheme: nextScheme });
           }}
           onOpenNested={onOpenNested}
         />
