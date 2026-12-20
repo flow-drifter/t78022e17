@@ -209,6 +209,9 @@ small {
   flex: none;
   display: block;
 }
+img.device-art {
+  object-fit: contain;
+}
 .lucide {
   stroke-width: 1.75;
 }
@@ -1165,7 +1168,8 @@ input::placeholder {
   height: 16px;
   color: var(--muted);
 }
-.feed-label {
+.feed-label,
+.device-label {
   display: inline-flex;
   align-items: center;
   gap: 6px;

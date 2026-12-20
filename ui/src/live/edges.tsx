@@ -502,7 +502,11 @@ export function LiveUnifiPage({
                 >
                   <td>
                     <a className="row-link" {...rowLink(rowId)}>
-                      <DeviceArt device={{ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }} size={20} />
+                      <DeviceArt
+                        device={{ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }}
+                        thumbnail={d.icon}
+                        size={20}
+                      />
                       <span>{label}</span>
                     </a>
                   </td>
@@ -4199,7 +4203,13 @@ function LiveUnifiDeviceInspector({
   const overview = (
     <>
       <Identity
-        icon={<DeviceArt device={{ name: title, model: device.model, is_gateway: Boolean(device.is_gateway) }} size={36} />}
+        icon={
+          <DeviceArt
+            device={{ name: title, model: device.model, is_gateway: Boolean(device.is_gateway) }}
+            thumbnail={device.icon}
+            size={36}
+          />
+        }
         title={title}
       >
         <State tone={device.connected ? "green" : "gray"}>{device.connected ? "Online" : "Offline"}</State>{" "}

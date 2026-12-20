@@ -49,6 +49,7 @@ import type {
 import { parseActivationDetails } from "@/lib/activation-details";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
+import { DeviceArt } from "../../console/art";
 import {
   Action,
   ActionHint,
@@ -1922,7 +1923,15 @@ function buildSecurityAlertFacts(
   if (sourceAddr) rows.push({ label: "Source address", value: escapeControl(sourceAddr) });
   if (profileId) rows.push({ label: "Profile", value: escapeControl(profileId) });
   if (detail.device_context) {
-    rows.push({ label: "Device context at first alert", value: formatDeviceContextLine(detail.device_context) });
+    rows.push({
+      label: "Device context at first alert",
+      value: (
+        <span className="device-label">
+          <DeviceArt device={{ name: detail.device_context.name ?? "" }} thumbnail={detail.device_context.icon} size={20} />
+          {formatDeviceContextLine(detail.device_context)}
+        </span>
+      ),
+    });
   }
   return rows;
 }

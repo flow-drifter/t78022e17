@@ -927,3 +927,45 @@ describe("Late delivery refresh and partial background lookup timings (#1251)", 
     expect(screen.queryByText("Answer sent")).not.toBeInTheDocument();
   });
 });
+
+describe("Query inspector saved device thumbnail (#1388)", () => {
+  it("shows the thumbnail saved with the query's device context, not the device's current one", async () => {
+    const saved = "3".repeat(64);
+    const detail = makeDetail({
+      id: "2026112401_e-home_boot1_301",
+      qname: "thumb.example",
+      decision: "allow",
+      reason: null,
+      device_context: {
+        at: "2026-11-24T01:30:00Z",
+        confidence: "high",
+        edge: "e-home",
+        flags: [],
+        icon: saved,
+        identity: "mac",
+        location: "wireless",
+        mac: "aa:bb:cc:dd:ee:01",
+        membership: [],
+        name: "Family tablet",
+        neighbours: [],
+        network: "Home LAN",
+        parents: [],
+        record: "2026112401_e-home_boot1_301",
+        resolved_at: "2026-11-24T01:30:01Z",
+      },
+    });
+    mockApi(
+      inspectorRoutes(detail, [
+        {
+          method: "GET",
+          path: "/unifi/clients",
+          body: [{ edge: "e-home", id: "c1", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet", icon: "4".repeat(64) }],
+        },
+      ]),
+    );
+    renderLive(`/queries/${detail.id}`);
+    const row = (await screen.findByText("Device context at query time")).parentElement!;
+    expect(row.querySelector("img.device-art")).toHaveAttribute("src", "/api/ui/v1/unifi/icons/" + saved);
+    expect(within(row).getByText(/Family tablet/)).toBeInTheDocument();
+  });
+});
