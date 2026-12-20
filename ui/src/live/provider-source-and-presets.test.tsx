@@ -1,0 +1,551 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { FeedProviderDef, PresetView, ResolvedView } from "@/api/types";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { LiveApp } from "./app";
+import { chooseComboboxOption, makeProviderStatus, makeProxy, makeSecret } from "./provider-test-helpers";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fields (#1283, Checklists D & F)", () => {
+  it("supports raw and prefixed HTTP schemes on create and edit, cancellation, and secret masking", async () => {
+    let stored: FeedProviderDef = {
+      id: "http-auth",
+      name: "Auth Lists",
+      module: "http",
+      enabled: true,
+      config: {
+        url: "https://lists.example/feed.txt",
+        headers: {
+          Authorization: "Bearer ${secret:key}",
+          "X-Api": "${secret:key}",
+          Accept: "text/plain",
+        },
+      },
+      trigger: { kind: "dynamic", min_interval: "15m" },
+    };
+    const created: FeedProviderDef[] = [];
+
+    const api = mockApi([
+      { path: "/feed-providers", method: "GET", body: () => ({ items: [stored, ...created] }) },
+      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "http-auth", name: "Auth Lists", module: "http" })] }) },
+      { path: "/feed-providers/http-auth/status", body: () => makeProviderStatus({ provider: "http-auth", name: "Auth Lists", module: "http" }) },
+      { path: "/feed-providers/http-auth/resolved", body: () => ({ stored, effective: stored, inherited: {}, provenance: {}, chain: [], revision: "rev-1" }) },
+      {
+        method: "PUT",
+        path: "/feed-providers/http-auth",
+        body: (c: Call) => {
+          stored = c.body as FeedProviderDef;
+          return stored;
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers",
+        body: (c: Call) => {
+          const item = c.body as FeedProviderDef;
+          created.push(item);
+          return item;
+        },
+      },
+      { path: "/secrets", body: { items: [makeSecret({ name: "key", display_name: "Primary Key" }), makeSecret({ name: "new-key", display_name: "Rotated Key" })] } },
+      { path: "/proxies", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+
+    renderLive("/providers/http-auth/settings");
+
+    // Existing Bearer scheme is visible and never exposes ${secret:...}.
+    expect(await screen.findByRole("combobox", { name: "Authorization scheme" })).toHaveTextContent("Bearer");
+    expect(document.body.innerHTML).not.toContain("${secret:");
+
+    // Changing scheme and cancelling leaves the saved provider untouched.
+    await chooseComboboxOption("Authorization scheme", "Token");
+    expect(screen.getByRole("combobox", { name: "Authorization scheme" })).toHaveTextContent("Token");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("combobox", { name: "Authorization scheme" })).toHaveTextContent("Bearer");
+    expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
+
+    // Switch Authorization to Basic + Rotated Key and custom header from Raw to Bearer, preserving Accept.
+    await chooseComboboxOption("Authorization scheme", "Basic");
+    await chooseComboboxOption("Credential secret", "Rotated Key");
+    await chooseComboboxOption("Header 2 scheme", "Bearer");
+    expect(document.body.innerHTML).not.toContain("${secret:");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect((stored.config as Record<string, unknown>).headers).toEqual({
+      Authorization: "Basic ${secret:new-key}",
+      "X-Api": "Bearer ${secret:key}",
+      Accept: "text/plain",
+    });
+
+    // Create a new HTTP provider choosing Bearer before picking the secret.
+    fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+    const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "New Auth Source" } });
+    fireEvent.change(within(dialog).getByLabelText("Download URL"), { target: { value: "https://auth.example/list.txt" } });
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Authorization scheme" }));
+    const bearerOpt = await screen.findByRole("option", { name: "Bearer" });
+    fireEvent.pointerDown(bearerOpt);
+    fireEvent.mouseUp(bearerOpt);
+    fireEvent.click(bearerOpt);
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Credential secret" }));
+    const keyOpt = await screen.findByRole("option", { name: "Primary Key" });
+    fireEvent.pointerDown(keyOpt);
+    fireEvent.mouseUp(keyOpt);
+    fireEvent.click(keyOpt);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect((created[0]?.config as Record<string, unknown>).headers).toEqual({
+      Authorization: "Bearer ${secret:key}",
+    });
+  });
+
+  it("exposes MISP filters on create and edit with Core defaults and persists changes after reload", async () => {
+    let savedMisp: FeedProviderDef = {
+      id: "misp-1",
+      name: "MISP Intel",
+      module: "misp",
+      enabled: true,
+      config: { url: "https://misp.example.test" },
+      trigger: { kind: "dynamic", min_interval: "15m" },
+    };
+    const created: FeedProviderDef[] = [];
+
+    mockApi([
+      { path: "/feed-providers", method: "GET", body: () => ({ items: [savedMisp, ...created] }) },
+      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "misp-1", name: "MISP Intel", module: "misp" })] }) },
+      { path: "/feed-providers/misp-1/status", body: () => makeProviderStatus({ provider: "misp-1", name: "MISP Intel", module: "misp" }) },
+      { path: "/feed-providers/misp-1/resolved", body: () => ({ stored: savedMisp, effective: savedMisp, inherited: {}, provenance: {}, chain: [], revision: "rev-m1" }) },
+      {
+        method: "PUT",
+        path: "/feed-providers/misp-1",
+        body: (c: Call) => {
+          savedMisp = c.body as FeedProviderDef;
+          return savedMisp;
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers",
+        body: (c: Call) => {
+          const item = c.body as FeedProviderDef;
+          created.push(item);
+          return item;
+        },
+      },
+      { path: "/secrets", body: { items: [] } },
+      { path: "/proxies", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+
+    const { unmount } = renderLive("/providers/misp-1/settings");
+
+    // Defaults: all 8 types checked, IDS-only ON, Published-only OFF.
+    const typesGroup = await screen.findByRole("group", { name: "MISP attribute types" });
+    const checkboxes = within(typesGroup).getAllByRole<HTMLInputElement>("checkbox");
+    expect(checkboxes).toHaveLength(8);
+    expect(checkboxes.every((cb) => cb.checked)).toBe(true);
+    expect(screen.getByRole("switch", { name: "IDS-flagged attributes only" })).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByRole("switch", { name: "Published events only" })).toHaveAttribute("aria-checked", "false");
+
+    // Unchecking all types warns inline and blocks save.
+    for (const cb of checkboxes) fireEvent.click(cb);
+    expect(screen.getByText("Select at least one MISP attribute type.")).toBeInTheDocument();
+
+    // Select domain + ip-dst, toggle both switches, and save.
+    fireEvent.click(within(typesGroup).getByLabelText("domain"));
+    fireEvent.click(within(typesGroup).getByLabelText("ip-dst"));
+    fireEvent.click(screen.getByRole("switch", { name: "IDS-flagged attributes only" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Published events only" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(savedMisp.config).toEqual({
+      url: "https://misp.example.test",
+      types: ["domain", "ip-dst"],
+      to_ids_only: false,
+      published_only: true,
+    });
+
+    // Reload verifies persisted MISP filters.
+    unmount();
+    renderLive("/providers/misp-1/settings");
+    const reloadedGroup = await screen.findByRole("group", { name: "MISP attribute types" });
+    expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("domain").checked).toBe(true);
+    expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("ip-dst").checked).toBe(true);
+    expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("hostname").checked).toBe(false);
+    expect(screen.getByRole("switch", { name: "IDS-flagged attributes only" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("switch", { name: "Published events only" })).toHaveAttribute("aria-checked", "true");
+
+    // Create flow exposes MISP controls too.
+    fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+    const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Second MISP" } });
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Module" }));
+    const mispOpt = await screen.findByRole("option", { name: "misp" });
+    fireEvent.pointerDown(mispOpt);
+    fireEvent.mouseUp(mispOpt);
+    fireEvent.click(mispOpt);
+    fireEvent.change(within(dialog).getByLabelText("MISP base URL"), { target: { value: "https://misp2.example" } });
+    fireEvent.click(within(dialog).getByRole("switch", { name: "Published events only" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect((created[0]?.config as Record<string, unknown>).published_only).toBe(true);
+  });
+
+  it("shows gateway-only proxies as unavailable and validates source-specific required fields before provider creation", async () => {
+    const provider: FeedProviderDef = {
+      id: "proxy-prov",
+      name: "Proxy Provider",
+      module: "http",
+      enabled: true,
+      proxy: "edge-only",
+      config: { url: "https://lists.example/a.txt" },
+      trigger: { kind: "dynamic", min_interval: "15m" },
+    };
+    const created: FeedProviderDef[] = [];
+
+    const api = mockApi([
+      { path: "/feed-providers", method: "GET", body: () => ({ items: [provider, ...created] }) },
+      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "proxy-prov", name: "Proxy Provider", module: "http" })] }) },
+      { path: "/feed-providers/proxy-prov/status", body: () => makeProviderStatus({ provider: "proxy-prov", name: "Proxy Provider", module: "http" }) },
+      { path: "/feed-providers/proxy-prov/resolved", body: () => ({ stored: provider, effective: provider, inherited: {}, provenance: {}, chain: [], revision: "r1" }) },
+      {
+        method: "POST",
+        path: "/feed-providers",
+        body: (c: Call) => {
+          const item = c.body as FeedProviderDef;
+          created.push(item);
+          return item;
+        },
+      },
+      {
+        path: "/proxies",
+        body: {
+          items: [
+            makeProxy({ id: "core-gw", name: "Core Gateway" }),
+            makeProxy({ id: "edge-only", name: "Edge Only Proxy", reachable_from: { core: false, edges: "all" } }),
+          ],
+        },
+      },
+      { path: "/secrets", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+
+    renderLive("/providers/proxy-prov/settings");
+
+    // Unavailable saved gateway-only proxy stays identifiable and explains Core reachability.
+    expect(await screen.findByText(/Core must be able to reach this proxy\. Choose a Core-reachable proxy/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("combobox", { name: "Proxy" }));
+    const gwOption = await screen.findByRole("option", { name: /Edge Only Proxy/ });
+    expect(gwOption).toHaveAttribute("aria-disabled", "true");
+    expect(gwOption).toHaveTextContent("Core must be able to reach this proxy");
+
+    // Checklist F: required fields checked per source module and rechecked after switching sources.
+    fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+    const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Validated Source" } });
+
+    // HTTP requires URL.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    expect(await within(dialog).findByText("Enter a download URL.")).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers")).toHaveLength(0);
+
+    // Switch to GitHub -> requires owner and repo; switch schedule to SQS -> requires queue.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Module" }));
+    const ghOpt = await screen.findByRole("option", { name: "github" });
+    fireEvent.pointerDown(ghOpt);
+    fireEvent.mouseUp(ghOpt);
+    fireEvent.click(ghOpt);
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Check schedule" }));
+    const sqsOpt = await screen.findByRole("option", { name: /When a queue says so/ });
+    fireEvent.pointerDown(sqsOpt);
+    fireEvent.mouseUp(sqsOpt);
+    fireEvent.click(sqsOpt);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    expect(await within(dialog).findByText("Enter a repository owner.")).toBeInTheDocument();
+    expect(within(dialog).getByText("Enter a repository name.")).toBeInTheDocument();
+    expect(within(dialog).getByText("Select an SQS queue.")).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers")).toHaveLength(0);
+
+    // Switch back to HTTP with valid URL and learned schedule -> corrected submission succeeds.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Module" }));
+    const httpOpt = await screen.findByRole("option", { name: "http" });
+    fireEvent.pointerDown(httpOpt);
+    fireEvent.mouseUp(httpOpt);
+    fireEvent.click(httpOpt);
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Check schedule" }));
+    const dynOpt = await screen.findByRole("option", { name: /Learned/ });
+    fireEvent.pointerDown(dynOpt);
+    fireEvent.mouseUp(dynOpt);
+    fireEvent.click(dynOpt);
+    fireEvent.change(within(dialog).getByLabelText("Download URL"), { target: { value: "https://valid.example/list.txt" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0]?.name).toBe("Validated Source");
+  });
+});
+
+describe("preset restoration, pending attachment reporting, Feeds discovery, override reset, and detach (#1284)", () => {
+  it("restores installed presets, surfaces shared-preset 409 conflicts and pending failures, and offers manual presets on Feeds with feed links", async () => {
+    const presets: PresetView[] = [
+      {
+        id: "hagezi-pro",
+        title: "HaGeZi Pro",
+        description: "Multi-purpose DNS blocklist.",
+        provider: { module: "github" },
+        bundle: "block-common",
+        installed: true,
+        pending: {
+          bundle: "block-common",
+          files: ["adblock/pro.txt"],
+          state: "refused",
+          detail: "Bundle purpose does not accept this feed format.",
+        },
+      },
+      {
+        id: "shared-conflict",
+        title: "Shared Conflict Preset",
+        description: "Shares a provider with an incompatible source.",
+        provider: { module: "github" },
+        bundle: "block-common",
+        installed: true,
+        pending: null,
+      },
+      {
+        id: "local-allow",
+        title: "Starter Allowlist",
+        description: "Manual starter allowlist feed.",
+        feed: { id: "starter-allow", format: "plain" },
+        bundle: "allow-common",
+        installed: false,
+        pending: null,
+      },
+    ];
+
+    mockApi([
+      { path: "/feed-providers", body: { items: [] } },
+      { path: "/feed-provider-status", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/feed-status", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+      { path: "/feed-presets", body: presets },
+      {
+        method: "POST",
+        path: "/feed-presets/hagezi-pro",
+        body: {
+          provider: "hagezi",
+          feeds: [],
+          created: false,
+          bundle_added: false,
+          file_restored: true,
+          pending: {
+            bundle: "block-common",
+            files: ["adblock/pro.txt"],
+            state: "refused",
+            detail: "Bundle purpose does not accept this feed format.",
+          },
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-presets/shared-conflict",
+        body: () =>
+          reply(409, {
+            error: {
+              code: "conflict",
+              message: "Another preset already owns this provider source with conflicting settings.",
+            },
+          }),
+      },
+      {
+        method: "POST",
+        path: "/feed-presets/local-allow",
+        body: {
+          provider: null,
+          feeds: ["starter-allow"],
+          created: true,
+          bundle_added: true,
+          file_restored: false,
+          pending: null,
+        },
+      },
+    ]);
+
+    // 1) Providers page: restore installed preset + inspect pending attachment reason + shared preset 409 conflict.
+    const { unmount } = renderLive("/providers");
+    fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
+    const dialog = await screen.findByRole("dialog", { name: "Install feed preset" });
+
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Preset" }));
+    const conflictOpt = await screen.findByRole("option", { name: /Shared Conflict Preset/ });
+    expect(conflictOpt).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.pointerDown(conflictOpt);
+    fireEvent.mouseUp(conflictOpt);
+    fireEvent.click(conflictOpt);
+    expect(within(dialog).getByRole("button", { name: "Restore preset" })).toBeEnabled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
+    expect(await within(dialog).findByText(/Another preset already owns this provider source/)).toBeInTheDocument();
+
+    // Switch to HaGeZi Pro (installed + pending refused) -> restore and show pending reason banner.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Preset" }));
+    const hageziOpt = await screen.findByRole("option", { name: /HaGeZi Pro/ });
+    fireEvent.pointerDown(hageziOpt);
+    fireEvent.mouseUp(hageziOpt);
+    fireEvent.click(hageziOpt);
+    expect(within(dialog).getByText("Bundle refused preset feeds")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
+
+    expect(await screen.findByText(/HaGeZi Pro installed with pending attachment issue/)).toBeInTheDocument();
+    expect(screen.getByText("Bundle purpose does not accept this feed format.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open provider hagezi" })).toBeInTheDocument();
+
+    // 2) Feeds page: discover Install preset directly and get clickable link to created manual feed.
+    unmount();
+    renderLive("/feeds");
+    fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
+    const feedDialog = await screen.findByRole("dialog", { name: "Install feed preset" });
+    fireEvent.click(within(feedDialog).getByRole("combobox", { name: "Preset" }));
+    const manualOpt = await screen.findByRole("option", { name: "Starter Allowlist" });
+    fireEvent.pointerDown(manualOpt);
+    fireEvent.mouseUp(manualOpt);
+    fireEvent.click(manualOpt);
+    fireEvent.click(within(feedDialog).getByRole("button", { name: "Install preset" }));
+
+    expect(await screen.findByText("Installed preset Starter Allowlist")).toBeInTheDocument();
+    const feedLink = screen.getByRole("link", { name: "Open feed starter-allow" });
+    expect(feedLink).toHaveAttribute("href", "/feeds/starter-allow");
+  });
+
+  it("shows resolved overrides, resets overridden fields without pinning defaults, surfaces preset_problem, and detaches cleanly across save and reload", async () => {
+    const inheritedConfig = { owner: "hagezi", repo: "dns-blocklists", branch: "main" };
+    let stored: FeedProviderDef = {
+      id: "hagezi",
+      name: "HaGeZi",
+      module: "github",
+      enabled: true,
+      preset: { id: "hagezi-pro" },
+      config: { repo: "custom-fork", token: "${secret:moved-token}" },
+    };
+
+    const resolvedView = (): ResolvedView => {
+      const hasPreset = Boolean(stored.preset);
+      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
+      const effectiveCfg = hasPreset ? { ...inheritedConfig, ...storedCfg } : { ...storedCfg };
+      const effective: FeedProviderDef = {
+        ...stored,
+        config: effectiveCfg,
+        trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
+      };
+      return {
+        stored,
+        effective,
+        inherited: hasPreset ? { config: inheritedConfig, trigger: { kind: "dynamic", min_interval: "15m" } } : {},
+        provenance: hasPreset
+          ? {
+              "config.owner": { source: "preset" },
+              "config.repo": Object.hasOwn(storedCfg, "repo")
+                ? { source: "override", inherited: "dns-blocklists", inherited_from: "preset" }
+                : { source: "preset" },
+              "config.branch": { source: "preset" },
+              "config.token": { source: "override" },
+            }
+          : {},
+        chain: [],
+        preset_problem: hasPreset ? 'preset "hagezi-pro": credential secret moved-token not found' : null,
+        revision: "rev-p1",
+      };
+    };
+
+    const api = mockApi([
+      { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
+      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "hagezi", name: "HaGeZi" })] }) },
+      { path: "/feed-providers/hagezi/status", body: () => makeProviderStatus({ provider: "hagezi", name: "HaGeZi" }) },
+      { path: "/feed-providers/hagezi/resolved", body: () => resolvedView() },
+      {
+        method: "PUT",
+        path: "/feed-providers/hagezi",
+        body: (c: Call) => {
+          stored = c.body as FeedProviderDef;
+          return stored;
+        },
+      },
+      { path: "/secrets", body: { items: [makeSecret({ name: "other-secret" })] } },
+      { path: "/proxies", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+
+    const { unmount } = renderLive("/providers/hagezi/settings");
+
+    // 1) preset_problem + inherited vs overridden labels shown from Core's resolved view.
+    expect(await screen.findByText("Preset problem")).toBeInTheDocument();
+    expect(screen.getByText(/credential secret moved-token not found/)).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Repository owner · From preset" })).toBeInTheDocument();
+    const repoFieldset = screen.getByRole("group", { name: "Repository name · Overridden" });
+    expect(within(repoFieldset).getByLabelText<HTMLInputElement>("Repository name").value).toBe("custom-fork");
+
+    // 2) Reset Repository name -> previews preset baseline, saves without pinning owner/branch.
+    fireEvent.click(within(repoFieldset).getByRole("button", { name: /Reset/i }));
+    expect(screen.getByLabelText<HTMLInputElement>("Repository name").value).toBe("dns-blocklists");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(stored.config).toEqual({ token: "${secret:moved-token}" });
+    expect(Object.hasOwn(stored.config as Record<string, unknown>, "owner")).toBe(false);
+    expect(Object.hasOwn(stored.config as Record<string, unknown>, "branch")).toBe(false);
+
+    // 3) Detach from preset shows unresolved dependencies, supports Cancel without altering saved provider.
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(screen.getByText("Unresolved dependencies")).toBeInTheDocument();
+    expect(screen.getByText(/Secret "moved-token" is missing or was moved/)).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain("${secret:");
+
+    const putsBeforeCancel = api.calls.filter((c) => c.method === "PUT").length;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(putsBeforeCancel);
+    expect(screen.getByText("Using preset hagezi-pro")).toBeInTheDocument();
+
+    // 4) Detach and Save -> retains effective settings, overrides, and credential references across reload.
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(stored.preset).toBeNull();
+    expect(stored.config).toEqual({
+      owner: "hagezi",
+      repo: "dns-blocklists",
+      branch: "main",
+      token: "${secret:moved-token}",
+    });
+    expect(stored.trigger).toEqual({ kind: "dynamic", min_interval: "15m" });
+
+    unmount();
+    renderLive("/providers/hagezi/settings");
+    expect(await screen.findByLabelText<HTMLInputElement>("Repository owner")).toHaveValue("hagezi");
+    expect(screen.getByLabelText<HTMLInputElement>("Repository name")).toHaveValue("dns-blocklists");
+    expect(screen.queryByText(/Using preset/)).toBeNull();
+  });
+});

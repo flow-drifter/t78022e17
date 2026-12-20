@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   ArrowRight,
   ChevronDown,
-  Download,
   FolderGit2,
   Plus,
   RefreshCw,
@@ -14,14 +13,13 @@ import {
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { nextOrder, readOrder } from "@/api/order";
+import { useSecrets } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
   useApplyProviderFiles,
   useCheckProviderNow,
   useDownloadModules,
-  useFeedPresets,
-  useInstallFeedPreset,
   useProbeProviderFiles,
   useProviderChecks,
   useProviderDiscoveries,
@@ -94,7 +92,20 @@ import {
   ProviderDiscoveryReviewSection,
   type DiscoveryReviewState,
 } from "./provider-discoveries";
-import { applySource, ProviderSource, type SourceDraft } from "./provider-source";
+import {
+  InstallPresetPanel,
+  PresetInstallOutcomeBanner,
+  presetIdOf,
+  ProviderPresetSection,
+  type PresetInstallOutcome,
+} from "./provider-presets";
+import {
+  applySource,
+  isSourceDraftDirty,
+  ProviderSource,
+  validateProviderSourceDraft,
+  type SourceDraft,
+} from "./provider-source";
 import {
   buildProviderTrigger,
   isTriggerDraftDirty,
@@ -102,6 +113,7 @@ import {
   validateTriggerDraft,
   type TriggerDraft,
 } from "./provider-trigger";
+import { asRecord } from "./helpers";
 import { describeQueueActivity } from "./queue-activity";
 import { EntityConflictBanner } from "./references";
 import { shouldSelectLiveRow } from "./resources";
@@ -563,60 +575,11 @@ function hasUnescapedStar(match: string): boolean {
   return false;
 }
 
-function InstallPresetPanel() {
-  const { notify } = useLiveSession();
-  const presetsQuery = useFeedPresets();
-  const installPreset = useInstallFeedPreset();
-  const [selectedId, setSelectedId] = useState("");
-
-  const presets = presetsQuery.data ?? [];
-  const chosen = presets.find((p) => p.id === selectedId);
-
-  async function handleInstall() {
-    if (!chosen) throw new Error("Choose a preset.");
-    try {
-      await installPreset.mutateAsync(chosen.id);
-      notify(`Installed preset ${chosen.title}`);
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  return (
-    <PanelAction
-      label="Install preset"
-      icon={<Download size={15} />}
-      title="Install feed preset"
-      submit="Install preset"
-      submitDisabled={!chosen || installPreset.isPending}
-      onOpen={() => setSelectedId("")}
-      apply={handleInstall}
-    >
-      {presetsQuery.isPending && <p>Loading presets…</p>}
-      {presetsQuery.error && <Note severity="warning">{errorMessage(presetsQuery.error)}</Note>}
-      <div className="field">
-        <span>Preset</span>
-        <Choice
-          label="Preset"
-          value={selectedId}
-          inherited="Choose a preset…"
-          options={presets.map((p) => ({
-            value: p.id,
-            label: `${escapeControl(p.title)}${p.installed ? " (installed)" : ""}`,
-          }))}
-          unavailable={(id) => (presets.find((p) => p.id === id)?.installed ? "Installed" : undefined)}
-          onChange={setSelectedId}
-        />
-      </div>
-      {chosen && <p>{escapeControl(chosen.description)}</p>}
-    </PanelAction>
-  );
-}
-
 function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const modulesQuery = useDownloadModules();
   const queuesQuery = useEntities("sqs-queues");
+  const proxiesQuery = useEntities("proxies");
   const saveProvider = useSaveEntity("feed-providers");
 
   const [generatedId, setGeneratedId] = useState(generateEntityId);
@@ -624,18 +587,28 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const [moduleId, setModuleId] = useState("http");
   const [source, setSource] = useState<SourceDraft>({});
   const [triggerDraft, setTriggerDraft] = useState<TriggerDraft>({});
-  const [triggerErrors, setTriggerErrors] = useState<Record<string, string>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
 
   const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
+  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isError;
 
   async function handleCreate() {
     const trimmedName = name.trim();
-    if (!trimmedName) throw new Error("Enter a provider name.");
-    const errs = validateTriggerDraft(undefined, triggerDraft);
+    const errs: Record<string, string> = {
+      ...validateProviderSourceDraft(moduleId, { module: moduleId }, source, {
+        requireFields: true,
+        proxies: proxiesQuery.data,
+        proxiesConfirmed,
+      }),
+      ...validateTriggerDraft(undefined, triggerDraft, { requireQueue: true }),
+    };
+    if (!trimmedName) {
+      errs.name = "Enter a provider name.";
+    }
     if (Object.keys(errs).length > 0) {
-      setTriggerErrors(errs);
-      throw new Error(Object.values(errs)[0] ?? "Fix the highlighted schedule settings.");
+      setFieldErrors(errs);
+      throw new Error(Object.values(errs)[0] ?? "Fix the highlighted settings.");
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
 
@@ -648,7 +621,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
     } catch (e) {
       const feedback = mapWriteError(e);
       if (Object.keys(feedback.fields).length > 0) {
-        setTriggerErrors(feedback.fields);
+        setFieldErrors(feedback.fields);
       }
       throw new Error(feedback.message, { cause: e });
     }
@@ -667,13 +640,26 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         setModuleId("http");
         setSource({});
         setTriggerDraft({});
-        setTriggerErrors({});
+        setFieldErrors({});
       }}
       apply={handleCreate}
     >
       <label className="field">
         <span>Name</span>
-        <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="My feed source" />
+        <input
+          value={name}
+          maxLength={100}
+          onChange={(e) => {
+            setName(e.target.value);
+            setFieldErrors({});
+          }}
+          placeholder="My feed source"
+        />
+        {fieldErrors.name && (
+          <span className="field-error" role="alert">
+            {fieldErrors.name}
+          </span>
+        )}
       </label>
       <div className="field">
         <span>Module</span>
@@ -694,19 +680,28 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
           onChange={(next) => {
             setModuleId(next);
             setSource(next === "emerging_threats" ? { config: { suricata_version: "8.0.7" } } : {});
+            setFieldErrors({});
           }}
         />
       </div>
-      <ProviderSource provider={{ module: moduleId }} draft={source} onChange={setSource} />
+      <ProviderSource
+        provider={{ module: moduleId }}
+        draft={source}
+        fieldErrors={fieldErrors}
+        onChange={(next) => {
+          setSource(next);
+          setFieldErrors({});
+        }}
+      />
       <ProviderTriggerEditor
         saved={undefined}
         draft={triggerDraft}
         queues={queues}
         onChange={(next) => {
           setTriggerDraft(next);
-          setTriggerErrors({});
+          setFieldErrors({});
         }}
-        fieldErrors={triggerErrors}
+        fieldErrors={fieldErrors}
         showKindSwitchNotice={false}
       />
     </PanelAction>
@@ -730,7 +725,9 @@ export function LiveProvidersPage({
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
+  const { notify } = useLiveSession();
   const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled" | "review">("all");
+  const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
 
   const providers = providersQuery.data ?? [];
   const listStatusState = statusReadState(statusesQuery.isPending, statusesQuery.isError);
@@ -802,9 +799,25 @@ export function LiveProvidersPage({
             },
           ]}
         />
-        <InstallPresetPanel />
+        <InstallPresetPanel
+          onInstalled={(outcome) => {
+            setPresetOutcome(outcome);
+            notify(
+              outcome.installed.created
+                ? `Installed preset ${outcome.preset.title}`
+                : `Updated preset ${outcome.preset.title}`,
+            );
+          }}
+        />
         <CreateProviderPanel go={go} />
       </div>
+      {presetOutcome && (
+        <PresetInstallOutcomeBanner
+          outcome={presetOutcome}
+          go={go}
+          onDismiss={() => setPresetOutcome(null)}
+        />
+      )}
       <div className="grid-scroll">
         <table aria-label="Feed providers" className="grid providers">
           <thead>
@@ -2380,6 +2393,7 @@ interface ProviderSettingsDraft {
   name?: string;
   enabled?: boolean;
   trigger?: TriggerDraft;
+  detached?: boolean;
 }
 
 interface ProviderSettingsState {
@@ -2416,11 +2430,25 @@ function isProviderDraftDirty(
   triggerInherited = false,
 ): boolean {
   return (
+    Boolean(draft.detached) ||
     (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
     (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
     isTriggerDraftDirty(provider.trigger, draft.trigger, triggerInherited) ||
-    Object.keys(draft.source ?? {}).length > 0
+    isSourceDraftDirty(draft.source)
   );
+}
+
+function buildDetachedProviderBase(stored: FeedProviderDef, effective: FeedProviderDef): FeedProviderDef {
+  const effectiveConfig = structuredClone(asRecord(effective.config));
+  const next: FeedProviderDef = {
+    ...stored,
+    preset: null,
+    config: effectiveConfig,
+  };
+  if (effective.trigger !== undefined) {
+    next.trigger = structuredClone(effective.trigger);
+  }
+  return next;
 }
 
 function ProviderSettingsForm({
@@ -2442,19 +2470,28 @@ function ProviderSettingsForm({
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("feed-providers");
   const queuesQuery = useEntities("sqs-queues");
+  const proxiesQuery = useEntities("proxies");
+  const storesQuery = useEntities("trust-stores");
+  const secretsQuery = useSecrets();
 
   const liveEffective = useMemo(
     () => ({ ...provider, ...asProviderDef(resolved.effective, provider) }),
     [provider, resolved.effective],
   );
   const liveStored = useMemo(() => asProviderDef(resolved.stored, provider), [provider, resolved.stored]);
+  const liveInherited = useMemo(() => asProviderDef(resolved.inherited, {}), [resolved.inherited]);
 
   const { editSnapshot, draft, saveError, serverErrors, conflict } = settingsState;
 
   const activeProvider = editSnapshot?.effective ?? liveEffective;
   const activeStored = editSnapshot?.base.stored ?? liveStored;
-  const triggerInherited = Boolean(activeProvider.preset && activeStored.trigger === undefined);
-  const canResetTriggerToPreset = Boolean(activeProvider.preset && !triggerInherited);
+  const detached = Boolean(draft.detached);
+  const triggerInherited = Boolean(activeProvider.preset && !detached && activeStored.trigger === undefined);
+  const canResetTriggerToPreset = Boolean(activeProvider.preset && !detached && !triggerInherited);
+  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isError;
+  const secretsConfirmed = secretsQuery.isSuccess && !secretsQuery.isError;
+  const storesConfirmed = storesQuery.isSuccess && !storesQuery.isError;
+  const queuesConfirmed = queuesQuery.isSuccess && !queuesQuery.isError;
 
   const name = draft.name ?? activeProvider.name ?? "";
   const enabled = draft.enabled ?? activeProvider.enabled !== false;
@@ -2508,23 +2545,29 @@ function ProviderSettingsForm({
 
   async function handleSave(reviewed: IntentConflict<FeedProviderDef> | null) {
     patchSettings({ saveError: "", serverErrors: {} });
-    if (triggerDirty) {
-      const errs = validateTriggerDraft(activeProvider.trigger, draft.trigger);
-      if (Object.keys(errs).length > 0) {
-        patchSettings({
-          serverErrors: errs,
-          saveError: Object.values(errs)[0] ?? "Fix the highlighted schedule settings.",
-        });
-        return;
-      }
+    const validationErrors: Record<string, string> = {
+      ...validateProviderSourceDraft(activeProvider.module, activeProvider, draft.source ?? {}, {
+        requireFields: false,
+        proxies: proxiesQuery.data,
+        proxiesConfirmed,
+      }),
+      ...(triggerDirty ? validateTriggerDraft(activeProvider.trigger, draft.trigger) : {}),
+    };
+    if (Object.keys(validationErrors).length > 0) {
+      patchSettings({
+        serverErrors: validationErrors,
+        saveError: Object.values(validationErrors)[0] ?? "Fix the highlighted settings.",
+      });
+      return;
     }
     const base = editSnapshot?.base ?? { stored: liveStored, revision: resolved.revision ?? null };
     let mine: FeedProviderDef;
     try {
-      mine = applySource(base.stored, draft.source ?? {});
+      const saveTarget = draft.detached ? buildDetachedProviderBase(base.stored, activeProvider) : base.stored;
+      mine = applySource(saveTarget, draft.source ?? {});
       if (draft.name !== undefined) mine.name = draft.name.trim();
       if (draft.enabled !== undefined) mine.enabled = draft.enabled;
-      if (draft.trigger?.resetToDefault) {
+      if (draft.trigger?.resetToDefault && !draft.detached) {
         delete mine.trigger;
       } else if (triggerDirty) {
         mine.trigger = buildProviderTrigger(activeProvider.trigger, draft.trigger);
@@ -2536,7 +2579,8 @@ function ProviderSettingsForm({
     }
     try {
       const sourceEdited =
-        Object.keys(draft.source ?? {}).length > 0 ||
+        isSourceDraftDirty(draft.source) ||
+        Boolean(draft.detached) ||
         (draft.enabled === true && activeProvider.enabled === false);
       await saveProvider.mutateAsync({
         id: provider.id,
@@ -2604,6 +2648,23 @@ function ProviderSettingsForm({
         )
       }
     >
+      <ProviderPresetSection
+        provider={activeProvider}
+        detached={detached}
+        deps={{
+          presetProblem: resolved.preset_problem,
+          secrets: secretsQuery.data ?? [],
+          secretsConfirmed,
+          proxies: proxiesQuery.data ?? [],
+          proxiesConfirmed,
+          stores: storesQuery.data ?? [],
+          storesConfirmed,
+          queues: queuesQuery.data ?? [],
+          queuesConfirmed,
+        }}
+        onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
+        onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
+      />
       <label className="field">
         <span>Name</span>
         <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
@@ -2612,6 +2673,14 @@ function ProviderSettingsForm({
       <ProviderSource
         provider={activeProvider}
         draft={draft.source ?? {}}
+        fieldErrors={serverErrors}
+        inheritance={{
+          presetId: presetIdOf(activeProvider.preset),
+          storedConfig: asRecord(activeStored.config),
+          inheritedConfig: asRecord(liveInherited.config),
+          provenance: resolved.provenance,
+          detached,
+        }}
         onChange={(source) => updateDraft((d) => ({ ...d, source }))}
       />
       <ProviderTriggerEditor
