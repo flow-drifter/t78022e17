@@ -7,7 +7,7 @@ import {
   MonitorSmartphone,
   Router,
 } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/errors";
+import { errorMessage } from "@/api/errors";
 import { lancaEventOf, useUiEvent } from "@/api/events";
 import { saveBlob } from "@/api/http";
 import {
