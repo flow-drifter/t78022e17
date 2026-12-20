@@ -677,6 +677,8 @@ function LivePageContent({
           selectRow={selectRow("networks")}
           search={search}
           onSearchChange={onSearchChange}
+          filters={filters}
+          onRouteChange={updateRoute}
         />
       );
     case "clients":
