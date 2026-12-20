@@ -5,10 +5,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::BufRead;
 
+use jiff::Timestamp;
+use picket_rules::formats::{Directive, parse_directive};
 use picket_rules::suricata::{OriginalSignature, parse_original_signature};
 use rusqlite::{Connection, Transaction, params};
 
 use crate::config::model::Mode;
+
+/// One parsed original Suricata signature together with any explicit `picket-first-seen`
+/// timestamp (clamped to the run time).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedSig {
+    pub sig: OriginalSignature,
+    pub first_seen: Option<Timestamp>,
+}
 
 /// Diff counts for a feed's original Suricata signatures.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,22 +48,28 @@ pub struct StoredSig {
 /// bounded line reader (`DEFAULT_MAX_LINE_LEN`) and skipping overlong or invalid UTF-8 lines just
 /// like `picket_rules::formats::parse_lines`.
 ///
-/// Within one download, duplicate `(gid, sid)` entries keep the higher `rev` (or the later line
-/// when `rev` is equal). Comments, blank lines, and malformed rules are skipped (malformed rules
-/// are already counted as syntax errors by `picket_rules::formats::parse_feed`).
-pub fn parse_from_reader<R: BufRead>(reader: R) -> std::io::Result<BTreeMap<(u32, u32), OriginalSignature>> {
-    parse_from_reader_with_limit(reader, picket_rules::formats::DEFAULT_MAX_LINE_LEN)
+/// Tracks `picket-first-seen` comment directives (clamped to `run_time`). Within one file,
+/// duplicate `(gid, sid)` entries keep the higher `rev` (or the later line when `rev` is equal)
+/// and the earliest `first_seen` timestamp. Comments, blank lines, and malformed rules are skipped
+/// (malformed rules are already counted as syntax errors by `picket_rules::formats::parse_feed`).
+pub fn parse_from_reader<R: BufRead>(
+    reader: R,
+    run_time: Timestamp,
+) -> std::io::Result<BTreeMap<(u32, u32), StagedSig>> {
+    parse_from_reader_with_limit(reader, picket_rules::formats::DEFAULT_MAX_LINE_LEN, run_time)
 }
 
 /// Variant of [`parse_from_reader`] enforcing an explicit maximum line length in bytes.
 pub fn parse_from_reader_with_limit<R: BufRead>(
     mut reader: R,
     max_line_len: usize,
-) -> std::io::Result<BTreeMap<(u32, u32), OriginalSignature>> {
+    run_time: Timestamp,
+) -> std::io::Result<BTreeMap<(u32, u32), StagedSig>> {
     use picket_rules::formats::{ReadLine, read_bounded_line};
 
-    let mut out: BTreeMap<(u32, u32), OriginalSignature> = BTreeMap::new();
+    let mut out: BTreeMap<(u32, u32), StagedSig> = BTreeMap::new();
     let mut buf = Vec::with_capacity(256);
+    let mut current_first_seen: Option<Timestamp> = None;
     loop {
         match read_bounded_line(&mut reader, &mut buf, max_line_len)? {
             ReadLine::Eof => break,
@@ -64,14 +80,40 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
             continue;
         };
         let text = text.trim_start_matches('\u{feff}');
+        let trimmed = text.trim();
+        if let Some(comment) =
+            picket_rules::formats::comment_body(picket_rules::formats::Format::Suricata, trimmed)
+        {
+            match parse_directive(comment, run_time) {
+                Some(Directive::Date(t)) => current_first_seen = Some(t),
+                Some(Directive::Reset | Directive::Invalid) => current_first_seen = None,
+                None => {}
+            }
+            continue;
+        }
         let Some(sig) = parse_original_signature(text) else {
             continue;
         };
         let key = (sig.gid, sig.sid);
-        match out.get(&key) {
-            Some(prev) if prev.rev > sig.rev => {}
-            _ => {
-                out.insert(key, sig);
+        match out.get_mut(&key) {
+            Some(prev) => {
+                let earliest = prev
+                    .first_seen
+                    .unwrap_or(run_time)
+                    .min(current_first_seen.unwrap_or(run_time));
+                prev.first_seen = (earliest < run_time).then_some(earliest);
+                if prev.sig.rev <= sig.rev {
+                    prev.sig = sig;
+                }
+            }
+            None => {
+                out.insert(
+                    key,
+                    StagedSig {
+                        sig,
+                        first_seen: current_first_seen.filter(|t| *t < run_time),
+                    },
+                );
             }
         }
     }
@@ -171,8 +213,8 @@ pub fn compute_diff(
 /// Computes `(added, removed)` comparing `ours` against a held run's `held` signature map.
 pub fn diff_staged(
     mode: Mode,
-    ours: &BTreeMap<(u32, u32), OriginalSignature>,
-    held: &BTreeMap<(u32, u32), OriginalSignature>,
+    ours: &BTreeMap<(u32, u32), StagedSig>,
+    held: &BTreeMap<(u32, u32), StagedSig>,
 ) -> (u64, u64) {
     match mode {
         Mode::Drop => (0, 0),
@@ -188,37 +230,63 @@ pub fn diff_staged(
     }
 }
 
+fn earliest_first_seen<'a>(
+    existing: &'a str,
+    staged: Option<Timestamp>,
+    buf: &'a mut Option<String>,
+) -> &'a str {
+    let Some(t) = staged else {
+        return existing;
+    };
+    let use_staged = crate::util::parse_ts(existing).is_none_or(|old| t < old);
+    if use_staged {
+        *buf = Some(crate::util::ts(&t));
+        buf.as_deref().unwrap_or(existing)
+    } else {
+        existing
+    }
+}
+
+struct ExistingSig {
+    rev: u32,
+    raw: String,
+    first_seen_at: String,
+}
+
 fn upsert_staged_signatures(
     tx: &Transaction<'_>,
     feed: &str,
     run_id: i64,
     run_ts: &str,
     mode: Mode,
-    existing: &HashMap<(u32, u32), (u32, String)>,
-    staged: &BTreeMap<(u32, u32), OriginalSignature>,
+    existing: &HashMap<(u32, u32), ExistingSig>,
+    staged: &BTreeMap<(u32, u32), StagedSig>,
 ) -> rusqlite::Result<(u64, bool)> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO feed_suricata_signatures(
             feed_id, gid, sid, rev, raw, action, msg, first_run, first_seen_at, last_seen_at, dropped_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, NULL)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL)",
     )?;
     let mut update_full = tx.prepare_cached(
         "UPDATE feed_suricata_signatures
-         SET rev = ?4, raw = ?5, action = ?6, msg = ?7, last_seen_at = ?8, dropped_at = NULL
+         SET rev = ?4, raw = ?5, action = ?6, msg = ?7, first_seen_at = ?8, last_seen_at = ?9, dropped_at = NULL
          WHERE feed_id = ?1 AND gid = ?2 AND sid = ?3",
     )?;
     let mut touch_seen = tx.prepare_cached(
         "UPDATE feed_suricata_signatures
-         SET last_seen_at = ?4, dropped_at = NULL
+         SET first_seen_at = ?4, last_seen_at = ?5, dropped_at = NULL
          WHERE feed_id = ?1 AND gid = ?2 AND sid = ?3",
     )?;
     let mut added = 0u64;
     let mut content_changed = false;
-    for (&(gid, sid), sig) in staged {
+    for (&(gid, sid), entry) in staged {
+        let sig = &entry.sig;
         let gid_i = i64::from(gid);
         let sid_i = i64::from(sid);
         let rev_i = i64::from(sig.rev);
-        let Some((old_rev, old_raw)) = existing.get(&(gid, sid)) else {
+        let Some(old) = existing.get(&(gid, sid)) else {
+            let fs_buf = entry.first_seen.map(|t| crate::util::ts(&t));
+            let first_seen_at = fs_buf.as_deref().unwrap_or(run_ts);
             insert.execute(params![
                 feed,
                 gid_i,
@@ -228,19 +296,22 @@ fn upsert_staged_signatures(
                 &sig.action,
                 sig.msg.as_deref(),
                 run_id,
+                first_seen_at,
                 run_ts,
             ])?;
             added = added.saturating_add(1);
             content_changed = true;
             continue;
         };
+        let mut fs_buf = None;
+        let first_seen_at = earliest_first_seen(&old.first_seen_at, entry.first_seen, &mut fs_buf);
         let should_replace = match mode {
             Mode::Replace => true,
-            Mode::Aggregate => sig.rev >= *old_rev,
+            Mode::Aggregate => sig.rev >= old.rev,
             Mode::Drop => false,
         };
         if should_replace {
-            content_changed |= sig.rev != *old_rev || sig.raw != *old_raw;
+            content_changed |= sig.rev != old.rev || sig.raw != old.raw;
             update_full.execute(params![
                 feed,
                 gid_i,
@@ -249,10 +320,11 @@ fn upsert_staged_signatures(
                 &sig.raw,
                 &sig.action,
                 sig.msg.as_deref(),
+                first_seen_at,
                 run_ts,
             ])?;
         } else {
-            touch_seen.execute(params![feed, gid_i, sid_i, run_ts])?;
+            touch_seen.execute(params![feed, gid_i, sid_i, first_seen_at, run_ts])?;
         }
     }
     Ok((added, content_changed))
@@ -263,8 +335,8 @@ fn reconcile_missing_signatures(
     feed: &str,
     run_ts: &str,
     mode: Mode,
-    existing: &HashMap<(u32, u32), (u32, String)>,
-    staged: &BTreeMap<(u32, u32), OriginalSignature>,
+    existing: &HashMap<(u32, u32), ExistingSig>,
+    staged: &BTreeMap<(u32, u32), StagedSig>,
 ) -> rusqlite::Result<(u64, bool)> {
     let mut removed = 0u64;
     let mut content_changed = false;
@@ -303,7 +375,7 @@ pub fn apply_in(
     run_id: i64,
     run_ts: &str,
     mode: Mode,
-    staged: &BTreeMap<(u32, u32), OriginalSignature>,
+    staged: &BTreeMap<(u32, u32), StagedSig>,
 ) -> rusqlite::Result<(SigDiff, bool)> {
     let existing = existing_keys(tx, feed)?;
     let prev_total = existing.len() as u64;
@@ -340,6 +412,36 @@ pub fn apply_in(
         SigDiff {
             added,
             removed,
+            total,
+            prev_total,
+        },
+        content_changed,
+    ))
+}
+
+/// Applies `staged` original Suricata signatures additively for a provider-feed merge
+/// (`Work::Import` with `modes.suricata == aggregate`). Preserves unrelated signatures and
+/// their `dropped_at` timestamps untouched while respecting `(gid, sid)` identity, `rev`
+/// precedence, and earliest `first_seen_at`.
+pub fn apply_import_in(
+    tx: &Transaction<'_>,
+    feed: &str,
+    run_id: i64,
+    run_ts: &str,
+    staged: &BTreeMap<(u32, u32), StagedSig>,
+) -> rusqlite::Result<(SigDiff, bool)> {
+    let existing = existing_keys(tx, feed)?;
+    let prev_total = existing.len() as u64;
+    let (added, content_changed) =
+        upsert_staged_signatures(tx, feed, run_id, run_ts, Mode::Aggregate, &existing, staged)?;
+    let total = prev_total.saturating_add(added);
+    if content_changed || (total > 0 && feed_meta(tx, feed)?.1.is_none()) {
+        refresh_meta_in(tx, feed)?;
+    }
+    Ok((
+        SigDiff {
+            added,
+            removed: 0,
             total,
             prev_total,
         },
@@ -529,9 +631,10 @@ fn existing_key_set(c: &Connection, feed: &str) -> rusqlite::Result<std::collect
     Ok(set)
 }
 
-fn existing_keys(c: &Connection, feed: &str) -> rusqlite::Result<HashMap<(u32, u32), (u32, String)>> {
-    let mut st =
-        c.prepare_cached("SELECT gid, sid, rev, raw FROM feed_suricata_signatures WHERE feed_id = ?1")?;
+fn existing_keys(c: &Connection, feed: &str) -> rusqlite::Result<HashMap<(u32, u32), ExistingSig>> {
+    let mut st = c.prepare_cached(
+        "SELECT gid, sid, rev, raw, first_seen_at FROM feed_suricata_signatures WHERE feed_id = ?1",
+    )?;
     let mut map = HashMap::new();
     let mut rows = st.query([feed])?;
     while let Some(r) = rows.next()? {
@@ -539,7 +642,15 @@ fn existing_keys(c: &Connection, feed: &str) -> rusqlite::Result<HashMap<(u32, u
         let sid = u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
         let rev = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
         let raw: String = r.get(3)?;
-        map.insert((gid, sid), (rev, raw));
+        let first_seen_at: String = r.get(4)?;
+        map.insert(
+            (gid, sid),
+            ExistingSig {
+                rev,
+                raw,
+                first_seen_at,
+            },
+        );
     }
     Ok(map)
 }
@@ -551,6 +662,7 @@ mod tests {
 
     #[test]
     fn skips_invalid_utf8_and_overlong_lines_without_aborting() {
+        let run_time: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
         let valid1 = b"alert dns any any -> any any (msg:\"ok1\"; dns.query; content:\"a.example\"; sid:1001; rev:1;)\n";
         let bad_utf8 = b"alert dns any any -> any any (msg:\"\xff\xfe\"; dns.query; content:\"bad.example\"; sid:1002; rev:1;)\n";
         let pad = "a".repeat(200);
@@ -565,11 +677,42 @@ mod tests {
         data.extend_from_slice(overlong.as_bytes());
         data.extend_from_slice(valid2);
 
-        let parsed = parse_from_reader_with_limit(Cursor::new(data), 160).unwrap();
+        let parsed = parse_from_reader_with_limit(Cursor::new(data), 160, run_time).unwrap();
         assert_eq!(parsed.len(), 2, "{parsed:?}");
         assert!(parsed.contains_key(&(1, 1001)));
         assert!(parsed.contains_key(&(1, 1004)));
         assert!(!parsed.contains_key(&(1, 1002)));
         assert!(!parsed.contains_key(&(1, 1003)));
+    }
+
+    #[test]
+    fn parses_first_seen_directives_and_keeps_earliest_with_highest_rev() {
+        let run_time: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+        let data = concat!(
+            "# picket-first-seen: 2020-02-03T00:00:00Z\n",
+            "alert http any any -> any any (msg:\"old\"; http.uri; content:\"/a\"; sid:3001; rev:1;)\n",
+            "# picket-first-seen: 2024-01-01T00:00:00Z\n",
+            "alert http any any -> any any (msg:\"newer\"; http.uri; content:\"/a2\"; sid:3001; rev:2;)\n",
+            "# picket-first-seen: 2099-01-01T00:00:00Z\n",
+            "alert http any any -> any any (msg:\"clamped\"; http.uri; content:\"/b\"; sid:3002; rev:1;)\n",
+            "# picket-first-seen: none\n",
+            "alert http any any -> any any (msg:\"reset\"; http.uri; content:\"/c\"; sid:3003; rev:1;)\n",
+        );
+        let parsed = parse_from_reader(Cursor::new(data.as_bytes()), run_time).unwrap();
+        assert_eq!(parsed.len(), 3);
+        let s1 = &parsed[&(1, 3001)];
+        assert_eq!(s1.sig.rev, 2);
+        assert_eq!(s1.sig.msg.as_deref(), Some("newer"));
+        assert_eq!(s1.first_seen, Some("2020-02-03T00:00:00Z".parse().unwrap()));
+        assert_eq!(
+            parsed[&(1, 3002)].first_seen,
+            None,
+            "future timestamp clamped to run_time"
+        );
+        assert_eq!(
+            parsed[&(1, 3003)].first_seen,
+            None,
+            "picket-first-seen: none resets date"
+        );
     }
 }

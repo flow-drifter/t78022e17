@@ -214,7 +214,18 @@ impl Operation {
             Self::Import { replace: true, .. } if !def.is_manual() => Err(SaveError::Invalid(
                 "replacing a provider feed's entries is refused: its next download would undo it; merge instead".into(),
             )),
-            Self::Import { settings, .. } => super::transfer::existing_query(def, settings),
+            Self::Import { settings, .. } => {
+                super::transfer::existing_query(def, settings)?;
+                if !def.is_manual()
+                    && def.format == crate::config::model::FeedFormat::Suricata
+                    && def.modes.suricata.mode == crate::config::model::Mode::Replace
+                {
+                    return Err(SaveError::Invalid(
+                        "merging into a Suricata provider feed cannot keep original signatures while modes.suricata is replace (the next provider download would overwrite them); switch modes.suricata to aggregate to merge originals, or to drop to ignore them".into(),
+                    ));
+                }
+                Ok(())
+            }
             _ if !def.is_manual() => Err(SaveError::Invalid(format!(
                 "{:?} is a provider feed: its file comes from its provider",
                 def.id

@@ -386,7 +386,7 @@ pub(super) struct Parsed {
     pub(super) misp_type: Option<String>,
     /// Original Suricata signatures deduplicated by `(gid, sid)` when `format == suricata` and
     /// `modes.suricata != drop`.
-    pub(super) suricata_sigs: BTreeMap<(u32, u32), picket_rules::suricata::OriginalSignature>,
+    pub(super) suricata_sigs: BTreeMap<(u32, u32), super::suricata_sigs::StagedSig>,
 }
 
 /// The file as the parser reads it, reporting the bytes read to the job ([`Msg::Progress`]),
@@ -596,8 +596,8 @@ fn parse_thread(
     let mut suricata_sigs = BTreeMap::new();
     if params.format == crate::config::model::FeedFormat::Suricata && params.suricata_mode() != Mode::Drop {
         let max_line_len = cfg.max_line_len;
-        let parsed_sigs =
-            open().and_then(|r| super::suricata_sigs::parse_from_reader_with_limit(r, max_line_len));
+        let parsed_sigs = open()
+            .and_then(|r| super::suricata_sigs::parse_from_reader_with_limit(r, max_line_len, run_time));
         file_failed()?;
         suricata_sigs = parsed_sigs.map_err(|e| ParseFailed::read(&e))?;
     }
@@ -771,9 +771,9 @@ struct Run {
     /// the entry-count gates run in [`IngestJob::joined`] using `Joined::staged_by_type`.
     streamed: bool,
     /// Staged original Suricata signatures for this run (when `format == suricata` and not `drop`).
-    staged_sigs: BTreeMap<(u32, u32), picket_rules::suricata::OriginalSignature>,
+    staged_sigs: BTreeMap<(u32, u32), super::suricata_sigs::StagedSig>,
     /// Original Suricata signatures of the held run being compared against.
-    held_sigs: Option<BTreeMap<(u32, u32), picket_rules::suricata::OriginalSignature>>,
+    held_sigs: Option<BTreeMap<(u32, u32), super::suricata_sigs::StagedSig>>,
     /// Original Suricata signature diff against active signatures (for gates and non-applied rows).
     sig_diff: super::suricata_sigs::SigDiff,
     /// When a later download on a confirmed-format feed fails format compatibility verification.
@@ -832,11 +832,17 @@ pub(super) fn import_binding_refusal(
     row: &store::PendingImport,
     format: FeedFormat,
     options: &FormatOptions,
+    suricata_mode: Mode,
 ) -> rusqlite::Result<Option<&'static str>> {
     let binding = &row.binding;
     if !FormatOptions::reads_alike(binding.format, &binding.format_options, format, options) {
         return Ok(Some(
             "the feed's format or format_options changed after the import was received",
+        ));
+    }
+    if format == FeedFormat::Suricata && suricata_mode == Mode::Replace {
+        return Ok(Some(
+            "the feed's modes.suricata changed to replace after the import was received",
         ));
     }
     if format != FeedFormat::MispWarninglist || !store::source_current(db, &row.feed, row.source_gen)? {
@@ -894,6 +900,7 @@ impl IngestJob {
             let (id, f2, sgen) = (*import, feed.clone(), *source_gen);
             let format = def.format;
             let options = def.format_options.clone();
+            let suricata_mode = def.modes.suricata.mode;
             let queued = self
                 .state
                 .db
@@ -904,7 +911,7 @@ impl IngestJob {
                     else {
                         return Ok::<_, anyhow::Error>(None);
                     };
-                    let refusal = import_binding_refusal(&tx, &row, format, &options)?;
+                    let refusal = import_binding_refusal(&tx, &row, format, &options, suricata_mode)?;
                     Ok(Some((row, refusal)))
                 })
                 .await?;
@@ -1035,7 +1042,13 @@ impl IngestJob {
                         let Some(a) = store::import_attempt(&tx, id, &feed2, sgen, false)? else {
                             return Ok(None);
                         };
-                        let refusal = import_binding_refusal(&tx, &row, def.format, &def.format_options)?;
+                        let refusal = import_binding_refusal(
+                            &tx,
+                            &row,
+                            def.format,
+                            &def.format_options,
+                            def.modes.suricata.mode,
+                        )?;
                         (Some(a), Some((row, refusal)))
                     }
                     None => (None, None),
@@ -1846,12 +1859,20 @@ impl IngestJob {
                 // the stored configuration): edited since the import was checked, or during this
                 // run, so it no longer reads files alike, nothing is written or published here,
                 // and the run is stored rejected instead (`StaleAtPublication`).
+                let mut effective_suricata_mode = suricata_mode;
                 if let Some(row) = &import_binding {
                     let def = crate::config::store::load_feed(tx, &feed)?
                         .with_context(|| format!("the feed {feed} is gone"))?;
-                    if let Some(why) = import_binding_refusal(tx, row, def.format, &def.format_options)? {
+                    if let Some(why) = import_binding_refusal(
+                        tx,
+                        row,
+                        def.format,
+                        &def.format_options,
+                        def.modes.suricata.mode,
+                    )? {
                         return Err(anyhow::Error::new(StaleAtPublication(why)));
                     }
+                    effective_suricata_mode = def.modes.suricata.mode;
                 }
                 // The store (docs/decisions/0003-feed-storage.md, A feed run, step 7): the delta
                 // after the feed's segments and the new head. A store closed with its feed, or
@@ -1870,8 +1891,19 @@ impl IngestJob {
                             (0u64, 0u64, tot, false)
                         }
                     } else if work_is_import {
-                        let tot = super::suricata_sigs::active_count(tx, &feed)?;
-                        (0u64, 0u64, tot, false)
+                        if suricata_format && effective_suricata_mode == Mode::Aggregate {
+                            let (d, changed) = super::suricata_sigs::apply_import_in(
+                                tx,
+                                &feed,
+                                run_id,
+                                &run_ts,
+                                &staged_sigs,
+                            )?;
+                            (d.added, d.removed, d.total, changed)
+                        } else {
+                            let tot = super::suricata_sigs::active_count(tx, &feed)?;
+                            (0u64, 0u64, tot, false)
+                        }
                     } else if suricata_format {
                         let (d, changed) = super::suricata_sigs::apply_in(
                             tx,

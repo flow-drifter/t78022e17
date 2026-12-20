@@ -2814,3 +2814,427 @@ async fn an_import_cleanup_never_removes_another_feeds_record_with_the_same_id()
     })
     .await;
 }
+
+/// Merging compatible exports into an existing Suricata provider feed configured with
+/// `modes.suricata = aggregate` preserves original Suricata signatures additively across
+/// signature-only merges, mixed extracted/original merges, revision precedence, identical
+/// reimports, subsequent provider downloads and expiry, without altering the provider's source.
+#[tokio::test(flavor = "multi_thread")]
+async fn merging_original_suricata_signatures_into_an_aggregate_provider_feed() {
+    let initial = concat!(
+        "alert dns any any -> any any (msg:\"Prov DNS\"; dns.query; content:\"prov.example\"; bsize:12; sid:1001; rev:1;)\n",
+        "alert http any any -> any any (msg:\"Prov HTTP v1\"; http.uri; content:\"/prov\"; sid:1002; rev:1;)\n",
+    );
+    let body = std::sync::Arc::new(std::sync::Mutex::new(initial.to_string()));
+    let b = body.clone();
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| Reply::ok(b.lock().unwrap().clone())).await;
+    let c = core_with(Some(&srv)).await;
+    create_feed(
+        &c,
+        json!({
+            "id": "et-agg",
+            "name": "ET Agg",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/et.rules")},
+            "format": "suricata",
+            "category": "security",
+            "modes": {
+                "dns": {"mode": "aggregate", "expire_after": "1h"},
+                "ip": {"mode": "replace"},
+                "suricata": {"mode": "aggregate", "expire_after": "1h"}
+            }
+        }),
+    )
+    .await;
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&json!({
+            "id": "ids-agg",
+            "name": "IDS Agg",
+            "purpose": "ids",
+            "feeds": [{"feed": "et-agg"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    runs_done(&c, "et-agg", 1).await;
+
+    async fn read_last(c: &Core) -> Option<String> {
+        c.state
+            .db
+            .read(|db| {
+                Ok::<_, anyhow::Error>(db.query_row(
+                    "SELECT last_json FROM feed_state WHERE feed_id = 'et-agg'",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    }
+    async fn fetch_rules(c: &Core, etag: Option<&str>) -> reqwest::Response {
+        let mut req = client().get(format!("{}/lists/ids-agg.rules", c.downloads("http")));
+        if let Some(tag) = etag {
+            req = req.header("If-None-Match", tag);
+        }
+        req.send().await.unwrap()
+    }
+
+    let last_before = read_last(&c).await;
+    assert!(last_before.is_some(), "provider download recorded last_json");
+    let st0 = get_json(&c, "/feeds/et-agg/status").await;
+    assert_eq!(st0["totals"]["dns"], 1, "{st0}");
+    assert_eq!(st0["original_signatures"], 2, "{st0}");
+    let rules0 = fetch_rules(&c, None).await;
+    assert_eq!(rules0.status(), StatusCode::OK);
+    let etag0 = rules0
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let rules0_body = rules0.text().await.unwrap();
+    assert!(
+        rules0_body.contains("sid:1001;") && rules0_body.contains("sid:1002;"),
+        "{rules0_body}"
+    );
+
+    // 1. Signature-only merge (payload-only signature in a compatible Picket JSON export).
+    // Written by hand so `picket_feed_export` is the first key (`json!` sorts keys).
+    let sig_only_export = br#"{"picket_feed_export": 1, "feed": {"id": "other-et", "format": "suricata", "format_options": {}}, "entries": [{"raw": "alert http any any -> any any (msg:\"Merged Payload\"; http.uri; content:\"/merged\"; sid:1003; rev:1;)", "rule_type": "suricata", "kind": "suricata", "first_seen_at": "2020-03-04T00:00:00Z"}]}"#.to_vec();
+    let (st, v) = import(&c, "/feeds/et-agg/import?mode=merge", sig_only_export).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["run_queued"], true, "{v}");
+    runs_done(&c, "et-agg", 2).await;
+
+    let run1 = get_json(&c, "/feeds/et-agg/runs?limit=1").await["items"][0].clone();
+    assert_eq!(
+        (run1["kind"].as_str(), run1["status"].as_str()),
+        (Some("import"), Some("accepted")),
+        "{run1}"
+    );
+    assert_eq!(run1["added"]["dns"], 0, "{run1}");
+    assert_eq!(run1["sig_added"], 1, "{run1}");
+    assert_eq!(run1["sig_removed"], 0, "{run1}");
+    assert_eq!(run1["sig_total"], 3, "{run1}");
+    assert_eq!(
+        read_last(&c).await,
+        last_before,
+        "signature-only merge must preserve the provider's downloaded source"
+    );
+
+    let st1 = get_json(&c, "/feeds/et-agg/status").await;
+    assert_eq!(st1["totals"]["dns"], 1, "{st1}");
+    assert_eq!(st1["original_signatures"], 3, "{st1}");
+    let sigs1 = get_json(&c, "/feeds/et-agg/entries?rule_type=suricata").await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(sigs1.len(), 3, "{sigs1:?}");
+    let sig1003 = sigs1
+        .iter()
+        .find(|e| e["key"] == "1:1003")
+        .expect("sid:1003 stored");
+    assert_eq!(sig1003["first_seen_at"], "2020-03-04T00:00:00.000000Z");
+    assert!(sig1003["dropped_at"].is_null());
+
+    // Both JSON and file exports and the served bundle rules include the merged signature.
+    let exp_json: Value = get_json(&c, "/feeds/et-agg/export").await;
+    assert!(
+        exp_json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["raw"].as_str().is_some_and(|r| r.contains("sid:1003;"))),
+        "JSON export includes merged signature: {exp_json}"
+    );
+    let exp_file = get(&c, "/feeds/et-agg/export?as=file")
+        .await
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        exp_file.contains("sid:1001;") && exp_file.contains("sid:1002;") && exp_file.contains("sid:1003;"),
+        "file export includes all signatures:\n{exp_file}"
+    );
+    let rules1 = fetch_rules(&c, None).await;
+    assert_eq!(rules1.status(), StatusCode::OK);
+    let etag1 = rules1
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(etag1, etag0, "bundle rules ETag updates after merge");
+    let rules1_body = rules1.text().await.unwrap();
+    assert!(rules1_body.contains("sid:1003;"), "{rules1_body}");
+
+    // 2. Mixed extracted + original merge with identity and revision precedence.
+    let mixed_export = br#"{"picket_feed_export": 1, "feed": {"id": "other-et", "format": "suricata", "format_options": {}}, "entries": [
+        {"raw": "alert dns any any -> any any (msg:\"Mixed DNS\"; dns.query; content:\"mixed.example\"; bsize:13; sid:1004; rev:1;)", "rule_type": "dns", "kind": "exact", "first_seen_at": "2021-05-06T00:00:00Z"},
+        {"raw": "alert ip any any -> 198.51.100.42 any (msg:\"Mixed IP\"; sid:1005; rev:1;)", "rule_type": "ip", "kind": "ip_literal", "first_seen_at": "2021-05-06T00:00:00Z"},
+        {"raw": "alert http any any -> any any (msg:\"Prov HTTP v2\"; http.uri; content:\"/prov-v2\"; sid:1002; rev:2;)", "rule_type": "suricata", "kind": "suricata", "first_seen_at": "2019-01-01T00:00:00Z"},
+        {"raw": "alert dns any any -> any any (msg:\"Downgraded\"; dns.query; content:\"prov.example\"; bsize:12; sid:1001; rev:0;)", "rule_type": "suricata", "kind": "suricata", "first_seen_at": "2018-01-01T00:00:00Z"}
+    ]}"#.to_vec();
+    let (st, v) = import(&c, "/feeds/et-agg/import?mode=merge", mixed_export.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    runs_done(&c, "et-agg", 3).await;
+
+    let run2 = get_json(&c, "/feeds/et-agg/runs?limit=1").await["items"][0].clone();
+    assert_eq!(run2["kind"], "import", "{run2}");
+    assert_eq!(run2["status"], "accepted", "{run2}");
+    assert_eq!(run2["added"]["dns"], 1, "{run2}");
+    assert_eq!(
+        run2["parse"]["import_skipped"]["ip"], 1,
+        "replace IP skipped: {run2}"
+    );
+    assert_eq!(run2["sig_added"], 2, "sid:1004 and sid:1005 added: {run2}");
+    assert_eq!(run2["sig_removed"], 0, "{run2}");
+    assert_eq!(run2["sig_total"], 5, "{run2}");
+    assert_eq!(read_last(&c).await, last_before);
+
+    let sigs2 = get_json(&c, "/feeds/et-agg/entries?rule_type=suricata").await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(sigs2.len(), 5, "{sigs2:?}");
+    let find_sig = |key: &str| sigs2.iter().find(|e| e["key"] == key).unwrap().clone();
+    let s1001 = find_sig("1:1001");
+    assert_eq!(
+        s1001["flags"], 1,
+        "lower rev must not downgrade sid:1001: {s1001}"
+    );
+    assert!(s1001["raw"].as_str().unwrap().contains("Prov DNS"), "{s1001}");
+    assert_eq!(
+        s1001["first_seen_at"], "2018-01-01T00:00:00.000000Z",
+        "earliest first_seen_at wins even on lower rev: {s1001}"
+    );
+    let s1002 = find_sig("1:1002");
+    assert_eq!(s1002["flags"], 2, "higher rev upgrades sid:1002: {s1002}");
+    assert!(s1002["raw"].as_str().unwrap().contains("Prov HTTP v2"), "{s1002}");
+    assert_eq!(s1002["first_seen_at"], "2019-01-01T00:00:00.000000Z");
+    assert_eq!(find_sig("1:1003")["flags"], 1, "unrelated sid:1003 preserved");
+    assert_eq!(find_sig("1:1004")["flags"], 1);
+    assert_eq!(find_sig("1:1005")["flags"], 1);
+
+    let dns_entries = entries(&c, "et-agg");
+    assert!(
+        dns_entries
+            .iter()
+            .any(|e| e.0 == "dns" && e.1.contains("prov.example"))
+    );
+    assert!(
+        dns_entries
+            .iter()
+            .any(|e| e.0 == "dns" && e.1.contains("mixed.example"))
+    );
+    assert!(
+        !dns_entries.iter().any(|e| e.0 == "ip"),
+        "replace IP stays skipped"
+    );
+
+    let rules2 = fetch_rules(&c, None).await;
+    assert_eq!(rules2.status(), StatusCode::OK);
+    let etag2 = rules2
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let rules2_body = rules2.text().await.unwrap();
+    assert!(
+        rules2_body.contains("Prov HTTP v2")
+            && !rules2_body.contains("Prov HTTP v1")
+            && !rules2_body.contains("Downgraded")
+            && rules2_body.contains("sid:1003;")
+            && rules2_body.contains("sid:1004;")
+            && rules2_body.contains("sid:1005;"),
+        "{rules2_body}"
+    );
+
+    // 3. Identical reimport is a no-op for counts and served rules ETag.
+    let (st, v) = import(&c, "/feeds/et-agg/import?mode=merge", mixed_export).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    runs_done(&c, "et-agg", 4).await;
+    let run3 = get_json(&c, "/feeds/et-agg/runs?limit=1").await["items"][0].clone();
+    assert_eq!(run3["kind"], "import", "{run3}");
+    assert_eq!(run3["status"], "accepted", "{run3}");
+    assert_eq!(run3["added"]["dns"], 0, "{run3}");
+    assert_eq!(run3["sig_added"], 0, "{run3}");
+    assert_eq!(run3["sig_removed"], 0, "{run3}");
+    assert_eq!(run3["sig_total"], 5, "{run3}");
+    assert_eq!(
+        fetch_rules(&c, Some(&etag2)).await.status(),
+        StatusCode::NOT_MODIFIED,
+        "identical reimport must not churn bundle rules ETag"
+    );
+    assert_eq!(read_last(&c).await, last_before);
+
+    // 4. Subsequent provider download marks absent merged signatures dropped; re-merging
+    //    refreshes only the re-merged signature while expiry removes the others.
+    *body.lock().unwrap() = concat!(
+        "alert dns any any -> any any (msg:\"Prov DNS\"; dns.query; content:\"prov.example\"; bsize:12; sid:1001; rev:1;)\n",
+        "alert http any any -> any any (msg:\"Prov HTTP v2\"; http.uri; content:\"/prov-v2\"; sid:1002; rev:2;)\n",
+    )
+    .to_string();
+    common::feeds::check_now(&c, "et-agg").await;
+    let sigs_after_dl = get_json(&c, "/feeds/et-agg/entries?rule_type=suricata").await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        sigs_after_dl.len(),
+        5,
+        "aggregate keeps merged sigs after provider download"
+    );
+    for key in ["1:1003", "1:1004", "1:1005"] {
+        let item = sigs_after_dl.iter().find(|e| e["key"] == key).unwrap();
+        assert!(item["dropped_at"].is_string(), "{key} marked dropped: {item}");
+        assert!(item["expires_at"].is_string(), "{key} has expires_at: {item}");
+    }
+    // Re-merge only sid:1003 to clear its dropped_at while preserving sid:1004 and sid:1005's dropped_at.
+    let refresh_1003 = b"alert http any any -> any any (msg:\"Merged Payload\"; http.uri; content:\"/merged\"; sid:1003; rev:1;)\n";
+    let before_refresh = runs(&c, "et-agg").await;
+    let (st, v) = import(&c, "/feeds/et-agg/import?mode=merge", refresh_1003.to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    runs_done(&c, "et-agg", before_refresh + 1).await;
+    let sigs_refreshed = get_json(&c, "/feeds/et-agg/entries?rule_type=suricata").await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        sigs_refreshed.iter().find(|e| e["key"] == "1:1003").unwrap()["dropped_at"].is_null(),
+        "re-merged sid:1003 cleared dropped_at"
+    );
+    assert!(
+        sigs_refreshed.iter().find(|e| e["key"] == "1:1005").unwrap()["dropped_at"].is_string(),
+        "unrelated dropped sid:1005 kept dropped_at"
+    );
+
+    // Age dropped rows past 1h and sweep: sid:1004 and sid:1005 expire, sid:1003 stays.
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE feed_suricata_signatures SET dropped_at = '2020-01-01T00:00:00.000000Z'
+                 WHERE feed_id = 'et-agg' AND dropped_at IS NOT NULL",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let before_exp = runs(&c, "et-agg").await;
+    picket_core::feeds::sweep_expired(&c.state);
+    runs_done(&c, "et-agg", before_exp + 1).await;
+    let exp_run = get_json(&c, "/feeds/et-agg/runs?limit=1").await["items"][0].clone();
+    assert_eq!(exp_run["kind"], "expire", "{exp_run}");
+    assert_eq!(exp_run["sig_removed"], 2, "{exp_run}");
+    assert_eq!(exp_run["sig_total"], 3, "{exp_run}");
+    let rules_final = fetch_rules(&c, None).await.text().await.unwrap();
+    assert!(
+        rules_final.contains("sid:1001;")
+            && rules_final.contains("sid:1002;")
+            && rules_final.contains("sid:1003;")
+            && !rules_final.contains("sid:1004;")
+            && !rules_final.contains("sid:1005;"),
+        "{rules_final}"
+    );
+}
+
+/// Merging into a Suricata provider feed refuses `modes.suricata = replace` before reporting
+/// success (since the next provider download would undo merged originals), and respects
+/// `modes.suricata = drop` (Ignore) while still merging aggregate extracted rules.
+#[tokio::test(flavor = "multi_thread")]
+async fn suricata_provider_merge_respects_ignore_and_refuses_replace_mode() {
+    let initial = "alert dns any any -> any any (msg:\"Prov DNS\"; dns.query; content:\"prov.example\"; bsize:12; sid:2001; rev:1;)\n";
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| Reply::ok(initial)).await;
+    let c = core_with(Some(&srv)).await;
+
+    // 1. modes.suricata = replace (default) refuses provider merge with 422 before queueing a run.
+    create_feed(
+        &c,
+        json!({
+            "id": "et-rep",
+            "name": "ET Replace",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/rep.rules")},
+            "format": "suricata",
+            "category": "security",
+            "modes": {
+                "dns": {"mode": "aggregate"},
+                "suricata": {"mode": "replace"}
+            }
+        }),
+    )
+    .await;
+    runs_done(&c, "et-rep", 1).await;
+    let export = br#"{"picket_feed_export": 1, "feed": {"id": "other", "format": "suricata", "format_options": {}}, "entries": [{"raw": "alert http any any -> any any (msg:\"Payload\"; http.uri; content:\"/x\"; sid:2002; rev:1;)", "rule_type": "suricata", "kind": "suricata"}]}"#.to_vec();
+    let (st, v) = import(&c, "/feeds/et-rep/import?mode=merge", export).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let msg = v.to_string();
+    assert!(
+        msg.contains("modes.suricata") && msg.contains("aggregate") && msg.contains("drop"),
+        "refusal explains supported modes: {v}"
+    );
+    assert_eq!(runs(&c, "et-rep").await, 1, "refused before queuing any run");
+    assert_eq!(
+        get_json(&c, "/feeds/et-rep/status").await["original_signatures"],
+        1
+    );
+
+    // 2. modes.suricata = drop (Ignore) merges aggregate DNS rules while ignoring originals.
+    create_feed(
+        &c,
+        json!({
+            "id": "et-drop",
+            "name": "ET Drop",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/drop.rules")},
+            "format": "suricata",
+            "category": "security",
+            "modes": {
+                "dns": {"mode": "aggregate"},
+                "suricata": {"mode": "drop"}
+            }
+        }),
+    )
+    .await;
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&json!({
+            "id": "ids-drop",
+            "name": "IDS Drop",
+            "purpose": "ids",
+            "feeds": [{"feed": "et-drop"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    runs_done(&c, "et-drop", 1).await;
+
+    let mixed_export = br#"{"picket_feed_export": 1, "feed": {"id": "other", "format": "suricata", "format_options": {}}, "entries": [
+        {"raw": "alert dns any any -> any any (msg:\"Extra DNS\"; dns.query; content:\"extra.example\"; bsize:13; sid:2003; rev:1;)", "rule_type": "dns", "kind": "exact"},
+        {"raw": "alert http any any -> any any (msg:\"Ignored Payload\"; http.uri; content:\"/ign\"; sid:2004; rev:1;)", "rule_type": "suricata", "kind": "suricata"}
+    ]}"#.to_vec();
+    let (st, v) = import(&c, "/feeds/et-drop/import?mode=merge", mixed_export).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    runs_done(&c, "et-drop", 2).await;
+
+    let run = get_json(&c, "/feeds/et-drop/runs?limit=1").await["items"][0].clone();
+    assert_eq!(run["added"]["dns"], 1, "{run}");
+    assert_eq!(run["sig_added"], 0, "{run}");
+    assert_eq!(run["sig_total"], 0, "{run}");
+    let drop_st = get_json(&c, "/feeds/et-drop/status").await;
+    assert_eq!(drop_st["totals"]["dns"], 2, "{drop_st}");
+    assert_eq!(drop_st["original_signatures"], 0, "{drop_st}");
+    let rules_resp = client()
+        .get(format!("{}/lists/ids-drop.rules", c.downloads("http")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rules_resp.status(), StatusCode::NOT_FOUND);
+}
