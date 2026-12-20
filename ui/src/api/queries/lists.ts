@@ -175,11 +175,23 @@ export function useProviderStatus(
   });
 }
 
+export function fetchProviderChecksPage(
+  id: string,
+  query: QueryParams<"listFeedProviderChecks"> = { limit: 50 },
+  signal?: AbortSignal,
+) {
+  return unwrap(
+    client.GET("/api/ui/v1/feed-providers/{id}/checks", {
+      params: { path: { id }, query },
+      signal,
+    }),
+  );
+}
+
 export function useProviderChecks(id: string | undefined) {
   return useQuery({
     queryKey: qk.provider(id ?? "", "checks"),
-    queryFn: ({ signal }) =>
-      unwrap(client.GET("/api/ui/v1/feed-providers/{id}/checks", { params: { path: { id: id ?? "" }, query: { limit: 50 } }, signal })),
+    queryFn: ({ signal }) => fetchProviderChecksPage(id ?? "", { limit: 50 }, signal),
     enabled: Boolean(id),
   });
 }

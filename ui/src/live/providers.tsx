@@ -13,7 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { readOrder } from "@/api/order";
+import { nextOrder, readOrder } from "@/api/order";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
@@ -31,7 +31,7 @@ import {
   useProviderStatus,
   useProviderStatuses,
 } from "@/api/queries/lists";
-import type { FeedFormat } from "@/api/schema";
+import type { FeedFormat, SqsSubscription } from "@/api/schema";
 import type {
   ApplyFileAdd,
   ApplyFilesRequest,
@@ -47,6 +47,7 @@ import type {
   ProviderStatus,
   ResolvedView,
   SkippedCounts,
+  SqsQueueDef,
 } from "@/api/types";
 import { FEED_FORMATS, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
@@ -87,6 +88,7 @@ import {
   type IntentConflict,
 } from "./intent-conflict";
 import { useLiveSession } from "./provider";
+import { archiveRefusalLabel, ProviderCheckHistorySection } from "./provider-checks";
 import {
   initialDiscoveryReviewState,
   ProviderDiscoveryReviewSection,
@@ -100,6 +102,7 @@ import {
   validateTriggerDraft,
   type TriggerDraft,
 } from "./provider-trigger";
+import { describeQueueActivity } from "./queue-activity";
 import { EntityConflictBanner } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
@@ -109,6 +112,11 @@ const SKIPPED_PAGE_LIMIT = 50;
 const MAX_PROBE_BATCH = 50;
 const CHECK_POLL_MS = 3000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_OBSERVED_CHECK_POLLS = 60;
+const MAX_CHECK_POLL_ERRORS = 5;
+
+type StatusReadState = "loading" | "error" | "ready";
+type ListsFilesCapability = "loading" | "error" | "lists" | "single";
 
 function skippedTotal(skipped: SkippedCounts | undefined): number {
   if (!skipped) return 0;
@@ -152,6 +160,7 @@ interface ProviderCheckAsk {
   baselineCheckId: number | null;
   anchoredLastCheck: string | null | undefined;
   sawRunning: boolean;
+  earlyAllowed?: boolean;
   ended?: {
     failed: boolean;
     settledLastCheck: string | null;
@@ -199,11 +208,21 @@ function deferProviderCheck(ask: ProviderCheckAsk, status: ProviderStatus): Prov
     at: status.next_check ?? null,
     anchoredLastCheck: status.last_check ?? null,
     sawRunning: false,
+    earlyAllowed: false,
   };
 }
 
 function hasLastCheckAdvanced(lastCheck: string | null, baseline: string | null): boolean {
   return lastCheck !== null && timeOrder(lastCheck, baseline) > 0;
+}
+
+function maxIsoTime(...values: (string | null | undefined)[]): string | null {
+  let best: string | null = null;
+  for (const v of values) {
+    if (!v) continue;
+    if (best === null || timeOrder(v, best) > 0) best = v;
+  }
+  return best;
 }
 
 function settleOrDefer(ask: ProviderCheckAsk, status: ProviderStatus): ProviderCheckAsk {
@@ -236,32 +255,43 @@ function validIso(value: string | null): string | null {
   return value && parseTime(value) ? value : null;
 }
 
-function hasScheduledCheckFinished(ask: ProviderCheckAsk, lastCheck: string | null): boolean {
+function hasScheduledCheckFinished(ask: ProviderCheckAsk, status: ProviderStatus): boolean {
+  const lastCheck = status.last_check ?? null;
   const anchored = ask.anchoredLastCheck;
   const scheduledAt = validIso(ask.at);
   if (!scheduledAt) {
     return anchored !== undefined && hasLastCheckAdvanced(lastCheck, anchored);
   }
-  const reached = lastCheck !== null && timeOrder(lastCheck, scheduledAt) >= 0;
   const pastAnchor = anchored === undefined || hasLastCheckAdvanced(lastCheck, anchored);
-  return reached && pastAnchor;
+  if (!pastAnchor) return false;
+  if (lastCheck !== null && timeOrder(lastCheck, scheduledAt) >= 0) {
+    return true;
+  }
+  if (!ask.earlyAllowed && !ask.sawRunning) return false;
+  if (anchored === undefined || !hasLastCheckAdvanced(lastCheck, anchored)) return false;
+  const nextCheck = validIso(status.next_check ?? null);
+  return !nextCheck || timeOrder(nextCheck, scheduledAt) !== 0;
 }
 
 function advanceScheduledCheck(ask: ProviderCheckAsk, status: ProviderStatus): ProviderCheckAsk {
   const lastCheck = status.last_check ?? null;
-  const anchored = ask.anchoredLastCheck === undefined ? lastCheck : ask.anchoredLastCheck;
   if (status.checking) {
-    return ask.sawRunning && ask.anchoredLastCheck !== undefined
-      ? ask
-      : { ...ask, sawRunning: true, anchoredLastCheck: anchored };
+    const nextAnchor = ask.sawRunning
+      ? (ask.anchoredLastCheck === undefined ? lastCheck : ask.anchoredLastCheck)
+      : maxIsoTime(ask.anchoredLastCheck, lastCheck);
+    if (ask.sawRunning && nextAnchor === ask.anchoredLastCheck) return ask;
+    return { ...ask, sawRunning: true, anchoredLastCheck: nextAnchor };
   }
-  if (hasScheduledCheckFinished(ask, lastCheck)) {
+  if (hasScheduledCheckFinished(ask, status)) {
     return settleProviderCheck(ask, status);
   }
   if (ask.sawRunning) {
     return status.next_check ? deferProviderCheck(ask, status) : settleProviderCheck(ask, status);
   }
-  return ask.anchoredLastCheck === undefined ? { ...ask, anchoredLastCheck: lastCheck } : ask;
+  const nextAnchor = maxIsoTime(ask.anchoredLastCheck, lastCheck);
+  return ask.anchoredLastCheck === undefined || nextAnchor !== ask.anchoredLastCheck
+    ? { ...ask, anchoredLastCheck: nextAnchor }
+    : ask;
 }
 
 function advanceProviderCheck(ask: ProviderCheckAsk, status: ProviderStatus | undefined): ProviderCheckAsk {
@@ -290,10 +320,21 @@ function providerCheckPollMs(
   if (!ask || providerEnabled === false || status?.enabled === false) return false;
   const next = advanceProviderCheck(ask, status);
   if (next.ended) return false;
-  if (next.sawRunning || next.phase === "queued") return CHECK_POLL_MS;
+  if (next.sawRunning || next.phase === "queued" || next.earlyAllowed) return CHECK_POLL_MS;
   const atMs = parseTime(next.at)?.getTime() ?? null;
   if (atMs === null) return CHECK_POLL_MS;
   return Math.max(CHECK_POLL_MS, Math.min(atMs - Date.now(), MAX_TIMEOUT_MS));
+}
+
+function invalidateProviderAfterCheck(qc: ReturnType<typeof useQueryClient>, providerId: string) {
+  void qc.invalidateQueries({ queryKey: qk.providerStatus });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "checks") });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "listing") });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "skipped") });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "discoveries") });
+  void qc.invalidateQueries({ queryKey: ["feeds"] });
+  void qc.invalidateQueries({ queryKey: qk.config("feeds") });
+  void qc.invalidateQueries({ queryKey: qk.review });
 }
 
 function matchedProviderCheck(
@@ -321,11 +362,48 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
   const checkNow = useCheckProviderNow();
   const [ask, setAsk] = useState<ProviderCheckAsk | null>(null);
   const [error, setError] = useState("");
+  const [observedPollStopped, setObservedPollStopped] = useState(false);
   const reqIdRef = useRef(0);
+  const pollTrackerRef = useRef({
+    lastSuccessAt: 0,
+    errorCountAtSuccess: 0,
+    observedPolls: 0,
+    lastObservedAt: 0,
+    wasObservedChecking: false,
+  });
 
-  const statusQuery = useProviderStatus(providerId, (query) =>
-    providerCheckPollMs(ask, providerEnabled, query.state.data),
-  );
+  const statusQuery = useProviderStatus(providerId, (query) => {
+    const tracker = pollTrackerRef.current;
+    if (query.state.dataUpdatedAt > tracker.lastSuccessAt) {
+      tracker.lastSuccessAt = query.state.dataUpdatedAt;
+      tracker.errorCountAtSuccess = query.state.errorUpdateCount;
+    }
+    const consecutiveErrors = query.state.errorUpdateCount - tracker.errorCountAtSuccess;
+    if (consecutiveErrors >= MAX_CHECK_POLL_ERRORS) {
+      if (!ask && query.state.data?.checking) setObservedPollStopped(true);
+      return false;
+    }
+
+    const data = query.state.data;
+    if (ask) {
+      return providerCheckPollMs(ask, providerEnabled, data);
+    }
+    if (providerEnabled === false || data?.enabled === false || !data?.checking) {
+      return false;
+    }
+    if (query.state.dataUpdatedAt > tracker.lastObservedAt) {
+      if (tracker.lastObservedAt > 0) {
+        tracker.observedPolls += 1;
+      }
+      tracker.lastObservedAt = query.state.dataUpdatedAt;
+    }
+    if (tracker.observedPolls >= MAX_OBSERVED_CHECK_POLLS) {
+      setObservedPollStopped(true);
+      return false;
+    }
+    return CHECK_POLL_MS;
+  });
+
   const status = statusQuery.data;
   const nextAsk = ask ? advanceProviderCheck(ask, status) : null;
   if (nextAsk && nextAsk !== ask) {
@@ -333,24 +411,44 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
   }
   const activeAsk = nextAsk;
   const progress = activeAsk ? progressOfProviderCheck(activeAsk) : null;
+  const isObservedPollStopped = observedPollStopped && !activeAsk && Boolean(status?.checking);
 
   const settledAnswered = activeAsk?.ended ? activeAsk.answered : null;
   useEffect(() => {
     if (settledAnswered === null) return;
-    void qc.invalidateQueries({ queryKey: qk.providerStatus });
-    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "checks") });
-    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "listing") });
-    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "skipped") });
-    void qc.invalidateQueries({ queryKey: ["feeds"] });
-    void qc.invalidateQueries({ queryKey: qk.config("feeds") });
-    void qc.invalidateQueries({ queryKey: qk.review });
+    invalidateProviderAfterCheck(qc, providerId);
   }, [providerId, qc, settledAnswered]);
+
+  useEffect(() => {
+    const state = pollTrackerRef.current;
+    if (activeAsk || providerEnabled === false || status?.enabled === false) {
+      state.wasObservedChecking = false;
+      state.observedPolls = 0;
+      state.lastObservedAt = 0;
+      return;
+    }
+    if (status?.checking) {
+      state.wasObservedChecking = true;
+      return;
+    }
+    if (status && !status.checking && state.wasObservedChecking) {
+      state.wasObservedChecking = false;
+      state.observedPolls = 0;
+      state.lastObservedAt = 0;
+      invalidateProviderAfterCheck(qc, providerId);
+    }
+  }, [activeAsk, providerEnabled, providerId, qc, status]);
 
   async function requestCheck() {
     const reqId = ++reqIdRef.current;
     const preClickLastCheck = status?.last_check ?? null;
     const cachedChecks = qc.getQueryData<Page<ProviderCheckView>>(qk.provider(providerId, "checks"));
     const baselineCheckId = cachedChecks?.items[0]?.id ?? null;
+    pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
+    pollTrackerRef.current.wasObservedChecking = false;
+    pollTrackerRef.current.observedPolls = 0;
+    pollTrackerRef.current.lastObservedAt = 0;
+    setObservedPollStopped(false);
     setError("");
     try {
       const res = await checkNow.mutateAsync(providerId);
@@ -374,6 +472,29 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
     }
   }
 
+  function notifySourceEdited() {
+    pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
+    setAsk((prev) => {
+      if (!prev || prev.ended || prev.phase !== "scheduled") return prev;
+      return {
+        ...prev,
+        earlyAllowed: true,
+        answered: nextOrder(),
+        anchoredLastCheck: maxIsoTime(prev.anchoredLastCheck, status?.last_check, prev.preClickLastCheck),
+        sawRunning: false,
+      };
+    });
+    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "status") });
+  }
+
+  function retryStatus() {
+    pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
+    pollTrackerRef.current.observedPolls = 0;
+    pollTrackerRef.current.lastObservedAt = 0;
+    setObservedPollStopped(false);
+    void statusQuery.refetch();
+  }
+
   function dismiss() {
     reqIdRef.current += 1;
     setAsk(null);
@@ -386,20 +507,35 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
     progress,
     error,
     pending: checkNow.isPending,
+    observedPollStopped: isObservedPollStopped,
     requestCheck,
+    notifySourceEdited,
+    retryStatus,
     dismiss,
   };
+}
+
+function statusReadState(isPending: boolean, isError: boolean): StatusReadState {
+  if (isPending) return "loading";
+  if (isError) return "error";
+  return "ready";
 }
 
 function providerStatusBadge(
   provider: FeedProviderDef,
   status: ProviderStatus | undefined,
+  readState: StatusReadState,
   progress?: ProviderCheckProgress | null,
 ): { label: string; tone: string } {
   if (provider.enabled === false) return { label: "Disabled", tone: "gray" };
   if (status?.checking || progress?.state === "checking") return { label: "Checking", tone: "blue" };
   if (status?.failing_since) return { label: "Failing", tone: "red" };
   if (status?.paused_until) return { label: "Paused", tone: "amber" };
+  if (!status) {
+    return readState === "loading"
+      ? { label: "Loading…", tone: "gray" }
+      : { label: "Status unavailable", tone: "amber" };
+  }
   return { label: "Enabled", tone: "green" };
 }
 
@@ -597,6 +733,7 @@ export function LiveProvidersPage({
   const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled" | "review">("all");
 
   const providers = providersQuery.data ?? [];
+  const listStatusState = statusReadState(statusesQuery.isPending, statusesQuery.isError);
   const statuses = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
     [statusesQuery.data],
@@ -630,6 +767,21 @@ export function LiveProvidersPage({
                 Retry
               </button>
             </div>
+          </Note>
+        </div>
+      )}
+      {statusesQuery.isError && !providersQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={statusesQuery.data ? "Could not refresh provider status" : "Could not load provider status"}
+            action={
+              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusesQuery.error)}</p>
           </Note>
         </div>
       )}
@@ -669,7 +821,7 @@ export function LiveProvidersPage({
             {visible.map((p) => {
               const id = p.id ?? "";
               const st = statuses.get(id);
-              const badge = providerStatusBadge(p, st);
+              const badge = providerStatusBadge(p, st, listStatusState);
               const pendingCount = st?.pending_review ?? 0;
               const skippedCount = skippedTotal(st?.skipped);
               return (
@@ -774,10 +926,18 @@ function renderProviderCheckNote(
   const matched = matchedProviderCheck(ask, checks, progress.settledLastCheck);
   const failed = matched ? !matched.ok : progress.state === "failed";
   if (failed) {
+    const refusal = archiveRefusalLabel(matched?.archive_refusal);
     const detail = matched?.error ? escapeControl(matched.error) : "The provider check failed.";
     return (
       <Note severity="critical" title="Check failed" action={dismissButton}>
-        <p>{detail}</p>
+        <p>
+          {refusal && (
+            <>
+              <State tone="red">{refusal}</State>{" "}
+            </>
+          )}
+          {detail}
+        </p>
       </Note>
     );
   }
@@ -812,11 +972,102 @@ function ProviderCheckStatusNote({
   );
 }
 
+function formatStatusTimestamp(
+  status: ProviderStatus | undefined,
+  value: string | null | undefined,
+  readState: StatusReadState,
+): ReactNode {
+  if (!status) return statusPlaceholder(readState);
+  return value ? timestamp(value) : "—";
+}
+
+function formatStatusRelative(
+  status: ProviderStatus | undefined,
+  value: string | null | undefined,
+  readState: StatusReadState,
+): ReactNode {
+  if (!status) return statusPlaceholder(readState);
+  return value ? relativeTime(value) : "—";
+}
+
+function PartialListingNotice({ status }: Readonly<{ status: ProviderStatus | undefined }>) {
+  if (!status || (!status.listing_incomplete && status.listing?.whole !== false)) {
+    return null;
+  }
+  const message = status.listing_incomplete
+    ? "The last file listing was truncated or incomplete. Some remote files may not appear until a complete check succeeds."
+    : `Showing ${fmt(status.listing?.files ?? 0)} matching files; this provider limited the listing to selected patterns.`;
+  return (
+    <Note severity="warning" title="Partial file listing">
+      <p>{message}</p>
+    </Note>
+  );
+}
+
+function ProviderSqsSection({
+  sqs,
+  queues,
+  go,
+}: Readonly<{
+  sqs: SqsSubscription;
+  queues: readonly SqsQueueDef[];
+  go: Go;
+}>) {
+  const queueDef = queues.find((q) => q.id === sqs.queue);
+  const queueLabel = escapeControl(queueDef?.name || sqs.queue);
+  const qStatus = sqs.queue_status ?? undefined;
+  const activity = qStatus ? describeQueueActivity(qStatus, false) : null;
+
+  return (
+    <Section title="SQS notifications">
+      <LinkRow
+        go={go}
+        page="queues"
+        id={sqs.queue}
+        label={queueLabel}
+        meta={activity ? activity.badgeLabel : "Missing queue"}
+      />
+      {!qStatus && (
+        <Note severity="warning" title="Subscribed SQS queue not found">
+          <p>Core has no SQS queue with id {escapeControl(sqs.queue)}. Select a valid queue in Settings.</p>
+        </Note>
+      )}
+      {activity?.skippedReason && (
+        <Note severity="warning" title="SQS polling skipped">
+          <p>{escapeControl(activity.skippedReason)}</p>
+        </Note>
+      )}
+      {activity && !activity.skippedReason && activity.activeFailure && (
+        <Note severity={qStatus?.alert ? "critical" : "warning"} title={activity.activeFailure.label}>
+          <p>{activity.activeFailure.description}</p>
+          {activity.lastError && <p className="under">{escapeControl(activity.lastError)}</p>}
+        </Note>
+      )}
+      <FactList
+        rows={[
+          ...(activity
+            ? [{ label: "Queue polling", value: <State tone={activity.badgeTone}>{activity.activityLabel}</State> }]
+            : []),
+          { label: "Last nudge", value: sqs.last_nudge_at ? relativeTime(sqs.last_nudge_at) : "None yet" },
+          ...(sqs.last_nudge_message
+            ? [{ label: "Last nudge message", value: <code>{escapeControl(sqs.last_nudge_message)}</code> }]
+            : []),
+        ]}
+      />
+    </Section>
+  );
+}
+
+function statusPlaceholder(readState: StatusReadState): string {
+  return readState === "loading" ? "Loading…" : "Unavailable";
+}
+
 function ProviderOverviewTab({
   provider,
   status,
   pendingReview,
   check,
+  queues,
   go,
   onOpenFiles,
   onOpenReview,
@@ -825,6 +1076,7 @@ function ProviderOverviewTab({
   status: ProviderStatus | undefined;
   pendingReview: readonly PendingFeed[];
   check: ReturnType<typeof useProviderCheck>;
+  queues: readonly SqsQueueDef[];
   go: Go;
   onOpenFiles: () => void;
   onOpenReview: () => void;
@@ -832,13 +1084,16 @@ function ProviderOverviewTab({
   const checksQuery = useProviderChecks(provider.id);
   const feedsQuery = useEntities("feeds");
 
-  const badge = providerStatusBadge(provider, status, check.progress);
+  const { statusQuery } = check;
+  const readState = statusReadState(statusQuery.isPending, statusQuery.isError);
+  const badge = providerStatusBadge(provider, status, readState, check.progress);
   const ownedFeeds = (feedsQuery.data ?? []).filter((f) => f.provider === provider.id);
   const checks = checksQuery.data?.items ?? [];
   const skipped = status?.skipped;
   const skippedCount = skippedTotal(skipped);
   const hitLimitCount = skippedLimitTotal(skipped);
   const reopenedCount = pendingReview.filter((p) => p.reopened).length;
+  const missingStatusText = statusPlaceholder(readState);
 
   return (
     <>
@@ -846,6 +1101,22 @@ function ProviderOverviewTab({
         <State tone={badge.tone}>{badge.label}</State>
         <span> · {escapeControl(provider.module ?? "—")}</span>
       </Identity>
+
+      {statusQuery.isError && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title={status ? "Could not refresh provider status" : "Could not load provider status"}
+            action={
+              <button type="button" className="text-link" onClick={check.retryStatus}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusQuery.error)}</p>
+          </Note>
+        </div>
+      )}
 
       {check.error && (
         <div role="alert">
@@ -871,6 +1142,27 @@ function ProviderOverviewTab({
           onDismiss={check.dismiss}
         />
       )}
+
+      {!check.ask && status?.checking && (
+        <Note
+          title="Check in progress"
+          action={
+            check.observedPollStopped ? (
+              <button type="button" className="text-link" onClick={check.retryStatus}>
+                Refresh
+              </button>
+            ) : undefined
+          }
+        >
+          <p>
+            {check.observedPollStopped
+              ? "A check is still running. Refresh to check again."
+              : "Checking this provider for new files and updates now."}
+          </p>
+        </Note>
+      )}
+
+      <PartialListingNotice status={status} />
 
       {status?.paused_until && (
         <Note severity="warning" title="Provider paused">
@@ -918,15 +1210,17 @@ function ProviderOverviewTab({
         <FactList
           rows={[
             { label: "Schedule", value: triggerSummary(provider) },
-            { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
-            { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
+            { label: "Next check", value: formatStatusTimestamp(status, status?.next_check, readState) },
+            { label: "Last check", value: formatStatusRelative(status, status?.last_check, readState) },
             { label: "Feeds", value: fmt(ownedFeeds.length) },
             ...(pendingReview.length > 0 ? [{ label: "Pending review", value: fmt(pendingReview.length) }] : []),
             ...(skippedCount > 0 ? [{ label: "Skipped files", value: fmt(skippedCount) }] : []),
-            { label: "24h failures", value: fmt(status?.failures_24h ?? 0) },
+            { label: "24h failures", value: status ? fmt(status.failures_24h) : missingStatusText },
           ]}
         />
       </Section>
+
+      {status?.sqs && <ProviderSqsSection sqs={status.sqs} queues={queues} go={go} />}
 
       <QuickActions>
         {provider.enabled === false ? (
@@ -970,32 +1264,7 @@ function ProviderOverviewTab({
         )}
       </Section>
 
-      <Section title="Recent checks">
-        {checksQuery.error && (
-          <Note severity="warning" title="Could not load check history">
-            <p>{errorMessage(checksQuery.error)}</p>
-          </Note>
-        )}
-        {checksQuery.isPending && <p>Loading checks…</p>}
-        {checks.length === 0 && !checksQuery.isPending && !checksQuery.error && (
-          <p className="muted">No checks recorded yet.</p>
-        )}
-        {checks.length > 0 && (
-          <div className="check-history">
-            <ol>
-              {checks.slice(0, 10).map((c) => (
-                <li key={c.id}>
-                  <div className="row">
-                    <span>{relativeTime(c.t)}</span>
-                    <span className={c.ok ? "green" : "red"}>{c.ok ? "Successful" : "Failed"}</span>
-                  </div>
-                  {!c.ok && c.error && <div className="under">{escapeControl(c.error)}</div>}
-                </li>
-              ))}
-            </ol>
-          </div>
-        )}
-      </Section>
+      <ProviderCheckHistorySection providerId={provider.id} />
     </>
   );
 }
@@ -1515,13 +1784,15 @@ function probeButtonLabel(pending: boolean, poolCount: number): string {
 function ProviderFilesTab({
   provider,
   status,
+  statusError,
+  onRetryStatus,
   discoveries,
   discoveriesPending,
   discoveriesError,
   onRetryDiscoveries,
   feeds,
   bundles,
-  listsFiles,
+  listsFilesCapability,
   formatOptions,
   filesState,
   onFilesStateChange,
@@ -1531,13 +1802,15 @@ function ProviderFilesTab({
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
+  statusError: unknown;
+  onRetryStatus: () => void;
   discoveries: Discoveries | undefined;
   discoveriesPending: boolean;
   discoveriesError: unknown;
   onRetryDiscoveries: () => void;
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
-  listsFiles: boolean;
+  listsFilesCapability: ListsFilesCapability;
   formatOptions: readonly { value: string; label: string }[];
   filesState: ProviderFilesState;
   onFilesStateChange: Dispatch<SetStateAction<ProviderFilesState>>;
@@ -1778,9 +2051,37 @@ function ProviderFilesTab({
       {hasSkipped && skippedInfo && (
         <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={skippedInfo} />
       )}
-      {(listsFiles || globEntries.length > 0) && (
+      {listsFilesCapability === "loading" && (
+        <p className="muted">Loading provider status and file-listing capability…</p>
+      )}
+      {listsFilesCapability === "error" && (
+        <Note
+          severity="warning"
+          title="Could not load provider status"
+          action={
+            <button type="button" className="text-link" onClick={onRetryStatus}>
+              Retry
+            </button>
+          }
+        >
+          <p>
+            {errorMessage(statusError)} File-listing capability and inclusion pattern availability could not be
+            verified.
+          </p>
+        </Note>
+      )}
+      <PartialListingNotice status={status} />
+      {listsFilesCapability === "single" && globEntries.length === 0 && (
+        <Note title="Single-file provider">
+          <p>
+            This provider serves a single fixed file rather than a browsable file listing. Prospective inclusion
+            patterns are not available.
+          </p>
+        </Note>
+      )}
+      {(listsFilesCapability === "lists" || globEntries.length > 0) && (
         <Section title="Prospective inclusion pattern">
-          {!listsFiles && (
+          {listsFilesCapability === "single" && (
             <Note severity="warning">
               <p>
                 This provider currently serves a single file and cannot list members. Clear the pattern below to
@@ -2128,12 +2429,14 @@ function ProviderSettingsForm({
   settingsState,
   onSettingsStateChange,
   onReload,
+  onSourceEdited,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   resolved: ResolvedView;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onReload: () => Promise<unknown>;
+  onSourceEdited: () => void;
 }>) {
   const qc = useQueryClient();
   const { notify } = useLiveSession();
@@ -2232,11 +2535,17 @@ function ProviderSettingsForm({
       return;
     }
     try {
+      const sourceEdited =
+        Object.keys(draft.source ?? {}).length > 0 ||
+        (draft.enabled === true && activeProvider.enabled === false);
       await saveProvider.mutateAsync({
         id: provider.id,
         body: mine,
         compose: () => composeProviderSettingsSave(provider.id, base, mine, reviewed),
       });
+      if (sourceEdited) {
+        onSourceEdited();
+      }
       resetForm();
       notify("Provider saved");
     } catch (e) {
@@ -2322,12 +2631,14 @@ function ProviderSettingsTab({
   settingsState,
   onSettingsStateChange,
   onClearDrafts,
+  onSourceEdited,
   go,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onClearDrafts: () => void;
+  onSourceEdited: () => void;
   go: Go;
 }>) {
   const { notify } = useLiveSession();
@@ -2368,6 +2679,7 @@ function ProviderSettingsTab({
           settingsState={settingsState}
           onSettingsStateChange={onSettingsStateChange}
           onReload={() => resolvedQuery.refetch()}
+          onSourceEdited={onSourceEdited}
         />
       )}
 
@@ -2390,6 +2702,14 @@ function ProviderSettingsTab({
   );
 }
 
+function listsFilesCapabilityOf(
+  status: ProviderStatus | undefined,
+  isError: boolean,
+): ListsFilesCapability {
+  if (status !== undefined) return status.lists_files ? "lists" : "single";
+  return isError ? "error" : "loading";
+}
+
 export function LiveProviderInspector({
   providerId,
   tab,
@@ -2406,6 +2726,7 @@ export function LiveProviderInspector({
   const providersQuery = useEntities("feed-providers");
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");
+  const queuesQuery = useEntities("sqs-queues");
   const modulesQuery = useDownloadModules();
 
   const [filesState, setFilesState] = useState<ProviderFilesState>(initialProviderFilesState);
@@ -2418,7 +2739,7 @@ export function LiveProviderInspector({
   const statusQuery = check.statusQuery;
   const discoveriesQuery = useProviderDiscoveries(providerId, Boolean(provider));
   const mod = modulesQuery.data?.find((m) => m.id === provider?.module);
-  const listsFiles = statusQuery.data?.lists_files ?? false;
+  const listsFilesCapability = listsFilesCapabilityOf(statusQuery.data, statusQuery.isError);
   const allowedFormats = useMemo(
     () => moduleFormats(mod).map((value) => ({ value, label: feedFormatLabel(value) })),
     [mod],
@@ -2468,6 +2789,7 @@ export function LiveProviderInspector({
             status={statusQuery.data}
             pendingReview={pendingReview}
             check={check}
+            queues={queuesQuery.data ?? []}
             go={go}
             onOpenFiles={() => setTab("Files")}
             onOpenReview={() => {
@@ -2484,13 +2806,15 @@ export function LiveProviderInspector({
             key={provider.id}
             provider={provider}
             status={statusQuery.data}
+            statusError={statusQuery.error}
+            onRetryStatus={check.retryStatus}
             discoveries={discoveriesQuery.data}
             discoveriesPending={discoveriesQuery.isPending}
             discoveriesError={discoveriesQuery.error}
             onRetryDiscoveries={() => void discoveriesQuery.refetch()}
             feeds={feedsQuery.data ?? []}
             bundles={bundlesQuery.data ?? []}
-            listsFiles={listsFiles}
+            listsFilesCapability={listsFilesCapability}
             formatOptions={allowedFormats}
             filesState={filesState}
             onFilesStateChange={setFilesState}
@@ -2512,6 +2836,7 @@ export function LiveProviderInspector({
               setSettingsState(initialProviderSettingsState());
               setFilesState(initialProviderFilesState());
             }}
+            onSourceEdited={check.notifySourceEdited}
             go={go}
           />
         ),
