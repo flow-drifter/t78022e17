@@ -612,7 +612,7 @@ function LiveInspectorContent({
   page: Page;
   id: string;
   tab: string;
-  copy?: string;
+  copy?: string | null;
   field?: string;
   revealSeq: number;
   filters?: LiveFilters;
@@ -647,7 +647,7 @@ function LiveInspectorContent({
           alertId={id}
           onDeleted={onAlertDeleted}
           tab={tab}
-          selectedCopy={copy ?? null}
+          selectedCopy={copy}
           selectCopy={selectCopy}
           setTab={setTab}
           go={go}
@@ -1394,15 +1394,15 @@ function useLiveRouter(
   );
 
   const selectCopy: SelectCopy = Object.assign(
-    (recordId: string | null) =>
+    (recordId: string | null, replace = false) =>
       navigate(
         {
           ...route,
           field: undefined,
           tab: "Recorded evidence",
-          copy: recordId ?? undefined,
+          copy: recordId,
         },
-        false,
+        replace,
       ),
     {
       link: (recordId: string | null) => {

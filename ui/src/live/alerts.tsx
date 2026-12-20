@@ -2724,7 +2724,7 @@ function AlertInspectorBody({
   actionError: string;
   busy: boolean;
   onAction: (kind: "resolve" | "reopen" | "delete", id: number) => Promise<void>;
-  selectedEvidenceRecord: string | null;
+  selectedEvidenceRecord: string | null | undefined;
   selectCopy: SelectCopy;
   tab: string;
   setTab: SelectTab;
@@ -2766,7 +2766,7 @@ function AlertInspectorBody({
   const displayTitle = displayText(a.title, flagged);
   // Single source of truth: honour the Core alert-kinds catalogue when loaded; fall back only while loading.
   const keepsEvidence = kindInfo ? kindInfo.keeps_evidence : FALLBACK_EVIDENCE_KINDS.has(a.kind);
-  const showEvidenceTab = keepsEvidence || tab === "Recorded evidence" || selectedEvidenceRecord !== null;
+  const showEvidenceTab = keepsEvidence || tab === "Recorded evidence" || selectedEvidenceRecord != null;
 
   const overview = (
     <>
@@ -2857,7 +2857,7 @@ function AlertInspectorBody({
                 alert={a}
                 keepsEvidence={kindInfo?.keeps_evidence}
                 flagged={flagged}
-                selectedRecordId={selectedEvidenceRecord}
+                selectedRecordId={tab === "Recorded evidence" ? selectedEvidenceRecord : null}
                 selectCopy={selectCopy}
                 go={go}
               />
@@ -2883,7 +2883,7 @@ export function LiveAlertInspector({
 }: Readonly<{
   alertId: string;
   tab: string;
-  selectedCopy: string | null;
+  selectedCopy: string | null | undefined;
   selectCopy: SelectCopy;
   setTab: SelectTab;
   go: Go;

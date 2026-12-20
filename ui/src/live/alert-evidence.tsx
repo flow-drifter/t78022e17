@@ -2068,13 +2068,11 @@ export function LiveAlertEvidence({
   alert: Alert;
   keepsEvidence: boolean | undefined;
   flagged: ReadonlySet<string>;
-  selectedRecordId: string | null;
+  selectedRecordId: string | null | undefined;
   selectCopy: SelectCopy;
   go: Go;
 }>) {
   const [deleted, setDeleted] = useState(false);
-  const [dismissedDefault, setDismissedDefault] = useState(false);
-  const [defaultRecordId, setDefaultRecordId] = useState<string | null>(null);
   const {
     exporting,
     exportProgress,
@@ -2116,12 +2114,13 @@ export function LiveAlertEvidence({
     return answers.filter((a) => a.source !== "log" || !refIds.has(a.answer_id));
   }, [items, answers]);
 
-  if (!dismissedDefault && selectedRecordId === null && defaultRecordId === null && items[0]?.id) {
-    setDefaultRecordId(items[0].id);
-  }
+  // Give the implicit selection its own stable URL without adding a Back step.
+  const defaultRecordId = selectedRecordId === undefined ? items[0]?.id : undefined;
+  useEffect(() => {
+    if (defaultRecordId) selectCopy(defaultRecordId, true);
+  }, [defaultRecordId, selectCopy]);
 
-  const fallbackRecordId = dismissedDefault ? null : (defaultRecordId ?? items[0]?.id ?? null);
-  const activeRecordId = selectedRecordId ?? fallbackRecordId;
+  const activeRecordId = selectedRecordId ?? defaultRecordId ?? null;
   const activeCopyIndex = activeRecordId ? items.findIndex((it) => it.id === activeRecordId) : -1;
   const activeLoadedItem = activeCopyIndex >= 0 ? items[activeCopyIndex] : undefined;
   const loadedCopy: EvidenceCopy | undefined = useMemo(() => {
@@ -2134,20 +2133,10 @@ export function LiveAlertEvidence({
 
   useAlertEvidenceLiveEvents(alert.id, activeRecordId, () => setDeleted(true));
 
-  function chooseCopy(recordId: string) {
-    selectCopy(recordId);
-  }
-
-  function closeCopy() {
-    setDismissedDefault(true);
-    setDefaultRecordId(null);
-    if (selectedRecordId !== null) selectCopy(null);
-  }
-
   function selectAdjacent(delta: -1 | 1) {
     if (activeCopyIndex < 0) return;
     const next = items[activeCopyIndex + delta];
-    if (next) chooseCopy(next.id);
+    if (next) selectCopy(next.id);
   }
 
   if (deleted) {
@@ -2220,7 +2209,7 @@ export function LiveAlertEvidence({
           onSelectAdjacent={selectAdjacent}
           flagged={flagged}
           go={go}
-          onClose={closeCopy}
+          onClose={() => selectCopy(null)}
         />
       )}
 

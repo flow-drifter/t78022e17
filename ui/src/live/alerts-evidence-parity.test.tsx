@@ -978,6 +978,7 @@ describe("addressable evidence copy URL, log failure vs expiry, and copy refresh
 
     fireEvent.click(screen.getByRole("button", { name: "Close copy" }));
     expect(window.location.pathname).toBe("/alerts/901/evidence");
+    const closedURL = window.location.href;
     expect(screen.queryByRole("heading", { name: /Evidence copy ·/i })).not.toBeInTheDocument();
 
     act(() => {
@@ -987,7 +988,7 @@ describe("addressable evidence copy URL, log failure vs expiry, and copy refresh
     expect(await screen.findByRole("heading", { name: /Evidence copy · rec-page2/i })).toBeInTheDocument();
 
     act(() => {
-      window.history.replaceState(null, "", "/alerts/901/evidence");
+      window.history.replaceState(null, "", closedURL);
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     await waitFor(() => expect(screen.queryByRole("heading", { name: /Evidence copy ·/i })).not.toBeInTheDocument());
