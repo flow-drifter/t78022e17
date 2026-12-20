@@ -20565,7 +20565,6 @@
             "type": "string"
           },
           "source_unavailable": {
-            "default": false,
             "description": "True when no listed source returned this name and at least one secret source could not be\nread, so absence is not confirmed and creating a local shadow is unsafe.",
             "type": "boolean"
           },
@@ -20585,6 +20584,7 @@
           "name",
           "has_value",
           "source",
+          "source_unavailable",
           "writable",
           "reference",
           "edges"

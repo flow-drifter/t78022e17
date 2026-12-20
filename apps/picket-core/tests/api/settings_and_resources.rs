@@ -695,6 +695,12 @@ async fn unavailable_external_secret_source_marks_unlisted_secrets_and_blocks_sh
         )
         .await;
         assert_eq!(put_st, StatusCode::SERVICE_UNAVAILABLE, "{name}: {put_err}");
+        let (del_st, del_err) = send(&c, Method::DELETE, &format!("/secrets/{name}"), Value::Null).await;
+        assert_eq!(
+            del_st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "DELETE {name}: {del_err}"
+        );
     }
     let (rot_st, rot_body) = send(
         &c,

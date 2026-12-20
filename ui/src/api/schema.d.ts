@@ -9418,7 +9418,7 @@ export type SecretView = {
      * True when no listed source returned this name and at least one secret source could not be
      * read, so absence is not confirmed and creating a local shadow is unsafe.
      */
-    source_unavailable?: boolean;
+    source_unavailable: boolean;
     /**
      * When the value was last set, where the source knows it.
      */

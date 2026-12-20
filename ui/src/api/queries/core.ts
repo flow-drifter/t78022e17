@@ -201,6 +201,22 @@ export function useOnSettingsVersionAdvance(onAdvance: SettingsVersionListener) 
 }
 
 /**
+ * Tracks a draft's pinned `base_version` and advances it whenever a sibling conditional save on
+ * the same QueryClient moves settings forward, avoiding self-conflicts while keeping external
+ * edits detectable.
+ */
+export function usePinnedSettingsVersion(): [
+  string | null,
+  React.Dispatch<React.SetStateAction<string | null>>,
+] {
+  const [pinnedVersion, setPinnedVersion] = React.useState<string | null>(null);
+  useOnSettingsVersionAdvance((prev, next) => {
+    setPinnedVersion((cur) => (cur === prev ? next : cur));
+  });
+  return [pinnedVersion, setPinnedVersion];
+}
+
+/**
  * Refetches fresh data for a conflict Reload action and only succeeds when fresh data actually
  * arrived, so callers keep the draft and conflict visible when Reload itself fails.
  */

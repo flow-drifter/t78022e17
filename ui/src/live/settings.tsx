@@ -6,7 +6,7 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import {
   StaleSettings,
   useConfigIssues,
-  useOnSettingsVersionAdvance,
+  usePinnedSettingsVersion,
   useSaveSettings,
   useSettings,
 } from "@/api/queries/core";
@@ -1290,17 +1290,13 @@ function SettingsEditor({
   const openAlertsQuery = useOpenAlerts();
 
   const [edits, setEdits] = useState<Record<string, EditValue>>({});
-  const [editBaseVersion, setEditBaseVersion] = useState<string | null>(null);
+  const [editBaseVersion, setEditBaseVersion] = usePinnedSettingsVersion();
   const [overridesOnly, setOverridesOnly] = useOverridesOnly(field, revealSeq);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const [safetyDraft, setSafetyDraft] = useState<SafetyDraft>({});
-
-  useOnSettingsVersionAdvance((prev, next) => {
-    setEditBaseVersion((cur) => (cur === prev ? next : cur));
-  });
 
   useLayoutEffect(() => {
     if (!section || field) return;
@@ -1453,12 +1449,22 @@ function SettingsEditor({
     conflictReload.clearReloadError();
     setConflict(null);
     try {
-      await saveSettings.mutateAsync({
+      const updated = await saveSettings.mutateAsync({
         patch,
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
       if (restartPaths.length > 0) {
-        recordSavedRestartGuidance(qc, identity?.started_at, { restartPaths });
+        const nextMetrics = updated?.settings.metrics;
+        recordSavedRestartGuidance(qc, identity?.started_at, {
+          changes: restartPaths.map((path) => {
+            const key = path.slice("metrics.".length) as "enabled" | "port" | "bind";
+            return {
+              path,
+              before: view.settings.metrics?.[key] ?? null,
+              after: nextMetrics?.[key] ?? effectiveValue(path),
+            };
+          }),
+        });
       }
       clearEdits();
       notify(metricsChanged ? "Changes saved · restart Core to apply metrics changes" : "Changes saved");

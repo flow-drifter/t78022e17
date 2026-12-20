@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api/types";
+import { parseCoreDuration } from "@/lib/duration";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
@@ -8,7 +9,6 @@ import {
   RESET_FIELD,
   applyFeedSettingsDraft,
   isFeedSettingsDirty,
-  parseCoreDuration,
   resolveFeedLayers,
   validateFeedSettings,
 } from "./feed-settings";

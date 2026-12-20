@@ -383,6 +383,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       break;
     case "edge_status": {
       inv(qk.edges);
+      // Edge heartbeats carry applied secret envelope revisions; TanStack Query only refetches active observers.
       inv(qk.secrets);
       inv(["unifi", "status"]);
       inv(["unifi", "profile-usage"]);

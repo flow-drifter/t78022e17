@@ -18,7 +18,6 @@ import type {
 import { CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { parseCoreDuration } from "@/lib/duration";
-export { parseCoreDuration };
 import {
   Action,
   Choice,

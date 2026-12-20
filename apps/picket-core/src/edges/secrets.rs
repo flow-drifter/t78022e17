@@ -71,7 +71,6 @@ pub struct SecretView {
     pub source: String,
     /// True when no listed source returned this name and at least one secret source could not be
     /// read, so absence is not confirmed and creating a local shadow is unsafe.
-    #[serde(default)]
     pub source_unavailable: bool,
     /// Values can be stored and deleted here; a read-only source is managed where it lives.
     pub writable: bool,
@@ -125,10 +124,6 @@ pub async fn views(state: &SharedState) -> CoreResult<Vec<SecretView>> {
     // Referenced names (from published edges, Core resources, or UniFi controllers) that no source
     // lists now: either a source could not be read or nothing provides them.
     let listed: BTreeSet<String> = out.iter().map(|v| v.name.clone()).collect();
-    let edge_unavailable: BTreeSet<&str> = published
-        .iter()
-        .flat_map(|(_, p, _, _)| p.unavailable_secrets.iter().map(String::as_str))
-        .collect();
     let mut unlisted: BTreeSet<String> = published
         .iter()
         .flat_map(|(_, p, _, _)| p.missing_secrets.iter().chain(&p.unavailable_secrets))
@@ -146,7 +141,6 @@ pub async fn views(state: &SharedState) -> CoreResult<Vec<SecretView>> {
         }
     }
     out.extend(unlisted.into_iter().map(|name| {
-        let unavailable = external_unavailable || edge_unavailable.contains(name.as_str());
         view(
             SecretEntry {
                 name,
@@ -157,7 +151,7 @@ pub async fn views(state: &SharedState) -> CoreResult<Vec<SecretView>> {
                 revision: None,
                 updated_at: None,
             },
-            unavailable,
+            external_unavailable,
         )
     }));
     out.sort_by(|a, b| a.name.cmp(&b.name));

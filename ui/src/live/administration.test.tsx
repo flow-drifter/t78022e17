@@ -107,7 +107,7 @@ function adminSettings(overrides: Record<string, unknown> = {}) {
         session_idle: "1h",
         session_lifetime: "12h",
       },
-      downloads: { port: 8444, bind: null as string | null, http_port: null as number | null, public_url: null },
+      downloads: { port: 8444, bind: null as string | null, http_port: null as number | null, public_url: null as string | null },
       edge_api: { port: 7443, bind: null as string | null },
       edge_dns: { name: "dns.home.arpa", port: 5335, dot_port: 853, doh_port: 9853 },
       lanca: { zones: ["home.arpa"] },
@@ -586,5 +586,66 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
 
       rendered.unmount();
     }
+  });
+
+  it("does not show false restart banners when downloads.public_url is configured and clears restart guidance when a change is reverted", async () => {
+    let settings = adminSettings({
+      version: "v1",
+      stored: ["web.tls", "downloads.public_url"],
+    });
+    settings.settings.web.tls = "off";
+    settings.settings.downloads = {
+      ...settings.settings.downloads,
+      port: 8444,
+      public_url: "https://files.example",
+    };
+    const identity = adminIdentity({
+      plain_http: true,
+      services: {
+        downloads: "https://files.example",
+        root: "https://files.example",
+        downloads_http: null,
+        metrics: null,
+        edge_api: "https://192.0.2.10:8445",
+      },
+    });
+
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => identity },
+      { method: "GET", path: "/settings", pure: true, body: () => settings },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          const b = c.body as { web?: { port?: number } };
+          const next = structuredClone(settings);
+          next.version = next.version === "v1" ? "v2" : "v3";
+          if (b.web?.port != null) next.settings.web.port = b.web.port;
+          settings = next;
+          return next;
+        },
+      },
+    ]);
+
+    renderLive("/admin");
+    const webPortInput = await screen.findByLabelText<HTMLInputElement>("Administration port");
+
+    // downloads.public_url (https://files.example -> port 443, https) must NOT trigger false
+    // downloads.port or web.tls restart banners when running plain HTTP on port 8444.
+    expect(screen.queryByText("Restart Core to apply downloads listener changes")).not.toBeInTheDocument();
+    expect(screen.queryByText("Restart Core to apply certificate changes")).not.toBeInTheDocument();
+
+    // Changing web.port records restart guidance + reconnect URL; reverting it back clears both.
+    const portsSection = webPortInput.closest("section")!;
+    fireEvent.change(webPortInput, { target: { value: "9443" } });
+    fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Restart Core to apply administration listener changes")).toBeInTheDocument();
+    expect(screen.getByText(/9443/)).toBeInTheDocument();
+
+    fireEvent.change(webPortInput, { target: { value: "8443" } });
+    fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() =>
+      expect(screen.queryByText("Restart Core to apply administration listener changes")).not.toBeInTheDocument(),
+    );
   });
 });

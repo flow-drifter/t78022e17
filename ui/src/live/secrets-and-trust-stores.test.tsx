@@ -143,7 +143,7 @@ describe("Missing secrets, unavailable external sources, and direct creation (#1
     expect(screen.queryByLabelText("Secret value")).not.toBeInTheDocument();
   });
 
-  it("offers direct local creation on a direct link to an unlisted missing secret only after references load", async () => {
+  it("offers direct local creation on a direct link to an unreferenced missing secret when references return 404, while blocking on transient errors", async () => {
     let failRefs = true;
     const puts: string[] = [];
 
@@ -159,14 +159,22 @@ describe("Missing secrets, unavailable external sources, and direct creation (#1
         body: () =>
           failRefs
             ? reply(503, { error: { code: "unavailable", message: "references offline" } })
-            : { kind: "secret", id: "direct_missing", used_by: [{ kind: "proxy", id: "px-1", name: "Corp proxy", field: "auth", role: "secret", exists: true }], uses: [] },
+            : reply(404, { error: { code: "not_found", message: "secret not found" } }),
       },
       {
         method: "PUT",
         path: "/secrets/direct_missing",
         body: (c: Call) => {
           puts.push(c.query.get("create_only") ?? "");
-          return { name: "direct_missing", reference: "${secret:direct_missing}", source: "local", writable: true, has_value: true };
+          return {
+            name: "direct_missing",
+            reference: "${secret:direct_missing}",
+            source: "local",
+            source_unavailable: false,
+            writable: true,
+            has_value: true,
+            edges: [],
+          };
         },
       },
     ]);
@@ -177,7 +185,8 @@ describe("Missing secrets, unavailable external sources, and direct creation (#1
 
     failRefs = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("Corp proxy")).toBeInTheDocument();
+    expect(await screen.findByText("Not referenced by any configured resource yet.")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load references")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Create local secret" }));
     fireEvent.change(await screen.findByLabelText("Secret value"), { target: { value: "fresh-val" } });
     fireEvent.click(screen.getByRole("button", { name: "Create secret" }));

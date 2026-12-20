@@ -573,6 +573,7 @@ export function withSystem(inner: Inner): Inner {
           ...secret,
           reference: `\${secret:${secret.name}}`,
           source: "local",
+          source_unavailable: false,
           writable: true,
           edges: [],
         }));

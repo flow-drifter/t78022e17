@@ -5,7 +5,7 @@ import { errorMessage } from "@/api/errors";
 import {
   StaleSettings,
   reloadAfterConflict,
-  useOnSettingsVersionAdvance,
+  usePinnedSettingsVersion,
   useSaveSettings,
   useSettings,
 } from "@/api/queries/core";
@@ -35,6 +35,7 @@ import {
   computePendingRestartSummary,
   recordSavedRestartGuidance,
   useRecordedRestartGuidance,
+  type RestartSettingChange,
 } from "./restart-guidance";
 import {
   OfflineRecoveryGuidance,
@@ -247,6 +248,40 @@ function resolveSessionLimitSecs(
   return defaultSecs;
 }
 
+function applyIdleLimitPatch(
+  draftVal: string | null | undefined,
+  idleSecs: number | null,
+  patch: Record<string, string | null>,
+  errors: Record<string, string>,
+) {
+  if (draftVal === null) {
+    patch.session_idle = null;
+  } else if (idleSecs === null) {
+    errors["web.session_idle"] = "Enter a Core duration between 5m and 7d (for example 30m, 5m30s, or 1h).";
+  } else if (idleSecs < sessionLimitDefaults.minIdleSecs || idleSecs > sessionLimitDefaults.maxIdleSecs) {
+    errors["web.session_idle"] = "Idle timeout must be between 5m and 7d.";
+  } else {
+    patch.session_idle = draftVal?.trim() ?? formatExactDuration(idleSecs);
+  }
+}
+
+function applyLifetimeLimitPatch(
+  draftVal: string | null | undefined,
+  lifetimeSecs: number | null,
+  patch: Record<string, string | null>,
+  errors: Record<string, string>,
+) {
+  if (draftVal === null) {
+    patch.session_lifetime = null;
+  } else if (lifetimeSecs === null) {
+    errors["web.session_lifetime"] = "Enter a Core duration from the idle timeout up to 30d (for example 12h or 7d).";
+  } else if (lifetimeSecs > sessionLimitDefaults.maxLifetimeSecs) {
+    errors["web.session_lifetime"] = "Maximum session must be at least web.session_idle and at most 30d.";
+  } else {
+    patch.session_lifetime = draftVal?.trim() ?? formatExactDuration(lifetimeSecs);
+  }
+}
+
 function buildSessionLimitsPatch(
   draft: LimitDraft,
   view: SettingsView,
@@ -266,37 +301,12 @@ function buildSessionLimitsPatch(
     sessionLimitDefaults.lifetimeSecs,
   );
 
-  if (idleDirty) {
-    if (draft.idle === null) {
-      patch.session_idle = null;
-    } else if (idleSecs === null) {
-      errors["web.session_idle"] = "Enter a Core duration between 5m and 7d (for example 30m, 5m30s, or 1h).";
-    } else if (idleSecs < sessionLimitDefaults.minIdleSecs || idleSecs > sessionLimitDefaults.maxIdleSecs) {
-      errors["web.session_idle"] = "Idle timeout must be between 5m and 7d.";
-    } else {
-      patch.session_idle = draft.idle?.trim() ?? formatExactDuration(idleSecs);
-    }
-  }
+  if (idleDirty) applyIdleLimitPatch(draft.idle, idleSecs, patch, errors);
+  if (lifetimeDirty) applyLifetimeLimitPatch(draft.lifetime, lifetimeSecs, patch, errors);
 
-  if (lifetimeDirty) {
-    if (draft.lifetime === null) {
-      patch.session_lifetime = null;
-    } else if (lifetimeSecs === null) {
-      errors["web.session_lifetime"] = "Enter a Core duration from the idle timeout up to 30d (for example 12h or 7d).";
-    } else if (lifetimeSecs > sessionLimitDefaults.maxLifetimeSecs) {
-      errors["web.session_lifetime"] = "Maximum session must be at least web.session_idle and at most 30d.";
-    } else {
-      patch.session_lifetime = draft.lifetime?.trim() ?? formatExactDuration(lifetimeSecs);
-    }
-  }
-
-  if (
-    !errors["web.session_idle"] &&
-    !errors["web.session_lifetime"] &&
-    idleSecs !== null &&
-    lifetimeSecs !== null &&
-    lifetimeSecs < idleSecs
-  ) {
+  const canCompareBounds =
+    !errors["web.session_idle"] && !errors["web.session_lifetime"] && idleSecs !== null && lifetimeSecs !== null;
+  if (canCompareBounds && lifetimeSecs < idleSecs) {
     errors["web.session_lifetime"] = "Maximum session must be at least web.session_idle and at most 30d.";
   }
 
@@ -498,14 +508,10 @@ function sessionWouldExpireNow(
 
 function useDraftEditorState<T extends object>() {
   const [draft, setDraft] = useState<T>({} as T);
-  const [editBaseVersion, setEditBaseVersion] = useState<string | null>(null);
+  const [editBaseVersion, setEditBaseVersion] = usePinnedSettingsVersion();
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
-
-  useOnSettingsVersionAdvance((prev, next) => {
-    setEditBaseVersion((cur) => (cur === prev ? next : cur));
-  });
 
   function clearDraft() {
     setDraft({} as T);
@@ -1156,6 +1162,127 @@ function buildAccessSettingsPatch(
   return { patch, fieldErrors };
 }
 
+function AccessRestartBanners({
+  immediateHostUrl,
+  showImmediateHost,
+  webTlsPending,
+  reconnectUrl,
+}: Readonly<{
+  immediateHostUrl: string | null;
+  showImmediateHost: boolean;
+  webTlsPending: boolean;
+  reconnectUrl: string | null;
+}>) {
+  return (
+    <>
+      {showImmediateHost && immediateHostUrl && (
+        <Note severity="warning" title="Updated console hostname active now">
+          <p>
+            Core updated its Host allowlist immediately. Open the console at the replacement address below if this tab
+            loses access:
+          </p>
+          <div className="subscription">
+            <small>Immediate replacement console address</small>
+            <CopyValue key={immediateHostUrl} label="Copy replacement console URL" value={immediateHostUrl} />
+          </div>
+        </Note>
+      )}
+      {webTlsPending && (
+        <RecoveryGuidanceNote title="Restart Core to apply certificate changes">
+          <p>
+            Core is still serving its previous TLS configuration until it restarts. After restarting, reconnect using
+            the address below.
+          </p>
+          {reconnectUrl && (
+            <div className="subscription">
+              <small>Console address after restart</small>
+              <CopyValue key={reconnectUrl} label="Copy post-restart console URL" value={reconnectUrl} />
+            </div>
+          )}
+        </RecoveryGuidanceNote>
+      )}
+    </>
+  );
+}
+
+function AccessTlsFileFields({
+  currentCert,
+  currentKey,
+  certDirty,
+  keyDirty,
+  fieldErrors,
+  onChangeCert,
+  onChangeKey,
+}: Readonly<{
+  currentCert: string;
+  currentKey: string;
+  certDirty: boolean;
+  keyDirty: boolean;
+  fieldErrors: Record<string, string>;
+  onChangeCert: (value: string) => void;
+  onChangeKey: (value: string) => void;
+}>) {
+  return (
+    <>
+      <div className="field">
+        <SettingLabel label="Certificate file" help="Absolute path to the PEM certificate chain on Core." />
+        <input
+          aria-label="Certificate file"
+          required
+          spellCheck={false}
+          placeholder="/etc/picket/cert.pem"
+          value={currentCert}
+          {...editMark(certDirty)}
+          onChange={(e) => onChangeCert(e.target.value)}
+        />
+        {fieldErrors["web.cert_file"] && (
+          <span className="field-error" role="alert">
+            {fieldErrors["web.cert_file"]}
+          </span>
+        )}
+      </div>
+      <div className="field">
+        <SettingLabel
+          label="Private key file"
+          help="Absolute path on Core. Never paste private key contents here."
+        />
+        <input
+          aria-label="Private key file"
+          required
+          spellCheck={false}
+          placeholder="/etc/picket/key.pem"
+          value={currentKey}
+          {...editMark(keyDirty)}
+          onChange={(e) => onChangeKey(e.target.value)}
+        />
+        {fieldErrors["web.key_file"] && (
+          <span className="field-error" role="alert">
+            {fieldErrors["web.key_file"]}
+          </span>
+        )}
+      </div>
+    </>
+  );
+}
+
+function buildAccessRestartChanges(
+  flags: AccessDirtyFlags,
+  saved: SavedAccessValues,
+  currentTls: string,
+  currentCert: string,
+  currentKey: string,
+): RestartSettingChange[] {
+  const changes: RestartSettingChange[] = [];
+  if (flags.tlsDirty) changes.push({ path: "web.tls", before: saved.tls, after: currentTls });
+  if (flags.certDirty) {
+    changes.push({ path: "web.cert_file", before: saved.cert, after: currentTls === "file" ? currentCert.trim() : "" });
+  }
+  if (flags.keyDirty) {
+    changes.push({ path: "web.key_file", before: saved.key, after: currentTls === "file" ? currentKey.trim() : "" });
+  }
+  return changes;
+}
+
 function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   const qc = useQueryClient();
   const { identity, notify } = useLiveSession();
@@ -1260,15 +1387,12 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
         patch,
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
-      const restartPaths: string[] = [];
-      if (tlsDirty) restartPaths.push("web.tls");
-      if (certDirty) restartPaths.push("web.cert_file");
-      if (keyDirty) restartPaths.push("web.key_file");
-      const needsRestart = restartPaths.length > 0;
+      const changes = buildAccessRestartChanges(flags, saved, currentTls, currentCert, currentKey);
+      const needsRestart = changes.length > 0;
       recordSavedRestartGuidance(qc, identity?.started_at, {
-        ...(namesDirty ? { immediateHostUrl } : {}),
-        ...(postRestartUrl ? { reconnectUrl: postRestartUrl } : {}),
-        restartPaths,
+        ...(namesDirty ? { immediateHostUrl: immediateHostUrl ?? null } : {}),
+        ...(tlsChanged ? { reconnectUrl: postRestartUrl ?? null } : {}),
+        changes,
       });
       clearDraft();
       notify(needsRestart ? "Changes saved · restart Core to apply certificate changes" : "Changes saved");
@@ -1305,40 +1429,12 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
         Configure Core's HTTPS certificate, console hostnames, advertised IP addresses and shared encrypted DNS
         hostname. Edge listener ports remain at their defaults.
       </p>
-      {pendingRestart.immediateHostUrl && !namesDirty && (
-        <Note severity="warning" title="Updated console hostname active now">
-          <p>
-            Core updated its Host allowlist immediately. Open the console at the replacement address below if this tab
-            loses access:
-          </p>
-          <div className="subscription">
-            <small>Immediate replacement console address</small>
-            <CopyValue
-              key={pendingRestart.immediateHostUrl}
-              label="Copy replacement console URL"
-              value={pendingRestart.immediateHostUrl}
-            />
-          </div>
-        </Note>
-      )}
-      {pendingRestart.webTlsPending && (
-        <RecoveryGuidanceNote title="Restart Core to apply certificate changes">
-          <p>
-            Core is still serving its previous TLS configuration until it restarts. After restarting, reconnect using
-            the address below.
-          </p>
-          {pendingRestart.reconnectUrl && (
-            <div className="subscription">
-              <small>Console address after restart</small>
-              <CopyValue
-                key={pendingRestart.reconnectUrl}
-                label="Copy post-restart console URL"
-                value={pendingRestart.reconnectUrl}
-              />
-            </div>
-          )}
-        </RecoveryGuidanceNote>
-      )}
+      <AccessRestartBanners
+        immediateHostUrl={pendingRestart.immediateHostUrl}
+        showImmediateHost={!namesDirty}
+        webTlsPending={pendingRestart.webTlsPending}
+        reconnectUrl={pendingRestart.reconnectUrl}
+      />
       <InlineEdit
         dirty={dirty}
         error={saveError}
@@ -1394,48 +1490,15 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
           )}
         </div>
         {currentTls === "file" && (
-          <>
-            <div className="field">
-              <SettingLabel
-                label="Certificate file"
-                help="Absolute path to the PEM certificate chain on Core."
-              />
-              <input
-                aria-label="Certificate file"
-                required
-                spellCheck={false}
-                placeholder="/etc/picket/cert.pem"
-                value={currentCert}
-                {...editMark(certDirty)}
-                onChange={(e) => updateDraft({ cert: e.target.value }, ["web.cert_file"])}
-              />
-              {fieldErrors["web.cert_file"] && (
-                <span className="field-error" role="alert">
-                  {fieldErrors["web.cert_file"]}
-                </span>
-              )}
-            </div>
-            <div className="field">
-              <SettingLabel
-                label="Private key file"
-                help="Absolute path on Core. Never paste private key contents here."
-              />
-              <input
-                aria-label="Private key file"
-                required
-                spellCheck={false}
-                placeholder="/etc/picket/key.pem"
-                value={currentKey}
-                {...editMark(keyDirty)}
-                onChange={(e) => updateDraft({ key: e.target.value }, ["web.key_file"])}
-              />
-              {fieldErrors["web.key_file"] && (
-                <span className="field-error" role="alert">
-                  {fieldErrors["web.key_file"]}
-                </span>
-              )}
-            </div>
-          </>
+          <AccessTlsFileFields
+            currentCert={currentCert}
+            currentKey={currentKey}
+            certDirty={certDirty}
+            keyDirty={keyDirty}
+            fieldErrors={fieldErrors}
+            onChangeCert={(value) => updateDraft({ cert: value }, ["web.cert_file"])}
+            onChangeKey={(value) => updateDraft({ key: value }, ["web.key_file"])}
+          />
         )}
         <div>
           <InheritedField
@@ -1583,13 +1646,11 @@ function parseOptionalCorePort(raw: string): { ok: true; value: number | null } 
   return { ok: true, value: parsed };
 }
 
-function validateCorePortsAndBinds(
+function checkCorePortDuplicates(
   effective: Record<CorePortKey, number | null>,
   httpPortRes: { ok: true; value: number | null } | { ok: false; error: string },
-  bindValues: Record<BindDraftKey, string>,
-  settings: SettingsView["settings"],
-): { errors: Record<string, string>; normalizedBinds: Record<BindDraftKey, string | null> } {
-  const errors: Record<string, string> = {};
+  errors: Record<string, string>,
+) {
   const seen = new Map<number, string>();
   for (const [key, label] of ADMIN_CORE_PORTS) {
     const port = effective[key];
@@ -1607,21 +1668,37 @@ function validateCorePortsAndBinds(
     const existingLabel = seen.get(httpPortRes.value);
     if (existingLabel) {
       errors["downloads.http_port"] = `Plain-HTTP downloads port must differ from ${existingLabel.toLowerCase()}.`;
-    } else {
-      seen.set(httpPortRes.value, "Plain-HTTP downloads port");
     }
   }
-  if (settings.metrics?.enabled && settings.metrics.port != null) {
-    const reserved = settings.metrics.port;
-    for (const [key, label] of ADMIN_CORE_PORTS) {
-      if (effective[key] === reserved && !errors[`${key}.port`]) {
-        errors[`${key}.port`] = `${label} must differ from the metrics port (${reserved}).`;
-      }
-    }
-    if (httpPortRes.ok && httpPortRes.value === reserved && !errors["downloads.http_port"]) {
-      errors["downloads.http_port"] = `Plain-HTTP downloads port must differ from the metrics port (${reserved}).`;
+}
+
+function checkCoreMetricsPortCollisions(
+  effective: Record<CorePortKey, number | null>,
+  httpPortRes: { ok: true; value: number | null } | { ok: false; error: string },
+  settings: SettingsView["settings"],
+  errors: Record<string, string>,
+) {
+  if (!settings.metrics?.enabled || settings.metrics.port == null) return;
+  const reserved = settings.metrics.port;
+  for (const [key, label] of ADMIN_CORE_PORTS) {
+    if (effective[key] === reserved && !errors[`${key}.port`]) {
+      errors[`${key}.port`] = `${label} must differ from the metrics port (${reserved}).`;
     }
   }
+  if (httpPortRes.ok && httpPortRes.value === reserved && !errors["downloads.http_port"]) {
+    errors["downloads.http_port"] = `Plain-HTTP downloads port must differ from the metrics port (${reserved}).`;
+  }
+}
+
+function validateCorePortsAndBinds(
+  effective: Record<CorePortKey, number | null>,
+  httpPortRes: { ok: true; value: number | null } | { ok: false; error: string },
+  bindValues: Record<BindDraftKey, string>,
+  settings: SettingsView["settings"],
+): { errors: Record<string, string>; normalizedBinds: Record<BindDraftKey, string | null> } {
+  const errors: Record<string, string> = {};
+  checkCorePortDuplicates(effective, httpPortRes, errors);
+  checkCoreMetricsPortCollisions(effective, httpPortRes, settings, errors);
   const normalizedBinds: Record<BindDraftKey, string | null> = {
     webBind: null,
     downloadsBind: null,
@@ -1688,6 +1765,253 @@ function buildPortWarnings({
         </Note>
       )}
     </>
+  );
+}
+
+function buildCorePortsPatchAndChanges({
+  draft,
+  settings,
+  effectivePorts,
+  httpPortRes,
+  normalizedBinds,
+  isPortDirty,
+  httpPortDirty,
+  isBindDirty,
+}: {
+  draft: PortDraft;
+  settings: SettingsView["settings"];
+  effectivePorts: Record<CorePortKey, number | null>;
+  httpPortRes: { ok: true; value: number | null } | { ok: false; error: string };
+  normalizedBinds: Record<BindDraftKey, string | null>;
+  isPortDirty: (key: CorePortKey) => boolean;
+  httpPortDirty: boolean;
+  isBindDirty: (spec: (typeof CORE_BIND_SPECS)[number]) => boolean;
+}): {
+  patch: Record<string, Record<string, number | string | null>>;
+  changes: RestartSettingChange[];
+  anyPortChanged: boolean;
+} {
+  const patch: Record<string, Record<string, number | string | null>> = {};
+  const changes: RestartSettingChange[] = [];
+  let anyPortChanged = false;
+  for (const [key] of ADMIN_CORE_PORTS) {
+    if (!isPortDirty(key)) continue;
+    anyPortChanged = true;
+    patch[key] = { ...patch[key], port: draft[key] === null ? null : effectivePorts[key] };
+    changes.push({
+      path: `${key}.port`,
+      before: settings[key]?.port ?? corePortDefaults[key],
+      after: draft[key] === null ? corePortDefaults[key] : effectivePorts[key],
+    });
+  }
+  if (httpPortDirty && httpPortRes.ok) {
+    anyPortChanged = true;
+    const nextHttp = draft.downloadsHttp === null ? null : httpPortRes.value;
+    patch.downloads = { ...patch.downloads, http_port: nextHttp };
+    changes.push({
+      path: "downloads.http_port",
+      before: settings.downloads?.http_port ?? null,
+      after: nextHttp,
+    });
+  }
+  for (const spec of CORE_BIND_SPECS) {
+    if (!isBindDirty(spec)) continue;
+    const nextBind = draft[spec.draftKey] === null ? null : normalizedBinds[spec.draftKey];
+    patch[spec.service] = { ...patch[spec.service], bind: nextBind };
+    changes.push({
+      path: spec.path,
+      before: settings[spec.service]?.bind ?? null,
+      after: nextBind,
+    });
+  }
+  return { patch, changes, anyPortChanged };
+}
+
+function CorePortsRestartBanners({
+  pendingRestart,
+}: Readonly<{
+  pendingRestart: ReturnType<typeof computePendingRestartSummary>;
+}>) {
+  return (
+    <>
+      {(pendingRestart.webPortPending || pendingRestart.webBindPending) && (
+        <RecoveryGuidanceNote title="Restart Core to apply administration listener changes">
+          <p>
+            Saved administration listener changes are not active until Core restarts.
+            {pendingRestart.reconnectUrl ? " After Core restarts, open the console at this address:" : ""}
+          </p>
+          {pendingRestart.reconnectUrl && (
+            <div className="subscription">
+              <small>New console address after restart</small>
+              <CopyValue
+                key={pendingRestart.reconnectUrl}
+                label="Copy new console URL"
+                value={pendingRestart.reconnectUrl}
+              />
+            </div>
+          )}
+        </RecoveryGuidanceNote>
+      )}
+      {pendingRestart.downloadsPending && (
+        <Note severity="warning" title="Restart Core to apply downloads listener changes">
+          <p>
+            Saved downloads port or bind changes are not in use yet. Restart Core and then update any list, browser
+            extension or LAN CA root download URLs.
+          </p>
+        </Note>
+      )}
+      {pendingRestart.edgeApiPending && (
+        <Note severity="warning" title="Restart Core to apply gateway listener changes">
+          <p>
+            Saved gateway port or bind changes are not in use yet. Restart Core and point enrolled gateways to the new
+            address. Note that <code>picket-core reset-listeners</code> keeps <code>edge_api.port</code> unchanged.
+          </p>
+        </Note>
+      )}
+    </>
+  );
+}
+
+function CoreServicePortRow({
+  serviceKey,
+  label,
+  basePort,
+  help,
+  draft,
+  stored,
+  fieldErrors,
+  savedPort,
+  savedBind,
+  savedHttpPort,
+  bindValues,
+  httpPortInputVal,
+  isPortDirty,
+  isBindDirty,
+  httpPortDirty,
+  onUpdateField,
+}: Readonly<{
+  serviceKey: CorePortKey;
+  label: string;
+  basePort: number;
+  help: string;
+  draft: PortDraft;
+  stored: ReadonlySet<string>;
+  fieldErrors: Record<string, string>;
+  savedPort: string;
+  savedBind: string;
+  savedHttpPort: string;
+  bindValues: Record<BindDraftKey, string>;
+  httpPortInputVal: string;
+  isPortDirty: boolean;
+  isBindDirty: boolean;
+  httpPortDirty: boolean;
+  onUpdateField: (draftKey: keyof PortDraft, errorPath: string, nextVal: string | null | undefined, savedVal: string) => void;
+}>) {
+  const path = `${serviceKey}.port`;
+  const isReset = draft[serviceKey] === null;
+  const isStored = stored.has(path);
+  const inputVal = isReset ? "" : (draft[serviceKey] ?? savedPort);
+  const canReset = !isReset && (isStored || isPortDirty);
+  const bindSpec = CORE_BIND_SPECS.find((b) => b.service === serviceKey);
+  const bindStored = bindSpec ? stored.has(bindSpec.path) : false;
+  const canResetBind = Boolean(bindSpec && draft[bindSpec.draftKey] !== null && (bindStored || isBindDirty));
+
+  return (
+    <Fragment>
+      <div>
+        <InheritedField
+          inline
+          label={label}
+          help={help}
+          baseline={String(basePort)}
+          reset={canReset ? () => onUpdateField(serviceKey, path, isStored ? null : undefined, savedPort) : undefined}
+        >
+          <SettingInput
+            aria-label={label}
+            type="number"
+            required={!isReset}
+            min={1}
+            max={65535}
+            placeholder={isReset ? "Picket default" : undefined}
+            value={inputVal}
+            {...editMark(isPortDirty)}
+            onChange={(e) => onUpdateField(serviceKey, path, e.target.value, savedPort)}
+          />
+        </InheritedField>
+        {fieldErrors[path] && (
+          <span className="field-error" role="alert">
+            {fieldErrors[path]}
+          </span>
+        )}
+      </div>
+      {bindSpec && (
+        <div>
+          <InheritedField
+            inline
+            label={bindSpec.label}
+            help={bindSpec.help}
+            baseline="All addresses"
+            reset={
+              canResetBind
+                ? () =>
+                    onUpdateField(bindSpec.draftKey, bindSpec.path, bindStored ? null : undefined, savedBind)
+                : undefined
+            }
+          >
+            <SettingInput
+              aria-label={bindSpec.label}
+              spellCheck={false}
+              placeholder="All addresses"
+              value={bindValues[bindSpec.draftKey]}
+              {...editMark(isBindDirty)}
+              onChange={(e) => onUpdateField(bindSpec.draftKey, bindSpec.path, e.target.value, savedBind)}
+            />
+          </InheritedField>
+          {fieldErrors[bindSpec.path] && (
+            <span className="field-error" role="alert">
+              {fieldErrors[bindSpec.path]}
+            </span>
+          )}
+        </div>
+      )}
+      {serviceKey === "downloads" && (
+        <div>
+          <InheritedField
+            inline
+            label={ADMIN_CORE_BIND_FIELDS[2]}
+            help="Optional unencrypted HTTP listener for list subscriptions and LAN CA root bootstrap. Leave blank to keep disabled."
+            baseline="Off"
+            reset={
+              draft.downloadsHttp !== null && (stored.has("downloads.http_port") || httpPortDirty)
+                ? () =>
+                    onUpdateField(
+                      "downloadsHttp",
+                      "downloads.http_port",
+                      stored.has("downloads.http_port") ? null : undefined,
+                      savedHttpPort,
+                    )
+                : undefined
+            }
+          >
+            <SettingInput
+              aria-label={ADMIN_CORE_BIND_FIELDS[2]}
+              type="number"
+              min={1}
+              max={65535}
+              placeholder="Off"
+              value={httpPortInputVal}
+              {...editMark(httpPortDirty)}
+              onChange={(e) => onUpdateField("downloadsHttp", "downloads.http_port", e.target.value, savedHttpPort)}
+            />
+          </InheritedField>
+          {fieldErrors["downloads.http_port"] && (
+            <span className="field-error" role="alert">
+              {fieldErrors["downloads.http_port"]}
+            </span>
+          )}
+        </div>
+      )}
+    </Fragment>
   );
 }
 
@@ -1807,28 +2131,16 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
       setFieldErrors(errors);
       throw new Error(Object.values(errors)[0] ?? "Check the highlighted ports and bind addresses.");
     }
-    const patch: Record<string, Record<string, number | string | null>> = {};
-    const restartPaths: string[] = [];
-    for (const [key] of ADMIN_CORE_PORTS) {
-      if (!isPortDirty(key)) continue;
-      patch[key] = { ...patch[key], port: draft[key] === null ? null : effectivePorts[key] };
-      restartPaths.push(`${key}.port`);
-    }
-    if (httpPortDirty && httpPortRes.ok) {
-      patch.downloads = {
-        ...patch.downloads,
-        http_port: draft.downloadsHttp === null ? null : httpPortRes.value,
-      };
-      restartPaths.push("downloads.http_port");
-    }
-    for (const spec of CORE_BIND_SPECS) {
-      if (!isBindDirty(spec)) continue;
-      patch[spec.service] = {
-        ...patch[spec.service],
-        bind: draft[spec.draftKey] === null ? null : normalizedBinds[spec.draftKey],
-      };
-      restartPaths.push(spec.path);
-    }
+    const { patch, changes, anyPortChanged } = buildCorePortsPatchAndChanges({
+      draft,
+      settings: s,
+      effectivePorts,
+      httpPortRes,
+      normalizedBinds,
+      isPortDirty,
+      httpPortDirty,
+      isBindDirty,
+    });
     setFieldErrors({});
     setConflict(null);
     try {
@@ -1836,13 +2148,13 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
         patch,
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
-      const reconnect = isPortDirty("web") && nextConsoleUrl && nextConsoleUrl !== openedLoc.origin ? nextConsoleUrl : undefined;
       recordSavedRestartGuidance(qc, identity?.started_at, {
-        ...(reconnect !== undefined ? { reconnectUrl: reconnect } : {}),
-        restartPaths,
+        ...(webChanged
+          ? { reconnectUrl: nextConsoleUrl && nextConsoleUrl !== openedLoc.origin ? nextConsoleUrl : null }
+          : {}),
+        changes,
       });
       clearDraft();
-      const anyPortChanged = ADMIN_CORE_PORTS.some(([k]) => isPortDirty(k)) || httpPortDirty;
       notify(
         anyPortChanged
           ? "Changes saved · restart Core to apply port changes"
@@ -1875,36 +2187,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
         Each active Core service needs its own port. Listener port and bind changes are saved now and take effect after
         Core restarts (advertised addresses above are separate).
       </p>
-      {(pendingRestart.webPortPending || pendingRestart.webBindPending) && (
-        <RecoveryGuidanceNote title="Restart Core to apply administration listener changes">
-          <p>
-            Saved administration listener changes are not active until Core restarts.
-            {pendingRestart.reconnectUrl ? " After Core restarts, open the console at this address:" : ""}
-          </p>
-          {pendingRestart.reconnectUrl && (
-            <div className="subscription">
-              <small>New console address after restart</small>
-              <CopyValue key={pendingRestart.reconnectUrl} label="Copy new console URL" value={pendingRestart.reconnectUrl} />
-            </div>
-          )}
-        </RecoveryGuidanceNote>
-      )}
-      {pendingRestart.downloadsPending && (
-        <Note severity="warning" title="Restart Core to apply downloads listener changes">
-          <p>
-            Saved downloads port or bind changes are not in use yet. Restart Core and then update any list, browser
-            extension or LAN CA root download URLs.
-          </p>
-        </Note>
-      )}
-      {pendingRestart.edgeApiPending && (
-        <Note severity="warning" title="Restart Core to apply gateway listener changes">
-          <p>
-            Saved gateway port or bind changes are not in use yet. Restart Core and point enrolled gateways to the new
-            address. Note that <code>picket-core reset-listeners</code> keeps <code>edge_api.port</code> unchanged.
-          </p>
-        </Note>
-      )}
+      <CorePortsRestartBanners pendingRestart={pendingRestart} />
       <InlineEdit
         dirty={dirty}
         error={saveError}
@@ -1924,123 +2207,27 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
           )
         }
       >
-        {ADMIN_CORE_PORTS.map(([key, label, base, help]) => {
-          const path = `${key}.port`;
-          const isReset = draft[key] === null;
-          const isDirty = isPortDirty(key);
-          const isStored = stored.has(path);
-          const inputVal = isReset ? "" : (draft[key] ?? savedPort(key));
-          const canReset = !isReset && (isStored || isDirty);
-          const bindSpec = CORE_BIND_SPECS.find((b) => b.service === key);
-          const bindReset = bindSpec ? draft[bindSpec.draftKey] === null : false;
-          const bindDirty = bindSpec ? isBindDirty(bindSpec) : false;
-          const bindStored = bindSpec ? stored.has(bindSpec.path) : false;
-          const canResetBind = Boolean(bindSpec && !bindReset && (bindStored || bindDirty));
-          return (
-            <Fragment key={key}>
-              <div>
-                <InheritedField
-                  inline
-                  label={label}
-                  help={help}
-                  baseline={String(base)}
-                  reset={canReset ? () => updateField(key, path, isStored ? null : undefined, savedPort(key)) : undefined}
-                >
-                  <SettingInput
-                    aria-label={label}
-                    type="number"
-                    required={!isReset}
-                    min={1}
-                    max={65535}
-                    placeholder={isReset ? "Picket default" : undefined}
-                    value={inputVal}
-                    {...editMark(isDirty)}
-                    onChange={(e) => updateField(key, path, e.target.value, savedPort(key))}
-                  />
-                </InheritedField>
-                {fieldErrors[path] && (
-                  <span className="field-error" role="alert">
-                    {fieldErrors[path]}
-                  </span>
-                )}
-              </div>
-              {bindSpec && (
-                <div>
-                  <InheritedField
-                    inline
-                    label={bindSpec.label}
-                    help={bindSpec.help}
-                    baseline="All addresses"
-                    reset={
-                      canResetBind
-                        ? () =>
-                            updateField(
-                              bindSpec.draftKey,
-                              bindSpec.path,
-                              bindStored ? null : undefined,
-                              savedBind(bindSpec.service),
-                            )
-                        : undefined
-                    }
-                  >
-                    <SettingInput
-                      aria-label={bindSpec.label}
-                      spellCheck={false}
-                      placeholder={bindReset ? "All addresses" : "All addresses"}
-                      value={bindValues[bindSpec.draftKey]}
-                      {...editMark(bindDirty)}
-                      onChange={(e) =>
-                        updateField(bindSpec.draftKey, bindSpec.path, e.target.value, savedBind(bindSpec.service))
-                      }
-                    />
-                  </InheritedField>
-                  {fieldErrors[bindSpec.path] && (
-                    <span className="field-error" role="alert">
-                      {fieldErrors[bindSpec.path]}
-                    </span>
-                  )}
-                </div>
-              )}
-              {key === "downloads" && (
-                <div>
-                  <InheritedField
-                    inline
-                    label={ADMIN_CORE_BIND_FIELDS[2]}
-                    help="Optional unencrypted HTTP listener for list subscriptions and LAN CA root bootstrap. Leave blank to keep disabled."
-                    baseline="Off"
-                    reset={
-                      draft.downloadsHttp !== null && (stored.has("downloads.http_port") || httpPortDirty)
-                        ? () =>
-                            updateField(
-                              "downloadsHttp",
-                              "downloads.http_port",
-                              stored.has("downloads.http_port") ? null : undefined,
-                              savedHttpPort,
-                            )
-                        : undefined
-                    }
-                  >
-                    <SettingInput
-                      aria-label={ADMIN_CORE_BIND_FIELDS[2]}
-                      type="number"
-                      min={1}
-                      max={65535}
-                      placeholder="Off"
-                      value={httpPortInputVal}
-                      {...editMark(httpPortDirty)}
-                      onChange={(e) => updateField("downloadsHttp", "downloads.http_port", e.target.value, savedHttpPort)}
-                    />
-                  </InheritedField>
-                  {fieldErrors["downloads.http_port"] && (
-                    <span className="field-error" role="alert">
-                      {fieldErrors["downloads.http_port"]}
-                    </span>
-                  )}
-                </div>
-              )}
-            </Fragment>
-          );
-        })}
+        {ADMIN_CORE_PORTS.map(([key, label, base, help]) => (
+          <CoreServicePortRow
+            key={key}
+            serviceKey={key}
+            label={label}
+            basePort={base}
+            help={help}
+            draft={draft}
+            stored={stored}
+            fieldErrors={fieldErrors}
+            savedPort={savedPort(key)}
+            savedBind={savedBind(key)}
+            savedHttpPort={savedHttpPort}
+            bindValues={bindValues}
+            httpPortInputVal={httpPortInputVal}
+            isPortDirty={isPortDirty(key)}
+            isBindDirty={isServiceBindDirty(key)}
+            httpPortDirty={httpPortDirty}
+            onUpdateField={updateField}
+          />
+        ))}
         {warnings}
       </InlineEdit>
     </section>

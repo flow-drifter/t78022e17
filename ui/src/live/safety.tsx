@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, ArrowUpRight, ShieldAlert } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import {
   StaleSettings,
-  useOnSettingsVersionAdvance,
+  usePinnedSettingsVersion,
   useSaveSettings,
   useSettings,
 } from "@/api/queries/core";
@@ -232,6 +232,68 @@ function ReferenceFindingsSection({
   );
 }
 
+function buildSafetySettingsPatch(
+  draft: SafetyDraft,
+  savedCfg: SafetyChecksSettings | undefined,
+  stored: ReadonlySet<string>,
+): Record<string, unknown> {
+  const safety_checks: Record<string, string[] | null> = {};
+  for (const cat of CATEGORIES) {
+    if (!isSafetyCategoryDirty(draft, savedCfg, stored, cat)) continue;
+    const val = draft[cat];
+    safety_checks[cat] = val === null ? null : (val ?? readCategoryRefs(savedCfg, cat));
+  }
+  return { safety_checks };
+}
+
+function SafetyLoadStatusNotes({
+  hasSettings,
+  settingsPending,
+  settingsError,
+  bundlesError,
+  onRetrySettings,
+  onRetryBundles,
+}: Readonly<{
+  hasSettings: boolean;
+  settingsPending: boolean;
+  settingsError: unknown;
+  bundlesError: unknown;
+  onRetrySettings: () => void;
+  onRetryBundles: () => void;
+}>) {
+  return (
+    <>
+      {settingsError != null && (
+        <Note
+          severity={hasSettings ? "warning" : "critical"}
+          title={hasSettings ? "Could not refresh settings" : "Could not load settings"}
+          action={
+            <button type="button" className="text-link" onClick={onRetrySettings}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(settingsError)}</p>
+        </Note>
+      )}
+      {bundlesError != null && (
+        <Note
+          severity="warning"
+          title="Could not load reference bundles"
+          action={
+            <button type="button" className="text-link" onClick={onRetryBundles}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(bundlesError)}</p>
+        </Note>
+      )}
+      {settingsPending && !hasSettings && <p>Loading safety settings…</p>}
+    </>
+  );
+}
+
 export function LiveSafetySettingsSection({
   go,
   overridesOnly = false,
@@ -249,14 +311,10 @@ export function LiveSafetySettingsSection({
   const saveSettings = useSaveSettings();
 
   const [draft, setDraft] = useState<SafetyDraft>({});
-  const [pinnedVersion, setPinnedVersion] = useState<string | null>(null);
+  const [pinnedVersion, setPinnedVersion] = usePinnedSettingsVersion();
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [staleConflict, setStaleConflict] = useState<StaleSettings | null>(null);
-
-  useOnSettingsVersionAdvance((prev, next) => {
-    setPinnedVersion((cur) => (cur === prev ? next : cur));
-  });
 
   function replaceDraft(next: SafetyDraft) {
     setDraft(next);
@@ -330,23 +388,13 @@ export function LiveSafetySettingsSection({
     updateCategoryDraft(cat, stored.has(key) ? null : undefined);
   }
 
-  function buildPatch(): Record<string, unknown> {
-    const safety_checks: Record<string, string[] | null> = {};
-    for (const cat of CATEGORIES) {
-      if (!isDirty(cat)) continue;
-      const val = draft[cat];
-      safety_checks[cat] = val === null ? null : (val ?? readCategoryRefs(savedCfg, cat));
-    }
-    return { safety_checks };
-  }
-
   async function save(forceOverwrite = false) {
     setSaveError("");
     const loadedVersion = pinnedVersion ?? settingsQuery.data?.version;
     if (!forceOverwrite && !loadedVersion) {
       throw new Error("Settings have not finished loading yet. Reload and try again.");
     }
-    const patch = buildPatch();
+    const patch = buildSafetySettingsPatch(draft, savedCfg, stored);
     setFieldErrors({});
     conflictReload.clearReloadError();
     setStaleConflict(null);
@@ -374,7 +422,9 @@ export function LiveSafetySettingsSection({
     });
   };
 
-  if (overridesOnly && visibleCategories.length === 0 && !dirty) {
+  const hasAlertsOrErrors =
+    incompleteAlerts.length > 0 || settingsQuery.isError || bundlesQuery.isError || refFindingsQuery.isError;
+  if (overridesOnly && visibleCategories.length === 0 && !dirty && !hasAlertsOrErrors) {
     return null;
   }
 
@@ -407,49 +457,14 @@ export function LiveSafetySettingsSection({
         </Note>
       ))}
 
-      {settingsQuery.isError && !hasSettings && (
-        <Note
-          severity="critical"
-          title="Could not load settings"
-          action={
-            <button type="button" className="text-link" onClick={() => void settingsQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(settingsQuery.error)}</p>
-        </Note>
-      )}
-
-      {settingsQuery.isError && hasSettings && (
-        <Note
-          severity="warning"
-          title="Could not refresh settings"
-          action={
-            <button type="button" className="text-link" onClick={() => void settingsQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(settingsQuery.error)}</p>
-        </Note>
-      )}
-
-      {bundlesQuery.isError && (
-        <Note
-          severity="warning"
-          title="Could not load reference bundles"
-          action={
-            <button type="button" className="text-link" onClick={() => void bundlesQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(bundlesQuery.error)}</p>
-        </Note>
-      )}
-
-      {settingsQuery.isPending && !hasSettings && <p>Loading safety settings…</p>}
+      <SafetyLoadStatusNotes
+        hasSettings={hasSettings}
+        settingsPending={settingsQuery.isPending}
+        settingsError={settingsQuery.isError ? settingsQuery.error : null}
+        bundlesError={bundlesQuery.isError ? bundlesQuery.error : null}
+        onRetrySettings={() => void settingsQuery.refetch()}
+        onRetryBundles={() => void bundlesQuery.refetch()}
+      />
 
       <InlineEdit
         dirty={dirty}

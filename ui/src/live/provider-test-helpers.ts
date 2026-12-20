@@ -73,6 +73,7 @@ export function makeSecret(
     has_value: true,
     reference: `\${secret:${overrides.name}}`,
     source: "local",
+    source_unavailable: false,
     writable: true,
     updated_at: "2026-12-19T10:00:00Z",
     ...overrides,
