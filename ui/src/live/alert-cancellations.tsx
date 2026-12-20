@@ -67,15 +67,15 @@ export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
     );
   } else if (query.isPending) {
     body = <p>Loading…</p>;
-  } else if (unscanned) {
-    body = (
+  } else if (!query.error) {
+    body = unscanned ? (
       <p>
         No build of bundle <strong>{escapeControl(bundle)}</strong> has completed since it was created, so its current
         cancelling rules are not known yet.
       </p>
+    ) : (
+      <p>No cancelling rules are left.</p>
     );
-  } else if (!query.error) {
-    body = <p>No cancelling rules are left.</p>;
   }
 
   return (

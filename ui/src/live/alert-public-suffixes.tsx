@@ -347,15 +347,15 @@ export function PublicSuffixGuardrail({
     );
   } else if (suffixesQuery.isPending) {
     liveBody = <p>Loading current public suffixes…</p>;
-  } else if (unscanned) {
-    liveBody = (
+  } else if (!suffixesQuery.error) {
+    liveBody = unscanned ? (
       <p>
         No build of bundle <strong>{bundleLabel}</strong> has completed since it was created, so its current public
         suffixes are not known yet. The recorded alert snapshot above is preserved.
       </p>
+    ) : (
+      <p>No public suffixes in this group are currently blocked by this feed in this bundle.</p>
     );
-  } else if (!suffixesQuery.error) {
-    liveBody = <p>No public suffixes in this group are currently blocked by this feed in this bundle.</p>;
   }
 
   return (

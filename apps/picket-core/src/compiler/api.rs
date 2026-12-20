@@ -741,6 +741,9 @@ async fn public_suffixes(
     let entries = s.entries.clone();
     let (total, more, items, scanned) =
         s.db.read(move |c| {
+            // One snapshot: a bundle created again, or its build committing, between the reads
+            // can't pair one build's scan state with another's rows.
+            let c = &c.unchecked_transaction()?;
             let scanned = scanned(c, &id)?;
             let total: i64 = c.query_row(
                 "SELECT count(*) FROM (SELECT DISTINCT feed_id, suffix FROM bundle_psl_hits
@@ -860,6 +863,9 @@ async fn cancellations(
     let (total, items, next_cursor, scanned) = s
         .db
         .read(move |c| {
+            // One snapshot: a bundle created again, or its build committing, between the reads
+            // can't pair one build's scan state with another's rows.
+            let c = &c.unchecked_transaction()?;
             let scanned = scanned(c, &id)?;
             let total: i64 = c.query_row(
                 "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)",
