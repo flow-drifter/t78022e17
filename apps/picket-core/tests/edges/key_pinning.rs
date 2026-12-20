@@ -1,7 +1,8 @@
-//! The edge port's key pinning (api.md §1, core.md §4): an unknown key is listed as pending
-//! with its address and claimed name; one whose certificate claims a registered edge's name
-//! raises `edge_key_mismatch`; a registered key is served (an unknown path answers `404` from the
-//! edge API's fallback, which only a pinned connection reaches).
+//! The edge port's key pinning: an unknown key is listed as pending with its address and claimed
+//! name and answered with a bare `403`, so the edge can say it waits for approval; one whose
+//! certificate claims a registered edge's name raises `edge_key_mismatch`; a registered key is
+//! served (an unknown path answers `404` from the edge API's fallback, which only a pinned
+//! connection reaches).
 
 use crate::common;
 
@@ -64,6 +65,9 @@ fn edge_identity(name: &str) -> (CertificateDer<'static>, PrivateKeyDer<'static>
     )
 }
 
+/// What core answers a key it doesn't know: the status, no body, and the connection closed.
+const NOT_APPROVED: &str = "HTTP/1.1 403 Forbidden";
+
 /// Connects with a client certificate and sends one HTTP/1.1 request; returns the status line
 /// (empty when the server closed the connection).
 async fn request(port: u16, cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> String {
@@ -72,6 +76,21 @@ async fn request(port: u16, cert: CertificateDer<'static>, key: PrivateKeyDer<'s
 
 /// [`request`] from a chosen loopback source address (another LAN host).
 async fn request_from(
+    src: [u8; 4],
+    port: u16,
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> String {
+    exchange(src, port, cert, key)
+        .await
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// [`request_from`], returning the whole response.
+async fn exchange(
     src: [u8; 4],
     port: u16,
     cert: CertificateDer<'static>,
@@ -110,11 +129,7 @@ async fn request_from(
         reason = "test mock server/client I/O where peer may disconnect"
     )]
     let _ = tokio::time::timeout(Duration::from_secs(5), tls.read_to_end(&mut buf)).await;
-    String::from_utf8_lossy(&buf)
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string()
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -122,9 +137,16 @@ async fn pinning_pending_and_key_mismatch() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let port = c.info.edge.port();
 
-    // An unknown key: no service, listed as pending with its claimed name.
+    // An unknown key: no service, a bare 403, listed as pending with its claimed name.
     let (cert, key, fp) = edge_identity("garage-edge");
-    assert_eq!(request(port, cert.clone(), key.clone_key()).await, "");
+    let answer = exchange([127, 0, 0, 1], port, cert.clone(), key.clone_key()).await;
+    let (head, body) = answer.split_once("\r\n\r\n").expect("a complete response");
+    assert!(head.starts_with(NOT_APPROVED), "{answer:?}");
+    assert!(
+        head.to_ascii_lowercase().contains("content-length: 0"),
+        "{answer:?}"
+    );
+    assert_eq!(body, "", "nothing but the status");
     common::wait::poll("the unknown key is listed as pending", || async {
         !picket_core::edges::list_pending(&c.state.db)
             .await
@@ -152,7 +174,7 @@ async fn pinning_pending_and_key_mismatch() {
         .await
         .unwrap();
     let (imp_cert, imp_key, imp_fp) = edge_identity("ucg");
-    assert_eq!(request(port, imp_cert, imp_key).await, "");
+    assert_eq!(request(port, imp_cert, imp_key).await, NOT_APPROVED);
     let mismatch = || async {
         let list = c.state.alerts.list(Default::default(), None, 10).await.unwrap();
         list.into_iter().find(|a| a.kind == "edge_key_mismatch")
@@ -213,14 +235,15 @@ async fn one_host_cannot_flood_alerts_or_the_pending_list() {
     let (other_cert, other_key, other_fp) = edge_identity("garage");
     assert_eq!(
         request_from([127, 0, 0, 2], port, other_cert, other_key).await,
-        ""
+        NOT_APPROVED
     );
+    // Past the address's rate, keys are no longer recorded but are still answered.
     for _ in 0..40 {
         let (cert, key, _) = edge_identity("ucg");
-        assert_eq!(request(port, cert, key).await, "");
+        assert_eq!(request(port, cert, key).await, NOT_APPROVED);
     }
-    // Core closes an unknown key's connection once it has recorded the key and raised the
-    // alert; the poll covers a request that stopped waiting for that (after 5 s).
+    // Core answers an unknown key once it has recorded the key and raised the alert; the poll
+    // covers a request that stopped waiting for that (after 5 s).
     let mismatches = || async {
         c.state
             .alerts
@@ -291,7 +314,10 @@ async fn edge_key_rotation() {
     assert!(status.starts_with("HTTP/1.1 404"), "{status:?}");
     // The edge's identity/ was deleted: a new key with the same name.
     let (new_cert, new_key, new_fp) = edge_identity("ucg");
-    assert_eq!(request(port, new_cert.clone(), new_key.clone_key()).await, "");
+    assert_eq!(
+        request(port, new_cert.clone(), new_key.clone_key()).await,
+        NOT_APPROVED
+    );
     assert!(
         picket_core::edges::list_pending(&c.state.db)
             .await
@@ -332,7 +358,7 @@ async fn edge_key_rotation() {
     );
     assert_eq!(
         request(port, old_cert, old_key).await,
-        "",
+        NOT_APPROVED,
         "the old key is refused"
     );
 }

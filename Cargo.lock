@@ -2602,6 +2602,7 @@ dependencies = [
  "anyhow",
  "clap",
  "ipnet",
+ "object",
  "picket-unifi",
  "rustix",
  "rustls",

@@ -117,6 +117,11 @@ async fn the_real_edge_converges_reports_and_ships_logs() {
         .await,
         "the edge's key shows up as waiting for approval"
     );
+    // Core answers the unapproved key with a 403, so the edge says it waits for approval.
+    assert!(
+        eventually(|| async { edge.session.load().state == picket_edge::edge::CoreState::NotApproved }).await,
+        "the edge shows that it waits for approval"
+    );
     let out = picket_core::edges::approve_pending(
         &c.state.config,
         &fp,

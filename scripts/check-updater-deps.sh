@@ -7,7 +7,8 @@
 # 2. Every crate picket-edge-helper depends on (normal + build, all targets) must be listed in
 #    `[bans] allow` of apps/picket-edge-helper/deny.toml (default features), and `--features
 #    package-ci` may add only `object`.
-# 3. Enforce capability deny policy on apps/picket-unifi-guard/deny.toml (runs as root).
+# 3. Enforce capability deny policy on apps/picket-unifi-guard/deny.toml (runs as root), with and
+#    without `--features package-ci`.
 #
 # Usage: scripts/check-updater-deps.sh [extra cargo deny global flags, e.g. --target <triple>]
 # Needs cargo-deny (install the pinned version with scripts/install-ci-tool.sh cargo-deny).
@@ -148,3 +149,6 @@ cargo deny --manifest-path apps/picket-edge-helper/Cargo.toml --features package
 
 cargo deny --manifest-path apps/picket-unifi-guard/Cargo.toml --config apps/picket-unifi-guard/deny.toml --locked \
     "$@" check bans
+
+cargo deny --manifest-path apps/picket-unifi-guard/Cargo.toml --features package-ci \
+    --config apps/picket-unifi-guard/deny.toml --locked "$@" check bans

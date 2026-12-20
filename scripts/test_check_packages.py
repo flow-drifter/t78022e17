@@ -434,6 +434,53 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             0,
         )
 
+    def test_next_guard_release_is_a_stamped_copy_that_reports_the_next_version(self) -> None:
+        tdir = self.root / "guard-target"
+        out = self.root / "out"
+        current = out / "edge" / "picket-unifi-guard-1.2.4-aarch64"
+        for d in (tdir, current, out / "next" / "edge"):
+            d.mkdir(parents=True)
+        source = self.root / "guard.c"
+
+        def build_guard(prints: str) -> None:
+            source.write_text(
+                f'#include <stdio.h>\nint main(void) {{ puts("{prints}"); return 0; }}\n',
+                encoding="utf-8",
+            )
+            subprocess.run(["cc", "-o", str(tdir / "picket-unifi-guard"), str(source)], check=True)
+            (current / "picket-unifi-guard").write_bytes((tdir / "picket-unifi-guard").read_bytes())
+            (current / "picket-unifi-guard").chmod(0o755)
+
+        # Stand-ins for the build directory and for signing, which copies the stamped binary.
+        setup = (
+            f'out="{out}"; host_arch=aarch64; '
+            f'unifi_guard_target_dir() {{ printf %s "{tdir}"; }}; '
+            "sign_guard_release() { "
+            'd="$2/picket-unifi-guard-$1-aarch64"; mkdir -p "$d"; '
+            'cp "${SIGN_FROM:-$GUARD_TARGET_DIR}/picket-unifi-guard" "$d/"; }; '
+        )
+        build_guard("picket-unifi-guard 1.2.5")
+        res = self._run_helper(setup + "sign_next_guard_release 1.2.4 1.2.5")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        packaged = out / "next" / "edge" / "picket-unifi-guard-1.2.5-aarch64" / "picket-unifi-guard"
+        section = self.root / "section"
+        subprocess.run(
+            ["objcopy", "--dump-section", f".picket_version={section}", str(packaged), str(self.root / "x")],
+            check=True,
+        )
+        self.assertEqual(section.read_bytes(), b"1.2.5")
+
+        # The next package holding the current, unstamped binary fails.
+        res = self._run_helper(setup + f'SIGN_FROM="{tdir}"; sign_next_guard_release 1.2.4 1.2.5')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("the guard releases 1.2.4 and 1.2.5 are the same binary", res.stderr)
+
+        # A guard that ignores its stamp fails on an aarch64 runner.
+        build_guard("picket-unifi-guard 1.2.4")
+        res = self._run_helper(setup + "sign_next_guard_release 1.2.4 1.2.5")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("--version printed 'picket-unifi-guard 1.2.4'", res.stderr)
+
     def test_profiled_edge_build_takes_a_relative_target_directory_and_cleans_up(self) -> None:
         # Stand-ins for the toolchain: the "built" load generator writes one raw profile.
         arch = os.uname().machine

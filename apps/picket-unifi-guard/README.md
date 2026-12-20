@@ -58,11 +58,12 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
-   - `watch` (`picket-unifi-guard-watch.service`) listens to Linux IPv4 address events via
-     `ip -4 monitor address` (netlink `RTMGRP_IPV4_IFADDR`), debounces bursts (5s default, 20s cap),
+   - `watch` (`picket-unifi-guard-watch.service`) listens to Linux IPv4 address and route events via
+     `ip -4 monitor address route`, debounces address bursts (5s default, 20s cap),
      and updates only `PicketGuard:Gateway IPs` in place (by tracked `_id`) when local gateway IPv4 addresses
      change—making zero UniFi API calls on unchanged DHCP renewals and never creating NAT rules if
-     Layer 2 is unprovisioned.
+     Layer 2 is unprovisioned. A new default route while the clock is unsynchronised restarts
+     systemd-timesyncd (see Clock sync after a reboot, below).
    - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
      ipset/rules as a periodic fallback: on steady state it makes zero UniFi write calls for
      SNAT refresh (only running a read-only Pass 2 orphan scan into `warnings` when the UniFi
@@ -241,6 +242,12 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
   `PicketGuard:Gateway IPs` in place, with the 10-minute `check --repair` timer as a periodic
   fallback (provided `backstop.api_key_file` remains readable on the gateway and
   `backstop.gateway_ips` is not pinned).
+- **Clock sync after a reboot:** systemd-timesyncd sends its first request to the IP-literal NTP
+  servers before the WAN's default route exists, then sleeps its poll interval (about a minute)
+  and a new route doesn't wake it. Picket's edge serves DNS from its saved UniFi assignment only
+  once the clock is synchronised, so `picket-unifi-guard-watch.service` also follows IPv4 default
+  routes: when one appears (or exists when it starts) while the clock is unsynchronised, it
+  restarts `systemd-timesyncd.service`, which then synchronises within a second.
 
 ## Building
 
@@ -343,6 +350,27 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
    If disabling `backstop.enabled`, run `provision-unifi` first to delete the UniFi SNAT rules, then
    reload `picket-unifi-guard.service` (until the UniFi SNAT rules are gone, `apply` keeps
    `PICKET-EGRESS-NAT` active so Picket is never blackholed).
+
+## Picket's local DNS recovery
+
+`picket-edge-helper dns-bypass on`, the local recovery when the edge is down
+(`docs/unifi-dns-redirection.md`), does not restore DNS through the gateway while this guard is
+active. Queries to the gateway reach UniFi's own resolver, and the guard blocks what it forwards:
+Layer 1 drops it in `*raw OUTPUT` (in enforce mode), and Layer 2's SNAT exemption covers only
+Picket's user and DHCP, whatever Layer 1's mode. The guard keeps no exception for it, since a
+gateway resolver forwarding to any upstream is the egress it exists to block; `dns-bypass on`
+warns when it finds the guard's hooks. Until the edge is back, give clients an outside resolver
+(the network's DHCP DNS server), or lift the guard. Stop the check timer and watch service first,
+or `check --repair` puts it back within 10 minutes:
+
+```sh
+systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
+/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi
+/data/picket-unifi-guard/picket-unifi-guard remove
+```
+
+Once the edge is back (and `dns-bypass off`), provision the guard again as in steps 3 and 4 of
+Installing on a UniFi OS Gateway; step 3 also starts the timer and watch service again.
 
 ## Rollback / Removal
 

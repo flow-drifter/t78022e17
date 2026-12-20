@@ -114,6 +114,7 @@ class CheckUpdaterDepsGuard(AllowlistGuardBase):
         self.assertIn("apps/picket-edge-helper/deny.toml", log)
         self.assertIn("apps/picket-edge-helper/Cargo.toml --features package-ci", log)
         self.assertIn("apps/picket-unifi-guard/deny.toml", log)
+        self.assertIn("apps/picket-unifi-guard/Cargo.toml --features package-ci", log)
 
     def test_disallowed_resolved_rustix_feature_fails(self) -> None:
         result = self.run_guard(self.policy.read_text(), {"FAKE_EXTRA_RUSTIX_FEATURE": "net"})

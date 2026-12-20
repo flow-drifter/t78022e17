@@ -76,6 +76,15 @@ const KEYSCAN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SSH_OUTPUT: u64 = 64 << 10;
 /// Grace period after deployment before a missing AP health report is treated as a repair trigger.
 const MISSING_REPORT_GRACE_SECS: i64 = 180;
+/// The deploy's restart of the AP's files unit ([`deploy_ap_over_ssh`] step 3). A failure exits 1
+/// with systemctl's reason and, when the unit has an invocation, the last lines that run logged.
+const RESTART_FILES_UNIT: &str = "u=picket-unifi-guard-files.service; \
+    if ! err=$(systemctl restart \"$u\" 2>&1); then \
+      echo \"$u failed: $(printf '%s\\n' \"$err\" | head -n 1)\" >&2; \
+      inv=$(systemctl show -p InvocationID --value \"$u\" 2>/dev/null || true); \
+      if [ -n \"$inv\" ]; then journalctl -n 3 --no-pager -o cat _SYSTEMD_INVOCATION_ID=\"$inv\" >&2 || true; fi; \
+      exit 1; \
+    fi";
 /// Minimum cooldown between health-driven repair redeploys so a blocked report push or stamped
 /// version difference never loops every 60 seconds.
 const HEALTH_REDEPLOY_COOLDOWN_SECS: i64 = 15 * 60;
@@ -354,6 +363,7 @@ struct ApDeployRecord {
     blake3: String,
     report_url: String,
     pin_sha256: String,
+    /// When the deploy started: a report made since then comes from the binary it installed.
     deployed_at_unix: i64,
 }
 
@@ -648,9 +658,11 @@ async fn serve_receiver(listener: TcpListener, tls: Arc<ServerConfig>, state: Ar
 ///
 /// Immediate triggers: no prior record, factory reset / re-adoption (`device_id` changed), or
 /// offered version/hash/listener/pin change.
-/// Health-driven repair triggers (stale report, missing report past grace period, or reported
-/// version mismatch) are gated by [`HEALTH_REDEPLOY_COOLDOWN_SECS`] so a blocked report push or
-/// version mismatch can never cause a 60 s SSH deploy loop.
+/// Health-driven repair triggers (stale report, missing report past grace period, or a version
+/// mismatch in a report from before the deploy) are gated by [`HEALTH_REDEPLOY_COOLDOWN_SECS`] so
+/// a blocked report push can never cause a 60 s SSH deploy loop. A report made since the deploy
+/// that names another version is no trigger: the deployed binary reports that version itself, so
+/// pushing it again can't change it ([`reports_other_version`] raises a condition instead).
 #[expect(
     clippy::too_many_arguments,
     reason = "explicit pure decision inputs for testing"
@@ -687,9 +699,30 @@ fn needs_deploy(
     match health {
         None => true,
         Some(entry) => {
-            entry.status == ExternalHealthStatus::Stale || entry.version.as_deref() != Some(desired_version)
+            entry.status == ExternalHealthStatus::Stale
+                || (entry.version.as_deref() != Some(desired_version) && !reported_since(rec, entry))
         }
     }
+}
+
+/// Whether `entry` was made at or after the start of the deploy `rec` records, so by the binary
+/// that deploy installed (its first report comes from the deploy's own `check --repair`).
+fn reported_since(rec: &ApDeployRecord, entry: &ExternalHealthEntry) -> bool {
+    i64::try_from(entry.checked_at_unix).is_ok_and(|at| at >= rec.deployed_at_unix)
+}
+
+/// The version a current report made by the deployed binary names, when it isn't the version that
+/// was deployed: a redeploy of the same binary can't fix that, so it is a failed deploy.
+fn reports_other_version<'a>(
+    rec: &ApDeployRecord,
+    health: Option<&'a ExternalHealthEntry>,
+    deployed_version: &str,
+) -> Option<&'a str> {
+    let entry = health?;
+    (entry.status != ExternalHealthStatus::Stale
+        && entry.version.as_deref() != Some(deployed_version)
+        && reported_since(rec, entry))
+    .then(|| entry.version.as_deref().unwrap_or("no version"))
 }
 
 /// Renders the AP-mode `egress.json` uploaded to a managed UniFi OS AP.
@@ -1401,8 +1434,11 @@ async fn deploy_ap_over_ssh(
     .context("uploading AP report token")?;
 
     // Step 3: Upload AP config via mktemp, install AP units (which enables & starts check.timer),
-    // apply Bluetooth files, and trigger a best-effort initial check push. Failing checks report
-    // via external_health rather than marking the deployment itself failed.
+    // apply Bluetooth files through their unit, and trigger a best-effort initial check push.
+    // Restarting the unit rather than running `apply-files` directly clears a failure left from an
+    // earlier boot (the binary missing, say), so the unit's state matches the result; a failed
+    // restart fails the deploy. Failing checks report via external_health rather than marking the
+    // deployment itself failed.
     let cfg_len = ap_config_json.len();
     let install_cmd = format!(
         "set -e; umask 027; \
@@ -1414,7 +1450,7 @@ async fn deploy_ap_over_ssh(
          mv -f \"$tmp\" /data/picket-unifi-guard/egress.json; \
          trap - EXIT; \
          /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json install --role ap; \
-         /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply-files; \
+         {RESTART_FILES_UNIT}; \
          /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json check --repair || true"
     );
     run_ssh_command(target.ip, alias, auth, known_hosts, &install_cmd, ap_config_json)
@@ -1856,6 +1892,23 @@ async fn handle_steady_ap(
             })),
         ));
     }
+    if let Some(ref rec) = prev
+        && let Some(reported) = reports_other_version(rec, health, target_version)
+    {
+        failed_conditions.push((
+            AP_GUARD_DEPLOY_FAILED.to_owned(),
+            Some(target.mac.clone()),
+            Some(serde_json::json!({
+                "name": target.name,
+                "model": target.model,
+                "version": target_version,
+                "error": format!(
+                    "AP guard {target_version} was deployed but reports {reported}; \
+                     deploying the same binary again can't change that"
+                ),
+            })),
+        ));
+    }
     if !ctx.edge.state.get().applied.ap_guard.contains_key(&target.mac)
         && let Some(rec) = prev
     {
@@ -1955,6 +2008,7 @@ async fn record_ap_deploy_outcome(
     ctx: &mut ReconcileCtx<'_>,
     target: &ApGuardTarget,
     offer: &GuardReleaseOffer,
+    started: Timestamp,
     outcome: Result<()>,
     failed_conditions: &mut Vec<FailedCondition>,
 ) {
@@ -1976,7 +2030,7 @@ async fn record_ap_deploy_outcome(
                     blake3: offer.binary_blake3.clone(),
                     report_url: ctx.report_url.to_owned(),
                     pin_sha256: ctx.pin_sha256.to_owned(),
-                    deployed_at_unix: now_ts.as_second(),
+                    deployed_at_unix: started.as_second(),
                 },
             );
             if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
@@ -2166,12 +2220,13 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
                     .map_err(|e| crate::diag::cap_chain(&e)),
             );
         }
+        let started = Timestamp::now();
         let outcome = match ssh_auth_cache.as_ref() {
             Some(Ok(ssh_auth)) => execute_ap_deploy(ctx, target, &report_name, binary_bytes, ssh_auth).await,
             Some(Err(msg)) => Err(anyhow!("{msg}")),
             None => Err(anyhow!("SSH credentials unavailable")),
         };
-        record_ap_deploy_outcome(ctx, target, offer, outcome, &mut failed_conditions).await;
+        record_ap_deploy_outcome(ctx, target, offer, started, outcome, &mut failed_conditions).await;
     }
 
     ctx.edge
@@ -2321,6 +2376,146 @@ mod tests {
             None,
             1000 + HEALTH_REDEPLOY_COOLDOWN_SECS,
         ));
+    }
+
+    #[test]
+    fn a_deployed_binary_reporting_another_version_is_a_failure_not_a_redeploy() {
+        let target = sample_target(Some("dev-1"));
+        let pin = "ab".repeat(32);
+        let url = "https://192.0.2.1:8449/ap-guard/report";
+        let hash = "11".repeat(32);
+        let rec = ApDeployRecord {
+            device_id: Some("dev-1".to_owned()),
+            version: "0.1.1".to_owned(),
+            blake3: hash.clone(),
+            report_url: url.to_owned(),
+            pin_sha256: pin.clone(),
+            deployed_at_unix: 1000,
+        };
+        let after_cooldown = 1000 + HEALTH_REDEPLOY_COOLDOWN_SECS;
+        let decide = |health: &ExternalHealthEntry| {
+            needs_deploy(
+                &target,
+                "0.1.1",
+                &hash,
+                url,
+                &pin,
+                true,
+                Some(&rec),
+                Some(health),
+                after_cooldown,
+            )
+        };
+
+        // The binary deployed at 1000 reports 0.1.0 at 1000 and later: deploying it again can't
+        // change that, so no redeploy and a deploy failure instead.
+        let fresh = ExternalHealthEntry {
+            name: ap_guard_report_name(&target.mac),
+            status: ExternalHealthStatus::Ok,
+            version: Some("0.1.0".to_owned()),
+            summary: None,
+            checked_at_unix: 1000,
+            max_age_secs: Some(1800),
+        };
+        assert!(!decide(&fresh));
+        assert_eq!(reports_other_version(&rec, Some(&fresh), "0.1.1"), Some("0.1.0"));
+        let failed = ExternalHealthEntry {
+            status: ExternalHealthStatus::Failed,
+            version: None,
+            ..fresh.clone()
+        };
+        assert!(!decide(&failed));
+        assert_eq!(
+            reports_other_version(&rec, Some(&failed), "0.1.1"),
+            Some("no version")
+        );
+
+        // The right version, or a report from before the deploy: no failure. The old binary's
+        // report, still there after the cooldown, means the new one never reported: redeploy.
+        let matching = ExternalHealthEntry {
+            version: Some("0.1.1".to_owned()),
+            ..fresh.clone()
+        };
+        assert!(!decide(&matching));
+        assert_eq!(reports_other_version(&rec, Some(&matching), "0.1.1"), None);
+        let before = ExternalHealthEntry {
+            checked_at_unix: 999,
+            ..fresh.clone()
+        };
+        assert!(decide(&before));
+        assert_eq!(reports_other_version(&rec, Some(&before), "0.1.1"), None);
+
+        // A stale report is no evidence of the version: redeploy after the cooldown, as before.
+        let stale = ExternalHealthEntry {
+            status: ExternalHealthStatus::Stale,
+            ..fresh
+        };
+        assert!(decide(&stale));
+        assert_eq!(reports_other_version(&rec, Some(&stale), "0.1.1"), None);
+        assert_eq!(reports_other_version(&rec, None, "0.1.1"), None);
+    }
+
+    /// Runs the deploy's files-unit restart, then a marker, under `sh -e` with stand-ins for
+    /// `systemctl` and `journalctl` that keep the unit's state in a file, as systemd does: a
+    /// restart runs the unit again whatever its state, failed included.
+    fn restart_files_unit(dir: &Path, start_ok: bool, invocation: &str) -> std::process::Output {
+        let state = dir.join("state");
+        std::fs::write(&state, "failed\n").unwrap();
+        let systemctl = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             restart) if [ \"$START_OK\" = 1 ]; then echo active > {state}; exit 0; fi\n\
+               echo failed > {state}\n\
+               echo \"Job for $2 failed because the control process exited with error code.\" >&2\n\
+               echo 'See \"systemctl status\" for details.' >&2; exit 1 ;;\n\
+             show) echo \"$INVOCATION\" ;;\n\
+             esac\n",
+            state = state.display()
+        );
+        let journalctl = "#!/bin/sh\n\
+             for a; do [ \"$a\" = \"_SYSTEMD_INVOCATION_ID=$INVOCATION\" ] && echo 'ERROR: binary missing'; done\n\
+             exit 0\n";
+        for (name, body) in [("systemctl", systemctl.as_str()), ("journalctl", journalctl)] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        std::process::Command::new("sh")
+            .args(["-ec", &format!("{RESTART_FILES_UNIT}; echo deploy continues")])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("START_OK", if start_ok { "1" } else { "0" })
+            .env("INVOCATION", invocation)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn deploy_restarts_a_failed_files_unit_and_fails_when_it_fails_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = || std::fs::read_to_string(dir.path().join("state")).unwrap();
+
+        // A unit failed at an earlier boot: the restart makes it active and the deploy goes on.
+        let out = restart_files_unit(dir.path(), true, "inv-2");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "deploy continues\n");
+        assert_eq!(state(), "active\n");
+
+        // It fails again: the deploy stops with systemctl's reason and what that run logged.
+        let out = restart_files_unit(dir.path(), false, "inv-2");
+        assert!(!out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err,
+            "picket-unifi-guard-files.service failed: Job for picket-unifi-guard-files.service \
+             failed because the control process exited with error code.\nERROR: binary missing\n"
+        );
+        assert_eq!(state(), "failed\n");
+
+        // No invocation to read: only systemctl's reason.
+        let out = restart_files_unit(dir.path(), false, "");
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("ERROR"), "{out:?}");
     }
 
     #[test]

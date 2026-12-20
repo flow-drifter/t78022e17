@@ -7,6 +7,7 @@ mod install;
 mod iptables;
 mod state;
 mod unifi;
+mod version;
 mod watch;
 
 use std::collections::BTreeSet;
@@ -15,13 +16,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::check::{
     BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_ip_list, format_probe_outcome_line,
     remove_public_status_file, run_check, run_check_ap, run_probe_connect, wait_backstop_snat,
-    write_startup_failure_status,
+    wait_backstop_snat_gone, write_startup_failure_status,
 };
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
@@ -47,7 +48,7 @@ use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 #[derive(Debug, Parser)]
 #[command(
     name = "picket-unifi-guard",
-    version,
+    version = version::release_version(),
     about = "Standalone two-layer egress guard for UniFi OS gateways running Picket."
 )]
 struct Cli {
@@ -643,7 +644,29 @@ fn cmd_provision_unifi(
             return Ok(false);
         }
     }
+    if !dry_run && !prep_only && !cfg.backstop.enabled {
+        return backstop_snat_left_kernel(
+            cfg.backstop.blackhole_ipv4,
+            "provisioning with the backstop disabled",
+        );
+    }
     Ok(true)
+}
+
+/// Waits for UniFi to remove deleted Layer 2 SNAT rules from the kernel, so a `remove` or
+/// `uninstall` run straight afterwards isn't refused. `Ok(false)` (after a message) when they stay.
+fn backstop_snat_left_kernel(blackhole_ipv4: Ipv4Addr, after: &str) -> Result<bool> {
+    if wait_backstop_snat_gone(blackhole_ipv4)
+        .context("cannot read kernel iptables (*nat) to confirm the Layer 2 SNAT rules are gone")?
+    {
+        return Ok(true);
+    }
+    eprintln!(
+        "FAIL: Layer 2 SNAT backstop rules to {blackhole_ipv4} are still in kernel iptables (*nat) \
+         {BACKSTOP_SNAT_WAIT_ATTEMPTS}s after {after}; 'remove' and 'uninstall' refuse while they \
+         are there. Check the UniFi NAT rules, then run this command again."
+    );
+    Ok(false)
 }
 
 fn cmd_unprovision_unifi(
@@ -659,9 +682,10 @@ fn cmd_unprovision_unifi(
     let api_key = read_api_key(&key_path)?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
     let state_path = state_path_for(config_path);
-    let _lock = acquire_controller_lock(&state_path)?;
+    let lock = acquire_controller_lock(&state_path)?;
     unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&state_path))?;
-    Ok(true)
+    drop(lock);
+    backstop_snat_left_kernel(cfg.backstop.blackhole_ipv4, "unprovisioning")
 }
 
 fn cleanup_unifi_orphans(
@@ -967,6 +991,18 @@ mod tests {
                 Ok(())
             }
         }
+    }
+
+    #[test]
+    fn version_flag_uses_release_version() {
+        let Err(err) = Cli::try_parse_from(["picket-unifi-guard", "--version"]) else {
+            panic!("expected --version to exit with DisplayVersion");
+        };
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            err.to_string(),
+            format!("picket-unifi-guard {}\n", version::release_version())
+        );
     }
 
     #[test]

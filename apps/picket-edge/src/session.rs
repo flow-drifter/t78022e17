@@ -135,7 +135,7 @@ pub async fn run(edge: Arc<Edge>, client: Arc<CoreClient>, timings: Timings) -> 
                 set_status(&edge, |s| {
                     s.state = CoreState::NotApproved;
                     s.last_error = Some(format!(
-                        "core refused this edge; approve {} under UniFi Devices → Add edge",
+                        "waiting for approval on core: approve key {} under UniFi Devices → New gateway",
                         edge.identity.fingerprint
                     ));
                 });

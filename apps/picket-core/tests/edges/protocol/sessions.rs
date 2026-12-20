@@ -409,8 +409,9 @@ async fn on_demand_refresh_bounds_retries_after_failure_and_recovers_in_backgrou
     }
     assert_eq!(b2_res.0, 200, "healthy replacement's first fetch stays prompt");
     assert!(b2_res.2["config"].is_string(), "{}", b2_res.2);
-    assert!(
-        a.http.get(a.url(&a.config_path())).send().await.is_err(),
+    assert_eq!(
+        a.http.get(a.url(&a.config_path())).send().await.unwrap().status(),
+        reqwest::StatusCode::FORBIDDEN,
         "replaced key remains rejected"
     );
     let (code, preview) = common::bundles::get(&c, &format!("/edges/{}/config", a.id)).await;
@@ -640,8 +641,12 @@ async fn a_key_change_or_a_deletion_ends_waiting_and_open_sessions() {
     )
     .await;
     assert!(b2.is_none());
-    // The old key is refused on new requests; the new key gets a session.
-    assert!(a.http.get(a.url(&a.config_path())).send().await.is_err());
+    // The old key is refused on new requests (a bare 403: no edge holds it); the new key gets a
+    // session.
+    assert_eq!(
+        a.http.get(a.url(&a.config_path())).send().await.unwrap().status(),
+        reqwest::StatusCode::FORBIDDEN
+    );
     let (_ws, _) = new.session(hello("b3")).await;
 
     // A deleted edge: its open session ends, a waiting one gets nothing.
