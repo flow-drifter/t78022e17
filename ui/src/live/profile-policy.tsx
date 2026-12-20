@@ -1,9 +1,13 @@
-import { useMemo } from "react";
+import { Fragment, useMemo, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
+import { errorMessage } from "@/api/errors";
 import type {
   BundleDef,
   EdgeView,
   LookupProviderDef,
+  LookupScopeItem,
+  ProfileDef,
+  ProfileLookupScopes,
   ProxyDef,
   UpstreamDef,
   UpstreamGroupDef,
@@ -22,6 +26,7 @@ import {
   type LookupTiming,
   type ProfileValues,
 } from "@/features/profiles/model";
+import { deepEqual } from "@/lib/merge";
 import {
   BLOCK_RESPONSE,
   CATEGORY,
@@ -35,12 +40,14 @@ import {
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
+  FactList,
   InheritedField,
   Note,
   Section,
   SettingInput,
   SettingLabel,
   Toggle,
+  type FactRow,
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { ReadErrorNote } from "./read-note";
@@ -500,6 +507,151 @@ function LookupAttachmentScopeDetails({
   );
 }
 
+export interface ProfileLookupScopesContext {
+  data: ProfileLookupScopes | undefined;
+  isPending: boolean;
+  error: unknown;
+  onRetry: () => void;
+}
+
+function bundleDisplayName(bundleId: string, bundleNames: ReadonlyMap<string, string>): string {
+  return escapeControl(bundleNames.get(bundleId) || bundleId);
+}
+
+function formatEffectiveInclude(
+  item: LookupScopeItem,
+  bundleNames: ReadonlyMap<string, string>,
+): string {
+  const groups = item.effective_scope?.include_all_of ?? [];
+  if (groups.length === 0) return "All names not excluded";
+  const parts = groups.map((group) => {
+    const src = group.from === "provider" ? "Provider scope" : "This profile";
+    const names = group.bundles.map((bid) => bundleDisplayName(bid, bundleNames)).join(", ");
+    return `${src}: ${names}`;
+  });
+  if (parts.length > 1) {
+    return `Must match both — ${parts.join(" and ")}`;
+  }
+  return parts[0] ?? "All names not excluded";
+}
+
+function formatEffectiveExclude(
+  item: LookupScopeItem,
+  bundleNames: ReadonlyMap<string, string>,
+): string {
+  const excluded = item.effective_scope?.exclude_bundles ?? [];
+  if (excluded.length === 0) return "None";
+  const attSet = new Set(item.attachment_exclude_bundles);
+  const provSet = new Set(item.provider_exclude_bundles);
+  return excluded
+    .map((bid) => {
+      const name = bundleDisplayName(bid, bundleNames);
+      const inAtt = attSet.has(bid);
+      const inProv = provSet.has(bid);
+      let tag = "provider";
+      if (inAtt && inProv) tag = "provider & profile";
+      else if (inAtt) tag = "profile";
+      return `${name} (${tag})`;
+    })
+    .join(", ");
+}
+
+function renderSharedProfilesValue(
+  sharedIds: readonly string[],
+  profiles: readonly ProfileDef[],
+  go: Go,
+): ReactNode {
+  const profileNames = new Map(profiles.map((p) => [p.id ?? "", p.name || p.id || ""]));
+  return (
+    <span>
+      {sharedIds.map((pid, idx) => (
+        <Fragment key={pid}>
+          {idx > 0 ? ", " : ""}
+          <a className="text-link" {...go.link("profiles", pid)}>
+            {escapeControl(profileNames.get(pid) || pid)}
+          </a>
+        </Fragment>
+      ))}
+    </span>
+  );
+}
+
+export function EffectiveLookupScopeSummary({
+  item,
+  bundles,
+  profiles,
+  isDirtyAttachment,
+  go,
+}: Readonly<{
+  item: LookupScopeItem;
+  bundles: readonly BundleDef[];
+  profiles: readonly ProfileDef[];
+  isDirtyAttachment?: boolean;
+  go: Go;
+}>) {
+  const bundleNames = useMemo(
+    () => new Map(bundles.map((b) => [b.id ?? "", b.name || b.id || ""])),
+    [bundles],
+  );
+
+  if (!item.exists || !item.effective_scope) {
+    return (
+      <Note severity="warning" title="Lookup provider missing">
+        <p>
+          Core has no saved lookup provider <code>{escapeControl(item.provider)}</code>. Nothing is asked until the
+          provider exists or is removed from this profile.
+        </p>
+      </Note>
+    );
+  }
+
+  const qtypesText =
+    item.effective_scope.qtypes.length > 0
+      ? item.effective_scope.qtypes.map(escapeControl).join(", ")
+      : "None (cached verdicts only)";
+
+  const rows: FactRow[] = [
+    { label: "Effective include", value: formatEffectiveInclude(item, bundleNames) },
+    { label: "Effective exclude", value: formatEffectiveExclude(item, bundleNames) },
+    { label: "Query types", value: qtypesText },
+  ];
+  if (item.shared_profiles.length > 0) {
+    rows.push({
+      label: "Shared with profiles",
+      value: renderSharedProfilesValue(item.shared_profiles, profiles, go),
+    });
+  }
+
+  return (
+    <div className="field">
+      <FactList rows={rows} />
+      {item.shared_profiles.length > 0 && (
+        <small>
+          Changing provider-wide scope affects those shared profiles too; per-profile restrictions here apply only to this
+          profile.
+        </small>
+      )}
+      {isDirtyAttachment && (
+        <Note title="Unsaved scope changes">
+          <p>
+            The effective scope above reflects the saved configuration on Core. Apply Changes to recalculate with your
+            draft edits.
+          </p>
+        </Note>
+      )}
+    </div>
+  );
+}
+
+function isAttachmentChanged(current: Attachment, saved: Attachment | undefined): boolean {
+  if (!saved) return true;
+  return (
+    current.timing !== saved.timing ||
+    !deepEqual(current.include_bundles, saved.include_bundles) ||
+    !deepEqual(current.exclude_bundles, saved.exclude_bundles)
+  );
+}
+
 function LookupAttachmentRow({
   attachment,
   index,
@@ -507,9 +659,14 @@ function LookupAttachmentRow({
   provider,
   isUnavailable,
   routeProblem,
+  scopeItem,
+  isDirtyAttachment,
+  isUnsavedAttachment,
   bundles,
   bundlesStatus,
+  profiles,
   trialBundles,
+  go,
   onMove,
   onRemove,
   onUpdate,
@@ -520,9 +677,14 @@ function LookupAttachmentRow({
   provider: LookupProviderDef | undefined;
   isUnavailable: boolean;
   routeProblem?: string | null;
+  scopeItem?: LookupScopeItem;
+  isDirtyAttachment?: boolean;
+  isUnsavedAttachment?: boolean;
   bundles: readonly BundleDef[];
   bundlesStatus?: ResourceReadState;
+  profiles?: readonly ProfileDef[];
   trialBundles: readonly string[];
+  go: Go;
   onMove: (step: -1 | 1) => void;
   onRemove: () => void;
   onUpdate: (next: Attachment) => void;
@@ -583,6 +745,18 @@ function LookupAttachmentRow({
           <p>{routeProblem}</p>
         </Note>
       )}
+      {scopeItem && (
+        <EffectiveLookupScopeSummary
+          item={scopeItem}
+          bundles={bundles}
+          profiles={profiles ?? []}
+          isDirtyAttachment={isDirtyAttachment}
+          go={go}
+        />
+      )}
+      {!scopeItem && isUnsavedAttachment && (
+        <small>Effective scope will be calculated by Core after you save this attachment.</small>
+      )}
       <LookupAttachmentScopeDetails
         attachment={attachment}
         displayName={displayName}
@@ -597,9 +771,12 @@ function LookupAttachmentRow({
 
 export function ProfileLookupProvidersField({
   values,
+  savedAttachments,
   defaults,
   providers,
   providersStatus,
+  lookupScopesCtx,
+  profiles,
   groups,
   upstreams,
   proxies,
@@ -613,9 +790,12 @@ export function ProfileLookupProvidersField({
   go,
 }: Readonly<{
   values: ProfileValues;
+  savedAttachments?: readonly Attachment[];
   defaults: ProfileValues;
   providers: readonly LookupProviderDef[];
   providersStatus: ResourceReadState;
+  lookupScopesCtx?: ProfileLookupScopesContext;
+  profiles?: readonly ProfileDef[];
   groups?: readonly UpstreamGroupDef[];
   upstreams?: readonly UpstreamDef[];
   proxies?: readonly ProxyDef[];
@@ -630,6 +810,14 @@ export function ProfileLookupProvidersField({
 }>) {
   const providersConfirmed = isResourceConfirmed(providersStatus);
   const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
+  const scopeByProvider = useMemo(
+    () => new Map((lookupScopesCtx?.data?.items ?? []).map((item) => [item.provider, item])),
+    [lookupScopesCtx?.data],
+  );
+  const savedByProvider = useMemo(
+    () => new Map((savedAttachments ?? []).map((a) => [a.provider, a])),
+    [savedAttachments],
+  );
   const attachedIds = useMemo(
     () => new Set(values.lookup_providers.map((a) => a.provider)),
     [values.lookup_providers],
@@ -670,6 +858,19 @@ export function ProfileLookupProvidersField({
           />
         </legend>
         <ResourceReadNote label="lookup providers" status={providersStatus} />
+        {Boolean(lookupScopesCtx?.error) && values.lookup_providers.length > 0 && (
+          <Note
+            severity="warning"
+            title="Could not load effective lookup scopes"
+            action={
+              <button type="button" className="text-link" onClick={lookupScopesCtx?.onRetry}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(lookupScopesCtx?.error)}</p>
+          </Note>
+        )}
         {providersConfirmed && providers.length === 0 && values.lookup_providers.length === 0 && (
           <p>
             No lookup providers configured.{" "}
@@ -680,7 +881,11 @@ export function ProfileLookupProvidersField({
         )}
         {values.lookup_providers.map((attachment, idx) => {
           const provider = byId.get(attachment.provider);
-          const isUnavailable = providersConfirmed && !provider;
+          const scopeItem = scopeByProvider.get(attachment.provider);
+          const isUnavailable = (providersConfirmed && !provider) || scopeItem?.exists === false;
+          const savedMatch = savedByProvider.get(attachment.provider);
+          const isDirtyAttachment = savedAttachments !== undefined && isAttachmentChanged(attachment, savedMatch);
+          const isUnsavedAttachment = savedAttachments !== undefined && !savedMatch;
           const routeProblem =
             provider && groups && upstreams && proxies && edges
               ? lookupProviderRouteProblem(provider, {
@@ -700,9 +905,14 @@ export function ProfileLookupProvidersField({
               provider={provider}
               isUnavailable={isUnavailable}
               routeProblem={routeProblem}
+              scopeItem={scopeItem}
+              isDirtyAttachment={isDirtyAttachment}
+              isUnsavedAttachment={isUnsavedAttachment}
               bundles={bundles}
               bundlesStatus={bundlesStatus}
+              profiles={profiles}
               trialBundles={values.trial_bundles}
+              go={go}
               onMove={(step) => onChangeAttachments(moved(values.lookup_providers, idx, step))}
               onRemove={() =>
                 onChangeAttachments(values.lookup_providers.filter((_, i) => i !== idx))

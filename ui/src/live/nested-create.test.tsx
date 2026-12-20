@@ -518,8 +518,10 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.click(within(parentDialog).getByRole("button", { name: "Create provider" }));
     await waitFor(() => expect(createdProviders).toHaveLength(1));
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/lookup-providers")).toHaveLength(1);
+    expect(String(createdProviders[0]?.id)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
     expect(createdProviders[0]).toMatchObject({
-      id: "threat-intel-api",
       name: "Threat Intel API",
       module: "http_json",
       proxy: "lookup-proxy",

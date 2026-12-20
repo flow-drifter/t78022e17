@@ -962,6 +962,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       networks: read("networks.tsx"),
       unifi: `${read("edges.tsx")}\n${read("unifi-writes.tsx")}`,
       clients: read("unifi-writes.tsx"),
+      lookups: `${read("lookups.tsx")}\n${read("lookup-editor.tsx")}`,
     };
 
     const dynamicFeedModeLabels = new Set([
@@ -983,5 +984,148 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       }
     }
     expect(missing).toEqual([]);
+  });
+
+  it("indexes lookup DNS rule IDs and module/self-test settings in Finder, navigates and focuses fields, handles unavailable deep links, and supports Back (#1192)", async () => {
+    const dnsWithSelfTest = {
+      id: "dns-st",
+      name: "Quad9 Strict",
+      module: "dns",
+      category: "security" as const,
+      preset: { id: "quad9", params: {} },
+      config: {
+        servers: { group: "g-1" },
+        qtype: "A",
+        rules: [
+          { id: "11112222333344445555666677778888", verdict: "block", reason: "Preset rule", when: { rcode: ["NXDOMAIN"] } },
+          { id: "9999aaaabbbbccccddddeeeeffff0000", verdict: "block", reason: "Custom EDE", when: { ede: [15] } },
+        ],
+        self_test: { name: "bad.test.example", expect: "block", cron: "0 */6 * * *" },
+      },
+    };
+    const dnsSharedPreset = {
+      id: "dns-bare",
+      name: "Quad9 Backup",
+      module: "dns",
+      category: "security" as const,
+      preset: { id: "quad9", params: {} },
+      config: {
+        servers: { group: "g-1" },
+        qtype: "A",
+        rules: [
+          { id: "11112222333344445555666677778888", verdict: "block", reason: "Preset rule", when: { rcode: ["NXDOMAIN"] } },
+        ],
+      },
+    };
+    const httpProvider = {
+      id: "http-intel",
+      name: "Intel HTTP",
+      module: "http_json",
+      category: "security" as const,
+      config: {
+        method: "GET",
+        url: "https://intel.example/v1/{domain}",
+        headers: { Authorization: "Bearer ${secret:super_secret_token}" },
+        verdict: { path: "$.score", block_if: ">= 7" },
+      },
+    };
+
+    const resolvedOf = (p: Record<string, unknown>) => ({
+      stored: p,
+      inherited: {},
+      effective: {
+        before_answer_timeout_ms: 250,
+        after_answer_timeout_ms: 5000,
+        fail_mode: "open",
+        retries: true,
+        cache: { block_ttl_s: 3600, clean_ttl_s: 3600, unknown_ttl_s: 300, error_ttl_s: 60 },
+        scope: { qtypes: ["A", "AAAA"], include_bundles: [], exclude_bundles: [] },
+        ...p,
+      },
+      provenance: {},
+      layers: [],
+    });
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [dnsWithSelfTest, dnsSharedPreset, httpProvider], next_cursor: null },
+      },
+      { method: "GET", path: "/lookup-modules", pure: true, body: [] },
+      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [{ id: "g-1", name: "Group 1", upstreams: [], strategy: "fastest", optimistic: true, exclude: [], members: [] }], next_cursor: null } },
+      { method: "GET", path: "/upstreams", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      { method: "GET", path: "/lookup-providers/dns-st/resolved", pure: true, body: resolvedOf(dnsWithSelfTest) },
+      { method: "GET", path: "/lookup-providers/dns-bare/resolved", pure: true, body: resolvedOf(dnsSharedPreset) },
+      { method: "GET", path: "/lookup-providers/http-intel/resolved", pure: true, body: resolvedOf(httpProvider) },
+    ]);
+
+    // 1. Pure index checks: DNS rule IDs match custom & shared preset providers without exposing secrets;
+    //    module-specific and self-test settings only list eligible providers.
+    const finderData: Parameters<typeof buildFinderResults>[1] = {
+      lookups: [dnsWithSelfTest, dnsSharedPreset, httpProvider],
+    };
+    const customRuleHits = buildFinderResults("9999aaaabbbbccccddddeeeeffff0000", finderData).filter((h) => h.page === "lookups" && !h.setting);
+    expect(customRuleHits.map((h) => h.id)).toEqual(["dns-st"]);
+
+    const sharedRuleHits = buildFinderResults("11112222333344445555666677778888", finderData).filter((h) => h.page === "lookups" && !h.setting);
+    expect(sharedRuleHits.map((h) => h.id).toSorted()).toEqual(["dns-bare", "dns-st"]);
+
+    const secretHits = buildFinderResults("super_secret_token", finderData).filter((h) => h.page === "lookups");
+    expect(secretHits).toHaveLength(0);
+
+    const urlSetting = buildFinderResults("URL template", finderData).find((h) => h.name === "URL template" && h.setting);
+    expect(urlSetting?.setting?.targets?.map((t) => t.id)).toEqual(["http-intel"]);
+
+    const qtypeSetting = buildFinderResults("Query type", finderData).find((h) => h.name === "Query type" && h.setting);
+    expect(qtypeSetting?.setting?.targets?.map((t) => t.id).toSorted()).toEqual(["dns-bare", "dns-st"]);
+
+    const testDomainSetting = buildFinderResults("Test domain", finderData).find((h) => h.name === "Test domain" && h.setting);
+    expect(testDomainSetting?.setting?.targets?.map((t) => t.id)).toEqual(["dns-st"]);
+
+    // 2. End-to-end Finder keyboard navigation to a lookup setting opens /lookups/:id/settings/:field and focuses the control.
+    const { unmount } = renderLive("/overview");
+    await screen.findByRole("heading", { name: "Overview", level: 1 });
+
+    const finderInput = await openFinder("URL template");
+    const popup = screen.getByRole("dialog");
+    expect(await within(popup).findByRole("button", { name: /URL template/i })).toBeInTheDocument();
+    fireEvent.keyDown(finderInput, { key: "Enter" });
+    expect(await within(popup).findByText("URL template · Lookup providers")).toBeInTheDocument();
+    expect(within(popup).getByRole("link", { name: /Intel HTTP/i })).toHaveAttribute(
+      "href",
+      "/lookups/http-intel/settings/url-template",
+    );
+    fireEvent.keyDown(finderInput, { key: "Enter" });
+
+    const urlField = await screen.findByLabelText("URL template");
+    await waitFor(() => expect(urlField).toHaveFocus());
+    expect(window.location.pathname).toBe("/lookups/http-intel/settings/url-template");
+
+    // Browser Back returns to the previous page cleanly.
+    act(() => {
+      const currentIdx = (window.history.state as { picketIndex?: number } | null)?.picketIndex ?? 1;
+      window.history.replaceState({ picketIndex: currentIdx - 1 }, "", "/overview");
+      window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: currentIdx - 1 } }));
+    });
+    expect(await screen.findByRole("heading", { name: "Overview", level: 1 })).toBeInTheDocument();
+    unmount();
+
+    // 3. Direct deep link to a module-mismatched or disabled self-test setting announces unavailability after loading.
+    const badModuleLink = renderLive("/lookups/dns-bare/settings/url-template");
+    expect(await screen.findByText("This setting is unavailable for the current configuration.")).toBeInTheDocument();
+    badModuleLink.unmount();
+
+    const disabledSelfTestLink = renderLive("/lookups/dns-bare/settings/test-domain");
+    expect(await screen.findByText("This setting is unavailable for the current configuration.")).toBeInTheDocument();
+    disabledSelfTestLink.unmount();
   });
 });

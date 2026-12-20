@@ -243,6 +243,67 @@ export function mockApi(routes: Route[] = []) {
     if (req.method === "GET" && path === "/allow-grants") {
       return respond(200, { items: [], next_cursor: null });
     }
+    if (req.method === "GET" && path === "/lookup-provider-status") {
+      return respond(200, { items: [], next_cursor: null });
+    }
+    const scopesOf = req.method === "GET" ? /^\/profiles\/([^/]+)\/lookup-scopes$/.exec(path) : null;
+    if (scopesOf) {
+      const pid = decodeURIComponent(scopesOf[1]!);
+      type MockProfile = {
+        id?: string;
+        lookup_providers?: { provider?: string; timing?: string; include_bundles?: string[]; exclude_bundles?: string[] }[];
+      };
+      type MockProvider = {
+        id?: string;
+        scope?: { include_bundles?: string[]; exclude_bundles?: string[]; qtypes?: string[] };
+      };
+      const allProfiles = ((lookup("/profiles") as { items?: MockProfile[] } | undefined)?.items ?? []);
+      const prof = allProfiles.find((p) => p.id === pid);
+      if (prof) {
+        const allProviders = ((lookup("/lookup-providers") as { items?: MockProvider[] } | undefined)?.items ?? []);
+        const providerById = new Map(allProviders.map((p) => [p.id ?? "", p]));
+        const items = (prof.lookup_providers ?? [])
+          .filter((a): a is typeof a & { provider: string } => typeof a.provider === "string" && a.provider.length > 0)
+          .map((att) => {
+            const prov = providerById.get(att.provider);
+            const attInc = att.include_bundles ?? [];
+            const attExc = att.exclude_bundles ?? [];
+            const shared = allProfiles
+              .filter((other) => other.id && other.id !== pid && (other.lookup_providers ?? []).some((x) => x.provider === att.provider))
+              .map((other) => other.id!);
+            if (!prov) {
+              return {
+                provider: att.provider,
+                timing: att.timing ?? "before_answer",
+                exists: false,
+                shared_profiles: shared,
+                provider_exclude_bundles: [],
+                attachment_include_bundles: attInc,
+                attachment_exclude_bundles: attExc,
+                effective_scope: null,
+              };
+            }
+            const provInc = prov.scope?.include_bundles ?? [];
+            const provExc = prov.scope?.exclude_bundles ?? [];
+            const exclude_bundles = [...new Set([...provExc, ...attExc])];
+            const include_all_of: { from: "provider" | "attachment"; bundles: string[] }[] = [];
+            if (provInc.length > 0) include_all_of.push({ from: "provider", bundles: provInc });
+            if (attInc.length > 0) include_all_of.push({ from: "attachment", bundles: attInc });
+            const qtypes = prov.scope?.qtypes ?? ["A", "AAAA", "HTTPS", "CNAME"];
+            return {
+              provider: att.provider,
+              timing: att.timing ?? "before_answer",
+              exists: true,
+              shared_profiles: shared,
+              provider_exclude_bundles: provExc,
+              attachment_include_bundles: attInc,
+              attachment_exclude_bundles: attExc,
+              effective_scope: { exclude_bundles, include_all_of, qtypes },
+            };
+          });
+        return respond(200, { profile: pid, items });
+      }
+    }
     if (req.method === "GET" && path === "/coverage") {
       return respond(200, {
         query_logs: { retained_from: null, retention_s: 604800, sample_s: null },

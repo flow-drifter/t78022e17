@@ -260,8 +260,14 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
       invalidateAlerts(qc);
     }
   }
-  if (!kind || kind === "lookup-providers" || kind === "proxies" || kind === "upstream-groups") {
+  if (!kind || kind === "lookup-providers" || kind === "proxies" || kind === "upstream-groups" || kind === "profiles") {
     void qc.invalidateQueries({ queryKey: ["lookup-providers"] });
+  }
+  if (!kind || kind === "lookup-providers" || kind === "profiles" || kind === "bundles") {
+    void qc.invalidateQueries({
+      queryKey: ["profiles"],
+      predicate: (q) => q.queryKey[2] === "lookup-scopes",
+    });
   }
   if (!kind) void qc.invalidateQueries({ queryKey: qk.edges });
   // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).

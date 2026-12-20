@@ -85,6 +85,23 @@ interface PartialExportNotice {
   nextCursor: string;
 }
 
+type LookupTimingFilter = "inline" | "background" | "none";
+
+const LOOKUP_TIMING_OPTIONS: readonly { id: LookupTimingFilter; label: string; text: string }[] = [
+  { id: "inline", label: "Inline (before answer)", text: "inline before answer" },
+  { id: "background", label: "Background (after answer)", text: "background after answer async" },
+  { id: "none", label: "No lookups", text: "none no lookups" },
+];
+
+const LOOKUP_TIMING_LABELS = new Map<string, string>(
+  LOOKUP_TIMING_OPTIONS.map((opt) => [opt.id, opt.label]),
+);
+
+function parseLookupTimingParam(raw: string | undefined): LookupTimingFilter | "" {
+  if (raw === "inline" || raw === "background" || raw === "none") return raw;
+  return "";
+}
+
 interface LiveQueryFilters {
   from: string;
   to: string;
@@ -99,6 +116,7 @@ interface LiveQueryFilters {
   bundle?: string;
   would_block?: string;
   lookup_provider?: string;
+  lookup_timing?: LookupTimingFilter;
 }
 
 export function snapToSecond(ms: number): number {
@@ -338,6 +356,7 @@ function buildLogApiQuery(f: LiveQueryFilters, cursor?: string) {
     ...(f.bundle ? { bundle: f.bundle } : {}),
     ...(f.would_block ? { would_block: f.would_block } : {}),
     ...(f.lookup_provider ? { lookup_provider: f.lookup_provider } : {}),
+    ...(f.lookup_timing ? { lookup_timing: f.lookup_timing } : {}),
     ...(cursor ? { cursor } : {}),
   };
 }
@@ -355,6 +374,7 @@ function buildScopeFilters(params: {
   bundle: string;
   wouldBlock: string;
   lookupProvider: string;
+  lookupTiming: LookupTimingFilter | "";
 }): LiveQueryFilters {
   const out: LiveQueryFilters = { from: params.from, to: params.to };
   if (params.edge) out.edge = params.edge;
@@ -370,6 +390,7 @@ function buildScopeFilters(params: {
   if (params.bundle) out.bundle = params.bundle;
   if (params.wouldBlock) out.would_block = params.wouldBlock;
   if (params.lookupProvider) out.lookup_provider = params.lookupProvider;
+  if (params.lookupTiming) out.lookup_timing = params.lookupTiming;
   return out;
 }
 
@@ -474,6 +495,7 @@ function nonTimeFilterSignature(filter: Partial<LiveQueryFilters> | undefined): 
     bundle: filter.bundle ?? "",
     would_block: filter.would_block ?? "",
     lookup_provider: filter.lookup_provider ?? "",
+    lookup_timing: filter.lookup_timing ?? "",
   });
 }
 
@@ -684,6 +706,15 @@ function buildFilterGroups(params: {
       ),
     },
     {
+      kind: "lookup_timing",
+      mode: "single",
+      options: LOOKUP_TIMING_OPTIONS.map((opt) => ({
+        id: opt.id,
+        text: opt.text,
+        label: opt.label,
+      })),
+    },
+    {
       kind: "trial",
       mode: "single",
       options: collectFilterOptions(
@@ -763,6 +794,7 @@ function buildActiveChips(params: {
   excludeDevice: string;
   profile: string;
   lookupProvider: string;
+  lookupTiming: LookupTimingFilter | "";
   wouldBlock: string;
   edge: string;
   sourceAddr: string;
@@ -802,6 +834,12 @@ function buildActiveChips(params: {
       labelPrefix: "Lookup",
       ariaPrefix: "lookup",
       clear: () => params.onPatch({ lookup_provider: undefined }),
+    }),
+    makeNamedChip(params.lookupTiming, LOOKUP_TIMING_LABELS, {
+      keyPrefix: "lookup_timing",
+      labelPrefix: "Lookup timing",
+      ariaPrefix: "lookup timing",
+      clear: () => params.onPatch({ lookup_timing: undefined }),
     }),
     makeNamedChip(params.wouldBlock, params.bundleLabelById, {
       keyPrefix: "trial",
@@ -935,6 +973,48 @@ function QueriesVolumeChart({
   );
 }
 
+function LookupCoverageNote({
+  lookupProvider,
+  lookupTiming,
+  totals,
+}: Readonly<{
+  lookupProvider: string;
+  lookupTiming: LookupTimingFilter | "";
+  totals: LogTotals | undefined;
+}>) {
+  if (!lookupProvider && !lookupTiming) return null;
+  if (lookupTiming === "none" && totals && typeof totals.traced === "number") {
+    const untraced = Math.max(0, totals.total - totals.traced);
+    if (untraced > 0) {
+      return (
+        <div className="log-gap">
+          <Note title="Includes untraced queries">
+            <p>
+              {fmt(untraced)} of {fmt(totals.total)} matching queries have no retained edge request trace, so whether
+              background lookups ran for them is unknown. {fmt(totals.traced)}{" "}
+              {totals.traced === 1 ? "query has" : "queries have"} a retained trace with no recorded lookups.
+            </p>
+          </Note>
+        </div>
+      );
+    }
+    return null;
+  }
+  const includesBackground =
+    lookupTiming === "background" || (Boolean(lookupProvider) && lookupTiming !== "inline" && lookupTiming !== "none");
+  if (!includesBackground) return null;
+  return (
+    <div className="log-gap">
+      <Note title="Background lookup history depends on edge request tracing">
+        <p>
+          Background (after-answer) lookup matching relies on retained edge request traces. Queries from gateways with
+          tracing disabled or whose trace links have aged out are not included in background matches.
+        </p>
+      </Note>
+    </div>
+  );
+}
+
 function QueriesNotices({
   validBounds,
   totals,
@@ -945,6 +1025,8 @@ function QueriesNotices({
   exportNotice,
   onDismissExportNotice,
   staleFollow,
+  lookupProvider,
+  lookupTiming,
 }: Readonly<{
   validBounds: boolean;
   totals: LogTotals | undefined;
@@ -960,6 +1042,8 @@ function QueriesNotices({
     detail: string;
     onRetry: () => void;
   } | null;
+  lookupProvider: string;
+  lookupTiming: LookupTimingFilter | "";
 }>) {
   return (
     <>
@@ -1029,6 +1113,10 @@ function QueriesNotices({
         </div>
       )}
 
+      {validBounds && (
+        <LookupCoverageNote lookupProvider={lookupProvider} lookupTiming={lookupTiming} totals={totals} />
+      )}
+
       {exportError && (
         <div className="log-gap" role="alert">
           <Note severity="warning" title="Could not export queries">
@@ -1088,6 +1176,7 @@ function buildPopoverFilterPatch(params: {
   ambiguousIds: ReadonlySet<string>;
   profile: string;
   lookupProvider: string;
+  lookupTiming: LookupTimingFilter | "";
   wouldBlock: string;
 }): Partial<LiveFilters> | null {
   switch (params.kind) {
@@ -1097,6 +1186,8 @@ function buildPopoverFilterPatch(params: {
       return { profile: !params.id || params.id === params.profile ? undefined : params.id };
     case "lookup":
       return { lookup_provider: !params.id || params.id === params.lookupProvider ? undefined : params.id };
+    case "lookup_timing":
+      return { lookup_timing: !params.id || params.id === params.lookupTiming ? undefined : params.id };
     case "trial":
       return { would_block: !params.id || params.id === params.wouldBlock ? undefined : params.id };
     default:
@@ -1341,6 +1432,16 @@ function QueriesToolbar({
   );
 }
 
+function formatRowLookupTag(r: LogRecord, showUntraced: boolean): string | null {
+  const inline = (r.has_inline_lookups ?? false) || (r.provider_lookups?.length ?? 0) > 0;
+  const bg = (r.has_background_lookups ?? false) || (r.provider_async_lookups?.length ?? 0) > 0;
+  if (inline && bg) return "Inline + background lookup";
+  if (inline) return "Inline lookup";
+  if (bg) return "Background lookup";
+  if (showUntraced && !r.has_trace) return "Untraced";
+  return null;
+}
+
 function QueriesResultsTable({
   rows,
   selectedId,
@@ -1352,6 +1453,7 @@ function QueriesResultsTable({
   isPending,
   hasError,
   validBounds,
+  showUntraced,
 }: Readonly<{
   rows: readonly LogRecord[];
   selectedId?: string;
@@ -1363,6 +1465,7 @@ function QueriesResultsTable({
   isPending: boolean;
   hasError: boolean;
   validBounds: boolean;
+  showUntraced: boolean;
 }>) {
   return (
     <>
@@ -1381,6 +1484,7 @@ function QueriesResultsTable({
             const clientLabel =
               (r.device ? deviceByMacEdge.get(`${r.edge}\0${r.device}`) : undefined) ??
               escapeControl(r.device || r.source_addr);
+            const lookupTag = formatRowLookupTag(r, showUntraced);
             return (
               <tr
                 key={r.id}
@@ -1394,6 +1498,7 @@ function QueriesResultsTable({
                     <Globe size={16} />
                     <span>{displayText(r.qname, flagged)}</span>
                     <small>{escapeControl(r.qtype)}</small>
+                    {lookupTag && <small>· {lookupTag}</small>}
                   </a>
                 </td>
                 <td>
@@ -1448,12 +1553,14 @@ function buildPopoverSelected(
   activeDeviceKey: string,
   profile: string,
   lookupProvider: string,
+  lookupTiming: LookupTimingFilter | "",
   wouldBlock: string,
 ): Selections {
   const selected: Selections = {};
   if (activeDeviceKey) selected.device = [activeDeviceKey];
   if (profile) selected.profile = [profile];
   if (lookupProvider) selected.lookup = [lookupProvider];
+  if (lookupTiming) selected.lookup_timing = [lookupTiming];
   if (wouldBlock) selected.trial = [wouldBlock];
   return selected;
 }
@@ -1924,6 +2031,7 @@ export function LiveQueriesPage({
   const bundle = filters?.bundle ?? "";
   const wouldBlock = filters?.would_block ?? "";
   const lookupProvider = filters?.lookup_provider ?? "";
+  const lookupTiming = parseLookupTimingParam(filters?.lookup_timing);
 
   function updateFilters(patch: Partial<LiveFilters>, options?: { clearSearch?: boolean; replace?: boolean }) {
     applyQueryRoutePatch(onRouteChange, filters, win, patch, options);
@@ -1952,8 +2060,23 @@ export function LiveQueriesPage({
         bundle,
         wouldBlock,
         lookupProvider,
+        lookupTiming,
       }),
-    [from, to, edge, device, excludeDevice, sourceAddr, normalizedQname, match, profile, bundle, wouldBlock, lookupProvider],
+    [
+      from,
+      to,
+      edge,
+      device,
+      excludeDevice,
+      sourceAddr,
+      normalizedQname,
+      match,
+      profile,
+      bundle,
+      wouldBlock,
+      lookupProvider,
+      lookupTiming,
+    ],
   );
   const listFilter = useMemo<LiveQueryFilters>(
     () => withOptionalDecision(scopeFilter, serializedDecision),
@@ -2084,8 +2207,8 @@ export function LiveQueriesPage({
   );
 
   const popoverSelected = useMemo(
-    () => buildPopoverSelected(activeDeviceKey, profile, lookupProvider, wouldBlock),
-    [activeDeviceKey, profile, lookupProvider, wouldBlock],
+    () => buildPopoverSelected(activeDeviceKey, profile, lookupProvider, lookupTiming, wouldBlock),
+    [activeDeviceKey, profile, lookupProvider, lookupTiming, wouldBlock],
   );
 
   function handlePopoverFilterChange(kind: FilterKind, id: string) {
@@ -2097,6 +2220,7 @@ export function LiveQueriesPage({
       ambiguousIds: deviceIndex.ambiguousIds,
       profile,
       lookupProvider,
+      lookupTiming,
       wouldBlock,
     });
     if (patch) updateFilters(patch);
@@ -2115,6 +2239,7 @@ export function LiveQueriesPage({
         bundle: undefined,
         would_block: undefined,
         lookup_provider: undefined,
+        lookup_timing: undefined,
       },
       { clearSearch: true, replace: false },
     );
@@ -2125,6 +2250,7 @@ export function LiveQueriesPage({
     excludeDevice,
     profile,
     lookupProvider,
+    lookupTiming,
     wouldBlock,
     edge,
     sourceAddr,
@@ -2191,6 +2317,8 @@ export function LiveQueriesPage({
         exportNotice={exportNotice}
         onDismissExportNotice={dismissExportNotice}
         staleFollow={staleFollowNotice}
+        lookupProvider={lookupProvider}
+        lookupTiming={lookupTiming}
       />
 
       <QueriesLogsErrorBanner
@@ -2237,6 +2365,7 @@ export function LiveQueriesPage({
           isPending={logsQuery.isPending}
           hasError={Boolean(logsQuery.error)}
           validBounds={validBounds}
+          showUntraced={Boolean(lookupProvider || lookupTiming)}
         />
       </div>
 

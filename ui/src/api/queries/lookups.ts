@@ -1,11 +1,15 @@
-// Lookup modules, provider status, resolved defaults, self-tests, flushes, and provider-scoped logs.
+// Lookup modules, provider status, resolved defaults, self-tests, flushes, profile scopes, and provider-scoped logs.
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { fetchAllPages } from "../entities";
 import { client, request, unwrap } from "../http";
 import type {
   LogPage,
   LookupFlushed,
   LookupModuleInfo,
   LookupProviderStatus,
+  LookupProviderStatusSummary,
+  ProfileLookupScopes,
+  RequestMade,
   ResolvedView,
   SelfTestView,
 } from "../types";
@@ -21,7 +25,24 @@ export function useLookupModules(enabled = true) {
   });
 }
 
-export function useLookupProviderStatus(id: string | undefined, refetchInterval?: number) {
+export function useLookupProvidersStatus(refetchInterval?: number, enabled = true) {
+  return useQuery({
+    queryKey: qk.lookupProviderStatuses,
+    queryFn: ({ signal }): Promise<LookupProviderStatusSummary[]> =>
+      fetchAllPages<LookupProviderStatusSummary>((cursor) =>
+        unwrap(
+          client.GET("/api/ui/v1/lookup-provider-status", {
+            params: { query: { cursor, limit: 500 } },
+            signal,
+          }),
+        ),
+      ),
+    enabled,
+    refetchInterval,
+  });
+}
+
+export function useLookupProviderStatus(id: string | undefined, refetchInterval?: number, enabled = true) {
   return useQuery({
     queryKey: qk.lookupProviderStatus(id ?? ""),
     queryFn: ({ signal }): Promise<LookupProviderStatus> =>
@@ -31,8 +52,22 @@ export function useLookupProviderStatus(id: string | undefined, refetchInterval?
           signal,
         }),
       ),
-    enabled: Boolean(id),
+    enabled: Boolean(id && enabled),
     refetchInterval,
+  });
+}
+
+export function useProfileLookupScopes(profileId: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.profileLookupScopes(profileId ?? ""),
+    queryFn: ({ signal }): Promise<ProfileLookupScopes> =>
+      unwrap(
+        client.GET("/api/ui/v1/profiles/{id}/lookup-scopes", {
+          params: { path: { id: profileId ?? "" } },
+          signal,
+        }),
+      ),
+    enabled: Boolean(profileId) && enabled,
   });
 }
 
@@ -68,6 +103,7 @@ export function useTestLookupProvider() {
       request<SelfTestView>("POST", `/lookup-providers/${encodeURIComponent(id)}/test`, { body: {} }),
     onSettled: (_data, _err, id) => {
       void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(id) });
+      void qc.invalidateQueries({ queryKey: qk.lookupProviderStatuses });
       void qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
       void qc.invalidateQueries({ queryKey: qk.attention });
     },
@@ -81,6 +117,7 @@ export function useFlushLookupProvider() {
       request<LookupFlushed>("POST", `/lookup-providers/${encodeURIComponent(id)}/flush`, { body: {} }),
     onSettled: (_data, _err, id) => {
       void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(id) });
+      void qc.invalidateQueries({ queryKey: qk.lookupProviderStatuses });
       void qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
       void qc.invalidateQueries({ queryKey: qk.attention });
     },
@@ -90,7 +127,7 @@ export function useFlushLookupProvider() {
 export function useFlushEdgeLookup() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ edgeId, providerId }: { edgeId: string; providerId: string }) =>
+    mutationFn: ({ edgeId, providerId }: { edgeId: string; providerId: string }): Promise<RequestMade> =>
       unwrap(
         client.POST("/api/ui/v1/edges/{id}/flush", {
           params: { path: { id: edgeId } },
@@ -99,6 +136,7 @@ export function useFlushEdgeLookup() {
       ),
     onSettled: (_data, _err, { edgeId, providerId }) => {
       void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(providerId) });
+      void qc.invalidateQueries({ queryKey: qk.lookupProviderStatuses });
       void qc.invalidateQueries({ queryKey: qk.edgeStatus(edgeId) });
     },
   });

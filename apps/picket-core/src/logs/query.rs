@@ -116,6 +116,21 @@ pub struct LogRecord {
     /// and when the record has no lookup entry for that provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_lookups: Vec<LookupView>,
+    /// True when the edge retained a request trace for this query. Background lookup activity is
+    /// only linked to queries that kept a trace.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_trace: bool,
+    /// True when at least one inline lookup (`before_answer`) ran or decided this query.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_inline_lookups: bool,
+    /// True when at least one recorded background lookup trace (`after_answer`) is linked to this
+    /// query.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_background_lookups: bool,
+    /// Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
+    /// otherwise and when no background lookup trace exists for that provider on this record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_async_lookups: Vec<crate::lookups::waterfall::AsyncLookup>,
 }
 
 fn parse_json(s: &Option<String>) -> Option<Json> {
@@ -193,7 +208,20 @@ fn record_with_timings(r: &Rec, us: Option<Json>) -> LogRecord {
             out
         },
         provider_lookups: Vec::new(),
+        has_trace: r.has_trace,
+        has_inline_lookups: has_inline_lookup(r),
+        has_background_lookups: false,
+        provider_async_lookups: Vec::new(),
     }
+}
+
+fn has_inline_lookup(r: &Rec) -> bool {
+    if r.reason.as_ref().is_some_and(|x| x.provider.is_some()) {
+        return true;
+    }
+    r.lookups_json
+        .as_deref()
+        .is_some_and(|s| serde_json::from_str::<Vec<serde::de::IgnoredAny>>(s).is_ok_and(|v| !v.is_empty()))
 }
 
 fn attach_would_block_trials(p: &Partition, items: &mut [LogRecord]) -> Result<()> {
@@ -282,6 +310,28 @@ fn parse_decisions(raw: Option<&str>) -> Result<Vec<LogDecision>> {
     Ok(out)
 }
 
+/// Lookup timing filter accepted by query-log search and totals endpoints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLookupTiming {
+    /// Queries with at least one recorded inline lookup (`before_answer`).
+    Inline,
+    /// Queries with at least one recorded background lookup trace (`after_answer`).
+    Background,
+    /// Queries with no recorded inline lookup and no recorded background lookup trace.
+    None,
+}
+
+impl LogLookupTiming {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "inline" => Some(Self::Inline),
+            "background" => Some(Self::Background),
+            "none" => Some(Self::None),
+            _ => None,
+        }
+    }
+}
+
 /// `GET logs` filters (query log search).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct LogQuery {
@@ -315,8 +365,12 @@ pub struct LogQuery {
     /// The records a trial of this bundle counted (a would-block of it; with `profile=`, that
     /// profile's trial): the queries behind a trial's figures.
     pub would_block: Option<String>,
-    /// Records decided by or checked against this lookup provider.
+    /// Records decided by or checked against this lookup provider (inline or background trace).
     pub lookup_provider: Option<String>,
+    /// Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
+    /// `after_answer` trace), or `none` (no recorded inline or background lookup).
+    #[schemars(extend("enum" = ["inline", "background", "none"]))]
+    pub lookup_timing: Option<String>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -340,6 +394,107 @@ struct Filters {
     bundle: Option<String>,
     would_block: Option<String>,
     lookup_provider: Option<String>,
+    lookup_timing: Option<LogLookupTiming>,
+}
+
+/// Matching background lookup trace keys (`edge\x1fboot\x1fseq`) grouped by partition hour.
+#[derive(Clone, Debug, Default)]
+pub struct BgTraceIndex {
+    by_hour: HashMap<Timestamp, Vec<String>>,
+}
+
+impl BgTraceIndex {
+    fn keys_for(&self, hour: &Timestamp) -> Option<&[String]> {
+        self.by_hour
+            .get(hour)
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+    }
+}
+
+fn has_bg_trace_row(core: &Connection, edge: &str, boot: &str, seq: i64) -> Result<bool> {
+    let mut st = core.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM lookup_trace_queries WHERE edge = ?1 AND boot = ?2 AND seq = ?3)",
+    )?;
+    Ok(st.query_row(params![edge, boot, seq], |r| r.get(0))?)
+}
+
+/// Loads matching background lookup trace keys from `core.db` for `q`, grouped by partition hour.
+/// Returns `Ok(None)` when the filter does not depend on background lookup traces.
+pub fn load_bg_traces(
+    core: &Connection,
+    q: &LogQuery,
+    retention: std::time::Duration,
+    now: Timestamp,
+) -> Result<Option<BgTraceIndex>> {
+    let f = Filters::of(q, retention, now)?;
+    let needs_bg = match f.lookup_timing {
+        Some(LogLookupTiming::Inline) => false,
+        Some(LogLookupTiming::Background | LogLookupTiming::None) => true,
+        None => f.lookup_provider.is_some(),
+    };
+    if !needs_bg {
+        return Ok(None);
+    }
+    let sql_from = crate::util::ts(&hour_start(&f.from));
+    let sql_to = crate::util::ts(&(f.to.checked_add(SignedDuration::from_secs(1)).unwrap_or(f.to)));
+    let mut st = core.prepare(
+        "SELECT DISTINCT query_ts, edge || char(31) || boot || char(31) || seq
+         FROM lookup_trace_queries
+         WHERE query_ts >= ?1 AND query_ts < ?2
+           AND (?3 IS NULL OR edge = ?3)
+           AND (?4 IS NULL OR provider = ?4)",
+    )?;
+    let mut by_hour: HashMap<Timestamp, Vec<String>> = HashMap::new();
+    let mut rows = st.query(params![sql_from, sql_to, f.edge, f.lookup_provider])?;
+    while let Some(r) = rows.next()? {
+        let ts_raw: String = r.get(0)?;
+        let key: String = r.get(1)?;
+        let Ok(ts) = picket_api::time::parse(&ts_raw) else {
+            continue;
+        };
+        if ts < f.from || ts >= f.to {
+            continue;
+        }
+        by_hour.entry(hour_start(&ts)).or_default().push(key);
+    }
+    for keys in by_hour.values_mut() {
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    Ok(Some(BgTraceIndex { by_hour }))
+}
+
+/// Attaches recorded background lookup flags and, when `lookup_provider` is set, matching
+/// background waterfall spans to a page of log records.
+pub fn enrich_page_async_lookups(
+    core: &Connection,
+    items: &mut [LogRecord],
+    lookup_provider: Option<&str>,
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let mut has_bg_st = core.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM lookup_trace_queries WHERE edge = ?1 AND boot = ?2 AND seq = ?3)",
+    )?;
+    for item in items {
+        if !item.has_trace {
+            continue;
+        }
+        let has_bg: bool = has_bg_st.query_row(params![item.edge, item.boot, item.seq], |r| r.get(0))?;
+        item.has_background_lookups = has_bg;
+        if has_bg
+            && let Some(lp) = lookup_provider
+            && let Some(wf) = crate::lookups::waterfall::best_effort(crate::lookups::waterfall::read(
+                core, &item.edge, &item.boot, item.seq,
+            ))
+            .flatten()
+        {
+            item.provider_async_lookups = wf.spans.into_iter().filter(|s| s.provider == lp).collect();
+        }
+    }
+    Ok(())
 }
 
 impl Filters {
@@ -358,6 +513,13 @@ impl Filters {
         if device.is_some() && exclude_device.is_some() {
             return Err(bad("send either device or exclude_device, not both"));
         }
+        let lookup_timing = match q.lookup_timing.as_deref() {
+            None => None,
+            Some(raw) => Some(
+                LogLookupTiming::parse(raw)
+                    .ok_or_else(|| bad("lookup_timing: inline, background or none"))?,
+            ),
+        };
         Ok(Self {
             from: time("from", &q.from)?.unwrap_or(oldest).max(oldest),
             to: time("to", &q.to)?.unwrap_or(now),
@@ -372,12 +534,19 @@ impl Filters {
             bundle: short("bundle", &q.bundle, 128)?,
             would_block: short("would_block", &q.would_block, 128)?,
             lookup_provider: short("lookup_provider", &q.lookup_provider, 128)?,
+            lookup_timing,
         })
     }
 
     /// The `WHERE` clause of these filters on partition `p` and its arguments; `None` when no
-    /// record of `p` can match (a would-block filter on a partition without would-blocks).
-    fn clause(&self, p: &super::partition::Partition) -> Option<(String, Vec<Box<dyn rusqlite::ToSql>>)> {
+    /// record of `p` can match (a would-block filter on a partition without would-blocks, or a
+    /// background-lookup filter on an hour with no recorded background traces).
+    fn clause(
+        &self,
+        p: &super::partition::Partition,
+        hour: &Timestamp,
+        bg: Option<&BgTraceIndex>,
+    ) -> Option<(String, Vec<Box<dyn rusqlite::ToSql>>)> {
         if self.would_block.is_some() && !p.has_table("would_blocks") {
             return None;
         }
@@ -455,14 +624,70 @@ impl Filters {
                 &mut clause,
             );
         }
-        if let Some(lp) = &self.lookup_provider {
-            add(
-                " AND ((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') = ?) OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE json_extract(j.value, '$.provider') = ?)))",
-                Box::new(lp.clone()),
-                &mut clause,
-            );
+        if !self.append_lookup_clause(p, hour, bg, &mut clause, &mut args) {
+            return None;
         }
         Some((clause, args))
+    }
+
+    fn append_lookup_clause(
+        &self,
+        p: &super::partition::Partition,
+        hour: &Timestamp,
+        bg: Option<&BgTraceIndex>,
+        clause: &mut String,
+        args: &mut Vec<Box<dyn rusqlite::ToSql>>,
+    ) -> bool {
+        if self.lookup_provider.is_none() && self.lookup_timing.is_none() {
+            return true;
+        }
+        let bg_keys = bg.and_then(|idx| idx.keys_for(hour));
+        let trace_sql = record::trace_present_sql(p, "events");
+        let inline_sql = match &self.lookup_provider {
+            Some(lp) => {
+                args.push(Box::new(lp.clone()));
+                let n = args.len();
+                format!(
+                    "((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IS ?{n}) \
+                     OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
+                         AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE json_extract(j.value, '$.provider') IS ?{n})))"
+                )
+            }
+            None => String::from(
+                "((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IS NOT NULL) \
+                 OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
+                     AND coalesce(json_array_length(e.lookups_json), 0) > 0))",
+            ),
+        };
+        let push_bg = |args: &mut Vec<Box<dyn rusqlite::ToSql>>| -> Option<String> {
+            let keys = bg_keys?;
+            let json = serde_json::to_string(keys).ok()?;
+            args.push(Box::new(json));
+            let n = args.len();
+            Some(format!(
+                "({trace_sql} AND (e.edge_id || char(31) || e.boot || char(31) || e.seq) IN (SELECT value FROM json_each(?{n})))"
+            ))
+        };
+        match self.lookup_timing {
+            None => match push_bg(args) {
+                Some(bg_sql) => clause.push_str(&format!(" AND ({inline_sql} OR {bg_sql})")),
+                None => clause.push_str(&format!(" AND {inline_sql}")),
+            },
+            Some(LogLookupTiming::Inline) => clause.push_str(&format!(" AND {inline_sql}")),
+            Some(LogLookupTiming::Background) => {
+                let Some(bg_sql) = push_bg(args) else {
+                    return false;
+                };
+                clause.push_str(&format!(" AND {bg_sql}"));
+            }
+            Some(LogLookupTiming::None) => {
+                clause.push_str(&format!(" AND NOT {inline_sql}"));
+                if let Some(bg_sql) = push_bg(args) {
+                    clause.push_str(&format!(" AND NOT {bg_sql}"));
+                }
+            }
+        }
+        true
     }
 }
 
@@ -483,6 +708,9 @@ pub struct MostOf {
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct LogTotals {
     pub total: u64,
+    /// Matched records that retained an edge request trace (`has_trace`). Helps distinguish a
+    /// traced absence of lookups from queries without trace evidence.
+    pub traced: u64,
     /// Every decision is present.
     pub by_decision: BTreeMap<String, u64>,
     /// False when the range spans more than 74 hourly partitions (the default 72 h retention's,
@@ -529,8 +757,11 @@ pub struct LogTotalsQuery {
     pub bundle: Option<String>,
     /// The records a trial of this bundle counted.
     pub would_block: Option<String>,
-    /// Records decided by or checked against this lookup provider.
+    /// Records decided by or checked against this lookup provider (inline or background trace).
     pub lookup_provider: Option<String>,
+    /// Filter by recorded lookup timing: `inline`, `background`, or `none`.
+    #[schemars(extend("enum" = ["inline", "background", "none"]))]
+    pub lookup_timing: Option<String>,
     /// Also the names and devices with the most of them.
     pub most: Option<bool>,
 }
@@ -551,6 +782,7 @@ impl From<LogTotalsQuery> for LogQuery {
             bundle: q.bundle,
             would_block: q.would_block,
             lookup_provider: q.lookup_provider,
+            lookup_timing: q.lookup_timing,
             cursor: None,
             limit: None,
         }
@@ -573,12 +805,26 @@ pub fn totals(
     retention: std::time::Duration,
     now: Timestamp,
 ) -> Result<LogTotals> {
+    totals_with_bg(store, q, most, retention, now, None)
+}
+
+/// [`totals`] using a pre-loaded background trace index so callers do not hold a `core.db` reader
+/// while scanning hourly log partitions.
+pub fn totals_with_bg(
+    store: &LogStore,
+    q: &LogQuery,
+    most: bool,
+    retention: std::time::Duration,
+    now: Timestamp,
+    bg: Option<&BgTraceIndex>,
+) -> Result<LogTotals> {
     let f = Filters::of(q, retention, now)?;
     let mut by: BTreeMap<String, u64> = LogDecision::ALL
         .into_iter()
         .map(|d| (d.as_str().to_string(), 0))
         .collect();
     let mut total = 0u64;
+    let mut traced = 0u64;
     let hours = partitions_between(store, f.from, f.to)?;
     let complete = hours.len() <= TOTALS_MAX_PARTITIONS;
     // Newest first: the last one counted is where counting begins.
@@ -599,22 +845,25 @@ pub fn totals(
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        let Some((clause, args)) = f.clause(&p) else {
+        let Some((clause, args)) = f.clause(&p, &hour, bg) else {
             continue;
         };
+        let trace_sql = record::trace_present_sql(&p, "events");
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let mut st = p.conn.prepare(&format!(
-            "SELECT e.decision, count(*), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS step
+            "SELECT e.decision, count(*), sum(CASE WHEN {trace_sql} THEN 1 ELSE 0 END), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS step
              FROM events e {clause} GROUP BY e.decision, step"
         ))?;
         let mut rows = st.query(refs.as_slice())?;
         while let Some(r) = rows.next()? {
             let d: Option<String> = r.get(0)?;
             let n = crate::util::nonneg(r.get(1)?);
+            let tr = crate::util::nonneg(r.get::<_, Option<i64>>(2)?.unwrap_or(0));
             total += n;
+            traced += tr;
             if let Some(d) = d {
                 *by.entry(d.clone()).or_default() += n;
-                *steps.entry((d, r.get(2)?)).or_default() += n;
+                *steps.entry((d, r.get(3)?)).or_default() += n;
             }
         }
         if let Some([names, blocked, devices, profiles]) = &tmp {
@@ -663,6 +912,7 @@ pub fn totals(
     };
     Ok(LogTotals {
         total,
+        traced,
         by_decision: by,
         complete,
         from: crate::util::ts(&from),
@@ -738,6 +988,19 @@ pub fn search(
     retention: std::time::Duration,
     now: Timestamp,
 ) -> Result<LogPage> {
+    search_with_bg(store, q, retention, now, None)
+}
+
+/// [`search`] using a pre-loaded background trace index so callers do not hold a `core.db` reader
+/// while scanning hourly log partitions. Call [`enrich_page_async_lookups`] afterward to populate
+/// background lookup flags and spans.
+pub fn search_with_bg(
+    store: &LogStore,
+    q: &LogQuery,
+    retention: std::time::Duration,
+    now: Timestamp,
+    bg: Option<&BgTraceIndex>,
+) -> Result<LogPage> {
     // Checked as every UI API `limit` is (`web::api::limit_param`).
     let limit = match q.limit {
         None => 100,
@@ -766,7 +1029,7 @@ pub fn search(
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
-        let Some((mut clause, mut args)) = f.clause(&p) else {
+        let Some((mut clause, mut args)) = f.clause(&p, &hour, bg) else {
             continue;
         };
         if let Some(c) = cursor.as_ref().filter(|c| c.h == hs) {
@@ -1611,6 +1874,12 @@ pub fn detail(
     } else {
         None
     };
+    record.has_trace = r.has_trace;
+    record.has_inline_lookups =
+        !lookups.is_empty() || r.reason.as_ref().is_some_and(|x| x.provider.is_some());
+    record.has_background_lookups = r.has_trace
+        && (async_waterfall.as_ref().is_some_and(|w| !w.spans.is_empty())
+            || has_bg_trace_row(core, &edge, &boot, seq)?);
     Ok(Some(LogDetail {
         async_waterfall,
         record,

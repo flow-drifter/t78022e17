@@ -79,6 +79,9 @@ pub struct LookupFlushRecord {
     /// `all` (Core and every edge) or `edge` (one edge's RAM tier).
     pub scope: String,
     pub edge: Option<String>,
+    /// The `RequestMade.request_id` returned by `POST edges/{id}/flush` for per-gateway clears;
+    /// null for `all`-target flushes.
+    pub request_id: Option<String>,
     pub cache_generation: String,
     pub requested_at: String,
     pub confirmed_at: Option<String>,
@@ -175,6 +178,54 @@ pub struct LookupProviderStatus {
     /// Where the provider runs now, each with its own figures: core when it has a client, then
     /// each edge whose last heartbeat reports the provider.
     pub instances: Vec<LookupInstance>,
+}
+
+/// Compact health and runtime summary for one lookup provider (`GET lookup-provider-status`).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct LookupProviderStatusSummary {
+    pub provider: String,
+    pub module: String,
+    /// Overall provider health across Core and online edges: `active`, `rate_limited`, `refused`,
+    /// `breaker_open`, or `invalid_credentials`.
+    pub state: picket_api::session::LookupClientState,
+    /// When the earliest active backoff/probe window expires, if degraded.
+    pub retry_at: Option<String>,
+    /// `closed` or `open`.
+    pub breaker: String,
+    /// Paused after a rejection until about this time, as core last saw it.
+    pub paused_until: Option<String>,
+    /// Core's calls since it started.
+    pub calls: u64,
+    /// Calls that ended in an error on Core, timeouts included.
+    pub errors: u64,
+    /// Errors (timeouts included) per call on Core, since core started.
+    pub error_rate: Option<f64>,
+    pub latency_ms: Option<LookupLatency>,
+    /// Sum of calls reported by edge instances running this provider.
+    pub edge_calls: u64,
+    /// Sum of errors reported by edge instances running this provider.
+    pub edge_errors: u64,
+    /// Items currently in `lookup_queue`.
+    pub queue: i64,
+    /// Live verdicts kept on Core.
+    pub verdicts: i64,
+    /// Active block verdicts kept for alerts.
+    pub blocks: i64,
+    pub last_self_test: Option<Value>,
+    /// The first open operational alert for this provider, if any.
+    pub open_alert_id: Option<i64>,
+    /// Number of currently open operational alerts for this provider.
+    pub open_alert_count: usize,
+    /// Whether all recorded flushes and running instances have confirmed the latest cache state.
+    pub flush_state: LookupFlushState,
+    /// Whether Core currently holds a live client for this provider.
+    pub core_active: bool,
+    /// Number of online gateways whose last heartbeat reports this provider.
+    pub online_edges: usize,
+    /// Number of offline gateways whose last heartbeat reports this provider.
+    pub offline_edges: usize,
+    /// Whether any profile currently attaches this provider synchronously (`before_answer`).
+    pub sync_attached: bool,
 }
 
 /// One running instance of a lookup provider.
@@ -353,24 +404,31 @@ struct StatusDb {
     edge_flush_reqs: std::collections::HashMap<String, String>,
 }
 
-async fn reconcile_provider_pending_flushes(
+async fn reconcile_pending_flushes(
     s: &SharedState,
-    id: &str,
+    provider: Option<&str>,
     live_all: &[(String, crate::edges::hub::EdgeLive)],
     now_s: &str,
 ) -> ApiResult<()> {
-    let pid_check = id.to_owned();
-    let has_pending_flush: bool =
+    let pid_check = provider.map(str::to_owned);
+    let has_pending: bool =
         s.db.read(move |c| {
-            let n: i64 = c.query_row(
-                "SELECT count(*) FROM lookup_flushes WHERE provider_id = ?1 AND confirmed_at IS NULL",
-                [&pid_check],
-                |r| r.get(0),
-            )?;
-            Ok::<_, anyhow::Error>(n > 0)
+            let found: bool = match pid_check.as_deref() {
+                Some(pid) => c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM lookup_flushes WHERE provider_id = ?1 AND confirmed_at IS NULL)",
+                    [pid],
+                    |r| r.get(0),
+                )?,
+                None => c.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM lookup_flushes WHERE confirmed_at IS NULL)",
+                    [],
+                    |r| r.get(0),
+                )?,
+            };
+            Ok::<_, anyhow::Error>(found)
         })
         .await?;
-    if has_pending_flush {
+    if has_pending {
         let l_rec = live_all.to_vec();
         let ts_rec = now_s.to_owned();
         s.db.write(move |c| {
@@ -442,19 +500,20 @@ fn read_provider_status_db(c: &rusqlite::Connection, pid: &str) -> anyhow::Resul
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut st_flushes = c.prepare(
-        "SELECT id, scope, edge_id, cache_generation, requested_at, confirmed_at
+        "SELECT id, scope, edge_id, request_id, cache_generation, requested_at, confirmed_at
          FROM lookup_flushes WHERE provider_id = ?1
          ORDER BY id DESC LIMIT 20",
     )?;
     let flush_history = st_flushes
         .query_map([pid], |r| {
-            let confirmed_at: Option<String> = r.get(5)?;
+            let confirmed_at: Option<String> = r.get(6)?;
             Ok(LookupFlushRecord {
                 id: r.get(0)?,
                 scope: r.get(1)?,
                 edge: r.get(2)?,
-                cache_generation: r.get(3)?,
-                requested_at: r.get(4)?,
+                request_id: r.get(3)?,
+                cache_generation: r.get(4)?,
+                requested_at: r.get(5)?,
                 confirmed: confirmed_at.is_some(),
                 confirmed_at,
             })
@@ -557,6 +616,47 @@ fn edge_lookup_instance(
     })
 }
 
+fn fold_edge_state(
+    entry: &EdgeLookupEntry,
+    overall_state: &mut picket_api::session::LookupClientState,
+    earliest_retry: &mut Option<jiff::Timestamp>,
+) {
+    if !entry.online {
+        return;
+    }
+    if state_rank(entry.state) > state_rank(*overall_state) {
+        *overall_state = entry.state;
+    }
+    if let Some(t) = entry.retry_wall {
+        *earliest_retry = Some(earliest_retry.map_or(t, |cur| cur.min(t)));
+    }
+}
+
+fn core_client_state(
+    client: Option<&picket_lookup::LookupClient>,
+    now: jiff::Timestamp,
+) -> (picket_api::session::LookupClientState, Option<jiff::Timestamp>) {
+    use picket_api::session::LookupClientState;
+    let (core_state, core_retry_mono) = client
+        .map(|c| c.state())
+        .unwrap_or((LookupClientState::Active, None));
+    let core_retry_wall = core_retry_mono
+        .and_then(|u| {
+            jiff::SignedDuration::try_from(u.saturating_duration_since(tokio::time::Instant::now()))
+                .ok()
+                .map(|d| now + d)
+        })
+        .filter(|t| *t > now);
+    (core_state, core_retry_wall)
+}
+
+fn core_latency(m: &picket_api::session::LookupMetrics) -> Option<LookupLatency> {
+    (m.calls > 0).then(|| LookupLatency {
+        p50: m.call_ms.quantile_us(0.5).map(|us| us / 1000.0),
+        p99: m.call_ms.quantile_us(0.99).map(|us| us / 1000.0),
+    })
+}
+
 fn collect_edge_lookup_instances(
     s: &SharedState,
     model: &crate::config::model::Model,
@@ -570,14 +670,7 @@ fn collect_edge_lookup_instances(
         let Some(entry) = edge_lookup_instance(edge, &live, ctx) else {
             continue;
         };
-        if entry.online {
-            if state_rank(entry.state) > state_rank(*overall_state) {
-                *overall_state = entry.state;
-            }
-            if let Some(t) = entry.retry_wall {
-                *earliest_retry = Some(earliest_retry.map_or(t, |cur| cur.min(t)));
-            }
-        }
+        fold_edge_state(&entry, overall_state, earliest_retry);
         instances.push(entry.instance);
     }
 }
@@ -586,7 +679,6 @@ async fn status(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<LookupProviderStatus>> {
-    use picket_api::session::LookupClientState;
     // The definition as core.db holds it, not the runtime's model, which follows a commit only
     // once the reload after it ran: a provider just created, or a flush that just moved its
     // `cache_generation` on, shows at once. Until the reload the runtime has no client for a
@@ -601,20 +693,10 @@ async fn status(
     let now = s.clock.now();
     let now_s = crate::util::ts(&now);
     let live_all = s.edges.hub.all_live();
-    reconcile_provider_pending_flushes(&s, &id, &live_all, &now_s).await?;
+    reconcile_pending_flushes(&s, Some(&id), &live_all, &now_s).await?;
     let client = s.lookups.client(&id);
     let metrics = client.as_ref().map(|c| c.metrics());
-    let (core_state, core_retry_mono) = client
-        .as_ref()
-        .map(|c| c.state())
-        .unwrap_or((LookupClientState::Active, None));
-    let core_retry_wall = core_retry_mono
-        .and_then(|u| {
-            jiff::SignedDuration::try_from(u.saturating_duration_since(tokio::time::Instant::now()))
-                .ok()
-                .map(|d| now + d)
-        })
-        .filter(|t| *t > now);
+    let (core_state, core_retry_wall) = core_client_state(client.as_ref(), now);
     let rt = s.lookups.runtime(&id);
     let pid = id.clone();
     let StatusDb {
@@ -640,10 +722,7 @@ async fn status(
                 m.refused,
                 m.auth_errors,
                 m.paused,
-                (m.calls > 0).then(|| LookupLatency {
-                    p50: m.call_ms.quantile_us(0.5).map(|us| us / 1000.0),
-                    p99: m.call_ms.quantile_us(0.99).map(|us| us / 1000.0),
-                }),
+                core_latency(m),
                 m.breaker_open != 0,
             ),
             None => (0, 0, 0, 0, 0, 0, 0, None, false),
@@ -746,6 +825,283 @@ async fn status(
     }))
 }
 
+#[derive(Default)]
+struct BatchStatusDb {
+    queue: std::collections::HashMap<String, i64>,
+    verdicts: std::collections::HashMap<String, i64>,
+    blocks: std::collections::HashMap<String, i64>,
+    last_self_test: std::collections::HashMap<String, String>,
+    open_alerts: std::collections::HashMap<String, Vec<i64>>,
+    pending_flushes: std::collections::HashSet<String>,
+    edge_flush_reqs: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+}
+
+fn count_by_provider(
+    c: &rusqlite::Connection,
+    sql: &str,
+    ids_json: &str,
+) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+    let mut st = c.prepare(sql)?;
+    let mut out = std::collections::HashMap::new();
+    for r in st.query_map([ids_json], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+        let (k, n) = r?;
+        out.insert(k, n);
+    }
+    Ok(out)
+}
+
+fn read_batch_status_db(c: &rusqlite::Connection, ids: &[String]) -> anyhow::Result<BatchStatusDb> {
+    let mut out = BatchStatusDb::default();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = serde_json::to_string(ids)?;
+    let id_set: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+    out.queue = count_by_provider(
+        c,
+        "SELECT provider_id, count(*) FROM lookup_queue
+         WHERE provider_id IN (SELECT value FROM json_each(?1))
+         GROUP BY provider_id",
+        &ids_json,
+    )?;
+    out.verdicts = count_by_provider(
+        c,
+        "SELECT provider_id, coalesce(sum(verdict IS NOT NULL), 0) FROM lookup_verdicts
+         WHERE provider_id IN (SELECT value FROM json_each(?1))
+         GROUP BY provider_id",
+        &ids_json,
+    )?;
+    out.blocks = count_by_provider(
+        c,
+        "SELECT provider_id, count(*) FROM lookup_blocks
+         WHERE provider_id IN (SELECT value FROM json_each(?1))
+         GROUP BY provider_id",
+        &ids_json,
+    )?;
+    {
+        let mut st = c.prepare(
+            "SELECT id, last_self_test_json FROM lookup_providers
+             WHERE id IN (SELECT value FROM json_each(?1)) AND last_self_test_json IS NOT NULL",
+        )?;
+        for r in st.query_map([&ids_json], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (k, v) = r?;
+            out.last_self_test.insert(k, v);
+        }
+    }
+    {
+        let mut st = c.prepare(
+            "SELECT id, dedupe_key FROM alerts
+             WHERE state = 'open'
+               AND (dedupe_key LIKE 'lookup_provider_down:%'
+                 OR dedupe_key LIKE 'lookup_provider_auth_failed:%'
+                 OR dedupe_key LIKE 'lookup_self_test_failed:%')
+             ORDER BY id DESC",
+        )?;
+        for r in st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (aid, key) = r?;
+            if let Some((_, pid)) = key.split_once(':')
+                && id_set.contains(pid)
+            {
+                out.open_alerts.entry(pid.to_owned()).or_default().push(aid);
+            }
+        }
+    }
+    {
+        let mut st = c.prepare(
+            "SELECT DISTINCT provider_id FROM lookup_flushes
+             WHERE confirmed_at IS NULL
+               AND provider_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        for r in st.query_map([&ids_json], |r| r.get::<_, String>(0))? {
+            out.pending_flushes.insert(r?);
+        }
+    }
+    {
+        let mut st = c.prepare(
+            "SELECT provider, edge_id, request_id FROM edge_requests
+             WHERE kind = ?1 AND retired_at IS NULL
+               AND provider IN (SELECT value FROM json_each(?2))",
+        )?;
+        for r in st.query_map(
+            params![crate::edges::requests::kind::FLUSH_LOOKUPS, &ids_json],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )? {
+            let (pid, edge, rid) = r?;
+            out.edge_flush_reqs.entry(pid).or_default().insert(edge, rid);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct EdgeSummaryRollup {
+    online_edges: usize,
+    offline_edges: usize,
+    edge_calls: u64,
+    edge_errors: u64,
+    any_flush_pending: bool,
+}
+
+fn summarize_edge_instances(
+    ctx: &SummaryCtx<'_>,
+    edge_ctx: &EdgeLookupCtx<'_>,
+    overall_state: &mut picket_api::session::LookupClientState,
+    earliest_retry: &mut Option<jiff::Timestamp>,
+) -> EdgeSummaryRollup {
+    let mut rollup = EdgeSummaryRollup::default();
+    for edge in ctx.model.edges.keys() {
+        let Some(entry) = ctx
+            .live_by_edge
+            .get(edge.as_str())
+            .and_then(|live| edge_lookup_instance(edge, live, edge_ctx))
+        else {
+            continue;
+        };
+        rollup.edge_calls = rollup.edge_calls.saturating_add(entry.instance.calls);
+        rollup.edge_errors = rollup.edge_errors.saturating_add(entry.instance.errors);
+        rollup.any_flush_pending |= entry.instance.flush_state == LookupFlushState::Pending;
+        if entry.online {
+            rollup.online_edges += 1;
+            fold_edge_state(&entry, overall_state, earliest_retry);
+        } else {
+            rollup.offline_edges += 1;
+        }
+    }
+    rollup
+}
+
+struct SummaryCtx<'a> {
+    s: &'a SharedState,
+    model: &'a crate::config::model::Model,
+    live_by_edge: &'a std::collections::HashMap<&'a str, &'a crate::edges::hub::EdgeLive>,
+    sync_set: &'a std::collections::HashSet<String>,
+    db: &'a BatchStatusDb,
+    now: jiff::Timestamp,
+}
+
+fn summarize_provider_status(
+    id: &str,
+    p: &crate::config::model::LookupProviderDef,
+    ctx: &SummaryCtx<'_>,
+) -> LookupProviderStatusSummary {
+    let is_sync = ctx.sync_set.contains(id);
+    let client = ctx.s.lookups.client(id);
+    let metrics = client.as_ref().map(|c| c.metrics());
+    let (mut overall_state, mut earliest_retry) = core_client_state(client.as_ref(), ctx.now);
+    let core_gen = client.as_ref().map(|c| c.generation().to_string());
+    let core_flush_pending = metrics.is_some() && core_gen.as_deref() != Some(p.cache_generation.as_str());
+    let (calls, errors, latency, breaker_open) = metrics.as_ref().map_or((0, 0, None, false), |m| {
+        (m.calls, m.errors, core_latency(m), m.breaker_open != 0)
+    });
+    let empty_reqs = std::collections::HashMap::new();
+    let edge_ctx = EdgeLookupCtx {
+        id,
+        cache_generation: &p.cache_generation,
+        is_sync,
+        now: ctx.now,
+        edge_flush_reqs: ctx.db.edge_flush_reqs.get(id).unwrap_or(&empty_reqs),
+    };
+    let edges = summarize_edge_instances(ctx, &edge_ctx, &mut overall_state, &mut earliest_retry);
+    let rt = ctx.s.lookups.runtime(id);
+    let paused_until = rt.paused_until.filter(|t| *t > ctx.now);
+    let retry_at = earliest_retry.or(paused_until).map(|t| crate::util::ts(&t));
+    let alerts = ctx.db.open_alerts.get(id);
+    let flush_pending = ctx.db.pending_flushes.contains(id) || core_flush_pending || edges.any_flush_pending;
+    let flush_state = if flush_pending {
+        LookupFlushState::Pending
+    } else {
+        LookupFlushState::Confirmed
+    };
+    LookupProviderStatusSummary {
+        provider: id.to_owned(),
+        module: p.module.clone(),
+        state: overall_state,
+        retry_at,
+        breaker: if breaker_open { "open" } else { "closed" }.into(),
+        paused_until: paused_until.map(|t| crate::util::ts(&t)),
+        calls,
+        errors,
+        error_rate: (calls > 0).then(|| errors.min(calls) as f64 / calls as f64),
+        latency_ms: latency,
+        edge_calls: edges.edge_calls,
+        edge_errors: edges.edge_errors,
+        queue: ctx.db.queue.get(id).copied().unwrap_or(0),
+        verdicts: ctx.db.verdicts.get(id).copied().unwrap_or(0),
+        blocks: ctx.db.blocks.get(id).copied().unwrap_or(0),
+        last_self_test: ctx
+            .db
+            .last_self_test
+            .get(id)
+            .and_then(|raw| serde_json::from_str(raw).ok()),
+        open_alert_id: alerts.and_then(|v| v.first().copied()),
+        open_alert_count: alerts.map_or(0, Vec::len),
+        flush_state,
+        core_active: metrics.is_some(),
+        online_edges: edges.online_edges,
+        offline_edges: edges.offline_edges,
+        sync_attached: is_sync,
+    }
+}
+
+async fn all_status(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<crate::web::api::PageQuery>,
+) -> ApiResult<Json<crate::web::api::Page<LookupProviderStatusSummary>>> {
+    let limit = q.limit()?;
+    let after = match &q.cursor {
+        None => None,
+        Some(c) => Some(decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?),
+    };
+    let model = s.config.model().await?;
+    let mut selected: Vec<(&String, &crate::config::model::LookupProviderDef)> = model
+        .lookup_providers
+        .iter()
+        .filter(|(id, _)| after.as_deref().is_none_or(|a| id.as_str() > a))
+        .take(limit + 1)
+        .collect();
+    let more = selected.len() > limit;
+    selected.truncate(limit);
+    let next_cursor = more
+        .then(|| selected.last().map(|(id, _)| encode_cursor(id)))
+        .flatten();
+    if selected.is_empty() {
+        return Ok(Json(crate::web::api::Page {
+            items: Vec::new(),
+            next_cursor,
+        }));
+    }
+    let now = s.clock.now();
+    let now_s = crate::util::ts(&now);
+    let live_all = s.edges.hub.all_live();
+    reconcile_pending_flushes(&s, None, &live_all, &now_s).await?;
+    let live_by_edge: std::collections::HashMap<&str, &crate::edges::hub::EdgeLive> =
+        live_all.iter().map(|(id, l)| (id.as_str(), l)).collect();
+    let sync_set: std::collections::HashSet<String> = super::sync_providers(&model).into_iter().collect();
+    let page_ids: Vec<String> = selected.iter().map(|(id, _)| (*id).clone()).collect();
+    let db = s.db.read(move |c| read_batch_status_db(c, &page_ids)).await?;
+    let ctx = SummaryCtx {
+        s: &s,
+        model: &model,
+        live_by_edge: &live_by_edge,
+        sync_set: &sync_set,
+        db: &db,
+        now,
+    };
+    let items = selected
+        .into_iter()
+        .map(|(id, p)| summarize_provider_status(id, p, &ctx))
+        .collect();
+    Ok(Json(crate::web::api::Page { items, next_cursor }))
+}
+
 /// One bundle list of a scope and whose it is.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct ScopeList {
@@ -779,6 +1135,8 @@ pub struct LookupScopeItem {
     pub exists: bool,
     /// Other profiles that also attach this provider (excluding the queried profile).
     pub shared_profiles: Vec<String>,
+    /// Provider-wide exclude bundles from the provider's own scope.
+    pub provider_exclude_bundles: Vec<String>,
     /// Per-profile attachment include bundles applied on top of the provider's own scope.
     pub attachment_include_bundles: Vec<String>,
     /// Per-profile attachment exclude bundles applied on top of the provider's own scope.
@@ -863,6 +1221,9 @@ async fn lookup_scopes(
                 timing: att.timing,
                 exists: p.is_some(),
                 shared_profiles,
+                provider_exclude_bundles: p
+                    .map(|p| p.settings.scope.exclude_bundles.clone())
+                    .unwrap_or_default(),
                 attachment_include_bundles: att.include_bundles.clone(),
                 attachment_exclude_bundles: att.exclude_bundles.clone(),
                 effective_scope: p.map(|p| effective_scope(p, att)),
@@ -1191,6 +1552,17 @@ pub fn routes() -> Routes {
             .body_with(openapi::empty)
             .ok::<super::selftest::SelfTestView>(),
             test_now,
+        )
+        .route(
+            Op::get(
+                "/lookup-provider-status",
+                "listLookupProviderStatus",
+                "Health, self-test, pause, queue, latency and sender summary for every lookup provider",
+                "lookups",
+            )
+            .query::<crate::web::api::PageQuery>()
+            .ok_with(openapi::page::<LookupProviderStatusSummary>),
+            all_status,
         )
         .route(
             Op::get(

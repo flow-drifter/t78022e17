@@ -924,6 +924,35 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
           next_cursor: null,
         },
       },
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        body: {
+          items: [
+            {
+              id: "q9",
+              name: "q9",
+              kind: "dns_rbl",
+              enabled: true,
+              config: {},
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/q9/status",
+        body: {
+          id: "q9",
+          state: "active",
+          instances: [],
+          last_self_test: null,
+          cache_generation: "gen-1",
+          flush_state: "confirmed",
+          flush_history: [],
+        },
+      },
       ...allAlerts.map((alert) => ({
         method: "GET" as const,
         path: `/alerts/${alert.id}`,
@@ -931,9 +960,9 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       })),
     ]);
 
-    async function renderInspector(alertId: number) {
+    async function renderInspector(alertId: number, heading: string) {
       const rendered = renderLive(`/alerts/${alertId}`);
-      await screen.findByText("Related items");
+      await screen.findByText(heading);
       const inspector = rendered.container.querySelector<HTMLElement>(".inspector");
       expect(inspector).not.toBeNull();
       return { rendered, inspector: inspector! };
@@ -944,7 +973,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       [305, "oisd", "oisd-new"],
       [306, "oisd", null],
     ] as const) {
-      const view = await renderInspector(id);
+      const view = await renderInspector(id, "Related items");
       expect(within(view.inspector).getByRole("link", { name: new RegExp(`${provider}.*Feed provider`, "i") })).toHaveAttribute(
         "href",
         `/providers/${provider}`,
@@ -961,7 +990,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     }
 
     for (const id of [307, 308]) {
-      const view = await renderInspector(id);
+      const view = await renderInspector(id, "Related lookup provider");
       expect(within(view.inspector).getByRole("link", { name: /q9.*Lookup provider/i })).toHaveAttribute(
         "href",
         "/lookups/q9",

@@ -1226,6 +1226,7 @@ async function installLiveCoreStub(
     }
     if (apiPath === "/logs/totals" && req.method() === "GET") {
       return json(200, {
+        traced: data.logs.filter((l) => Boolean(l.has_trace)).length,
         ...data.logTotals,
         from: url.searchParams.get("from") ?? relativeIso(-1440),
         to: url.searchParams.get("to") ?? relativeIso(0),
@@ -1414,6 +1415,40 @@ async function installLiveCoreStub(
     }
     if (apiPath === "/lookup-providers" && req.method() === "GET") {
       return json(200, { items: data.lookupProviders, next_cursor: null });
+    }
+    if (apiPath === "/lookup-provider-status" && req.method() === "GET") {
+      return json(200, {
+        items: data.lookupProviders.map((p) => ({
+          provider: p.id,
+          module: p.module ?? "dns",
+          state: "active",
+          retry_at: null,
+          breaker: "closed",
+          paused_until: null,
+          calls: 0,
+          errors: 0,
+          error_rate: null,
+          latency_ms: null,
+          edge_calls: 0,
+          edge_errors: 0,
+          queue: 0,
+          verdicts: 0,
+          blocks: 0,
+          last_self_test: null,
+          open_alert_id: null,
+          open_alert_count: 0,
+          flush_state: "confirmed",
+          core_active: true,
+          online_edges: 0,
+          offline_edges: 0,
+          sync_attached: false,
+        })),
+        next_cursor: null,
+      });
+    }
+    if (apiPath.startsWith("/profiles/") && apiPath.endsWith("/lookup-scopes") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/profiles/".length, -"/lookup-scopes".length));
+      return json(200, { profile: id, items: [] });
     }
     if (apiPath === "/profiles" && req.method() === "GET") {
       return json(200, { items: data.profiles, next_cursor: null });

@@ -335,7 +335,17 @@ function totalsOf(s: DemoState, q: URLSearchParams, now: number): LogTotals {
     devices: top(records, (r) => r.device ?? r.source_addr).map((t) => ({ ...t, id: deviceIdOf(s, t.key) })),
     profiles: top(records.filter((r) => Boolean(r.profile)), (r) => r.profile ?? ""),
   } : null;
-  return { total: records.length, by_decision, complete: true, from: iso(from), to: iso(to), over_time, step_s, most };
+  return {
+    total: records.length,
+    traced: records.filter((r) => r.has_trace).length,
+    by_decision,
+    complete: true,
+    from: iso(from),
+    to: iso(to),
+    over_time,
+    step_s,
+    most,
+  };
 }
 
 const DAY = 86_400_000;

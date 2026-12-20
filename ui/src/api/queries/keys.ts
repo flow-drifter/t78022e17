@@ -74,6 +74,7 @@ export const qk = {
   upstreamGroupResolved: (id: string) => ["config", "upstream-groups", "resolved", id] as const,
   upstreamHealth: (id: string, sender: string) => ["upstreams", id, "health", sender] as const,
   upstreamGroupHealth: (id: string, sender: string) => ["upstream-groups", id, "health", sender] as const,
+  lookupProviderStatuses: ["lookup-providers", "status"] as const,
   lookupProviderStatus: (id: string) => ["lookup-providers", id, "status"] as const,
   lookupProviderResolved: (id: string) => ["config", "lookup-providers", "resolved", id] as const,
   lookupProviderLogs: (id: string) => ["lookup-providers", id, "logs"] as const,
