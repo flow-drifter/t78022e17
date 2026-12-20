@@ -1754,3 +1754,206 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     });
   });
 });
+
+describe("standalone proxy editor lifecycle (#1421)", () => {
+  it("ignores delayed standalone New proxy and Settings edit replies after leaving or replacing the editor while keeping created proxies discoverable and ordinary create intact (#1421)", async () => {
+    let otherProxy: Record<string, unknown> = {
+      id: "px-other",
+      name: "Other Proxy",
+      protocol: "https",
+      address: "192.0.2.90:443",
+      reachable_from: { core: true, edges: "all" },
+    };
+    const thirdProxy: Record<string, unknown> = {
+      id: "px-third",
+      name: "Third Proxy",
+      protocol: "https",
+      address: "192.0.2.95:443",
+      reachable_from: { core: true, edges: "all" },
+    };
+    const proxies: Record<string, unknown>[] = [otherProxy, thirdProxy];
+    const delayedOverview = deferred<unknown>();
+    const delayedSwitch = deferred<unknown>();
+    const delayedFailure = deferred<unknown>();
+    const delayedEditOk = deferred<unknown>();
+    const delayedEditFail = deferred<unknown>();
+    let editAttempts = 0;
+
+    const api = mockApi([
+      { method: "GET", path: "/proxies", pure: true, body: () => ({ items: proxies, next_cursor: null }) },
+      {
+        method: "GET",
+        path: /^\/proxies\/[^/]+$/,
+        pure: true,
+        body: (c: Call) => {
+          const id = c.path.slice("/proxies/".length);
+          return proxies.find((p) => p.id === id) ?? reply(404, { error: { code: "not_found", message: "missing" } });
+        },
+      },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "PUT",
+        path: "/proxies/px-other",
+        refuses: true,
+        body: async (c: Call) => {
+          editAttempts += 1;
+          const body = c.body as Record<string, unknown>;
+          if (editAttempts === 1) {
+            await delayedEditOk.promise;
+            otherProxy = body;
+            proxies[0] = body;
+            return { id: "px-other", entity: body, warnings: [] };
+          }
+          return await delayedEditFail.promise;
+        },
+      },
+      {
+        method: "POST",
+        path: "/proxies",
+        refuses: true,
+        body: async (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          if (body.id === "standalone-late-proxy") {
+            await delayedOverview.promise;
+            proxies.push(body);
+            return reply(201, {
+              id: body.id,
+              entity: body,
+              warnings: [
+                {
+                  severity: "warning",
+                  entity: "proxy",
+                  id: body.id,
+                  field: "address",
+                  code: "unreachable",
+                  message: "late warning should not navigate",
+                },
+              ],
+            });
+          }
+          if (body.id === "switch-late-proxy") {
+            await delayedSwitch.promise;
+            proxies.push(body);
+            return reply(201, { id: body.id, entity: body, warnings: [] });
+          }
+          if (body.id === "fail-late-proxy") {
+            return await delayedFailure.promise;
+          }
+          proxies.push(body);
+          return reply(201, { id: body.id, entity: body, warnings: [] });
+        },
+      },
+    ]);
+
+    renderLive("/proxies");
+    fireEvent.click(await screen.findByRole("button", { name: /New proxy/i }));
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Standalone Late Proxy" } });
+    fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.88:8443" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "POST" && c.path === "/proxies")).toHaveLength(1));
+
+    // 1. Navigate to Overview before delayed 201 resolves -> must stay on Overview without stale toast.
+    fireEvent.click(screen.getByRole("link", { name: "Overview" }));
+    await screen.findByRole("heading", { name: "Overview" });
+    expect(window.location.pathname).toBe("/overview");
+
+    await act(async () => {
+      delayedOverview.resolve(undefined);
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(proxies.some((p) => p.id === "standalone-late-proxy")).toBe(true));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(window.location.pathname).toBe("/overview");
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    expect(screen.queryByText(/Proxy created/i)).not.toBeInTheDocument();
+
+    // Navigating back to Proxies discovers the server-created proxy on list read.
+    fireEvent.click(screen.getByRole("button", { name: "Manage" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Proxies" }));
+    expect(await screen.findByRole("link", { name: "Standalone Late Proxy" })).toBeInTheDocument();
+
+    // 2. Leave New proxy for another proxy record before delayed 201 arrives -> stays on Other Proxy.
+    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Switch Late Proxy" } });
+    fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.89:8443" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "POST" && c.path === "/proxies")).toHaveLength(2));
+
+    fireEvent.click(screen.getByRole("link", { name: "Other Proxy" }));
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByRole("heading", { name: "Other Proxy" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/proxies/px-other");
+
+    await settleDeferred(api, "/proxies", () => delayedSwitch.resolve(undefined), () => {
+      expect(proxies.some((p) => p.id === "switch-late-proxy")).toBe(true);
+    });
+    expect(window.location.pathname).toBe("/proxies/px-other");
+    expect(within(inspector).getByRole("heading", { name: "Other Proxy" })).toBeInTheDocument();
+    expect(screen.queryByText(/Proxy created/i)).not.toBeInTheDocument();
+
+    // 3. Existing Settings edit: delayed success and delayed failure after switching to Third Proxy ignore stale toast and error.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    fireEvent.change(await within(inspector).findByLabelText("Name"), { target: { value: "Other Proxy Renamed" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/proxies/px-other")).toHaveLength(1),
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Third Proxy" }));
+    expect(await within(inspector).findByRole("heading", { name: "Third Proxy" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/proxies/px-third");
+
+    await settleDeferred(api, "/proxies", () => delayedEditOk.resolve(undefined), () => {
+      expect(otherProxy.name).toBe("Other Proxy Renamed");
+    });
+    expect(window.location.pathname).toBe("/proxies/px-third");
+    expect(screen.queryByText(/Proxy saved/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Other Proxy Renamed" }));
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
+    fireEvent.change(await within(inspector).findByLabelText("Name"), { target: { value: "Other Proxy Bad Edit" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/proxies/px-other")).toHaveLength(2),
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Third Proxy" }));
+    expect(await within(inspector).findByRole("heading", { name: "Third Proxy" })).toBeInTheDocument();
+    await settleDeferred(api, "/proxies", () =>
+      delayedEditFail.resolve(reply(422, { error: { code: "invalid", message: "abandoned edit error" } })),
+    );
+    expect(window.location.pathname).toBe("/proxies/px-third");
+    expect(screen.queryByText(/abandoned edit error/i)).not.toBeInTheDocument();
+
+    // 4. Delayed failure after replacing New proxy with a fresh New proxy must not leak errors into the new editor.
+    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Fail Late Proxy" } });
+    fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.91:8443" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "POST" && c.path === "/proxies")).toHaveLength(3));
+
+    fireEvent.click(screen.getByRole("button", { name: "Close details" }));
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    const freshName = await screen.findByLabelText<HTMLInputElement>("Name");
+    fireEvent.change(freshName, { target: { value: "Ordinary Proxy" } });
+    fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.92:8443" } });
+
+    await settleDeferred(api, "/proxies", () =>
+      delayedFailure.resolve(reply(422, { error: { code: "invalid", message: "abandoned proxy error" } })),
+    );
+    expect(screen.queryByText(/abandoned proxy error/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Ordinary Proxy");
+
+    // 5. Ordinary create still selects the newly created proxy and shows creation notice.
+    fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/proxies/ordinary-proxy"));
+    expect(await screen.findByText("Proxy created")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Ordinary Proxy" })).toBeInTheDocument();
+  });
+});

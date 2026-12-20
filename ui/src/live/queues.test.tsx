@@ -860,4 +860,256 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     expect(await screen.findByText("SQS queue saved")).toBeInTheDocument();
     expect(remoteQueue.name).toBe("My Name");
   });
+
+  it("ignores delayed standalone New SQS queue and Settings edit replies after leaving or replacing the editor while keeping created queues discoverable and ordinary create intact (#1421)", async () => {
+    let primaryQueue: SqsQueueDef = { ...BASE_QUEUE, proxy: undefined };
+    const secondQueue: SqsQueueDef = {
+      ...BASE_QUEUE,
+      id: "other-q",
+      name: "Other Queue",
+      queue_url: "https://sqs.eu-west-1.amazonaws.com/123456789012/other",
+      proxy: undefined,
+    };
+    const queues: SqsQueueDef[] = [primaryQueue, secondQueue];
+    const secrets: SecretView[] = [makeSecret({ name: "aws_secret", display_name: "AWS Secret Key" })];
+    let resolveOverview!: () => void;
+    let resolveSwitch!: () => void;
+    let resolveFailure!: (res: unknown) => void;
+    let resolveEditOk!: () => void;
+    let resolveEditFail!: (res: unknown) => void;
+    let editAttempts = 0;
+
+    const api = mockApi([
+      { method: "GET", path: "/sqs-queues", pure: true, body: () => ({ items: queues, next_cursor: null }) },
+      {
+        method: "GET",
+        path: /^\/sqs-queues\/[^/]+$/,
+        pure: true,
+        body: (c: Call) => {
+          const id = c.path.slice("/sqs-queues/".length);
+          return queues.find((q) => q.id === id) ?? reply(404, { error: { code: "not_found", message: "missing" } });
+        },
+      },
+      {
+        method: "GET",
+        path: "/sqs-queue-status",
+        pure: true,
+        body: () => ({ items: queues.map((q) => queueStatus({ queue: q.id, name: q.name })), next_cursor: null }),
+      },
+      {
+        method: "GET",
+        path: /^\/sqs-queues\/[^/]+\/status$/,
+        pure: true,
+        body: (c: Call) => {
+          const id = c.path.split("/")[2] ?? "feed-q";
+          const q = queues.find((item) => item.id === id);
+          return queueStatus({ queue: id, name: q?.name ?? id });
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: secrets, next_cursor: null } },
+      { method: "GET", path: "/feed-providers", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feed-provider-status", pure: true, body: { items: [] } },
+      { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/references",
+        pure: true,
+        body: () => ({ kind: "sqs_queue", id: "feed-q", complete: true, used_by: [], uses: [] }),
+      },
+      {
+        method: "PUT",
+        path: "/sqs-queues/feed-q",
+        refuses: true,
+        body: async (c: Call) => {
+          const nextQueue = c.body as SqsQueueDef;
+          editAttempts += 1;
+          if (editAttempts === 1) {
+            await new Promise<void>((done) => {
+              resolveEditOk = done;
+            });
+            primaryQueue = nextQueue;
+            queues[0] = nextQueue;
+            return { id: nextQueue.id, entity: nextQueue, warnings: [] };
+          }
+          return await new Promise<unknown>((done) => {
+            resolveEditFail = done;
+          });
+        },
+      },
+      {
+        method: "POST",
+        path: "/sqs-queues",
+        refuses: true,
+        body: async (c: Call) => {
+          const body = c.body as SqsQueueDef;
+          if (body.id === "late-overview-queue") {
+            await new Promise<void>((res) => {
+              resolveOverview = res;
+            });
+            queues.push(body);
+            return reply(201, { id: body.id, entity: body, warnings: [] });
+          }
+          if (body.id === "late-switch-queue") {
+            await new Promise<void>((res) => {
+              resolveSwitch = res;
+            });
+            queues.push(body);
+            return reply(201, { id: body.id, entity: body, warnings: [] });
+          }
+          if (body.id === "late-fail-queue") {
+            return await new Promise<unknown>((res) => {
+              resolveFailure = res;
+            });
+          }
+          queues.push(body);
+          return reply(201, { id: body.id, entity: body, warnings: [] });
+        },
+      },
+    ]);
+
+    async function fillQueueDraft(name: string, slug: string) {
+      fireEvent.change(await screen.findByLabelText("Name"), { target: { value: name } });
+      fireEvent.change(screen.getByLabelText("Queue URL"), {
+        target: { value: `https://sqs.eu-west-1.amazonaws.com/123456789012/${slug}` },
+      });
+      fireEvent.change(screen.getByLabelText("Access key ID"), { target: { value: "AKIAIOSFODNN7EXAMPLE" } });
+      await chooseComboboxOption("Secret access key", "AWS Secret Key");
+    }
+
+    renderLiveQueue("/queues");
+    fireEvent.click(await screen.findByRole("button", { name: /New SQS queue/i }));
+    await fillQueueDraft("Late Overview Queue", "late-overview");
+    fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "POST" && c.path === "/sqs-queues")).toHaveLength(1),
+    );
+
+    // 1. Navigate to Overview before delayed 201 arrives -> stay on Overview, no stale toast.
+    fireEvent.click(screen.getByRole("link", { name: "Overview" }));
+    await screen.findByRole("heading", { name: "Overview" });
+    expect(window.location.pathname).toBe("/overview");
+
+    await act(async () => {
+      resolveOverview();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(queues.some((q) => q.id === "late-overview-queue")).toBe(true));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(window.location.pathname).toBe("/overview");
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    expect(screen.queryByText(/SQS queue created/i)).not.toBeInTheDocument();
+
+    // Navigating back to SQS queues discovers the created queue on list read.
+    fireEvent.click(screen.getByRole("button", { name: "Manage" }));
+    fireEvent.click(await screen.findByRole("link", { name: "SQS queues" }));
+    expect(await screen.findByRole("link", { name: "Late Overview Queue" })).toBeInTheDocument();
+
+    // 2. Leave New SQS queue for an existing queue before delayed 201 arrives -> stay on Partner events.
+    fireEvent.click(screen.getByRole("button", { name: /New SQS queue/i }));
+    await fillQueueDraft("Late Switch Queue", "late-switch");
+    fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "POST" && c.path === "/sqs-queues")).toHaveLength(2),
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Partner events" }));
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByRole("heading", { name: "Partner events" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/queues/feed-q");
+
+    const getsBefore2 = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
+    await act(async () => {
+      resolveSwitch();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(queues.some((q) => q.id === "late-switch-queue")).toBe(true));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length).toBeGreaterThan(getsBefore2),
+    );
+    expect(window.location.pathname).toBe("/queues/feed-q");
+    expect(within(inspector).getByRole("heading", { name: "Partner events" })).toBeInTheDocument();
+    expect(screen.queryByText(/SQS queue created/i)).not.toBeInTheDocument();
+
+    // 3. Existing Settings edit: delayed success and delayed failure after switching to Other Queue ignore stale toast and error.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    fireEvent.change(await within(inspector).findByLabelText("Name"), { target: { value: "Partner events Renamed" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/sqs-queues/feed-q")).toHaveLength(1),
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Other Queue" }));
+    expect(await within(inspector).findByRole("heading", { name: "Other Queue" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/queues/other-q");
+
+    const getsBeforeEditOk = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
+    await act(async () => {
+      resolveEditOk();
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(primaryQueue.name).toBe("Partner events Renamed"));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length).toBeGreaterThan(
+        getsBeforeEditOk,
+      ),
+    );
+    expect(window.location.pathname).toBe("/queues/other-q");
+    expect(screen.queryByText(/SQS queue saved/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Partner events Renamed" }));
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
+    fireEvent.change(await within(inspector).findByLabelText("Name"), { target: { value: "Partner events Bad Edit" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/sqs-queues/feed-q")).toHaveLength(2),
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "Other Queue" }));
+    expect(await within(inspector).findByRole("heading", { name: "Other Queue" })).toBeInTheDocument();
+    const getsBeforeEditFail = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
+    await act(async () => {
+      resolveEditFail(reply(422, { error: { code: "invalid", message: "abandoned queue edit error" } }));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length).toBeGreaterThan(
+        getsBeforeEditFail,
+      ),
+    );
+    expect(window.location.pathname).toBe("/queues/other-q");
+    expect(screen.queryByText(/abandoned queue edit error/i)).not.toBeInTheDocument();
+
+    // 4. Delayed failure after replacing New SQS queue with a fresh editor must not leak errors.
+    fireEvent.click(screen.getByRole("button", { name: /New SQS queue/i }));
+    await fillQueueDraft("Late Fail Queue", "late-fail");
+    fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "POST" && c.path === "/sqs-queues")).toHaveLength(3),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Close details" }));
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("button", { name: /New SQS queue/i }));
+    await fillQueueDraft("Ordinary Queue", "ordinary");
+
+    const getsBefore3 = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
+    await act(async () => {
+      resolveFailure(reply(422, { error: { code: "invalid", message: "abandoned queue error" } }));
+      await Promise.resolve();
+    });
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length).toBeGreaterThan(getsBefore3),
+    );
+    expect(screen.queryByText(/abandoned queue error/i)).not.toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Ordinary Queue");
+
+    // 5. Ordinary create still selects the new SQS queue and shows creation notice.
+    fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/queues/ordinary-queue"));
+    expect(await screen.findByText("SQS queue created")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Ordinary Queue" })).toBeInTheDocument();
+  });
 });

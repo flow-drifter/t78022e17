@@ -780,7 +780,14 @@ export function ProxyForm({
   );
   const storeOptions = buildStoreOptions(storesQuery.data, draft.trustStore, "Mozilla roots (default)");
 
-  const stillActive = () => !isActive || isActive();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const stillActive = () => mountedRef.current && (!isActive || isActive());
 
   function clearFieldErrorsForKeys(keysToClear: readonly string[]) {
     if (keysToClear.length === 0) return;

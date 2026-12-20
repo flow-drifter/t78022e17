@@ -418,11 +418,19 @@ function useSignOut(sessionState: SessionState, notify: (message: string) => voi
     () => 0,
   );
   const signOutFailure = isSignOutFailureCurrent(rawSignOutFailure, sessionState) ? rawSignOutFailure : null;
+  if (
+    rawSignOutFailure &&
+    ((sessionState === "ok" && !signOutFailure) ||
+      (sessionState === "signed_out" && rawSignOutFailure.sessionId === null))
+  ) {
+    setRawSignOutFailure(null);
+  }
 
   // If the operator requested explicit logout, got an unconfirmed error, and a subsequent 401
   // confirms the session ended, finish explicit sign-out so drafts and protected cache are cleared.
   useEffect(() => {
-    if (rawSignOutFailure && sessionState === "expired") {
+    if (!rawSignOutFailure) return;
+    if (sessionState === "expired" || (sessionState === "signed_out" && rawSignOutFailure.sessionId !== null)) {
       finishLocalSignOut(qc, setRawSignOutFailure);
     }
   }, [rawSignOutFailure, sessionState, qc]);
@@ -507,13 +515,23 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
   const currentSessionId = activeIdentity?.id ?? null;
 
   const prevSessionIdRef = useRef<string | null>(null);
+  const hadAuthenticatedSessionRef = useRef(false);
   const needsProtectedRefreshRef = useRef(false);
 
   useLayoutEffect(() => {
+    if (sessionState === "ok" && currentSessionId !== null) {
+      hadAuthenticatedSessionRef.current = true;
+    }
+  }, [sessionState, currentSessionId]);
+
+  useLayoutEffect(() => {
     if (sessionState === "signed_out") {
+      const hadSession = hadAuthenticatedSessionRef.current;
+      hadAuthenticatedSessionRef.current = false;
       prevSessionIdRef.current = null;
       needsProtectedRefreshRef.current = true;
       clearProtectedCache(qc);
+      if (hadSession) resetRootLocation();
     }
   }, [sessionState, qc]);
 
