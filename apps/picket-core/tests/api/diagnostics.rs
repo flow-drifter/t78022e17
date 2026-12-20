@@ -554,12 +554,12 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
     assert!(stalled.await.unwrap_err().is_cancelled());
     // Retry until the server observes the dropped TCP stream and releases both the export slot
     // and the pending diagnostic request slot.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut retry = common::wait::Retry::new(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(25),
+        std::time::Duration::from_millis(100),
+    );
     let next_export = loop {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "stalled export slot must release after client cancel"
-        );
         let ui = common::bundles::ui(
             &c,
             reqwest::Method::GET,
@@ -584,7 +584,10 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
             res = &mut probe => {
                 let (st, body) = res.unwrap();
                 assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                assert!(
+                    retry.again().await,
+                    "stalled export slot must release after client cancel"
+                );
             }
         }
     };
