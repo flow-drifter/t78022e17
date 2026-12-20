@@ -83,6 +83,13 @@ import {
 } from "./intent-conflict";
 import { useLiveSession } from "./provider";
 import { applySource, ProviderSource, type SourceDraft } from "./provider-source";
+import {
+  buildProviderTrigger,
+  isTriggerDraftDirty,
+  ProviderTriggerEditor,
+  validateTriggerDraft,
+  type TriggerDraft,
+} from "./provider-trigger";
 import { EntityConflictBanner } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
@@ -460,18 +467,6 @@ function InstallPresetPanel() {
   );
 }
 
-type ProviderTriggerKind = "dynamic" | "cron" | "sqs";
-
-function buildProviderTrigger(
-  kind: ProviderTriggerKind,
-  cronExpr: string,
-  sqsQueue: string,
-): FeedProviderDef["trigger"] {
-  if (kind === "cron") return { kind: "cron", cron: cronExpr.trim() };
-  if (kind === "sqs") return { kind: "sqs", queue: sqsQueue };
-  return { kind: "dynamic" };
-}
-
 function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const modulesQuery = useDownloadModules();
@@ -482,9 +477,8 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const [name, setName] = useState("");
   const [moduleId, setModuleId] = useState("http");
   const [source, setSource] = useState<SourceDraft>({});
-  const [triggerKind, setTriggerKind] = useState<ProviderTriggerKind>("dynamic");
-  const [cronExpr, setCronExpr] = useState("0 * * * *");
-  const [sqsQueue, setSqsQueue] = useState("");
+  const [triggerDraft, setTriggerDraft] = useState<TriggerDraft>({});
+  const [triggerErrors, setTriggerErrors] = useState<Record<string, string>>({});
 
   const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
@@ -492,7 +486,12 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   async function handleCreate() {
     const trimmedName = name.trim();
     if (!trimmedName) throw new Error("Enter a provider name.");
-    const trigger = buildProviderTrigger(triggerKind, cronExpr, sqsQueue);
+    const errs = validateTriggerDraft(undefined, triggerDraft);
+    if (Object.keys(errs).length > 0) {
+      setTriggerErrors(errs);
+      throw new Error(Object.values(errs)[0] ?? "Fix the highlighted schedule settings.");
+    }
+    const trigger = buildProviderTrigger(undefined, triggerDraft);
 
     try {
       await saveProvider.mutateAsync({
@@ -501,7 +500,11 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
       notify(`Created provider ${trimmedName}`);
       go("providers", generatedId);
     } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
+      const feedback = mapWriteError(e);
+      if (Object.keys(feedback.fields).length > 0) {
+        setTriggerErrors(feedback.fields);
+      }
+      throw new Error(feedback.message, { cause: e });
     }
   }
 
@@ -517,9 +520,8 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         setName("");
         setModuleId("http");
         setSource({});
-        setTriggerKind("dynamic");
-        setCronExpr("0 * * * *");
-        setSqsQueue("");
+        setTriggerDraft({});
+        setTriggerErrors({});
       }}
       apply={handleCreate}
     >
@@ -550,37 +552,17 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         />
       </div>
       <ProviderSource provider={{ module: moduleId }} draft={source} onChange={setSource} />
-      <div className="field">
-        <span>Check schedule</span>
-        <Choice
-          label="Check schedule"
-          value={triggerKind}
-          options={[
-            { value: "dynamic", label: CHECK_TRIGGER.dynamic?.label ?? "Learned" },
-            { value: "cron", label: CHECK_TRIGGER.cron?.label ?? "On a schedule" },
-            { value: "sqs", label: CHECK_TRIGGER.sqs?.label ?? "SQS queue" },
-          ]}
-          onChange={(v) => setTriggerKind(v as ProviderTriggerKind)}
-        />
-      </div>
-      {triggerKind === "cron" && (
-        <label className="field">
-          <span>Cron expression</span>
-          <input value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="0 * * * *" />
-        </label>
-      )}
-      {triggerKind === "sqs" && (
-        <div className="field">
-          <span>SQS queue</span>
-          <Choice
-            label="SQS queue"
-            value={sqsQueue}
-            inherited="Select a queue"
-            options={queues.map((q) => ({ value: q.id, label: escapeControl(q.name || q.id) }))}
-            onChange={setSqsQueue}
-          />
-        </div>
-      )}
+      <ProviderTriggerEditor
+        saved={undefined}
+        draft={triggerDraft}
+        queues={queues}
+        onChange={(next) => {
+          setTriggerDraft(next);
+          setTriggerErrors({});
+        }}
+        fieldErrors={triggerErrors}
+        showKindSwitchNotice={false}
+      />
     </PanelAction>
   );
 }
@@ -1556,9 +1538,7 @@ interface ProviderSettingsDraft {
   source?: SourceDraft;
   name?: string;
   enabled?: boolean;
-  triggerKind?: ProviderTriggerKind;
-  cronExpr?: string;
-  sqsQueue?: string;
+  trigger?: TriggerDraft;
 }
 
 function asProviderDef(value: unknown, fallback: FeedProviderDef): FeedProviderDef {
@@ -1568,21 +1548,15 @@ function asProviderDef(value: unknown, fallback: FeedProviderDef): FeedProviderD
   return fallback;
 }
 
-function isProviderDraftDirty(provider: FeedProviderDef, draft: ProviderSettingsDraft): boolean {
-  const savedKind = provider.trigger?.kind ?? "dynamic";
-  const savedCron = provider.trigger?.kind === "cron" ? provider.trigger.cron : "0 * * * *";
-  const savedQueue = provider.trigger?.kind === "sqs" ? provider.trigger.queue : "";
-  const triggerKind = draft.triggerKind ?? savedKind;
-  const cronExpr = draft.cronExpr ?? savedCron;
-  const sqsQueue = draft.sqsQueue ?? savedQueue;
-  const triggerDirty =
-    triggerKind !== savedKind ||
-    (triggerKind === "cron" && cronExpr.trim() !== savedCron.trim()) ||
-    (triggerKind === "sqs" && sqsQueue !== savedQueue);
+function isProviderDraftDirty(
+  provider: FeedProviderDef,
+  draft: ProviderSettingsDraft,
+  triggerInherited = false,
+): boolean {
   return (
     (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
     (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
-    triggerDirty ||
+    isTriggerDraftDirty(provider.trigger, draft.trigger, triggerInherited) ||
     Object.keys(draft.source ?? {}).length > 0
   );
 }
@@ -1613,29 +1587,33 @@ function ProviderSettingsForm({
   } | null>(null);
   const [draft, setDraft] = useState<ProviderSettingsDraft>({});
   const [saveError, setSaveError] = useState("");
+  const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState<IntentConflict<FeedProviderDef> | null>(null);
 
   const activeProvider = editSnapshot?.effective ?? liveEffective;
-  const savedKind = activeProvider.trigger?.kind ?? "dynamic";
-  const savedCron = activeProvider.trigger?.kind === "cron" ? activeProvider.trigger.cron : "0 * * * *";
-  const savedQueue = activeProvider.trigger?.kind === "sqs" ? activeProvider.trigger.queue : "";
+  const activeStored = editSnapshot?.base.stored ?? liveStored;
+  const triggerInherited = Boolean(activeProvider.preset && activeStored.trigger === undefined);
+  const canResetTriggerToPreset = Boolean(activeProvider.preset && !triggerInherited);
 
   const name = draft.name ?? activeProvider.name ?? "";
   const enabled = draft.enabled ?? activeProvider.enabled !== false;
-  const triggerKind = draft.triggerKind ?? savedKind;
-  const cronExpr = draft.cronExpr ?? savedCron;
-  const sqsQueue = draft.sqsQueue ?? savedQueue;
 
-  const triggerDirty =
-    triggerKind !== savedKind ||
-    (triggerKind === "cron" && cronExpr.trim() !== savedCron.trim()) ||
-    (triggerKind === "sqs" && sqsQueue !== savedQueue);
-  const dirty = isProviderDraftDirty(activeProvider, draft);
+  const triggerDirty = isTriggerDraftDirty(activeProvider.trigger, draft.trigger, triggerInherited);
+  const dirty = isProviderDraftDirty(activeProvider, draft, triggerInherited);
+  const clientTriggerErrors = useMemo(
+    () => (triggerDirty ? validateTriggerDraft(activeProvider.trigger, draft.trigger) : {}),
+    [triggerDirty, activeProvider.trigger, draft.trigger],
+  );
+  const triggerFieldErrors = useMemo(
+    () => ({ ...serverErrors, ...clientTriggerErrors }),
+    [serverErrors, clientTriggerErrors],
+  );
 
   function updateDraft(updater: (prev: ProviderSettingsDraft) => ProviderSettingsDraft) {
     setSaveError("");
+    setServerErrors({});
     const next = updater(draft);
-    if (!isProviderDraftDirty(activeProvider, next)) {
+    if (!isProviderDraftDirty(activeProvider, next, triggerInherited)) {
       setDraft({});
       setEditSnapshot(null);
       setConflict(null);
@@ -1655,6 +1633,7 @@ function ProviderSettingsForm({
     setEditSnapshot(null);
     setConflict(null);
     setSaveError("");
+    setServerErrors({});
   }
 
   function handleReload() {
@@ -1665,17 +1644,30 @@ function ProviderSettingsForm({
 
   async function handleSave(reviewed: IntentConflict<FeedProviderDef> | null) {
     setSaveError("");
+    setServerErrors({});
+    if (triggerDirty) {
+      const errs = validateTriggerDraft(activeProvider.trigger, draft.trigger);
+      if (Object.keys(errs).length > 0) {
+        setServerErrors(errs);
+        setSaveError(Object.values(errs)[0] ?? "Fix the highlighted schedule settings.");
+        return;
+      }
+    }
     const base = editSnapshot?.base ?? { stored: liveStored, revision: resolved.revision ?? null };
     let mine: FeedProviderDef;
     try {
       mine = applySource(base.stored, draft.source ?? {});
       if (draft.name !== undefined) mine.name = draft.name.trim();
       if (draft.enabled !== undefined) mine.enabled = draft.enabled;
-      if (triggerDirty) {
-        mine.trigger = buildProviderTrigger(triggerKind, cronExpr, sqsQueue);
+      if (draft.trigger?.resetToDefault) {
+        delete mine.trigger;
+      } else if (triggerDirty) {
+        mine.trigger = buildProviderTrigger(activeProvider.trigger, draft.trigger);
       }
     } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
+      const feedback = mapWriteError(e);
+      setSaveError(feedback.message);
+      return;
     }
     try {
       await saveProvider.mutateAsync({
@@ -1707,7 +1699,11 @@ function ProviderSettingsForm({
         }));
         return;
       }
-      throw new Error(mapWriteError(e).message, { cause: e });
+      const feedback = mapWriteError(e);
+      if (Object.keys(feedback.fields).length > 0) {
+        setServerErrors(feedback.fields);
+      }
+      setSaveError(feedback.message);
     }
   }
 
@@ -1739,40 +1735,14 @@ function ProviderSettingsForm({
         draft={draft.source ?? {}}
         onChange={(source) => updateDraft((d) => ({ ...d, source }))}
       />
-      <div className="field">
-        <span>Check schedule</span>
-        <Choice
-          label="Check schedule"
-          value={triggerKind}
-          options={[
-            { value: "dynamic", label: CHECK_TRIGGER.dynamic?.label ?? "Learned" },
-            { value: "cron", label: CHECK_TRIGGER.cron?.label ?? "On a schedule" },
-            { value: "sqs", label: CHECK_TRIGGER.sqs?.label ?? "SQS queue" },
-          ]}
-          onChange={(v) => updateDraft((d) => ({ ...d, triggerKind: v as "dynamic" | "cron" | "sqs" }))}
-        />
-      </div>
-      {triggerKind === "cron" && (
-        <label className="field">
-          <span>Cron expression</span>
-          <input value={cronExpr} onChange={(e) => updateDraft((d) => ({ ...d, cronExpr: e.target.value }))} />
-        </label>
-      )}
-      {triggerKind === "sqs" && (
-        <div className="field">
-          <span>SQS queue</span>
-          <Choice
-            label="SQS queue"
-            value={sqsQueue}
-            inherited="Select a queue"
-            options={(queuesQuery.data ?? []).map((q) => ({
-              value: q.id,
-              label: escapeControl(q.name || q.id),
-            }))}
-            onChange={(v) => updateDraft((d) => ({ ...d, sqsQueue: v }))}
-          />
-        </div>
-      )}
+      <ProviderTriggerEditor
+        saved={activeProvider.trigger}
+        draft={draft.trigger ?? {}}
+        queues={queuesQuery.data ?? []}
+        onChange={(trigger) => updateDraft((d) => ({ ...d, trigger }))}
+        fieldErrors={triggerFieldErrors}
+        canResetToPreset={canResetTriggerToPreset}
+      />
     </InlineEdit>
   );
 }

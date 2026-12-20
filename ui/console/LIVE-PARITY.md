@@ -120,8 +120,20 @@ their replacement, API-only role or missing interaction has been verified.
 - Provider file listing, probing and batch application replace individual file
   additions. Verify review-only discoveries, skipped files and update details
   against #1066 and #1070. Per-feed summaries and aggregate metrics serve
-  different screens. Schedule backtesting and public suffix drill-downs still
-  need an explicit disposition.
+  different screens. Public suffix drill-downs still need an explicit
+  disposition.
+- Scheduling backtests (`backtestFeedProvider`), provider activity bucket
+  charts (`getFeedProviderActivity`), standalone learned-schedule views
+  (`getFeedSchedule`) and per-feed check lists (`listFeedChecks`) are
+  **API-only (UI retired)** alongside the legacy provider Activity and Advanced
+  tabs (`ui/console/TEST-INVENTORY.md` retires `backtest-fields.test.tsx` and
+  `backtest-runs.test.tsx`; OpenAPI query bounds stay covered by
+  `ui/src/api/limits.test.ts`). The redesigned console keeps provider-level
+  check history (`listFeedProviderChecks`) distinct on Provider Overview,
+  shows saved feed runs (`listFeedRuns`) and daily summaries (`getFeedSummaries`)
+  on Feeds, and surfaces trigger options, UTC run previews, saved check
+  outcomes and next check times without restoring the legacy Advanced planning
+  tab (#1278).
 - Profile routing, zone writes, temporary grants and profile name checks are
   known gaps (#1057–#1059). For each remaining draft resolver, compare defaults
   and rejected edits against Core before treating the resolver as API-only.
