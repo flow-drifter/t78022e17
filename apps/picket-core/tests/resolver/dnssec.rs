@@ -582,6 +582,19 @@ async fn items_wait_while_no_edge_is_reachable() {
             .await
     };
     assert_eq!(open().await, 1, "candidates wait and none is validated");
+    // The hint names the edge policies that block core's DoT/DoH and the setup guide.
+    let hint = s
+        .sql::<String>(
+            "SELECT details_json ->> 'hint' FROM alerts WHERE kind = 'dnssec_unavailable' AND state = 'open'",
+        )
+        .await;
+    for needle in [
+        "PicketEdge:DNS-Ext:*",
+        "PicketEdge:DNS-App:*",
+        "docs/unifi-controller.md",
+    ] {
+        assert!(hint.contains(needle), "{needle} missing from {hint}");
+    }
     // An edge comes back: the backlog drains.
     s.world
         .unreachable

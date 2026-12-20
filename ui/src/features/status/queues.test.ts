@@ -117,6 +117,13 @@ describe("summarizeBackgroundQueues", () => {
     const lookupRow = summary.rows.find((r) => r.id === "lookup")!;
     expect(lookupRow.needsIntervention).toBe(true);
     expect(lookupRow.interventionReasons).toEqual(["4 dropped after retries"]);
+    expect(lookupRow.statusHelp).toBeNull();
+
+    // The DNSSEC wait names the edge policies that block Core's DoT/DoH and the setup guide.
+    const dnssecHelp = summary.rows.find((r) => r.id === "dnssec")!.statusHelp;
+    expect(dnssecHelp).toContain("PicketEdge:DNS-Ext:*");
+    expect(dnssecHelp).toContain("PicketEdge:DNS-App:*");
+    expect(dnssecHelp).toContain("docs/unifi-controller.md");
     // Individual retry counts / next_retry and internal job timings are intentionally absent.
     expect("retries" in lookupRow).toBe(false);
     expect("next_retry" in lookupRow).toBe(false);
