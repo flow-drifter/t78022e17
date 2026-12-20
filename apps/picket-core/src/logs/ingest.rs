@@ -1721,7 +1721,14 @@ fn store_one(
                     tx.execute(
                         "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, expires_at, ended_at, updated_at)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?8)
-                         ON CONFLICT(edge_id, allow_id) DO UPDATE SET ended_at = coalesce(temp_allows.ended_at, excluded.ended_at),
+                         ON CONFLICT(edge_id, allow_id) DO UPDATE SET
+                            client = coalesce(temp_allows.client, excluded.client),
+                            device = coalesce(temp_allows.device, excluded.device),
+                            kind = coalesce(temp_allows.kind, excluded.kind),
+                            target = coalesce(temp_allows.target, excluded.target),
+                            profile = coalesce(temp_allows.profile, excluded.profile),
+                            expires_at = coalesce(temp_allows.expires_at, excluded.expires_at),
+                            ended_at = coalesce(temp_allows.ended_at, excluded.ended_at),
                             updated_at = excluded.updated_at",
                         params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts, a.profile],
                     )?;

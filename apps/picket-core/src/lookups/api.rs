@@ -949,8 +949,9 @@ pub fn allow_state(
 }
 
 /// SQL template: a `temp_allows` row whose [`allow_state`] is `active` at `?now`, which the
-/// caller replaces with its own parameter.
-pub const ACTIVE_ALLOW_SQL: &str = "(ended_at IS NULL AND revoke_acked_at IS NULL
+/// caller replaces with its own parameter. Excludes revoke-only placeholder rows with no issued
+/// access (`created_at IS NULL`).
+pub const ACTIVE_ALLOW_SQL: &str = "(created_at IS NOT NULL AND ended_at IS NULL AND revoke_acked_at IS NULL
      AND (expires_at IS NULL OR expires_at >= ?now OR revoke_requested_at IS NOT NULL))";
 
 /// SQL template: a `temp_allows` row in force at some time since `?from` (the per-device and
@@ -1014,17 +1015,19 @@ async fn temp_allows(
     let now = s.clock.now_ts();
     let rows: Vec<TempAllowView> =
         s.db.read(move |c| {
-            // Newest first, keyed by (created_at, edge, allow id) for the cursor. The state filter
-            // is in the query, so every page is full while matching rows remain (api.md §7
-            // paging): active is `ACTIVE_ALLOW_SQL`, the state `allow_state` gives.
+            // Newest first, keyed by (created_at/ended_at, edge, allow id) for the cursor. The
+            // state filter is in the query, so every page is full while matching rows remain:
+            // active is `ACTIVE_ALLOW_SQL`, and revoke-only placeholder rows with no issued access
+            // and no logged end stay out of all states.
             let mut st = c.prepare(&format!(
                 "SELECT edge_id, allow_id, client, device, kind, target, created_at, expires_at, ended_at,
                         revoke_requested_at, revoke_acked_at, profile,
-                        coalesce(created_at, '') || char(31) || edge_id || char(31) || allow_id AS k
+                        coalesce(created_at, ended_at, '') || char(31) || edge_id || char(31) || allow_id AS k
                  FROM temp_allows
                  WHERE (?1 IS NULL OR k < ?1) AND (?2 IS NULL OR edge_id = ?2)
+                   AND (created_at IS NOT NULL OR ended_at IS NOT NULL)
                    AND (?5 = 'all' OR (?5 = 'active') = {})
-                   AND (?6 IS NULL OR {}) AND (?7 IS NULL OR created_at < ?7)
+                   AND (?6 IS NULL OR {}) AND (?7 IS NULL OR coalesce(created_at, ended_at) < ?7)
                    AND (?8 IS NULL OR device = ?8)
                  ORDER BY k DESC LIMIT ?3",
                 ACTIVE_ALLOW_SQL.replace("?now", "?4"),

@@ -1163,7 +1163,10 @@ impl Coalesced {
                 AllowChange::Expired(n) => e.expired = e.expired.saturating_add(n),
                 AllowChange::RevokeRequested => e.revoke_requested = e.revoke_requested.saturating_add(1),
                 AllowChange::RevokeAcked(n) => e.revoke_acked = e.revoke_acked.saturating_add(n),
-                AllowChange::Granted => e.grants = e.grants.saturating_add(1),
+                AllowChange::Granted => {
+                    e.grants = e.grants.saturating_add(1);
+                    self.allows_ingested.notify_one();
+                }
             }
         }
         self.wake.notify_one();
@@ -1302,11 +1305,11 @@ pub fn forward_coalesced(state: &SharedState) {
 /// The longest the expiry watch sleeps before looking again (new allows arrive with the logs).
 const EXPIRY_LOOK: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Notes a `temp_allow` change when an allow's reported expiry passes (core marks it `expired`
-/// as of then, `lookups::api::allow_state`; no record arrives for it): it sleeps until the next
-/// expiry among active allows, at most [`EXPIRY_LOOK`], or until allow records arrive, then
-/// counts the allows whose expiry passed since its previous look, per edge. Only a UI refresh hint, so the wall clock's
-/// synchronisation doesn't gate it (README §2 Clocks covers decisions).
+/// Notes a `temp_allow` change when an active allow's or pending/unlogged grant's expiry passes
+/// (core derives `expired` from time with no record arriving): sleeps on the shared clock until
+/// the next expiry across `temp_allows` and `edge_grants`, at most [`EXPIRY_LOOK`], or until
+/// allow/grant changes arrive, then counts how many expiries passed since its previous look per
+/// edge. Only a UI refresh hint, so wall-clock synchronisation doesn't gate it.
 fn watch_allow_expiry(state: &SharedState) {
     let weak = std::sync::Arc::downgrade(state);
     let shutdown = state.shutdown.clone();
@@ -1315,16 +1318,28 @@ fn watch_allow_expiry(state: &SharedState) {
         let mut since = clock.now_ts();
         loop {
             let Some(state) = weak.upgrade() else { return };
-            let now = clock.now_ts();
+            let (now_wall, now_mono) = clock.sample();
+            let now = crate::util::ts(&now_wall);
             let from = since.clone();
             let to = now.clone();
             let r = state
                 .db
                 .read(move |c| {
                     let mut st = c.prepare(
-                        "SELECT edge_id, count(*) FROM temp_allows
-                         WHERE expires_at > ?1 AND expires_at <= ?2 AND ended_at IS NULL
-                           AND revoke_requested_at IS NULL
+                        "SELECT edge_id, count(*) FROM (
+                             SELECT edge_id
+                             FROM temp_allows
+                             WHERE created_at IS NOT NULL AND ended_at IS NULL AND revoke_requested_at IS NULL
+                               AND expires_at > ?1 AND expires_at <= ?2
+                             UNION ALL
+                             SELECT g.edge_id
+                             FROM edge_grants g
+                             LEFT JOIN temp_allows t ON t.edge_id = g.edge_id AND t.allow_id = g.grant_id
+                             WHERE g.state IN ('requested', 'made') AND g.revoked_at IS NULL
+                               AND (t.allow_id IS NULL
+                                    OR (t.expires_at IS NULL AND t.ended_at IS NULL AND t.revoke_requested_at IS NULL))
+                               AND g.expires_at > ?1 AND g.expires_at <= ?2
+                         )
                          GROUP BY edge_id LIMIT 1000",
                     )?;
                     let passed = st
@@ -1333,8 +1348,20 @@ fn watch_allow_expiry(state: &SharedState) {
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     let next: Option<String> = c.query_row(
-                        "SELECT min(expires_at) FROM temp_allows
-                         WHERE expires_at > ?1 AND ended_at IS NULL AND revoke_requested_at IS NULL",
+                        "SELECT min(expires_at) FROM (
+                             SELECT min(expires_at) AS expires_at
+                             FROM temp_allows
+                             WHERE created_at IS NOT NULL AND ended_at IS NULL AND revoke_requested_at IS NULL
+                               AND expires_at > ?1
+                             UNION ALL
+                             SELECT min(g.expires_at) AS expires_at
+                             FROM edge_grants g
+                             LEFT JOIN temp_allows t ON t.edge_id = g.edge_id AND t.allow_id = g.grant_id
+                             WHERE g.state IN ('requested', 'made') AND g.revoked_at IS NULL
+                               AND (t.allow_id IS NULL
+                                    OR (t.expires_at IS NULL AND t.ended_at IS NULL AND t.revoke_requested_at IS NULL))
+                               AND g.expires_at > ?1
+                         )",
                         [&to],
                         |r| r.get(0),
                     )?;
@@ -1352,7 +1379,7 @@ fn watch_allow_expiry(state: &SharedState) {
                     }
                     since = now;
                     if let Some(at) = next.and_then(|t| crate::util::parse_ts(&t)) {
-                        let dt = std::time::Duration::try_from(at - clock.now()).unwrap_or_default();
+                        let dt = std::time::Duration::try_from(at - now_wall).unwrap_or_default();
                         // Just past the expiry, so the next look counts it.
                         wait = wait.min(dt + std::time::Duration::from_millis(50));
                     }
@@ -1361,9 +1388,10 @@ fn watch_allow_expiry(state: &SharedState) {
             }
             let slot = state.events.coalesced().clone();
             drop(state);
+            let deadline = now_mono + wait;
             tokio::select! {
                 _ = shutdown.cancelled() => return,
-                _ = tokio::time::sleep(wait) => {}
+                _ = clock.sleep_until(deadline) => {}
                 _ = slot.allows_ingested.notified() => {}
             }
         }
