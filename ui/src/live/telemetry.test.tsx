@@ -701,6 +701,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     await screen.findByRole("heading", { name: "Client Devices" });
     fireEvent.click(await screen.findByRole("link", { name: /Kitchen phone/i }));
     expect(await screen.findByText("Device details")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Activity" }));
     expect(await screen.findByText("school.example")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "Profiles" }));
@@ -861,6 +862,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     await screen.findByRole("heading", { name: "Client Devices" });
     expect(await screen.findByText(/2\+ active/)).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("link", { name: /aa:bb:cc:dd:ee:77/i }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Activity" }));
     expect(await screen.findByText(/Controller ID or source address is not available/i)).toBeInTheDocument();
     // Must NEVER display Overview's cached global top domain!
     expect(screen.queryByText("global-secret.example")).not.toBeInTheDocument();
@@ -868,6 +870,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // Load page 2 of devices -> open observed MAC+IP device -> filters by source_addr!
     fireEvent.click(screen.getByRole("button", { name: "Load more devices" }));
     fireEvent.click(await screen.findByRole("link", { name: /aa:bb:cc:dd:ee:99/i }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Activity" }));
     expect(await screen.findByText("device-only.example")).toBeInTheDocument();
     expect(totalsCalls.some((c) => c.query.get("source_addr") === "10.0.0.99")).toBe(true);
   });

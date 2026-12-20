@@ -1729,7 +1729,7 @@ function useResolvedClient(
   const clientsQuery = useUnifiClients(edgeScope);
   const unifiDevicesQuery = useUnifiDevices(edgeScope);
   const seenQuery = useSeenDevicesPages(
-    { ...rangeParams, per_edge: true, ...edgeParam },
+    { ...rangeParams, per_edge: true },
     { limit: 1000, keepPrevious },
   );
 
@@ -2232,6 +2232,7 @@ export function LiveClientInspector({
               label: "Activity",
               content: (
                 <ClientActivityTab
+                  key={clientKey}
                   row={row}
                   range={range}
                   onRangeChange={onRangeChange}
