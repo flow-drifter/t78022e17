@@ -2,10 +2,11 @@ import { useState, type ReactNode } from "react";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
-import type { Alert, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
+import type { Alert, Outcome, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { icons } from "../../console/icons";
 import { AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
+import { useShellOverlay } from "../../console/overlay-context";
 import type { Go, Page } from "../../console/routes";
 import { mapWriteError } from "./write-feedback";
 
@@ -92,10 +93,24 @@ function RefList({
           const page = KIND_PAGE[item.kind];
           const Icon = icons[page];
           const label = escapeControl(item.name || item.id);
+          const key = `${item.kind}:${item.id}:${item.field}:${item.role}`;
+          if (!item.exists) {
+            return (
+              <div
+                key={key}
+                className="row"
+                style={{ gap: 9, padding: "5px 0", minHeight: 34, fontSize: "12.5px" }}
+              >
+                <Icon size={16} aria-hidden />
+                <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{label}</span>
+                <small style={{ flex: "none", textAlign: "right" }}>{refRowMeta(item)}</small>
+              </div>
+            );
+          }
           const targetId = item.kind === "settings" ? undefined : item.id;
           return (
             <LinkRow
-              key={`${item.kind}:${item.id}:${item.field}:${item.role}`}
+              key={key}
               go={go}
               page={page}
               id={targetId}
@@ -235,6 +250,55 @@ export function EntityConflictBanner({
   );
 }
 
+export function outcomeWarningMessages(outcome: Outcome | undefined): string[] {
+  if (!outcome || !Array.isArray(outcome.warnings)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const issue of outcome.warnings) {
+    const msg = typeof issue.message === "string" ? issue.message.trim() : "";
+    if (msg && !seen.has(msg)) {
+      seen.add(msg);
+      out.push(msg);
+    }
+  }
+  return out;
+}
+
+export function formatSavedNotice(base: string, warnings: readonly string[]): string {
+  if (warnings.length === 0) return base;
+  const label = warnings.length === 1 ? "warning" : `${warnings.length} warnings`;
+  return `${base} (with ${label}: ${warnings.join("; ")})`;
+}
+
+export function SavedWarningsNote({
+  warnings,
+  onDismiss,
+  title,
+}: Readonly<{
+  warnings: readonly string[];
+  onDismiss: () => void;
+  title?: string;
+}>) {
+  if (warnings.length === 0) return null;
+  return (
+    <output style={{ display: "block" }}>
+      <Note
+        severity="warning"
+        title={title ?? (warnings.length === 1 ? "Saved with a warning" : "Saved with warnings")}
+        action={
+          <button type="button" className="text-link" onClick={onDismiss}>
+            Dismiss
+          </button>
+        }
+      >
+        {warnings.map((w) => (
+          <p key={w}>{escapeControl(w)}</p>
+        ))}
+      </Note>
+    </output>
+  );
+}
+
 export function InspectorErrorState({
   title,
   error,
@@ -287,12 +351,51 @@ export function buildStoreOptions(
   ];
 }
 
+function unresolvedDeleteReason(
+  references: References | undefined,
+  referencesPending?: boolean,
+  referencesError?: boolean,
+): string | undefined {
+  if (referencesPending) return "Checking references…";
+  if (referencesError) return "Could not check references. Retry loading references before deleting.";
+  if (references === undefined) return "Checking references…";
+  return references.used_by.length > 0 ? summarizeUsers(references.used_by) : undefined;
+}
+
+function UnavailableDeleteAction({
+  noun,
+  reason,
+  showRetry,
+  onRetry,
+}: Readonly<{
+  noun: string;
+  reason: string;
+  showRetry: boolean;
+  onRetry?: () => void;
+}>) {
+  const unavailable = (
+    <UnavailableAction reason={reason}>
+      <Trash2 size={14} /> Delete {noun}
+    </UnavailableAction>
+  );
+  if (!showRetry || !onRetry) return unavailable;
+  return (
+    <div className="live-conflict-actions">
+      {unavailable}
+      <button type="button" className="action secondary" onClick={onRetry}>
+        Retry
+      </button>
+    </div>
+  );
+}
+
 export function LiveDeleteSection({
   noun,
   name,
   references,
   referencesPending,
   referencesError,
+  onRetryReferences,
   disabledReason,
   onDelete,
 }: Readonly<{
@@ -301,20 +404,16 @@ export function LiveDeleteSection({
   references: References | undefined;
   referencesPending?: boolean;
   referencesError?: boolean;
+  onRetryReferences?: () => void;
   disabledReason?: string;
   onDelete: () => Promise<void>;
 }>) {
+  const active = useShellOverlay();
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const usedBy = references?.used_by ?? [];
-  let unresolvedReason: string | undefined;
-  if (referencesError) {
-    unresolvedReason = "Could not check references. Retry loading references before deleting.";
-  } else if (references === undefined && referencesPending !== false) {
-    unresolvedReason = "Checking references…";
-  }
-  const blockReason = disabledReason ?? unresolvedReason ?? (usedBy.length > 0 ? summarizeUsers(usedBy) : undefined);
+  if (!active && confirming) setConfirming(false);
+  const blockReason = disabledReason ?? unresolvedDeleteReason(references, referencesPending, referencesError);
 
   async function confirmDelete() {
     setError("");
@@ -324,40 +423,38 @@ export function LiveDeleteSection({
     } catch (e) {
       setError(mapWriteError(e).message);
       setConfirming(false);
+      onRetryReferences?.();
     } finally {
       setPending(false);
     }
   }
 
-  function renderDeleteControl() {
-    if (blockReason) {
-      return (
-        <UnavailableAction reason={blockReason}>
-          <Trash2 size={14} /> Delete {noun}
-        </UnavailableAction>
-      );
-    }
-    if (confirming) {
-      return (
-        <Note severity="warning" title={`Delete ${noun} "${escapeControl(name)}"?`}>
-          <p>This permanently removes the {noun} from Picket Core.</p>
-          <div className="live-conflict-actions">
-            <button type="button" className="action secondary" disabled={pending} onClick={() => setConfirming(false)}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="action danger"
-              disabled={pending}
-              onClick={() => void confirmDelete()}
-            >
-              {pending ? "Deleting…" : "Confirm delete"}
-            </button>
-          </div>
-        </Note>
-      );
-    }
-    return (
+  let control: ReactNode;
+  if (blockReason) {
+    control = (
+      <UnavailableDeleteAction
+        noun={noun}
+        reason={blockReason}
+        showRetry={Boolean(referencesError && !referencesPending)}
+        onRetry={onRetryReferences}
+      />
+    );
+  } else if (confirming) {
+    control = (
+      <Note severity="warning" title={`Delete ${noun} "${escapeControl(name)}"?`}>
+        <p>This permanently removes the {noun} from Picket Core.</p>
+        <div className="live-conflict-actions">
+          <button type="button" className="action secondary" disabled={pending} onClick={() => setConfirming(false)}>
+            Cancel
+          </button>
+          <button type="button" className="action danger" disabled={pending} onClick={() => void confirmDelete()}>
+            {pending ? "Deleting…" : "Confirm delete"}
+          </button>
+        </div>
+      </Note>
+    );
+  } else {
+    control = (
       <button type="button" className="action secondary" onClick={() => setConfirming(true)}>
         <Trash2 size={14} /> Delete {noun}
       </button>
@@ -373,7 +470,7 @@ export function LiveDeleteSection({
           </Note>
         </div>
       )}
-      {renderDeleteControl()}
+      {control}
     </Section>
   );
 }

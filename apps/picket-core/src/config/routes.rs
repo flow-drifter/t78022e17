@@ -174,7 +174,7 @@ impl ProxyDialer {
     ) -> (picket_api::session::ProxyProbeState, Option<String>) {
         use picket_api::session::ProxyProbeState;
         let Some(p) = self.refs.load().proxies.get(id).cloned() else {
-            return (ProxyProbeState::Unreachable, Some("proxy does not exist".into()));
+            return (ProxyProbeState::Unavailable, Some("proxy does not exist".into()));
         };
         if !p.def.reachable_from.core {
             return (
@@ -196,7 +196,7 @@ impl ProxyDialer {
             Ok(route) => route,
             Err(e) => {
                 return (
-                    ProxyProbeState::Unreachable,
+                    ProxyProbeState::Unavailable,
                     Some(crate::util::sanitize_for_message(&e, 300)),
                 );
             }

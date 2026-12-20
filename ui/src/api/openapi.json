@@ -17404,14 +17404,23 @@
       },
       "ProxyProbeState": {
         "description": "Outcome of an edge or core proxy reachability probe.",
-        "enum": [
-          "reachable",
-          "unreachable",
-          "skipped",
-          "disabled",
-          "offline"
-        ],
-        "type": "string"
+        "oneOf": [
+          {
+            "enum": [
+              "reachable",
+              "unreachable",
+              "skipped",
+              "disabled",
+              "offline"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "unavailable",
+            "description": "The probe could not be executed or completed (busy queue, timeout waiting for a reply,\nmissing credentials/route build error), distinct from a failed connection to the proxy.",
+            "type": "string"
+          }
+        ]
       },
       "ProxyProtocol": {
         "description": "Protocol spoken to the proxy. Existing objects use SOCKS5.",
@@ -24175,6 +24184,11 @@
           "strategy": {
             "$ref": "#/components/schemas/GroupStrategy",
             "default": "fastest"
+          },
+          "system": {
+            "default": false,
+            "description": "True for Core's built-in system groups (read-only; cannot be deleted).",
+            "type": "boolean"
           },
           "upstreams": {
             "default": [],

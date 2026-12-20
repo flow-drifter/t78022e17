@@ -383,6 +383,14 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     const api = mockApi([
       listRoute("/lookup-providers", createdProviders),
       { method: "GET", path: "/lookup-modules", body: [] },
+      {
+        method: "POST",
+        path: "/lookup-modules/http_json/resolve",
+        body: (c: Call) => {
+          const b = (c.body as Record<string, unknown> | undefined) ?? {};
+          return { stored: b, inherited: {}, effective: b, provenance: {}, layers: [] };
+        },
+      },
       { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
       listRoute("/proxies", proxies),
@@ -427,6 +435,12 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await chooseOption("Module", "HTTP JSON API (http_json)", parentDialog);
     fireEvent.change(within(parentDialog).getByLabelText("URL template"), {
       target: { value: "https://api.example.net/v1/{domain}" },
+    });
+    fireEvent.change(within(parentDialog).getByLabelText("Verdict JSONPath"), {
+      target: { value: "$.risk_score" },
+    });
+    fireEvent.change(within(parentDialog).getByLabelText("Block condition"), {
+      target: { value: ">= 7.0" },
     });
     fireEvent.click(within(parentDialog).getByRole("button", { name: /Add header/i }));
     fireEvent.change(within(parentDialog).getByLabelText("Header 1 name"), { target: { value: "X-Tenant" } });
@@ -803,7 +817,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.change(zoneInput, { target: { value: "corp.internal" } });
 
     await chooseOption("Upstream group", "+ Create upstream group");
-    const groupDialog = await screen.findByRole("dialog", { name: "New upstream group" });
+    const groupDialog = await screen.findByRole("dialog", { name: "Create upstream group" });
     fireEvent.change(within(groupDialog).getByLabelText("Name"), { target: { value: "Zone Group" } });
 
     fireEvent.keyDown(groupDialog, { key: "Escape" });
@@ -812,10 +826,10 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
     expect(within(groupDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Zone Group");
 
-    fireEvent.click(within(groupDialog).getByRole("button", { name: "Close dialog" }));
+    fireEvent.click(within(groupDialog).getByRole("button", { name: "Close" }));
     const prompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
     fireEvent.click(within(prompt2).getByRole("button", { name: "Discard changes" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream group" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
     expect(screen.getByLabelText<HTMLInputElement>("DNS zone").value).toBe("corp.internal");
   });
 
@@ -915,5 +929,659 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(within(parentDialog).getByRole("combobox", { name: "DNS group" })).toHaveTextContent("Lookup DoT");
     expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Intel API");
     expect(document.activeElement).toBe(groupTrigger);
+  });
+
+  it("supports complete nested proxy creation with edgesRequired default, mTLS, stacked secret/store dialogs, field errors, and save warnings", async () => {
+    const secrets: Record<string, unknown>[] = [];
+    const trustStores: Record<string, unknown>[] = [];
+    const proxies: Record<string, unknown>[] = [];
+    let proxyPostAttempts = 0;
+
+    const syncProvider = {
+      id: "sync-http",
+      name: "Sync Threat API",
+      module: "http_json",
+      config: {
+        method: "GET",
+        url: "https://intel.example.net/v1/{domain}",
+        verdict: { path: "$.score", block_if: ">= 8" },
+      },
+    };
+
+    const api = mockApi([
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [syncProvider], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers/sync-http", pure: true, body: syncProvider },
+      {
+        method: "GET",
+        path: "/lookup-providers/sync-http/resolved",
+        body: { stored: syncProvider, inherited: {}, effective: syncProvider, provenance: {}, layers: [] },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/sync-http/status",
+        body: {
+          provider: "sync-http",
+          module: "http_json",
+          state: "active",
+          cache_generation: "g1",
+          flush_state: "confirmed",
+          flush_history: [],
+          verdicts: 0,
+          blocks: 0,
+          queue: 0,
+          instances: [],
+          open_alerts: [],
+        },
+      },
+      { method: "GET", path: "/lookup-modules", body: [] },
+      {
+        method: "GET",
+        path: "/profiles",
+        pure: true,
+        body: {
+          items: [
+            {
+              id: "default",
+              name: "Default",
+              upstream_group: "g-cf",
+              lookup_providers: [{ provider: "sync-http", timing: "before_answer" }],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges",
+        pure: true,
+        body: {
+          items: [{ id: "gw-1", name: "Office gateway", status: { online: true } }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      listRoute("/proxies", proxies),
+      listRoute("/secrets", secrets),
+      listRoute("/trust-stores", trustStores),
+      {
+        method: "PUT",
+        path: /^\/secrets\/[^/]+$/,
+        body: (c: Call) => {
+          const name = decodeURIComponent(c.path.slice("/secrets/".length));
+          const body = c.body as Record<string, unknown>;
+          const view = {
+            name,
+            display_name: body.display_name ?? null,
+            source: "local",
+            writable: true,
+            has_value: true,
+            revision: "rev-1",
+            updated_at: "2026-12-20T00:00:00Z",
+          };
+          secrets.push(view);
+          return reply(200, view);
+        },
+      },
+      createEntityRoute("/trust-stores", trustStores),
+      {
+        method: "POST",
+        path: "/proxies",
+        refuses: true,
+        body: (c: Call) => {
+          proxyPostAttempts += 1;
+          const body = c.body as Record<string, unknown>;
+          if (proxyPostAttempts === 1) {
+            return reply(422, {
+              error: {
+                code: "validation",
+                message: "Core refused the values.",
+                issues: [
+                  {
+                    severity: "error",
+                    entity: "proxy",
+                    id: String(body.id),
+                    field: "tls_server_name",
+                    code: "bad_tls_server_name",
+                    message: "TLS server name must be a valid DNS hostname.",
+                  },
+                  {
+                    severity: "error",
+                    entity: "proxy",
+                    id: String(body.id),
+                    field: "authentication.client_certificate",
+                    code: "bad_client_certificate",
+                    message: "Client certificate failed X.509 decode.",
+                  },
+                ],
+              },
+            });
+          }
+          proxies.push(body);
+          return reply(201, {
+            id: body.id,
+            entity: body,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "proxy",
+                id: String(body.id),
+                field: "authentication.client_key_secret",
+                code: "secret_missing",
+                message: 'Proxy secret "relay-key" has no local value.',
+              },
+            ],
+          });
+        },
+      },
+    ]);
+
+    renderLive("/lookups/sync-http/settings");
+    await screen.findByRole("combobox", { name: "Outbound proxy" });
+
+    // Open nested proxy creation for a sync lookup provider (coreRequired + edgesRequired).
+    await chooseOption("Outbound proxy", "+ Create proxy");
+    const proxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+
+    // Core reachability is visibly explained as required without hiding scope, and gateway access defaults to All gateways.
+    expect(within(proxyDialog).queryByRole("switch", { name: "Reachable from Core" })).not.toBeInTheDocument();
+    expect(within(proxyDialog).getByText(/required because Picket Core uses this route/i)).toBeInTheDocument();
+    expect(within(proxyDialog).getByRole("combobox", { name: "Gateway access" })).toHaveTextContent("All gateways");
+    expect(within(proxyDialog).getByText(/Gateways need access for this route/i)).toBeInTheDocument();
+
+    // Admin can inspect selected gateways and switch back to All gateways.
+    await chooseOption("Gateway access", "Selected gateways", proxyDialog);
+    expect(await within(proxyDialog).findByLabelText("Office gateway")).toBeInTheDocument();
+    await chooseOption("Gateway access", "All gateways", proxyDialog);
+
+    // Switch to mTLS tunnel and submit empty to verify structured client validation beside each field.
+    await chooseOption("Protocol", "mTLS tunnel", proxyDialog);
+    fireEvent.click(within(proxyDialog).getByRole("button", { name: "Create proxy" }));
+    expect(await within(proxyDialog).findByText("Enter a proxy name.", { selector: ".field-error" })).toBeInTheDocument();
+    expect(within(proxyDialog).getByText(/Proxy ID must start/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(within(proxyDialog).getByText(/Enter an IP address and port/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(within(proxyDialog).getByText(/Paste the PEM client certificate/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(within(proxyDialog).getByText(/Select a secret holding the mTLS client private key/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/proxies")).toHaveLength(0);
+
+    // Editing fields clears obsolete field errors immediately.
+    fireEvent.change(within(proxyDialog).getByLabelText("Name"), { target: { value: "Relay Proxy" } });
+    expect(within(proxyDialog).queryByText("Enter a proxy name.")).not.toBeInTheDocument();
+    fireEvent.change(within(proxyDialog).getByLabelText("IP address and port"), { target: { value: "192.0.2.50:8443" } });
+    expect(within(proxyDialog).queryByText(/Enter an IP address and port/i)).not.toBeInTheDocument();
+    fireEvent.change(within(proxyDialog).getByLabelText("Client certificate (PEM)"), {
+      target: { value: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n" },
+    });
+    expect(within(proxyDialog).queryByText(/Paste the PEM client certificate/i)).not.toBeInTheDocument();
+    fireEvent.change(within(proxyDialog).getByLabelText("TLS server name"), { target: { value: "bad host" } });
+
+    // Stacked nested secret creation inside Create proxy preserves outer proxy draft.
+    await chooseOption("Client private key", "+ Create secret", proxyDialog);
+    const secretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    fireEvent.change(within(secretDialog).getByLabelText("Display name"), { target: { value: "Relay Key" } });
+    fireEvent.change(within(secretDialog).getByLabelText("Secret value"), { target: { value: "pem-key" } });
+    fireEvent.click(within(secretDialog).getByRole("button", { name: "Create secret" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument());
+    expect(within(proxyDialog).getByRole("combobox", { name: "Client private key" })).toHaveTextContent("Relay Key");
+
+    // Stacked nested trust store creation inside Create proxy also preserves outer draft.
+    await chooseOption("Trust store", "+ Create trust store", proxyDialog);
+    const storeDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(storeDialog).getByLabelText("Name"), { target: { value: "Relay CA" } });
+    fireEvent.click(within(storeDialog).getByRole("button", { name: "Create trust store" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(within(proxyDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Relay CA");
+    expect(within(proxyDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Relay Proxy");
+
+    // Server 422 with multiple issues maps every issue beside its field.
+    fireEvent.click(within(proxyDialog).getByRole("button", { name: "Create proxy" }));
+    expect(
+      await within(proxyDialog).findByText("TLS server name must be a valid DNS hostname.", { selector: ".field-error" }),
+    ).toBeInTheDocument();
+    expect(
+      within(proxyDialog).getByText("Client certificate failed X.509 decode.", { selector: ".field-error" }),
+    ).toBeInTheDocument();
+
+    // Fixing TLS server name clears its field error, and retry succeeds with warning surfaced in toast.
+    fireEvent.change(within(proxyDialog).getByLabelText("TLS server name"), { target: { value: "relay.corp.example" } });
+    expect(within(proxyDialog).queryByText("TLS server name must be a valid DNS hostname.")).not.toBeInTheDocument();
+    fireEvent.click(within(proxyDialog).getByRole("button", { name: "Create proxy" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create proxy" })).not.toBeInTheDocument());
+    expect(await screen.findByText(/Proxy created with warning:.*has no local value/i)).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Outbound proxy" })).toHaveTextContent("Relay Proxy");
+    expect(proxies).toHaveLength(1);
+    expect(proxies[0]).toMatchObject({
+      id: "relay-proxy",
+      name: "Relay Proxy",
+      protocol: "mtls_tunnel",
+      address: "192.0.2.50:8443",
+      reachable_from: { core: true, edges: "all" },
+      tls_server_name: "relay.corp.example",
+      trust_store: "relay-ca",
+      authentication: {
+        client_certificate: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        client_key_secret: "${secret:relay-key}",
+      },
+    });
+  });
+
+  it("warns about unencrypted proxy credentials for plain HTTP and SOCKS5 in both standalone and nested editors", async () => {
+    mockApi([
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/sqs-queues", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+    ]);
+
+    // 1. Standalone New proxy inspector (/new/proxies).
+    const first = renderLive("/new/proxies");
+    await screen.findByLabelText("Name");
+    expect(screen.queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+
+    // HTTPS with auth does NOT warn.
+    await chooseOption("Authentication", "Username and secret password");
+    expect(screen.queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+
+    // Plain HTTP with plain username auth warns immediately.
+    await chooseOption("Protocol", "HTTP");
+    expect(await screen.findByText("Unencrypted proxy credentials")).toBeInTheDocument();
+    expect(screen.getByText(/Plain HTTP does not encrypt the connection to the proxy/i)).toBeInTheDocument();
+
+    // Structured validation for basic username colon + missing password secret + unreachable_from.
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Plain Auth" } });
+    fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.15:3128" } });
+    fireEvent.change(screen.getByLabelText("Username"), { target: { value: "bad:user" } });
+    fireEvent.click(screen.getByRole("switch", { name: "Reachable from Core" }));
+    fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
+    expect(
+      await screen.findByText(/Basic proxy authentication forbids colons/i, { selector: ".field-error" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Select a secret holding the proxy password/i, { selector: ".field-error" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Allow Core or at least one gateway to reach this proxy/i, { selector: ".field-error" }),
+    ).toBeInTheDocument();
+
+    // Switching protocol clears obsolete auth errors; secret username auth on SOCKS5 also warns.
+    await chooseOption("Authentication", "Secret username and secret password");
+    expect(screen.queryByText(/Basic proxy authentication forbids colons/i)).not.toBeInTheDocument();
+    await chooseOption("Protocol", "SOCKS5");
+    expect(screen.getByText("Unencrypted proxy credentials")).toBeInTheDocument();
+    expect(screen.getByText(/SOCKS5 does not encrypt the connection to the proxy/i)).toBeInTheDocument();
+
+    // Switching to mTLS tunnel clears the warning immediately.
+    await chooseOption("Protocol", "mTLS tunnel");
+    expect(screen.queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+
+    // Switching back to SOCKS5 restores it; switching auth to No authentication clears it.
+    await chooseOption("Protocol", "SOCKS5");
+    expect(screen.getByText("Unencrypted proxy credentials")).toBeInTheDocument();
+    await chooseOption("Authentication", "No authentication");
+    expect(screen.queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+
+    // Re-enable auth on HTTP, then switch to HTTPS -> clears immediately.
+    await chooseOption("Protocol", "HTTP");
+    await chooseOption("Authentication", "Username and secret password");
+    expect(screen.getByText("Unencrypted proxy credentials")).toBeInTheDocument();
+    await chooseOption("Protocol", "HTTPS");
+    expect(screen.queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+    first.unmount();
+
+    // 2. Nested Create proxy dialog inside New SQS queue.
+    renderLive("/new/queues");
+    await screen.findByRole("combobox", { name: "Proxy" });
+    await chooseOption("Proxy", "+ Create proxy");
+    const nestedProxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+
+    expect(within(nestedProxyDialog).queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+    await chooseOption("Protocol", "HTTP", nestedProxyDialog);
+    await chooseOption("Authentication", "Username and secret password", nestedProxyDialog);
+    expect(within(nestedProxyDialog).getByText("Unencrypted proxy credentials")).toBeInTheDocument();
+
+    await chooseOption("Protocol", "SOCKS5", nestedProxyDialog);
+    expect(within(nestedProxyDialog).getByText("Unencrypted proxy credentials")).toBeInTheDocument();
+
+    await chooseOption("Protocol", "HTTPS", nestedProxyDialog);
+    expect(within(nestedProxyDialog).queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+
+    await chooseOption("Protocol", "HTTP", nestedProxyDialog);
+    expect(within(nestedProxyDialog).getByText("Unencrypted proxy credentials")).toBeInTheDocument();
+    await chooseOption("Authentication", "No authentication", nestedProxyDialog);
+    expect(within(nestedProxyDialog).queryByText("Unencrypted proxy credentials")).not.toBeInTheDocument();
+  });
+
+  it("keeps unavailable and missing gateways visible and removable, retries edge loading, and surfaces standalone save warnings", async () => {
+    let edgesFail = true;
+    let storedProxy: Record<string, unknown> = {
+      id: "px-sel",
+      name: "Selected Proxy",
+      protocol: "https",
+      address: "192.0.2.40:443",
+      reachable_from: { core: true, edges: ["gw-live", "gw-gone"] },
+    };
+    const proxies: Record<string, unknown>[] = [storedProxy];
+    let lastPutBody: Record<string, unknown> | undefined;
+
+    mockApi([
+      { method: "GET", path: "/proxies", pure: true, body: () => ({ items: proxies, next_cursor: null }) },
+      { method: "GET", path: "/proxies/px-sel", pure: true, body: () => storedProxy },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "GET",
+        path: "/edges",
+        refuses: true,
+        body: () => {
+          if (edgesFail) {
+            return reply(500, { error: { code: "internal", message: "edges database unavailable" } });
+          }
+          return { items: [{ id: "gw-live", name: "Live Gateway", status: { online: true } }], next_cursor: null };
+        },
+      },
+      {
+        method: "PUT",
+        path: "/proxies/px-sel",
+        body: (c: Call) => {
+          lastPutBody = c.body as Record<string, unknown>;
+          storedProxy = lastPutBody;
+          proxies[0] = storedProxy;
+          return {
+            id: "px-sel",
+            entity: storedProxy,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "proxy",
+                id: "px-sel",
+                field: "reachable_from.edges",
+                code: "unknown_edge",
+                message: 'reachable_from names no edge "gw-gone"',
+              },
+            ],
+          };
+        },
+      },
+      {
+        method: "POST",
+        path: "/proxies",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          proxies.push(body);
+          return reply(201, {
+            id: body.id,
+            entity: body,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "proxy",
+                id: String(body.id),
+                field: "authentication.password_secret",
+                code: "secret_missing",
+                message: 'Proxy secret "empty-pass" has no local value.',
+              },
+            ],
+          });
+        },
+      },
+    ]);
+
+    renderLive("/proxies/px-sel/settings");
+    // While /edges fails, show warning with Retry and keep both selected edges visible as unavailable checkboxes.
+    expect(await screen.findByText("Could not load gateways")).toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("gw-live (unavailable)").checked).toBe(true);
+    expect(screen.getByLabelText<HTMLInputElement>("gw-gone (unavailable)").checked).toBe(true);
+
+    // Retry loading gateways -> gw-live resolves to Live Gateway, gw-gone stays visible as (missing).
+    edgesFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByLabelText<HTMLInputElement>("Live Gateway")).toBeChecked();
+    expect(screen.queryByText("Could not load gateways")).not.toBeInTheDocument();
+    const missingCheckbox = screen.getByLabelText<HTMLInputElement>("gw-gone (missing)");
+    expect(missingCheckbox.checked).toBe(true);
+
+    // Uncheck missing gateway and save -> PUT drops gw-gone and surfaces persistent save warning banner.
+    fireEvent.click(missingCheckbox);
+    expect(screen.queryByLabelText("gw-gone (missing)")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(await screen.findByText("Proxy saved with warning")).toBeInTheDocument();
+    expect(screen.getByText(/reachable_from names no edge "gw-gone"/i)).toBeInTheDocument();
+    expect(lastPutBody).toMatchObject({
+      id: "px-sel",
+      reachable_from: { core: true, edges: ["gw-live"] },
+    });
+
+    // Dismissing the warning banner clears it.
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Proxy saved with warning")).not.toBeInTheDocument();
+
+    // Standalone creation with warnings carries the persistent banner onto the created proxy inspector.
+    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Warn Proxy" } });
+    fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.41:443" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
+
+    expect(await screen.findByText("Proxy saved with warning")).toBeInTheDocument();
+    expect(screen.getByText(/Proxy secret "empty-pass" has no local value/i)).toBeInTheDocument();
+  });
+
+  it("distinguishes unavailable from unreachable proxy probe states and resets probe state when switching proxies", async () => {
+    const proxies = [
+      { id: "px-a", name: "Proxy A", protocol: "https", address: "192.0.2.61:443", reachable_from: { core: true, edges: "all" } },
+      { id: "px-b", name: "Proxy B", protocol: "https", address: "192.0.2.62:443", reachable_from: { core: true, edges: "all" } },
+    ];
+
+    mockApi([
+      { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "POST",
+        path: "/proxies/px-a/test",
+        body: {
+          proxy_id: "px-a",
+          senders: [
+            { sender: "core", name: "Picket Core", state: "reachable", reason: null },
+            { sender: "gw-1", name: "Edge One", state: "unavailable", reason: "probe unavailable on this gateway" },
+            { sender: "gw-2", name: "Edge Two", state: "unreachable", reason: "connection refused" },
+          ],
+        },
+      },
+      {
+        method: "POST",
+        path: "/proxies/px-b/test",
+        refuses: true,
+        body: () => reply(503, { error: { code: "unavailable", message: "probe service busy" } }),
+      },
+    ]);
+
+    renderLive("/proxies/px-a");
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByRole("heading", { name: "Proxy A" })).toBeInTheDocument();
+
+    fireEvent.click(within(inspector).getByRole("button", { name: /Test reachability/i }));
+    const unavailableBadge = await within(inspector).findByText("Unavailable");
+    const unreachableBadge = within(inspector).getByText("Unreachable");
+    const reachableBadge = within(inspector).getByText("Reachable");
+    expect(unavailableBadge).toHaveClass("state", "amber");
+    expect(unreachableBadge).toHaveClass("state", "red");
+    expect(reachableBadge).toHaveClass("state", "green");
+    expect(within(inspector).getByText(/probe unavailable on this gateway/i)).toBeInTheDocument();
+    expect(within(inspector).getByText(/connection refused/i)).toBeInTheDocument();
+
+    // Switching to Proxy B resets the probe result cleanly.
+    fireEvent.click(screen.getByRole("link", { name: "Proxy B" }));
+    expect(await within(inspector).findByRole("heading", { name: "Proxy B" })).toBeInTheDocument();
+    expect(within(inspector).queryByText(/probe unavailable on this gateway/i)).not.toBeInTheDocument();
+    expect(within(inspector).queryByText(/connection refused/i)).not.toBeInTheDocument();
+
+    // Probe error on Proxy B also resets when switching back to Proxy A.
+    fireEvent.click(within(inspector).getByRole("button", { name: /Test reachability/i }));
+    expect(await within(inspector).findByText("Proxy test failed")).toBeInTheDocument();
+    expect(within(inspector).getByText(/probe service busy/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Proxy A" }));
+    expect(await within(inspector).findByRole("heading", { name: "Proxy A" })).toBeInTheDocument();
+    expect(within(inspector).queryByText("Proxy test failed")).not.toBeInTheDocument();
+    expect(within(inspector).queryByText(/probe service busy/i)).not.toBeInTheDocument();
+  });
+
+  it("renders missing reference rows as non-links, gates Delete during pending/failed reference checks with Retry, and refetches on delete failure", async () => {
+    const proxies = [
+      { id: "px-ref", name: "Ref Proxy", protocol: "https", address: "192.0.2.71:443", reachable_from: { core: true, edges: [] } },
+      { id: "px-race", name: "Race Proxy", protocol: "https", address: "192.0.2.72:443", reachable_from: { core: true, edges: [] } },
+    ];
+    const firstRefs = deferred<unknown>();
+    let refCallsForRef = 0;
+    let raceNowInUse = false;
+
+    const api = mockApi([
+      { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/references",
+        refuses: true,
+        body: async (c: Call) => {
+          const id = c.query.get("id");
+          if (id === "px-ref") {
+            refCallsForRef += 1;
+            if (refCallsForRef === 1) return await firstRefs.promise;
+            return {
+              used_by: [
+                {
+                  kind: "upstream_group",
+                  id: "g-missing",
+                  name: "Deleted Group",
+                  field: "proxy",
+                  role: "proxy",
+                  exists: false,
+                },
+                {
+                  kind: "feed_provider",
+                  id: "fp-real",
+                  name: "Real Feed",
+                  field: "proxy",
+                  role: "proxy",
+                  exists: true,
+                },
+              ],
+              uses: [
+                {
+                  kind: "secret",
+                  id: "sec-missing",
+                  name: "sec-missing",
+                  field: "authentication.password_secret",
+                  role: "secret",
+                  exists: false,
+                },
+              ],
+            };
+          }
+          if (id === "px-race") {
+            return {
+              used_by: raceNowInUse
+                ? [
+                    {
+                      kind: "upstream_group",
+                      id: "live-group",
+                      name: "Live Group",
+                      field: "proxy",
+                      role: "proxy",
+                      exists: true,
+                    },
+                  ]
+                : [],
+              uses: [],
+            };
+          }
+          return { used_by: [], uses: [] };
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/proxies/px-race",
+        refuses: true,
+        body: () => {
+          raceNowInUse = true;
+          return reply(422, {
+            error: {
+              code: "in_use",
+              message: 'Proxy "px-race" is still referenced by upstream group "live-group".',
+            },
+          });
+        },
+      },
+    ]);
+
+    renderLive("/proxies/px-ref");
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByRole("heading", { name: "Ref Proxy" })).toBeInTheDocument();
+
+    // While /references is pending, Delete stays unavailable and sends no DELETE.
+    const deleteBtn = within(inspector).getByRole("button", { name: /Delete proxy/i });
+    expect(deleteBtn).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(deleteBtn);
+    expect(api.calls.some((c) => c.method === "DELETE")).toBe(false);
+
+    // When /references fails, Delete remains unavailable and renders a Retry button in the Delete section.
+    await act(async () => {
+      firstRefs.resolve(reply(500, { error: { code: "internal", message: "reference graph unavailable" } }));
+      await Promise.resolve();
+    });
+    expect(await within(inspector).findByText("Could not check references")).toBeInTheDocument();
+    const deleteHeading = within(inspector).getByRole("heading", { name: "Delete" });
+    const deleteSection = deleteHeading.closest("section");
+    expect(deleteSection).not.toBeNull();
+    expect(within(deleteSection!).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    const deleteRetry = within(deleteSection!).getByRole("button", { name: "Retry" });
+
+    // Retrying resolves references: real consumer is a link, missing consumer & dependency are safe non-links.
+    fireEvent.click(deleteRetry);
+    expect(await within(inspector).findByRole("link", { name: /Real Feed/i })).toHaveAttribute(
+      "href",
+      "/providers/fp-real",
+    );
+    expect(within(inspector).getByText("Deleted Group")).toBeInTheDocument();
+    expect(within(inspector).queryByRole("link", { name: /Deleted Group/i })).not.toBeInTheDocument();
+    expect(within(inspector).getByText("sec-missing")).toBeInTheDocument();
+    expect(within(inspector).queryByRole("link", { name: /sec-missing/i })).not.toBeInTheDocument();
+    expect(within(deleteSection!).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+
+    // Switch to Race Proxy: initial references empty -> Delete enabled; concurrent 422 in_use refetches references!
+    fireEvent.click(screen.getByRole("link", { name: "Race Proxy" }));
+    expect(await within(inspector).findByRole("heading", { name: "Race Proxy" })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(within(inspector).getByRole("button", { name: /Delete proxy/i })).not.toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+    });
+
+    fireEvent.click(within(inspector).getByRole("button", { name: /Delete proxy/i }));
+    fireEvent.click(await within(inspector).findByRole("button", { name: "Confirm delete" }));
+
+    expect(await within(inspector).findByText("Could not delete proxy")).toBeInTheDocument();
+    expect(within(inspector).getByText(/still referenced by upstream group "live-group"/i)).toBeInTheDocument();
+    // References were immediately refetched, showing Live Group and disabling Delete!
+    expect(await within(inspector).findByRole("link", { name: /Live Group/i })).toHaveAttribute(
+      "href",
+      "/groups/live-group",
+    );
+    await waitFor(() => {
+      expect(within(inspector).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+    });
   });
 });

@@ -3,28 +3,17 @@ import { Dialog } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { useSaveSecret, useSecrets } from "@/api/queries/core";
 import { useSaveEntity } from "@/api/queries/entities";
-import type { ProxyDef, TrustStoreDef } from "@/api/types";
-import { PROTOCOLS, isProtocol } from "@/features/proxies/proxy-endpoint";
+import type { TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
-import { isIpAddress } from "@/lib/ip";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
-import { Choice, Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
+import { Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
+import { ProxyForm } from "./proxies";
 import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
-
-function validateProxyAddress(raw: string): string | null {
-  const m = /^(?:\[([:\da-fA-F.]+)\]|([\d.]+)):(\d{1,5})$/.exec(raw.trim());
-  const ip = m?.[1] ?? m?.[2] ?? "";
-  const port = Number(m?.[3] ?? 0);
-  if (!m || !isIpAddress(ip) || (m[1] && !m[1].includes(":")) || port < 1 || port > 65535) {
-    return "Enter an IP address and port, e.g. 192.0.2.10:443 or [2001:db8::1]:443.";
-  }
-  return null;
-}
 
 function NestedSecretForm({
   isActive,
@@ -264,145 +253,6 @@ function NestedTrustStoreForm({
   );
 }
 
-function NestedProxyForm({
-  coreRequired,
-  isActive,
-  onCreated,
-  onCancel,
-}: Readonly<{
-  coreRequired?: boolean;
-  isActive: () => boolean;
-  onCreated: (id: string) => void;
-  onCancel: () => void;
-}>) {
-  const { notify } = useLiveSession();
-  const saveProxy = useSaveEntity("proxies");
-  const submittingRef = useRef(false);
-  const [name, setName] = useState("");
-  const [id, setId] = useState("");
-  const [idEdited, setIdEdited] = useState(false);
-  const [protocol, setProtocol] = useState<NonNullable<ProxyDef["protocol"]>>("https");
-  const [address, setAddress] = useState("");
-  const [core, setCore] = useState(true);
-  const [error, setError] = useState("");
-  const dirty = name !== "" || id !== "" || protocol !== "https" || address !== "" || (!coreRequired && !core);
-
-  async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (submittingRef.current || saveProxy.isPending) return;
-    setError("");
-    const trimmedName = name.trim();
-    const trimmedId = id.trim();
-    if (!trimmedName) {
-      setError("Enter a proxy name.");
-      return;
-    }
-    if (!isSlug(trimmedId)) {
-      setError("Proxy ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _.");
-      return;
-    }
-    const addrProblem = validateProxyAddress(address);
-    if (addrProblem) {
-      setError(addrProblem);
-      return;
-    }
-    submittingRef.current = true;
-    try {
-      const body: ProxyDef = {
-        id: trimmedId,
-        name: trimmedName,
-        protocol,
-        address: address.trim(),
-        reachable_from: { core: coreRequired ? true : core, edges: [] },
-      };
-      await saveProxy.mutateAsync({ body });
-      if (!isActive()) return;
-      notify("Proxy created");
-      onCreated(trimmedId);
-    } catch (err) {
-      if (!isActive()) return;
-      setError(mapWriteError(err).message);
-    } finally {
-      submittingRef.current = false;
-    }
-  }
-
-  return (
-    <form className="nested-create-form" data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void onSubmit(e)}>
-      {error && (
-        <div role="alert">
-          <Note severity="critical" title="Could not create proxy">
-            <p>{error}</p>
-          </Note>
-        </div>
-      )}
-      <label className="field">
-        <span>Name</span>
-        <input
-          required
-          value={name}
-          placeholder="e.g. Egress proxy"
-          onChange={(e) => {
-            const next = e.target.value;
-            setName(next);
-            if (!idEdited) setId(slugFromName(next));
-          }}
-        />
-      </label>
-      <label className="field">
-        <span>ID</span>
-        <input
-          required
-          spellCheck={false}
-          value={id}
-          placeholder="egress-proxy"
-          onChange={(e) => {
-            setIdEdited(true);
-            setId(e.target.value);
-          }}
-        />
-      </label>
-      <div className="field">
-        <SettingLabel label="Protocol" />
-        <Choice
-          label="Protocol"
-          value={protocol}
-          options={PROTOCOLS.filter((p) => p.value !== "mtls_tunnel").map((p) => ({ value: p.value, label: p.label }))}
-          onChange={(v) => {
-            if (isProtocol(v)) setProtocol(v);
-          }}
-        />
-      </div>
-      <div className="field">
-        <SettingLabel label="IP address and port" help="Numeric IPv4 or bracketed IPv6 address and port." />
-        <input
-          aria-label="IP address and port"
-          required
-          spellCheck={false}
-          value={address}
-          placeholder="192.0.2.10:3128"
-          onChange={(e) => setAddress(e.target.value)}
-        />
-      </div>
-      {!coreRequired && (
-        <div className="field">
-          <SettingLabel label="Reachable from Core" />
-          <Toggle label="Reachable from Core" value={core} onChange={setCore} />
-        </div>
-      )}
-      <div className="live-conflict-actions">
-        <button type="button" className="action secondary" onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="submit" className="action primary" disabled={saveProxy.isPending}>
-          {saveProxy.isPending ? "Creating…" : "Create proxy"}
-        </button>
-      </div>
-    </form>
-  );
-}
-
 const DIALOG_TITLES: Record<Dependency["page"], string> = {
   secrets: "Create secret",
   stores: "Create trust store",
@@ -490,10 +340,12 @@ function NestedCreateDialogContent({
               <NestedTrustStoreForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
             )}
             {request.page === "proxies" && (
-              <NestedProxyForm
+              <ProxyForm
                 coreRequired={request.coreRequired}
+                edgesRequired={request.edgesRequired}
+                formClassName="nested-create-form"
                 isActive={isActive}
-                onCreated={(id) => finish(id)}
+                onSaved={(id) => finish(id)}
                 onCancel={() => finish()}
               />
             )}
@@ -503,6 +355,8 @@ function NestedCreateDialogContent({
                   encrypted: request.encrypted,
                   independent: request.independent,
                   lookup: request.lookup,
+                  requireCore: request.coreRequired,
+                  requireEdges: request.edgesRequired,
                 }}
                 formClassName="nested-create-form"
                 isActive={isActive}

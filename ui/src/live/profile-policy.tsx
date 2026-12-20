@@ -1,7 +1,15 @@
 import { useMemo } from "react";
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import type { BundleDef, LookupProviderDef } from "@/api/types";
+import type {
+  BundleDef,
+  EdgeView,
+  LookupProviderDef,
+  ProxyDef,
+  UpstreamDef,
+  UpstreamGroupDef,
+} from "@/api/types";
+import { lookupProviderRouteProblem } from "./dns-groups";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import {
   isSet,
@@ -239,6 +247,7 @@ function LookupAttachmentRow({
   total,
   provider,
   isUnavailable,
+  routeProblem,
   bundles,
   trialBundles,
   onMove,
@@ -250,6 +259,7 @@ function LookupAttachmentRow({
   total: number;
   provider: LookupProviderDef | undefined;
   isUnavailable: boolean;
+  routeProblem?: string | null;
   bundles: readonly BundleDef[];
   trialBundles: readonly string[];
   onMove: (step: -1 | 1) => void;
@@ -307,6 +317,11 @@ function LookupAttachmentRow({
         />
         {LOOKUP_TIMING[attachment.timing].help && <small>{LOOKUP_TIMING[attachment.timing].help}</small>}
       </div>
+      {routeProblem && (
+        <Note severity="warning" title="Route unavailable for this timing">
+          <p>{routeProblem}</p>
+        </Note>
+      )}
       <LookupAttachmentScopeDetails
         attachment={attachment}
         displayName={displayName}
@@ -325,6 +340,10 @@ export function ProfileLookupProvidersField({
   providersPending,
   providersError,
   onRetryProviders,
+  groups,
+  upstreams,
+  proxies,
+  edges,
   bundles,
   fieldErrors,
   onChangeAttachments,
@@ -338,6 +357,10 @@ export function ProfileLookupProvidersField({
   providersPending: boolean;
   providersError: unknown;
   onRetryProviders: () => void;
+  groups?: readonly UpstreamGroupDef[];
+  upstreams?: readonly UpstreamDef[];
+  proxies?: readonly ProxyDef[];
+  edges?: readonly EdgeView[];
   bundles: readonly BundleDef[];
   fieldErrors: Record<string, string>;
   onChangeAttachments: (next: Attachment[]) => void;
@@ -411,6 +434,16 @@ export function ProfileLookupProvidersField({
         {values.lookup_providers.map((attachment, idx) => {
           const provider = byId.get(attachment.provider);
           const isUnavailable = !providersPending && !providersError && !provider;
+          const routeProblem =
+            provider && groups && upstreams && proxies && edges
+              ? lookupProviderRouteProblem(provider, {
+                  groups,
+                  upstreams,
+                  proxies,
+                  edges,
+                  timing: attachment.timing,
+                })
+              : null;
           return (
             <LookupAttachmentRow
               key={attachment.provider}
@@ -419,6 +452,7 @@ export function ProfileLookupProvidersField({
               total={values.lookup_providers.length}
               provider={provider}
               isUnavailable={isUnavailable}
+              routeProblem={routeProblem}
               bundles={bundles}
               trialBundles={values.trial_bundles}
               onMove={(step) => onChangeAttachments(moved(values.lookup_providers, idx, step))}

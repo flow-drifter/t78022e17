@@ -7930,7 +7930,7 @@ export type ProxyDefPage = {
 /**
  * Outcome of an edge or core proxy reachability probe.
  */
-export type ProxyProbeState = 'reachable' | 'unreachable' | 'skipped' | 'disabled' | 'offline';
+export type ProxyProbeState = 'reachable' | 'unreachable' | 'skipped' | 'disabled' | 'offline' | 'unavailable';
 
 /**
  * Protocol spoken to the proxy. Existing objects use SOCKS5.
@@ -10945,6 +10945,10 @@ export type UpstreamGroupDef = {
      */
     proxy?: string | null;
     strategy?: GroupStrategy;
+    /**
+     * True for Core's built-in system groups (read-only; cannot be deleted).
+     */
+    system?: boolean;
     /**
      * Upstream ids, all plain (`udp`, `tcp`) or all encrypted (DoT, DoH). In the group's JSON:
      * every member, its preset's members first; in what it stores: its own upstreams.

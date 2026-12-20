@@ -1034,9 +1034,130 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   assert.equal(dupResolved.stored.query_log, "blocked_and_problems");
   assert.equal(dupResolved.stored.temporary_allows, undefined);
 
+  // 9. Provider swap preserves the main route, pauses independent checks with one alert, and resumes on separation.
+  await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/upstreams", {
+    id: "swap-up",
+    name: "Swap DoT",
+    protocol: "dot",
+    ip: "198.51.100.53",
+    port: 853,
+    tls_host: "dns.swap.example",
+    operator: "swap-op",
+  });
+  await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/upstream-groups", {
+    id: "swap-group",
+    name: "Swap Group",
+    strategy: "fastest",
+    upstreams: ["swap-up"],
+  });
+  await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/upstreams", {
+    id: "swap-alt-up",
+    name: "Swap Alt DoT",
+    protocol: "dot",
+    ip: "203.0.113.53",
+    port: 853,
+    tls_host: "dns.alt.example",
+    operator: "alt-op",
+  });
+  await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/upstream-groups", {
+    id: "swap-alt-group",
+    name: "Swap Alt Group",
+    strategy: "fastest",
+    upstreams: ["swap-alt-up"],
+  });
+  await apiJson(page, "PUT", core.adminUrl + "/api/ui/v1/settings", {
+    crosscheck: { enabled: true, group: "swap-group" },
+  });
+
+  await page.goto(core.adminUrl + "/profiles/work/settings");
+  await page.getByLabel("Profile name", { exact: true }).waitFor();
+  await pickChoice(page, "Upstream group", "Swap Group");
+  const swapSaveRes = page.waitForResponse(
+    (res) =>
+      res.request().method() === "PUT" &&
+      new URL(res.url()).pathname === "/api/ui/v1/profiles/work" &&
+      res.status() === 200,
+  );
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await swapSaveRes;
+  await page.getByText("Profile saved").waitFor();
+
+  const pausedSettings = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/settings");
+  assert.equal(pausedSettings.crosscheck_paused, true);
+  assert.equal(pausedSettings.settings.crosscheck.group, "swap-group");
+  const pausedAlerts = await apiJson(
+    page,
+    "GET",
+    core.adminUrl + "/api/ui/v1/alerts?kind=crosscheck_paused&state=open",
+  );
+  assert.equal(pausedAlerts.items.length, 1);
+
+  await page.goto(core.adminUrl + "/settings");
+  await page.getByText("Independent checks paused").waitFor();
+  await page.getByRole("link", { name: /Open alert/i }).waitFor();
+  await pickChoice(page, "Independent upstream group", "Swap Alt Group");
+  const resumeSaveRes = page.waitForResponse(
+    (res) =>
+      res.request().method() === "PUT" &&
+      new URL(res.url()).pathname === "/api/ui/v1/settings" &&
+      res.status() === 200,
+  );
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await resumeSaveRes;
+  await page.getByText("Changes saved").waitFor();
+  await page.getByText("Independent checks paused").waitFor({ state: "detached" });
+
+  const resumedSettings = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/settings");
+  assert.equal(resumedSettings.crosscheck_paused, false);
+  assert.equal(resumedSettings.settings.crosscheck.group, "swap-alt-group");
+  const openAfterResume = await apiJson(
+    page,
+    "GET",
+    core.adminUrl + "/api/ui/v1/alerts?kind=crosscheck_paused&state=open",
+  );
+  assert.equal(openAfterResume.items.length, 0);
+  const workAfterSwap = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/profiles/work/resolved");
+  assert.equal(workAfterSwap.stored.upstream_group, "swap-group");
+
+  // 10. Exercise lookup self-test during provider reload (409), then retry.
+  let lookupReloadAttempts = 0;
+  await page.route("**/api/ui/v1/lookup-providers/lp-alpha/test", async (route) => {
+    if (route.request().method() === "POST") {
+      lookupReloadAttempts += 1;
+      if (lookupReloadAttempts === 1) {
+        await route.fulfill({
+          status: 409,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "conflict", message: "provider is being reloaded" } }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          at: new Date().toISOString(),
+          result: "pass",
+          verdict: "block",
+          reason: "EDE 15",
+          why: null,
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.goto(core.adminUrl + "/lookups/lp-alpha");
+  await page.getByRole("button", { name: /Test now/i }).click();
+  await page.getByText("Provider is reloading").waitFor();
+  await page.getByRole("button", { name: "Retry test" }).click();
+  await page.getByText("Self-test finished: pass").waitFor();
+  await page.getByText("Provider is reloading").waitFor({ state: "detached" });
+  assert.equal(lookupReloadAttempts, 2);
+
   assert.deepEqual(status401, ["GET /api/ui/v1/session"]);
-  assert.deepEqual(badStatuses, []);
-  const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
+  assert.deepEqual(badStatuses, ["409 POST /api/ui/v1/lookup-providers/lp-alpha/test"]);
+  const unexpectedErrors = errors.filter((e) => !/status of (401|409) \(/.test(e));
   assert.deepEqual(unexpectedErrors, []);
 });
 

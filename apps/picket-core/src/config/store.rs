@@ -461,9 +461,11 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let mut st =
             conn.prepare("SELECT id, name, strategy, optimistic, members_json, preset_json, exclude_json, intent_json, owned_json, proxy_id FROM upstream_groups")?;
         let rows = st.query_map([], |r| {
+            let id: String = r.get(0)?;
+            let system = super::system::is_system(EntityKind::UpstreamGroup, &id);
             Ok(UpstreamGroupDef {
                 proxy: r.get(9)?,
-                id: r.get(0)?,
+                id,
                 name: r.get(1)?,
                 strategy: parse_enum(&r.get::<_, String>(2)?),
                 optimistic: r.get::<_, i64>(3)? != 0,
@@ -473,6 +475,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default(),
                 members: vec![],
+                system,
                 stored: intent_json(r.get(7)?),
                 owned_last: opt_json(r.get(8)?)
                     .and_then(|v| serde_json::from_value(v).ok())

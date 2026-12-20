@@ -686,6 +686,9 @@ pub struct ProxyProbeRequest {
 pub enum ProxyProbeState {
     Reachable,
     Unreachable,
+    /// The probe could not be executed or completed (busy queue, timeout waiting for a reply,
+    /// missing credentials/route build error), distinct from a failed connection to the proxy.
+    Unavailable,
     Skipped,
     Disabled,
     Offline,

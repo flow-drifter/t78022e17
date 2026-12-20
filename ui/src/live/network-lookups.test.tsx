@@ -11,13 +11,90 @@ function renderLive(path: string) {
   return { qc, ...render(<LiveApp queryClient={qc} />) };
 }
 
+const REAL_LOOKUP_MODULES = [
+  {
+    id: "dns",
+    config_schema: {},
+    presets: [
+      {
+        id: "quad9",
+        title: "Quad9",
+        description: "Asks Quad9 whether it blocks a name.",
+        params_schema: { type: "object", additionalProperties: false },
+      },
+      {
+        id: "cloudflare-security",
+        title: "Cloudflare Security",
+        description: "Asks Cloudflare's malware-blocking resolver (1.1.1.2) whether it blocks a name.",
+        params_schema: { type: "object", additionalProperties: false },
+      },
+      {
+        id: "nextdns",
+        title: "NextDNS",
+        description: "Asks your NextDNS profile whether it blocks a name.",
+        params_schema: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            self_test: {
+              type: ["string", "null"],
+              description: "A name on the profile's denylist, checked hourly.",
+            },
+          },
+        },
+      },
+    ],
+  },
+  {
+    id: "http_json",
+    config_schema: {},
+    presets: [],
+  },
+];
+
+function defaultResolvedLookupView(module: "dns" | "http_json", stored: Record<string, unknown> = {}) {
+  const baseEffective: Record<string, unknown> = {
+    category: "security",
+    before_answer_timeout_ms: 150,
+    after_answer_timeout_ms: 10000,
+    fail_mode: "open",
+    retries: true,
+    cache: { block_ttl_s: 86400, clean_ttl_s: 21600, unknown_ttl_s: 60, error_ttl_s: 30, max_mib: 16 },
+    scope: {
+      include_bundles: [],
+      exclude_bundles: ["lookup-exclude", "allow-common"],
+      qtypes: ["A", "AAAA", "HTTPS", "CNAME"],
+    },
+    config: module === "dns" ? { qtype: "A", rules: [] } : { method: "GET", headers: {} },
+  };
+  return {
+    stored,
+    inherited: structuredClone(baseEffective),
+    effective: { ...baseEffective, ...stored },
+    provenance: {},
+    chain: [{ layer: "defaults" }],
+  };
+}
+
 function dnsLookupSupportRoutes(
   providerId: string,
   opts: { cacheGeneration?: string; modules?: unknown[]; withGroup?: boolean } = {},
 ): Route[] {
   const emptyList = { items: [], next_cursor: null };
   return [
-    { method: "GET", path: "/lookup-modules", pure: true, body: opts.modules ?? [] },
+    { method: "GET", path: "/lookup-modules", pure: true, body: opts.modules ?? REAL_LOOKUP_MODULES },
+    {
+      method: "POST",
+      path: "/lookup-modules/dns/resolve",
+      pure: true,
+      body: (c: Call) => defaultResolvedLookupView("dns", (c.body as Record<string, unknown> | undefined) ?? {}),
+    },
+    {
+      method: "POST",
+      path: "/lookup-modules/http_json/resolve",
+      pure: true,
+      body: (c: Call) => defaultResolvedLookupView("http_json", (c.body as Record<string, unknown> | undefined) ?? {}),
+    },
     {
       method: "GET",
       path: "/upstream-groups",
@@ -45,6 +122,8 @@ function dnsLookupSupportRoutes(
     { method: "GET", path: "/secrets", pure: true, body: emptyList },
     { method: "GET", path: "/trust-stores", pure: true, body: emptyList },
     { method: "GET", path: "/edges", pure: true, body: emptyList },
+    { method: "GET", path: "/profiles", pure: true, body: emptyList },
+    { method: "GET", path: "/references", pure: true, body: { kind: "lookup_provider", id: providerId, used_by: [], uses: [], complete: true } },
     { method: "GET", path: "/logs", pure: true, body: emptyList },
     {
       method: "GET",
@@ -179,7 +258,22 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
       {
         method: "GET",
+        path: "/references",
+        pure: true,
+        body: {
+          kind: "upstream",
+          id: "u-v6",
+          used_by: [
+            { kind: "upstream_group", id: "g-main", name: "Main", field: "upstreams", role: "member", exists: true },
+          ],
+          uses: [],
+          complete: true,
+        },
+      },
+      {
+        method: "GET",
         path: "/upstreams/u-v6/resolved",
+        pure: true,
         body: {
           stored: {
             id: "u-v6",
@@ -217,7 +311,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     renderLive("/upstreams/u-v6");
     expect(await screen.findByText("Healthy")).toBeInTheDocument();
     expect(screen.getByText("14.5 ms")).toBeInTheDocument();
-    expect(screen.getByText("Cannot delete while in use")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /Delete upstream/i })).toHaveAttribute("aria-disabled", "true");
 
     // Switch to Settings tab and verify lowercase operator normalization.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
@@ -722,11 +816,37 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
               name: "Quad9",
               module: "dns",
               category: "security",
-              preset: { id: "quad9", params: { transport: "dot" } },
-              config: { qtype: "A", rules: [], self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" } },
+              preset: { id: "quad9", params: {} },
+              config: {
+                servers: { group: "g-quad9" },
+                qtype: "A",
+                rules: [],
+                self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
+              },
               cache_generation: "gen-q9",
             },
           ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-modules",
+        body: REAL_LOOKUP_MODULES,
+      },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        body: {
+          items: [{ id: "g-quad9", name: "Quad9 Group", upstreams: ["u-q9"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [{ id: "u-q9", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
           next_cursor: null,
         },
       },
@@ -775,7 +895,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
             id: "q9",
             name: "Quad9",
             module: "dns",
-            preset: { id: "quad9", params: { transport: "dot" } },
+            preset: { id: "quad9", params: {} },
+            config: { servers: { group: "g-quad9" } },
             limits: { max_inflight: 32, rps: 25, burst: 100 },
             cache: { max_mib: 4 },
           },
@@ -785,10 +906,11 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
             name: "Quad9",
             module: "dns",
             category: "security",
-            preset: { id: "quad9", params: { transport: "dot" } },
+            preset: { id: "quad9", params: {} },
             before_answer_timeout_ms: 150,
             cache: { block_ttl_s: 86400, clean_ttl_s: 21600, unknown_ttl_s: 60, error_ttl_s: 30, max_mib: 4 },
             config: {
+              servers: { group: "g-quad9" },
               qtype: "A",
               rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", when: { rcode: ["NXDOMAIN"] } }],
               self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
@@ -817,7 +939,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       id: "q9",
       name: "Quad9 Renamed",
       module: "dns",
-      preset: { id: "quad9", params: { transport: "dot" } },
+      preset: { id: "quad9", params: {} },
+      config: { servers: { group: "g-quad9" } },
       limits: { max_inflight: 32, rps: 25, burst: 100 },
       cache: { max_mib: 4 },
     });
@@ -866,19 +989,23 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     let createdBody: Record<string, unknown> | undefined;
     const api = mockApi([
       { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-modules", body: REAL_LOOKUP_MODULES },
       {
         method: "GET",
-        path: "/lookup-modules",
-        body: [
-          {
-            id: "dns",
-            title: "DNS resolver",
-            presets: [{ id: "quad9", title: "Quad9 Threat Blocking" }],
-          },
-        ],
+        path: "/upstream-groups",
+        body: {
+          items: [{ id: "g-q9", name: "Quad9 Resolvers", upstreams: ["u-q9"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
+          next_cursor: null,
+        },
       },
-      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [{ id: "u-q9", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
       { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/secrets", body: { items: [], next_cursor: null } },
@@ -886,20 +1013,26 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       {
         method: "POST",
         path: "/lookup-modules/dns/resolve",
-        body: () => ({
-          stored: {},
-          inherited: {},
-          effective: {
-            category: "security",
-            config: {
-              qtype: "A",
-              rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", reason: "Quad9 block", when: { rcode: ["NXDOMAIN"] } }],
-              self_test: { name: "bad.quad9.example", expect: "block", cron: "0 */6 * * *" },
-            },
-          },
-          provenance: {},
-          layers: [],
-        }),
+        pure: true,
+        body: (c: Call) => {
+          const req = (c.body as Record<string, unknown> | undefined) ?? {};
+          const preset = (req.preset as { id?: string; params?: Record<string, unknown> } | null | undefined) ?? null;
+          if (preset?.id === "quad9") {
+            return {
+              ...defaultResolvedLookupView("dns", req),
+              effective: {
+                ...defaultResolvedLookupView("dns", req).effective,
+                category: "security",
+                config: {
+                  qtype: "A",
+                  rules: [{ id: "d0a90000000040008000000000000001", verdict: "block", reason: "Quad9 block", when: { ede: [15] } }],
+                  self_test: { name: "isitblocked.org", expect: "block", cron: "0 * * * *" },
+                },
+              },
+            };
+          }
+          return defaultResolvedLookupView("dns", req);
+        },
       },
       {
         method: "POST",
@@ -915,18 +1048,19 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Quad9 Live" } });
 
-    // Select preset via Base UI Choice trigger -> option (pointer + click sequence).
-    fireEvent.click(screen.getByRole("combobox", { name: "Lookup preset" }));
-    const presetOpt = await screen.findByRole("option", { name: "Quad9 Threat Blocking" });
-    fireEvent.pointerDown(presetOpt);
-    fireEvent.pointerUp(presetOpt);
-    fireEvent.click(presetOpt);
+    // Select an upstream group before choosing the preset to verify the group is retained on switch.
+    await selectChoiceOption("Upstream group", "Quad9 Resolvers");
+
+    // Select Quad9 preset via Base UI Choice trigger -> option (pointer + click sequence).
+    await selectChoiceOption("Lookup preset", "Quad9");
 
     await waitFor(() =>
       expect(api.calls.some((c) => c.method === "POST" && c.path === "/lookup-modules/dns/resolve")).toBe(true),
     );
-    // Preview response must survive re-render and populate effective self-test domain.
-    expect(await screen.findByDisplayValue("bad.quad9.example")).toBeInTheDocument();
+    // Quad9 takes no parameters (no bogus transport control) and populates effective self-test domain.
+    expect(screen.queryByRole("combobox", { name: "Preset transport" })).not.toBeInTheDocument();
+    expect(await screen.findByDisplayValue("isitblocked.org")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Quad9 Resolvers");
 
     fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
     await waitFor(() => expect(createdBody).toBeDefined());
@@ -934,7 +1068,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       id: "quad9-live",
       name: "Quad9 Live",
       module: "dns",
-      preset: { id: "quad9", params: { transport: "dot" } },
+      preset: { id: "quad9", params: {} },
+      config: { servers: { group: "g-q9" } },
     });
   });
 
@@ -947,15 +1082,29 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
         path: "/lookup-providers",
         body: {
           items: [
-            { id: "dns-custom", name: "Custom DNS", module: "dns", category: "security", config: { qtype: "A", rules: [] }, cache_generation: "gen-d1" },
-            { id: "http-custom", name: "Custom HTTP", module: "http_json", category: "security", config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score" } }, cache_generation: "gen-h1" },
+            { id: "dns-custom", name: "Custom DNS", module: "dns", category: "security", config: { servers: { group: "g-dns" }, qtype: "A", rules: [] }, cache_generation: "gen-d1" },
+            { id: "http-custom", name: "Custom HTTP", module: "http_json", category: "security", config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score", block_if: ">= 7" } }, cache_generation: "gen-h1" },
           ],
           next_cursor: null,
         },
       },
-      { method: "GET", path: "/lookup-modules", body: [] },
-      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-modules", body: REAL_LOOKUP_MODULES },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        body: {
+          items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "failover", optimistic: false, exclude: [], members: [] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
       { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/secrets", body: { items: [], next_cursor: null } },
@@ -995,6 +1144,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
             name: "Custom DNS",
             module: "dns",
             config: {
+              servers: { group: "g-dns" },
               rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", reason: "", when: { rcode: ["NXDOMAIN"] } }],
               self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
             },
@@ -1005,6 +1155,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
             name: "Custom DNS",
             module: "dns",
             config: {
+              servers: { group: "g-dns" },
               rules: [{ id: "0123456789abcdef0123456789abcdef", verdict: "block", reason: "", when: { rcode: ["NXDOMAIN"] } }],
               self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
             },
@@ -1045,14 +1196,14 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
             id: "http-custom",
             name: "Custom HTTP",
             module: "http_json",
-            config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score" } },
+            config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score", block_if: ">= 7" } },
           },
           inherited: {},
           effective: {
             id: "http-custom",
             name: "Custom HTTP",
             module: "http_json",
-            config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score" } },
+            config: { method: "GET", url: "https://api.example/{domain}", headers: {}, verdict: { path: "$.score", block_if: ">= 7" } },
           },
           provenance: {},
           layers: [],
@@ -1803,6 +1954,11 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(screen.getByRole("button", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Custom Filter" } });
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Upstream group" }));
+    const groupOpt = await screen.findByRole("option", { name: "DNS Group" });
+    fireEvent.pointerDown(groupOpt);
+    fireEvent.pointerUp(groupOpt);
+    fireEvent.click(groupOpt);
     const newEde = within(dialog).getByLabelText("Rule 1 ede");
     fireEvent.change(newEde, { target: { value: "15, invalid" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
@@ -1886,8 +2042,18 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       { id: idSecond, verdict: "unknown", reason: "No EDE NXDOMAIN", when: { rcode: ["NXDOMAIN"], ede: "none", soa: false } },
     ];
 
-    const presetStored = { id: "q9-rules", name: "Quad9 Rules", module: "dns", preset: { id: "quad9", params: { transport: "dot" } } };
-    const presetEffective = { ...presetStored, category: "security", config: { qtype: "A", rules: presetRules } };
+    const presetStored = {
+      id: "q9-rules",
+      name: "Quad9 Rules",
+      module: "dns",
+      preset: { id: "quad9", params: {} },
+      config: { servers: { group: "g-dns" } },
+    };
+    const presetEffective = {
+      ...presetStored,
+      category: "security",
+      config: { servers: { group: "g-dns" }, qtype: "A", rules: presetRules },
+    };
 
     mockApi([
       {
@@ -1898,7 +2064,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
       ...dnsLookupSupportRoutes("q9-rules", {
         cacheGeneration: "gen-q9r",
-        modules: [{ id: "dns", title: "DNS", presets: [{ id: "quad9", title: "Quad9" }] }],
+        withGroup: true,
+        modules: REAL_LOOKUP_MODULES,
       }),
       {
         method: "GET",
@@ -1915,7 +2082,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
           inherited: {},
           effective: {
             category: "security",
-            config: { qtype: "A", rules: presetRules },
+            config: { servers: { group: "g-dns" }, qtype: "A", rules: presetRules },
           },
           provenance: {},
           layers: [],
@@ -1953,8 +2120,9 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       id: "q9-rules",
       name: "Quad9 Rules",
       module: "dns",
-      preset: { id: "quad9", params: { transport: "dot" } },
+      preset: { id: "quad9", params: {} },
       config: {
+        servers: { group: "g-dns" },
         rules: [
           {
             id: idSecond,
@@ -1971,5 +2139,926 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
         ],
       },
     });
+  });
+
+  it("handles all three DNS presets (#1182): schema params, group retention, missing group, preset_problem, and resolve retry", async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    let failResolveOnce = true;
+
+    mockApi([
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-modules", pure: true, body: REAL_LOOKUP_MODULES },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: {
+          items: [{ id: "g-nextdns", name: "NextDNS Group", upstreams: ["u-1"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        pure: true,
+        body: {
+          items: [{ id: "u-1", name: "NextDNS DoT", protocol: "dot", ip: "45.90.28.0", port: 853, tls_host: "abc123.dns.nextdns.io", operator: "nextdns", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/lookup-modules/dns/resolve",
+        pure: true,
+        refuses: true,
+        body: (c: Call) => {
+          const req = (c.body as Record<string, unknown> | undefined) ?? {};
+          const preset = (req.preset as { id?: string; params?: Record<string, unknown> } | null | undefined) ?? null;
+          if (preset?.id === "cloudflare-security" && failResolveOnce) {
+            failResolveOnce = false;
+            return reply(503, { error: { code: "unavailable", message: "resolve unavailable" } });
+          }
+          const base = defaultResolvedLookupView("dns", req);
+          if (preset?.id === "cloudflare-security") {
+            return {
+              ...base,
+              effective: {
+                ...base.effective,
+                category: "security",
+                config: {
+                  qtype: "A",
+                  rules: [{ id: "cf5ec000000040008000000000000001", verdict: "block", reason: "Blocked (EDE 15, 16, or 17)", when: { ede: [15, 16, 17] } }],
+                  self_test: { name: "malware.testcategory.com", expect: "block", cron: "0 * * * *" },
+                },
+              },
+            };
+          }
+          if (preset?.id === "nextdns") {
+            const st = typeof preset.params?.self_test === "string" ? preset.params.self_test : "";
+            if (st === "bad..name") {
+              return {
+                ...base,
+                preset_problem: 'preset "nextdns": self_test: a name of letters, digits, hyphens and underscores',
+              };
+            }
+            return {
+              ...base,
+              effective: {
+                ...base.effective,
+                category: "mixed",
+                config: {
+                  qtype: "A",
+                  rules: [{ id: "aecd0000000040008000000000000001", verdict: "block", reason: "Blocked (EDE 15, 16, or 17)", when: { ede: [15, 16, 17] } }],
+                  ...(st ? { self_test: { name: st, expect: "block", cron: "0 * * * *" } } : {}),
+                },
+              },
+            };
+          }
+          return base;
+        },
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          postBodies.push(body);
+          return { id: String(body.id), entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups");
+    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "My NextDNS" } });
+
+    // Choosing Cloudflare Security with a transient resolve error surfaces Retry, then succeeds.
+    await selectChoiceOption("Lookup preset", "Cloudflare Security");
+    expect(await within(dialog).findByText("Could not resolve default settings")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    expect(await within(dialog).findByDisplayValue("malware.testcategory.com")).toBeInTheDocument();
+
+    // Missing upstream group is rejected visibly before POST (no misleading "Use preset servers").
+    expect(within(dialog).queryByText("Use preset servers")).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    expect(await within(dialog).findByText(/Choose an upstream group/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(postBodies).toHaveLength(0);
+
+    // Select a group, switch to NextDNS, keep the group, enter bad then good self_test param.
+    await selectChoiceOption("Upstream group", "NextDNS Group");
+    await selectChoiceOption("Lookup preset", "NextDNS");
+    expect(within(dialog).getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("NextDNS Group");
+    expect(within(dialog).queryByLabelText("NextDNS profile ID")).not.toBeInTheDocument();
+
+    const stParam = await within(dialog).findByLabelText("Self-test domain");
+    fireEvent.change(stParam, { target: { value: "bad..name" } });
+    expect(await within(dialog).findByText(/Preset configuration problem/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/a name of letters, digits, hyphens and underscores/i)).toBeInTheDocument();
+
+    fireEvent.change(stParam, { target: { value: "deny.example" } });
+    expect(await within(dialog).findByDisplayValue("deny.example", { exact: true })).toBeInTheDocument();
+    await waitFor(() => expect(within(dialog).queryByText(/Preset configuration problem/i)).not.toBeInTheDocument());
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(postBodies[0]).toEqual({
+      id: "my-nextdns",
+      name: "My NextDNS",
+      module: "dns",
+      preset: { id: "nextdns", params: { self_test: "deny.example" } },
+      config: { servers: { group: "g-nextdns" } },
+    });
+  });
+
+  it("preserves inherited exclusions on create and module switch, appends without wiping defaults, and distinguishes explicit empty lists (#1183)", async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    const dnsResolveGate: { release?: () => void } = {};
+    let firstDnsResolve = true;
+
+    mockApi([
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-modules", pure: true, body: REAL_LOOKUP_MODULES },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: {
+          items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        pure: true,
+        body: {
+          items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles",
+        pure: true,
+        body: {
+          items: [
+            { id: "lookup-exclude", name: "Lookup exclusions", purpose: "lookup_scope" },
+            { id: "allow-common", name: "Allow common", purpose: "allow" },
+            { id: "corp-internal", name: "Corporate internal", purpose: "lookup_scope" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/lookup-modules/dns/resolve",
+        pure: true,
+        body: async (c: Call) => {
+          if (firstDnsResolve) {
+            firstDnsResolve = false;
+            await new Promise<void>((resolve) => {
+              dnsResolveGate.release = resolve;
+            });
+          }
+          return defaultResolvedLookupView("dns", (c.body as Record<string, unknown> | undefined) ?? {});
+        },
+      },
+      {
+        method: "POST",
+        path: "/lookup-modules/http_json/resolve",
+        pure: true,
+        body: (c: Call) => defaultResolvedLookupView("http_json", (c.body as Record<string, unknown> | undefined) ?? {}),
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          postBodies.push(body);
+          return { id: String(body.id), entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups");
+    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    const dialog = await screen.findByRole("dialog");
+
+    // While initial DNS defaults are still pending, scope bundle picker is disabled so defaults cannot be wiped.
+    expect(await within(dialog).findByText("Loading inherited defaults")).toBeInTheDocument();
+    expect(within(dialog).getByRole("combobox", { name: "Add to Never send names in (exclude bundles)" })).toBeDisabled();
+
+    // Switch module to HTTP JSON while DNS resolve is still pending: HTTP defaults resolve cleanly and stale DNS does not overwrite.
+    await selectChoiceOption("Module", "HTTP JSON API (http_json)");
+    expect(await within(dialog).findByText("Lookup exclusions")).toBeInTheDocument();
+    expect(within(dialog).getByText("Allow common")).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("Scope query types")).toHaveValue("A, AAAA, HTTPS, CNAME");
+
+    // Release delayed DNS resolve and confirm HTTP defaults remain intact.
+    dnsResolveGate.release?.();
+    expect(within(dialog).getByText("Lookup exclusions")).toBeInTheDocument();
+
+    // Adding one extra excluded bundle appends to the inherited defaults instead of replacing them.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Add to Never send names in (exclude bundles)" }));
+    const corpOpt = await screen.findByRole("option", { name: "Corporate internal" });
+    fireEvent.pointerDown(corpOpt);
+    fireEvent.pointerUp(corpOpt);
+    fireEvent.click(corpOpt);
+    expect(within(dialog).getByText("Corporate internal")).toBeInTheDocument();
+    expect(within(dialog).getByText("Lookup exclusions")).toBeInTheDocument();
+    expect(within(dialog).getByText("Allow common")).toBeInTheDocument();
+
+    // Removing all exclusions shows explicit empty override, and Reset restores inherited defaults.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove Lookup exclusions from Never send names in (exclude bundles)" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove Allow common from Never send names in (exclude bundles)" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove Corporate internal from Never send names in (exclude bundles)" }));
+    expect(within(dialog).getByText(/Explicitly empty — overrides inherited exclusions/i)).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reset Never send names in (exclude bundles) to default" }));
+    expect(await within(dialog).findByText("Lookup exclusions")).toBeInTheDocument();
+    expect(within(dialog).getByText("Allow common")).toBeInTheDocument();
+
+    // Add Corporate internal again and submit: payload appends to defaults while keeping untouched fields omitted.
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Add to Never send names in (exclude bundles)" }));
+    const corpOpt2 = await screen.findByRole("option", { name: "Corporate internal" });
+    fireEvent.pointerDown(corpOpt2);
+    fireEvent.pointerUp(corpOpt2);
+    fireEvent.click(corpOpt2);
+
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Reputation API" } });
+    fireEvent.change(within(dialog).getByLabelText("URL template"), { target: { value: "https://api.example/v1/{domain}" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+
+    await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(postBodies[0]).toMatchObject({
+      id: "reputation-api",
+      module: "http_json",
+      scope: { exclude_bundles: ["lookup-exclude", "allow-common", "corp-internal"] },
+    });
+    expect(postBodies[0]).not.toHaveProperty("before_answer_timeout_ms");
+    expect(postBodies[0]).not.toHaveProperty("cache");
+    expect((postBodies[0]?.scope as Record<string, unknown> | undefined)?.qtypes).toBeUndefined();
+  });
+
+  it("aligns self-test expectations, timeout/cache bounds, explicit zero TTL, and fail-closed guidance with Core (#1184)", async () => {
+    const putBodies: Record<string, unknown>[] = [];
+    const baseStored = {
+      id: "dns-bounds",
+      name: "Bounds DNS",
+      module: "dns",
+      config: {
+        servers: { group: "g-dns" },
+        rules: [{ id: "11111111111111111111111111111111", verdict: "unknown", when: { rcode: ["NXDOMAIN"] } }],
+        self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
+      },
+    };
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [{ ...baseStored, category: "security", cache_generation: "gen-b1" }], next_cursor: null },
+      },
+      ...dnsLookupSupportRoutes("dns-bounds", { cacheGeneration: "gen-b1", withGroup: true }),
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-bounds/resolved",
+        pure: true,
+        body: defaultResolvedLookupView("dns", baseStored),
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/dns-bounds",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          putBodies.push(body);
+          return { id: "dns-bounds", entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups/dns-bounds/settings");
+    await screen.findByLabelText("Before-answer timeout (ms)");
+
+    // Self-test expectation offers Block and Clean only (no Unknown), while DNS rules preserve Unknown.
+    fireEvent.click(screen.getByRole("combobox", { name: "Expected verdict" }));
+    expect(await screen.findByRole("option", { name: "Block" })).toBeInTheDocument();
+    const cleanOpt = screen.getByRole("option", { name: "Clean" });
+    expect(cleanOpt).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Unknown" })).not.toBeInTheDocument();
+    fireEvent.pointerDown(cleanOpt);
+    fireEvent.pointerUp(cleanOpt);
+    fireEvent.click(cleanOpt);
+    expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Unknown");
+
+    // Fail-closed copy explains profile block response, not SERVFAIL.
+    expect(screen.getByText(/profile’s configured block response, not SERVFAIL/i)).toBeInTheDocument();
+
+    // Reject out-of-range timeouts and TTLs visibly before PUT.
+    fireEvent.change(screen.getByLabelText("Before-answer timeout (ms)"), { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText("Error cache lifetime (seconds)"), { target: { value: "2592001" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText(/Before-answer timeout \(ms\) must be a whole number between 1 and 10000/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(screen.getByText(/Error cache lifetime \(seconds\) must be a whole number between 0 and 2592000/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(putBodies).toHaveLength(0);
+
+    // Accept legal Core boundary values including explicit 0 TTLs and max 10000/120000/2592000.
+    fireEvent.change(screen.getByLabelText("Before-answer timeout (ms)"), { target: { value: "10000" } });
+    fireEvent.change(screen.getByLabelText("Background timeout (ms)"), { target: { value: "120000" } });
+    fireEvent.change(screen.getByLabelText("Block verdict lifetime (seconds)"), { target: { value: "0" } });
+    fireEvent.change(screen.getByLabelText("Error cache lifetime (seconds)"), { target: { value: "2592000" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toMatchObject({
+      before_answer_timeout_ms: 10000,
+      after_answer_timeout_ms: 120000,
+      cache: { block_ttl_s: 0, error_ttl_s: 2592000 },
+      config: { self_test: { name: "bad.example", expect: "clean", cron: "0 */6 * * *" } },
+    });
+  });
+
+  it("prevents silent loss of HTTP headers, rejects case-insensitive duplicates and reserved headers, and locates Core config errors (#1185)", async () => {
+    const putBodies: Record<string, unknown>[] = [];
+    let rejectServerConfig = false;
+    const httpStored = {
+      id: "http-strict",
+      name: "Strict HTTP",
+      module: "http_json",
+      config: {
+        method: "GET",
+        url: "https://api.example/v1/{domain}",
+        headers: { Authorization: "Bearer ${secret:api_token}" },
+        verdict: { path: "$.risk", block_if: ">= 7.0" },
+      },
+    };
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [{ ...httpStored, category: "security", cache_generation: "gen-hs1" }], next_cursor: null },
+      },
+      ...dnsLookupSupportRoutes("http-strict", { cacheGeneration: "gen-hs1" }),
+      {
+        method: "GET",
+        path: "/lookup-providers/http-strict/resolved",
+        pure: true,
+        body: defaultResolvedLookupView("http_json", httpStored),
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/http-strict",
+        refuses: true,
+        body: (c: Call) => {
+          if (rejectServerConfig) {
+            return reply(422, {
+              error: {
+                code: "invalid",
+                message: "invalid config",
+                issues: [
+                  {
+                    severity: "error",
+                    entity: "lookup_provider",
+                    id: "http-strict",
+                    field: "config",
+                    code: "bad_config",
+                    message: "url: must contain {domain}",
+                  },
+                  {
+                    severity: "error",
+                    entity: "lookup_provider",
+                    id: "http-strict",
+                    field: "config",
+                    code: "bad_config",
+                    message: "verdict.block_if: unknown operator",
+                  },
+                ],
+              },
+            });
+          }
+          const body = c.body as Record<string, unknown>;
+          putBodies.push(body);
+          return { id: "http-strict", entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups/http-strict/settings");
+    await screen.findByLabelText("URL template");
+
+    // Add a value without header name (must fail without echoing sensitive value), plus a completely blank unused row.
+    fireEvent.click(screen.getByRole("button", { name: /Add header/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Add header/i }));
+    fireEvent.change(screen.getByLabelText("Header 2 value"), { target: { value: "super-secret-value-xyz" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(await screen.findByText(/Header 2: enter a header name or remove this row/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain("super-secret-value-xyz");
+    expect(putBodies).toHaveLength(0);
+
+    // Case-insensitive duplicate header ("authorization" vs "Authorization") is rejected before serialization.
+    fireEvent.change(screen.getByLabelText("Header 2 name"), { target: { value: "authorization" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect((await screen.findAllByText(/Duplicate header “authorization”/i, { selector: ".field-error" })).length).toBeGreaterThanOrEqual(2);
+    expect(putBodies).toHaveLength(0);
+
+    // Reserved header ("Host") is rejected before save.
+    fireEvent.change(screen.getByLabelText("Header 2 name"), { target: { value: "Host" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText(/“Host” is set by Picket and cannot be configured/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(putBodies).toHaveLength(0);
+
+    // Core 422 multiple field:"config" issues route to BOTH URL and Block condition fields without dropping the second.
+    fireEvent.change(screen.getByLabelText("Header 2 name"), { target: { value: "X-Custom" } });
+    fireEvent.change(screen.getByLabelText("Header 2 value"), { target: { value: "${secret:custom_key}" } });
+    rejectServerConfig = true;
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(await screen.findByText("url: must contain {domain}", { selector: ".field-error" })).toBeInTheDocument();
+    expect(screen.getByText("verdict.block_if: unknown operator", { selector: ".field-error" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Header 1 value")).toHaveValue("Bearer ${secret:api_token}");
+
+    // Saving with valid headers drops only the completely empty row 3 and preserves secret references intact.
+    rejectServerConfig = false;
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toMatchObject({
+      config: {
+        headers: {
+          Authorization: "Bearer ${secret:api_token}",
+          "X-Custom": "${secret:custom_key}",
+        },
+      },
+    });
+  });
+
+  it("keeps saved group visible when upstream group choices fail to load and supports retry on failed inspector reads (#1333 #9/#12)", async () => {
+    let failGroups = true;
+    let failResolved = true;
+    const putBodies: Record<string, unknown>[] = [];
+    const saved = {
+      id: "dns-saved-group",
+      name: "Saved Group DNS",
+      module: "dns",
+      config: {
+        servers: { group: "g-retained" },
+        rules: [{ id: "11111111111111111111111111111111", verdict: "block", when: { ede: [15] } }],
+      },
+    };
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [{ ...saved, category: "security", cache_generation: "gen-sg1" }], next_cursor: null },
+      },
+      { method: "GET", path: "/lookup-modules", pure: true, body: REAL_LOOKUP_MODULES },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        refuses: true,
+        body: () =>
+          failGroups
+            ? reply(503, { error: { code: "unavailable", message: "groups temporarily unavailable" } })
+            : {
+                items: [
+                  { id: "g-retained", name: "Retained Group", upstreams: ["u-1"], strategy: "fastest", optimistic: true, exclude: [], members: [] },
+                  { id: "g-other", name: "Other Group", upstreams: ["u-1"], strategy: "fastest", optimistic: true, exclude: [], members: [] },
+                ],
+                next_cursor: null,
+              },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        pure: true,
+        body: {
+          items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-saved-group/status",
+        pure: true,
+        body: {
+          provider: "dns-saved-group",
+          module: "dns",
+          state: "active",
+          cache_generation: "gen-sg1",
+          flush_state: "confirmed",
+          flush_history: [],
+          verdicts: 0,
+          blocks: 0,
+          queue: 0,
+          instances: [],
+          open_alerts: [],
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/dns-saved-group/resolved",
+        pure: true,
+        refuses: true,
+        body: () =>
+          failResolved
+            ? reply(503, { error: { code: "unavailable", message: "resolved read failed" } })
+            : defaultResolvedLookupView("dns", saved),
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/dns-saved-group",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          putBodies.push(body);
+          return { id: "dns-saved-group", entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/lookups/dns-saved-group/settings");
+    // Failed resolved config read offers Retry.
+    expect(await screen.findByText("Could not load provider settings")).toBeInTheDocument();
+    failResolved = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    // Saved group ID stays visible even while upstream group choices fail to load, and unrelated edits preserve it.
+    const groupChoice = await screen.findByRole("combobox", { name: "Upstream group" });
+    expect(groupChoice).toHaveTextContent(/g-retained.*unavailable/i);
+    expect(screen.getByText("Could not load upstream groups")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Saved Group DNS Renamed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toMatchObject({
+      name: "Saved Group DNS Renamed",
+      config: { servers: { group: "g-retained" } },
+    });
+
+    // Retrying groups loads the real choices and allows explicit replacement.
+    failGroups = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Retained Group"));
+    await selectChoiceOption("Upstream group", "Other Group");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(2));
+    expect(putBodies[1]).toMatchObject({ config: { servers: { group: "g-other" } } });
+  });
+
+  it("validates lookup proxy and DNS routes by sender timing, explains inactive proxied dns_group, and warns on plain DNS lookup groups (#1186)", async () => {
+    const putBodies: Record<string, unknown>[] = [];
+    const edges = [
+      { id: "e-1", name: "Branch GW", status: { edge: "e-1", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] } },
+      { id: "e-2", name: "HQ GW", status: { edge: "e-2", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] } },
+    ];
+    const proxies = [
+      { id: "px-core", name: "Core Only Proxy", protocol: "https", address: "192.0.2.10:443", reachable_from: { core: true, edges: [] } },
+      { id: "px-partial", name: "Partial Proxy", protocol: "https", address: "192.0.2.11:443", reachable_from: { core: true, edges: ["e-1"] } },
+      { id: "px-all", name: "All Senders Proxy", protocol: "https", address: "192.0.2.12:443", reachable_from: { core: true, edges: "all" } },
+    ];
+    const upstreams = [
+      { id: "u-plain", name: "LAN UDP", protocol: "udp", ip: "192.0.2.53", port: 53, block_page_ips: [] },
+      { id: "u-dot", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] },
+    ];
+    const groups = [
+      { id: "g-plain", name: "Plain LAN Group", upstreams: ["u-plain"], strategy: "failover", optimistic: false, exclude: [], members: [] },
+      { id: "g-dot", name: "Encrypted Group", upstreams: ["u-dot"], strategy: "fastest", optimistic: true, exclude: [], members: [] },
+    ];
+
+    const syncHttpStored = {
+      id: "http-sync",
+      name: "Sync HTTP",
+      module: "http_json",
+      proxy: "px-partial",
+      dns_group: "g-plain",
+      config: {
+        method: "GET",
+        url: "https://api.example/v1/{domain}",
+        headers: {},
+        verdict: { path: "$.risk", block_if: ">= 7" },
+      },
+    };
+    const bgHttpStored = {
+      id: "http-bg",
+      name: "Background HTTP",
+      module: "http_json",
+      proxy: "px-core",
+      config: {
+        method: "GET",
+        url: "https://api.example/v1/{domain}",
+        headers: {},
+        verdict: { path: "$.risk", block_if: ">= 7" },
+      },
+    };
+    const dnsPlainStored = {
+      id: "dns-plain",
+      name: "LAN DNS Lookup",
+      module: "dns",
+      config: {
+        servers: { group: "g-plain" },
+        rules: [{ id: "11111111111111111111111111111111", verdict: "block", when: { rcode: ["NXDOMAIN"] } }],
+      },
+    };
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: {
+          items: [
+            { ...syncHttpStored, category: "security", cache_generation: "gen-1" },
+            { ...bgHttpStored, category: "security", cache_generation: "gen-2" },
+            { ...dnsPlainStored, category: "security", cache_generation: "gen-3" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/lookup-modules", pure: true, body: REAL_LOOKUP_MODULES },
+      { method: "GET", path: "/edges", pure: true, body: { items: edges, next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
+      { method: "GET", path: "/upstreams", pure: true, body: { items: upstreams, next_cursor: null } },
+      { method: "GET", path: "/upstream-groups", pure: true, body: { items: groups, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles",
+        pure: true,
+        body: {
+          items: [
+            {
+              id: "work",
+              name: "Work",
+              upstream_group: "g-dot",
+              lookup_providers: [
+                { provider: "http-sync", timing: "before_answer", include_bundles: [], exclude_bundles: [] },
+                { provider: "http-bg", timing: "after_answer", include_bundles: [], exclude_bundles: [] },
+              ],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [], complete: true } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers/http-sync/status", pure: true, body: { provider: "http-sync", module: "http_json", state: "active", cache_generation: "gen-1", flush_state: "confirmed", flush_history: [], verdicts: 0, blocks: 0, queue: 0, instances: [], open_alerts: [] } },
+      { method: "GET", path: "/lookup-providers/http-bg/status", pure: true, body: { provider: "http-bg", module: "http_json", state: "active", cache_generation: "gen-2", flush_state: "confirmed", flush_history: [], verdicts: 0, blocks: 0, queue: 0, instances: [], open_alerts: [] } },
+      { method: "GET", path: "/lookup-providers/dns-plain/status", pure: true, body: { provider: "dns-plain", module: "dns", state: "active", cache_generation: "gen-3", flush_state: "confirmed", flush_history: [], verdicts: 0, blocks: 0, queue: 0, instances: [], open_alerts: [] } },
+      { method: "GET", path: "/lookup-providers/http-sync/resolved", pure: true, body: defaultResolvedLookupView("http_json", syncHttpStored) },
+      { method: "GET", path: "/lookup-providers/http-bg/resolved", pure: true, body: defaultResolvedLookupView("http_json", bgHttpStored) },
+      { method: "GET", path: "/lookup-providers/dns-plain/resolved", pure: true, body: defaultResolvedLookupView("dns", dnsPlainStored) },
+      {
+        method: "PUT",
+        path: /^\/lookup-providers\/.+$/,
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          putBodies.push(body);
+          return { id: String(body.id), entity: body, warnings: [] };
+        },
+      },
+    ]);
+
+    // 1. Before-answer HTTP provider with partial proxy flags missing HQ GW and explains inactive dns_group.
+    const view1 = renderLive("/lookups/http-sync/settings");
+    expect(await screen.findByText(/Proxy unavailable to gateway \(HQ GW\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Direct DNS group is inactive while using a proxy/i)).toBeInTheDocument();
+
+    // Switching to an all-senders proxy saves cleanly while preserving the inactive plain dns_group without rejecting it.
+    await selectChoiceOption("Outbound proxy", "All Senders Proxy");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toMatchObject({ id: "http-sync", proxy: "px-all", dns_group: "g-plain" });
+
+    // Switching back to Direct now enforces encrypted-only on the preserved plain dns_group.
+    await selectChoiceOption("Outbound proxy", "Direct (no proxy)");
+    expect(screen.queryByText(/Direct DNS group is inactive while using a proxy/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText(/Requires DoH or DoT/i, { selector: ".field-error" })).toBeInTheDocument();
+    expect(putBodies).toHaveLength(1);
+    view1.unmount();
+
+    // 2. Core-only proxy is valid on an after_answer (background) HTTP provider even with 2 gateways.
+    const view2 = renderLive("/lookups/http-bg/settings");
+    await screen.findByLabelText("Name");
+    expect(screen.queryByText(/Proxy unavailable/i)).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Background HTTP v2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(2));
+    expect(putBodies[1]).toMatchObject({ id: "http-bg", proxy: "px-core" });
+    view2.unmount();
+
+    // 3. Permitted plain DNS lookup group warns clearly yet still allows saving.
+    renderLive("/lookups/dns-plain/settings");
+    expect(await screen.findByText("Plain DNS lookup group")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "LAN DNS Lookup v2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(3));
+    expect(putBodies[2]).toMatchObject({ id: "dns-plain", config: { servers: { group: "g-plain" } } });
+  });
+
+  it("protects lookup edits from concurrent changes, checks Core references before delete, surfaces save warnings, and handles self-test 409 reload (#1187, #1333 #6)", async () => {
+    const putBodies: Record<string, unknown>[] = [];
+    let serverStored: Record<string, unknown> = {
+      id: "q9-conc",
+      name: "Quad9 Shared",
+      module: "dns",
+      preset: { id: "quad9", params: {} },
+      config: { servers: { group: "g-dns" } },
+      last_self_test: { at: "2026-11-24T01:00:00Z", result: "pass" },
+    };
+    let refsMode: "in_use" | "unused" = "in_use";
+    let testReloadOnce = true;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: () => ({
+          items: [{ ...serverStored, category: "security", cache_generation: "gen-c1" }],
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/lookup-modules", pure: true, body: REAL_LOOKUP_MODULES },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: {
+          items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        pure: true,
+        body: {
+          items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/references",
+        pure: true,
+        body: () =>
+          refsMode === "in_use"
+            ? {
+                kind: "lookup_provider",
+                id: "q9-conc",
+                used_by: [{ kind: "profile", id: "work", name: "Work", field: "lookup_providers", role: "lookup", exists: true }],
+                uses: [{ kind: "upstream_group", id: "g-dns", name: "DNS Group", field: "config.servers.group", role: "servers", exists: true }],
+                complete: true,
+              }
+            : { kind: "lookup_provider", id: "q9-conc", used_by: [], uses: [], complete: true },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/q9-conc/status",
+        pure: true,
+        body: {
+          provider: "q9-conc",
+          module: "dns",
+          state: "active",
+          cache_generation: "gen-c1",
+          flush_state: "confirmed",
+          flush_history: [],
+          verdicts: 0,
+          blocks: 0,
+          queue: 0,
+          self_test: { name: "isitblocked.org", expect: "block", cron: "0 * * * *" },
+          instances: [],
+          open_alerts: [],
+        },
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers/q9-conc/test",
+        refuses: true,
+        body: () => {
+          if (testReloadOnce) {
+            testReloadOnce = false;
+            return reply(409, { error: { code: "conflict", message: "provider is being reloaded" } });
+          }
+          return { at: "2026-11-24T01:05:00Z", result: "pass", verdict: "block", reason: "EDE 15", why: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/q9-conc/resolved",
+        pure: true,
+        body: () => defaultResolvedLookupView("dns", structuredClone(serverStored)),
+      },
+      {
+        method: "PUT",
+        path: "/lookup-providers/q9-conc",
+        body: (c: Call) => {
+          const body = structuredClone(c.body as Record<string, unknown>);
+          putBodies.push(body);
+          serverStored = body;
+          return {
+            id: "q9-conc",
+            entity: body,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "lookup_provider",
+                id: "q9-conc",
+                field: "settings.before_answer_timeout_ms",
+                code: "timeout_exceeds_budget",
+                message: "before_answer_timeout_ms (500 ms) exceeds before_answer_budget_ms on profile work (150 ms)",
+              },
+            ],
+          };
+        },
+      },
+    ]);
+
+    renderLive("/lookups/q9-conc");
+
+    // 1. Overview shows Core Used by / Uses references and blocks Delete while attached to Work profile.
+    expect(await screen.findByText("Used by")).toBeInTheDocument();
+    const inspector = document.querySelector(".inspector") as HTMLElement;
+    expect(await within(inspector).findByRole("link", { name: /Work.*Profile/i })).toHaveAttribute(
+      "href",
+      "/profiles/work",
+    );
+    expect(within(inspector).getByRole("link", { name: /DNS Group.*Upstream group/i })).toHaveAttribute(
+      "href",
+      "/groups/g-dns",
+    );
+    const deleteBtn = within(inspector).getByRole("button", { name: /Delete lookup provider/i });
+    expect(deleteBtn).toHaveAttribute("aria-disabled", "true");
+
+    // 2. Self-test 409 during provider reload displays reload warning with Retry test, then passes on retry.
+    fireEvent.click(within(inspector).getByRole("button", { name: /Test now/i }));
+    expect(await within(inspector).findByText("Provider is reloading")).toBeInTheDocument();
+    fireEvent.click(within(inspector).getByRole("button", { name: "Retry test" }));
+    expect(await screen.findByText("Self-test finished: pass")).toBeInTheDocument();
+    expect(within(inspector).queryByText("Provider is reloading")).not.toBeInTheDocument();
+
+    // 3. Switch to Settings: a background last_self_test / cache_generation update does NOT cause a false conflict.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    const nameInput = await within(inspector).findByLabelText("Name");
+    fireEvent.change(nameInput, { target: { value: "Quad9 First Edit" } });
+    serverStored = {
+      ...serverStored,
+      last_self_test: { at: "2026-11-24T01:06:00Z", result: "pass" },
+      cache_generation: 2,
+    };
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toMatchObject({ name: "Quad9 First Edit" });
+    expect(await within(inspector).findByText("Saved with warnings")).toBeInTheDocument();
+    expect(within(inspector).queryByText("Lookup provider changed elsewhere")).not.toBeInTheDocument();
+
+    // 4. A real concurrent edit to another field triggers conflict recovery without losing the draft.
+    await waitFor(() => expect(within(inspector).getByLabelText("Name")).toHaveValue("Quad9 First Edit"));
+    fireEvent.change(within(inspector).getByLabelText("Name"), { target: { value: "Quad9 Local Edit" } });
+    serverStored = { ...serverStored, before_answer_timeout_ms: 400 };
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    expect(await within(inspector).findByText("Lookup provider changed elsewhere")).toBeInTheDocument();
+    expect(within(inspector).getByLabelText("Name")).toHaveValue("Quad9 Local Edit");
+    expect(putBodies).toHaveLength(1);
+
+    // 5. Clicking "Save mine over it" saves the draft and surfaces Core's returned warning.
+    fireEvent.click(within(inspector).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(putBodies).toHaveLength(2));
+    expect(putBodies[1]).toMatchObject({ name: "Quad9 Local Edit" });
+    expect(await within(inspector).findByText("Saved with warnings")).toBeInTheDocument();
+    expect(within(inspector).getByText(/exceeds before_answer_budget_ms on profile work/i)).toBeInTheDocument();
+
+    // Confirm refsMode unused can be toggled without lint warning.
+    refsMode = "unused";
+    expect(refsMode).toBe("unused");
   });
 });

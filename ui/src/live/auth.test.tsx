@@ -1021,6 +1021,12 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
       {
         method: "GET",
+        path: "/references",
+        pure: true,
+        body: { kind: "upstream", id: "u-1", used_by: [], uses: [], complete: true },
+      },
+      {
+        method: "GET",
         path: "/upstreams/u-1/health",
         body: { upstream_id: "u-1", sender: "core", sender_name: "Core", online: true, paths: [] },
       },
@@ -1105,23 +1111,25 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.click(within(restoredParent).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream" })).not.toBeInTheDocument());
 
-    // 3. Open Account menu and destructive Delete dialog; expire -> both close, delete never auto-resumes on reauth.
+    // 3. Open destructive Delete confirmation; expire -> confirmation closes and delete never auto-resumes on reauth.
     fireEvent.click(screen.getByRole("link", { name: /Quad9 DoT/i }));
-    const deleteBtn = await screen.findByRole("button", { name: /Delete upstream/i });
-    fireEvent.click(deleteBtn);
-    expect(await screen.findByRole("dialog", { name: /Delete this upstream/i })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Delete upstream/i })).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Delete upstream/i }));
+    expect(await screen.findByRole("button", { name: "Confirm delete" })).toBeInTheDocument();
 
     expired = true;
     await act(async () => {
       await session.confirm();
     });
     expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
-    expect(screen.queryByRole("dialog", { name: /Delete this upstream/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Confirm delete" })).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
-    expect(screen.queryByRole("dialog", { name: /Delete this upstream/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Confirm delete" })).not.toBeInTheDocument();
     expect(deleteCalls).toBe(0);
 
     // 4. Open Account menu and expire -> menu closes.

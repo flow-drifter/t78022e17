@@ -1,14 +1,23 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { qk } from "@/api/queries/keys";
-import type { ForwardZoneDef, ProfileDef, ProxyDef, UpstreamDef, UpstreamGroupDef } from "@/api/types";
+import type {
+  EdgeView,
+  ForwardZoneDef,
+  LookupProviderDef,
+  ProfileDef,
+  ProxyDef,
+  UpstreamDef,
+  UpstreamGroupDef,
+} from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, type Call, type Route } from "@/test/mock-api";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { NetStore } from "@/test/net-model";
 import { LiveApp } from "./app";
 import {
   classifyLiveDnsGroups,
   encryptedGroupUnavailableReason,
+  groupConsumerRequirements,
   isProxyReachableFromCore,
   lookupGroupUnavailableReason,
 } from "./dns-groups";
@@ -524,7 +533,9 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
       },
       { method: "PUT", path: "/settings", body: () => ({}) },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstreams/q9-omit/resolved", pure: true, body: () => store.upstreamView("q9-omit") },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups/g-q9/resolved", pure: true, body: () => store.groupView("g-q9") },
       { method: "GET", path: "/proxies", pure: true, body: () => ({ items: proxies, next_cursor: null }) },
       {
         method: "GET",
@@ -631,7 +642,9 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
         },
       },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstreams/q9-omit/resolved", pure: true, body: () => store.upstreamView("q9-omit") },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups/g-q9/resolved", pure: true, body: () => store.groupView("g-q9") },
       {
         method: "POST",
         path: "/upstream-groups",
@@ -756,7 +769,9 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     const api = mockApi([
       { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstreams/q9-omit/resolved", pure: true, body: () => store.upstreamView("q9-omit") },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups/g-q9/resolved", pure: true, body: () => store.groupView("g-q9") },
       { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/profiles", pure: true, body: () => profilesDeferred },
       ...makeEmptyDnssecRoutes(),
@@ -866,7 +881,9 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     mockApi([
       { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
       { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstreams/q9-omit/resolved", pure: true, body: () => store.upstreamView("q9-omit") },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups/g-q9/resolved", pure: true, body: () => store.groupView("g-q9") },
       { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
       { method: "GET", path: "/profiles", pure: true, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
@@ -943,12 +960,13 @@ describe("live #1067 upstream provider identity", () => {
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     await screen.findByLabelText("Name");
 
-    // Switching Preset -> Custom reveals an empty DNS provider input (no preset operator leaked).
+    // Switching Preset -> Custom preserves the preset's effective operator until edited or cleared.
     await chooseOption("Preset", "Custom (no preset)");
     const providerInput = await screen.findByLabelText("DNS provider");
-    expect(providerInput).toHaveValue("");
+    expect(providerInput).toHaveValue("quad9");
 
     // Blank provider is rejected once (not duplicated as saveError) and sends no PUT.
+    fireEvent.change(providerInput, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findAllByText("Enter a value for DNS provider.")).toHaveLength(1);
     expect(updatedBodies).toHaveLength(0);
@@ -981,11 +999,13 @@ describe("live #1067 upstream provider identity", () => {
     expect(await screen.findByText(/avoid asking a DNS provider to double-check its own answers/i)).toBeInTheDocument();
     fireEvent.click(helpBtn);
 
-    // Preset -> Custom keeps provider input blank.
+    // Preset -> Custom preserves effective preset operator; clearing it tests custom provider validation.
     await chooseOption("Preset", "Quad9", dialog);
+    await waitFor(() => expect(within(dialog).getByLabelText<HTMLInputElement>("IP address").value).toBe("9.9.9.9"));
     await chooseOption("Preset", "Custom (no preset)", dialog);
     const providerInput = within(dialog).getByLabelText("DNS provider");
-    expect(providerInput).toHaveValue("");
+    expect(providerInput).toHaveValue("quad9");
+    fireEvent.change(providerInput, { target: { value: "" } });
 
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Office resolver" } });
     await chooseOption("Protocol", "Plain DNS (UDP)", dialog);
@@ -1036,5 +1056,794 @@ describe("live #1067 upstream provider identity", () => {
     expect(reuseInput).toHaveValue("office-dns");
     expect(await screen.findByRole("option", { name: "office-dns" })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /as a new name/i })).not.toBeInTheDocument();
+  });
+});
+
+describe("live #1333 upstreams and upstream groups parity", () => {
+  it("offers only Fastest and Failover strategies, renders oneOf/const address options with defaults, and preserves overrides and excluded members across same-preset parameter changes", async () => {
+    const store = new NetStore(
+      [
+        { id: "q9-omit", name: "Quad9 Omitted Params", preset: { id: "quad9", params: {} } },
+      ],
+      [
+        { id: "g-q9", name: "Quad9 Group", preset: { id: "quad9", params: { transport: "dot" } }, exclude: ["v6b"] },
+      ],
+    );
+    const trustStores = [{ id: "corp-ca", name: "Corp CA", mozilla_roots: true, pem: "" }];
+    const savedUpstreams: Record<string, unknown>[] = [];
+    const savedGroups: Record<string, unknown>[] = [];
+
+    mockApi([
+      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstreams/q9-omit/resolved", pure: true, body: () => store.upstreamView("q9-omit") },
+      { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups/g-q9/resolved", pure: true, body: () => store.groupView("g-q9") },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: trustStores, next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      { method: "GET", path: "/upstreams/q9-omit/health", pure: true, body: { upstream_id: "q9-omit", sender: "core", paths: [] } },
+      { method: "GET", path: "/upstream-groups/g-q9/health", pure: true, body: { group_id: "g-q9", sender: "core", strategy: "fastest", members: [] } },
+      {
+        method: "PUT",
+        path: "/upstreams/q9-omit",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          savedUpstreams.push(body);
+          store.upstreams = store.upstreams.map((u) => (u.id === "q9-omit" ? body : u));
+          return { id: "q9-omit", entity: store.upstream("q9-omit") ?? body, warnings: [] };
+        },
+      },
+      {
+        method: "PUT",
+        path: "/upstream-groups/g-q9",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          savedGroups.push(body);
+          store.groups = store.groups.map((g) => (g.id === "g-q9" ? body : g));
+          return { id: "g-q9", entity: store.group("g-q9") ?? body, warnings: [] };
+        },
+      },
+    ]);
+
+    // 1. Upstream editor: schema oneOf/const renders Address as a Choice with descriptions and defaults omitted params.
+    renderLive("/upstreams/q9-omit/settings");
+    const addrCombo = await screen.findByRole("combobox", { name: "Address" });
+    expect(addrCombo).toHaveTextContent(/V4A — The first IPv4 address\./);
+    expect(screen.getByRole("combobox", { name: "Transport" })).toHaveTextContent("DNS over TLS (DoT)");
+
+    // Add custom overrides (trust store, custom port, custom TLS hostname), then change same-preset address and transport.
+    await chooseOption("Trust store", "Corp CA");
+    fireEvent.change(screen.getByLabelText("Port"), { target: { value: "8853" } });
+    fireEvent.change(screen.getByLabelText("TLS hostname"), { target: { value: "custom.quad9.net" } });
+    await chooseOption("Address", /V4B — The second IPv4 address\./);
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("IP address").value).toBe("149.112.112.112"));
+    expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("8853");
+    expect(screen.getByLabelText<HTMLInputElement>("TLS hostname").value).toBe("custom.quad9.net");
+    expect(screen.getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Corp CA");
+
+    // Switching transport dot -> doh -> dot drops stale DoH path while keeping applicable overrides.
+    await chooseOption("Transport", "DNS over HTTPS (DoH)");
+    fireEvent.change(await screen.findByLabelText("DoH path"), { target: { value: "/custom-doh" } });
+    await chooseOption("Transport", "DNS over TLS (DoT)");
+    expect(screen.queryByLabelText("DoH path")).not.toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("8853");
+    expect(screen.getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Corp CA");
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedUpstreams).toHaveLength(1));
+    expect(savedUpstreams[0]).toMatchObject({
+      preset: { id: "quad9", params: { transport: "dot", address: "v4b" } },
+      port: 8853,
+      tls_host: "custom.quad9.net",
+      trust_store: "corp-ca",
+    });
+    expect(savedUpstreams[0]).not.toHaveProperty("path");
+
+    // 2. Group editor: only Fastest and Failover strategies exist, and same-preset param change preserves exclude.
+    navigateLive("/groups/g-q9/settings");
+    await screen.findByRole("combobox", { name: "Selection strategy" });
+    await openChoice("Selection strategy");
+    expect(screen.getByRole("option", { name: "Fastest" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Failover (in order)" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Round-robin/i })).not.toBeInTheDocument();
+    await closeChoice("Selection strategy");
+
+    const v6bSwitch = await screen.findByRole("switch", { name: /V6B/i });
+    expect(v6bSwitch).toHaveAttribute("aria-checked", "false");
+    await chooseOption("Transport", "DNS over HTTPS (DoH)");
+    await waitFor(() => expect(screen.getByRole("switch", { name: /V6B.*DoH/i })).toHaveAttribute("aria-checked", "false"));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedGroups).toHaveLength(1));
+    expect(savedGroups[0]).toMatchObject({
+      preset: { id: "quad9", params: { transport: "doh" } },
+      exclude: ["v6b"],
+    });
+  });
+
+  it("preserves effective port, hostname, path, and operator on preset detach, clears hidden fields on protocol changes, and reloads identically in both upstream editors", async () => {
+    const store = new NetStore(
+      [
+        {
+          id: "q9-doh",
+          name: "Quad9 DoH",
+          preset: { id: "quad9", params: { transport: "doh", address: "v4a" } },
+        },
+      ],
+      [],
+    );
+    const trustStores = [{ id: "corp-ca", name: "Corp CA", mozilla_roots: true, pem: "" }];
+    const putBodies: Record<string, unknown>[] = [];
+    const postBodies: Record<string, unknown>[] = [];
+
+    const makeRoutes = (): Route[] => [
+      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: trustStores, next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      { method: "GET", path: "/upstreams/q9-doh/health", pure: true, body: { upstream_id: "q9-doh", sender: "core", paths: [] } },
+      {
+        method: "PUT",
+        path: "/upstreams/q9-doh",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          putBodies.push(body);
+          store.upstreams = store.upstreams.map((u) => (u.id === "q9-doh" ? body : u));
+          return { id: "q9-doh", entity: store.upstream("q9-doh") ?? body, warnings: [] };
+        },
+      },
+      {
+        method: "POST",
+        path: "/upstreams",
+        status: 201,
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          postBodies.push(body);
+          store.upstreams = [...store.upstreams, body];
+          return { id: String(body.id), entity: store.upstream(String(body.id)) ?? body, warnings: [] };
+        },
+      },
+    ];
+
+    // 1. UpstreamSettingsForm: preset-backed DoH -> protocol override to DoT updates port 443 -> 853, sends path: null, refreshes preview.
+    const api = mockApi(makeRoutes());
+    const first = renderLive("/upstreams/q9-doh/settings");
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("443"));
+    expect(screen.getByLabelText<HTMLInputElement>("DoH path").value).toBe("/dns-query");
+
+    await chooseOption("Protocol", "DNS over TLS (DoT)");
+    expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("853");
+    expect(screen.queryByLabelText("DoH path")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        api.calls.some(
+          (c) =>
+            c.method === "POST" &&
+            c.path === "/upstream-drafts/resolve" &&
+            (c.body as Record<string, unknown>).path === null &&
+            (c.body as Record<string, unknown>).protocol === "dot",
+        ),
+      ).toBe(true),
+    );
+
+    // Cancel and detach Quad9 DoH preset -> Custom: preserves 443, dns.quad9.net, /dns-query, quad9, saves, and reloads with 443!
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("443"));
+    await chooseOption("Preset", "Custom (no preset)");
+    expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("443");
+    expect(screen.getByLabelText<HTMLInputElement>("IP address").value).toBe("9.9.9.9");
+    expect(screen.getByLabelText<HTMLInputElement>("TLS hostname").value).toBe("dns.quad9.net");
+    expect(screen.getByLabelText<HTMLInputElement>("DoH path").value).toBe("/dns-query");
+    expect(screen.getByLabelText<HTMLInputElement>("DNS provider").value).toBe("quad9");
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putBodies).toHaveLength(1));
+    expect(putBodies[0]).toMatchObject({
+      id: "q9-doh",
+      preset: null,
+      protocol: "doh",
+      ip: "9.9.9.9",
+      port: 443,
+      tls_host: "dns.quad9.net",
+      path: "/dns-query",
+      operator: "quad9",
+    });
+
+    // Reload from store: effective port stays 443 (never fell back to Core's 853 default).
+    first.unmount();
+    mockApi(makeRoutes());
+    renderLive("/upstreams/q9-doh/settings");
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("443"));
+    expect(screen.getByLabelText<HTMLInputElement>("TLS hostname").value).toBe("dns.quad9.net");
+    expect(screen.getByLabelText<HTMLInputElement>("DoH path").value).toBe("/dns-query");
+
+    // 2. NewUpstreamDialog: select Quad9 DoH, set trust store, detach to Custom, then switch DoH -> UDP -> clears path/tls_host/trust_store and sets port 53.
+    navigateLive("/upstreams");
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    const dialog = await screen.findByRole("dialog", { name: "New upstream" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Detached LAN" } });
+    await chooseOption("Preset", "Quad9", dialog);
+    await chooseOption("Transport", "DNS over HTTPS (DoH)", dialog);
+    await waitFor(() => expect(within(dialog).getByLabelText<HTMLInputElement>("Port").value).toBe("443"));
+    await chooseOption("Trust store", "Corp CA", dialog);
+    await chooseOption("Preset", "Custom (no preset)", dialog);
+    expect(within(dialog).getByLabelText<HTMLInputElement>("Port").value).toBe("443");
+    expect(within(dialog).getByLabelText<HTMLInputElement>("DoH path").value).toBe("/dns-query");
+    expect(within(dialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Corp CA");
+
+    await chooseOption("Protocol", "Plain DNS (UDP)", dialog);
+    expect(within(dialog).getByLabelText<HTMLInputElement>("Port").value).toBe("53");
+    expect(within(dialog).queryByLabelText("DoH path")).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText("TLS hostname")).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("combobox", { name: "Trust store" })).not.toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText("IP address"), { target: { value: "192.168.1.53" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
+    await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(postBodies[0]).toMatchObject({
+      id: "detached-lan",
+      preset: null,
+      protocol: "udp",
+      ip: "192.168.1.53",
+      port: 53,
+      operator: "quad9",
+    });
+    expect(postBodies[0]).not.toHaveProperty("path");
+    expect(postBodies[0]).not.toHaveProperty("tls_host");
+    expect(postBodies[0]).not.toHaveProperty("trust_store");
+  });
+
+  it("detects concurrent upstream and group edits, protects unassigned system groups, tracks Core references loading/failure/retry/direct-lookup deps, and ignores proxied lookup dns_group", async () => {
+    const store = new NetStore(
+      [
+        { id: "u-custom", name: "Custom DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9" },
+      ],
+      [
+        { id: "cloudflare", name: "Cloudflare", system: true, upstreams: ["u-custom"] },
+        { id: "g-edit", name: "Editable Group", upstreams: ["u-custom"] },
+      ],
+    );
+    let resolveRefs!: (val: unknown) => void;
+    let refsMode: "pending" | "error" | "used" | "unused" = "pending";
+    const pendingRefs = new Promise((resolve) => {
+      resolveRefs = resolve;
+    });
+    const upstreamPuts: Record<string, unknown>[] = [];
+    const groupPuts: Record<string, unknown>[] = [];
+    const deletedGroups: string[] = [];
+
+    // Unit verify groupConsumerRequirements includes active direct HTTP lookup dns_group and ignores proxied HTTP lookup dns_group.
+    const directHttpLookup: LookupProviderDef = { id: "lp-direct", name: "Direct Intel", module: "http_json", dns_group: "g-edit" };
+    const proxiedHttpLookup: LookupProviderDef = { id: "lp-proxied", name: "Proxied Intel", module: "http_json", proxy: "px-1", dns_group: "g-edit" };
+    const reqsDirect = groupConsumerRequirements("g-edit", { profiles: [], zones: [], lookups: [directHttpLookup], edges: [] });
+    expect(reqsDirect.requiresCore).toBe(true);
+    expect(reqsDirect.requiresEncrypted).toBe(true);
+    const reqsProxiedOnly = groupConsumerRequirements("g-edit", { profiles: [], zones: [], lookups: [proxiedHttpLookup], edges: [] });
+    expect(reqsProxiedOnly.requiresCore).toBe(false);
+    expect(reqsProxiedOnly.requiresEncrypted).toBe(false);
+
+    mockApi([
+      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: () => ({
+          items: store.allGroups().map((g) => (g.id === "cloudflare" ? { ...g, system: true } : g)),
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [proxiedHttpLookup], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse({ dnssecGroup: "cloudflare" }) },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstreams/u-custom/health", pure: true, body: { upstream_id: "u-custom", sender: "core", paths: [] } },
+      { method: "GET", path: "/upstream-groups/cloudflare/health", pure: true, body: { group_id: "cloudflare", sender: "core", strategy: "fastest", members: [] } },
+      { method: "GET", path: "/upstream-groups/g-edit/health", pure: true, body: { group_id: "g-edit", sender: "core", strategy: "fastest", members: [] } },
+      {
+        method: "GET",
+        path: "/references",
+        body: async (c: Call) => {
+          const id = c.query.get("id");
+          if (id === "cloudflare") return { used_by: [], uses: [] };
+          if (id === "g-edit") {
+            if (refsMode === "pending") return await pendingRefs;
+            if (refsMode === "error") return reply(500, { error: { code: "internal", message: "refs failed" } });
+            if (refsMode === "used") {
+              return {
+                used_by: [
+                  { kind: "lookup_provider", id: "lp-direct", name: "Direct Intel", field: "dns_group", role: "upstream_group", exists: true },
+                ],
+                uses: [],
+              };
+            }
+          }
+          return { used_by: [], uses: [] };
+        },
+      },
+      {
+        method: "PUT",
+        path: "/upstreams/u-custom",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          upstreamPuts.push(body);
+          store.upstreams = store.upstreams.map((u) => (u.id === "u-custom" ? body : u));
+          return { id: "u-custom", entity: store.upstream("u-custom") ?? body, warnings: [] };
+        },
+      },
+      {
+        method: "PUT",
+        path: "/upstream-groups/g-edit",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          groupPuts.push(body);
+          store.groups = store.groups.map((g) => (g.id === "g-edit" ? body : g));
+          return { id: "g-edit", entity: store.group("g-edit") ?? body, warnings: [] };
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/upstream-groups/g-edit",
+        body: () => {
+          deletedGroups.push("g-edit");
+          store.groups = store.groups.filter((g) => g.id !== "g-edit");
+          return reply(204, undefined);
+        },
+      },
+    ]);
+
+    // 1. System group cannot be deleted even when unassigned (used_by: []).
+    const { qc } = renderLive("/groups/cloudflare");
+    expect(await screen.findByText(/Not referenced by any profile/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
+
+    // 2. Upstream concurrent edit detection -> Conflict banner preserves draft -> Save mine over it succeeds.
+    act(() => navigateLive("/upstreams/u-custom/settings"));
+    await waitFor(() => expect(window.location.pathname).toBe("/upstreams/u-custom/settings"));
+    const upName = await screen.findByLabelText("Name");
+    await waitFor(() => expect(upName).toHaveValue("Custom DoT"));
+    fireEvent.change(upName, { target: { value: "My Local Rename" } });
+    // Mutate stored upstream behind the form's back.
+    store.upstreams = store.upstreams.map((u) => (u.id === "u-custom" ? { ...u, name: "Edited Elsewhere" } : u));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Upstream changed elsewhere")).toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("My Local Rename");
+    expect(upstreamPuts).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(upstreamPuts).toHaveLength(1));
+    expect(upstreamPuts[0]?.name).toBe("My Local Rename");
+
+    // 3. Group concurrent edit detection -> Conflict banner Reload resets to fresh state.
+    act(() => navigateLive("/groups/g-edit/settings"));
+    await waitFor(() => expect(window.location.pathname).toBe("/groups/g-edit/settings"));
+    const grpName = await screen.findByLabelText("Name");
+    await waitFor(() => expect(grpName).toHaveValue("Editable Group"));
+    fireEvent.change(grpName, { target: { value: "My Group Draft" } });
+    store.groups = store.groups.map((g) => (g.id === "g-edit" ? { ...g, name: "Server Group Rename" } : g));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Upstream group changed elsewhere")).toBeInTheDocument();
+    expect(groupPuts).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+    await waitFor(() => expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Server Group Rename"));
+
+    // 4. Core /references lifecycle on Overview: pending -> error -> retry (direct lookup dep link) -> confirmed unused -> delete.
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(await screen.findByText("Checking references…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
+
+    refsMode = "error";
+    resolveRefs(reply(500, { error: { code: "internal", message: "refs failed" } }));
+    expect(await screen.findByText("Could not check references")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
+
+    refsMode = "used";
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
+    const directLookupLink = await screen.findByRole("link", { name: /Direct Intel/i });
+    expect(directLookupLink).toHaveAttribute("href", "/lookups/lp-direct");
+    expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
+
+    refsMode = "unused";
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.references("upstream_group", "g-edit") });
+    });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Delete upstream group/i })).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Delete upstream group/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm delete" }));
+    await waitFor(() => expect(deletedGroups).toEqual(["g-edit"]));
+  });
+
+  it("shows live routing warnings separately from invalid routes, blocks empty/missing/plain-proxied saves, preserves Core warnings, and restores keyboard focus on membership edits", async () => {
+    const edges: EdgeView[] = [
+      {
+        id: "e-home",
+        name: "Home gateway",
+        status: { edge: "e-home", online: true, last_seen: "2026-12-20T00:00:00Z", alert_after_s: 300, dns_endpoints: [], conditions: [] },
+      },
+    ];
+    const upstreams: UpstreamDef[] = [
+      { id: "u-dot-1", name: "Alpha DoT", protocol: "dot", ip: "1.1.1.1", port: 853, tls_host: "one.one.one.one", operator: "cloudflare" },
+      { id: "u-dot-2", name: "Beta DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9" },
+      { id: "u-dot-3", name: "Gamma DoT", protocol: "dot", ip: "8.8.8.8", port: 853, tls_host: "dns.google", operator: "google" },
+      { id: "u-udp", name: "LAN UDP", protocol: "udp", ip: "192.168.1.53", port: 53, operator: "lan" },
+    ];
+    const proxies: ProxyDef[] = [
+      { id: "px-http", name: "HTTP Egress", protocol: "http", address: "192.0.2.10:3128", reachable_from: { core: true, edges: "all" } },
+      { id: "px-mtls", name: "Relay Tunnel", protocol: "mtls_tunnel", address: "192.0.2.11:443", reachable_from: { core: true, edges: "all" } },
+    ];
+    const store = new NetStore(upstreams, [
+      { id: "g-route", name: "Routed Group", upstreams: ["u-dot-1", "u-dot-2", "u-dot-3"], strategy: "failover" },
+    ]);
+    const savedGroups: Record<string, unknown>[] = [];
+
+    mockApi([
+      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstreams/q9-omit/resolved", pure: true, body: () => store.upstreamView("q9-omit") },
+      { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups/g-q9/resolved", pure: true, body: () => store.groupView("g-q9") },
+      { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: edges, next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [{ id: "home", name: "Home", upstream_group: "g-route" }], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      { method: "GET", path: "/upstream-groups/g-route/health", pure: true, body: { group_id: "g-route", sender: "core", strategy: "failover", members: [] } },
+      {
+        method: "PUT",
+        path: "/upstream-groups/g-route",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          savedGroups.push(body);
+          store.groups = store.groups.map((g) => (g.id === "g-route" ? body : g));
+          return {
+            id: "g-route",
+            entity: store.group("g-route") ?? body,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "upstream_group",
+                id: "g-route",
+                code: body.proxy === "px-mtls" ? "proxy_fixed_origin" : "proxy_dot_port",
+                message:
+                  body.proxy === "px-mtls"
+                    ? "Core warning: relay chooses fixed destination."
+                    : "Core warning: HTTP proxy may refuse port 853.",
+              },
+            ],
+          };
+        },
+      },
+    ]);
+
+    renderLive("/groups/g-route/settings");
+    await screen.findByRole("combobox", { name: "Outbound proxy" });
+
+    // 1. Optimistic mode help copy describes serving expired positive cached answers while refreshing in background.
+    const optHelp = screen.getByRole("button", { name: "Help for Optimistic mode" });
+    fireEvent.click(optHelp);
+    expect(await screen.findByText(/expired positive cached answer immediately while refreshing it in the background/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Prefer the fastest healthy upstream/i)).not.toBeInTheDocument();
+    fireEvent.click(optHelp);
+
+    // 2. Keyboard focus restoration on Move up -> index 0, Move down -> last index, Remove middle/last/sole, Add last upstream.
+    fireEvent.click(screen.getByRole("button", { name: "Move Beta DoT up" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Move Beta DoT down" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Move Alpha DoT down" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Move Alpha DoT up" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove Beta DoT" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove Gamma DoT" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove Alpha DoT" }));
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove Gamma DoT" }));
+
+    // Removing the last member focuses Add upstream AND blocks saving an empty group!
+    fireEvent.click(screen.getByRole("button", { name: "Remove Gamma DoT" }));
+    expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "Add upstream" }));
+    expect(screen.getByText("Add at least one upstream to this group.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(
+      await screen.findByText("Add at least one upstream to this group.", { selector: ".field-error" }),
+    ).toBeInTheDocument();
+    expect(savedGroups).toHaveLength(0);
+
+    // Adding all remaining standalone upstreams unmounts Add upstream and focuses the newly added item's Remove button.
+    await chooseOption("Add upstream", /Alpha DoT/);
+    await chooseOption("Add upstream", /Beta DoT/);
+    await chooseOption("Add upstream", /Gamma DoT/);
+    await chooseOption("Add upstream", /LAN UDP/);
+    expect(screen.queryByRole("combobox", { name: "Add upstream" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Remove LAN UDP" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove LAN UDP" }));
+
+    // 3. DoT through HTTP proxy shows advisory warning (not invalid route) and Save succeeds surfacing Core's warning.
+    await chooseOption("Outbound proxy", "HTTP Egress");
+    expect(await screen.findByText(/Many HTTP proxies allow CONNECT only to port 443/i)).toBeInTheDocument();
+    expect(screen.queryByText("Invalid route")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedGroups).toHaveLength(1));
+    expect(await screen.findByText("Saved with a warning")).toBeInTheDocument();
+    expect(screen.getAllByText(/Core warning: HTTP proxy may refuse port 853\./i).length).toBeGreaterThan(0);
+
+    // 4. mTLS tunnel shows fixed destination advisory warning and Save succeeds surfacing Core's warning.
+    await chooseOption("Outbound proxy", "Relay Tunnel");
+    expect(await screen.findByText(/relay chooses the final destination/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedGroups).toHaveLength(2));
+    expect(screen.getAllByText(/Core warning: relay chooses fixed destination\./i).length).toBeGreaterThan(0);
+
+    // 5. Replacing encrypted members with plain UDP while proxied shows Invalid route and blocks Save.
+    fireEvent.click(screen.getByRole("button", { name: "Remove Alpha DoT" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Beta DoT" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Gamma DoT" }));
+    await chooseOption("Add upstream", /LAN UDP/);
+    expect(await screen.findByText(/plain DNS cannot be routed through a proxy/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(savedGroups).toHaveLength(2);
+  });
+
+  it("shows preset problems, field validation beside Name and Preset, clears obsolete errors, and offers Retry on failed inspector, resolved, health, preview, and dependency loads", async () => {
+    let failUpstreams = true;
+    let failResolved = true;
+    let failHealth = true;
+    let failPreview = true;
+    let failGroupDeps = true;
+
+    const store = new NetStore(
+      [
+        { id: "u-next", name: "NextDNS DoT", preset: { id: "nextdns", params: { profile: "abc123", transport: "dot", address: "v4a" } } },
+      ],
+      [],
+    );
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/upstreams",
+        pure: true,
+        body: () => (failUpstreams ? reply(500, { error: { code: "internal", message: "upstreams failed" } }) : { items: store.allUpstreams(), next_cursor: null }),
+      },
+      {
+        method: "GET",
+        path: "/upstreams/u-next/resolved",
+        pure: true,
+        body: () => (failResolved ? reply(500, { error: { code: "internal", message: "resolved failed" } }) : store.upstreamView("u-next")),
+      },
+      {
+        method: "GET",
+        path: "/upstreams/u-next/health",
+        body: () =>
+          failHealth
+            ? reply(500, { error: { code: "internal", message: "health failed" } })
+            : { upstream_id: "u-next", sender: "core", paths: [] },
+      },
+      {
+        method: "POST",
+        path: "/upstream-drafts/resolve",
+        body: (c: Call) => {
+          if (failPreview) return reply(500, { error: { code: "internal", message: "preview failed" } });
+          const body = c.body as Record<string, unknown>;
+          return {
+            stored: body,
+            inherited: {},
+            effective: body,
+            provenance: {},
+            chain: [],
+            preset_problem: 'preset "nextdns": profile: the NextDNS configuration ID, letters and digits',
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/proxies",
+        pure: true,
+        body: () => (failGroupDeps ? reply(500, { error: { code: "internal", message: "proxies failed" } }) : { items: [], next_cursor: null }),
+      },
+      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+    ]);
+
+    // 1. Failed inspector load -> Retry recovers.
+    renderLive("/upstreams/u-next");
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByText("Could not load upstream")).toBeInTheDocument();
+    failUpstreams = false;
+    fireEvent.click(within(inspector).getByRole("button", { name: "Retry" }));
+    expect(await within(inspector).findByText("Could not load endpoint health")).toBeInTheDocument();
+
+    // 2. Failed health read -> Retry recovers.
+    failHealth = false;
+    const healthSection = screen.getByText("Could not load endpoint health").closest(".note") as HTMLElement;
+    fireEvent.click(within(healthSection).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByText("Could not load endpoint health")).not.toBeInTheDocument());
+
+    // 3. Failed resolved config load -> Retry recovers.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText("Could not load upstream settings")).toBeInTheDocument();
+    failResolved = false;
+    const resolvedNote = screen.getByText("Could not load upstream settings").closest(".note") as HTMLElement;
+    fireEvent.click(within(resolvedNote).getByRole("button", { name: "Retry" }));
+    const nameInput = await screen.findByLabelText("Name");
+
+    // 4. Blank Name renders inline .field-error and clears on edit.
+    fireEvent.change(nameInput, { target: { value: "   " } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Enter a name for the upstream.", { selector: ".field-error" })).toBeInTheDocument();
+    fireEvent.change(nameInput, { target: { value: "NextDNS Valid" } });
+    expect(screen.queryByText("Enter a name for the upstream.")).not.toBeInTheDocument();
+
+    // 5. Preview error shows Retry; retrying surfaces preset_problem beside PresetParamControls.
+    fireEvent.change(screen.getByLabelText("Profile"), { target: { value: "bad id!" } });
+    expect(await screen.findByText("Could not preview preset")).toBeInTheDocument();
+    failPreview = false;
+    const previewNote = screen.getByText("Could not preview preset").closest(".note") as HTMLElement;
+    fireEvent.click(within(previewNote).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Preset problem")).toBeInTheDocument();
+    expect(screen.getByText(/NextDNS configuration ID/i)).toBeInTheDocument();
+
+    // 6. UpstreamGroupCreateForm failed dependency load shows Retry and recovers.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    act(() => navigateLive("/groups"));
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
+    const groupDialog = await screen.findByRole("dialog", { name: "New upstream group" });
+    expect(await within(groupDialog).findByText("Could not load group requirements")).toBeInTheDocument();
+    failGroupDeps = false;
+    const depNote = within(groupDialog).getByText("Could not load group requirements").closest(".note") as HTMLElement;
+    fireEvent.click(within(depNote).getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(within(groupDialog).queryByText("Could not load group requirements")).not.toBeInTheDocument(),
+    );
+
+    // Blank Name in UpstreamGroupCreateForm renders inline beside Name and clears on edit.
+    fireEvent.click(within(groupDialog).getByRole("button", { name: "Create group" }));
+    expect(
+      await within(groupDialog).findByText("Enter a name for the upstream group.", { selector: ".field-error" }),
+    ).toBeInTheDocument();
+    fireEvent.change(within(groupDialog).getByLabelText("Name"), { target: { value: "Recovered Group" } });
+    expect(within(groupDialog).queryByText("Enter a name for the upstream group.")).not.toBeInTheDocument();
+
+    // Same-preset parameter change in UpstreamGroupCreateForm preserves excluded slots.
+    await chooseOption("Preset", "Quad9", groupDialog);
+    const v6aToggle = await within(groupDialog).findByRole("switch", { name: /V6A/i });
+    fireEvent.click(v6aToggle);
+    expect(v6aToggle).toHaveAttribute("aria-checked", "false");
+    await chooseOption("Transport", "DNS over HTTPS (DoH)", groupDialog);
+    await waitFor(() =>
+      expect(within(groupDialog).getByRole("switch", { name: /V6A.*DoH/i })).toHaveAttribute("aria-checked", "false"),
+    );
+  });
+
+  it("keeps saved missing or unavailable proxies visible with Retry, validates edge reachability, and retries failed group inspector, health, and resolved reads", async () => {
+    let failGroups = true;
+    let failGroupHealth = true;
+    let failGroupResolved = true;
+    let failProxies = true;
+    let putCount = 0;
+
+    const edges: EdgeView[] = [
+      {
+        id: "e-home",
+        name: "Home gateway",
+        status: { edge: "e-home", online: true, last_seen: "2026-12-20T00:00:00Z", alert_after_s: 300, dns_endpoints: [], conditions: [] },
+      },
+    ];
+    const upstreams: UpstreamDef[] = [
+      { id: "u-dot", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9" },
+    ];
+    const proxies: ProxyDef[] = [
+      { id: "px-core-only", name: "Core Only", protocol: "https", address: "192.0.2.10:443", reachable_from: { core: true, edges: [] } },
+      { id: "px-all", name: "All Gateways", protocol: "https", address: "192.0.2.11:443", reachable_from: { core: true, edges: "all" } },
+    ];
+    const store = new NetStore(upstreams, [
+      { id: "g-prox", name: "Proxied Group", upstreams: ["u-dot"], proxy: "px-gone" },
+    ]);
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: () => (failGroups ? reply(500, { error: { code: "internal", message: "groups failed" } }) : { items: store.allGroups(), next_cursor: null }),
+      },
+      {
+        method: "GET",
+        path: "/upstream-groups/g-prox/health",
+        body: () =>
+          failGroupHealth
+            ? reply(500, { error: { code: "internal", message: "group health failed" } })
+            : { group_id: "g-prox", sender: "core", strategy: "fastest", members: [] },
+      },
+      {
+        method: "GET",
+        path: "/upstream-groups/g-prox/resolved",
+        pure: true,
+        body: () =>
+          failGroupResolved
+            ? reply(500, { error: { code: "internal", message: "group resolved failed" } })
+            : store.groupView("g-prox"),
+      },
+      {
+        method: "GET",
+        path: "/proxies",
+        pure: true,
+        body: () => (failProxies ? reply(500, { error: { code: "internal", message: "proxies failed" } }) : { items: proxies, next_cursor: null }),
+      },
+      { method: "GET", path: "/upstreams", pure: true, body: { items: upstreams, next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: edges, next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [{ id: "home", name: "Home", upstream_group: "g-prox" }], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "PUT",
+        path: "/upstream-groups/g-prox",
+        body: (c: Call) => {
+          putCount += 1;
+          const body = c.body as Record<string, unknown>;
+          store.groups = store.groups.map((g) => (g.id === "g-prox" ? body : g));
+          return { id: "g-prox", entity: store.group("g-prox") ?? body, warnings: [] };
+        },
+      },
+    ]);
+
+    renderLive("/groups/g-prox");
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByText("Could not load upstream group")).toBeInTheDocument();
+    failGroups = false;
+    fireEvent.click(within(inspector).getByRole("button", { name: "Retry" }));
+
+    expect(await within(inspector).findByText("Could not load group health")).toBeInTheDocument();
+    failGroupHealth = false;
+    const healthNote = within(inspector).getByText("Could not load group health").closest(".note") as HTMLElement;
+    fireEvent.click(within(healthNote).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(within(inspector).queryByText("Could not load group health")).not.toBeInTheDocument());
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    expect(await within(inspector).findByText("Could not load upstream group settings")).toBeInTheDocument();
+    failGroupResolved = false;
+    const resNote = within(inspector).getByText("Could not load upstream group settings").closest(".note") as HTMLElement;
+    fireEvent.click(within(resNote).getByRole("button", { name: "Retry" }));
+
+    // While /proxies fails, saved proxy px-gone stays visible with unavailable label and Retry button.
+    const proxyCombo = await within(inspector).findByRole("combobox", { name: "Outbound proxy" });
+    expect(proxyCombo).toHaveTextContent("px-gone (unavailable — choices failed to load)");
+    expect(within(inspector).getByText("Could not load proxies")).toBeInTheDocument();
+
+    // Retry loads /proxies: px-gone is now identified as missing, Core-only proxy is disabled for gateway consumer, and missing proxy blocks save.
+    failProxies = false;
+    const proxNote = within(inspector).getByText("Could not load proxies").closest(".note") as HTMLElement;
+    fireEvent.click(within(proxNote).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(proxyCombo).toHaveTextContent("px-gone (missing)"));
+    expect(await within(inspector).findByText(/Selected proxy “px-gone” does not exist\./)).toBeInTheDocument();
+
+    fireEvent.change(within(inspector).getByLabelText("Name"), { target: { value: "Proxied Group Renamed" } });
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    expect(
+      await within(inspector).findByText(/Selected proxy “px-gone” does not exist\./, { selector: ".field-error" }),
+    ).toBeInTheDocument();
+    expect(putCount).toBe(0);
+
+    await openChoice("Outbound proxy", inspector);
+    expect(
+      await screen.findByRole("option", { name: /Core Only.*Proxy unavailable to gateway \(Home gateway\)/ }),
+    ).toHaveAttribute("aria-disabled", "true");
+    await closeChoice("Outbound proxy", inspector);
+
+    await chooseOption("Outbound proxy", "All Gateways", inspector);
+    fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putCount).toBe(1));
   });
 });

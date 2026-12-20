@@ -37,15 +37,15 @@ impl Kind {
     fn managed(self) -> &'static [&'static str] {
         match self {
             Self::Upstream => &["id", "name", "preset", "owner", "proxy"],
-            Self::Group => &["id", "name", "preset", "members"],
+            Self::Group => &["id", "name", "preset", "members", "system"],
         }
     }
 
     /// Read-only fields: a body may carry them back from a read; a save never stores them.
-    fn read_only(self) -> &'static str {
+    fn is_read_only(self, k: &str) -> bool {
         match self {
-            Self::Upstream => "owner",
-            Self::Group => "members",
+            Self::Upstream => k == "owner",
+            Self::Group => k == "members" || k == "system",
         }
     }
 
@@ -134,7 +134,7 @@ pub fn split(kind: Kind, body: &Value) -> (Map<String, Value>, Value) {
     let mut stored = Map::new();
     if let Some(o) = body.as_object() {
         for (k, v) in o {
-            if k == kind.read_only() {
+            if kind.is_read_only(k) {
                 continue;
             }
             if kind.managed().contains(&k.as_str()) {
@@ -234,6 +234,7 @@ pub fn resolve_group(
     def.members = member_ids(&def.id, preset.as_ref(), &def.exclude);
     let own = std::mem::take(&mut def.upstreams);
     def.upstreams = def.members.iter().cloned().chain(own).collect();
+    def.system = super::system::is_system(super::model::EntityKind::UpstreamGroup, &def.id);
     def.stored = Some(stored.clone());
     Ok((def, r, preset))
 }
@@ -285,7 +286,7 @@ fn managed_of(kind: Kind, v: &Value) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(o) = v.as_object() {
         for k in kind.managed() {
-            if *k != kind.read_only()
+            if !kind.is_read_only(k)
                 && let Some(x) = o.get(*k)
             {
                 out.insert((*k).to_string(), x.clone());
@@ -425,6 +426,13 @@ pub fn view(kind: Kind, managed: &Map<String, Value>, stored: &Value) -> View {
             let all: Vec<Value> = members.iter().map(|m| json!(m)).chain(own).collect();
             o.insert("upstreams".into(), Value::Array(all));
             o.insert("members".into(), json!(members));
+            o.insert(
+                "system".into(),
+                json!(super::system::is_system(
+                    super::model::EntityKind::UpstreamGroup,
+                    id
+                )),
+            );
             o.insert("preset_members".into(), Value::Array(preset_members));
         }
     }
@@ -514,9 +522,23 @@ mod tests {
         // Read-only fields a body carries back are dropped.
         let (m, s) = split(
             Kind::Group,
-            &json!({"id": "g", "members": ["x"], "upstreams": []}),
+            &json!({"id": "g", "members": ["x"], "system": true, "upstreams": []}),
         );
         assert!(!m.contains_key("members") && s.get("members").is_none());
+        assert!(!m.contains_key("system") && s.get("system").is_none());
+        assert!(!plain.system);
+        let (sys_cf, _, _) = resolve_group(
+            &managed("cloudflare-security", json!({"id": "cloudflare-security"})),
+            &json!({}),
+        )
+        .unwrap();
+        assert!(sys_cf.system);
+        let sys_view = view(
+            Kind::Group,
+            &managed("cloudflare", json!({"id": "cloudflare"})),
+            &json!({}),
+        );
+        assert_eq!(sys_view.effective["system"], json!(true));
     }
 
     /// A group whose intent can't be read keeps the members it last had, even while its preset

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import type { ForwardZoneDef, ProfileDef, UpstreamDef, UpstreamGroupDef } from "@/api/types";
+import type { EdgeView, ForwardZoneDef, ProfileDef, ProxyDef, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
@@ -73,6 +73,20 @@ describe("live Forward zones and profile routing (#1057)", () => {
         },
       },
       { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: groups, next_cursor: null }) },
+      {
+        method: "GET",
+        path: "/upstreams",
+        pure: true,
+        body: {
+          items: [
+            { id: "u-router", name: "Router DNS", protocol: "udp", ip: "192.0.2.53", port: 53, operator: "lan" },
+            { id: "u-cf", name: "Cloudflare 1", protocol: "dot", ip: "1.1.1.1", port: 853, tls_host: "one.one.one.one", operator: "cloudflare" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/profiles", pure: true, body: () => ({ items: profiles, next_cursor: null }) },
       {
         method: "GET",
@@ -199,6 +213,16 @@ describe("live Forward zones and profile routing (#1057)", () => {
     const api = mockApi([
       { method: "GET", path: "/forward-zones", body: { items: zones, next_cursor: null } },
       { method: "GET", path: "/upstream-groups", body: { items: groups, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [{ id: "u-router", name: "Router DNS", protocol: "udp", ip: "192.0.2.53", port: 53, operator: "lan" }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
       {
         method: "POST",
@@ -538,7 +562,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     fireEvent.pointerDown(opt);
     fireEvent.mouseUp(opt);
     fireEvent.click(opt);
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create group" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream group" }));
 
     expect(await screen.findByText("Upstream group created")).toBeInTheDocument();
     // Zone draft was preserved and new group is selected!
@@ -555,5 +579,298 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(match).toHaveAttribute("href", "/zones/office-lan");
     fireEvent.click(match);
     await waitFor(() => expect(window.location.pathname).toBe("/zones/office-lan"));
+  });
+});
+
+describe("live Forward zones #1333 parity (group preservation, reachability, warnings, late nested create, local caveats)", () => {
+  it("preserves saved group ID on load failure or omission, supports retry and replacement, maps proxy errors to group picker, and surfaces save warnings", async () => {
+    let zones: ForwardZoneDef[] = [
+      { id: "corp-lan", zone: "corp.internal", group: "g-saved", fallback: "none" },
+    ];
+    let failGroups = true;
+    let rejectNextSaveWithProxyErr = false;
+    let putCount = 0;
+    const groups: UpstreamGroupDef[] = [
+      { id: "g-cf", name: "Cloudflare", upstreams: ["u-cf"], strategy: "fastest" },
+      { id: "g-core-proxy", name: "Core Proxied", upstreams: ["u-cf"], proxy: "px-core", strategy: "fastest" },
+    ];
+    const upstreams: UpstreamDef[] = [
+      { id: "u-cf", name: "Cloudflare 1", protocol: "dot", ip: "1.1.1.1", port: 853, tls_host: "one.one.one.one", operator: "cloudflare" },
+    ];
+    const proxies: ProxyDef[] = [
+      { id: "px-core", name: "Core proxy", protocol: "https", address: "192.0.2.10:443", reachable_from: { core: true, edges: [] } },
+    ];
+
+    mockApi([
+      { method: "GET", path: "/forward-zones", pure: true, body: () => ({ items: zones, next_cursor: null }) },
+      {
+        method: "GET",
+        path: "/forward-zones/corp-lan",
+        pure: true,
+        body: () => zones.find((z) => z.id === "corp-lan"),
+      },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: () => (failGroups ? reply(500, { error: { code: "internal", message: "groups unavailable" } }) : { items: groups, next_cursor: null }),
+      },
+      { method: "GET", path: "/upstreams", pure: true, body: { items: upstreams, next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "PUT",
+        path: "/forward-zones/corp-lan",
+        refuses: true,
+        body: (c: Call) => {
+          putCount += 1;
+          if (rejectNextSaveWithProxyErr) {
+            return reply(422, {
+              error: {
+                code: "invalid",
+                message: "proxy unreachable from edge",
+                issues: [
+                  {
+                    severity: "error",
+                    entity: "upstream_group",
+                    id: "g-core-proxy",
+                    field: "proxy",
+                    code: "proxy_unreachable_from",
+                    message: 'edge "e-home" runs it, and proxy "px-core" is not reachable from that edge',
+                  },
+                ],
+              },
+            });
+          }
+          const next = c.body as ForwardZoneDef;
+          zones = zones.map((z) => (z.id === "corp-lan" ? next : z));
+          return {
+            id: "corp-lan",
+            entity: next,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "forward_zone",
+                id: "corp-lan",
+                code: "fallback_private",
+                message: "Private names may fall back to the profile default group.",
+              },
+            ],
+          };
+        },
+      },
+      {
+        method: "POST",
+        path: "/forward-zones",
+        body: (c: Call) => {
+          const created = c.body as ForwardZoneDef;
+          zones = [...zones, created];
+          return reply(201, {
+            id: created.id,
+            entity: created,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "forward_zone",
+                id: created.id,
+                code: "fallback_private",
+                message: "Created private zone falls back to default upstream when down.",
+              },
+            ],
+          });
+        },
+      },
+    ]);
+
+    renderLive("/zones/corp-lan/settings");
+    const groupCombo = await screen.findByRole("combobox", { name: "Upstream group" });
+    expect(await screen.findByText("Could not load upstream groups")).toBeInTheDocument();
+    expect(groupCombo).toHaveTextContent("g-saved (unavailable — choices failed to load)");
+
+    // Unrelated edit preserves the saved group ID and surfaces Core's returned warning.
+    await pickChoice("While the group is down", "Use the profile's upstream group");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putCount).toBe(1));
+    expect(zones[0]).toMatchObject({ id: "corp-lan", group: "g-saved", fallback: "default" });
+    expect(await screen.findByText("Saved with a warning")).toBeInTheDocument();
+    expect(screen.getAllByText(/Private names may fall back to the profile default group/i).length).toBeGreaterThan(0);
+
+    // Retry loads groups (omitting g-saved -> shows missing), then allows explicit replacement.
+    failGroups = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(groupCombo).toHaveTextContent("g-saved (missing)"));
+
+    // Proxy validation error from Core on upstream_group maps inline to the Upstream group picker.
+    rejectNextSaveWithProxyErr = true;
+    await pickChoice("Upstream group", "Core Proxied");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(
+      await screen.findByText('edge "e-home" runs it, and proxy "px-core" is not reachable from that edge', {
+        selector: ".field-error",
+      }),
+    ).toBeInTheDocument();
+
+    // Replacing with a valid group clears the error and saves cleanly.
+    rejectNextSaveWithProxyErr = false;
+    await pickChoice("Upstream group", "Cloudflare");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(zones[0]?.group).toBe("g-cf"));
+
+    // Creating a new forward zone with Core warnings preserves the warning banner across inspector remount.
+    fireEvent.click(screen.getByRole("button", { name: /New forward zone/i }));
+    await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
+    fireEvent.change(await screen.findByLabelText("DNS zone"), { target: { value: "warn.internal" } });
+    await pickChoice("Upstream group", "Cloudflare");
+    await pickChoice("While the group is down", "Use the profile's upstream group");
+    fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/zones/warn-internal"));
+    const inspector = document.querySelector(".inspector") as HTMLElement;
+    expect(await within(inspector).findByText("Saved with a warning")).toBeInTheDocument();
+    expect(
+      within(inspector).getByText("Created private zone falls back to default upstream when down."),
+    ).toBeInTheDocument();
+    fireEvent.click(within(inspector).getByRole("button", { name: "Dismiss" }));
+    expect(within(inspector).queryByText("Saved with a warning")).not.toBeInTheDocument();
+  });
+
+  it("enforces edge reachability on profile-assigned zones only, ignores late nested group creation after switching drafts, and shows Check a name local caveats", async () => {
+    let resolveLateGroup!: (val: unknown) => void;
+    const lateGroupPromise = new Promise((resolve) => {
+      resolveLateGroup = resolve;
+    });
+
+    const edges: EdgeView[] = [
+      {
+        id: "e-home",
+        name: "Home gateway",
+        status: { edge: "e-home", online: true, last_seen: "2026-12-20T00:00:00Z", alert_after_s: 300, dns_endpoints: [], conditions: [] },
+      },
+    ];
+    const upstreams: UpstreamDef[] = [
+      { id: "u-cf", name: "Cloudflare 1", protocol: "dot", ip: "1.1.1.1", port: 853, tls_host: "one.one.one.one", operator: "cloudflare" },
+      { id: "u-lan", name: "Router DNS", protocol: "udp", ip: "192.168.1.53", port: 53, operator: "lan" },
+    ];
+    const proxies: ProxyDef[] = [
+      { id: "px-core", name: "Core only", protocol: "https", address: "192.0.2.10:443", reachable_from: { core: true, edges: [] } },
+      { id: "px-all", name: "All gateways", protocol: "https", address: "192.0.2.11:443", reachable_from: { core: true, edges: "all" } },
+    ];
+    let groups: UpstreamGroupDef[] = [
+      { id: "g-core-only", name: "Core Only Group", upstreams: ["u-cf"], proxy: "px-core", strategy: "fastest" },
+      { id: "g-all", name: "Gateway Reachable Group", upstreams: ["u-cf"], proxy: "px-all", strategy: "fastest" },
+      { id: "g-lan", name: "Local Router", upstreams: ["u-lan"], strategy: "fastest" },
+    ];
+    const zones: ForwardZoneDef[] = [
+      { id: "assigned-zone", zone: "home.arpa", group: "g-all", fallback: "none" },
+      { id: "unused-zone", zone: "lab.internal", group: "g-all", fallback: "none" },
+    ];
+    const profiles: ProfileDef[] = [
+      { id: "home", name: "Home", dns_name: "home", colour: "teal", upstream_group: "g-all", forward_zones: ["assigned-zone"], block: [], allow: [] },
+    ];
+
+    const api = mockApi([
+      { method: "GET", path: "/forward-zones", pure: true, body: () => ({ items: zones, next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: groups, next_cursor: null }) },
+      { method: "GET", path: "/upstreams", pure: true, body: { items: upstreams, next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: edges, next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles/home/resolved",
+        pure: true,
+        body: { stored: profiles[0], effective: profiles[0], inherited: {}, revision: "rev-1" },
+      },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstream-group-presets", pure: true, body: [] },
+      { method: "GET", path: "/unifi/profile-usage", pure: true, body: [] },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "POST",
+        path: "/upstream-groups",
+        body: async (c: Call) => {
+          const next = c.body as UpstreamGroupDef;
+          await lateGroupPromise;
+          groups = [...groups, next];
+          return reply(201, { id: next.id, entity: next, warnings: [] });
+        },
+      },
+    ]);
+
+    // 1. Assigned zone requires edge reachability: Core-only proxied group is disabled.
+    renderLive("/zones/assigned-zone/settings");
+    const assignedCombo = await screen.findByRole("combobox", { name: "Upstream group" });
+    fireEvent.click(assignedCombo);
+    expect(
+      await screen.findByRole("option", { name: /Core Only Group.*Proxy unavailable to gateway \(Home gateway\)/ }),
+    ).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("option", { name: "Gateway Reachable Group" })).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(assignedCombo);
+
+    // 2. Unused zone does NOT require edge reachability: Core-only proxied group stays selectable.
+    fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
+    await waitFor(() => expect(window.location.pathname).toBe("/zones/unused-zone"));
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const unusedCombo = await screen.findByRole("combobox", { name: "Upstream group" });
+    fireEvent.click(unusedCombo);
+    expect(await screen.findByRole("option", { name: "Core Only Group" })).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(unusedCombo);
+
+    // 3. Start nested group creation in /new/zones, switch to /zones/unused-zone before POST settles: late response does not mutate newer draft.
+    fireEvent.click(screen.getByRole("button", { name: /New forward zone/i }));
+    await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
+    await pickChoice("Upstream group", /\+ Create upstream group/i);
+    const dialog = await screen.findByRole("dialog", { name: "Create upstream group" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Late Group" } });
+    const addCombo = await within(dialog).findByRole("combobox", { name: "Add upstream" });
+    fireEvent.click(addCombo);
+    const lanOpt = await screen.findByRole("option", { name: /Router DNS/i });
+    fireEvent.pointerDown(lanOpt);
+    fireEvent.mouseUp(lanOpt);
+    fireEvent.click(lanOpt);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream group" }));
+    await waitFor(() => expect(api.calls.some((c) => c.method === "POST" && c.path === "/upstream-groups")).toBe(true));
+
+    // Close dialog & switch to unused-zone while POST /upstream-groups is still in flight.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
+    await waitFor(() => expect(window.location.pathname).toBe("/zones/unused-zone"));
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const newerCombo = await screen.findByRole("combobox", { name: "Upstream group" });
+    expect(newerCombo).toHaveTextContent("Gateway Reachable Group");
+
+    // Resolve the late nested creation response; newer draft must remain Gateway Reachable Group!
+    resolveLateGroup(undefined);
+    await waitFor(() => expect(groups.some((g) => g.id === "late-group")).toBe(true));
+    expect(newerCombo).toHaveTextContent("Gateway Reachable Group");
+
+    // 4. Profile Check a name includes edge-own-name caveat for forwarded and local-default names, not localhost.
+    fireEvent.click(screen.getByRole("link", { name: "Profiles" }));
+    fireEvent.click(await screen.findByRole("link", { name: /Home/i }));
+    const checkInput = await screen.findByLabelText("Domain name");
+    fireEvent.change(checkInput, { target: { value: "nas.home.arpa" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("Forwarded")).toBeInTheDocument();
+    expect(
+      screen.getByText(/The edge answers its own name and its direct children, and core's names, before forward zones, local defaults or lists\./i),
+    ).toBeInTheDocument();
+
+    fireEvent.change(checkInput, { target: { value: "printer.local" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("Local answer")).toBeInTheDocument();
+    expect(
+      screen.getByText(/The edge answers its own name and its direct children, and core's names, before forward zones, local defaults or lists\./i),
+    ).toBeInTheDocument();
+
+    fireEvent.change(checkInput, { target: { value: "app.localhost" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText(/locally with 127\.0\.0\.1/i)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/The edge answers its own name and its direct children/i),
+    ).not.toBeInTheDocument();
   });
 });
