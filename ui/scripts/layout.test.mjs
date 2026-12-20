@@ -963,6 +963,8 @@ async function installLiveCoreStub(
   const data = { ...buildDefaultLiveFixtures(populated), ...fixtures };
   const state = {
     signedIn: startSignedIn,
+    user: "admin",
+    dataset: "d-layout-1",
     savedTheme: null,
     idle: "1h",
     settingsVersion: "v1",
@@ -978,7 +980,7 @@ async function installLiveCoreStub(
 
   await page.routeWebSocket("**/api/ui/v1/events", (ws) => {
     state.sockets.push(ws);
-    ws.send(JSON.stringify({ type: "hello", dataset: "d-layout-1", version: "0.2.0" }));
+    ws.send(JSON.stringify({ type: "hello", dataset: state.dataset, version: "0.2.0" }));
   });
 
   await page.route("**/api/ui/v1/**", async (route) => {
@@ -996,7 +998,7 @@ async function installLiveCoreStub(
     if (apiPath === "/session" && req.method() === "POST") {
       state.signedIn = true;
       return json(200, {
-        user: "admin",
+        user: state.user,
         provider: "local",
         created_at: "2026-11-24T01:00:00Z",
         expires_at: "2026-11-24T13:00:00Z",
@@ -1013,7 +1015,7 @@ async function installLiveCoreStub(
     }
     if (apiPath === "/session" && req.method() === "GET") {
       return json(200, {
-        user: "admin",
+        user: state.user,
         provider: "local",
         created_at: "2026-11-24T01:00:00Z",
         expires_at: "2026-11-24T13:00:00Z",
@@ -1023,7 +1025,7 @@ async function installLiveCoreStub(
     }
     if (apiPath === "/account" && req.method() === "GET") {
       return json(200, {
-        user: "admin",
+        user: state.user,
         provider: "local",
         initial_password: false,
         password_changed_at: "2026-11-24T01:00:00Z",
@@ -1034,7 +1036,7 @@ async function installLiveCoreStub(
       const body = req.postDataJSON();
       state.savedTheme = body.theme ?? null;
       return json(200, {
-        user: "admin",
+        user: state.user,
         provider: "local",
         initial_password: false,
         password_changed_at: "2026-11-24T01:00:00Z",
@@ -1045,7 +1047,7 @@ async function installLiveCoreStub(
       return json(200, {
         instance_id: "layout-inst-1",
         fingerprint: "SHA256:layouttest",
-        dataset: "d-layout-1",
+        dataset: state.dataset,
         version: "0.2.0",
         plain_http: false,
         lanca_zones: ["home.arpa"],
@@ -2321,6 +2323,165 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
     "missing failed-check fixture must fail verifyLiveProviderPhoneFlow",
   );
 });
+
+test("New provider guards dirty Escape and Close details, including after a failed child save", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/providers");
+  const opener = page.getByRole("button", { name: "New provider" });
+  const parent = page.getByRole("dialog", { name: "New feed provider" });
+  const prompt = page.getByRole("alertdialog");
+  const name = parent.getByLabel("Name", { exact: true });
+  await opener.click();
+  await name.press("Escape");
+  await opener.and(page.locator(":focus")).waitFor();
+
+  await opener.press("Enter");
+  await name.fill("Keep this draft");
+  await name.press("Escape");
+  await prompt.getByRole("button", { name: "Keep editing" }).press("Enter");
+  await name.and(page.locator(":focus")).waitFor();
+  assert.equal(await name.inputValue(), "Keep this draft");
+
+  const url = parent.getByLabel("Download URL");
+  await url.fill("https://lists.example.invalid/feed.txt");
+  await parent.getByRole("combobox", { name: "Credential secret" }).click();
+  await page.getByRole("option", { name: "+ Create secret" }).click();
+  const child = page.getByRole("dialog", { name: "Create secret" });
+  await child.getByLabel("Secret key", { exact: true }).fill("failed-secret");
+  await child.getByLabel("Secret value", { exact: true }).fill("rejected-value");
+  await page.route("**/secrets/failed-secret?*", (route) => {
+    live.requests.push(route.request().method() + " /secrets/failed-secret");
+    return route.fulfill({ status: 422, json: { error: { code: "invalid", message: "Refused secret" } } });
+  });
+  await child.getByRole("button", { name: "Create secret" }).click();
+  await child.getByText("Could not create secret").waitFor();
+  await child.getByRole("button", { name: "Cancel" }).click();
+  await parent.getByRole("combobox", { name: "Credential secret" }).and(page.locator(":focus")).waitFor();
+  assert.equal(await name.inputValue(), "Keep this draft");
+  assert.equal(await url.inputValue(), "https://lists.example.invalid/feed.txt");
+
+  const close = parent.getByRole("button", { name: "Close details" });
+  await close.click();
+  await prompt.getByRole("button", { name: "Keep editing" }).click();
+  await close.and(page.locator(":focus")).waitFor();
+  assert.equal(await name.inputValue(), "Keep this draft");
+  await close.press("Enter");
+  await prompt.getByRole("button", { name: "Discard changes" }).press("Enter");
+  await opener.and(page.locator(":focus")).waitFor();
+  await opener.click();
+  assert.equal(await name.inputValue(), "");
+  assert.equal(await url.inputValue(), "");
+  await close.click();
+  await parent.waitFor({ state: "detached" });
+  assert.deepEqual(live.requests.filter((r) => /^(POST|PUT|DELETE) /.test(r)), ["PUT /secrets/failed-secret"]);
+});
+
+async function expireProviderSession(page, live) {
+  await page.route(
+    "**/session?activity=false",
+    (route) => route.fulfill({ status: 401, json: { error: { code: "session_expired", message: "Session expired" } } }),
+    { times: 1 },
+  );
+  await live.sockets.at(-1).close({ code: 4401 });
+  await page.getByRole("heading", { name: "Session expired" }).waitFor();
+  await page.locator(".action-panel").waitFor({ state: "detached" });
+}
+
+test("New provider ignores an old submission that finishes after sign-in", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/providers");
+  await page.getByRole("button", { name: "New provider" }).click();
+  const parent = page.getByRole("dialog", { name: "New feed provider" });
+  const name = parent.getByLabel("Name", { exact: true });
+  await name.fill("Pending draft");
+  await parent.getByLabel("Download URL").fill("https://lists.example.invalid/pending.txt");
+  const gate = Promise.withResolvers();
+  let posts = 0;
+  await page.route("**/feed-providers", async (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    posts++;
+    await gate.promise;
+    await route.fulfill({ status: 201, json: { warnings: [] } });
+  });
+  const sent = page.waitForRequest((r) =>
+    r.method() === "POST" && new URL(r.url()).pathname === "/api/ui/v1/feed-providers",
+  );
+  await parent.getByRole("button", { name: "Create provider" }).click();
+  await sent;
+  await expireProviderSession(page, live);
+  await page.getByLabel("Password", { exact: true }).fill("test-password");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await name.fill("Resumed draft");
+  const refreshed = page.waitForResponse((r) =>
+    r.request().method() === "GET" && new URL(r.url()).pathname === "/api/ui/v1/feed-providers",
+  );
+  gate.resolve();
+  await refreshed;
+  await name.press("Escape");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
+  assert.equal(await name.inputValue(), "Resumed draft");
+  assert.equal(new URL(page.url()).pathname, "/providers");
+  assert.equal(posts, 1);
+});
+
+for (const boundary of ["account change", "dataset replacement", "explicit logout"]) {
+  test(`New provider forgets the expired draft on ${boundary}`, async (t) => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    const live = await installLiveCoreStub(page, { startSignedIn: true });
+    await page.goto(liveURL + "/providers");
+    const opener = page.getByRole("button", { name: "New provider" });
+    const parent = page.getByRole("dialog", { name: "New feed provider" });
+    const name = parent.getByLabel("Name", { exact: true });
+    await opener.click();
+    await name.fill("Private draft");
+    await expireProviderSession(page, live);
+
+    const signIn = async () => {
+      await page.getByLabel("Password", { exact: true }).fill("test-password");
+      await page.getByRole("button", { name: "Sign in" }).click();
+    };
+    if (boundary === "account change") {
+      live.user = "other-admin";
+      await signIn();
+    } else {
+      // The shell can become active with a cached identity. No draft may appear yet.
+      const gate = Promise.withResolvers();
+      await page.route("**/identity", async (route) => {
+        await gate.promise;
+        await route.fallback();
+      });
+      await signIn();
+      await page.getByRole("heading", { name: "Feed providers" }).waitFor();
+      assert.equal(await parent.count(), 0);
+      if (boundary === "dataset replacement") {
+        live.dataset = "d-layout-2";
+        gate.resolve();
+        await page.getByText("Core data replaced").waitFor();
+        assert.equal(await parent.count(), 0);
+        return;
+      }
+
+      await page.getByRole("button", { name: "Account menu" }).click();
+      await page.getByRole("menuitem", { name: "Log out" }).click();
+      await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+      assert.ok(live.requests.includes("DELETE /session"));
+      gate.resolve();
+      await signIn();
+      await page.getByRole("button", { name: "Manage", exact: true }).click();
+      await page.getByRole("link", { name: "Feed providers" }).click();
+    }
+    await opener.click();
+    assert.equal(await name.inputValue(), "");
+  });
+}
 
 test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard, and logout", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });

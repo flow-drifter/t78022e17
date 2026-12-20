@@ -29,6 +29,7 @@ import {
   useProviderStatuses,
 } from "@/api/queries/lists";
 import type { FeedFormat, SqsSubscription } from "@/api/schema";
+import { session } from "@/api/session";
 import type {
   ApplyFileAdd,
   ApplyFilesRequest,
@@ -70,6 +71,7 @@ import {
   type Dependency,
   type PanelItem,
 } from "../../console/primitives";
+import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
@@ -650,7 +652,8 @@ function hasUnescapedStar(match: string): boolean {
 }
 
 function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
-  const { notify } = useLiveSession();
+  const { notify, sessionState, identityQuery } = useLiveSession();
+  const active = useShellOverlay();
   const modulesQuery = useDownloadModules();
   const queuesQuery = useEntities("sqs-queues");
   const proxiesQuery = useEntities("proxies");
@@ -663,6 +666,30 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const [triggerDraft, setTriggerDraft] = useState<TriggerDraft>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+
+  const [expiredIdentityRead, setExpiredIdentityRead] = useState<number | null>(null);
+  const [interruptedChild, setInterruptedChild] = useState(false);
+  const dirty =
+    name !== "" ||
+    moduleId !== "http" ||
+    Boolean(source.pendingAuthScheme) ||
+    isSourceDraftDirty(source) ||
+    isTriggerDraftDirty(undefined, triggerDraft);
+
+  // The shell remounts on account change and explicit logout. On expiry keep only the
+  // parent fields. The cached identity can still describe the previous dataset until
+  // the signed-in refresh finishes. A replacement unmounts this panel.
+  if (sessionState === "expired" && (dirty || nestedReq || interruptedChild)) {
+    if (expiredIdentityRead !== identityQuery.dataUpdatedAt) setExpiredIdentityRead(identityQuery.dataUpdatedAt);
+    if (nestedReq) {
+      setInterruptedChild(true);
+      setNestedReq(null);
+    }
+  }
+  const suspended =
+    expiredIdentityRead !== null &&
+    (!active || !identityQuery.isSuccess || identityQuery.isFetching || expiredIdentityRead === identityQuery.dataUpdatedAt);
+  if (!suspended && expiredIdentityRead !== null) setExpiredIdentityRead(null);
 
   const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
@@ -693,14 +720,17 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
       throw new Error(Object.values(errs)[0] ?? "Fix the highlighted settings.");
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
+    const mark = session.mark();
 
     try {
       await saveProvider.mutateAsync({
         body: applySource({ id: generatedId, name: trimmedName, module: moduleId, enabled: true, trigger }, source),
       });
+      if (!session.isCurrent(mark)) return;
       notify(`Created provider ${trimmedName}`);
       go("providers", generatedId);
     } catch (e) {
+      if (!session.isCurrent(mark)) return;
       const feedback = mapWriteError(e);
       if (Object.keys(feedback.fields).length > 0) {
         setFieldErrors(feedback.fields);
@@ -709,14 +739,17 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
     }
   }
 
-  return (
+  const panel = (
     <PanelAction
-      label="New provider"
+      label={suspended ? "Checking provider draft…" : "New provider"}
       icon={<Plus size={15} />}
       title="New feed provider"
       submit="Create provider"
       submitDisabled={!name.trim()}
-      onOpen={() => {
+      unsaved={dirty}
+      suspended={suspended}
+      onOpenChange={(open) => {
+        if (open) return;
         setGeneratedId(generateEntityId());
         setName("");
         setModuleId("http");
@@ -724,12 +757,16 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         setTriggerDraft({});
         setFieldErrors({});
         setNestedReq(null);
-      }}
-      onOpenChange={(open) => {
-        if (!open) setNestedReq(null);
+        setInterruptedChild(false);
       }}
       apply={handleCreate}
     >
+      {interruptedChild && (
+        <Note severity="warning" title="Provider draft restored">
+          Your session ended while another form was open. Check for a saved item before creating it again.
+          Re-enter any unsaved secret value.
+        </Note>
+      )}
       <label className="field">
         <span>Name</span>
         <input
@@ -804,6 +841,18 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </PanelAction>
   );
+  return (
+    <>
+      {panel}
+      {suspended && active && identityQuery.isError && (
+        <RetryNote
+          title="Could not verify Core data for the provider draft"
+          error={identityQuery.error}
+          onRetry={() => void identityQuery.refetch()}
+        />
+      )}
+    </>
+  );
 }
 
 type ProviderStateFilter = "all" | "enabled" | "disabled" | "review";
@@ -834,7 +883,7 @@ export function LiveProvidersPage({
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
-  const { notify } = useLiveSession();
+  const { notify, datasetReplaced } = useLiveSession();
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
   const [localStateFilter, setLocalStateFilter] = useState<ProviderStateFilter>("all");
   const stateFilter = onRouteChange ? asProviderStateFilter(filters?.state) : localStateFilter;
@@ -931,7 +980,7 @@ export function LiveProvidersPage({
             notify(presetInstallToastMessage(outcome));
           }}
         />
-        <CreateProviderPanel go={go} />
+        {!datasetReplaced && <CreateProviderPanel go={go} />}
       </div>
       {presetOutcome && (
         <PresetInstallOutcomeBanner

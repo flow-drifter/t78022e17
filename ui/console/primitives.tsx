@@ -42,7 +42,7 @@ import {
   Network,
 } from "lucide-react";
 import { ActionHint } from "./hint";
-import { hasDraft } from "./drafts";
+import { hasDraft, useScopedDiscardDialog } from "./drafts";
 import { useShellOverlay } from "./overlay-context";
 import { alertTone, navigationIndex, newKind, type Go, type LiveFilters, type Page, type SelectTab } from "./routes";
 
@@ -1105,15 +1105,18 @@ export function PanelAction({
   icon,
   onOpen,
   onOpenChange,
-}: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
+  unsaved = false,
+  suspended = false,
+}: ActionProps & { compact?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
   const active = useShellOverlay();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const sessionEpoch = useRef(0);
   const wasOpenRef = useRef(false);
+  const discard = useScopedDiscardDialog();
 
   if (!active && (open || busy)) {
-    if (open) setOpen(false);
+    if (open && !suspended) setOpen(false);
     if (busy) setBusy(false);
   }
 
@@ -1123,49 +1126,59 @@ export function PanelAction({
       return;
     }
     sessionEpoch.current += 1;
-    if (wasOpenRef.current) {
+    if (wasOpenRef.current && !suspended) {
       wasOpenRef.current = false;
       onOpenChange?.(false);
     }
-  }, [active, open, onOpenChange]);
+  }, [active, open, onOpenChange, suspended]);
 
   function setPanelOpen(next: boolean) {
     if (next === open) return;
-    if (next) onOpen?.();
+    if (next) {
+      discard.reset();
+      onOpen?.();
+    } else {
+      discard.beginClose();
+    }
     setOpen(next);
     onOpenChange?.(next);
   }
 
-  const visible = active && open;
+  const visible = active && open && !suspended;
 
   return (
     <Dialog.Root
       open={visible}
       disablePointerDismissal
-      onOpenChange={(next) => {
-        if (!active) return;
-        if (busy && !next) return;
-        setPanelOpen(next);
+      onOpenChange={(next, details) => {
+        if (!active || suspended || (busy && !next)) return;
+        if (next || !unsaved) setPanelOpen(next);
+        else if (!discard.guard(() => setPanelOpen(false))) details.cancel();
       }}
     >
       <ActionHint hint={hint}>
-        <Dialog.Trigger className={compact ? "text-link" : "action secondary"}>
+        <Dialog.Trigger disabled={suspended} className={compact ? "text-link" : "action secondary"}>
           {icon}
           {label}
         </Dialog.Trigger>
       </ActionHint>
       <Dialog.Portal container={document.querySelector<HTMLElement>(".console") ?? undefined}>
-        <Dialog.Popup className="inspector dependency action-panel" finalFocus={active ? undefined : false}>
+        <Dialog.Popup
+          ref={discard.popupRef}
+          className="inspector dependency action-panel"
+          finalFocus={active ? undefined : false}
+          onFocusCapture={discard.onFocusCapture}
+        >
           <div className="panel-head">
             <Dialog.Title render={<strong />}>{title}</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close details" disabled={busy}>
               <X />
             </Dialog.Close>
           </div>
-          <div className="tab-body">
+          <div ref={discard.bodyRef} className="tab-body">
             <InlineEdit
               dirty
-              unsaved={false}
+              unsaved={unsaved}
               submit={submit}
               submitDisabled={submitDisabled}
               cancel={() => {
@@ -1187,6 +1200,7 @@ export function PanelAction({
           </div>
         </Dialog.Popup>
       </Dialog.Portal>
+      {discard.dialog}
     </Dialog.Root>
   );
 }

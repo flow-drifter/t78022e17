@@ -1605,6 +1605,86 @@ async function waitForAlertKind(page, adminUrl, kind, { timeout = 15_000 } = {})
   throw new Error(`Timed out waiting for open alert of kind ${kind}`);
 }
 
+test("New provider restores only the parent after same-account session expiry with Create secret open", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-provider-draft-");
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  const other = await browser.newContext({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(15_000);
+  await page.goto(core.adminUrl);
+  await completeFirstRunLogin(page, core, "provider-pass-1!");
+  await page.goto(core.adminUrl + "/providers");
+  const writes = [];
+  page.on("request", (request) => {
+    const path = pathnameOf(request.url());
+    if (request.method() !== "GET" && /^\/api\/ui\/v1\/(feed-providers|secrets)(\/|$)/.test(path)) {
+      writes.push(request.method() + " " + path);
+    }
+  });
+
+  const opener = page.getByRole("button", { name: "New provider" });
+  const parent = page.getByRole("dialog", { name: "New feed provider" });
+  const child = page.getByRole("dialog", { name: "Create secret" });
+  const name = parent.getByLabel("Name", { exact: true });
+  const url = parent.getByLabel("Download URL");
+  const download = "https://lists.example.invalid/provider.txt";
+  await opener.click();
+  await name.fill("Recovered source");
+  await url.fill(download);
+  await pickChoice(page, "Authorization scheme", "Bearer");
+  await pickChoice(page, "Credential secret", "+ Create secret");
+  await child.getByLabel("Secret key", { exact: true }).fill("interrupted");
+  await child.getByLabel("Secret value", { exact: true }).fill("unsaved-provider-secret");
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+  await rotatePasswordFromOtherBrowser(other, core.adminUrl, "provider-pass-1!", "provider-pass-2!");
+  await assertSessionExpiredAccessible(page, { selector: ".action-panel, .nested-create-dialog" });
+
+  await page.keyboard.type("provider-pass-2!");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await parent.getByText(/re-enter.*secret/i).waitFor();
+  await page.waitForFunction(() => Boolean(document.activeElement?.closest(".action-panel")));
+  assert.equal(await child.count(), 0);
+  assert.equal(await name.inputValue(), "Recovered source");
+  assert.equal(await url.inputValue(), download);
+  assert.match(await parent.getByRole("combobox", { name: "Authorization scheme" }).innerText(), /Bearer/);
+  await pickChoice(page, "Credential secret", "+ Create secret");
+  assert.equal(await child.getByLabel("Secret key", { exact: true }).inputValue(), "");
+  assert.ok((await child.getByLabel("Secret value", { exact: true }).inputValue()) === "");
+  assert.deepEqual(writes, []);
+
+  await child.getByLabel("Secret key", { exact: true }).fill("provider-auth");
+  await child.getByLabel("Secret value", { exact: true }).fill("new-provider-value");
+  await child.getByRole("button", { name: "Create secret" }).click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Credential secret");
+  assert.deepEqual(writes, ["PUT /api/ui/v1/secrets/provider-auth"]);
+  assert.equal(await name.inputValue(), "Recovered source");
+  assert.equal(await url.inputValue(), download);
+  await parent.getByRole("button", { name: "Create provider" }).click();
+  await parent.waitFor({ state: "detached" });
+  await page.waitForURL("**/providers/*");
+  const providerId = new URL(page.url()).pathname.split("/").at(-1);
+  const stored = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/feed-providers/" + providerId);
+  assert.equal(stored.name, "Recovered source");
+  assert.equal(stored.config.url, download);
+  assert.equal(stored.config.headers.Authorization, "Bearer ${secret:provider-auth}");
+  assert.deepEqual(writes, ["PUT /api/ui/v1/secrets/provider-auth", "POST /api/ui/v1/feed-providers"]);
+
+  // A second, independently saved secret must survive explicit parent cancellation.
+  await page.getByRole("button", { name: "Close details" }).click();
+  await opener.click();
+  await name.fill("Cancelled source");
+  await pickChoice(page, "Credential secret", "+ Create secret");
+  await child.getByLabel("Secret key", { exact: true }).fill("independent");
+  await child.getByLabel("Secret value", { exact: true }).fill("independent-value");
+  await child.getByRole("button", { name: "Create secret" }).click();
+  await parent.getByRole("button", { name: "Cancel" }).click();
+  await parent.waitFor({ state: "detached" });
+  const secrets = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/secrets");
+  assert.ok(secrets.items.some((secret) => secret.name === "independent"));
+  assert.deepEqual(writes, [
+    "PUT /api/ui/v1/secrets/provider-auth", "POST /api/ui/v1/feed-providers", "PUT /api/ui/v1/secrets/independent",
+  ]);
+});
+
 test("session expiry dismisses open dialogs and preserves drafts, multi-tab replacement refreshes protected reads, and logout retry resets root URL", async (t) => {
   const { core, browser } = await startTestEnvironment(t, "live-core-session-e2e-");
   const contextA = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
