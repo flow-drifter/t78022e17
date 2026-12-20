@@ -565,6 +565,9 @@ pub struct UpstreamGroupDef {
     pub exclude: Vec<String>,
     /// The members its preset gives it (read-only), in order.
     pub members: Vec<String>,
+    /// True for Core's built-in system groups (read-only; cannot be deleted).
+    #[serde(default)]
+    pub system: bool,
     /// What it stores (#12). Not part of the entity's JSON (`GET upstream-groups/{id}/resolved`).
     #[serde(skip)]
     #[schemars(skip)]
@@ -588,6 +591,7 @@ impl Default for UpstreamGroupDef {
             preset: None,
             exclude: vec![],
             members: vec![],
+            system: false,
             stored: None,
             owned_last: vec![],
         }

@@ -1177,7 +1177,7 @@ impl Hub {
             };
             if slot.probe_pending.len() >= MAX_PROXY_PROBES_PER_EDGE {
                 return (
-                    ProxyProbeState::Unreachable,
+                    ProxyProbeState::Unavailable,
                     Some("too many proxy probes in flight on this edge".into()),
                 );
             }
@@ -1189,7 +1189,7 @@ impl Hub {
             };
             if slot.probe.try_send(req).is_err() {
                 return (
-                    ProxyProbeState::Unreachable,
+                    ProxyProbeState::Unavailable,
                     Some("edge probe queue is busy".into()),
                 );
             }
@@ -1205,7 +1205,7 @@ impl Hub {
         };
         match tokio::time::timeout(PROXY_PROBE_DEADLINE, rx).await {
             Err(_) => (
-                ProxyProbeState::Unreachable,
+                ProxyProbeState::Unavailable,
                 Some("edge did not answer the proxy probe in time".into()),
             ),
             Ok(Err(_)) => (

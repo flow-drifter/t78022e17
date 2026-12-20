@@ -103,6 +103,7 @@ export function probeTone(state: ProxyProbeState): string {
       return "green";
     case "unreachable":
       return "red";
+    case "unavailable":
     case "skipped":
       return "amber";
     case "disabled":
@@ -117,6 +118,8 @@ export function probeLabel(state: ProxyProbeState): string {
       return "Reachable";
     case "unreachable":
       return "Unreachable";
+    case "unavailable":
+      return "Unavailable";
     case "skipped":
       return "Skipped";
     case "disabled":

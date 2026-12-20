@@ -250,7 +250,7 @@ impl Routes {
         };
         let stream_route = match built.route {
             Ok(r) => r,
-            Err(e) => return (ProxyProbeState::Unreachable, Some(e)),
+            Err(e) => return (ProxyProbeState::Unavailable, Some(e)),
         };
         match stream_route.reach(deadline).await {
             Ok(()) => (ProxyProbeState::Reachable, None),
@@ -591,5 +591,40 @@ mod tests {
         tunnel.flush().await.unwrap();
         assert_eq!(tunnel.read_u8().await.unwrap(), 7);
         assert!(!held("known"));
+    }
+
+    #[tokio::test]
+    async fn probe_proxy_distinguishes_unavailable_build_from_failed_connection() {
+        use picket_api::session::ProxyProbeState;
+        let conditions = conditions();
+        let routes = Routes::new(conditions);
+        let route_selector = picket_proxy::RouteSelector::system();
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+
+        // Missing mTLS client key secret makes the probe unavailable (not a failed connection).
+        let mtls_missing_secret: Proxy = serde_json::from_value(serde_json::json!({
+            "protocol": "mtls_tunnel",
+            "address": "127.0.0.1:443",
+            "client_certificate": "not-needed-yet",
+            "client_key": "${secret:missing}"
+        }))
+        .unwrap();
+        let (state, reason) = routes
+            .probe_proxy(&mtls_missing_secret, &route_selector, deadline)
+            .await;
+        assert_eq!(state, ProxyProbeState::Unavailable);
+        assert!(reason.is_some());
+
+        // Connection refusal on a closed local port is an actual failed connection (Unreachable).
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        let plain_closed: Proxy = serde_json::from_value(serde_json::json!({
+            "protocol": "http",
+            "address": closed_addr.to_string(),
+        }))
+        .unwrap();
+        let (state, _) = routes.probe_proxy(&plain_closed, &route_selector, deadline).await;
+        assert_eq!(state, ProxyProbeState::Unreachable);
     }
 }
