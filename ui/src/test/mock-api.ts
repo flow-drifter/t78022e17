@@ -148,10 +148,69 @@ export function mockApi(routes: Route[] = []) {
     const protection = req.method === "GET" ? (protectionAnswer(path, devicesToo) ?? reachAnswer(path, devicesToo)) : undefined;
     if (protection !== undefined) return respond(200, protection);
     // What needs a person (web/attention.rs), for a core that serves no route of its own for it:
-    // nothing on its way to an alert, and the open alerts served here counted exactly.
+    // nothing on its way to an alert, and the open alerts served here grouped and counted as Core does.
     if (req.method === "GET" && path === "/attention") {
-      const open = ((lookup("/alerts") as { items?: { state?: string }[] } | undefined)?.items ?? []).filter((a) => a.state !== "resolved");
-      return respond(200, { alerts: [], waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true }, watched: [], counts: { total: open.length, by_area: {}, by_kind: {}, by_severity: {} }, state: "ok" });
+      type MockAlert = {
+        id?: number;
+        kind?: string;
+        area?: string;
+        severity?: string;
+        state?: string;
+        first_seen?: string;
+        last_seen?: string;
+        edge?: string | null;
+        feed?: string | null;
+        feed_provider?: string | null;
+        profile?: string | null;
+        upstream?: string | null;
+        lookup_provider?: string | null;
+        bundle?: string | null;
+      };
+      const open = ((lookup("/alerts") as { items?: MockAlert[] } | undefined)?.items ?? []).filter(
+        (a) => a.state !== "resolved",
+      );
+      const by_area: Record<string, number> = { traffic: 0, lists: 0, health: 0 };
+      const by_severity: Record<string, number> = { info: 0, warning: 0, critical: 0 };
+      const by_kind: Record<string, number> = {};
+      const severityRank: Record<string, number> = { critical: 2, warning: 1 };
+      const rankOf = (s?: string) => severityRank[s ?? ""] ?? 0;
+      const groups = new Map<string, { key: string; kind: string; area: string; severity: string; count: number; since: string; alert: MockAlert }>();
+      for (const a of open) {
+        if (a.area) by_area[a.area] = (by_area[a.area] ?? 0) + 1;
+        if (a.severity) by_severity[a.severity] = (by_severity[a.severity] ?? 0) + 1;
+        if (a.kind) by_kind[a.kind] = (by_kind[a.kind] ?? 0) + 1;
+        if (a.severity !== "warning" && a.severity !== "critical" && a.kind !== "feed_added") continue;
+        const kind = a.kind ?? "";
+        const subject =
+          kind === "feed_added" && a.feed_provider
+            ? `provider:${a.feed_provider}`
+            : (a.edge ?? a.feed ?? a.feed_provider ?? a.profile ?? a.upstream ?? a.lookup_provider ?? a.bundle ?? "");
+        const key = `${kind}:${subject}`;
+        const since = a.first_seen ?? a.last_seen ?? "";
+        const existing = groups.get(key);
+        if (!existing) {
+          groups.set(key, { key, kind, area: a.area ?? "health", severity: a.severity ?? "info", count: 1, since, alert: a });
+        } else {
+          existing.count += 1;
+          if (since && (!existing.since || since < existing.since)) existing.since = since;
+          if (rankOf(a.severity) > rankOf(existing.severity)) existing.severity = a.severity ?? existing.severity;
+          if ((a.last_seen ?? "") > (existing.alert.last_seen ?? "")) existing.alert = a;
+        }
+      }
+      const alerts = [...groups.values()].sort((a, b) => {
+        const rd = rankOf(b.severity) - rankOf(a.severity);
+        if (rd !== 0) return rd;
+        const sd = b.since.localeCompare(a.since);
+        if (sd !== 0) return sd;
+        return a.key.localeCompare(b.key);
+      });
+      return respond(200, {
+        alerts,
+        waiting: { config_errors: 0, config_warnings: 0, edges_pending: 0, edges_pending_since: null, secrets_empty: 0, clock_synced: true },
+        watched: [],
+        counts: { total: open.length, by_area, by_severity, by_kind },
+        state: "ok",
+      });
     }
     if (req.method === "GET" && path === "/alerts/counts") {
       const wantState = url.searchParams.get("state");

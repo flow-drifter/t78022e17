@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { jobFrame } from "@/test/events";
@@ -39,6 +39,40 @@ function makeQueueRow(id: string, name: string, overrides: Record<string, unknow
     dropped: { by_reason: {}, unavailable: false },
     ...overrides,
   };
+}
+
+function makeOverviewRoutes(opts: {
+  metrics: (c: Call) => unknown;
+  from: string;
+  to: string;
+  stepS?: number;
+  edges?: unknown[];
+  extra?: NonNullable<Parameters<typeof mockApi>[0]>;
+}): NonNullable<Parameters<typeof mockApi>[0]> {
+  const stepS = opts.stepS ?? 300;
+  return [
+    { method: "GET", path: "/metrics", body: opts.metrics },
+    { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
+    { method: "GET", path: "/unifi/clients", body: [] },
+    { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    {
+      method: "GET",
+      path: "/logs/totals",
+      body: {
+        total: 0,
+        by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+        complete: true,
+        from: opts.from,
+        to: opts.to,
+        over_time: [],
+        step_s: stepS,
+        most: { names: [], blocked_names: [], devices: [], profiles: [] },
+      },
+    },
+    { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/edges", body: { items: opts.edges ?? [], next_cursor: null } },
+    ...(opts.extra ?? []),
+  ];
 }
 
 describe("live Core telemetry: Overview, System status, Gateway Activity/Performance, Clients & Profiles", () => {
@@ -167,7 +201,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     await screen.findByRole("heading", { name: "Overview" });
 
     // DNS totals sum raw floats once (100.4 + 50.4 = 150.8 -> 151), surface stale gap, and show real record changes.
-    expect(await screen.findByText(/151/)).toBeInTheDocument();
+    expect(await screen.findByText("151")).toBeInTheDocument();
     expect(await screen.findByText(/Stale data · Stripes mark missing readings/i)).toBeInTheDocument();
     expect(await screen.findByText("+50")).toBeInTheDocument();
     expect(screen.queryByText(/Illustrative/i)).not.toBeInTheDocument();
@@ -1175,5 +1209,585 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       releaseRefresh();
     });
     expect(await screen.findByText("No losses in 24h")).toBeInTheDocument();
+  });
+
+  it("distinguishes quiet Overview telemetry from missing telemetry and displays actual completed chart end times (#1264)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-19T12:14:20Z"));
+    const t0 = Math.floor(Date.parse("2026-12-19T11:45:00Z") / 1000);
+    const t1 = Math.floor(Date.parse("2026-12-19T12:00:00Z") / 1000);
+
+    // 1. Fresh Core with no telemetry series at all: neutral empty states, no fake zeros, no Incomplete data.
+    mockApi(
+      makeOverviewRoutes({
+        from: "2026-12-18T12:14:20Z",
+        to: "2026-12-19T12:14:20Z",
+        stepS: 900,
+        metrics: (c) => ({
+          step_s: 900,
+          range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 900),
+          series: [],
+        }),
+      }),
+    );
+
+    const firstRender = renderLive("/?window=72h");
+    expect(await screen.findByText("No DNS telemetry in this time range.")).toBeInTheDocument();
+    expect(await screen.findByText("No feed update telemetry in this time range.")).toBeInTheDocument();
+    expect(screen.queryByText(/Incomplete data/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("+0")).not.toBeInTheDocument();
+    firstRender.unmount();
+
+    // 2. Quiet covered Overview: zero queries + Core presence with no feed runs -> zero totals, no Incomplete data,
+    // and right-edge tick displays the actual last completed boundary (12:00), never "Now".
+    mockApi(
+      makeOverviewRoutes({
+        from: "2026-12-16T12:14:20Z",
+        to: "2026-12-19T12:14:20Z",
+        stepS: 900,
+        metrics: (c) => {
+          const requested = (c.query.get("series") ?? "").split(",");
+          const range = makeChartRange(c.query.get("from")!, c.query.get("to")!, 900);
+          if (requested.includes("queries")) {
+            return {
+              step_s: 900,
+              range,
+              series: [
+                { name: "queries", labels: {}, edge: null, points: [[t0, 0], [t1, 0]] },
+                { name: "by_decision.allow", labels: {}, edge: null, points: [[t0, 0], [t1, 0]] },
+              ],
+            };
+          }
+          return {
+            step_s: 900,
+            range,
+            series: [{ name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4096], [t1, 4096]] }],
+          };
+        },
+      }),
+    );
+
+    renderLive("/?window=72h");
+    expect(await screen.findByText("No queries recorded")).toBeInTheDocument();
+    expect(await screen.findByText("No record changes")).toBeInTheDocument();
+    expect(screen.queryByText(/Incomplete data/i)).not.toBeInTheDocument();
+    expect(screen.queryByText("Now")).not.toBeInTheDocument();
+    // Both charts end at t0+900 = 12:00:00Z (t1 is [12:00, 12:15), dropped as incomplete at 12:14:20Z).
+    const completedEndTimes = document.querySelectorAll('time[datetime="2026-12-19T12:00:00.000Z"]');
+    expect(completedEndTimes.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("marks incomplete metric results and partial active-profile counts across Overview and System status (#1267)", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    const t1 = t0 + 300;
+    let complete = false;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: (c: Call) => {
+          const from = c.query.get("from")!;
+          const to = c.query.get("to")!;
+          const requested = (c.query.get("series") ?? "").split(",");
+          const range = {
+            ...makeChartRange(from, to, 300),
+            clipped: !complete,
+            retained_from: !complete ? new Date(t0 * 1000).toISOString() : null,
+            complete,
+            incomplete_reason: complete
+              ? null
+              : "series queries has more than 10000 label sets; the rest are left out",
+          };
+          if (requested.includes("feed_records_added")) {
+            return {
+              step_s: 300,
+              range,
+              series: [{ name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4096], [t1, 4096]] }],
+            };
+          }
+          if (requested.includes("core_rss")) {
+            return {
+              step_s: 300,
+              range,
+              series: [
+                { name: "core_rss", labels: {}, edge: null, points: [[t0, 64_000_000], [t1, 64_000_000]] },
+                { name: "queries", labels: {}, edge: "e-home", points: [[t0, 10], [t1, 12]] },
+              ],
+            };
+          }
+          return {
+            step_s: 300,
+            range,
+            series: [
+              { name: "queries", labels: {}, edge: null, points: [[t0, 10], [t1, 20]] },
+              { name: "by_decision.allow", labels: {}, edge: null, points: [[t0, 10], [t1, 20]] },
+            ],
+          };
+        },
+      },
+      { method: "GET", path: "/devices", body: { items: [], total: 2, complete: true, next_cursor: null } },
+      { method: "GET", path: "/unifi/clients", body: [] },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: {
+          items: [
+            { id: "p1", name: "Home", allow: [], block: [] },
+            { id: "p2", name: "Guest", allow: [], block: [] },
+            { id: "p3", name: "IoT", allow: [], block: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: {
+          total: 30,
+          by_decision: { allow: 30, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+          complete: false,
+          from: "2026-12-16T10:00:00Z",
+          to: "2026-12-19T12:00:00Z",
+          over_time: [],
+          step_s: 300,
+          most: {
+            names: [],
+            blocked_names: [],
+            devices: [],
+            profiles: [
+              { key: "p1", count: 15 },
+              { key: "p2", count: 10 },
+              { key: "p3", count: 5 },
+            ],
+          },
+        },
+      },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              created_at: "2026-12-15T00:00:00Z",
+              status: { edge: "e-home", online: true, last_seen: new Date().toISOString(), conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/queues", body: [] },
+      { method: "GET", path: "/alert-kinds", body: [] },
+      {
+        method: "GET",
+        path: "/jobs",
+        body: {
+          snapshot_epoch: "ep-1",
+          snapshot_seq: 1,
+          light_depth: 0,
+          light_dropped: 0,
+          heavy_depth: 0,
+          heavy_dropped: 0,
+          heavy_completed: 0,
+          heavy_failed: 0,
+          heavy_running: null,
+        },
+      },
+    ]);
+
+    const overview = renderLive("/");
+    // Simultaneous retention clipping and incomplete label-set truncation are both surfaced.
+    expect(await screen.findAllByText("Showing retained range")).not.toHaveLength(0);
+    expect(await screen.findAllByText("Partial results")).not.toHaveLength(0);
+    expect(
+      (await screen.findAllByText(/series queries has more than 10000 label sets/i)).length,
+    ).toBeGreaterThanOrEqual(1);
+    // Partial active profiles (<100 cap) displays "3+" and warns about the 74-partition scan limit.
+    expect(await screen.findByText("3+")).toBeInTheDocument();
+    expect(await screen.findByText("Partial profile activity")).toBeInTheDocument();
+    overview.unmount();
+
+    // System status shares one concise partial-results banner and avoids claiming "No losses" from truncated metrics.
+    const statusView = renderLive("/health");
+    expect(await screen.findAllByText("Partial results")).toHaveLength(1);
+    expect(screen.queryByText(/No losses in/i)).not.toBeInTheDocument();
+    statusView.unmount();
+
+    // Complete data after refresh clears the partial-results banner.
+    complete = true;
+    renderLive("/health");
+    expect(await screen.findByText("No losses in 24h")).toBeInTheDocument();
+    expect(screen.queryByText("Partial results")).not.toBeInTheDocument();
+  });
+
+  it("links Overview Record changes to Feeds and Gateways to UniFi Devices with preview limit notice (#1268)", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    const edges = Array.from({ length: 8 }, (_, idx) => ({
+      id: `gw-${idx + 1}`,
+      name: `Gateway ${idx + 1}`,
+      created_at: "2026-12-15T00:00:00Z",
+      status: { edge: `gw-${idx + 1}`, online: true, last_seen: new Date().toISOString(), conditions: [] },
+    }));
+
+    mockApi(
+      makeOverviewRoutes({
+        from: new Date(t0 * 1000).toISOString(),
+        to: new Date((t0 + 300) * 1000).toISOString(),
+        edges,
+        metrics: (c) => ({
+          step_s: 300,
+          range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300),
+          series: [{ name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4096]] }],
+        }),
+        extra: [
+          { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+          { method: "GET", path: "/feed-status", body: [] },
+          { method: "GET", path: "/edges/pending", body: [] },
+          { method: "GET", path: "/unifi/devices", body: [] },
+          { method: "GET", path: "/unifi/controller", body: null },
+        ],
+      }),
+    );
+
+    renderLive("/");
+    const allFeeds = await screen.findByRole("link", { name: /All feeds/i });
+    expect(allFeeds).toHaveAttribute("href", "/feeds");
+    expect(await screen.findByText("Showing 6 of 8 gateways.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Gateway 1/i })).toHaveAttribute("href", "/unifi/gw-1");
+    expect(screen.queryByRole("link", { name: /Gateway 7/i })).not.toBeInTheDocument();
+
+    const gatewaysCard = screen.getByRole("heading", { name: /Gateways \(8 \/ 8 online\)/i }).closest("section")!;
+    const unifiLink = within(gatewaysCard).getByRole("link", { name: /^UniFi Devices$/i });
+    expect(unifiLink).toHaveAttribute("href", "/unifi");
+
+    fireEvent.click(allFeeds);
+    expect(await screen.findByRole("heading", { name: "Feeds" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/feeds");
+  });
+
+  it("shows grouped causes, pending work without open alerts, watched conditions, partial notice, and nav counts (#1263)", async () => {
+    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
+    const t0 = Math.floor(baseMs / 1000);
+    let attentionState = "waiting_only" as "waiting_only" | "grouped_partial" | "resolved";
+
+    const makeGroup = (i: number) => ({
+      key: `edge_offline:gw-${i}`,
+      kind: "edge_offline",
+      area: "health",
+      severity: "critical",
+      count: i === 1 ? 3 : 1,
+      since: "2026-12-19T11:00:00Z",
+      alert: {
+        id: 100 + i,
+        kind: "edge_offline",
+        area: "health",
+        severity: "critical",
+        state: "open",
+        title: `Gateway gw-${i} is offline`,
+        summary: "No heartbeat received.",
+        first_seen: "2026-12-19T11:00:00Z",
+        last_seen: "2026-12-19T11:55:00Z",
+        count: 1,
+        edge: `gw-${i}`,
+      },
+    });
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/attention",
+        body: () => {
+          if (attentionState === "waiting_only") {
+            return {
+              alerts: [],
+              waiting: {
+                config_errors: 1,
+                config_warnings: 2,
+                edges_pending: 2,
+                edges_pending_since: "2026-12-19T11:30:00Z",
+                secrets_empty: 1,
+                clock_synced: false,
+              },
+              watched: [
+                {
+                  key: "edge_offline:e-home",
+                  alert_kind: "edge_offline",
+                  edge: "e-home",
+                  condition_key: null,
+                  since: "2026-12-19T11:59:00Z",
+                  alert_after_s: 90,
+                  alert_at: "2026-12-19T12:00:30Z",
+                },
+              ],
+              counts: {
+                total: 0,
+                by_area: { traffic: 0, lists: 0, health: 0 },
+                by_severity: { info: 0, warning: 0, critical: 0 },
+                by_kind: {},
+              },
+              state: "ok",
+            };
+          }
+          if (attentionState === "grouped_partial") {
+            return {
+              alerts: [
+                {
+                  key: "feed_added:provider:prov-1",
+                  kind: "feed_added",
+                  area: "lists",
+                  severity: "info",
+                  count: 4,
+                  since: "2026-12-19T10:00:00Z",
+                  alert: {
+                    id: 50,
+                    kind: "feed_added",
+                    area: "lists",
+                    severity: "info",
+                    state: "open",
+                    title: "New files found in Threat Feed",
+                    summary: "Review new files.",
+                    first_seen: "2026-12-19T10:00:00Z",
+                    last_seen: "2026-12-19T11:50:00Z",
+                    count: 1,
+                    feed_provider: "prov-1",
+                  },
+                },
+                ...Array.from({ length: 6 }, (_, idx) => makeGroup(idx + 1)),
+              ],
+              waiting: {
+                config_errors: 0,
+                config_warnings: 0,
+                edges_pending: 0,
+                edges_pending_since: null,
+                secrets_empty: 0,
+                clock_synced: true,
+              },
+              watched: [
+                {
+                  key: "edge_offline:gw-1:alt",
+                  alert_kind: "edge_offline",
+                  edge: "gw-1",
+                  condition_key: "alt",
+                  since: "2026-12-19T11:58:00Z",
+                  alert_after_s: 90,
+                  alert_at: "2026-12-19T12:00:00Z",
+                },
+              ],
+              counts: {
+                total: 25000,
+                by_area: { traffic: 0, lists: 4, health: 24996 },
+                by_severity: { info: 4, warning: 0, critical: 24996 },
+                by_kind: { feed_added: 4, edge_offline: 24996 },
+              },
+              state: "partial",
+            };
+          }
+          return {
+            alerts: [],
+            waiting: {
+              config_errors: 0,
+              config_warnings: 0,
+              edges_pending: 0,
+              edges_pending_since: null,
+              secrets_empty: 0,
+              clock_synced: true,
+            },
+            watched: [],
+            counts: { total: 0, by_area: {}, by_severity: {}, by_kind: {} },
+            state: "ok",
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/alert-kinds",
+        body: [{ kind: "edge_offline", title: "Gateway offline", area: "health", default_severity: "critical", default_delay_s: 90, effective_delay_s: 90 }],
+      },
+      ...makeOverviewRoutes({
+        from: new Date(t0 * 1000).toISOString(),
+        to: new Date((t0 + 300) * 1000).toISOString(),
+        metrics: (c) => ({
+          step_s: 300,
+          range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300),
+          series: [{ name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4096]] }],
+        }),
+      }),
+    ]);
+
+    // 1. Waiting work + watched conditions with 0 open alerts.
+    const view1 = renderLive("/");
+    expect(await screen.findByText("No open alerts")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Core clock is not synchronised/i })).toHaveAttribute("href", "/health");
+    expect(screen.getByRole("link", { name: /1 configuration error, 2 warnings/i })).toHaveAttribute("href", "/settings");
+    expect(screen.getByRole("link", { name: /2 gateways awaiting enrollment/i })).toHaveAttribute("href", "/new/unifi");
+    expect(screen.getByRole("link", { name: /1 secret has no value/i })).toHaveAttribute("href", "/secrets");
+    expect(screen.getByText("Pending alerts")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Gateway offline · e-home/i })).toHaveAttribute("href", "/unifi/e-home");
+    // Sidebar nav badges reflect pending work without open alerts.
+    expect(screen.getByRole("link", { name: "UniFi Devices, 2 pending keys" })).toBeInTheDocument();
+    view1.unmount();
+
+    // 2. Grouped causes (>6 groups), per-provider feed_added linking to Files tab, exact 25,000 total + partial warning.
+    attentionState = "grouped_partial";
+    const view2 = renderLive("/");
+    expect(await screen.findByRole("link", { name: /View all 25,000 alerts/i })).toHaveAttribute("href", "/alerts");
+    expect(await screen.findByText("Partial alert grouping")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /New files found in Threat Feed \(4 files awaiting review\)/i })).toHaveAttribute(
+      "href",
+      "/providers/prov-1/files",
+    );
+    expect(screen.getByRole("link", { name: /Gateway gw-1 is offline \(×3\)/i })).toHaveAttribute("href", "/alerts/101");
+    expect(screen.getByText("Showing 6 of 7 grouped causes.")).toBeInTheDocument();
+    // Watched condition with a distinct condition_key on the same gateway/kind remains visible.
+    expect(screen.getByRole("link", { name: /Gateway offline · gw-1/i })).toHaveAttribute("href", "/unifi/gw-1");
+    view2.unmount();
+
+    // 3. Recovery after resolution returns to clean empty state.
+    attentionState = "resolved";
+    renderLive("/");
+    expect(await screen.findByText("No open alerts or pending work.")).toBeInTheDocument();
+  });
+
+  it("surfaces blocked background jobs and refreshes live queue state during fixed custom ranges (#1272)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const histFrom = "2026-12-18T00:00:00.000Z";
+    const histTo = "2026-12-18T06:00:00.000Z";
+    let queueReads = 0;
+    let recovered = false;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: (c: Call) => ({
+          step_s: 300,
+          range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300),
+          series: [
+            { name: "core_rss", labels: {}, edge: null, points: [[Math.floor(Date.parse(histFrom) / 1000), 64_000_000]] },
+          ],
+        }),
+      },
+      {
+        method: "GET",
+        path: "/queues",
+        body: () => {
+          queueReads += 1;
+          return [
+            {
+              id: "lookup",
+              name: "Async lookups",
+              lane: "light",
+              ready: recovered ? 0 : 0,
+              delayed: recovered ? 0 : 5,
+              in_flight: 0,
+              oldest_ready_age_s: null,
+              status: recovered ? { state: "idle" } : { state: "waiting", waiting_reason: "invalid_credentials" },
+              dropped: { window_s: 21600, by_reason: {} },
+            },
+            {
+              id: "crosscheck",
+              name: "Cross-check",
+              lane: "light",
+              ready: 0,
+              delayed: 0,
+              in_flight: 0,
+              oldest_ready_age_s: null,
+              status: { state: "idle" },
+              dropped: { window_s: 21600, by_reason: {} },
+            },
+            {
+              id: "feed_check",
+              name: "Feed checks",
+              lane: "light",
+              ready: queueReads >= 2 ? 3 : 0,
+              delayed: 0,
+              in_flight: 0,
+              oldest_ready_age_s: null,
+              status: queueReads >= 2 ? { state: "ready" } : { state: "idle" },
+              dropped: { window_s: 21600, by_reason: {} },
+            },
+          ];
+        },
+      },
+      {
+        method: "GET",
+        path: "/jobs",
+        body: {
+          snapshot_epoch: "ep-1",
+          snapshot_seq: 1,
+          light_depth: 0,
+          light_dropped: 0,
+          heavy_depth: 0,
+          heavy_dropped: 0,
+          heavy_completed: 0,
+          heavy_failed: 0,
+          heavy_running: null,
+        },
+      },
+      { method: "GET", path: "/alert-kinds", body: [] },
+      {
+        method: "GET",
+        path: "/alerts",
+        body: () => ({
+          items: recovered
+            ? []
+            : [
+                {
+                  id: 301,
+                  kind: "lookup_provider_auth_failed",
+                  area: "health",
+                  severity: "warning",
+                  state: "open",
+                  title: "Lookup provider rejected credentials",
+                  summary: "Provider returned 401.",
+                  first_seen: "2026-12-19T11:00:00Z",
+                  last_seen: "2026-12-19T11:55:00Z",
+                  count: 1,
+                },
+                {
+                  id: 302,
+                  kind: "crosscheck_paused",
+                  area: "health",
+                  severity: "warning",
+                  state: "open",
+                  title: "Independent DNS checks paused",
+                  summary: "Paused after repeated failures.",
+                  first_seen: "2026-12-19T11:00:00Z",
+                  last_seen: "2026-12-19T11:55:00Z",
+                  count: 1,
+                },
+              ],
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive(`/health?from=${encodeURIComponent(histFrom)}&to=${encodeURIComponent(histTo)}`);
+    expect(await screen.findByText(/Needs attention/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Background jobs"));
+    expect((await screen.findAllByText(/Invalid credentials/i)).length).toBeGreaterThanOrEqual(1);
+    expect(await screen.findByText("Lookup provider rejected credentials")).toBeInTheDocument();
+    expect(await screen.findByText("Independent DNS checks paused")).toBeInTheDocument();
+
+    const initialReads = queueReads;
+    // Fixed historical range refreshes live queue state after 30 s without shifting [from, to).
+    recovered = true;
+    await act(async () => {
+      vi.advanceTimersByTime(31_000);
+    });
+    await waitFor(() => expect(queueReads).toBeGreaterThan(initialReads));
+
+    const queueCalls = api.calls.filter((c) => c.path === "/queues");
+    expect(queueCalls.length).toBeGreaterThanOrEqual(2);
+    for (const call of queueCalls) {
+      expect(call.query.get("from")).toBe(histFrom);
+      expect(call.query.get("to")).toBe(histTo);
+    }
   });
 });

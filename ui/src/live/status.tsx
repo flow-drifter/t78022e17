@@ -435,6 +435,8 @@ function LiveCatalogueThresholdsRow({
   );
 }
 
+const QUEUE_LIVE_REFRESH_MS = 30_000;
+
 export function LiveSystemStatus({
   range,
   onRangeChange,
@@ -456,7 +458,10 @@ export function LiveSystemStatus({
   const historical = isHistoricalRange(range, nowMs);
 
   const metricsQuery = useMetricsRange(CORE_STATUS_SERIES, rangeParams, "each", { keepPrevious });
-  const queuesQuery = useQueues(rangeParams, { keepPrevious });
+  const queuesQuery = useQueues(rangeParams, {
+    keepPrevious,
+    refetchInterval: range.hours ? undefined : QUEUE_LIVE_REFRESH_MS,
+  });
   const jobsQuery = useJobs();
   const alertKindsQuery = useAlertKinds();
   const openAlertsQuery = useOpenAlerts();

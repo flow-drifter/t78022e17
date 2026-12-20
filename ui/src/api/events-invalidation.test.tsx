@@ -8,7 +8,7 @@ import { W5, capturedEvent } from "@/test/core-w5";
 import { alertFrame, feedRunFrame, jobFrame, truncatedAlertFrame, truncatedRunFrame, type AlertLike } from "@/test/events";
 import { applyEvent, invalidateAll, invalidateFresh, keptByEvents, lancaEventOf, sessionCheck, useConnection, useEventStream, type UiEvent } from "@/api/events";
 import { client, unwrap } from "@/api/http";
-import { qk, useAlerts, useEntities, useEntity, useFeedStatuses, useIdentity, useOpenAlerts } from "@/api/queries";
+import { qk, useAlertMutation, useAlerts, useAttention, useEntities, useEntity, useFeedStatuses, useIdentity, useOpenAlerts } from "@/api/queries";
 import { session, WS_SESSION_ENDED } from "@/api/session";
 import { makeQueryClient } from "@/lib/query-client";
 import { openSocket, reconnect, socket, sockets } from "@/test/sockets";
@@ -197,7 +197,9 @@ describe("first-open refresh and kept-fresh event map", () => {
       qk.alerts({ state: "open", all: true }),
       qk.alerts({ state: "open" }),
       qk.alert(7),
+      qk.attention,
       qk.alertEvidence(7),
+      qk.queues("2026-12-19T00:00:00Z", "2026-12-19T01:00:00Z"),
       [...qk.tempAllows, "active", "e1"],
       [...qk.querySummary, "device", "24h", "all"],
       [...qk.dnssecResults, "all"],
@@ -264,6 +266,56 @@ describe("first-open refresh and kept-fresh event map", () => {
       false,
       false,
     ]);
+  });
+
+  it("refreshes useAttention on first open, alert/edge_status/feed_run events, alert mutations, and reconnect", async () => {
+    const { calls } = mockApi();
+    const qc = makeQueryClient({ retry: false });
+    const { result, unmount } = renderHook(
+      () => {
+        useEventStream(true);
+        const attention = useAttention();
+        const resolve = useAlertMutation(async () => ({ ok: true }));
+        return { attention, resolve };
+      },
+      { wrapper: makeWrapper(qc) },
+    );
+
+    const attentionReads = () => gets(calls, "/attention").length;
+    await waitFor(() => expect(result.current.attention.isSuccess).toBe(true), T);
+    expect(attentionReads()).toBe(1);
+
+    // First socket open refreshes attention once more because qk.attention is in EVENT_KEPT.
+    expect(await openAfterReads(qc, [attentionReads])).toEqual([1]);
+
+    // Routine gateway heartbeats must not trigger heavy /attention reads.
+    const beforeHeartbeat = attentionReads();
+    act(() => socket().emit({ type: "edge_status", data: { edge: "e1", event: "heartbeat" } }));
+    await waitFor(() => expect(qc.isFetching()).toBe(0), T);
+    expect(attentionReads()).toBe(beforeHeartbeat);
+
+    // WS alert, edge lifecycle (hello/session_ended), and feed_run events refresh active attention queries.
+    for (const frame of [
+      alertFrame([{ id: 1, kind: "lookup_provider_auth_failed" }]),
+      { type: "edge_status", data: { edge: "e1", event: "hello" } },
+      feedRunFrame([{ feed: "f1", run: 1 }]),
+    ]) {
+      const before = attentionReads();
+      act(() => socket().emit(frame));
+      await waitFor(() => expect(attentionReads()).toBeGreaterThan(before), T);
+      await waitFor(() => expect(qc.isFetching()).toBe(0), T);
+    }
+
+    // Alert mutations invalidate qk.attention alongside alerts.
+    const beforeMutation = attentionReads();
+    await act(() => result.current.resolve.mutateAsync(undefined));
+    await waitFor(() => expect(attentionReads()).toBeGreaterThan(beforeMutation), T);
+
+    // Reconnect resync refreshes attention automatically.
+    const beforeReconnect = attentionReads();
+    await reconnect();
+    await waitFor(() => expect(attentionReads()).toBeGreaterThan(beforeReconnect), T);
+    unmount();
   });
 });
 

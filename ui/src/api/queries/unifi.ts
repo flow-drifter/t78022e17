@@ -345,6 +345,7 @@ export function useSaveController() {
       void qc.invalidateQueries({ queryKey: qk.secrets });
       void qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.issues });
+      void qc.invalidateQueries({ queryKey: qk.attention });
       void qc.invalidateQueries({ queryKey: ["logs", "item"] });
     },
   });
@@ -388,6 +389,7 @@ export function useDismissNatCleanup() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -399,7 +401,10 @@ export function usePostUnifiWrite() {
     onSettled: (_data, _err, body) => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
-      if ("remove_member" in body.op) void qc.invalidateQueries({ queryKey: ["alerts"] });
+      if ("remove_member" in body.op) {
+        void qc.invalidateQueries({ queryKey: ["alerts"] });
+        void qc.invalidateQueries({ queryKey: qk.attention });
+      }
     },
   });
 }

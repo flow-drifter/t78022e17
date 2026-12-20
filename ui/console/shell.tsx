@@ -66,6 +66,7 @@ export interface ConsoleShellProps {
   go: Go;
   activeAlerts: number;
   pendingKeys?: number;
+  navCounts?: Partial<Record<Page, number>>;
   version: string;
   userLabel: string;
   theme: Theme;
@@ -273,17 +274,39 @@ function PhoneSections({ entries, page, go }: Readonly<{ entries: [string, Page[
   );
 }
 
+function navItemSummary(
+  p: Page,
+  activeAlerts: number,
+  pendingKeys: number,
+  navCounts: Partial<Record<Page, number>>,
+): { count: number; label: string } {
+  if (p === "alerts") {
+    return { count: activeAlerts, label: `Alerts, ${activeAlerts} open` };
+  }
+  if (p === "unifi") {
+    const count = pendingKeys > 0 ? pendingKeys : (navCounts.unifi ?? 0);
+    if (count === 0) return { count: 0, label: pages[p] };
+    const unit = count === 1 ? "key" : "keys";
+    return { count, label: `${pages[p]}, ${count} pending ${unit}` };
+  }
+  const count = navCounts[p] ?? 0;
+  const label = count > 0 ? `${pages[p]}, ${count} needing attention` : pages[p];
+  return { count, label };
+}
+
 function NavGroups({
   entries,
   page,
   activeAlerts,
   pendingKeys = 0,
+  navCounts = {},
   go,
 }: Readonly<{
   entries: [string, Page[]][];
   page: Page;
   activeAlerts: number;
   pendingKeys?: number;
+  navCounts?: Partial<Record<Page, number>>;
   go: Go;
 }>) {
   return (
@@ -293,15 +316,7 @@ function NavGroups({
           <h3>{name}</h3>
           {items.map((p) => {
             const Icon = icons[p];
-            let label: string = pages[p];
-            if (p === "alerts") {
-              label = `Alerts, ${activeAlerts} open`;
-            } else if (p === "unifi" && pendingKeys > 0) {
-              label = `${pages[p]}, ${pendingKeys} pending ${pendingKeys === 1 ? "key" : "keys"}`;
-            }
-            let count = 0;
-            if (p === "alerts") count = activeAlerts;
-            else if (p === "unifi") count = pendingKeys;
+            const { count, label } = navItemSummary(p, activeAlerts, pendingKeys, navCounts);
             return (
               <a
                 className={phoneLinks.includes(p) ? "navlink" : "navlink overflow-link"}
@@ -377,6 +392,7 @@ function ManageSidebar({
   onManageModeChange,
   page,
   activeAlerts,
+  navCounts,
   go,
 }: Readonly<{
   manageNav: RefObject<HTMLElement | null>;
@@ -384,6 +400,7 @@ function ManageSidebar({
   onManageModeChange: (mode: ManageMode) => void;
   page: Page;
   activeAlerts: number;
+  navCounts?: Partial<Record<Page, number>>;
   go: Go;
 }>) {
   return (
@@ -408,7 +425,7 @@ function ManageSidebar({
         </button>
       </div>
       <div className="manage-groups">
-        <NavGroups entries={sections} page={page} activeAlerts={activeAlerts} go={go} />
+        <NavGroups entries={sections} page={page} activeAlerts={activeAlerts} navCounts={navCounts} go={go} />
       </div>
     </nav>
   );
@@ -419,6 +436,7 @@ export function ConsoleShell({
   go,
   activeAlerts,
   pendingKeys = 0,
+  navCounts = {},
   version,
   userLabel,
   theme,
@@ -496,7 +514,14 @@ export function ConsoleShell({
         </div>
       </header>
       <nav className="sidebar" aria-label="Main navigation">
-        <NavGroups entries={groups} page={page} activeAlerts={activeAlerts} pendingKeys={pendingKeys} go={go} />
+        <NavGroups
+          entries={groups}
+          page={page}
+          activeAlerts={activeAlerts}
+          pendingKeys={pendingKeys}
+          navCounts={navCounts}
+          go={go}
+        />
         <button
           className="navlink manage-link overflow-link"
           title="Manage"
@@ -518,6 +543,7 @@ export function ConsoleShell({
           onManageModeChange={onManageModeChange}
           page={page}
           activeAlerts={activeAlerts}
+          navCounts={navCounts}
           go={go}
         />
       )}

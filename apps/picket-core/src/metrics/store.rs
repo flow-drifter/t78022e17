@@ -486,6 +486,37 @@ pub async fn write_points(
     .await
 }
 
+/// Writes one Core presence sample (`edge_id = ''`) together with its resource points at a single
+/// timestamp in one transaction so paired Core CPU series share the sample's exact interval.
+pub async fn write_core_sample(
+    db: &Db,
+    cache: &SeriesCache,
+    ts_ms: i64,
+    boot: String,
+    up_ms: i64,
+    items: Vec<(String, Labels, f64)>,
+) -> anyhow::Result<()> {
+    let cache = cache.clone();
+    db.write(move |c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES ('', ?1, ?2, ?3)",
+            params![ts_ms, boot, up_ms],
+        )?;
+        let mut pending = Pending::default();
+        for (name, l, v) in &items {
+            if let Some(id) = cache.resolve(&tx, name, l, false, &mut pending)? {
+                tx.prepare_cached("INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)")?
+                    .execute(params![id, ts_ms, v])?;
+            }
+        }
+        tx.commit()?;
+        cache.publish(pending);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

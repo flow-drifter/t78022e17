@@ -95,9 +95,13 @@ export function ResourceCharts({
         const { label, unit } = RESOURCE_META[key];
         const samples = points.map(({ time, end, [key]: reading }) => {
           if (!reading) return { time, end, total: null, parts: [] };
-          if (!selected.length) return { time, end, ...reading };
-          const parts = reading.parts.filter(([, , partLabel]) => selected.includes(partLabel));
-          const total = parts.length ? Math.round(parts.reduce((sum, [, n]) => sum + n, 0) * 100) / 100 : null;
+          if (!selected.length) {
+            return { time, end, total: reading.total, parts: reading.parts, note: reading.note };
+          }
+          const source = reading.measured ?? reading.parts;
+          const parts = source.filter(([, , partLabel]) => selected.includes(partLabel));
+          if (parts.length !== selected.length) return { time, end, total: null, parts: [] };
+          const total = Math.round(parts.reduce((sum, [, n]) => sum + n, 0) * 100) / 100;
           return { time, end, total, parts };
         });
         const latest = samples.findLast((sample) => sample.total !== null);
@@ -342,7 +346,7 @@ export function EdgePerformanceView({
         title={
           <SettingLabel
             label="Resource usage"
-            help="Select one label to isolate it on both charts. Select it again to show all, or select another to compare. CPU is a share of all cores. Memory shares are estimates because processes can share memory. Grey bars show totals without a breakdown."
+            help="Select one label to isolate it on both charts. Select it again to show all, or select another to compare. CPU is a share of all cores. Memory shares are estimates because processes can share memory. Grey bars show totals or remainders without a full breakdown."
           />
         }
         action={<small>{rangeLabel(range)}</small>}

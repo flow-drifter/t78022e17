@@ -64,13 +64,17 @@ export interface BackgroundQueuesSummary {
   tone: QueueHealthTone;
 }
 
-const IMMEDIATE_INTERVENTION_WAIT_REASONS = new Set<WaitingReason>(["clock_unsynchronised"]);
+const IMMEDIATE_INTERVENTION_WAIT_REASONS = new Set<WaitingReason>([
+  "clock_unsynchronised",
+  "invalid_credentials",
+]);
 const GATE_WARNING_WAIT_REASONS = new Set<WaitingReason>(["circuit_open", "upstream_unreachable"]);
 
 /** Alert kinds raised for sustained background queue or worker issues. */
 export const QUEUE_RELATED_ALERT_KINDS: Record<string, readonly string[]> = {
   dnssec: ["dnssec_unavailable"],
-  lookup: ["lookup_provider_down", "lookup_self_test_failed"],
+  crosscheck: ["crosscheck_paused"],
+  lookup: ["lookup_provider_down", "lookup_provider_auth_failed", "lookup_self_test_failed"],
   feed_check: ["feed_down", "feed_provider_down", "sqs_queue_down"],
   feed_ingest: ["feed_down", "feed_provider_down"],
   feed_reingest: ["feed_down", "feed_provider_down"],
@@ -176,10 +180,11 @@ export function summarizeBackgroundQueues(
     const kinds = QUEUE_RELATED_ALERT_KINDS[row.id];
     const rowAlerts = kinds ? openQueueAlerts.filter((a) => kinds.includes(a.kind)) : [];
 
-    // Transient wait reasons (retry_backoff, rate_limited, lane_full) stay informational, and
-    // gated states with Core-delayed alerts (circuit_open, upstream_unreachable) surface as warning
-    // status until Core raises the sustained alert. Immediate intervention is reserved for
-    // unavailable counts, unsynchronised clock, exhausted retries (`attempts`), and open alerts.
+    // Transient wait reasons (retry_backoff, rate_limited, provider_busy, lane_full, scheduled,
+    // disabled, not_configured) stay informational, and gated states with Core-delayed alerts
+    // (circuit_open, upstream_unreachable) surface as warning status until Core raises the
+    // sustained alert. Immediate intervention is reserved for unavailable counts, unsynchronised
+    // clock, invalid credentials, exhausted retries (`attempts`), and open alerts.
     const interventionReasons: string[] = [];
     if (row.status.state === "unavailable") {
       interventionReasons.push("Queue counts unavailable");

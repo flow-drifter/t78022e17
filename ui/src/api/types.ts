@@ -13,6 +13,7 @@ export type AlertCounts = S["AlertCounts"];
 export type AlertDetail = S["AlertDetail"];
 export type AlertEvidenceExport = S["AlertEvidenceExport"];
 export type AlertEvidenceSnapshot = S["AlertEvidenceSnapshot"];
+export type AlertGroup = S["AlertGroup"];
 export type Attention = S["Attention"];
 /** One alert kind as core's catalogue describes it (`GET alert-kinds`, A-9): its area, how it resolves, what it is raised from. */
 export type AlertKindView = S["AlertKindView"];
@@ -154,6 +155,8 @@ export type LookupInstance = S["LookupInstance"];
 export type LookupScopeItem = S["LookupScopeItem"];
 export type ProfileLookupScopes = S["ProfileLookupScopes"];
 export type VersionView = S["VersionView"];
+export type Waiting = S["Waiting"];
+export type WatchedCondition = S["WatchedCondition"];
 export type SafetyFinding = S["SafetyFinding"];
 export type SafetyFindingKind = S["SafetyFindingKind"];
 export type SafetyFindingCounts = S["SafetyFindingCounts"];

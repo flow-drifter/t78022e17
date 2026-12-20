@@ -4,6 +4,7 @@ import { Check, ChevronDown, Clock3 } from "lucide-react";
 import { errorMessage, isRangeNotRetained, retainedFromOf } from "@/api/errors";
 import { useCoverage } from "@/api/queries/metrics";
 import { formatSeconds } from "@/lib/format";
+import { escapeControl } from "@/lib/text";
 import { useShellOverlay } from "../../console/overlay-context";
 import { Note } from "../../console/primitives";
 import { fullTime, timestamp } from "../../console/time";
@@ -318,21 +319,54 @@ export function RangeErrorNote({
   );
 }
 
+function formatIncompleteReason(reason?: string | null): string {
+  const trimmed = reason?.trim();
+  if (!trimmed) {
+    return "Core reached a result limit for this range; some series or entries were omitted.";
+  }
+  if (trimmed === "device_cap") {
+    return "Core reached its device limit for this range; additional devices were omitted.";
+  }
+  if (trimmed === "row_cap") {
+    return "Core reached its row limit for this range; additional rows were omitted.";
+  }
+  return escapeControl(trimmed);
+}
+
 export function ClippedRangeNote({
   range,
+  hideIncomplete = false,
 }: Readonly<{
-  range?: { clipped?: boolean; retained_from?: string | null } | null;
+  range?: {
+    clipped?: boolean;
+    retained_from?: string | null;
+    complete?: boolean;
+    incomplete_reason?: string | null;
+  } | null;
+  hideIncomplete?: boolean;
 }>) {
-  if (!range?.clipped) return null;
+  if (!range) return null;
+  const showClipped = Boolean(range.clipped);
+  const showIncomplete = !hideIncomplete && range.complete === false;
+  if (!showClipped && !showIncomplete) return null;
   return (
-    <Note title="Showing retained range">
-      <p>
-        {range.retained_from ? (
-          <>Older data is no longer retained. Showing from {timestamp(range.retained_from)}.</>
-        ) : (
-          "Older data in the selected range is no longer retained."
-        )}
-      </p>
-    </Note>
+    <>
+      {showClipped && (
+        <Note title="Showing retained range">
+          <p>
+            {range.retained_from ? (
+              <>Older data is no longer retained. Showing from {timestamp(range.retained_from)}.</>
+            ) : (
+              "Older data in the selected range is no longer retained."
+            )}
+          </p>
+        </Note>
+      )}
+      {showIncomplete && (
+        <Note severity="warning" title="Partial results">
+          <p>{formatIncompleteReason(range.incomplete_reason)}</p>
+        </Note>
+      )}
+    </>
   );
 }

@@ -779,6 +779,61 @@ async function installLiveCoreStub(
         lanca: { zones: ["home.arpa"], fingerprint: "SHA256:layout", pem: "", clock_synced: true, listeners: [] },
       });
     }
+    if (apiPath === "/attention" && req.method() === "GET") {
+      const open = state.alerts.filter((a) => a.state !== "resolved");
+      const rankOf = (s) => (s === "critical" ? 2 : s === "warning" ? 1 : 0);
+      const byKind = {};
+      const groups = new Map();
+      for (const a of open) {
+        if (a.kind) byKind[a.kind] = (byKind[a.kind] ?? 0) + 1;
+        if (a.severity !== "warning" && a.severity !== "critical" && a.kind !== "feed_added") continue;
+        const subject =
+          a.kind === "feed_added" && a.feed_provider
+            ? `provider:${a.feed_provider}`
+            : (a.edge ?? a.feed ?? a.feed_provider ?? a.profile ?? a.upstream ?? a.lookup_provider ?? a.bundle ?? "");
+        const key = `${a.kind}:${subject}`;
+        const since = a.first_seen ?? a.last_seen ?? "";
+        const existing = groups.get(key);
+        if (!existing) {
+          groups.set(key, { key, kind: a.kind, area: a.area, severity: a.severity, count: 1, since, alert: a });
+        } else {
+          existing.count += 1;
+          if (since && (!existing.since || since < existing.since)) existing.since = since;
+          if (rankOf(a.severity) > rankOf(existing.severity)) existing.severity = a.severity;
+          if ((a.last_seen ?? "") > (existing.alert.last_seen ?? "")) existing.alert = a;
+        }
+      }
+      return json(200, {
+        alerts: [...groups.values()],
+        waiting: {
+          config_errors: 0,
+          config_warnings: 0,
+          edges_pending: 0,
+          edges_pending_since: null,
+          secrets_empty: 0,
+          clock_synced: true,
+        },
+        watched: [],
+        counts: {
+          total: open.length,
+          by_severity: {
+            critical: open.filter((a) => a.severity === "critical").length,
+            warning: open.filter((a) => a.severity === "warning").length,
+            info: open.filter((a) => a.severity === "info").length,
+          },
+          by_area: {
+            traffic: open.filter((a) => a.area === "traffic").length,
+            lists: open.filter((a) => a.area === "lists").length,
+            health: open.filter((a) => a.area === "health").length,
+          },
+          by_kind: byKind,
+        },
+        state: "ok",
+      });
+    }
+    if (apiPath === "/config/issues" && req.method() === "GET") {
+      return json(200, data.configIssues ?? []);
+    }
     if (apiPath === "/alerts" && req.method() === "GET") {
       return json(200, { items: state.alerts, next_cursor: null });
     }
@@ -801,6 +856,7 @@ async function installLiveCoreStub(
       });
     }
     if (apiPath === "/alert-kinds" && req.method() === "GET") {
+      if (data.alertKinds) return json(200, data.alertKinds);
       return json(200, [
         {
           kind: "edge_offline",
@@ -1073,6 +1129,9 @@ async function installLiveCoreStub(
       });
     }
     if (apiPath === "/metrics" && req.method() === "GET") {
+      if (typeof data.metrics === "function") {
+        return json(200, data.metrics(url));
+      }
       return json(200, {
         step_s: 300,
         series: [],
@@ -2355,4 +2414,157 @@ test("extension update link survives sign-in and offers an Edge origin separatel
   assert.equal(await page.locator(".extension-address").count(), 0);
   await page.goto(liveURL + "/");
   await page.getByRole("heading", { name: "Overview", level: 1 }).waitFor();
+});
+
+test("live ui/dist renders both amber and blue chart threshold lines in both themes with keyboard measurement access", async (t) => {
+  const MIB = 1024 * 1024;
+  const GIB = 1024 * 1024 * 1024;
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const errors = attachPageErrorListeners(page);
+
+  await installLiveCoreStub(page, {
+    startSignedIn: true,
+    fixtures: {
+      alertKinds: [
+        {
+          kind: "core_disk_low",
+          title: "Core disk space low",
+          description: "Free space dropped below the low-disk threshold.",
+          area: "health",
+          from_query_records: false,
+          keeps_evidence: false,
+          resolves: { how: "condition", condition: null, when: null },
+          boundary: {
+            kind: "alert_boundary",
+            direction: "below",
+            value: 20 * GIB,
+            unit: "bytes",
+            source: "disk_size",
+          },
+          delay: {
+            applicable: false,
+            default_s: null,
+            effective_s: null,
+            overridden: false,
+            min_s: null,
+            max_s: null,
+            measures: null,
+          },
+        },
+      ],
+      metrics: (url) => {
+        const toMs = Date.parse(url.searchParams.get("to") ?? new Date().toISOString());
+        const stepS = 300;
+        const t1 = Math.floor(toMs / (stepS * 1000)) * stepS - stepS;
+        const t0 = t1 - stepS;
+        return {
+          step_s: stepS,
+          range: {
+            from: new Date(t0 * 1000).toISOString(),
+            to: new Date((t1 + stepS) * 1000).toISOString(),
+            step_s: stepS,
+            retained_from: null,
+            clipped: false,
+            complete: true,
+            incomplete_reason: null,
+          },
+          series: [
+            { name: "core_host_cpu_busy_ratio", labels: {}, edge: null, points: [[t0, 0.2], [t1, 0.25]] },
+            { name: "core_host_cpu_count", labels: {}, edge: null, points: [[t0, 4], [t1, 4]] },
+            { name: "core_cpu_ms", labels: {}, edge: null, points: [[t0, 60_000], [t1, 72_000]] },
+            { name: "core_host_mem_size", labels: {}, edge: null, points: [[t0, 4096 * MIB], [t1, 4096 * MIB]] },
+            { name: "core_host_mem_available", labels: {}, edge: null, points: [[t0, 2048 * MIB], [t1, 2048 * MIB]] },
+            { name: "core_rss", labels: {}, edge: null, points: [[t0, 256 * MIB], [t1, 280 * MIB]] },
+            { name: "core_cgroup_mem_limit", labels: {}, edge: null, points: [[t0, 512 * MIB], [t1, 512 * MIB]] },
+            { name: "core_disk_size", labels: {}, edge: null, points: [[t0, 100 * GIB], [t1, 100 * GIB]] },
+            { name: "core_disk_free", labels: {}, edge: null, points: [[t0, 40 * GIB], [t1, 38 * GIB]] },
+            { name: "core_disk_used", labels: {}, edge: null, points: [[t0, 15 * GIB], [t1, 16 * GIB]] },
+          ],
+        };
+      },
+    },
+  });
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.goto(liveURL + "/health");
+  await page.getByRole("heading", { name: "System status", level: 1 }).waitFor();
+
+  const readThresholdStyle = (selector, tokenVar) =>
+    page.evaluate(
+      ({ sel, token }) => {
+        const el = document.querySelector(sel);
+        if (!el) return null;
+        const probe = document.createElement("div");
+        probe.style.color = `var(${token})`;
+        document.body.appendChild(probe);
+        const expectedColor = getComputedStyle(probe).color;
+        probe.remove();
+        const cs = getComputedStyle(el);
+        return {
+          style: cs.borderTopStyle,
+          width: Number.parseFloat(cs.borderTopWidth),
+          color: cs.borderTopColor,
+          expectedColor,
+        };
+      },
+      { sel: selector, token: tokenVar },
+    );
+
+  for (const theme of ["dark", "light"]) {
+    if (theme === "light") {
+      await page.getByRole("button", { name: "Switch theme" }).click();
+      await page.getByRole("menuitemradio", { name: "Light" }).click();
+      await page.waitForFunction(() => document.documentElement.dataset.theme === "light");
+    }
+
+    // 1. Default view shows amber low-disk threshold line with rendered dashed --gold border.
+    await page.locator(".chart-threshold.amber").waitFor({ state: "visible" });
+    const amber = await readThresholdStyle(".chart-threshold.amber", "--gold");
+    assert.ok(amber, `amber threshold missing in ${theme} theme`);
+    assert.equal(amber.style, "dashed", `amber border-top-style in ${theme} theme`);
+    assert.ok(amber.width >= 1, `amber border-top-width (${amber.width}) in ${theme} theme`);
+    assert.equal(amber.color, amber.expectedColor, `amber border colour must resolve --gold in ${theme} theme`);
+
+    const readDescribedBy = async (locator) =>
+      locator.evaluate((el) => {
+        const id = el.getAttribute("aria-describedby");
+        return id ? document.getElementById(id)?.textContent ?? "" : "";
+      });
+
+    // Keyboard access to Disk used chart measurements and active threshold description.
+    const diskSlider = page.getByRole("slider", { name: "Host Disk used" });
+    await diskSlider.focus();
+    assert.match(await readDescribedBy(diskSlider), /Low-disk alert threshold/);
+    const firstValue = await diskSlider.getAttribute("aria-valuetext");
+    await page.keyboard.press("ArrowRight");
+    const secondValue = await diskSlider.getAttribute("aria-valuetext");
+    assert.notEqual(secondValue, firstValue, `ArrowRight must step disk measurement in ${theme} theme`);
+    await page.locator(".chart-tip").waitFor({ state: "visible" });
+    await page.keyboard.press("Escape");
+
+    // 2. Isolate Picket Core via keyboard to show blue container memory limit line (--blue).
+    const coreChip = page.getByRole("button", { name: "Picket Core" });
+    await coreChip.focus();
+    await page.keyboard.press("Enter");
+    await page.locator(".chart-threshold.blue").waitFor({ state: "visible" });
+    const blue = await readThresholdStyle(".chart-threshold.blue", "--blue");
+    assert.ok(blue, `blue threshold missing in ${theme} theme`);
+    assert.equal(blue.style, "dashed", `blue border-top-style in ${theme} theme`);
+    assert.ok(blue.width >= 1, `blue border-top-width (${blue.width}) in ${theme} theme`);
+    assert.equal(blue.color, blue.expectedColor, `blue border colour must resolve --blue in ${theme} theme`);
+    assert.notEqual(blue.color, amber.color, `amber and blue threshold colours must stay distinct in ${theme} theme`);
+
+    const memSlider = page.getByRole("slider", { name: "Picket Core Memory" });
+    await memSlider.focus();
+    assert.match(await readDescribedBy(memSlider), /Container memory limit/);
+    await page.keyboard.press("Escape");
+
+    // Reset filter back to all for the next theme pass.
+    await coreChip.focus();
+    await page.keyboard.press("Enter");
+  }
+
+  assert.deepEqual(errors, []);
 });

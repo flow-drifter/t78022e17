@@ -750,8 +750,9 @@ impl Metrics {
     }
 }
 
-/// Samples core's presence every 30 s (a `samples` row with edge id `""`), so a chart step in
-/// which core ran and counted nothing is zero, and one without core is a gap (core.md §10).
+/// Samples core's presence and resources every 30 s (writing a `samples` row with edge id `""`
+/// alongside core's resource points at one timestamp), so a chart step in which core ran and
+/// counted nothing is zero, and one without core is a gap.
 pub fn spawn_core_sampler(state: crate::state::SharedState) {
     spawn_pruner(state.clone());
     tokio::spawn(async move {
@@ -763,23 +764,6 @@ pub fn spawn_core_sampler(state: crate::state::SharedState) {
                 _ = state.shutdown.cancelled() => return,
                 _ = t.tick() => {}
             }
-            let boot = state.metrics.core_boot.clone();
-            let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
-            let now = state.clock.now().as_millisecond();
-            let r = state
-                .metrics_db
-                .write(move |c| {
-                    c.execute(
-                        "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES ('', ?1, ?2, ?3)",
-                        rusqlite::params![now, boot, up],
-                    )?;
-                    Ok::<_, anyhow::Error>(())
-                })
-                .await;
-            if let Err(e) = r {
-                tracing::warn!(error = %e, "cannot store core's metrics sample");
-            }
-            // Core's resources, lane depths and job durations (core.md §10).
             resources::write(&state, &cpu).await;
         }
     });
@@ -899,9 +883,9 @@ impl RetentionHook for MetricsRetention {
                                SELECT t.rowid FROM samples t WHERE t.ts < ?1
                                  AND t.ts < (SELECT max(o.ts) FROM samples o WHERE o.edge_id = t.edge_id AND o.ts < ?1)
                                  AND NOT EXISTS (SELECT 1 FROM points p JOIN series s ON s.id = p.series_id
-                                                 WHERE p.ts = t.ts AND json_extract(s.labels_json, '$.edge') = t.edge_id)
+                                                 WHERE p.ts = t.ts AND coalesce(json_extract(s.labels_json, '$.edge'), '') = t.edge_id)
                                  AND NOT EXISTS (SELECT 1 FROM histograms h JOIN series s ON s.id = h.series_id
-                                                 WHERE h.ts = t.ts AND json_extract(s.labels_json, '$.edge') = t.edge_id)
+                                                 WHERE h.ts = t.ts AND coalesce(json_extract(s.labels_json, '$.edge'), '') = t.edge_id)
                                LIMIT {METRICS_CHUNK})"
                         ),
                         [cutoff],

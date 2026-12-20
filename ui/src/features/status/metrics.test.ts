@@ -5,12 +5,14 @@ import {
   buildEdgePerformance,
   buildOverviewDnsMetrics,
   buildOverviewRecordChanges,
+  buildOverviewRecordChangesSummary,
   chartIntervals,
   filesystemUsedGib,
   hostCpuPercent,
   hostUsedMemoryMib,
   metricsRangeParams,
   normalizeProcessCpuPercent,
+  OVERVIEW_FEED_CHANGE_SERIES,
   resourceUsage,
   summarizeLogDelivery,
 } from "./metrics";
@@ -193,10 +195,37 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
     expect(filesystemUsedGib(null, 60 * GIB)).toBeNull();
   });
 
-  it("subtracts processes without double counting, omits invalid breakdowns, and leaves gaps on unknown totals", () => {
-    // Unknown total -> gap.
-    expect(resourceUsage("core", null, 10)).toEqual({ total: null, parts: [] });
+  it("subtracts processes without double counting, distinguishes absent vs invalid helper readings, and preserves measured parts when totals are missing", () => {
+    // Missing total -> gap for all-selected view, while preserving valid separately measured parts.
+    expect(resourceUsage("core", null, null)).toEqual({ total: null, parts: [] });
+    expect(resourceUsage("core", null, 10)).toEqual({
+      total: null,
+      parts: [],
+      measured: [["mint", 10, "Picket Core"]],
+    });
+    expect(resourceUsage("edge", null, 12.345, null)).toEqual({
+      total: null,
+      parts: [],
+      measured: [["mint", 12.35, "Picket Edge"]],
+    });
+    expect(resourceUsage("edge", null, 12, 3)).toEqual({
+      total: null,
+      parts: [],
+      measured: [
+        ["mint", 12, "Picket Edge"],
+        ["violet", 3, "Firewall helper"],
+      ],
+    });
+    expect(resourceUsage("edge", null, null, 3)).toEqual({
+      total: null,
+      parts: [],
+      measured: [["violet", 3, "Firewall helper"]],
+    });
+    // Invalid (negative/non-finite) total -> bare gap without measured parts.
     expect(resourceUsage("core", -1, 10)).toEqual({ total: null, parts: [] });
+    expect(resourceUsage("core", Number.NaN, 10)).toEqual({ total: null, parts: [] });
+    expect(resourceUsage("edge", -1, 12, 3)).toEqual({ total: null, parts: [] });
+    expect(resourceUsage("edge", Number.NaN, 12, 3)).toEqual({ total: null, parts: [] });
 
     // Core valid breakdown: Host 40%, Picket Core 12.34% -> Other 27.66%.
     const core = resourceUsage("core", 40, 12.34);
@@ -210,25 +239,71 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
     // Edge valid breakdown: Router 50%, Edge 12%, Helper 3% -> Other 35%.
     const edge = resourceUsage("edge", 50, 12, 3);
     expect(edge.total).toBe(50);
+    expect(edge.note).toBeUndefined();
     expect(edge.parts).toEqual([
       ["mint", 12, "Picket Edge"],
       ["violet", 3, "Firewall helper"],
       ["blue-fill", 35, "Other"],
     ]);
 
-    // Missing process or helper sample -> grey Host/Router total, breakdown omitted.
+    // Edge truly zero helper (0) yields a full 3-part breakdown with Other and no missing-helper note.
+    expect(resourceUsage("edge", 50, 12, 0)).toEqual({
+      total: 50,
+      parts: [
+        ["mint", 12, "Picket Edge"],
+        ["violet", 0, "Firewall helper"],
+        ["blue-fill", 38, "Other"],
+      ],
+    });
+
+    // Edge absent helper (null) keeps Picket Edge visible and labels the remainder "Other + helper".
+    expect(resourceUsage("edge", 50, 12, null)).toEqual({
+      total: 50,
+      parts: [
+        ["mint", 12, "Picket Edge"],
+        ["sub", 38, "Other + helper"],
+      ],
+      note: "Firewall helper not reported",
+    });
+
+    // Edge absent process (null) with valid helper keeps Firewall helper visible and labels remainder "Unattributed".
+    expect(resourceUsage("edge", 50, null, 3)).toEqual({
+      total: 50,
+      parts: [
+        ["violet", 3, "Firewall helper"],
+        ["sub", 47, "Unattributed"],
+      ],
+      note: "Picket Edge not reported",
+    });
+
+    // Missing Core process, both Edge parts absent, or explicitly invalid readings -> grey Host/Router total.
     expect(resourceUsage("core", 40, null)).toEqual({
       total: 40,
       parts: [["sub", 40, "Host"]],
       note: "Breakdown unavailable",
     });
-    expect(resourceUsage("edge", 50, 12, null)).toEqual({
+    expect(resourceUsage("edge", 50, null, null)).toEqual({
+      total: 50,
+      parts: [["sub", 50, "Router"]],
+      note: "Breakdown unavailable",
+    });
+    expect(resourceUsage("edge", 50, 12, -1)).toEqual({
+      total: 50,
+      parts: [["sub", 50, "Router"]],
+      note: "Breakdown unavailable",
+    });
+    expect(resourceUsage("edge", 50, 12, Number.NaN)).toEqual({
+      total: 50,
+      parts: [["sub", 50, "Router"]],
+      note: "Breakdown unavailable",
+    });
+    expect(resourceUsage("edge", 50, -1, 3)).toEqual({
       total: 50,
       parts: [["sub", 50, "Router"]],
       note: "Breakdown unavailable",
     });
 
-    // Parts exceed total (e.g. overlapping RSS or sampling skew) -> omit breakdown.
+    // Parts exceed total (e.g. overlapping RSS or sampling skew) -> omit breakdown without measured fallback.
     expect(resourceUsage("core", 100, 105)).toEqual({
       total: 100,
       parts: [["sub", 100, "Host"]],
@@ -237,6 +312,16 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
     expect(resourceUsage("edge", 100, 70, 35)).toEqual({
       total: 100,
       parts: [["sub", 100, "Router"]],
+      note: "Breakdown unavailable",
+    });
+    expect(resourceUsage("edge", 50, 55, null)).toEqual({
+      total: 50,
+      parts: [["sub", 50, "Router"]],
+      note: "Breakdown unavailable",
+    });
+    expect(resourceUsage("edge", 50, null, 55)).toEqual({
+      total: 50,
+      parts: [["sub", 50, "Router"]],
       note: "Breakdown unavailable",
     });
   });
@@ -288,10 +373,22 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
       parts: [["mint", 5, "Picket Core"], ["blue-fill", 25, "Other"]],
     });
 
-    // Step 1: unknown host totals -> gaps (total: null) even though process values exist.
-    expect(res.points[1]?.cpu.total).toBeNull();
-    expect(res.points[1]?.memory.total).toBeNull();
-    expect(res.points[1]?.disk?.total).toBeNull();
+    // Step 1: unknown host totals -> gaps (total: null) with valid process readings kept in `measured`.
+    expect(res.points[1]?.cpu).toEqual({
+      total: null,
+      parts: [],
+      measured: [["mint", 5, "Picket Core"]],
+    });
+    expect(res.points[1]?.memory).toEqual({
+      total: null,
+      parts: [],
+      measured: [["mint", 200, "Picket Core"]],
+    });
+    expect(res.points[1]?.disk).toEqual({
+      total: null,
+      parts: [],
+      measured: [["mint", 5, "Picket Core"]],
+    });
 
     // Step 2: CPU process exceeds host total -> omitted breakdown; Memory process absent -> omitted breakdown.
     expect(res.points[2]?.cpu).toEqual({ total: 10, parts: [["sub", 10, "Host"]], note: "Breakdown unavailable" });
@@ -357,13 +454,17 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
     expect(p50.points[1]?.hits).toBe(0);
     expect(p50.points[2]?.noLookups).toBe(false);
     expect(p50.points[2]?.hits).toBeNull();
-    // CPU breakdown at t0 (5 + 1 + 14 = 20), omitted at t1 because helper CPU absent, gap at t2.
+    // CPU breakdown at t0 (5 + 1 + 14 = 20), partial with Picket Edge kept visible at t1 when helper CPU is absent, gap at t2.
     expect(p50.points[0]?.cpu).toEqual({
       total: 20,
       parts: [["mint", 5, "Picket Edge"], ["violet", 1, "Firewall helper"], ["blue-fill", 14, "Other"]],
     });
-    expect(p50.points[1]?.cpu.note).toBe("Breakdown unavailable");
-    expect(p50.points[2]?.cpu.total).toBeNull();
+    expect(p50.points[1]?.cpu).toEqual({
+      total: 20,
+      parts: [["mint", 5, "Picket Edge"], ["sub", 15, "Other + helper"]],
+      note: "Firewall helper not reported",
+    });
+    expect(p50.points[2]?.cpu).toEqual({ total: null, parts: [] });
     // Memory breakdown at t0 (200 + 20 + 780 = 1000 MiB).
     expect(p50.points[0]?.memory).toEqual({
       total: 1000,
@@ -372,6 +473,74 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
 
     const p99 = buildEdgePerformance(chart, "e-home", intervals, { tail: true });
     expect(p99.lastLatency).toEqual({ time: t0 * 1000, ms: 18.5 });
+  });
+
+  it("keeps Picket Edge CPU and memory visible when helper readings are absent, zero, invalid, or router totals are missing", () => {
+    const t0 = 1_700_000_000;
+    const t1 = t0 + 60;
+    const t2 = t0 + 120;
+    const t3 = t0 + 180;
+    const intervals = [
+      { time: t0 * 1000, end: t1 * 1000 },
+      { time: t1 * 1000, end: t2 * 1000 },
+      { time: t2 * 1000, end: t3 * 1000 },
+      { time: t3 * 1000, end: (t3 + 60) * 1000 },
+    ];
+    const chart = makeChart(60, [
+      { name: "host_cpu_busy_ratio", labels: {}, edge: "e-home", points: [[t0, 0.2], [t1, 0.2], [t2, 0.2], [t3, null]] },
+      { name: "host_cpu_count", labels: {}, edge: "e-home", points: [[t0, 2], [t1, 2], [t2, 2], [t3, 2]] },
+      { name: "cpu_ms.edge", labels: {}, edge: "e-home", points: [[t0, 6_000], [t1, 6_000], [t2, 6_000], [t3, 6_000]] },
+      // t0: absent helper, t1: truly zero helper, t2: invalid negative helper, t3: missing router total with valid helper.
+      { name: "cpu_ms.helper", labels: {}, edge: "e-home", points: [[t0, null], [t1, 0], [t2, -100], [t3, 1_200]] },
+      { name: "host_mem_size", labels: {}, edge: "e-home", points: [[t0, 2048 * MIB], [t1, 2048 * MIB], [t2, 2048 * MIB], [t3, null]] },
+      { name: "mem_available", labels: {}, edge: "e-home", points: [[t0, 1048 * MIB], [t1, 1048 * MIB], [t2, 1048 * MIB], [t3, null]] },
+      { name: "rss", labels: {}, edge: "e-home", points: [[t0, 200 * MIB], [t1, 200 * MIB], [t2, 200 * MIB], [t3, 200 * MIB]] },
+      { name: "cgroup_mem.helper_rss", labels: {}, edge: "e-home", points: [[t0, null], [t1, 0], [t2, -10 * MIB], [t3, 20 * MIB]] },
+    ]);
+
+    const perf = buildEdgePerformance(chart, "e-home", intervals);
+    // t0: absent helper -> partial breakdown with grey "Other + helper".
+    expect(perf.points[0]?.cpu).toEqual({
+      total: 20,
+      parts: [["mint", 5, "Picket Edge"], ["sub", 15, "Other + helper"]],
+      note: "Firewall helper not reported",
+    });
+    expect(perf.points[0]?.memory).toEqual({
+      total: 1000,
+      parts: [["mint", 200, "Picket Edge"], ["sub", 800, "Other + helper"]],
+      note: "Firewall helper not reported",
+    });
+    // t1: truly zero helper -> full 3-part breakdown without note.
+    expect(perf.points[1]?.cpu).toEqual({
+      total: 20,
+      parts: [["mint", 5, "Picket Edge"], ["violet", 0, "Firewall helper"], ["blue-fill", 15, "Other"]],
+    });
+    expect(perf.points[1]?.memory).toEqual({
+      total: 1000,
+      parts: [["mint", 200, "Picket Edge"], ["violet", 0, "Firewall helper"], ["blue-fill", 800, "Other"]],
+    });
+    // t2: explicitly negative helper -> honest "Breakdown unavailable".
+    expect(perf.points[2]?.cpu).toEqual({
+      total: 20,
+      parts: [["sub", 20, "Router"]],
+      note: "Breakdown unavailable",
+    });
+    expect(perf.points[2]?.memory).toEqual({
+      total: 1000,
+      parts: [["sub", 1000, "Router"]],
+      note: "Breakdown unavailable",
+    });
+    // t3: missing router total -> gap in all-selected view with measured Edge + helper preserved.
+    expect(perf.points[3]?.cpu).toEqual({
+      total: null,
+      parts: [],
+      measured: [["mint", 5, "Picket Edge"], ["violet", 1, "Firewall helper"]],
+    });
+    expect(perf.points[3]?.memory).toEqual({
+      total: null,
+      parts: [],
+      measured: [["mint", 200, "Picket Edge"], ["violet", 20, "Firewall helper"]],
+    });
   });
 
   it("admits only complete intervals up to lastSeenMs for cache, latency and resource metrics, honoring exact end boundaries and gaps", () => {
@@ -516,6 +685,71 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
     expect("total" in changes[0]!).toBe(false);
     expect(changes[1]).toMatchObject({ added: null, removed: null, changes: null });
     expect(changes[2]).toMatchObject({ added: 3, removed: 1, changes: 4 });
+  });
+
+  it("distinguishes quiet Core intervals from missing telemetry in buildOverviewRecordChangesSummary", () => {
+    expect(OVERVIEW_FEED_CHANGE_SERIES).toEqual([
+      "feed_records_added",
+      "feed_records_deleted",
+      "core_disk_used",
+      "core_rss",
+    ]);
+
+    const t0 = 1_700_000_000;
+    const t1 = t0 + 300;
+    const t2 = t0 + 600;
+    const intervals = [
+      { time: t0 * 1000, end: t1 * 1000 },
+      { time: t1 * 1000, end: t2 * 1000 },
+      { time: t2 * 1000, end: (t2 + 300) * 1000 },
+    ];
+
+    // Quiet Core covered by core_disk_used / core_rss with zero feed delta series -> zero changes, no gaps.
+    const quietChart = makeChart(300, [
+      { name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4_096], [t1, 4_096]] },
+      { name: "core_rss", labels: {}, edge: null, points: [[t2, 64 * MIB]] },
+    ]);
+    const quiet = buildOverviewRecordChangesSummary(quietChart, intervals);
+    expect(quiet.points).toEqual([
+      { time: t0 * 1000, end: t1 * 1000, added: 0, removed: 0, changes: 0 },
+      { time: t1 * 1000, end: t2 * 1000, added: 0, removed: 0, changes: 0 },
+      { time: t2 * 1000, end: (t2 + 300) * 1000, added: 0, removed: 0, changes: 0 },
+    ]);
+    expect(quiet.totals).toEqual({ added: 0, removed: 0 });
+    expect(quiet.hasSamples).toBe(true);
+    expect(quiet.hasGaps).toBe(false);
+    expect(quiet.stale).toBe(false);
+
+    // Interior missing telemetry gap vs quiet step vs active feed delta step.
+    const mixedChart = makeChart(300, [
+      { name: "feed_records_added", labels: { feed: "f1" }, edge: null, points: [[t0, 12], [t1, null], [t2, null]] },
+      { name: "feed_records_deleted", labels: { feed: "f1" }, edge: null, points: [[t0, 3], [t1, null], [t2, null]] },
+      { name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4_096], [t1, null], [t2, 4_096]] },
+    ]);
+    const mixed = buildOverviewRecordChangesSummary(mixedChart, intervals);
+    expect(mixed.points[0]).toMatchObject({ added: 12, removed: 3, changes: 15 });
+    expect(mixed.points[1]).toMatchObject({ added: null, removed: null, changes: null });
+    expect(mixed.points[2]).toMatchObject({ added: 0, removed: 0, changes: 0 });
+    expect(mixed.totals).toEqual({ added: 12, removed: 3 });
+    expect(mixed.hasSamples).toBe(true);
+    expect(mixed.hasGaps).toBe(true);
+    expect(mixed.stale).toBe(false);
+
+    // Trailing missing step marks summary stale.
+    const staleChart = makeChart(300, [
+      { name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4_096], [t1, 4_096], [t2, null]] },
+    ]);
+    const stale = buildOverviewRecordChangesSummary(staleChart, intervals);
+    expect(stale.hasSamples).toBe(true);
+    expect(stale.hasGaps).toBe(true);
+    expect(stale.stale).toBe(true);
+
+    // No feed or Core presence at all -> hasSamples=false, hasGaps=true, stale=false.
+    const empty = buildOverviewRecordChangesSummary(makeChart(300, []), intervals);
+    expect(empty.hasSamples).toBe(false);
+    expect(empty.hasGaps).toBe(true);
+    expect(empty.stale).toBe(false);
+    expect(empty.totals).toEqual({ added: 0, removed: 0 });
   });
 });
 
@@ -748,5 +982,76 @@ describe("summarizeLogDelivery", () => {
     const res = summarizeLogDelivery(chart, intervals, ["e-home"]);
     expect(res.gap).toBeUndefined();
     expect(res.lost).toBe(0);
+  });
+
+  it("marks truncated chart responses (range.complete === false) as Incomplete data instead of reporting zero losses", () => {
+    const baseSeries: Chart["series"] = [
+      {
+        name: "core_rss",
+        labels: {},
+        edge: null,
+        points: [
+          [1_700_000_000, 64_000_000],
+          [1_700_000_300, 64_000_000],
+        ],
+      },
+      {
+        name: "queries",
+        labels: {},
+        edge: "e-home",
+        points: [
+          [1_700_000_000, 10],
+          [1_700_000_300, 12],
+        ],
+      },
+    ];
+
+    const truncatedNoDrops = summarizeLogDelivery(
+      {
+        step_s: 300,
+        series: baseSeries,
+        range: { complete: false, incomplete_reason: "series_limit" },
+      },
+      intervals,
+      ["e-home"],
+    );
+    expect(truncatedNoDrops.gap).toBe("Incomplete data");
+    expect(truncatedNoDrops.lost).toBeNull();
+
+    const truncatedWithDrops = summarizeLogDelivery(
+      {
+        step_s: 300,
+        series: [
+          ...baseSeries,
+          {
+            name: "log_dropped",
+            labels: { reason: "invalid" },
+            edge: "e-home",
+            points: [
+              [1_700_000_000, 2],
+              [1_700_000_300, 1],
+            ],
+          },
+        ],
+        range: { complete: false, incomplete_reason: "series_limit" },
+      },
+      intervals,
+      ["e-home"],
+    );
+    expect(truncatedWithDrops.gap).toBe("Incomplete data");
+    expect(truncatedWithDrops.lost).toBeNull();
+
+    // Still reports "Data unavailable" when no complete intervals exist at all.
+    const truncatedUnavailable = summarizeLogDelivery(
+      {
+        step_s: 300,
+        series: [],
+        range: { complete: false, incomplete_reason: "series_limit" },
+      },
+      intervals,
+      ["e-home"],
+    );
+    expect(truncatedUnavailable.gap).toBe("Data unavailable");
+    expect(truncatedUnavailable.lost).toBeNull();
   });
 });

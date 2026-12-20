@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { ChartFilters } from "./chart-filters";
 import { fmt } from "./routes";
 import { SHORTEST_RANGE_MS, type TimeSpan } from "./time-span";
@@ -239,6 +239,7 @@ export function ChartBars({
   className?: string;
   zoom?: { range: TimeSpan; select: (span: TimeSpan) => void };
 }>) {
+  const thresholdId = useId();
   const [hover, setHover] = useState<number | null>(null);
   const [selection, setSelection] = useState<SelectionSnapshot | null>(null);
   const touchStart = useRef(0);
@@ -317,6 +318,7 @@ export function ChartBars({
       aria-valuemax={activePoints.length}
       aria-valuenow={(effectiveHover ?? 0) + 1}
       aria-valuetext={valueText}
+      aria-describedby={showThreshold ? thresholdId : undefined}
       tabIndex={0}
       data-zoom={selectable || undefined}
       onFocus={() => setHover((index) => index ?? 0)}
@@ -365,12 +367,17 @@ export function ChartBars({
         );
       })}
       {showThreshold && (
-        <div
-          className={"chart-threshold " + (threshold.tone ?? "amber")}
-          style={{ bottom: `${Math.min(100, (threshold.value / max) * 100)}%` }}
-          title={threshold.label}
-          aria-hidden="true"
-        />
+        <>
+          <div
+            className={"chart-threshold " + (threshold.tone ?? "amber")}
+            style={{ bottom: `min(calc(100% - 1.5px), ${Math.min(100, (threshold.value / max) * 100)}%)` }}
+            title={threshold.label}
+            aria-hidden="true"
+          />
+          <span id={thresholdId} className="sr">
+            {threshold.label}
+          </span>
+        </>
       )}
       {!point && activePoints.every((p) => !isMissingPoint(p) && (p.total === 0 || p.total === null)) && (
         <small className="chart-empty">{emptyText}</small>

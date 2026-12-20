@@ -405,7 +405,7 @@ export function LiveClientsPage({
           />
         </div>
       )}
-      <ClippedRangeNote range={firstPage?.range} />
+      <ClippedRangeNote range={firstPage?.range} hideIncomplete />
       {firstPage && !firstPage.complete && (
         <div className="log-gap">
           <Note title="Observed device list truncated">
@@ -1102,7 +1102,7 @@ export function LiveClientInspector({
         <ClientStateBadge client={client} />
       </Identity>
 
-      <ClippedRangeNote range={firstPage?.range} />
+      <ClippedRangeNote range={firstPage?.range} hideIncomplete />
 
       {Boolean(clientsQuery.error) && (
         <ReadErrorNote

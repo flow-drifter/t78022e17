@@ -229,6 +229,7 @@ export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: E
 export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind): Promise<void> {
   const own = qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
   void qc.invalidateQueries({ queryKey: qk.issues });
+  void qc.invalidateQueries({ queryKey: qk.attention });
   void qc.invalidateQueries({ queryKey: qk.changes });
   void qc.invalidateQueries({ queryKey: ["references"] });
   // Statuses derive from definitions.

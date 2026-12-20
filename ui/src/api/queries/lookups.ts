@@ -69,6 +69,7 @@ export function useTestLookupProvider() {
     onSettled: (_data, _err, id) => {
       void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(id) });
       void qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -81,6 +82,7 @@ export function useFlushLookupProvider() {
     onSettled: (_data, _err, id) => {
       void qc.invalidateQueries({ queryKey: qk.lookupProviderStatus(id) });
       void qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }

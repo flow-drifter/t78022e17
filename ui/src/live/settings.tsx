@@ -2,7 +2,7 @@ import { useLayoutEffect, useState, type ReactNode } from "react";
 import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Filter, Globe, Network, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { StaleSettings, useSaveSettings, useSettings } from "@/api/queries/core";
+import { StaleSettings, useConfigIssues, useSaveSettings, useSettings } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import {
   useDnssecQueue,
@@ -12,6 +12,7 @@ import {
 import type {
   CrosscheckConflict,
   DnssecResult,
+  Issue,
   SettingsView,
 } from "@/api/types";
 import { parseDuration } from "@/lib/format";
@@ -31,7 +32,7 @@ import {
   editMark,
   type Dependency,
 } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import { countLabel, fmt, type Go, type Page } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
@@ -1356,8 +1357,160 @@ function SettingsEditor({
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
       <DnssecActivityCard />
-      <LiveSafetySettingsSection go={go} />
+      <div id="settings-safety">
+        <LiveSafetySettingsSection go={go} />
+      </div>
     </div>
+  );
+}
+
+const ISSUE_ENTITY_PAGE: Partial<Record<string, Page>> = {
+  edge: "unifi",
+  profile: "profiles",
+  upstream: "upstreams",
+  upstream_group: "groups",
+  proxy: "proxies",
+  sqs_queue: "queues",
+  trust_store: "stores",
+  forward_zone: "zones",
+  feed_provider: "providers",
+  feed: "feeds",
+  bundle: "bundles",
+  lookup_provider: "lookups",
+  secret: "secrets",
+  settings: "settings",
+};
+
+const ISSUE_ENTITY_LABEL: Partial<Record<string, string>> = {
+  edge: "Gateway",
+  profile: "Profile",
+  upstream: "Upstream",
+  upstream_group: "Upstream group",
+  proxy: "Proxy",
+  sqs_queue: "SQS queue",
+  trust_store: "Trust store",
+  forward_zone: "Forward zone",
+  feed_provider: "Feed provider",
+  feed: "Feed",
+  bundle: "Bundle",
+  lookup_provider: "Lookup provider",
+  secret: "Secret",
+  settings: "Settings",
+};
+
+const MAX_CONFIG_ISSUES = 25;
+
+function settingsIssueDestination(id: string): { page: Page; id?: string } | null {
+  if (id === "crosscheck" || id.startsWith("crosscheck.")) return { page: "settings", id: "crosscheck" };
+  if (id === "resolver" || id.startsWith("resolver.")) return { page: "settings", id: "resolver" };
+  if (id === "retention" || id.startsWith("retention.")) return { page: "settings", id: "retention" };
+  if (id === "feeds" || id.startsWith("feeds.")) return { page: "settings", id: "feeds" };
+  if (id === "dnssec" || id.startsWith("dnssec.")) return { page: "settings", id: "dnssec" };
+  if (id === "metrics" || id.startsWith("metrics.")) return { page: "settings", id: "metrics" };
+  if (id === "safety_checks" || id.startsWith("safety_checks.")) return { page: "settings", id: "safety" };
+  if (
+    id.startsWith("web.") ||
+    id.startsWith("downloads.") ||
+    id.startsWith("edge_api.") ||
+    id.startsWith("edge_dns.")
+  ) {
+    return { page: "admin" };
+  }
+  if (id === "lanca" || id.startsWith("lanca.")) return { page: "ca" };
+  return null;
+}
+
+function issueDestination(issue: Issue): { page: Page; id?: string } | null {
+  if (issue.entity === "settings") return settingsIssueDestination(issue.id);
+  const page = ISSUE_ENTITY_PAGE[issue.entity];
+  if (!page) return null;
+  return issue.id ? { page, id: issue.id } : { page };
+}
+
+function formatIssueSummary(errorCount: number, warningCount: number): string {
+  const parts: string[] = [];
+  if (errorCount > 0) parts.push(countLabel(errorCount, "error"));
+  if (warningCount > 0) parts.push(countLabel(warningCount, "warning"));
+  return `${parts.join(" and ")} reported by Core.`;
+}
+
+function ConfigIssuesBanner({
+  query,
+  go,
+}: Readonly<{
+  query: ReturnType<typeof useConfigIssues>;
+  go: Go;
+}>) {
+  const issues = query.data ?? [];
+  if (issues.length === 0) {
+    if (!query.error) return null;
+    return (
+      <Note
+        severity="warning"
+        title="Could not load configuration issues"
+        action={
+          <button type="button" className="text-link" onClick={() => void query.refetch()}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(query.error)}</p>
+      </Note>
+    );
+  }
+
+  const sorted = [...issues].sort((a, b) => {
+    if (a.severity === b.severity) return 0;
+    return a.severity === "error" ? -1 : 1;
+  });
+  const errorCount = sorted.filter((i) => i.severity === "error").length;
+  const warningCount = sorted.length - errorCount;
+
+  return (
+    <Note
+      severity={errorCount > 0 ? "critical" : "warning"}
+      title="Configuration issues"
+      action={
+        query.error ? (
+          <button type="button" className="text-link" onClick={() => void query.refetch()}>
+            Retry
+          </button>
+        ) : undefined
+      }
+    >
+      <p>{formatIssueSummary(errorCount, warningCount)}</p>
+      {query.error && <p>Could not refresh configuration issues: {errorMessage(query.error)}</p>}
+      <ul>
+        {sorted.slice(0, MAX_CONFIG_ISSUES).map((issue, idx) => {
+          const dest = issueDestination(issue);
+          const entityLabel = ISSUE_ENTITY_LABEL[issue.entity] ?? escapeControl(issue.entity);
+          const idText = issue.id ? escapeControl(issue.id) : "";
+          const targetLabel = idText ? `${entityLabel} ${idText}` : entityLabel;
+          const fieldText = issue.field ? escapeControl(issue.field) : "";
+          const isError = issue.severity === "error";
+          return (
+            <li key={`${issue.severity}:${issue.entity}:${issue.id}:${issue.field ?? ""}:${issue.code}:${idx}`}>
+              <State tone={isError ? "red" : "amber"}>{isError ? "Error" : "Warning"}</State>{" "}
+              {dest ? (
+                <a className="text-link" {...go.link(dest.page, dest.id)}>
+                  {targetLabel} <ArrowUpRight size={13} aria-hidden />
+                </a>
+              ) : (
+                <strong>{targetLabel}</strong>
+              )}
+              {fieldText && <span> · {fieldText}</span>}
+              {" — "}
+              {escapeControl(issue.message)}
+            </li>
+          );
+        })}
+      </ul>
+      {sorted.length > MAX_CONFIG_ISSUES && (
+        <p className="muted">
+          Showing {fmt(MAX_CONFIG_ISSUES)} of {fmt(sorted.length)} issues.
+        </p>
+      )}
+    </Note>
   );
 }
 
@@ -1373,6 +1526,7 @@ export function LiveSettingsPage({
   go: Go;
 }>) {
   const settingsQuery = useSettings();
+  const issuesQuery = useConfigIssues();
   if (settingsQuery.isPending) {
     return (
       <div className="live-scroll admin-scroll" data-settings-loading="true">
@@ -1383,6 +1537,7 @@ export function LiveSettingsPage({
   if (settingsQuery.isError && !settingsQuery.data) {
     return (
       <div className="live-scroll admin-scroll">
+        <ConfigIssuesBanner query={issuesQuery} go={go} />
         <Note severity="critical" title="Could not load settings">
           <p>{errorMessage(settingsQuery.error)}</p>
           <div className="live-banner-actions">
@@ -1396,6 +1551,7 @@ export function LiveSettingsPage({
   }
   return (
     <div className="live-scroll admin-scroll">
+      <ConfigIssuesBanner query={issuesQuery} go={go} />
       <SettingsEditor view={settingsQuery.data} section={section} field={field} revealSeq={revealSeq} go={go} />
     </div>
   );

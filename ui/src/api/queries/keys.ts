@@ -17,6 +17,7 @@ export const qk = {
   allowGrants: (filter: object) => ["allow-grants", filter] as const,
   knownDevices: ["unifi", "known-devices"] as const,
   alertCounts: ["alerts", "counts"] as const,
+  attention: ["attention"] as const,
   settings: ["settings"] as const,
   issues: ["config", "issues"] as const,
   changes: ["config", "changes"] as const,

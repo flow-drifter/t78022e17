@@ -427,6 +427,7 @@ export function useAcceptFeedRun() {
       void qc.invalidateQueries({ queryKey: ["feeds"] });
       void qc.invalidateQueries({ queryKey: ["bundles"] });
       void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -439,6 +440,7 @@ export function useDiscardFeedRun() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["feeds"] });
       void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }

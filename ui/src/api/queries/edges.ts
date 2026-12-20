@@ -67,6 +67,7 @@ export function useRegisterEdge() {
       await qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -81,6 +82,7 @@ export function useApprovePendingEdge() {
       await qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -92,6 +94,7 @@ export function useDismissPendingEdge() {
       unwrap(client.DELETE("/api/ui/v1/edges/pending/{fp}", { params: { path: { fp } } })),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: qk.pending });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -118,6 +121,7 @@ export function useDeleteEdge() {
       void qc.invalidateQueries({ queryKey: ["alerts"] });
       void qc.invalidateQueries({ queryKey: ["devices"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -164,6 +168,7 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
+      void qc.invalidateQueries({ queryKey: qk.attention });
       if (!opts.removes) await edges;
     },
   });
