@@ -2,16 +2,17 @@ import { useMemo, useState, type ReactNode } from "react";
 import { ArrowUpRight, Monitor, Router, Server, Shield } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
-import { useOpenAlerts } from "@/api/queries/alerts";
+import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
 import { useLogTotals, useSeenDevices } from "@/api/queries/telemetry";
 import { useUnifiClients } from "@/api/queries/unifi";
+import type { AlertGroup, Waiting, WatchedCondition } from "@/api/types";
 import { connectionWords } from "@/features/edges/facts";
 import {
   buildOverviewDnsMetrics,
-  buildOverviewRecordChanges,
+  buildOverviewRecordChangesSummary,
   metricsRangeParams,
   OVERVIEW_DNS_SERIES,
   OVERVIEW_FEED_CHANGE_SERIES,
@@ -19,6 +20,7 @@ import {
   type OverviewDnsSummary,
 } from "@/features/status/metrics";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
+import { humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
@@ -32,11 +34,29 @@ import {
   State,
   type AlertSeverity,
 } from "../../console/primitives";
-import { fmt, severityRank, type Go } from "../../console/routes";
+import { CREATE_ID, fmt, type Go, type LinkProps } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+
+const ATTENTION_REFRESH_MS = 30_000;
+const MAX_ATTENTION_GROUPS = 6;
+const MAX_WATCHED_CONDITIONS = 4;
+const MAX_GATEWAY_PREVIEW = 6;
+
+const tickWithSeconds = new Intl.DateTimeFormat("en-GB", {
+  day: "2-digit",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+});
+
+function formatChartTick(t: number, range: TimeSpan): string {
+  if (range.to - range.from < 3_600_000) return tickTime(range)(t);
+  return t % 60_000 !== 0 ? tickWithSeconds.format(t).replace(",", "") : tickTime(range)(t);
+}
 
 const DNS_DECISIONS = [
   { id: "Allowed", colour: "blue", bar: "blue-fill", field: "allowed" },
@@ -106,7 +126,6 @@ function DnsActivityCard({
     () => (summary ? summary.points.map((p) => buildDnsChartPoint(p, selected)) : []),
     [summary, selected],
   );
-  const tick = tickTime(range);
   const first = points[0];
   const last = points.at(-1);
 
@@ -122,7 +141,22 @@ function DnsActivityCard({
     );
   } else if (metricsQuery.isPending || !summary) {
     body = <p>Loading DNS activity…</p>;
+  } else if (!first || !last) {
+    body = (
+      <>
+        <ClippedRangeNote range={chart?.range} />
+        <p>No complete intervals in this time range.</p>
+      </>
+    );
+  } else if (!summary.hasSamples) {
+    body = (
+      <>
+        <ClippedRangeNote range={chart?.range} />
+        <p>No DNS telemetry in this time range.</p>
+      </>
+    );
   } else {
+    const endInstant = last.end ?? range.to;
     body = (
       <>
         <ClippedRangeNote range={chart?.range} />
@@ -155,14 +189,10 @@ function DnsActivityCard({
             summary={`DNS activity (${rangeLabel(range)})`}
             points={points}
           />
-          {first && last && (
-            <div className={range.hours ? "ticks" : "ticks zoomed"}>
-              <span>{timestamp(first.time, tick(first.time), { inline: true })}</span>
-              <span>
-                {timestamp(last.end ?? range.to, range.hours ? "Now" : tick(last.end ?? range.to), { inline: true })}
-              </span>
-            </div>
-          )}
+          <div className={range.hours ? "ticks" : "ticks zoomed"}>
+            <span>{timestamp(first.time, formatChartTick(first.time, range), { inline: true })}</span>
+            <span>{timestamp(endInstant, formatChartTick(endInstant, range), { inline: true })}</span>
+          </div>
         </div>
       </>
     );
@@ -173,7 +203,7 @@ function DnsActivityCard({
       <Section
         title={
           <>
-            DNS activity {summary && <ChartTotal total={summary.totals.total} visible={visible} />}
+            DNS activity {summary?.hasSamples && <ChartTotal total={summary.totals.total} visible={visible} />}
           </>
         }
         action={<small>{rangeLabel(range)}</small>}
@@ -184,24 +214,116 @@ function DnsActivityCard({
   );
 }
 
-function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
-  const alertsQuery = useOpenAlerts();
-  const openAlerts = useMemo(() => {
-    const items = [...(alertsQuery.data ?? [])];
-    items.sort((a, b) => {
-      const rankDiff = severityRank[asSeverity(b.severity)] - severityRank[asSeverity(a.severity)];
-      if (rankDiff !== 0) return rankDiff;
-      return b.last_seen.localeCompare(a.last_seen);
-    });
-    return items;
-  }, [alertsQuery.data]);
-  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
+interface WaitingRow {
+  key: string;
+  severity: AlertSeverity;
+  title: string;
+  meta: ReactNode;
+  link: LinkProps;
+}
 
-  const alertLinkLabel = openAlerts.length === 1 ? "View 1 alert" : `View all ${fmt(openAlerts.length)} alerts`;
+function formatConfigWaitingTitle(errors: number, warnings: number): string {
+  const parts: string[] = [];
+  if (errors > 0) parts.push(`${fmt(errors)} configuration ${errors === 1 ? "error" : "errors"}`);
+  if (warnings > 0) parts.push(`${fmt(warnings)} ${warnings === 1 ? "warning" : "warnings"}`);
+  return parts.join(", ");
+}
+
+function buildWaitingRows(waiting: Waiting, go: Go): WaitingRow[] {
+  const rows: WaitingRow[] = [];
+  if (!waiting.clock_synced) {
+    rows.push({
+      key: "waiting:clock",
+      severity: "critical",
+      title: "Core clock is not synchronised",
+      meta: "Time-sensitive queues and checks are paused",
+      link: go.link("health"),
+    });
+  }
+  if (waiting.config_errors > 0 || waiting.config_warnings > 0) {
+    rows.push({
+      key: "waiting:config",
+      severity: waiting.config_errors > 0 ? "critical" : "warning",
+      title: formatConfigWaitingTitle(waiting.config_errors, waiting.config_warnings),
+      meta: "Review configuration issues in Settings",
+      link: go.link("settings"),
+    });
+  }
+  if (waiting.edges_pending > 0) {
+    rows.push({
+      key: "waiting:edges-pending",
+      severity: "warning",
+      title:
+        waiting.edges_pending === 1
+          ? "1 gateway awaiting enrollment"
+          : `${fmt(waiting.edges_pending)} gateways awaiting enrollment`,
+      meta: waiting.edges_pending_since
+        ? relativeTime(waiting.edges_pending_since, undefined, { inline: true })
+        : "Pending approval in UniFi Devices",
+      link: go.link("unifi", CREATE_ID),
+    });
+  }
+  if (waiting.secrets_empty > 0) {
+    rows.push({
+      key: "waiting:secrets-empty",
+      severity: "warning",
+      title:
+        waiting.secrets_empty === 1
+          ? "1 secret has no value"
+          : `${fmt(waiting.secrets_empty)} secrets have no value`,
+      meta: "Set missing values in Secrets",
+      link: go.link("secrets"),
+    });
+  }
+  return rows;
+}
+
+function attentionGroupLink(group: AlertGroup, go: Go): LinkProps {
+  if (group.kind === "feed_added" && group.alert.feed_provider) {
+    return go.link("providers", group.alert.feed_provider, "", "Files");
+  }
+  return go.link("alerts", String(group.alert.id));
+}
+
+function attentionGroupTitle(group: AlertGroup, flagged: ReadonlySet<string>): string {
+  const base = displayText(group.alert.title, flagged);
+  if (group.count <= 1) return base;
+  if (group.kind === "feed_added") return `${base} (${fmt(group.count)} files awaiting review)`;
+  return `${base} (×${fmt(group.count)})`;
+}
+
+function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
+  const attentionQuery = useAttention({ refetchInterval: ATTENTION_REFRESH_MS });
+  const alertKindsQuery = useAlertKinds();
+  const attention = attentionQuery.data;
+
+  const groups = useMemo(() => attention?.alerts ?? [], [attention?.alerts]);
+  const flagged = useMemo(() => flaggedDomainsOf(groups.map((g) => g.alert)), [groups]);
+  const waitingRows = useMemo(
+    () => (attention ? buildWaitingRows(attention.waiting, go) : []),
+    [attention, go],
+  );
+  const kindTitles = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const k of alertKindsQuery.data ?? []) {
+      map.set(k.kind, escapeControl(k.title));
+    }
+    return map;
+  }, [alertKindsQuery.data]);
+  const watched = useMemo<WatchedCondition[]>(() => {
+    const items = attention?.watched;
+    if (!items?.length) return [];
+    const openCauses = new Set(groups.map((g) => `${g.kind}:${g.alert.edge ?? ""}`));
+    return items.filter((w) => !openCauses.has(`${w.alert_kind}:${w.edge}`));
+  }, [attention, groups]);
+
+  const totalOpen = attention?.counts.total ?? 0;
+  const alertLinkLabel = totalOpen === 1 ? "View 1 alert" : `View all ${fmt(totalOpen)} alerts`;
 
   let action: ReactNode = <small>No open alerts</small>;
-  if (alertsQuery.isPending) action = <small>Loading…</small>;
-  else if (openAlerts.length > 0) {
+  if (attentionQuery.isPending) action = <small>Loading…</small>;
+  else if (attentionQuery.error && !attention) action = <small>Status unavailable</small>;
+  else if (totalOpen > 0) {
     action = (
       <a className="text-link" {...go.link("alerts")}>
         {alertLinkLabel} <ArrowUpRight />
@@ -210,46 +332,96 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
   }
 
   let body: ReactNode;
-  if (alertsQuery.error && !alertsQuery.data) {
+  if (attentionQuery.error && !attention) {
     body = (
-      <Note severity="critical" title="Could not load open alerts">
-        <p>{errorMessage(alertsQuery.error)}</p>
+      <Note severity="critical" title="Could not load attention summary">
+        <p>{errorMessage(attentionQuery.error)}</p>
         <div className="live-banner-actions">
-          <button type="button" className="action secondary" onClick={() => void alertsQuery.refetch()}>
+          <button type="button" className="action secondary" onClick={() => void attentionQuery.refetch()}>
             Retry
           </button>
         </div>
       </Note>
     );
-  } else if (alertsQuery.isPending) {
-    body = <p>Loading open alerts…</p>;
-  } else if (openAlerts.length === 0) {
-    body = <p>No open alerts.</p>;
+  } else if (attentionQuery.isPending || !attention) {
+    body = <p>Loading attention summary…</p>;
+  } else if (waitingRows.length === 0 && groups.length === 0 && watched.length === 0) {
+    body = (
+      <p>
+        {totalOpen > 0
+          ? "No actionable causes. Routine informational alerts remain in Alerts."
+          : "No open alerts or pending work."}
+      </p>
+    );
   } else {
     body = (
       <>
-        {alertsQuery.error && (
+        {attentionQuery.error && (
           <Note
             severity="warning"
-            title="Could not refresh open alerts"
+            title="Could not refresh attention summary"
             action={
-              <button type="button" className="text-link" onClick={() => void alertsQuery.refetch()}>
+              <button type="button" className="text-link" onClick={() => void attentionQuery.refetch()}>
                 Retry
               </button>
             }
           >
-            <p>{errorMessage(alertsQuery.error)}</p>
+            <p>{errorMessage(attentionQuery.error)}</p>
           </Note>
         )}
-        {openAlerts.slice(0, 6).map((a) => (
-          <a key={a.id} className="attention" {...go.link("alerts", String(a.id))}>
-            <AlertIcon severity={asSeverity(a.severity)} state={a.state} />
+        {attention.state === "partial" && (
+          <Note severity="warning" title="Partial alert grouping">
+            <p>Grouped causes reflect the newest 20,000 open alerts. Open alert totals remain exact.</p>
+          </Note>
+        )}
+        {waitingRows.map((item) => (
+          <a key={item.key} className="attention" {...item.link}>
+            <AlertIcon severity={item.severity} state="open" />
             <span>
-              {displayText(a.title, flagged)}
-              <small>{relativeTime(a.last_seen, undefined, { inline: true })}</small>
+              {item.title}
+              <small>{item.meta}</small>
             </span>
           </a>
         ))}
+        {groups.slice(0, MAX_ATTENTION_GROUPS).map((g) => (
+          <a key={g.key} className="attention" {...attentionGroupLink(g, go)}>
+            <AlertIcon severity={asSeverity(g.severity)} state={g.alert.state} />
+            <span>
+              {attentionGroupTitle(g, flagged)}
+              <small>{relativeTime(g.since, undefined, { inline: true })}</small>
+            </span>
+          </a>
+        ))}
+        {groups.length > MAX_ATTENTION_GROUPS && (
+          <p className="muted">
+            Showing {fmt(MAX_ATTENTION_GROUPS)} of {fmt(groups.length)} grouped causes.
+          </p>
+        )}
+        {watched.length > 0 && (
+          <>
+            <small className="muted">Pending alerts</small>
+            {watched.slice(0, MAX_WATCHED_CONDITIONS).map((w) => {
+              const title = kindTitles.get(w.alert_kind) ?? humanize(w.alert_kind);
+              const target = w.edge ? go.link("unifi", w.edge) : go.link("health");
+              return (
+                <a key={w.key} className="attention" {...target}>
+                  <AlertIcon severity="info" state="open" />
+                  <span>
+                    {w.edge ? `${title} · ${escapeControl(w.edge)}` : title}
+                    <small>
+                      Alerts at {timestamp(w.alert_at, undefined, { inline: true })}
+                    </small>
+                  </span>
+                </a>
+              );
+            })}
+            {watched.length > MAX_WATCHED_CONDITIONS && (
+              <p className="muted">
+                Showing {fmt(MAX_WATCHED_CONDITIONS)} of {fmt(watched.length)} pending conditions.
+              </p>
+            )}
+          </>
+        )}
       </>
     );
   }
@@ -266,23 +438,24 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
 function RecordChangesCard({
   range,
   onRangeChange,
+  go,
 }: Readonly<{
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
+  go: Go;
 }>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const metricsQuery = useMetricsRange(OVERVIEW_FEED_CHANGE_SERIES, rangeParams, "all", {
     keepPrevious: Boolean(range.hours),
   });
   const chart = metricsQuery.data;
-  const changes = useMemo(
-    () => (chart ? buildOverviewRecordChanges(chart, range, { completedOnly: true, now: range.to }) : []),
+  const summary = useMemo(
+    () => (chart ? buildOverviewRecordChangesSummary(chart, range, { completedOnly: true, now: range.to }) : null),
     [chart, range],
   );
-  const tick = tickTime(range);
+  const changes = summary?.points ?? [];
   const first = changes[0];
   const last = changes.at(-1);
-  const hasGaps = changes.some((c) => c.added === null && c.removed === null);
 
   let body: ReactNode;
   if (metricsQuery.error) {
@@ -294,15 +467,31 @@ function RecordChangesCard({
         onResetRange={onRangeChange}
       />
     );
-  } else if (metricsQuery.isPending) {
+  } else if (metricsQuery.isPending || !summary) {
     body = <p>Loading record changes…</p>;
   } else if (!first || !last) {
-    body = <p>No feed update readings in this time range.</p>;
+    body = (
+      <>
+        <ClippedRangeNote range={chart?.range} />
+        <p>No complete intervals in this time range.</p>
+      </>
+    );
+  } else if (!summary.hasSamples) {
+    body = (
+      <>
+        <ClippedRangeNote range={chart?.range} />
+        <p>No feed update telemetry in this time range.</p>
+      </>
+    );
   } else {
     body = (
       <div className="large">
         <ClippedRangeNote range={chart?.range} />
-        {hasGaps && <p className="amber">Incomplete data · Stripes mark missing readings.</p>}
+        {summary.hasGaps && (
+          <p className="amber">
+            {summary.stale ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
+          </p>
+        )}
         <ChangeChart
           key={`${range.from}-${range.to}`}
           series={changes}
@@ -310,8 +499,8 @@ function RecordChangesCard({
           range={range}
         />
         <div className={range.hours ? "ticks" : "ticks zoomed"}>
-          <span>{timestamp(first.time, tick(first.time), { inline: true })}</span>
-          <span>{timestamp(last.end, range.hours ? "Now" : tick(last.end), { inline: true })}</span>
+          <span>{timestamp(first.time, formatChartTick(first.time, range), { inline: true })}</span>
+          <span>{timestamp(last.end, formatChartTick(last.end, range), { inline: true })}</span>
         </div>
       </div>
     );
@@ -319,7 +508,14 @@ function RecordChangesCard({
 
   return (
     <div className="dash-card record-changes">
-      <Section title="Record changes" action={<small>{rangeLabel(range)}</small>}>
+      <Section
+        title="Record changes"
+        action={
+          <a className="text-link" {...go.link("feeds")}>
+            All feeds <ArrowUpRight />
+          </a>
+        }
+      >
         {body}
       </Section>
     </div>
@@ -352,11 +548,12 @@ function formatActiveProfilesCount(
   hasError: boolean,
   expired: boolean,
   count: number | undefined,
+  partial: boolean,
 ): string {
   if (isPending) return "…";
   if ((hasError && count === undefined) || expired) return "—";
   const n = count ?? 0;
-  return `${fmt(n)}${n >= 100 ? "+" : ""}`;
+  return `${fmt(n)}${partial ? "+" : ""}`;
 }
 
 function ActiveDevicesAndProfilesCard({
@@ -379,6 +576,9 @@ function ActiveDevicesAndProfilesCard({
   const totalClients = unifiClientsQuery.data?.length ?? 0;
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
   const activeProfiles = totalsQuery.data?.most?.profiles ?? [];
+  const partialProfiles = Boolean(
+    totalsQuery.data && (!totalsQuery.data.complete || activeProfiles.length >= 100),
+  );
   const logsExpired = useMemo(() => {
     const t = totalsQuery.data;
     if (!t) return false;
@@ -422,6 +622,14 @@ function ActiveDevicesAndProfilesCard({
           <p>Query log activity for this range is no longer retained.</p>
         </Note>
       )}
+      {!logsExpired && totalsQuery.data && !totalsQuery.data.complete && (
+        <Note severity="warning" title="Partial profile activity">
+          <p>
+            Core reached its 74-partition query log limit; active profile counts reflect queries from{" "}
+            {timestamp(totalsQuery.data.from)}.
+          </p>
+        </Note>
+      )}
       <FactList
         rows={[
           {
@@ -446,6 +654,7 @@ function ActiveDevicesAndProfilesCard({
               Boolean(totalsQuery.error),
               logsExpired,
               totalsQuery.data ? activeProfiles.length : undefined,
+              partialProfiles,
             ),
           },
         ]}
@@ -515,23 +724,30 @@ function GatewaysCard({ go }: Readonly<{ go: Go }>) {
         {edges.length === 0 ? (
           <p>No gateways registered.</p>
         ) : (
-          edges.slice(0, 6).map((e) => {
-            const id = e.id ?? "";
-            const conn = connectionWords(e.status?.online, e.status?.last_seen);
-            const guard = guardDisplay(e.status?.guard);
-            const statusText = `${conn.word} · Guard: ${guard.label}`;
-            return (
-              <LinkRow
-                key={id}
-                go={go}
-                page="unifi"
-                id={id}
-                label={escapeControl(e.name || id)}
-                meta={statusText}
-                icon={<Router size={16} />}
-              />
-            );
-          })
+          <>
+            {edges.slice(0, MAX_GATEWAY_PREVIEW).map((e) => {
+              const id = e.id ?? "";
+              const conn = connectionWords(e.status?.online, e.status?.last_seen);
+              const guard = guardDisplay(e.status?.guard);
+              const statusText = `${conn.word} · Guard: ${guard.label}`;
+              return (
+                <LinkRow
+                  key={id}
+                  go={go}
+                  page="unifi"
+                  id={id}
+                  label={escapeControl(e.name || id)}
+                  meta={statusText}
+                  icon={<Router size={16} />}
+                />
+              );
+            })}
+            {edges.length > MAX_GATEWAY_PREVIEW && (
+              <p className="muted">
+                Showing {fmt(MAX_GATEWAY_PREVIEW)} of {fmt(edges.length)} gateways.
+              </p>
+            )}
+          </>
         )}
       </>
     );
@@ -544,6 +760,11 @@ function GatewaysCard({ go }: Readonly<{ go: Go }>) {
         Gateways ({edgesQuery.isPending ? "…" : `${fmt(onlineEdges)} / ${fmt(edges.length)} online`})
       </h2>
       {body}
+      <div className="live-banner-actions">
+        <a className="text-link" {...go.link("unifi")}>
+          UniFi Devices <ArrowUpRight size={14} />
+        </a>
+      </div>
     </section>
   );
 }
@@ -629,7 +850,7 @@ export function LiveOverview({
       <div className="dashboard">
         <DnsActivityCard range={range} onRangeChange={onRangeChange} />
         <NeedsAttentionCard go={go} />
-        <RecordChangesCard range={range} onRangeChange={onRangeChange} />
+        <RecordChangesCard range={range} onRangeChange={onRangeChange} go={go} />
       </div>
       <div className="live-card-grid">
         <ActiveDevicesAndProfilesCard range={range} onRangeChange={onRangeChange} go={go} />

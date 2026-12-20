@@ -68,6 +68,7 @@ import {
   State,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { LiveDecisionSummary, LiveTopDomainsSection } from "./edge-telemetry";
 import { shouldSelectLiveRow } from "./helpers";
@@ -338,6 +339,7 @@ export function LiveProfilesPage({
   );
   const topProfiles = useMemo(() => totalsQuery.data?.most?.profiles ?? [], [totalsQuery.data?.most?.profiles]);
   const truncatedTopProfiles = topProfiles.length >= 100;
+  const partialTotals = Boolean(totalsQuery.data && !totalsQuery.data.complete);
   const countsByProfile = useMemo(() => {
     const map = new Map<string, number>();
     for (const item of topProfiles) map.set(item.key, item.count);
@@ -404,6 +406,16 @@ export function LiveProfilesPage({
           </Note>
         </div>
       )}
+      {partialTotals && totalsQuery.data && (
+        <div className="log-gap">
+          <Note severity="warning" title="Partial profile activity">
+            <p>
+              Core reached its 74-partition query log limit; active profile counts reflect queries from{" "}
+              {timestamp(totalsQuery.data.from)}.
+            </p>
+          </Note>
+        </div>
+      )}
 
       <div className="grid-scroll">
         <table aria-label="Profiles" className="grid profiles">
@@ -452,7 +464,13 @@ export function LiveProfilesPage({
       </div>
       <footer className="live-pager">
         <output>
-          {formatProfilesFooter(visible.length, profiles.length, activeCount, truncatedTopProfiles, range)}
+          {formatProfilesFooter(
+            visible.length,
+            profiles.length,
+            activeCount,
+            truncatedTopProfiles || partialTotals,
+            range,
+          )}
         </output>
       </footer>
     </>
@@ -1350,7 +1368,7 @@ function ProfileActivitySection({
             onResetRange={onRangeChange}
           />
         )}
-        <ClippedRangeNote range={reach?.range} />
+        <ClippedRangeNote range={reach?.range} hideIncomplete />
         <FactList
           rows={[
             { label: "Active devices reached", value: formatOptionalMetric(reach?.devices_total, reachQuery.isPending) },

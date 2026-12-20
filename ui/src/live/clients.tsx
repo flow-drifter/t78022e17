@@ -404,7 +404,7 @@ export function LiveClientsPage({
           />
         </div>
       )}
-      <ClippedRangeNote range={firstPage?.range} />
+      <ClippedRangeNote range={firstPage?.range} hideIncomplete />
       {firstPage && !firstPage.complete && (
         <div className="log-gap">
           <Note title="Observed device list truncated">
