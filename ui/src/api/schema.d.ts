@@ -1168,7 +1168,7 @@ export type BundleDef = {
     /**
      * The profile whose feed trial created this bundle, otherwise null (read-only). Stop and
      * promote delete an unused bundle. Removing the trial by editing or deleting the profile
-     * deletes it only if also unchanged since trial start. A retained bundle becomes ordinary.
+     * deletes it only if nobody edited it independently. A retained bundle becomes ordinary.
      */
     trial_profile?: string | null;
 };
