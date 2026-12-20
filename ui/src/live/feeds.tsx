@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  Check,
   Download,
   List,
   Pencil,
@@ -60,6 +61,7 @@ import {
 import { CATEGORY, DOMAINS_AS, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
+  Action,
   Choice,
   FactList,
   Identity,
@@ -80,6 +82,7 @@ import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "
 import { relativeTime, timestamp } from "../../console/time";
 import { feedFormatLabel } from "./download-url";
 import {
+  acceptOutcomeMessage,
   DailySummariesSection,
   FeedHistoryTab,
   FeedPendingUpdateBanner,

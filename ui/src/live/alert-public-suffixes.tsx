@@ -43,7 +43,7 @@ export function isPublicSuffixGuardrail(alert: Alert): boolean {
 }
 
 function resolvePslSection(d: Record<string, unknown>): PslSection {
-  return d.section === "private" ? "private" : "icann";
+  return typeof d.section === "string" && d.section.toLowerCase() === "private" ? "private" : "icann";
 }
 
 function RuleEntry({

@@ -1076,7 +1076,7 @@ function AffectedBlockBundleRows({
 }: Readonly<{
   byBundle: string;
   feedId: string;
-  excludeBundleId: string | undefined;
+  excludeBundleId: string | null | undefined;
   go: Go;
 }>) {
   const findingsQuery = useBundleSafetyFindings(byBundle, { feed: feedId, kind: "warn", limit: 100 });
@@ -1119,6 +1119,32 @@ function AffectedBlockBundleRows({
   );
 }
 
+function buildSafetyFindingFacts(params: {
+  isAllowOverride: boolean;
+  byBundle: string | undefined;
+  feedId: string | undefined;
+  blockBundleId: string | null | undefined;
+  newCount: number | undefined;
+  openFindings: number | undefined;
+}): FactRow[] {
+  const { isAllowOverride, byBundle, feedId, blockBundleId, newCount, openFindings } = params;
+  const findingTone = isAllowOverride ? "blue" : "amber";
+  const findingLabel = isAllowOverride ? "Allow override" : "Warning finding";
+  const byBundleLabel = isAllowOverride ? "Allow bundle" : "Reference bundle";
+  const facts: FactRow[] = [
+    {
+      label: "Finding type",
+      value: <State tone={findingTone}>{findingLabel}</State>,
+    },
+  ];
+  if (byBundle) facts.push({ label: byBundleLabel, value: escapeControl(byBundle) });
+  if (feedId) facts.push({ label: "Affected feed", value: escapeControl(feedId) });
+  if (blockBundleId) facts.push({ label: "Overridden block bundle", value: escapeControl(blockBundleId) });
+  if (newCount !== undefined) facts.push({ label: "New findings", value: fmt(newCount) });
+  if (openFindings !== undefined) facts.push({ label: "Open findings", value: fmt(openFindings) });
+  return facts;
+}
+
 export function SafetyFindingSection({
   alert,
   kindInfo,
@@ -1139,29 +1165,14 @@ export function SafetyFindingSection({
   const newCount = numVal(d, "new");
   const openFindings = numVal(d, "open_findings");
   const sample = strArray(d, "sample");
-
-  const facts: FactRow[] = [
-    {
-      label: "Finding type",
-      value: (
-        <State tone={isAllowOverride ? "blue" : "amber"}>
-          {isAllowOverride ? "Allow override" : "Warning finding"}
-        </State>
-      ),
-    },
-  ];
-  if (byBundle) {
-    facts.push({ label: isAllowOverride ? "Allow bundle" : "Reference bundle", value: escapeControl(byBundle) });
-  }
-  if (feedId) facts.push({ label: "Affected feed", value: escapeControl(feedId) });
-  if (blockBundleId) facts.push({ label: "Overridden block bundle", value: escapeControl(blockBundleId) });
-  if (newCount !== undefined) facts.push({ label: "New findings", value: fmt(newCount) });
-  if (openFindings !== undefined) facts.push({ label: "Open findings", value: fmt(openFindings) });
+  const sectionTitle = isAllowOverride ? "Allow bundle overrides block rules" : "Safety check finding";
+  const byBundleMeta = isAllowOverride ? "Allow bundle" : "Reference bundle";
+  const facts = buildSafetyFindingFacts({ isAllowOverride, byBundle, feedId, blockBundleId, newCount, openFindings });
 
   return (
     <>
       <Section
-        title={isAllowOverride ? "Allow bundle overrides block rules" : "Safety check finding"}
+        title={sectionTitle}
         action={
           <a className="text-link" {...go.link("diagnostics", "core", feedId || byBundle || "")}>
             View logs <ArrowUpRight size={14} />
@@ -1191,7 +1202,7 @@ export function SafetyFindingSection({
             kind="bundles"
             id={byBundle}
             page="bundles"
-            meta={isAllowOverride ? "Allow bundle" : "Reference bundle"}
+            meta={byBundleMeta}
             icon={<Layers size={16} />}
             go={go}
           />
@@ -1392,6 +1403,8 @@ export function BundleGuardrailSection({
   const isCrossFeedCancellation = warning === "cross_feed_cancellation";
   const isPublicSuffix = warning === "public_suffix";
   const facts = buildGuardrailFacts(warning, d, flagged);
+  const moreSuffixesNoun = more === 1 ? "suffix" : "suffixes";
+  const showMorePublicSuffixes = isPublicSuffix && more !== undefined && more > 0;
 
   return (
     <>
@@ -1410,10 +1423,10 @@ export function BundleGuardrailSection({
         {!isCrossFeedCancellation && (
           <BoundedSamples title="Dropped pattern samples" items={sample} total={numVal(d, "count")} flagged={flagged} />
         )}
-        {isPublicSuffix && more !== undefined && more > 0 && (
+        {showMorePublicSuffixes && (
           <p className="under">
-            {fmt(more)} additional public suffix{more === 1 ? "" : "es"} are not shown in this summary; inspect the
-            full paginated list above or open the bundle.
+            {fmt(more)} additional public {moreSuffixesNoun} are not shown in this summary; inspect the full paginated
+            list above or open the bundle.
           </p>
         )}
         <BoundedSamples title="Newly added suffixes" items={added} total={addedCount} flagged={flagged} />

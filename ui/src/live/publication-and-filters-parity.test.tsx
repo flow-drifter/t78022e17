@@ -932,14 +932,14 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
     ]);
 
     renderLive("/alerts/77");
-    expect(await screen.findByText("Safety finding summary")).toBeInTheDocument();
+    expect(await screen.findByText("Safety check finding")).toBeInTheDocument();
     expect(screen.getByText("Warning finding")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Common warninglist/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Security Feed/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Primary Block/ })).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /IP-Only Block/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Unrelated Block/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Safety settings/ }).getAttribute("href")).toBe("/settings/safety");
+    expect(screen.getByRole("link", { name: /Safety checks settings/ }).getAttribute("href")).toBe("/settings/safety");
 
     // Navigate from alert to Primary Block -> see resolved names, warn vs allow badges, and deleted-bundle context
     fireEvent.click(screen.getByRole("link", { name: /Primary Block/ }));
@@ -998,12 +998,12 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
     ]);
 
     renderLive("/alerts/78");
-    expect(await screen.findByText("Allow override summary")).toBeInTheDocument();
+    expect(await screen.findByText("Allow bundle overrides block rules")).toBeInTheDocument();
     expect(screen.getByText("Allow override")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Live Block/ })).toBeInTheDocument();
-    expect(screen.getByText("deleted-allow")).toBeInTheDocument();
-    expect(screen.getByText(/\(deleted bundle\)/)).toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: /Safety settings/ })).not.toBeInTheDocument();
+    expect(screen.getByText("Allow bundle · deleted-allow")).toBeInTheDocument();
+    expect(screen.getByText("This allow bundle is no longer present in Picket.")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Safety checks settings/ })).not.toBeInTheDocument();
   });
 });
 
