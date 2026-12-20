@@ -1552,22 +1552,28 @@ timesync_request() (
 	unit=picket-edge-timesync.service
 	request=/run/picket/timesync-restart
 	state() { systemctl is-active "$unit" || true; }
+	busy() { case $(state) in activating | deactivating) return 0 ;; esac; return 1; }
+	# /run/picket is picket's 0770: only root sees inside.
+	present() { as_root test -e "$request"; }
+	settle() { # seconds
+		i=0
+		while busy && [ "$i" -lt "$1" ]; do i=$((i + 1)); sleep 1; done
+		! busy
+	}
 	# The edge may have asked at its start (an unsynchronised runner): let that run end.
-	i=0
-	while [ "$(state)" = activating ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 1; done
-	[ "$(state)" != activating ] || return 1
-	since=$(date '+%Y-%m-%d %H:%M:%S')
-	sleep 1
+	settle 30 || return 1
+	cursor=$(as_root journalctl -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
 	as_root runuser -u picket -- touch "$request" || return 1
 	i=0
-	while { [ "$(state)" != activating ] || [ -e "$request" ]; } && [ "$i" -lt 10 ]; do i=$((i + 1)); sleep 1; done
-	[ "$(state)" = activating ] && [ ! -e "$request" ] || { say "the request didn't start $unit"; return 1; }
+	while { [ "$(state)" != activating ] || present; } && [ "$i" -lt 10 ]; do i=$((i + 1)); sleep 1; done
+	[ "$(state)" = activating ] && ! present || { say "the request didn't start $unit"; return 1; }
 	as_root runuser -u picket -- touch "$request" || return 1
-	i=0
-	while [ "$(state)" = activating ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 1; done
-	[ "$(state)" != activating ] || return 1
-	[ ! -e "$request" ] || { say "the request made within 15 s wasn't dropped"; return 1; }
-	runs=$(as_root journalctl --no-pager -u "$unit" --since "$since" -o cat |
+	settle 30 || return 1
+	[ "$(state)" = inactive ] || { say "$unit ended $(state)"; return 1; }
+	systemctl is-active --quiet picket-edge-timesync.path || { say "the path unit stopped"; return 1; }
+	! present || { say "the request made within 15 s wasn't dropped"; return 1; }
+	as_root journalctl --sync || return 1
+	runs=$(as_root journalctl --no-pager -u "$unit" --after-cursor="$cursor" -o cat |
 		grep -c -e 'restarting systemd-timesyncd' -e 'leaving systemd-timesyncd alone' || true)
 	[ "$runs" = 1 ] || { say "$unit checked the clock $runs times, not once"; return 1; }
 )
@@ -2448,7 +2454,7 @@ collect_reboot_evidence() {
 		as_root systemctl -M "$machine" --failed --no-pager > "$ev/guest-failed.txt" 2>&1 || true
 		for u in "$core_mount_unit" "$edge_mount_unit" picket-core-init.service picket-core.service \
 			picket-edge-accounts.service picket-edge-helper.service picket-edge.service \
-			picket-edge-update.path picket-edge-update.service test-mount-delay.service test-e2-upstream.service test-e2-lan.service test-e2-controller.service; do
+			picket-edge-update.path picket-edge-update.service picket-edge-timesync.path picket-edge-timesync.service test-mount-delay.service test-e2-upstream.service test-e2-lan.service test-e2-controller.service; do
 			safe=$(printf '%s' "$u" | tr '\\/' '__')
 			as_root systemctl -M "$machine" status --no-pager --full "$u" > "$ev/status-$safe.txt" 2>&1 || true
 			as_root systemctl -M "$machine" show "$u" > "$ev/show-$safe.txt" 2>&1 || true

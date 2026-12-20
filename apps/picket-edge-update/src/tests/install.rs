@@ -7,7 +7,7 @@ use super::{mode, mutating};
 use crate::accounts::{PICKET_GID, PICKET_UID, SYSUSERS_CONF};
 use crate::system::System;
 use crate::testing::World;
-use crate::units::{ACCOUNTS, EDGE, HELPER, UPDATE_PATH, UPDATE_SERVICE};
+use crate::units::{ACCOUNTS, EDGE, HELPER, TIMESYNC_PATH, TIMESYNC_SERVICE, UPDATE_PATH, UPDATE_SERVICE};
 
 fn ssd_world() -> World {
     let w = World::new();
@@ -80,7 +80,7 @@ fn fresh_unifi_install_every_step() {
         assert_eq!(mode(&p), 0o644);
     }
     assert!(w.unit_text(EDGE).unwrap().contains("ReadWritePaths=-/volume1\n"));
-    for u in [HELPER, EDGE, UPDATE_PATH] {
+    for u in [HELPER, EDGE, UPDATE_PATH, TIMESYNC_PATH] {
         assert_eq!(
             w.sys.links(u).into_iter().collect::<Vec<_>>(),
             [format!("multi-user.target.wants/{u}")]
@@ -88,6 +88,7 @@ fn fresh_unifi_install_every_step() {
     }
     assert!(w.sys.links(ACCOUNTS).is_empty());
     assert!(w.sys.links(UPDATE_SERVICE).is_empty());
+    assert!(w.sys.links(TIMESYNC_SERVICE).is_empty());
 
     // Step 6: reload, enable, then start the helper, the edge, the path units. The clock sync
     // oneshot only runs when its path unit starts it.

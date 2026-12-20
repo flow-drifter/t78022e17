@@ -45,12 +45,6 @@ pub fn is_default_route_added(line: &str) -> bool {
 pub async fn run(clock: Arc<Clock>, runtime_dir: PathBuf) -> anyhow::Result<()> {
     let request = runtime_dir.join(REQUEST_FILE);
     let mut changes = clock.subscribe();
-    // The clock starts unsynchronised until its first probe: probe now, so a restart of this
-    // process on a synchronised gateway asks for nothing.
-    let me = Arc::clone(&clock);
-    tokio::task::spawn_blocking(move || me.probe_now())
-        .await
-        .context("clock probe")?;
     loop {
         while clock.synced() {
             if changes.changed().await.is_err() {
@@ -76,8 +70,10 @@ pub async fn run(clock: Arc<Clock>, runtime_dir: PathBuf) -> anyhow::Result<()> 
             .stdout
             .take()
             .context("`ip -4 monitor route` has no stdout")?;
-        // A default route that came up before the monitor started.
-        if has_default_route().await && !clock.synced() {
+        // A default route that came up before the monitor started. The clock reads unsynchronised
+        // until [`Clock::run`]'s first probe, so check timesyncd's flag too (read only: that task
+        // alone sets the clock): a restart of this process on a synchronised gateway asks nothing.
+        if has_default_route().await && !clock.synced() && !crate::clock::timesyncd_flag_present() {
             request_restart(&request);
         }
         let ended = follow(BufReader::new(stdout), &clock, &mut changes, &request).await;
