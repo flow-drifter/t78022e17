@@ -513,10 +513,10 @@ impl Filters {
         if device.is_some() && exclude_device.is_some() {
             return Err(bad("send either device or exclude_device, not both"));
         }
-        let lookup_timing = match short("lookup_timing", &q.lookup_timing, 32)? {
+        let lookup_timing = match q.lookup_timing.as_deref() {
             None => None,
             Some(raw) => Some(
-                LogLookupTiming::parse(&raw)
+                LogLookupTiming::parse(raw)
                     .ok_or_else(|| bad("lookup_timing: inline, background or none"))?,
             ),
         };

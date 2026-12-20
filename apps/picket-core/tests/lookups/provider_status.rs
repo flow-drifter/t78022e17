@@ -1127,6 +1127,7 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
 
     // Seed background waterfall rows in core.db.
     let ts2 = ts_at(50);
+    let ts2_future = picket_api::time::format_micros(&(base + SignedDuration::from_secs(3600)));
     let ts3 = ts_at(40);
     let ts6 = ts_at(10);
     let ts7 = ts_at(5);
@@ -1134,15 +1135,21 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     let bg_gen_db = bg_gen.clone();
     let del_gen_db = del_gen.clone();
     let edge_id_db = edge.id.clone();
+    let q2_ctx = json!({
+        "need": {"kind": "after_answer", "due_at": ts2_future},
+        "version": 1,
+        "trace_through": 0
+    })
+    .to_string();
     c.state
         .db
         .write(move |db| {
-            // q2: prov_bg queued (pending), prov_deleted immediate cached_clean.
+            // q2: prov_bg queued (pending, scheduled in the future so the worker doesn't race to pop it),
+            // prov_deleted immediate cached_clean.
             db.execute(
                 "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, next_at, context_json, trace_key)
-                 VALUES ('prov_bg', 'bg-only.example', 'after_answer', ?1, ?1,
-                         '{\"need\":{\"kind\":\"after_answer\",\"due_at\":\"\"},\"version\":1,\"trace_through\":0}', 'work-q2')",
-                [&ts2],
+                 VALUES ('prov_bg', 'bg-only.example', 'after_answer', ?1, ?2, ?3, 'work-q2')",
+                rusqlite::params![&ts2, &ts2_future, &q2_ctx],
             )?;
             db.execute(
                 "INSERT INTO lookup_trace_queries(edge, boot, seq, provider, query_ts, clock_id, queued_us, work, generation, version, shared, immediate)
@@ -1378,9 +1385,11 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     assert_eq!(names_of(&p3), vec!["prev-hour-bg.example"]);
     assert!(p3["next_cursor"].is_null(), "{p3}");
 
-    // 7. Invalid lookup_timing returns 400 on both /logs and /logs/totals.
-    let (st, _) = get(&c, "/logs?lookup_timing=invalid").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
-    let (st, _) = get(&c, "/logs/totals?lookup_timing=invalid").await;
-    assert_eq!(st, StatusCode::BAD_REQUEST);
+    // 7. Invalid or empty lookup_timing returns 400 on both /logs and /logs/totals.
+    for bad in ["invalid", ""] {
+        let (st, _) = get(&c, &format!("/logs?lookup_timing={bad}")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "lookup_timing={bad:?}");
+        let (st, _) = get(&c, &format!("/logs/totals?lookup_timing={bad}")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "totals lookup_timing={bad:?}");
+    }
 }
