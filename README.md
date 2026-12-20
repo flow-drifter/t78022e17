@@ -85,6 +85,11 @@ and open `https://picket.home.arpa:8443/`. A client that doesn't use an edge for
 record for that name. Opening core by address still works, with a certificate warning;
 verified HTTPS by address needs `web.tls = file` with a certificate that covers it.
 
+For downloads behind a reverse proxy, set `downloads.public_url` to the public HTTPS origin
+through the settings API. This changes advertised links only. Configure the proxy to send a
+`Host` header (or HTTP/2 `:authority`) naming a host Core accepts, such as one of its web names.
+Preserving an unrecognized public hostname causes Core to return HTTP 403.
+
 ## Isolating Core services
 
 Place Core on a dedicated VLAN and allow only the required traffic to each port.
