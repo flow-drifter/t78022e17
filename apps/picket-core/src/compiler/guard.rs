@@ -474,6 +474,7 @@ impl Pending {
             count: self.count,
             proven: self.count > 0,
             exhaustive: self.complete && whole,
+            merge: false,
             sample: self.sample,
         })
     }
@@ -796,14 +797,16 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let whole = scan.covers_all;
     for p in std::mem::take(&mut scan.pending) {
         let ident = Identity::from_row(&p.row);
+        // Met only the changed keys: added rules can't lower what it was counted to cancel
+        // before, but ones of other feeds that left may have been what it counted.
+        let left = ctx.touched.removed_from.iter().any(|f| *f != ident.feed);
         match p.into_found(whole) {
-            Some(f) => ctx.findings.cancellers.push(f),
+            Some(f) => ctx.findings.cancellers.push(Found {
+                merge: !whole && !left,
+                ..f
+            }),
             None if whole => ctx.findings.cleared.push(ident),
-            // Nothing among the changed keys: added rules can't lower what it was counted to
-            // cancel, but ones of other feeds that left may have been what it counted.
-            None if ctx.touched.removed_from.iter().any(|f| *f != ident.feed) => {
-                ctx.findings.unproven.push(ident);
-            }
+            None if left => ctx.findings.unproven.push(ident),
             None => {}
         }
     }
@@ -849,14 +852,16 @@ fn incomplete_condition(
 /// What the scan found for one cancelling rule: whether it was found cancelling rules of other
 /// feeds (`proven`; else it may, unchecked), how many (all of them when `exhaustive`, else at
 /// least these), and a sample of what it cancels. What an exception pattern that met only the
-/// changed keys found replaces what its row said, as a lower bound: what it counted before may
-/// have left with them.
+/// changed keys found replaces what its row said, as a lower bound, when what it counted before
+/// may have left with them; `merge`: nothing of other feeds left, so its row keeps the larger
+/// count.
 #[derive(Clone, Debug)]
 pub struct Found {
     ident: Identity,
     count: u64,
     proven: bool,
     exhaustive: bool,
+    merge: bool,
     sample: Vec<String>,
 }
 
@@ -868,6 +873,7 @@ impl Found {
             count: 0,
             proven: false,
             exhaustive: false,
+            merge: false,
             sample: Vec::new(),
         }
     }
@@ -1120,6 +1126,7 @@ fn scan_chunk(
                 count: rep.count,
                 proven: rep.proven,
                 exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
+                merge: false,
                 sample,
             });
         }
@@ -1750,6 +1757,15 @@ const CANCELLER_UPSERT: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET cancelled = excluded.cancelled,
        proven = excluded.proven, exhaustive = excluded.exhaustive, sample_json = excluded.sample_json";
 
+/// Adds what a sweep of the changed keys found to a row whose count still holds (no rule of
+/// another feed left): the larger count, as a lower bound, proven once either read proved it.
+const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
+       cancelled, proven, exhaustive, sample_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+     ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET exhaustive = 0,
+       proven = proven OR excluded.proven, cancelled = max(cancelled, excluded.cancelled),
+       sample_json = CASE WHEN proven = 0 OR sample_json = '[]' THEN excluded.sample_json
+                     ELSE sample_json END";
+
 /// The cross-feed cancellation step of a build's commit (#1345): the cancelling rules the scan
 /// found go into `bundle_cancellers`, replacing every row when the scan covered the whole bundle
 /// ([`Coverage::Whole`]) and adding to them otherwise: a rule the scan didn't check isn't gone,
@@ -1789,7 +1805,12 @@ fn apply_cancellations(
     let mut found: HashSet<(String, String)> = HashSet::new();
     for f in &findings.cancellers {
         let hash = f.ident.short();
-        tx.prepare_cached(CANCELLER_UPSERT)?.execute(rusqlite::params![
+        let sql = if f.merge {
+            CANCELLER_MERGE
+        } else {
+            CANCELLER_UPSERT
+        };
+        tx.prepare_cached(sql)?.execute(rusqlite::params![
             bundle,
             f.ident.feed,
             hash,

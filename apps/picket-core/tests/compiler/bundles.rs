@@ -2545,8 +2545,9 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
 
 /// #1345: an incremental build whose exception pattern meets only the changed keys still drops
 /// the rules it checked in full and found cancelling nothing (so their feed's warning resolves),
-/// and keeps every count it stores true: what the changed keys show, as a lower bound; the old
-/// count when only rules were added; unproven once rules of other feeds left.
+/// and keeps every count it stores true, as a lower bound: the larger of the old count and what
+/// the changed keys show while no rule of another feed left; what they show once one did, or
+/// unproven when they show nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
     let c = core().await;
@@ -2597,9 +2598,28 @@ async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
     let a = alert_of(&c, &cancel_key("i1", "ic")).await;
     assert!(a.title.contains("at least"), "{}", a.title);
 
-    // p1 and p2 replaced by p3: its count is what the changed keys show, a lower bound (not the
-    // 2 it counted before).
-    save(&c, "ia", "||ads.example^\n||p3.example^\n||zz.example^\n").await;
+    // A rule it cancels added, nothing removed: the 2 it counted still hold, so its count
+    // doesn't drop to the 1 the changed keys show.
+    save(
+        &c,
+        "ia",
+        "||ads.example^\n||p1.example^\n||p2.example^\n||p4.example^\n||zz.example^\n",
+    )
+    .await;
+    build(&c, "i1").await.unwrap();
+    assert_eq!(
+        of(&cancellations(&c, "i1").await),
+        (json!(true), json!(2), json!(false))
+    );
+
+    // p1 and p2 replaced by p3: what it counted may have left, so its count is what the changed
+    // keys show, a lower bound (not the 2 it counted before).
+    save(
+        &c,
+        "ia",
+        "||ads.example^\n||p3.example^\n||p4.example^\n||zz.example^\n",
+    )
+    .await;
     build(&c, "i1").await.unwrap();
     assert_eq!(
         of(&cancellations(&c, "i1").await),
@@ -2609,7 +2629,7 @@ async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
     // The only rule the keyed exception cancelled leaves, on an incremental build that doesn't
     // sweep every key: its feed's warning resolves. What the pattern counted may have left with
     // it, so the pattern may cancel (unproven), and its warning stands.
-    save(&c, "ia", "||p3.example^\n||zz.example^\n").await;
+    save(&c, "ia", "||p3.example^\n||p4.example^\n||zz.example^\n").await;
     build(&c, "i1").await.unwrap();
     assert!(!is_open(&alert_of(&c, &cancel_key("i1", "ib")).await));
     assert!(is_open(&alert_of(&c, &cancel_key("i1", "ic")).await));
