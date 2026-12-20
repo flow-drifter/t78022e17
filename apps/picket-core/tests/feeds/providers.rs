@@ -2208,6 +2208,12 @@ async fn every_waiting_new_feed_is_announced_and_listed_for_review() {
     const NEW: usize = 1_100;
     let c = core_with(None, None).await;
     fill_feeds(&c, NEW as i64).await;
+    // The feeds' reload after the commit resolves a disabled feed's `feed_added`: let it finish.
+    let generation = *c.state.config.subscribe().borrow();
+    wait_until("the fillers' reload", || async {
+        c.state.feeds.config_seen().get() >= generation
+    })
+    .await;
     c.state
         .db
         .write(|db| {
