@@ -6,9 +6,9 @@ import { JSDOM } from "jsdom";
 const xml = readFileSync("coverage/cobertura-coverage.xml", "utf8");
 const { document } = new JSDOM(xml, { contentType: "application/xml" }).window;
 const reported = new Set([...document.querySelectorAll("class[filename]")].map((entry) => entry.getAttribute("filename")));
-const sources = ["console", "src/live"].flatMap((root) => {
+const sources = ["console", "src"].flatMap((root) => {
   const files = globSync(root + "/**/*.{ts,tsx}", {
-    exclude: ["**/*.test.{ts,tsx}", "**/*.d.ts", "src/**/testing.ts"],
+    exclude: ["**/*.test.{ts,tsx}", "**/*.d.ts", "src/**/testing.ts", "src/test/**"],
   });
   if (!files.length) throw new Error("No sources found in " + root + ". Run this check from ui/.");
   return files;

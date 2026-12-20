@@ -3,8 +3,8 @@
 **Open under #1006 and #932. Release restrictions remain in force.** Compared
 `471eb4370319457de74721f588f1333dad999d33` (before #1009) and the earlier
 `6811b958` audit with `2beab71fa77c4295199d7bfbbbd0dde81af14449` on 20 December 2026.
-The 11 groups #1326–#1336 are closed. Their 155 items and the closed #932
-checklists are history, not proof of live deployment.
+The 11 groups #1326–#1336 are closed. Closure of their 155 items does not
+prove live deployment.
 
 ## Former screens
 
@@ -54,16 +54,20 @@ assertions separately from these feature mappings.
 
 - **Incorrect guidance, medium priority.** #738 item 101 survives in narrower form
   after #1205. Core can copy some answers even when `evidence_retained` is false
-  (decision 0042 and `lookups/answered.rs`). #1389 distinguishes partial logging,
-  answers with no record and a confirmed empty evidence list.
+  (decision 0042 and `lookups/answered.rs`). At the audited revision
+  this remains unresolved. PR #1389 addresses partial logging, answers with no
+  record and a confirmed empty evidence list.
 - **Missing visual feature, low priority.** The old inventory and saved context
-  used authenticated thumbnail hashes. Live `clients.tsx` and `edges.tsx` pass
-  labels and models to `DeviceArt`. Core still serves images. No agreed removal
-  was found. Track display and fallback coverage in #1388.
+  used authenticated thumbnail hashes. Client Devices passes a name to
+  `DeviceArt`. UniFi Devices also passes the model and gateway flag. Core still
+  serves images. No agreed removal was found. Track display and fallback coverage in #1388.
 - **Build and coverage gaps, medium priority.** At the audited revision a
-  synthetic report with all 60 console files and none of the 81 eligible
-  `src/live` files passed. Imports of `src/test/events.ts` and
-  `dev/core-proxy.ts` also passed the production guard. No actual leak was
+  synthetic report with all 60 console files and no `src/live` files passed.
+  The updated check requires all 154 eligible `src` files too. That includes
+  `main.tsx`, 23 API, 25 feature, 24 library and 81 live files. The latter
+  include four test helpers under Vitest’s current rules. This measures file
+  presence in scheduled and manual reports. Imports of `src/test/events.ts`
+  and `dev/core-proxy.ts` also passed the production guard. No actual leak was
   observed. This audit extends both guards and selects UI CI for changes to
   the extension URL helper and Core CSP read by the layout suite.
 - **Scope.** The baseline had profile duplication, now covered by the embedded
@@ -81,8 +85,8 @@ assertions separately from these feature mappings.
 | --- | --- |
 | 19, 110, 112, 117 | `unifi-writes.test.tsx` checks the gateway's own traffic, more than 200 newer writes, reversals, remounts and status refresh after save. Readback and activation are separate. |
 | 101, 132, 133 | See #1389 above. `queries-alerts-scope.test.tsx` checks retained, clipped and expired replay windows, gateway, device and name or domain on the relevant links. |
-| 102, 119 | Public downloads override retired. The console derives download addresses from the Core hostname and ports. |
-| 107, 114, 118, 131 | Disabled metrics port zero is covered by `demo/system.test.ts` and `console/core-edge-alignment.test.tsx`. `administration.test.tsx` checks listener validation and derives the 13 restart fields from OpenAPI. `lib/ip-and-duration.test.ts` covers address forms. |
+| 102, 119 | Only the Administration field was retired (item 119). Core validates `downloads.public_url` via the settings API and advertises it in identity (decision 0280). The advice in `download-url.ts` omits the reverse proxy Host requirement. An unrecognized Host gets HTTP 403 (item 102, tracked in #1401). |
+| 107, 114, 118, 131 | `settings-and-resources.test.tsx` checks live metrics port conflicts when enabled and disabled. Disabled port zero is covered by `demo/system.test.ts` and `console/core-edge-alignment.test.tsx`. `administration.test.tsx` checks listener validation and derives the 13 restart fields from OpenAPI. `lib/ip-and-duration.test.ts` covers address forms. |
 | 103, 115, 121, 123–127, 129 | `demo/unifi.test.ts` covers removal of disconnect, controller replacement, assignments, listener ports, network preview, undo and offline redirects. Multi-gateway preview was explicitly dropped in favor of one network on one gateway. |
 
 #935 manual file versions, timestamps, rejection details and refreshed totals
@@ -92,12 +96,19 @@ interaction checks.
 
 ### What the checks establish
 
-- Clean dependency install and TypeScript API regeneration left the tracked
-  declarations unchanged. Both npm lockfile audits reported zero advisories.
+- Local checks at `2beab71f` included a clean UI install with `npm ci --ignore-scripts`
+  and `npm run gen:api`. The tracked declarations did not change. UI and
+  extension lockfile audits with `npm audit` reported zero advisories.
+  `tools/dependency-health/accepted.toml` has no remaining UI waivers.
   TanStack Router, CodeMirror, Recharts and Tailwind are absent from the UI
   lockfile. Retained overrides have separate owners (#675, #676, #215, #527).
   Core's schema equality test in `web/openapi.rs` is separate from generating
   types from the checked-in document.
+- The former page modules are absent. The old query and UniFi search parsers,
+  `src/lib/time-range.ts` and `src/lib/if-mounted.ts` remain reachable only
+  through tests. Their assertions do not verify current navigation. The API
+  exports `useReviewQueue` and `saveEdge` have no live callers. Keep these
+  leftovers visible under #1006 when reviewing the historical inventory.
 - [UI checks on #1380](https://github.com/flow-drifter/t78022e17/actions/runs/50590790018)
   used the same UI and Core trees as the audit revision. Lint, type checking,
   builds, both unit shards, 24 layout checks and 14 offline verification
@@ -114,15 +125,18 @@ interaction checks.
   alerts and exports, Client Devices, browser subscriptions and Suricata archive
   publication. Synthetic gateway reports and controller state stop short of
   verifying actual deployment.
-- **Ordinary warm rebuild failed.** An isolated Cargo harness with Core's
+- **Ordinary warm rebuild failed (#1006).** Core intentionally avoids
+  watching an absent output directory or scanning the whole UI dependency
+  tree. An isolated Cargo harness with Core's
   unchanged `build.rs` produced an empty asset table before and after adding
   `ui/dist/index.html`. Touching the build script produced one entry matching
   the file. The embedded CI job explicitly touches the script and checks the
   served index. That workaround does not prove automatic rediscovery. Build
   the UI first on a clean checkout.
-- [Package lifecycle on #1356](https://github.com/flow-drifter/t78022e17/actions/runs/50564184714)
-  exercised Debian installation and reboot and the Core container on both
-  architectures. `scripts/check-packages.sh` checks the installed Brave ZIP
+- [Package lifecycle at `3ef88696`](https://github.com/flow-drifter/t78022e17/actions/runs/50589190756)
+  used the same extension, packaging and check scripts as `2beab71f`.
+  Core and UI differed. The run exercised Debian installation, reboot and
+  the Core container on both architectures. `scripts/check-packages.sh` checks the installed Brave ZIP
   and unsigned Firefox XPI against build outputs, the authenticated listing,
   download bytes, sizes, hashes and boundaries. Package metadata installs the
   archives. The test no longer places them manually. The earlier #1032 staged
@@ -143,17 +157,30 @@ including keyboard, touch, contrast, charts and inline names. See #1006 for
 the full matrix.
 
 **Phase 4, integrated deployment.** Keep release restrictions until verified.
-Exercise real gateway enrolment, drift, controller readback, replacement,
-capabilities, roaming, network activation and firewall cleanup. Check DNS
-routing, independent check pause and recovery, cache flush acknowledgements,
-grant expiry after gateway changes, trial traffic with restricted logging and
-cleanup. Verify actual external providers, SQS, secret outages, listener
-restart and recovery, certificate renewal, offline diagnostics and interrupted
-restore. Install both browser packages in their target browsers, exercise
-temporary access against a gateway and ingest the published IDS archive on a
-sensor. Record failures, retry and reload outcomes for remaining nested
-editors and quick actions. A simulated save or a successful package job
-cannot establish these outcomes.
+The following checks carry forward from the group reports and #1006.
+
+- #1326–#1327. Rebind and reset listeners, restart the service and container,
+  reconnect and recover an interrupted restore. Test external secret failure
+  and recovery, controller generation renewal and gateway secret envelope
+  delivery. Rotate the LAN CA root, import OS and mobile trust and reconnect
+  gateways over TLS.
+- #1328–#1330. Exercise enrolment, controller replacement and readback,
+  Guard and AP Guard probe transitions, CLI upgrades and requested downgrades,
+  port 53 NAT creation, conflicts and cleanup, disconnect lease expiry and
+  reconnect. Check controller capabilities, network activation, client
+  attachment and roaming, offline diagnostics and gateway storage failures.
+- #1331–#1333. Capture forwarded DNS and `DeliveryRecord` events, client MAC
+  resolution, firewall helper nftables enforcement and `fw.servfail`. Check
+  alerts and copies, DNS routing, independent checks pausing and recovering,
+  online and offline heartbeats, `retry_after_s` and per-gateway cache flush
+  acknowledgement.
+- #1334. Issue, extend, shorten and revoke grants with the extension. Check
+  expiry after gateway changes and PATCH truncation headers above 500 active
+  allows. Exercise restricted trial logging, late matches after stop, group
+  and tag drift and managed object cleanup after profile deletion.
+- #1335–#1336. Exercise real provider checks, SQS polling and delivery, browser
+  installation in Brave and Firefox and Suricata archive ingestion by a sensor.
+  Record failure, retry and reload outcomes for nested editors and quick actions.
 
 ## API inventory at `2beab71f`
 

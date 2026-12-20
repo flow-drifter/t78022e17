@@ -19,11 +19,14 @@ test("the live graph accepts shared components and rejects test and development 
   }
 });
 
-test("a console-only report cannot hide omitted live sources", (t) => {
+test("coverage must include the console, live entry point, shared modules and screens", (t) => {
   const cwd = mkdtempSync(path.join(tmpdir(), "ui-coverage-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  for (const dir of ["console", "src/live", "coverage"]) mkdirSync(path.join(cwd, dir), { recursive: true });
-  for (const file of ["console/app.tsx", "src/live/app.tsx", "src/live/app.test.tsx", "src/live/types.d.ts"]) {
+  const required = ["console/app.tsx", "src/main.tsx", "src/api/http.ts", "src/live/app.tsx"];
+  const excluded = ["src/live/app.test.tsx", "src/live/types.d.ts", "src/test/events.ts", "src/api/testing.ts"];
+  mkdirSync(path.join(cwd, "coverage"));
+  for (const file of [...required, ...excluded]) {
+    mkdirSync(path.dirname(path.join(cwd, file)), { recursive: true });
     writeFileSync(path.join(cwd, file), "");
   }
   function check(files) {
@@ -31,9 +34,11 @@ test("a console-only report cannot hide omitted live sources", (t) => {
     writeFileSync(path.join(cwd, "coverage/cobertura-coverage.xml"), `<coverage>${classes}</coverage>`);
     return spawnSync(process.execPath, [path.join(import.meta.dirname, "check-coverage.mjs")], { cwd, encoding: "utf8" });
   }
-  const omitted = check(["console/app.tsx"]);
-  assert.notEqual(omitted.status, 0);
-  assert.match(omitted.stderr, /Missing UI files in Cobertura report:\nui\/src\/live\/app\.tsx/);
-  const complete = check(["console/app.tsx", "src/live/app.tsx"]);
+  for (const missing of required) {
+    const omitted = check(required.filter((file) => file !== missing));
+    assert.notEqual(omitted.status, 0);
+    assert.ok(omitted.stderr.includes("Missing UI files in Cobertura report:\nui/" + missing), omitted.stderr);
+  }
+  const complete = check(required);
   assert.equal(complete.status, 0, complete.stderr);
 });
