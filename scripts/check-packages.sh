@@ -1210,7 +1210,7 @@ contents() {
 	read -r web_port download_port edge_port <<EOF
 $ports
 EOF
-	check "core init on an empty data directory" "$work/root/usr/bin/picket-core" init --data-dir "$data" \
+	check "core init on an empty data directory" quiet_init "$work/root/usr/bin/picket-core" init --data-dir "$data" \
 		--web-port "$web_port" --downloads-port "$download_port" --edge-port "$edge_port"
 	"$work/root/usr/bin/picket-core" run --data-dir "$data" > "$work/core.log" 2>&1 &
 	core_pid=$!
@@ -1533,6 +1533,8 @@ edge_install() {
 	# shellcheck disable=SC2086 # the unit list
 	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $SUDO systemd-analyze verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
 	check "helper, edge and update path active" wait_active 60 picket-edge-helper.service picket-edge.service picket-edge-update.path
+	check "clock sync request path active" wait_active 10 picket-edge-timesync.path
+	check "a clock sync request runs one restart check, and one made within 15 s is dropped" timesync_request
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
 	stamp_before=$(edge_stamp)
 	check "a second install succeeds" as_root "$rel/picket-edge-update" install
@@ -1541,9 +1543,6 @@ edge_install() {
 	if [ "${PICKET_PACKAGES_EDGE_DNS:-}" = 1 ]; then
 		edge_install_dns
 	fi
-	# Last: run before the DNS checks above, its 30 s of waiting made them time out on arm64.
-	check "clock sync request path active" wait_active 10 picket-edge-timesync.path
-	check "a clock sync request runs one restart check, and one made within 15 s is dropped" timesync_request
 }
 
 # The request picket-edge makes (as picket) when a default route comes up with the clock
@@ -1854,6 +1853,9 @@ registered_releases() {
 		    sys.exit("core did not register both packaged releases")
 	EOF
 }
+
+# Core prints the initial password on stdout. The checks read it from the file.
+quiet_init() { "$@" >/dev/null; }
 
 # The local resolver, as a transient unit, so both stages and the edge reach the same one.
 e2_upstream() {
@@ -2179,7 +2181,7 @@ edge_install_dns() {
 	read -r core_web_port core_download_port core_edge_port <<EOF
 $ports
 EOF
-	check "local core init for edge DNS check" "$core_bin" init --data-dir "$work/core-data" \
+	check "local core init for edge DNS check" quiet_init "$core_bin" init --data-dir "$work/core-data" \
 		--web-port "$core_web_port" --downloads-port "$core_download_port" --edge-port "$core_edge_port"
 	"$core_bin" run --data-dir "$work/core-data" > "$work/core.log" 2>&1 &
 	edge_core_pid=$!
@@ -3007,7 +3009,7 @@ core_container() {
 	read -r web_port download_port edge_port <<EOF
 $ports
 EOF
-	check "init Core in container on empty data directory" \
+	check "init Core in container on empty data directory" quiet_init \
 		docker run --rm --network host -v "$data:/var/lib/picket-core" "$container_image" \
 			init --data-dir /var/lib/picket-core \
 			--web-port "$web_port" --downloads-port "$download_port" --edge-port "$edge_port"

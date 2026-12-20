@@ -166,20 +166,29 @@ def upstream(port: int, log: str) -> None:
 
 
 def lan(gateway: str, client: str) -> None:
+    # This isolated link has exactly two peers. Give them locally administered
+    # addresses derived from the fixture IPs so neither depends on host link policy.
+    gateway_ip = gateway.split("/")[0]
+    client_ip = client.split("/")[0]
+    gateway_mac = (b"\x02\x00" + socket.inet_aton(gateway_ip)).hex(":")
+    client_mac = (b"\x02\x00" + socket.inet_aton(client_ip)).hex(":")
     if not os.path.exists(LAN_NETNS):
         for command in (
             f"netns add {LAN_LINK}",
-            f"link add {LAN_LINK} type veth peer name eth0 netns {LAN_LINK}",
+            f"link add {LAN_LINK} address {gateway_mac} type veth peer name eth0 address {client_mac} netns {LAN_LINK}",
             f"addr add {gateway} dev {LAN_LINK}",
             f"link set {LAN_LINK} up",
             f"-n {LAN_LINK} addr add {client} dev eth0",
             f"-n {LAN_LINK} link set eth0 up",
         ):
             subprocess.run(["ip", *command.split()], check=True)
-    # An edge refuses a client it has never seen: any datagram puts it in the neighbour table.
-    enter_lan()
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.sendto(b"", (gateway.split("/")[0], 9))
+    # Edge needs the client's neighbour entry. A one-way datagram does not
+    # guarantee either peer still has the right entry when the DNS checks run.
+    for command in (
+        f"neigh replace {client_ip} lladdr {client_mac} nud permanent dev {LAN_LINK}",
+        f"-n {LAN_LINK} neigh replace {gateway_ip} lladdr {gateway_mac} nud permanent dev eth0",
+    ):
+        subprocess.run(["ip", *command.split()], check=True)
 
 
 def enter_lan() -> None:
