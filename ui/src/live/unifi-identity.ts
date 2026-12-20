@@ -1,4 +1,4 @@
-import type { ProfileMember, UnifiDeviceView } from "@/api/types";
+import type { EdgeView, KnownDevice, ProfileMember, UnifiDeviceView } from "@/api/types";
 
 const UNIFI_DEVICE_PREFIX = "dev:";
 
@@ -78,4 +78,93 @@ export function profileMemberTarget(
     return { page: "unifi", id: unifiDeviceRowId(member) };
   }
   return { page: "clients", id: unifiClientRowId(member) };
+}
+
+export interface VerifiedDeviceTarget {
+  page: "clients" | "unifi";
+  id: string;
+  label: string;
+  meta: string;
+}
+
+const MAC_PATTERN = /^[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}$/i;
+
+function normalizedMac(value: string | null | undefined): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed || !MAC_PATTERN.test(trimmed)) return null;
+  return trimmed.toLowerCase().replaceAll("-", ":");
+}
+
+function matchKnownDeviceOnEdge(
+  onEdge: readonly KnownDevice[],
+  deviceId: string | null,
+  mac: string | null,
+): KnownDevice | null {
+  if (deviceId) {
+    const byId = onEdge.filter((d) => d.id === deviceId);
+    if (byId.length !== 1) return null;
+    const candidate = byId[0];
+    if (!candidate) return null;
+    const candidateMac = normalizedMac(candidate.mac);
+    if (mac && candidateMac && candidateMac !== mac) return null;
+    return candidate;
+  }
+  if (!mac) return null;
+  const byMac = onEdge.filter((d) => normalizedMac(d.mac) === mac);
+  return byMac.length === 1 ? (byMac[0] ?? null) : null;
+}
+
+function formatVerifiedDeviceTarget(
+  matched: KnownDevice,
+  edgeId: string,
+  edges?: readonly EdgeView[],
+): VerifiedDeviceTarget {
+  const defaultLabel = matched.name?.trim() || matched.mac || matched.id;
+  if (!matched.unifi_device) {
+    return {
+      page: "clients",
+      id: encodeClientKey(edgeId, matched.id),
+      label: defaultLabel,
+      meta: "Client device",
+    };
+  }
+  const edge = edges?.find((e) => e.id === edgeId);
+  if (edge?.gateway_id && edge.gateway_id === matched.id) {
+    return {
+      page: "unifi",
+      id: edgeId,
+      label: edge.name || matched.name?.trim() || edgeId,
+      meta: "Gateway",
+    };
+  }
+  return {
+    page: "unifi",
+    id: encodeUnifiDeviceId(edgeId, matched.id),
+    label: defaultLabel,
+    meta: "UniFi device",
+  };
+}
+
+/**
+ * Resolves a verified console destination for a device recorded on a specific gateway.
+ * Checks gateway and device identity together without matching by display name or across gateways.
+ * Returns null when the device is deleted, unknown, or ambiguous so callers keep the recorded label.
+ */
+export function resolveVerifiedDeviceTarget(params: {
+  edgeId: string | null | undefined;
+  deviceId?: string | null;
+  mac?: string | null;
+  knownDevices: readonly KnownDevice[] | undefined;
+  edges?: readonly EdgeView[];
+}): VerifiedDeviceTarget | null {
+  const edgeId = params.edgeId?.trim();
+  if (!edgeId || !params.knownDevices || params.knownDevices.length === 0) return null;
+
+  const deviceId = params.deviceId?.trim() || null;
+  const mac = normalizedMac(params.mac);
+  if (!deviceId && !mac) return null;
+
+  const onEdge = params.knownDevices.filter((d) => d.edge === edgeId);
+  const matched = onEdge.length > 0 ? matchKnownDeviceOnEdge(onEdge, deviceId, mac) : null;
+  return matched ? formatVerifiedDeviceTarget(matched, edgeId, params.edges) : null;
 }

@@ -211,6 +211,15 @@ export function useUnifiClients(edge?: string, opts: { enabled?: boolean } = {})
   });
 }
 
+export function useKnownDevices(opts: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: qk.knownDevices,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/known-devices", { signal })),
+    enabled: opts.enabled ?? true,
+    retry: false,
+  });
+}
+
 export function useUnifiBindings(edge?: string, opts: { refetchInterval?: number | false } = {}) {
   return useQuery({
     queryKey: ["unifi", "bindings", edge ?? "all"] as const,

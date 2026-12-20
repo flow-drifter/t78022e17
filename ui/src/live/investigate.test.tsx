@@ -708,10 +708,11 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     expect(replayHref).toContain("from=2026-11-24T01%3A59%3A00Z");
     expect(replayHref).toContain("to=2026-11-24T02%3A01%3A00Z");
 
-    // History tab links ONLY entries with verified detail.record.
+    // History tab detects expired query rec-ev-1 (no broken View query link) while keeping View evidence copy link.
     fireEvent.click(screen.getByRole("tab", { name: "History" }));
-    expect(await screen.findAllByRole("link", { name: "View query" })).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "View evidence copy" }));
+    expect(await screen.findByText("Query expired from log")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "View query" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "View evidence copy" }));
 
     // Evidence tab separates occurrences (14), retained copies (2), and loaded copies (1 of 2),
     // keeps capture rule un-defanged, and preserves copy details even when /logs/{id} is 404.
@@ -988,6 +989,42 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
       },
       {
         method: "GET",
+        path: "/logs/rec-blk-1",
+        body: {
+          id: "rec-blk-1",
+          ts: "2026-11-24T02:59:00Z",
+          edge: "e-home",
+          boot: "b1",
+          seq: 10,
+          listener: "lan",
+          proto: "udp",
+          source_addr: "192.0.2.15",
+          device: "aa:bb:cc:dd:ee:01",
+          device_id: "dev-home-exact",
+          qname: "ads.example",
+          qtype: "A",
+          rcode: "NXDOMAIN",
+          decision: "block",
+          answers: [],
+          cname: [],
+          targets: [],
+          tc: false,
+          do: false,
+          truncated: false,
+          answer_missing: false,
+          incomplete: false,
+          cold_unchecked: [],
+          lookups: [],
+          context: {
+            profile_selection: { reason: null, listener: "lan" },
+            policy: {},
+          },
+          response: { records: [], decoded: null },
+          answer: { records: [], decoded: null },
+        },
+      },
+      {
+        method: "GET",
         path: "/logs",
         body: { items: [], next_cursor: null },
       },
@@ -1007,11 +1044,14 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
       },
     ]);
 
-    // 1. temporary_allow_refused correlates exact gateway+device+grant_id (never dev-wrong-gateway).
+    // 1. temporary_allow_refused correlates exact gateway+device+grant_id (never dev-wrong-gateway) and verifies log retention.
     const first = renderLive("/alerts/201");
     expect(await screen.findByText("dev-home-exact")).toBeInTheDocument();
     expect(screen.queryByText("dev-wrong-gateway")).not.toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Blocked query · ads\.example/i })).toHaveAttribute("href", "/queries/rec-blk-1");
+    expect(await screen.findByRole("link", { name: /Blocked query · ads\.example/i })).toHaveAttribute(
+      "href",
+      "/queries/rec-blk-1",
+    );
     first.unmount();
 
     // 2. lookup_provider_down renders per-sender pause & retry times and verified link to /lookups/q9 (and back to alert #202).
@@ -1033,7 +1073,7 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     expect(helperLogsLink.getAttribute("href")).toContain("process=helper");
   });
 
-  it("includes answered_at and clamps alert replay links to query log retention coverage", async () => {
+  it("bases retrospective replay on the recorded answer interval and omits expired bounds even when detection is later", async () => {
     const retroAlert = {
       id: 301,
       kind: "dnssec_bogus",
@@ -1063,7 +1103,7 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
         body: {
           query_logs: { retained_from: "2026-11-24T05:00:00Z", retention_s: 86400, sample_s: null },
           dnssec_results: { retained_from: null, retention_s: 86400, sample_s: null },
-          metrics: { retained_from: null, retention_s: 86400, sample_s: 300 },
+          metrics: { retained_from: null, retention_s: 86400, sample_s: null },
           alerts: { retained_from: null, retention_s: null, sample_s: null },
         },
       },
@@ -1077,12 +1117,13 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     ]);
 
     renderLive("/alerts/301");
+    expect(await screen.findByText("Original query interval expired")).toBeInTheDocument();
     const replay = await screen.findByRole("link", { name: /Open in Queries · broken-zone\.example/i });
     const href = replay.getAttribute("href") ?? "";
     expect(href).toContain("qname=broken-zone.example");
-    // answered_at (04:00Z) pulls `from` earlier than first_seen (10:00Z), then clamps to retained_from (05:00Z).
-    expect(href).toContain("from=2026-11-24T05%3A00%3A00Z");
-    expect(href).toContain("to=2026-11-24T10%3A06%3A00Z");
+    // answered_at (04:00Z) expired before retained_from (05:00Z); later detection (10:00Z) must not fabricate a partial window.
+    expect(href).not.toContain("from=");
+    expect(href).not.toContain("to=");
   });
 
   it("omits bulk Resolve all while keeping individual alert resolve, reopen, and delete actions", async () => {

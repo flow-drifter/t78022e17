@@ -1,17 +1,19 @@
-import { useCallback, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ArrowUpRight, Download, FileText, SearchCheck } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { alertsOf, invalidateFresh, useUiEvent } from "@/api/events";
-import { client, download, saveBlob, unwrap } from "@/api/http";
+import { alertsOf, feedRunsOf, invalidateFresh, useUiEvent } from "@/api/events";
+import { client, download, isDownloadCancelled, saveBlob, unwrap } from "@/api/http";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
+import { useBundleStatuses, useFeedStatuses } from "@/api/queries/lists";
 import { refreshPagedLists, usePagedList } from "@/api/queries/paged";
+import { useKnownDevices } from "@/api/queries/unifi";
 import type {
   Alert,
   BundleDef,
-  DecodedMessage,
+  BundleStatus,
   EdgeView,
   EvidenceAnswer,
   EvidenceCopy,
@@ -19,7 +21,9 @@ import type {
   EvidenceRule,
   EvidenceView,
   FeedDef,
+  FeedStatus,
   ForwardZoneDef,
+  KnownDevice,
   LookupProviderDef,
   ProfileDef,
   UpstreamGroupDef,
@@ -34,6 +38,7 @@ import {
 import { asReason, reasonWords, stageText, type Reason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
+import { formatBytes } from "@/lib/format";
 import { isIpAddress } from "@/lib/ip";
 import { displayValue, escapeControl } from "@/lib/text";
 import {
@@ -46,18 +51,25 @@ import {
   UnavailableAction,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, names, type Go } from "../../console/routes";
+import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { DecodedDnsMessage, keyedEntries } from "./dns-message";
 import {
   evaluateAnswerValueCurrentFeeds,
   evaluateProfileCurrentFeeds,
   prerequisiteError,
+  profileCheckScope,
   profileCheckSnapshot,
+  projectScopedBundleHeads,
+  projectScopedBundles,
+  projectScopedFeedRevisions,
+  projectScopedFeeds,
   shouldRunResponseChecks,
   useAsyncCheckRunner,
   type AnswerCheckResult,
   type ProfileCurrentCheckResult,
 } from "./profile-check";
+import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 
 const SELECTION_LABELS: Record<string, string> = {
   network_profile: "Network profile",
@@ -92,7 +104,12 @@ interface CopyCheckSpec {
 }
 
 interface EvidenceCheckOutcome {
-  snapshot: string;
+  profileSnapshot: string;
+  bundlesSnapshot: string | null;
+  feedsSnapshot: string | null;
+  bundleStatusesSnapshot: string | null;
+  feedStatusesSnapshot: string | null;
+  liveChangeSeq: number;
   query: ProfileCurrentCheckResult;
   answer: AnswerCheckResult | null;
   answerSkippedReason: string | null;
@@ -100,20 +117,37 @@ interface EvidenceCheckOutcome {
 
 interface LiveCheckCatalog {
   edges: readonly EdgeView[];
+  knownDevices: readonly KnownDevice[] | undefined;
   profiles: readonly ProfileDef[];
   profilesPending: boolean;
   profilesError: unknown;
   retryProfiles: () => void;
   bundles: readonly BundleDef[];
+  bundlesLoaded: boolean;
+  bundlesFetching: boolean;
+  bundlesError: unknown;
   feeds: readonly FeedDef[];
+  feedsLoaded: boolean;
+  feedsFetching: boolean;
+  feedsError: unknown;
+  bundleStatuses: readonly BundleStatus[];
+  bundleStatusesLoaded: boolean;
+  bundleStatusesFetching: boolean;
+  bundleStatusesError: unknown;
+  feedStatuses: readonly FeedStatus[];
+  feedStatusesLoaded: boolean;
+  feedStatusesFetching: boolean;
+  feedStatusesError: unknown;
   zones: readonly ForwardZoneDef[];
   zonesPending: boolean;
   zonesError: unknown;
   groups: readonly UpstreamGroupDef[];
+  groupsError: unknown;
   providers: readonly LookupProviderDef[];
   providersPending: boolean;
   providersError: unknown;
   retryPrereqs: () => void;
+  retryMetadata: () => void;
 }
 
 interface TriggerAlertContext {
@@ -456,11 +490,18 @@ async function runEvidenceCopyCheck(params: {
   qname: string;
   profile: ProfileDef;
   catalog: LiveCheckCatalog;
-  snapshot: string;
+  snapshots: {
+    profileSnapshot: string;
+    bundlesSnapshot: string | null;
+    feedsSnapshot: string | null;
+    bundleStatusesSnapshot: string | null;
+    feedStatusesSnapshot: string | null;
+    liveChangeSeq: number;
+  };
   signal: AbortSignal;
   isCurrent: () => boolean;
 }): Promise<EvidenceCheckOutcome | null> {
-  const { spec, qname, profile, catalog, snapshot, signal, isCurrent } = params;
+  const { spec, qname, profile, catalog, snapshots, signal, isCurrent } = params;
   const sharedCtx = { client: spec.client, source_addr: spec.sourceAddr, tags: spec.tags };
   const query = await evaluateProfileCurrentFeeds({
     name: qname,
@@ -476,11 +517,11 @@ async function runEvidenceCopyCheck(params: {
   });
   if (!query || !isCurrent()) return null;
   if (!spec.answerTarget) {
-    return { snapshot, query, answer: null, answerSkippedReason: null };
+    return { ...snapshots, query, answer: null, answerSkippedReason: null };
   }
   if (!shouldRunResponseChecks(profile, query.preview.decision)) {
     return {
-      snapshot,
+      ...snapshots,
       query,
       answer: null,
       answerSkippedReason: answerSkipReason(profile, query.preview.decision.kind),
@@ -497,7 +538,7 @@ async function runEvidenceCopyCheck(params: {
     ctx: sharedCtx,
   });
   if (!answer || !isCurrent()) return null;
-  return { snapshot, query, answer, answerSkippedReason: null };
+  return { ...snapshots, query, answer, answerSkippedReason: null };
 }
 
 function EvidenceCheckOutcomeView({
@@ -564,6 +605,15 @@ function EvidenceCheckOutcomeView({
   );
 }
 
+function unavailableMetadataLabels(catalog: LiveCheckCatalog, hasZones: boolean): string[] {
+  const labels: string[] = [];
+  if (catalog.bundlesError) labels.push("bundle definitions");
+  if (catalog.feedsError) labels.push("feed names and metadata");
+  if (hasZones && catalog.groupsError) labels.push("upstream group names");
+  if (catalog.bundleStatusesError || catalog.feedStatusesError) labels.push("live list change status");
+  return labels;
+}
+
 function AvailableCurrentFeedCheck({
   spec,
   qname,
@@ -578,9 +628,43 @@ function AvailableCurrentFeedCheck({
   flagged: ReadonlySet<string>;
 }>) {
   const [open, setOpen] = useState(false);
+  const [liveChangeSeq, setLiveChangeSeq] = useState(0);
   const runner = useAsyncCheckRunner<EvidenceCheckOutcome>();
 
-  const currentSnapshot = useMemo(
+  const scope = useMemo(
+    () => profileCheckScope(profile, catalog.zones, catalog.bundles, catalog.providers),
+    [profile, catalog.zones, catalog.bundles, catalog.providers],
+  );
+
+  useUiEvent((ev) => {
+    if (ev.type === "resync") {
+      setLiveChangeSeq((n) => n + 1);
+      return;
+    }
+    if (ev.type === "bundle_version") {
+      const data = detailsObject(ev.data);
+      const bundleId = strField(data, "bundle");
+      if (data.published === true && bundleId && scope.bundleIds.has(bundleId)) {
+        setLiveChangeSeq((n) => n + 1);
+      }
+      return;
+    }
+    if (ev.type === "feed_run") {
+      const { runs, truncated } = feedRunsOf(ev.data);
+      const affectsScope =
+        truncated ||
+        runs.some(
+          (run) =>
+            (run.status === "accepted" || run.status === "entries_expired") &&
+            (scope.feedIds.has(run.feed) || (scope.feedIds.size === 0 && scope.bundleIds.size > 0 && Boolean(catalog.bundlesError))),
+        );
+      if (affectsScope) {
+        setLiveChangeSeq((n) => n + 1);
+      }
+    }
+  });
+
+  const currentProfileSnapshot = useMemo(
     () =>
       JSON.stringify({
         key: spec.key,
@@ -595,10 +679,40 @@ function AvailableCurrentFeedCheck({
     [spec, qname, profile, catalog.zones, catalog.groups, catalog.providers],
   );
 
+  // Track each optional metadata source once loaded, so initial load/recovery does not
+  // falsely flag staleness while a later background read error preserves any known stale diff.
+  const currentBundlesSnapshot = useMemo(() => {
+    if (!catalog.bundlesLoaded) return null;
+    return JSON.stringify(projectScopedBundles(catalog.bundles, scope.bundleIds));
+  }, [catalog.bundlesLoaded, catalog.bundles, scope.bundleIds]);
+
+  const currentFeedsSnapshot = useMemo(() => {
+    if (!catalog.feedsLoaded) return null;
+    return JSON.stringify(projectScopedFeeds(catalog.feeds, scope.feedIds));
+  }, [catalog.feedsLoaded, catalog.feeds, scope.feedIds]);
+
+  const currentBundleStatusesSnapshot = useMemo(() => {
+    if (!catalog.bundleStatusesLoaded) return null;
+    return JSON.stringify(projectScopedBundleHeads(catalog.bundleStatuses, scope.bundleIds));
+  }, [catalog.bundleStatusesLoaded, catalog.bundleStatuses, scope.bundleIds]);
+
+  const currentFeedStatusesSnapshot = useMemo(() => {
+    if (!catalog.feedStatusesLoaded) return null;
+    return JSON.stringify(projectScopedFeedRevisions(catalog.feedStatuses, scope.feedIds));
+  }, [catalog.feedStatusesLoaded, catalog.feedStatuses, scope.feedIds]);
+
   function executeCheck() {
     setOpen(true);
+    const snapshots = {
+      profileSnapshot: currentProfileSnapshot,
+      bundlesSnapshot: catalog.bundlesFetching ? null : currentBundlesSnapshot,
+      feedsSnapshot: catalog.feedsFetching ? null : currentFeedsSnapshot,
+      bundleStatusesSnapshot: catalog.bundleStatusesFetching ? null : currentBundleStatusesSnapshot,
+      feedStatusesSnapshot: catalog.feedStatusesFetching ? null : currentFeedStatusesSnapshot,
+      liveChangeSeq,
+    };
     void runner.run((signal, isCurrent) =>
-      runEvidenceCopyCheck({ spec, qname, profile, catalog, snapshot: currentSnapshot, signal, isCurrent }),
+      runEvidenceCopyCheck({ spec, qname, profile, catalog, snapshots, signal, isCurrent }),
     );
   }
 
@@ -609,7 +723,19 @@ function AvailableCurrentFeedCheck({
 
   const profileName = profile.name || profile.id || spec.profileId || "";
   const outcome = runner.data;
-  const isStale = Boolean(outcome && outcome.snapshot !== currentSnapshot);
+  const profileChanged = Boolean(outcome && outcome.profileSnapshot !== currentProfileSnapshot);
+  const diffLoaded = (before: string | null, after: string | null) =>
+    before !== null && after !== null && before !== after;
+  const listsChanged = Boolean(
+    outcome &&
+      !profileChanged &&
+      (outcome.liveChangeSeq !== liveChangeSeq ||
+        diffLoaded(outcome.bundlesSnapshot, currentBundlesSnapshot) ||
+        diffLoaded(outcome.feedsSnapshot, currentFeedsSnapshot) ||
+        diffLoaded(outcome.bundleStatusesSnapshot, currentBundleStatusesSnapshot) ||
+        diffLoaded(outcome.feedStatusesSnapshot, currentFeedStatusesSnapshot)),
+  );
+  const metadataMissing = unavailableMetadataLabels(catalog, (profile.forward_zones?.length ?? 0) > 0);
 
   return (
     <Section
@@ -629,6 +755,22 @@ function AvailableCurrentFeedCheck({
           </button>
         </ActionHint>
       </div>
+      {metadataMissing.length > 0 && (
+        <Note
+          severity="warning"
+          title="Some list metadata is unavailable"
+          action={
+            <button type="button" className="text-link" onClick={catalog.retryMetadata}>
+              Retry
+            </button>
+          }
+        >
+          <p>
+            Could not load {metadataMissing.join(", ")}. You can still run Check current feeds, but display names or
+            live-change detection may be incomplete until metadata loads.
+          </p>
+        </Note>
+      )}
       {open && (
         <>
           <p>
@@ -642,9 +784,14 @@ function AvailableCurrentFeedCheck({
               <p>{runner.error}</p>
             </Note>
           )}
-          {isStale && (
+          {profileChanged && (
             <Note title="Profile configuration changed since this check">
               <p>This profile&apos;s lists or settings changed after the check ran. Run Check current feeds again to refresh.</p>
+            </Note>
+          )}
+          {listsChanged && (
+            <Note title="Referenced lists changed since this check">
+              <p>A bundle or feed used by this profile changed after the check ran. Run Check current feeds again to refresh.</p>
             </Note>
           )}
           {outcome && (
@@ -731,64 +878,6 @@ function CaptureRuleSection({ rule }: Readonly<{ rule: EvidenceRule }>) {
   );
 }
 
-function keyedEntries<T>(items: readonly T[], baseKey: (item: T) => string): Array<{ key: string; item: T }> {
-  const counts = new Map<string, number>();
-  return items.map((item) => {
-    const base = baseKey(item);
-    const seen = counts.get(base) ?? 0;
-    counts.set(base, seen + 1);
-    return { key: seen === 0 ? base : `${base}#${seen}`, item };
-  });
-}
-
-function DecodedDnsBlock({
-  decoded,
-  records,
-  flagged,
-}: Readonly<{
-  decoded: DecodedMessage | null | undefined;
-  records: readonly string[];
-  flagged: ReadonlySet<string>;
-}>) {
-  const show = (t: string) => displayText(t, flagged);
-  if (decoded) {
-    const answers = keyedEntries(decoded.answer, (rr) => `${rr.name}|${rr.type}|${rr.ttl}|${rr.data}`);
-    return (
-      <>
-        <FactList
-          rows={[
-            { label: "Response code", value: escapeControl(decoded.rcode) },
-            { label: "Flags", value: decoded.flags.join(", ") || "—" },
-            ...(decoded.complete ? [] : [{ label: "Decoded", value: "Incomplete message" }]),
-          ]}
-        />
-        {answers.length > 0 && (
-          <div className="dns-records">
-            {answers.map(({ key, item: rr }) => (
-              <code key={key} className="rule">
-                {show(rr.name)} {rr.ttl} {escapeControl(rr.type)} {show(rr.data)}
-              </code>
-            ))}
-          </div>
-        )}
-      </>
-    );
-  }
-  if (records.length > 0) {
-    const lines = keyedEntries(records, (line) => line);
-    return (
-      <div className="dns-records">
-        {lines.map(({ key, item: line }) => (
-          <code key={key} className="rule">
-            {show(line)}
-          </code>
-        ))}
-      </div>
-    );
-  }
-  return null;
-}
-
 function buildReasonFactRows(
   item: EvidenceRecord,
   parsedReason: Reason | null,
@@ -861,23 +950,114 @@ function buildTriggerFeedRows(
   return rows;
 }
 
+function mergeEvidenceAnswers(
+  primary: readonly EvidenceAnswer[],
+  secondary: readonly EvidenceAnswer[],
+): EvidenceAnswer[] {
+  const seen = new Set<string>();
+  const out: EvidenceAnswer[] = [];
+  for (const list of [primary, secondary]) {
+    for (const answer of list) {
+      const key = `${answer.source}:${answer.answer_id}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(answer);
+      }
+    }
+  }
+  return out;
+}
+
+export function joinEvidencePage(
+  newestLast: EvidenceView,
+  overlappedPage: EvidenceView,
+  restItems: EvidenceRecord[],
+): Partial<EvidenceView> {
+  const neededLogIds = new Set(restItems.map((it) => it.answer_id).filter((id): id is string => Boolean(id)));
+  const preservedFromOverlap = overlappedPage.answers.filter(
+    (ans) => ans.source === "log" && neededLogIds.has(ans.answer_id),
+  );
+  return { answers: mergeEvidenceAnswers(newestLast.answers, preservedFromOverlap) };
+}
+
+function countRemovedInPrefix(
+  prevPages: readonly EvidenceView[],
+  newestIds: ReadonlySet<string>,
+  lastSharedPageIdx: number,
+): number {
+  const overlapPage = prevPages[lastSharedPageIdx];
+  if (!overlapPage) return 0;
+  const lastSharedIdx = overlapPage.items.findLastIndex((r) => newestIds.has(r.id));
+  const prefixItems = [
+    ...prevPages.slice(0, lastSharedPageIdx).flatMap((p) => p.items),
+    ...overlapPage.items.slice(0, lastSharedIdx + 1),
+  ];
+  return prefixItems.filter((row) => !newestIds.has(row.id)).length;
+}
+
+export function evidenceNeedsFullReconcile(
+  prev: InfiniteData<EvidenceView, string | undefined>,
+  newest: InfiniteData<EvidenceView, string | undefined>,
+  joined: InfiniteData<EvidenceView, string | undefined>,
+): boolean {
+  const prevFirst = prev.pages[0];
+  const newestFirst = newest.pages[0];
+  if (!prevFirst || !newestFirst) return false;
+
+  const joinedItems = joined.pages.flatMap((p) => p.items);
+  if (joinedItems.length > newestFirst.total || newestFirst.total < prevFirst.total) return true;
+
+  const newestItems = newest.pages.flatMap((p) => p.items);
+  if (joinedItems.length <= newestItems.length) return false;
+
+  const newestIds = new Set(newestItems.map((r) => r.id));
+  const lastSharedPageIdx = prev.pages.findLastIndex((p) => p.items.some((r) => newestIds.has(r.id)));
+  if (lastSharedPageIdx < 0) return false;
+
+  const prevIds = new Set(prev.pages.flatMap((p) => p.items.map((r) => r.id)));
+  const removedInPrefix = countRemovedInPrefix(prev.pages, newestIds, lastSharedPageIdx);
+  const added = newestItems.filter((row) => !prevIds.has(row.id)).length;
+
+  const unaccountedEvictions = added - (newestFirst.total - prevFirst.total) - removedInPrefix;
+  return unaccountedEvictions > 0;
+}
+
 function buildCopyFactRows(params: {
   item: EvidenceRecord;
   alert: Alert;
   catalog: LiveCheckCatalog;
   flagged: ReadonlySet<string>;
   responseBytes: number | null;
+  go: Go;
 }): {
   rows: FactRow[];
   reasonSentence: string;
   retroRule: TriggerAlertContext["retroRule"];
 } {
-  const { item, alert, catalog, flagged, responseBytes } = params;
+  const { item, alert, catalog, flagged, responseBytes, go } = params;
   const profilesLoaded = !catalog.profilesPending && !catalog.profilesError;
   const edgeName = catalog.edges.find((e) => e.id === item.edge)?.name || item.edge;
   const parsedReason = asReason(item.reason);
   const words = reasonWords(item.decision, item.reason, item.profile);
   const triggerCtx = extractTriggerAlertContext(alert, item);
+  const recordedClient = item.device || item.source_addr;
+  const verifiedDevice = resolveVerifiedDeviceTarget({
+    edgeId: item.edge,
+    deviceId: item.device_id,
+    mac: item.device,
+    knownDevices: catalog.knownDevices,
+    edges: catalog.edges,
+  });
+  const clientValue = verifiedDevice ? (
+    <>
+      <a className="text-link" {...go.link(verifiedDevice.page, verifiedDevice.id)}>
+        {escapeControl(verifiedDevice.label)}
+      </a>
+      {recordedClient && verifiedDevice.label !== recordedClient ? ` (${escapeControl(recordedClient)})` : ""}
+    </>
+  ) : (
+    escapeControl(recordedClient)
+  );
 
   const rows: FactRow[] = [
     { label: "Domain", value: displayText(item.qname, flagged) },
@@ -901,7 +1081,7 @@ function buildCopyFactRows(params: {
           },
         ]
       : []),
-    { label: "Client", value: escapeControl(item.device || item.source_addr) },
+    { label: "Client", value: clientValue },
     ...(item.device && item.source_addr
       ? [{ label: "Source address", value: escapeControl(item.source_addr) }]
       : []),
@@ -1012,11 +1192,18 @@ function SelectedEvidenceCopy({
   });
 
   const copyGone = copyQuery.error instanceof ApiError && copyQuery.error.status === 404;
+  const copyError = copyQuery.error && !copyGone ? copyQuery.error : null;
   const resolvedCopy = copyGone ? undefined : (copyQuery.data ?? loadedCopy);
+  const showingCachedCopy = Boolean(copyError && !copyQuery.data && loadedCopy);
   const copyItem = resolvedCopy?.item;
   const copyHasLookups = Boolean(copyItem && (copyItem.lookups.length > 0 || asReason(copyItem.reason)?.provider));
   const catalog = useEvidenceCheckCatalog(copyItem?.profile?.trim() || null, copyHasLookups);
   const logExpired = liveLogQuery.error instanceof ApiError && liveLogQuery.error.status === 404;
+  const logError = liveLogQuery.error && !logExpired ? liveLogQuery.error : null;
+  let logStatus: "available" | "expired" | "error" | "pending" = "pending";
+  if (liveLogQuery.isSuccess) logStatus = "available";
+  else if (logExpired) logStatus = "expired";
+  else if (logError) logStatus = "error";
 
   return (
     <>
@@ -1037,9 +1224,35 @@ function SelectedEvidenceCopy({
             <p>This preserved evidence copy is no longer stored for the alert.</p>
           </Note>
         )}
-        {!resolvedCopy && copyQuery.error && !copyGone && (
-          <Note severity="warning" title="Could not load evidence copy">
-            <p>{errorMessage(copyQuery.error)}</p>
+        {copyError && !resolvedCopy && (
+          <Note
+            severity="warning"
+            title="Could not load evidence copy"
+            action={
+              <button type="button" className="text-link" onClick={() => void copyQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(copyError)}</p>
+          </Note>
+        )}
+        {copyError && resolvedCopy && (
+          <Note
+            severity="warning"
+            title="Could not refresh evidence copy"
+            action={
+              <button type="button" className="text-link" onClick={() => void copyQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>
+              {showingCachedCopy
+                ? "Showing cached page data because Core could not load the full evidence copy: "
+                : "Showing previously loaded copy data because refreshing from Core failed: "}
+              {errorMessage(copyError)}
+            </p>
           </Note>
         )}
         {!copyGone && resolvedCopy && (
@@ -1048,8 +1261,9 @@ function SelectedEvidenceCopy({
             copy={resolvedCopy}
             catalog={catalog}
             flagged={flagged}
-            logExpired={logExpired}
-            hasLiveLog={Boolean(liveLogQuery.data)}
+            logStatus={logStatus}
+            logError={logError}
+            onRetryLog={() => void liveLogQuery.refetch()}
             go={go}
           />
         )}
@@ -1072,16 +1286,18 @@ function EvidenceCopyDetails({
   copy,
   catalog,
   flagged,
-  logExpired,
-  hasLiveLog,
+  logStatus,
+  logError,
+  onRetryLog,
   go,
 }: Readonly<{
   alert: Alert;
   copy: EvidenceCopy;
   catalog: LiveCheckCatalog;
   flagged: ReadonlySet<string>;
-  logExpired: boolean;
-  hasLiveLog: boolean;
+  logStatus: "available" | "expired" | "error" | "pending";
+  logError: unknown;
+  onRetryLog: () => void;
   go: Go;
 }>) {
   const { item, answers } = copy;
@@ -1092,11 +1308,12 @@ function EvidenceCopyDetails({
     catalog,
     flagged,
     responseBytes,
+    go,
   });
 
   return (
     <>
-      {logExpired && (
+      {logStatus === "expired" && (
         <Note title="Original query expired from query log">
           <p>
             {responseBytes !== null
@@ -1105,7 +1322,23 @@ function EvidenceCopyDetails({
           </p>
         </Note>
       )}
-      {hasLiveLog && (
+      {logStatus === "error" && (
+        <Note
+          severity="warning"
+          title="Could not check original query log"
+          action={
+            <button type="button" className="text-link" onClick={onRetryLog}>
+              Retry
+            </button>
+          }
+        >
+          <p>
+            Could not verify whether the original query is still in the query log ({errorMessage(logError)}). This
+            preserved evidence copy remains readable below.
+          </p>
+        </Note>
+      )}
+      {logStatus === "available" && (
         <p>
           <a className="text-link" {...go.link("queries", item.id)}>
             Open original query record <ArrowUpRight size={14} />
@@ -1124,7 +1357,7 @@ function EvidenceCopyDetails({
           <code className="rule">{escapeControl(retroRule.rule)}</code>
         </div>
       )}
-      <DecodedDnsBlock decoded={item.response_decoded} records={item.answers} flagged={flagged} />
+      <DecodedDnsMessage message={item.response_decoded} records={item.answers} flagged={flagged} />
       {item.lookups.length > 0 && (
         <details>
           <summary>Lookup verdicts ({fmt(item.lookups.length)})</summary>
@@ -1147,7 +1380,7 @@ function EvidenceCopyDetails({
               <small>
                 {escapeControl(ans.source)} · {escapeControl(ans.answer_id)} ({fmt(decodedBytesSize(ans.wire))} bytes)
               </small>
-              <DecodedDnsBlock decoded={ans.decoded} records={ans.records} flagged={flagged} />
+              <DecodedDnsMessage message={ans.decoded} records={ans.records} flagged={flagged} />
             </div>
           ))}
         </details>
@@ -1156,7 +1389,96 @@ function EvidenceCopyDetails({
   );
 }
 
-function WireExamplesSection({ examples }: Readonly<{ examples: readonly WireExample[] }>) {
+function formatStringList(raw: unknown, formatItem: (value: string) => string): string | null {
+  if (!Array.isArray(raw)) return null;
+  const values = raw
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .map(formatItem);
+  return values.length > 0 ? values.join(", ") : "None";
+}
+
+function buildRecordedWireRows(record: unknown, flagged: ReadonlySet<string>): FactRow[] {
+  const rec = detailsObject(record);
+  if (Object.keys(rec).length === 0) {
+    return [{ label: "Gateway recorded", value: "Not captured" }];
+  }
+  const show = (value: string) => displayText(value, flagged);
+  const rows: FactRow[] = [];
+  const qname = strField(rec, "qname");
+  const qtype = strField(rec, "qtype");
+  const decision = strField(rec, "decision");
+  const answerId = strField(rec, "answer_id");
+  const answers = formatStringList(rec.answers, show);
+  const cname = formatStringList(rec.cname, show);
+  const targets = formatStringList(rec.targets, show);
+
+  if (qname) rows.push({ label: "Recorded query", value: qtype ? `${show(qname)} (${escapeControl(qtype)})` : show(qname) });
+  if (decision) rows.push({ label: "Recorded decision", value: names[decision] ?? escapeControl(decision) });
+  if (answerId) rows.push({ label: "Answer ID", value: escapeControl(answerId) });
+  if (answers !== null) rows.push({ label: "Gateway logged answers", value: answers });
+  if (cname !== null) rows.push({ label: "Gateway logged CNAME chain", value: cname });
+  if (targets !== null) rows.push({ label: "Gateway logged targets", value: targets });
+  return rows.length > 0 ? rows : [{ label: "Gateway recorded", value: "No comparable fields recorded" }];
+}
+
+function formatDecodedQuery(inner: Record<string, unknown>, show: (value: string) => string): string | null {
+  const qname = strField(inner, "qname");
+  if (!qname) return null;
+  const qtypeVal = inner.qtype;
+  if (typeof qtypeVal === "string" || typeof qtypeVal === "number") {
+    return `${show(qname)} (${escapeControl(String(qtypeVal))})`;
+  }
+  return show(qname);
+}
+
+function appendDecodedInnerRows(
+  rows: FactRow[],
+  inner: Record<string, unknown>,
+  show: (value: string) => string,
+) {
+  const query = formatDecodedQuery(inner, show);
+  const addrs = formatStringList(inner.addrs, escapeControl);
+  const hints = formatStringList(inner.hints, escapeControl);
+  const chain = formatStringList(inner.chain, show);
+  const targets = formatStringList(inner.targets, show);
+  if (query !== null) rows.push({ label: "Core decoded query", value: query });
+  if (addrs !== null) rows.push({ label: "Core decoded addresses", value: addrs });
+  if (hints !== null && hints !== "None") rows.push({ label: "Core decoded address hints", value: hints });
+  if (chain !== null) rows.push({ label: "Core decoded CNAME chain", value: chain });
+  if (targets !== null) rows.push({ label: "Core decoded targets", value: targets });
+  if (Array.isArray(inner.records) && inner.records.length === 3 && inner.records.every((n) => typeof n === "number")) {
+    const [ans, auth, add] = inner.records as [number, number, number];
+    rows.push({
+      label: "Core decoded sections",
+      value: `${fmt(ans)} answer · ${fmt(auth)} authority · ${fmt(add)} additional`,
+    });
+  }
+}
+
+function buildDecodedWireRows(decodedRaw: unknown, flagged: ReadonlySet<string>): { rows: FactRow[]; fallback?: string } {
+  if (decodedRaw == null) {
+    return { rows: [{ label: "Core decoded wire", value: "Not captured" }] };
+  }
+  const obj = detailsObject(decodedRaw);
+  const rows: FactRow[] = [];
+  if (Object.hasOwn(obj, "error") && obj.error != null) {
+    rows.push({
+      label: "Core decode error",
+      value: typeof obj.error === "string" ? escapeControl(obj.error) : displayValue(obj.error),
+    });
+  }
+  const inner = detailsObject(obj.decoded);
+  if (Object.keys(inner).length > 0) {
+    appendDecodedInnerRows(rows, inner, (value) => displayText(value, flagged));
+  }
+  if (rows.length > 0) return { rows };
+  return { rows: [], fallback: displayValue(decodedRaw) };
+}
+
+function WireExamplesSection({
+  examples,
+  flagged,
+}: Readonly<{ examples: readonly WireExample[]; flagged: ReadonlySet<string> }>) {
   const [decodeError, setDecodeError] = useState("");
   if (examples.length === 0) return null;
 
@@ -1180,27 +1502,118 @@ function WireExamplesSection({ examples }: Readonly<{ examples: readonly WireExa
           <p>{decodeError}</p>
         </Note>
       )}
-      {examples.map((ex, i) => (
-        <div key={`${ex.kind}:${ex.at}:${i}`}>
-          <FactList
-            rows={[
-              { label: "Kind", value: escapeControl(ex.kind) },
-              { label: "Captured", value: timestamp(ex.at) },
-              {
-                label: "Wire payload",
-                value: ex.wire ? `${fmt(decodedBytesSize(ex.wire))} bytes (base64 preserved)` : "Unavailable",
-              },
-            ]}
-          />
-          {ex.decoded != null && <code className="rule">{displayValue(ex.decoded)}</code>}
-          {ex.wire && (
-            <button type="button" className="text-link" onClick={() => downloadFuzzCase(ex, i)}>
-              <Download size={14} /> Download wire bytes
-            </button>
-          )}
-        </div>
-      ))}
+      {examples.map((ex, i) => {
+        const recordedRows = buildRecordedWireRows(ex.record, flagged);
+        const decodedSide = buildDecodedWireRows(ex.decoded, flagged);
+        return (
+          <div key={`${ex.kind}:${ex.at}:${i}`}>
+            <FactList
+              rows={[
+                { label: "Kind", value: escapeControl(ex.kind) },
+                { label: "Captured", value: timestamp(ex.at) },
+                {
+                  label: "Wire payload",
+                  value: ex.wire ? `${fmt(decodedBytesSize(ex.wire))} bytes (base64 preserved)` : "Unavailable",
+                },
+                ...recordedRows,
+                ...decodedSide.rows,
+              ]}
+            />
+            {decodedSide.fallback && <code className="rule">{decodedSide.fallback}</code>}
+            {ex.wire && (
+              <button type="button" className="text-link" onClick={() => downloadFuzzCase(ex, i)}>
+                <Download size={14} /> Download wire bytes
+              </button>
+            )}
+          </div>
+        );
+      })}
     </Section>
+  );
+}
+
+const BREAKDOWN_PREVIEW_LIMIT = 10;
+
+function sumOverflowBucket(bucket: Record<string, number> | undefined): number {
+  if (!bucket) return 0;
+  let total = 0;
+  for (const value of Object.values(bucket)) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) total += value;
+  }
+  return total;
+}
+
+function BreakdownGroup({
+  title,
+  entries,
+  overflowOccurrences,
+  overflowLabel,
+  formatKey,
+  defaultCollapsed,
+}: Readonly<{
+  title: string;
+  entries: readonly [string, number][];
+  overflowOccurrences: number;
+  overflowLabel: string;
+  formatKey: (key: string) => string;
+  defaultCollapsed?: boolean;
+}>) {
+  const [expanded, setExpanded] = useState(false);
+  if (entries.length === 0 && overflowOccurrences <= 0) return null;
+
+  const limited = !expanded && entries.length > BREAKDOWN_PREVIEW_LIMIT;
+  const visibleEntries = limited ? entries.slice(0, BREAKDOWN_PREVIEW_LIMIT) : entries;
+  const rows: FactRow[] = visibleEntries.map(([key, n]) => ({
+    label: formatKey(key),
+    value: fmt(n),
+  }));
+  if (overflowOccurrences > 0) {
+    rows.push({
+      label: overflowLabel,
+      value: `${fmt(overflowOccurrences)} ${overflowOccurrences === 1 ? "occurrence" : "occurrences"}`,
+    });
+  }
+
+  const summaryParts = [
+    entries.length > 0 ? `${fmt(entries.length)} listed` : null,
+    overflowOccurrences > 0 ? `${fmt(overflowOccurrences)} grouped` : null,
+  ].filter(Boolean);
+
+  const body = (
+    <>
+      {entries.length > BREAKDOWN_PREVIEW_LIMIT && (
+        <p>
+          {limited
+            ? `Showing top ${fmt(BREAKDOWN_PREVIEW_LIMIT)} of ${fmt(entries.length)} listed entries.`
+            : `Showing all ${fmt(entries.length)} listed entries.`}{" "}
+          <button type="button" className="text-link" onClick={() => setExpanded((prev) => !prev)}>
+            {limited ? `Show all ${fmt(entries.length)}` : `Show top ${fmt(BREAKDOWN_PREVIEW_LIMIT)}`}
+          </button>
+        </p>
+      )}
+      <FactList rows={rows} />
+    </>
+  );
+
+  if (defaultCollapsed) {
+    return (
+      <details>
+        <summary>
+          {title} ({summaryParts.join(" · ")})
+        </summary>
+        {body}
+      </details>
+    );
+  }
+  return (
+    <div>
+      {summaryParts.length > 0 && (
+        <p>
+          <strong>{title}</strong> · {summaryParts.join(" · ")}
+        </p>
+      )}
+      {body}
+    </div>
   );
 }
 
@@ -1213,42 +1626,45 @@ function EvidenceBreakdownSection({
   incomplete: boolean;
   flagged: ReadonlySet<string>;
 }>) {
-  const byName = Object.entries(counts.name ?? {}).sort((a, b) => b[1] - a[1]);
-  const byClient = Object.entries(counts.client ?? {}).sort((a, b) => b[1] - a[1]);
-  if (byName.length === 0 && byClient.length === 0 && !incomplete) return null;
+  const byName = Object.entries(counts.name ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const byClient = Object.entries(counts.client ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const nameOther = sumOverflowBucket(counts.name_other);
+  const clientOther = sumOverflowBucket(counts.client_other);
+  const hasOverflow = incomplete || nameOther > 0 || clientOther > 0;
+  if (byName.length === 0 && byClient.length === 0 && !hasOverflow) return null;
 
   return (
     <Section title="Evidence breakdown">
-      {incomplete && (
-        <Note severity="warning" title="Breakdown incomplete">
-          <p>More than 1,000 distinct clients or names matched this alert; counts beyond the cap are grouped.</p>
+      {hasOverflow && (
+        <Note severity="warning" title="Breakdown grouped past Core limit">
+          <p>
+            Additional matching occurrences were grouped under Other after Core reached its per-alert distinct-entry or
+            evidence byte budget. Grouped counts represent occurrences, not distinct names or clients.
+          </p>
         </Note>
       )}
-      {byName.length > 0 && (
-        <FactList
-          rows={byName.slice(0, 10).map(([name, n]) => ({
-            label: displayText(name, flagged),
-            value: fmt(n),
-          }))}
-        />
-      )}
-      {byClient.length > 0 && (
-        <details>
-          <summary>By client ({fmt(byClient.length)})</summary>
-          <FactList
-            rows={byClient.slice(0, 10).map(([clientKey, n]) => ({
-              label: escapeControl(clientKey),
-              value: fmt(n),
-            }))}
-          />
-        </details>
-      )}
+      <BreakdownGroup
+        title="By name"
+        entries={byName}
+        overflowOccurrences={nameOther}
+        overflowLabel="Other names (grouped occurrences)"
+        formatKey={(name) => displayText(name, flagged)}
+      />
+      <BreakdownGroup
+        title="By client"
+        entries={byClient}
+        overflowOccurrences={clientOther}
+        overflowLabel="Other clients (grouped occurrences)"
+        formatKey={(clientKey) => escapeControl(clientKey)}
+        defaultCollapsed
+      />
     </Section>
   );
 }
 
 function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups: boolean): LiveCheckCatalog {
   const edgesQuery = useEdges();
+  const knownDevicesQuery = useKnownDevices();
   const profilesQuery = useEntities("profiles");
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
@@ -1258,29 +1674,52 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
     : undefined;
   const needsZones = Boolean(activeProfile?.forward_zones?.length);
   const needsProviders = Boolean(activeProfile?.lookup_providers?.length || hasCopyLookups);
+  const hasProfile = Boolean(activeProfile);
 
   const zonesQuery = useEntities("forward-zones", { enabled: needsZones });
   const groupsQuery = useEntities("upstream-groups", { enabled: needsZones });
   const providersQuery = useEntities("lookup-providers", { enabled: needsProviders });
+  const bundleStatusesQuery = useBundleStatuses({ enabled: hasProfile });
+  const feedStatusesQuery = useFeedStatuses(undefined, { enabled: hasProfile });
 
   const refetchProfiles = profilesQuery.refetch;
+  const refetchBundles = bundlesQuery.refetch;
+  const refetchFeeds = feedsQuery.refetch;
   const refetchZones = zonesQuery.refetch;
   const refetchGroups = groupsQuery.refetch;
   const refetchProviders = providersQuery.refetch;
+  const refetchBundleStatuses = bundleStatusesQuery.refetch;
+  const refetchFeedStatuses = feedStatusesQuery.refetch;
 
   return useMemo(
     () => ({
       edges: edgesQuery.data ?? [],
+      knownDevices: knownDevicesQuery.data,
       profiles: profilesQuery.data ?? [],
       profilesPending: profilesQuery.isPending,
       profilesError: profilesQuery.error,
       retryProfiles: () => void refetchProfiles(),
       bundles: bundlesQuery.data ?? [],
+      bundlesLoaded: bundlesQuery.data !== undefined,
+      bundlesFetching: bundlesQuery.isFetching,
+      bundlesError: bundlesQuery.error,
       feeds: feedsQuery.data ?? [],
+      feedsLoaded: feedsQuery.data !== undefined,
+      feedsFetching: feedsQuery.isFetching,
+      feedsError: feedsQuery.error,
+      bundleStatuses: bundleStatusesQuery.data ?? [],
+      bundleStatusesLoaded: hasProfile && bundleStatusesQuery.data !== undefined,
+      bundleStatusesFetching: hasProfile && bundleStatusesQuery.isFetching,
+      bundleStatusesError: hasProfile ? bundleStatusesQuery.error : null,
+      feedStatuses: feedStatusesQuery.data ?? [],
+      feedStatusesLoaded: hasProfile && feedStatusesQuery.data !== undefined,
+      feedStatusesFetching: hasProfile && feedStatusesQuery.isFetching,
+      feedStatusesError: hasProfile ? feedStatusesQuery.error : null,
       zones: zonesQuery.data ?? [],
       zonesPending: needsZones && zonesQuery.isPending,
       zonesError: needsZones ? zonesQuery.error : null,
       groups: groupsQuery.data ?? [],
+      groupsError: needsZones ? groupsQuery.error : null,
       providers: providersQuery.data ?? [],
       providersPending: needsProviders && providersQuery.isPending,
       providersError: needsProviders ? providersQuery.error : null,
@@ -1289,15 +1728,38 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
         if (groupsQuery.error) void refetchGroups();
         if (providersQuery.error) void refetchProviders();
       },
+      retryMetadata: () => {
+        if (bundlesQuery.error) void refetchBundles();
+        if (feedsQuery.error) void refetchFeeds();
+        if (needsZones && groupsQuery.error) void refetchGroups();
+        if (hasProfile && bundleStatusesQuery.error) void refetchBundleStatuses();
+        if (hasProfile && feedStatusesQuery.error) void refetchFeedStatuses();
+      },
     }),
     [
       edgesQuery.data,
+      knownDevicesQuery.data,
       profilesQuery.data,
       profilesQuery.isPending,
       profilesQuery.error,
       refetchProfiles,
       bundlesQuery.data,
+      bundlesQuery.isFetching,
+      bundlesQuery.error,
+      refetchBundles,
       feedsQuery.data,
+      feedsQuery.isFetching,
+      feedsQuery.error,
+      refetchFeeds,
+      bundleStatusesQuery.data,
+      bundleStatusesQuery.isFetching,
+      bundleStatusesQuery.error,
+      refetchBundleStatuses,
+      feedStatusesQuery.data,
+      feedStatusesQuery.isFetching,
+      feedStatusesQuery.error,
+      refetchFeedStatuses,
+      hasProfile,
       zonesQuery.data,
       zonesQuery.isPending,
       zonesQuery.error,
@@ -1315,26 +1777,349 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
   );
 }
 
+function dedupeEvidenceAnswers(pages: readonly EvidenceView[]): EvidenceAnswer[] {
+  const seen = new Set<string>();
+  const out: EvidenceAnswer[] = [];
+  for (const p of pages) {
+    for (const a of p.answers) {
+      const key = `${a.source}:${a.answer_id}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(a);
+      }
+    }
+  }
+  return out;
+}
+
+function describeExportError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 503 || error.code === "busy") {
+      return `Too many evidence exports are running on Core (${errorMessage(error)}). Wait a moment and try again.`;
+    }
+    if (error.code === "interrupted") {
+      return "The evidence export stream was interrupted before finishing. No partial file was saved; try again.";
+    }
+    if (error.status === 0 && error.code === "network") {
+      return "Could not reach picket-core. No partial file was saved; try again.";
+    }
+  }
+  return errorMessage(error);
+}
+
+function useAlertEvidenceExport(alertId: number) {
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{ received: number; total: number | null } | null>(null);
+  const [exportStatus, setExportStatus] = useState("");
+  const [exportError, setExportError] = useState("");
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+    };
+  }, []);
+
+  async function startExport() {
+    if (exportAbortRef.current) return;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExportError("");
+    setExportStatus("");
+    setExportProgress({ received: 0, total: null });
+    setExporting(true);
+    const isCurrent = () => exportAbortRef.current === controller;
+    try {
+      // Always export the server's atomic point-in-time snapshot; never synthesize partial loaded pages.
+      await download(`/alerts/${alertId}/evidence/export`, undefined, `picket-alert-${alertId}-evidence.json`, {
+        signal: controller.signal,
+        onProgress: (received, total) => {
+          if (isCurrent()) setExportProgress({ received, total });
+        },
+      });
+      if (isCurrent() && !controller.signal.aborted) {
+        setExportStatus("Evidence snapshot downloaded.");
+      }
+    } catch (e) {
+      if (!isCurrent()) return;
+      if (isDownloadCancelled(e, controller.signal)) {
+        setExportStatus("Evidence export cancelled. No partial file was saved.");
+      } else {
+        setExportError(describeExportError(e));
+      }
+    } finally {
+      if (isCurrent()) {
+        exportAbortRef.current = null;
+        setExporting(false);
+        setExportProgress(null);
+      }
+    }
+  }
+
+  function cancelExport() {
+    exportAbortRef.current?.abort();
+  }
+
+  return { exporting, exportProgress, exportStatus, exportError, startExport, cancelExport };
+}
+
+function useAlertEvidenceLiveEvents(
+  alertId: number,
+  activeRecordId: string | null,
+  onDeleted: () => void,
+) {
+  const qc = useQueryClient();
+  useUiEvent((ev) => {
+    if (ev.type === "resync") {
+      invalidateFresh(qc, { queryKey: qk.alertEvidence(alertId), exact: true });
+      if (activeRecordId) {
+        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alertId, activeRecordId), exact: true });
+      }
+      return;
+    }
+    if (ev.type !== "alert") return;
+    const { alerts, truncated } = alertsOf(ev.data);
+    const mine = alerts.find((item) => item.id === alertId);
+    if (mine?.deleted) {
+      onDeleted();
+      invalidateFresh(qc, { queryKey: qk.alert(alertId), exact: true });
+      return;
+    }
+    if (truncated || mine) {
+      refreshPagedLists(qc, { queryKey: qk.alertEvidence(alertId), exact: true });
+      if (activeRecordId) {
+        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alertId, activeRecordId), exact: true });
+      }
+    }
+  });
+}
+
+function EvidenceRefreshError({
+  error,
+  isFetching,
+  isFetchNextPageError,
+  onFetchNextPage,
+  onRefetch,
+}: Readonly<{
+  error: unknown;
+  isFetching: boolean;
+  isFetchNextPageError: boolean;
+  onFetchNextPage: () => void;
+  onRefetch: () => void;
+}>) {
+  return (
+    <div role="alert">
+      <Note
+        severity="warning"
+        title="Could not refresh or load more evidence"
+        action={
+          <button
+            type="button"
+            className="text-link"
+            disabled={isFetching}
+            onClick={() => {
+              if (isFetchNextPageError) {
+                onFetchNextPage();
+              } else {
+                onRefetch();
+              }
+            }}
+          >
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(error)}</p>
+      </Note>
+    </div>
+  );
+}
+
+function EvidenceSummarySection({
+  count,
+  retainedTotal,
+  loadedCount,
+  answersCount,
+  hasAnyEvidence,
+  keepsEvidence,
+  showNoCopyCheckNotice,
+}: Readonly<{
+  count: number;
+  retainedTotal: number;
+  loadedCount: number;
+  answersCount: number;
+  hasAnyEvidence: boolean;
+  keepsEvidence: boolean | undefined;
+  showNoCopyCheckNotice: boolean;
+}>) {
+  return (
+    <Section title="Evidence summary">
+      <FactList
+        rows={[
+          { label: "Total occurrences", value: fmt(count) },
+          { label: "Retained copies", value: fmt(retainedTotal) },
+          { label: "Loaded copies", value: `${fmt(loadedCount)} of ${fmt(retainedTotal)}` },
+          ...(answersCount > 0 ? [{ label: "Preserved upstream answers", value: fmt(answersCount) }] : []),
+        ]}
+      />
+      {count > retainedTotal && (
+        <p>
+          Total occurrences ({fmt(count)}) is tracked separately from retained evidence copies ({fmt(retainedTotal)}).
+        </p>
+      )}
+      {!hasAnyEvidence && (
+        <p>
+          {keepsEvidence === false
+            ? "This alert kind does not retain query evidence copies."
+            : "No evidence copies are retained for this alert."}
+        </p>
+      )}
+      {showNoCopyCheckNotice && (
+        <Note title="Current feed check unavailable">
+          <p>No retained query copy is available to check against current feeds for this alert.</p>
+        </Note>
+      )}
+    </Section>
+  );
+}
+
+function EvidenceExportControls({
+  exporting,
+  exportProgress,
+  exportStatus,
+  exportError,
+  onStartExport,
+  onCancelExport,
+}: Readonly<{
+  exporting: boolean;
+  exportProgress: { received: number; total: number | null } | null;
+  exportStatus: string;
+  exportError: string;
+  onStartExport: () => void;
+  onCancelExport: () => void;
+}>) {
+  return (
+    <>
+      {exportError && (
+        <div role="alert">
+          <Note severity="warning" title="Could not export evidence snapshot">
+            <p>{exportError}</p>
+          </Note>
+        </div>
+      )}
+      {exportStatus && !exportError && <output>{exportStatus}</output>}
+      {exporting && exportProgress && (
+        <output>
+          Downloading snapshot ({formatBytes(exportProgress.received)}
+          {exportProgress.total != null ? ` of ${formatBytes(exportProgress.total)}` : ""})…
+        </output>
+      )}
+      <QuickActions>
+        <ActionHint hint="Download a consistent Core snapshot of all retained evidence pages and preserved DNS wire bytes as JSON.">
+          <button type="button" className="action secondary" disabled={exporting} onClick={onStartExport}>
+            <Download /> {exporting ? "Exporting…" : "Export evidence"}
+          </button>
+        </ActionHint>
+        {exporting && (
+          <button type="button" className="action secondary" onClick={onCancelExport}>
+            Cancel export
+          </button>
+        )}
+      </QuickActions>
+    </>
+  );
+}
+
+function RetainedCopiesListSection({
+  items,
+  retainedTotal,
+  activeRecordId,
+  flagged,
+  selectCopy,
+  hasNextPage,
+  isFetching,
+  onLoadMore,
+}: Readonly<{
+  items: readonly EvidenceRecord[];
+  retainedTotal: number;
+  activeRecordId: string | null;
+  flagged: ReadonlySet<string>;
+  selectCopy: SelectCopy;
+  hasNextPage: boolean;
+  isFetching: boolean;
+  onLoadMore: () => void;
+}>) {
+  if (items.length === 0) return null;
+  return (
+    <Section title={`Retained copies (loaded ${fmt(items.length)} of ${fmt(retainedTotal)})`}>
+      <div className="check-history">
+        <ol>
+          {items.map((item) => {
+            const isSelected = item.id === activeRecordId;
+            return (
+              <li key={item.id} className="row">
+                <div>
+                  <a
+                    className="text-link"
+                    aria-current={isSelected ? "true" : undefined}
+                    {...selectCopy.link(item.id)}
+                  >
+                    <FileText size={14} /> {displayText(item.qname, flagged)}
+                  </a>{" "}
+                  <State tone={decisionTone(item.decision)}>
+                    {names[item.decision] ?? escapeControl(item.decision)}
+                  </State>
+                  <small>
+                    {" "}
+                    · {escapeControl(item.qtype)} · {escapeControl(item.device || item.source_addr)}
+                    {item.profile ? ` · ${escapeControl(item.profile)}` : ""}
+                    {item.response ? " · DNS wire preserved" : ""}
+                  </small>
+                </div>
+                <span>{relativeTime(item.ts)}</span>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+      {hasNextPage && (
+        <div className="live-banner-actions">
+          <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
+            {isFetching ? "Loading…" : "Load more copies"}
+          </button>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 export function LiveAlertEvidence({
   alert,
   keepsEvidence,
   flagged,
   selectedRecordId,
-  onSelectRecord,
+  selectCopy,
   go,
 }: Readonly<{
   alert: Alert;
   keepsEvidence: boolean | undefined;
   flagged: ReadonlySet<string>;
   selectedRecordId: string | null;
-  onSelectRecord: (recordId: string | null) => void;
+  selectCopy: SelectCopy;
   go: Go;
 }>) {
-  const qc = useQueryClient();
   const [deleted, setDeleted] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [exportError, setExportError] = useState("");
   const [dismissedDefault, setDismissedDefault] = useState(false);
+  const [defaultRecordId, setDefaultRecordId] = useState<string | null>(null);
+  const {
+    exporting,
+    exportProgress,
+    exportStatus,
+    exportError,
+    startExport: handleExportSnapshot,
+    cancelExport: handleCancelExport,
+  } = useAlertEvidenceExport(alert.id);
 
   const fetchPage = useCallback(
     (cursor: string | undefined, signal: AbortSignal) =>
@@ -1347,31 +2132,19 @@ export function LiveAlertEvidence({
     [alert.id],
   );
 
-  // Use usePagedList so concurrent inserts only fetch the newest page and join via withNewest,
-  // avoiding N-page refetch storms while preserving older loaded pages.
+  // Use usePagedList with evidence-specific answer joining and middle-eviction reconciliation.
   const evidenceQuery = usePagedList<EvidenceView>({
     queryKey: qk.alertEvidence(alert.id),
     fetchPage,
     rowKey: (row) => row.id,
+    joinPage: joinEvidencePage,
+    needsFullReconcile: evidenceNeedsFullReconcile,
   });
 
   const pages = useMemo(() => evidenceQuery.data?.pages ?? [], [evidenceQuery.data?.pages]);
   const firstPage = pages[0];
   const items: EvidenceRecord[] = useMemo(() => pages.flatMap((p) => p.items), [pages]);
-  const answers: EvidenceAnswer[] = useMemo(() => {
-    const seen = new Set<string>();
-    const out: EvidenceAnswer[] = [];
-    for (const p of pages) {
-      for (const a of p.answers) {
-        const key = `${a.source}:${a.answer_id}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          out.push(a);
-        }
-      }
-    }
-    return out;
-  }, [pages]);
+  const answers: EvidenceAnswer[] = useMemo(() => dedupeEvidenceAnswers(pages), [pages]);
   const retainedTotal = firstPage?.total ?? 0;
   const examples = firstPage?.examples ?? [];
   const rule = firstPage?.rule ?? null;
@@ -1380,7 +2153,12 @@ export function LiveAlertEvidence({
     return answers.filter((a) => a.source !== "log" || !refIds.has(a.answer_id));
   }, [items, answers]);
 
-  const activeRecordId = selectedRecordId ?? (!dismissedDefault ? (items[0]?.id ?? null) : null);
+  if (!dismissedDefault && selectedRecordId === null && defaultRecordId === null && items[0]?.id) {
+    setDefaultRecordId(items[0].id);
+  }
+
+  const fallbackRecordId = dismissedDefault ? null : (defaultRecordId ?? items[0]?.id ?? null);
+  const activeRecordId = selectedRecordId ?? fallbackRecordId;
   const activeCopyIndex = activeRecordId ? items.findIndex((it) => it.id === activeRecordId) : -1;
   const activeLoadedItem = activeCopyIndex >= 0 ? items[activeCopyIndex] : undefined;
   const loadedCopy: EvidenceCopy | undefined = useMemo(() => {
@@ -1391,57 +2169,22 @@ export function LiveAlertEvidence({
     return { item: activeLoadedItem, answers: refAnswers };
   }, [activeLoadedItem, answers]);
 
-  useUiEvent((ev) => {
-    if (ev.type === "resync") {
-      invalidateFresh(qc, { queryKey: qk.alertEvidence(alert.id), exact: true });
-      if (activeRecordId) {
-        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alert.id, activeRecordId), exact: true });
-      }
-      return;
-    }
-    if (ev.type !== "alert") return;
-    const { alerts, truncated } = alertsOf(ev.data);
-    const mine = alerts.find((item) => item.id === alert.id);
-    if (mine?.deleted) {
-      setDeleted(true);
-      invalidateFresh(qc, { queryKey: qk.alert(alert.id), exact: true });
-      return;
-    }
-    if (truncated || mine) {
-      refreshPagedLists(qc, { queryKey: qk.alertEvidence(alert.id), exact: true });
-      if (activeRecordId) {
-        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alert.id, activeRecordId), exact: true });
-      }
-    }
-  });
+  useAlertEvidenceLiveEvents(alert.id, activeRecordId, () => setDeleted(true));
 
-  function selectCopy(recordId: string) {
-    setDismissedDefault(false);
-    onSelectRecord(recordId);
+  function chooseCopy(recordId: string) {
+    selectCopy(recordId);
   }
 
   function closeCopy() {
     setDismissedDefault(true);
-    onSelectRecord(null);
+    setDefaultRecordId(null);
+    if (selectedRecordId !== null) selectCopy(null);
   }
 
   function selectAdjacent(delta: -1 | 1) {
     if (activeCopyIndex < 0) return;
     const next = items[activeCopyIndex + delta];
-    if (next) selectCopy(next.id);
-  }
-
-  async function handleExportSnapshot() {
-    setExportError("");
-    setExporting(true);
-    try {
-      // Always export the server's atomic point-in-time snapshot; never synthesize partial loaded pages.
-      await download(`/alerts/${alert.id}/evidence/export`, undefined, `picket-alert-${alert.id}-evidence.json`);
-    } catch (e) {
-      setExportError(errorMessage(e));
-    } finally {
-      setExporting(false);
-    }
+    if (next) chooseCopy(next.id);
   }
 
   if (deleted) {
@@ -1476,81 +2219,33 @@ export function LiveAlertEvidence({
   return (
     <>
       {evidenceQuery.error && firstPage && (
-        <div role="alert">
-          <Note
-            severity="warning"
-            title="Could not refresh or load more evidence"
-            action={
-              <button
-                type="button"
-                className="text-link"
-                disabled={evidenceQuery.isFetching}
-                onClick={() => {
-                  if (evidenceQuery.isFetchNextPageError) {
-                    void evidenceQuery.fetchNextPage();
-                  } else {
-                    void evidenceQuery.refetch();
-                  }
-                }}
-              >
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(evidenceQuery.error)}</p>
-          </Note>
-        </div>
-      )}
-
-      <Section title="Evidence summary">
-        <FactList
-          rows={[
-            { label: "Total occurrences", value: fmt(alert.count) },
-            { label: "Retained copies", value: fmt(retainedTotal) },
-            { label: "Loaded copies", value: `${fmt(items.length)} of ${fmt(retainedTotal)}` },
-            ...(answers.length > 0 ? [{ label: "Preserved upstream answers", value: fmt(answers.length) }] : []),
-          ]}
+        <EvidenceRefreshError
+          error={evidenceQuery.error}
+          isFetching={evidenceQuery.isFetching}
+          isFetchNextPageError={evidenceQuery.isFetchNextPageError}
+          onFetchNextPage={() => void evidenceQuery.fetchNextPage()}
+          onRefetch={() => void evidenceQuery.refetch()}
         />
-        {alert.count > retainedTotal && (
-          <p>
-            Total occurrences ({fmt(alert.count)}) is tracked separately from retained evidence copies (
-            {fmt(retainedTotal)}).
-          </p>
-        )}
-        {!hasAnyEvidence && (
-          <p>
-            {keepsEvidence === false
-              ? "This alert kind does not retain query evidence copies."
-              : "No evidence copies are retained for this alert."}
-          </p>
-        )}
-        {showNoCopyCheckNotice && (
-          <Note title="Current feed check unavailable">
-            <p>No retained query copy is available to check against current feeds for this alert.</p>
-          </Note>
-        )}
-      </Section>
-
-      {exportError && (
-        <div role="alert">
-          <Note severity="warning" title="Could not export evidence snapshot">
-            <p>{exportError}</p>
-          </Note>
-        </div>
       )}
 
-      <QuickActions>
-        <ActionHint hint="Download a consistent Core snapshot of all retained evidence pages and preserved DNS wire bytes as JSON.">
-          <button
-            type="button"
-            className="action secondary"
-            disabled={exporting}
-            onClick={() => void handleExportSnapshot()}
-          >
-            <Download /> {exporting ? "Exporting…" : "Export evidence"}
-          </button>
-        </ActionHint>
-      </QuickActions>
+      <EvidenceSummarySection
+        count={alert.count}
+        retainedTotal={retainedTotal}
+        loadedCount={items.length}
+        answersCount={answers.length}
+        hasAnyEvidence={hasAnyEvidence}
+        keepsEvidence={keepsEvidence}
+        showNoCopyCheckNotice={showNoCopyCheckNotice}
+      />
+
+      <EvidenceExportControls
+        exporting={exporting}
+        exportProgress={exportProgress}
+        exportStatus={exportStatus}
+        exportError={exportError}
+        onStartExport={() => void handleExportSnapshot()}
+        onCancelExport={handleCancelExport}
+      />
 
       {activeRecordId && (
         <SelectedEvidenceCopy
@@ -1566,53 +2261,16 @@ export function LiveAlertEvidence({
         />
       )}
 
-      {items.length > 0 && (
-        <Section title={`Retained copies (loaded ${fmt(items.length)} of ${fmt(retainedTotal)})`}>
-          <div className="check-history">
-            <ol>
-              {items.map((item) => {
-                const isSelected = item.id === activeRecordId;
-                return (
-                  <li key={item.id} className="row">
-                    <div>
-                      <button
-                        type="button"
-                        className="text-link"
-                        aria-current={isSelected ? "true" : undefined}
-                        onClick={() => selectCopy(item.id)}
-                      >
-                        <FileText size={14} /> {displayText(item.qname, flagged)}
-                      </button>{" "}
-                      <State tone={decisionTone(item.decision)}>
-                        {names[item.decision] ?? escapeControl(item.decision)}
-                      </State>
-                      <small>
-                        {" "}
-                        · {escapeControl(item.qtype)} · {escapeControl(item.device || item.source_addr)}
-                        {item.profile ? ` · ${escapeControl(item.profile)}` : ""}
-                        {item.response ? " · DNS wire preserved" : ""}
-                      </small>
-                    </div>
-                    <span>{relativeTime(item.ts)}</span>
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-          {evidenceQuery.hasNextPage && (
-            <div className="live-banner-actions">
-              <button
-                type="button"
-                className="action secondary"
-                disabled={evidenceQuery.isFetching}
-                onClick={() => void evidenceQuery.fetchNextPage()}
-              >
-                {evidenceQuery.isFetching ? "Loading…" : "Load more copies"}
-              </button>
-            </div>
-          )}
-        </Section>
-      )}
+      <RetainedCopiesListSection
+        items={items}
+        retainedTotal={retainedTotal}
+        activeRecordId={activeRecordId}
+        flagged={flagged}
+        selectCopy={selectCopy}
+        hasNextPage={evidenceQuery.hasNextPage}
+        isFetching={evidenceQuery.isFetching}
+        onLoadMore={() => void evidenceQuery.fetchNextPage()}
+      />
 
       {unreferencedAnswers.length > 0 && (
         <Section title={`Validation and cross-check answers (${fmt(unreferencedAnswers.length)})`}>
@@ -1621,13 +2279,13 @@ export function LiveAlertEvidence({
               <small>
                 {escapeControl(ans.source)} · {escapeControl(ans.answer_id)} ({fmt(decodedBytesSize(ans.wire))} bytes)
               </small>
-              <DecodedDnsBlock decoded={ans.decoded} records={ans.records} flagged={flagged} />
+              <DecodedDnsMessage message={ans.decoded} records={ans.records} flagged={flagged} />
             </div>
           ))}
         </Section>
       )}
 
-      <WireExamplesSection examples={examples} />
+      <WireExamplesSection examples={examples} flagged={flagged} />
 
       {firstPage && (
         <EvidenceBreakdownSection

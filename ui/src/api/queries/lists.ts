@@ -28,9 +28,10 @@ import type {
 import { entityWrite, invalidateConfig, invalidateProviders, refreshConfig } from "./entities";
 import { qk } from "./keys";
 
-export function useFeedStatuses(refetchInterval?: number) {
+export function useFeedStatuses(refetchInterval?: number, opts: { enabled?: boolean } = {}) {
   return useQuery({
     refetchInterval,
+    enabled: opts.enabled ?? true,
     queryKey: qk.feedStatus,
     queryFn: ({ signal }) =>
       fetchAllPages<FeedStatus>((cursor) =>
@@ -234,8 +235,9 @@ export function useDownloadModules(opts: { enabled?: boolean } = {}) {
   });
 }
 
-export function useBundleStatuses() {
+export function useBundleStatuses(opts: { enabled?: boolean } = {}) {
   return useQuery({
+    enabled: opts.enabled ?? true,
     queryKey: qk.bundleStatus,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/bundle-status", { signal })),
   });
