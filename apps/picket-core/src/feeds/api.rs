@@ -2938,12 +2938,85 @@ struct ProspectiveApplyInput<'a> {
     lists: bool,
 }
 
+fn apply_prospective_inclusion_pattern(
+    p_next: &mut crate::config::model::FeedProviderDef,
+    pat: &str,
+    issues: &mut Vec<crate::config::validate::Issue>,
+) {
+    use crate::config::model::FileSelect;
+    let pat = pat.trim();
+    let glob_indices: Vec<usize> = p_next
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| crate::modules::download::glob::is_glob(&f.pattern))
+        .map(|(i, _)| i)
+        .collect();
+    if glob_indices.len() > 1 {
+        issues.push(provider_apply_issue(
+            &p_next.id,
+            "inclusion_pattern",
+            "multiple_globs",
+            "provider has multiple inclusion patterns; edit files directly so unrelated patterns and templates are not lost"
+                .into(),
+        ));
+    } else if let Some(&idx) = glob_indices.first() {
+        if pat.is_empty() {
+            p_next.files.remove(idx);
+        } else {
+            p_next.files[idx].pattern = pat.to_string();
+        }
+    } else if !pat.is_empty() {
+        p_next.files.push(FileSelect::new(pat.to_string(), None));
+    }
+}
+
+fn apply_prospective_add(
+    model_after_remove: &crate::config::Model,
+    p_next: &mut crate::config::model::FeedProviderDef,
+    md: Option<&dyn crate::modules::download::DownloadModule>,
+    item: &ResolvedApplyAdd,
+) {
+    let Some(existing_fmt) = item.existing_feed else {
+        select_file(
+            model_after_remove,
+            p_next,
+            &item.file,
+            Some(item.template.clone()),
+        );
+        return;
+    };
+    let changes_format = item.explicit_format.is_some_and(|f| f != existing_fmt);
+    let has_custom_fields = item
+        .explicit_feed
+        .as_ref()
+        .is_some_and(|obj| obj.iter().any(|(k, _)| k != "format"));
+    let glob_escaped = crate::modules::download::glob::escape(&item.file);
+    p_next.exclude.retain(|x| x != &item.file && *x != glob_escaped);
+    if !changes_format && !has_custom_fields {
+        return;
+    }
+    let mut merged = md
+        .and_then(|m| super::select::selects(p_next, m, &item.file).flatten())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(extra) = &item.explicit_feed {
+        merged.extend(extra.clone());
+    }
+    merged.insert("format".into(), Value::String(item.format.as_str().into()));
+    select_file(
+        model_after_remove,
+        p_next,
+        &item.file,
+        Some(Value::Object(merged)),
+    );
+}
+
 fn build_prospective_apply(
     input: &ProspectiveApplyInput<'_>,
     p_before: crate::config::model::FeedProviderDef,
     issues: &mut Vec<crate::config::validate::Issue>,
 ) -> (ProspectiveApply, crate::config::Model) {
-    use crate::config::model::FileSelect;
     let mut model_after_remove = input.before.clone();
     let mut p_next = p_before;
     for fid in input.remove_ids {
@@ -2984,66 +3057,10 @@ fn build_prospective_apply(
         }
     }
     if let Some(pat) = &input.body.inclusion_pattern {
-        let pat = pat.trim();
-        let glob_indices: Vec<usize> = p_next
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| crate::modules::download::glob::is_glob(&f.pattern))
-            .map(|(i, _)| i)
-            .collect();
-        if glob_indices.len() > 1 {
-            issues.push(provider_apply_issue(
-                &p_next.id,
-                "inclusion_pattern",
-                "multiple_globs",
-                "provider has multiple inclusion patterns; edit files directly so unrelated patterns and templates are not lost"
-                    .into(),
-            ));
-        } else if let Some(&idx) = glob_indices.first() {
-            if pat.is_empty() {
-                p_next.files.remove(idx);
-            } else {
-                p_next.files[idx].pattern = pat.to_string();
-            }
-        } else if !pat.is_empty() {
-            p_next.files.push(FileSelect::new(pat.to_string(), None));
-        }
+        apply_prospective_inclusion_pattern(&mut p_next, pat, issues);
     }
     for item in input.resolved_adds {
-        if let Some(existing_fmt) = item.existing_feed {
-            let changes_format = item.explicit_format.is_some_and(|f| f != existing_fmt);
-            let has_custom_fields = item
-                .explicit_feed
-                .as_ref()
-                .is_some_and(|obj| obj.iter().any(|(k, _)| k != "format"));
-            let glob_escaped = crate::modules::download::glob::escape(&item.file);
-            p_next.exclude.retain(|x| x != &item.file && *x != glob_escaped);
-            if changes_format || has_custom_fields {
-                let mut merged = input
-                    .md
-                    .and_then(|m| super::select::selects(&p_next, m, &item.file).flatten())
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
-                if let Some(extra) = &item.explicit_feed {
-                    merged.extend(extra.clone());
-                }
-                merged.insert("format".into(), Value::String(item.format.as_str().into()));
-                select_file(
-                    &model_after_remove,
-                    &mut p_next,
-                    &item.file,
-                    Some(Value::Object(merged)),
-                );
-            }
-        } else {
-            select_file(
-                &model_after_remove,
-                &mut p_next,
-                &item.file,
-                Some(item.template.clone()),
-            );
-        }
+        apply_prospective_add(&model_after_remove, &mut p_next, input.md, item);
     }
     let pid = p_next.id.as_str();
     let remaining_provider_files = model_after_remove

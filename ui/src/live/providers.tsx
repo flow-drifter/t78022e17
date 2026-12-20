@@ -1029,23 +1029,35 @@ function fileFormatBadge(file: ProviderFile): string {
   return "Not probed";
 }
 
+function describeFeedTemplateObject(obj: Record<string, unknown>): string[] {
+  const parts: string[] = [];
+  if (typeof obj.format === "string") parts.push(`format: ${feedFormatLabel(obj.format)}`);
+  for (const [key, label] of [
+    ["name", "name"],
+    ["category", "category"],
+  ] as const) {
+    const val = obj[key];
+    if (typeof val === "string" && val.trim()) parts.push(`${label}: ${escapeControl(val)}`);
+  }
+  for (const [key, label] of [
+    ["modes", "custom modes"],
+    ["update_gates", "custom update gates"],
+    ["rule_policy", "custom rule policy"],
+  ] as const) {
+    if (obj[key] && typeof obj[key] === "object") parts.push(label);
+  }
+  if (parts.length === 0 && Object.keys(obj).length > 0) parts.push("custom feed settings");
+  return parts;
+}
+
 function describeFileTemplate(
   entry: NonNullable<FeedProviderDef["files"]>[number],
 ): string | null {
-  const parts: string[] = [];
   const raw = entry.feed;
-  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
-    if (typeof obj.format === "string") parts.push(`format: ${feedFormatLabel(obj.format)}`);
-    if (typeof obj.name === "string" && obj.name.trim()) parts.push(`name: ${escapeControl(obj.name)}`);
-    if (typeof obj.category === "string" && obj.category.trim()) {
-      parts.push(`category: ${escapeControl(obj.category)}`);
-    }
-    if (obj.modes && typeof obj.modes === "object") parts.push("custom modes");
-    if (obj.update_gates && typeof obj.update_gates === "object") parts.push("custom update gates");
-    if (obj.rule_policy && typeof obj.rule_policy === "object") parts.push("custom rule policy");
-    if (parts.length === 0 && Object.keys(obj).length > 0) parts.push("custom feed settings");
-  }
+  const parts =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? describeFeedTemplateObject(raw as Record<string, unknown>)
+      : [];
   if (typeof entry.default_category === "string" && entry.default_category.trim()) {
     parts.push(`default category: ${escapeControl(entry.default_category)}`);
   }
@@ -1080,6 +1092,63 @@ function batchActionUnavailableReason(
     return "Select only active feeds to remove them, or choose another action.";
   }
   return null;
+}
+
+function batchSubmitLabel(busy: boolean, action: FileBatchAction, removableCount: number): string {
+  if (busy) return "Applying…";
+  if (action === "remove") {
+    const noun = removableCount === 1 ? "feed" : "feeds";
+    return `Remove ${fmt(removableCount)} ${noun}`;
+  }
+  return "Apply selection";
+}
+
+function RemoveActiveFeedsConfirm({
+  removable,
+  feeds,
+  affectedBundles,
+  confirmed,
+  onConfirmedChange,
+}: Readonly<{
+  removable: readonly ProviderFile[];
+  feeds: readonly FeedDef[];
+  affectedBundles: readonly BundleDef[];
+  confirmed: boolean;
+  onConfirmedChange: (next: boolean) => void;
+}>) {
+  const names = removable
+    .map((f) => {
+      const found = feeds.find((item) => item.id === f.feed);
+      return escapeControl(found?.name || f.feed || f.file);
+    })
+    .join(", ");
+  const bundleSuffix =
+    affectedBundles.length > 0
+      ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.`
+      : "";
+  const feedNoun = removable.length === 1 ? "feed" : "feeds";
+  const filePronoun = removable.length === 1 ? "its file" : "their files";
+  const activeNoun = removable.length === 1 ? "active feed" : "active feeds";
+  return (
+    <>
+      <Note severity="warning" title="Confirm active feed removal">
+        <p>
+          Remove {fmt(removable.length)} {feedNoun} ({names}) and exclude {filePronoun} from future discovery.
+          {bundleSuffix}
+        </p>
+      </Note>
+      <label className="field checkbox-row">
+        <input
+          type="checkbox"
+          checked={confirmed}
+          onChange={(e) => onConfirmedChange(e.target.checked)}
+        />
+        <span>
+          Confirm removing {fmt(removable.length)} {activeNoun}
+        </span>
+      </label>
+    </>
+  );
 }
 
 function ProviderFilesBatchPanel({
@@ -1216,33 +1285,13 @@ function ProviderFilesBatchPanel({
         </Note>
       )}
       {action === "remove" && !actionUnavailableReason && (
-        <>
-          <Note severity="warning" title="Confirm active feed removal">
-            <p>
-              Remove {fmt(removable.length)} {removable.length === 1 ? "feed" : "feeds"} (
-              {removable
-                .map((f) => {
-                  const found = feeds.find((item) => item.id === f.feed);
-                  return escapeControl(found?.name || f.feed || f.file);
-                })
-                .join(", ")}
-              ) and exclude {removable.length === 1 ? "its file" : "their files"} from future discovery.
-              {affectedBundles.length > 0
-                ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.`
-                : ""}
-            </p>
-          </Note>
-          <label className="field checkbox-row">
-            <input
-              type="checkbox"
-              checked={removeConfirmed}
-              onChange={(e) => onRemoveConfirmedChange(e.target.checked)}
-            />
-            <span>
-              Confirm removing {fmt(removable.length)} {removable.length === 1 ? "active feed" : "active feeds"}
-            </span>
-          </label>
-        </>
+        <RemoveActiveFeedsConfirm
+          removable={removable}
+          feeds={feeds}
+          affectedBundles={affectedBundles}
+          confirmed={removeConfirmed}
+          onConfirmedChange={onRemoveConfirmedChange}
+        />
       )}
       {error && <Note severity="warning">{error}</Note>}
       <button
@@ -1251,11 +1300,7 @@ function ProviderFilesBatchPanel({
         disabled={writesBlocked || busy || unresolved || removeNeedsConfirm || Boolean(actionUnavailableReason)}
         onClick={onApply}
       >
-        {busy
-          ? "Applying…"
-          : action === "remove"
-            ? `Remove ${fmt(removable.length)} ${removable.length === 1 ? "feed" : "feeds"}`
-            : "Apply selection"}
+        {batchSubmitLabel(busy, action, removable.length)}
       </button>
     </div>
   );
@@ -1421,6 +1466,52 @@ function matchesFileStatusFilter(
   return Boolean(file.no_feed);
 }
 
+function isUnprobedFile(file: ProviderFile): boolean {
+  return !file.detect_outcome || file.detect_outcome === "error";
+}
+
+function selectProbeTargets(
+  chosen: readonly ProviderFile[],
+  unprobedChosen: readonly ProviderFile[],
+  items: readonly ProviderFile[],
+): { rawTargets: string[]; probingUnprobed: boolean } {
+  if (chosen.length === 0) {
+    return {
+      rawTargets: items.filter(isUnprobedFile).map((i) => i.file),
+      probingUnprobed: true,
+    };
+  }
+  if (unprobedChosen.length > 0) {
+    return {
+      rawTargets: unprobedChosen.map((f) => f.file),
+      probingUnprobed: true,
+    };
+  }
+  return {
+    rawTargets: chosen.map((f) => f.file),
+    probingUnprobed: false,
+  };
+}
+
+function formatProbeLimitNotice(
+  probedCount: number,
+  totalCount: number,
+  remaining: number,
+  probingUnprobed: boolean,
+): string {
+  if (remaining <= 0) return "";
+  if (probingUnprobed) {
+    return `Probed ${fmt(probedCount)} of ${fmt(totalCount)} files (maximum ${MAX_PROBE_BATCH} per request). ${fmt(remaining)} remaining — click Probe formats again to continue.`;
+  }
+  return `Probed the first ${fmt(probedCount)} of ${fmt(totalCount)} selected files (maximum ${MAX_PROBE_BATCH} per request). Select up to ${MAX_PROBE_BATCH} files at a time to re-probe the rest.`;
+}
+
+function probeButtonLabel(pending: boolean, poolCount: number): string {
+  if (pending) return "Probing…";
+  if (poolCount > MAX_PROBE_BATCH) return `Probe formats (${MAX_PROBE_BATCH} of ${fmt(poolCount)})`;
+  return "Probe formats";
+}
+
 function ProviderFilesTab({
   provider,
   status,
@@ -1512,16 +1603,9 @@ function ProviderFilesTab({
     [selectedMap, liveByPath],
   );
 
-  const unprobedChosen = useMemo(
-    () => chosen.filter((f) => !f.detect_outcome || f.detect_outcome === "error"),
-    [chosen],
-  );
-  const probePoolCount =
-    chosen.length > 0
-      ? unprobedChosen.length > 0
-        ? unprobedChosen.length
-        : chosen.length
-      : items.filter((i) => !i.detect_outcome || i.detect_outcome === "error").length;
+  const unprobedChosen = useMemo(() => chosen.filter(isUnprobedFile), [chosen]);
+  const { rawTargets: probeRawTargets, probingUnprobed } = selectProbeTargets(chosen, unprobedChosen, items);
+  const probePoolCount = probeRawTargets.length;
 
   function patchFiles(partial: Partial<ProviderFilesState>) {
     onFilesStateChange((prev) => ({ ...prev, ...partial }));
@@ -1544,24 +1628,19 @@ function ProviderFilesTab({
 
   async function handleProbeSelected() {
     if (settingsDirty) return;
-    const probingUnprobed = chosen.length === 0 || unprobedChosen.length > 0;
-    const rawTargets =
-      chosen.length > 0
-        ? (unprobedChosen.length > 0 ? unprobedChosen : chosen).map((f) => f.file)
-        : items.filter((i) => !i.detect_outcome || i.detect_outcome === "error").map((i) => i.file);
-    const targets = rawTargets.slice(0, MAX_PROBE_BATCH);
-    const remaining = rawTargets.length - targets.length;
+    const targets = probeRawTargets.slice(0, MAX_PROBE_BATCH);
+    const remaining = probeRawTargets.length - targets.length;
     if (targets.length === 0) return;
     patchFiles({ batchError: "", probeNotice: "" });
     try {
       const probes = await probeFiles.mutateAsync({ id: provider.id, files: targets });
       const byFile = new Map(probes.map((p) => [p.file, p]));
-      const nextNotice =
-        remaining > 0
-          ? probingUnprobed
-            ? `Probed ${fmt(targets.length)} of ${fmt(rawTargets.length)} files (maximum ${MAX_PROBE_BATCH} per request). ${fmt(remaining)} remaining — click Probe formats again to continue.`
-            : `Probed the first ${fmt(targets.length)} of ${fmt(rawTargets.length)} selected files (maximum ${MAX_PROBE_BATCH} per request). Select up to ${MAX_PROBE_BATCH} files at a time to re-probe the rest.`
-          : "";
+      const nextNotice = formatProbeLimitNotice(
+        targets.length,
+        probeRawTargets.length,
+        remaining,
+        probingUnprobed,
+      );
       const failed = probes.filter((p) => p.outcome === "error");
       let nextError = "";
       if (failed.length > 0) {
@@ -1830,12 +1909,7 @@ function ProviderFilesTab({
           disabled={settingsDirty || probeFiles.isPending || (items.length === 0 && chosen.length === 0)}
           onClick={() => void handleProbeSelected()}
         >
-          <ScanSearch size={15} />{" "}
-          {probeFiles.isPending
-            ? "Probing…"
-            : probePoolCount > MAX_PROBE_BATCH
-              ? `Probe formats (${MAX_PROBE_BATCH} of ${fmt(probePoolCount)})`
-              : "Probe formats"}
+          <ScanSearch size={15} /> {probeButtonLabel(probeFiles.isPending, probePoolCount)}
         </button>
         {chosen.length > 0 && (
           <button
@@ -2054,13 +2128,13 @@ function ProviderSettingsForm({
   settingsState,
   onSettingsStateChange,
   onReload,
-}: {
+}: Readonly<{
   provider: FeedProviderDef & { id: string };
   resolved: ResolvedView;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onReload: () => Promise<unknown>;
-}) {
+}>) {
   const qc = useQueryClient();
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("feed-providers");
@@ -2249,13 +2323,13 @@ function ProviderSettingsTab({
   onSettingsStateChange,
   onClearDrafts,
   go,
-}: {
+}: Readonly<{
   provider: FeedProviderDef & { id: string };
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onClearDrafts: () => void;
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const resolvedQuery = useProviderResolved(provider.id);
   const deleteProvider = useDeleteEntity("feed-providers");

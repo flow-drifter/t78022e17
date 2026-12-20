@@ -49,6 +49,24 @@ function reviewSuccessNotice(
   return `Added ${fmt(count)} ${noun} to ${bundleLabel}`;
 }
 
+function reviewFailureMessage(succeeded: number, failedCount: number): string {
+  if (succeeded > 0) {
+    const noun = succeeded === 1 ? "feed" : "feeds";
+    return `${fmt(succeeded)} ${noun} reviewed; ${fmt(failedCount)} failed and remain selected for retry.`;
+  }
+  const noun = failedCount === 1 ? "feed" : "feeds";
+  return `${fmt(failedCount)} ${noun} failed review and remain selected for retry.`;
+}
+
+function reviewSubmitLabel(pending: boolean, action: DiscoveryReviewChoice, selectedCount: number): string {
+  if (pending) return "Applying review…";
+  if (action === "delete") {
+    const noun = selectedCount === 1 ? "feed" : "feeds";
+    return `Delete ${fmt(selectedCount)} discovered ${noun}`;
+  }
+  return "Apply review";
+}
+
 export function ProviderDiscoveryReviewSection({
   providerId,
   pending,
@@ -86,8 +104,7 @@ export function ProviderDiscoveryReviewSection({
   const compatibleBundles = bundles.filter(
     (b) =>
       !b.trial_profile &&
-      (selectedPending.length === 0 ||
-        selectedPending.every((item) => bundleAcceptsFormat(b.purpose, formatForPending(item)))),
+      selectedPending.every((item) => bundleAcceptsFormat(b.purpose, formatForPending(item))),
   );
   const validBundle =
     state.targetBundle && compatibleBundles.some((b) => b.id === state.targetBundle)
@@ -147,10 +164,7 @@ export function ProviderDiscoveryReviewSection({
           selected: new Set(failed.map((r) => r.feed)),
           deleteConfirmed: false,
           failures: failed,
-          error:
-            succeeded > 0
-              ? `${fmt(succeeded)} ${succeeded === 1 ? "feed" : "feeds"} reviewed; ${fmt(failed.length)} failed and remain selected for retry.`
-              : `${fmt(failed.length)} ${failed.length === 1 ? "feed" : "feeds"} failed review and remain selected for retry.`,
+          error: reviewFailureMessage(succeeded, failed.length),
         }));
       } else {
         onStateChange((prev) => ({
@@ -356,11 +370,7 @@ export function ProviderDiscoveryReviewSection({
               disabled={submitDisabled}
               onClick={() => void handleSubmitReview()}
             >
-              {reviewMutation.isPending
-                ? "Applying review…"
-                : state.action === "delete"
-                  ? `Delete ${fmt(selectedPending.length)} discovered ${selectedPending.length === 1 ? "feed" : "feeds"}`
-                  : "Apply review"}
+              {reviewSubmitLabel(reviewMutation.isPending, state.action, selectedPending.length)}
             </button>
           </div>
         </>

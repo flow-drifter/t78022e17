@@ -712,7 +712,7 @@ export function LinkRow({
   page: Page;
   id?: string;
   search?: string;
-  tab?: Parameters<Go["link"]>[3];
+  tab?: NonNullable<Parameters<Go["link"]>[3]>;
   filters?: LiveFilters;
   label: ReactNode;
   showType?: boolean;

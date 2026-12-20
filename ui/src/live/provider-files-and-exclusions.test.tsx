@@ -4,29 +4,11 @@ import type { BundleDef, FeedDef, FeedProviderDef, ProviderFile } from "@/api/ty
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
-
-async function choose(label: string, optionLabel: string) {
-  fireEvent.click(await screen.findByRole("combobox", { name: label }));
-  const opt = await screen.findByRole("option", { name: optionLabel });
-  fireEvent.pointerDown(opt);
-  fireEvent.mouseUp(opt);
-  fireEvent.click(opt);
-}
-
-function makeFile(overrides: Partial<ProviderFile> & { file: string }): ProviderFile {
-  return {
-    selected: false,
-    excluded: false,
-    excluded_by: [],
-    feed: null,
-    no_feed: null,
-    detected_format: null,
-    detect_outcome: null,
-    detect_candidates: [],
-    confirmed_format: null,
-    ...overrides,
-  };
-}
+import {
+  chooseComboboxOption as choose,
+  makeProviderFile as makeFile,
+  makeProviderStatus,
+} from "./provider-test-helpers";
 
 describe("Provider Files formats, templates, probe limit, and exclusions (#1279, #1280)", () => {
   it("sends existing feed saved format on bundle attachment without requiring probe and surfaces the 50-file probe batch limit (#1279)", async () => {
@@ -72,21 +54,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feed-provider-status", body: { items: [] } },
       {
         path: "/feed-providers/gh/status",
-        body: {
-          provider: "gh",
-          name: "GitHub Lists",
-          module: "github",
-          enabled: true,
-          checking: false,
-          checks_24h: 1,
-          failures_24h: 0,
-          feeds: ["gh-custom"],
-          lists_files: true,
-          listing_incomplete: false,
-          pending_review: 0,
-          skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-          trigger: "dynamic",
-        },
+        body: makeProviderStatus({ provider: "gh", name: "GitHub Lists", feeds: ["gh-custom"] }),
       },
       {
         path: "/feed-providers/gh/listing",
@@ -194,21 +162,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feed-provider-status", body: { items: [] } },
       {
         path: "/feed-providers/ex/status",
-        body: {
-          provider: "ex",
-          name: "Exclusions Provider",
-          module: "github",
-          enabled: true,
-          checking: false,
-          checks_24h: 1,
-          failures_24h: 0,
-          feeds: ["ex-active"],
-          lists_files: true,
-          listing_incomplete: false,
-          pending_review: 0,
-          skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-          trigger: "dynamic",
-        },
+        body: makeProviderStatus({ provider: "ex", name: "Exclusions Provider", feeds: ["ex-active"] }),
       },
       {
         path: "/feed-providers/ex/listing",

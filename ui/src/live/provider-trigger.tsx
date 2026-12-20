@@ -167,6 +167,48 @@ export function buildProviderTrigger(
   };
 }
 
+function validateCronExpression(expr: string): string | null {
+  if (!expr) return "Enter a five-field UTC cron expression (e.g. 0 * * * *).";
+  if (new TextEncoder().encode(expr).length > MAX_CRON_BYTES) {
+    return `Cron expression is over ${MAX_CRON_BYTES} bytes.`;
+  }
+  const runs = nextRuns(expr, 2);
+  if (!runs) return "Use five fields in UTC, e.g. 0 4 * * *.";
+  if (runs.length === 0) return "No runs in the next two years.";
+  return null;
+}
+
+function validateCronFields(eff: EffectiveTriggerFields, errors: Record<string, string>) {
+  const cronErr = validateCronExpression(eff.cron.trim());
+  if (cronErr) errors["trigger.cron"] = cronErr;
+  const jitterSecs = parseCoreDuration(eff.jitter);
+  if (jitterSecs === null || jitterSecs < 0 || jitterSecs > MAX_JITTER_SECS) {
+    errors["trigger.jitter"] = "Jitter must be 0s–1d (e.g. 0s, 5m, 1h).";
+  }
+}
+
+function validateSqsFields(
+  eff: EffectiveTriggerFields,
+  requireQueue: boolean,
+  errors: Record<string, string>,
+) {
+  if (requireQueue && !eff.queue.trim()) {
+    errors["trigger.queue"] = "Select an SQS queue.";
+  }
+  const backstopSecs = parseCoreDuration(eff.backstop);
+  if (backstopSecs === null || backstopSecs < MIN_INTERVAL_SECS || backstopSecs > MAX_INTERVAL_SECS) {
+    errors["trigger.backstop"] = "Backstop interval must be 1m–7d (e.g. 1h, 6h, 1d).";
+  }
+  if (eff.match.length > MAX_SQS_MATCH) {
+    errors["trigger.match"] = `At most ${MAX_SQS_MATCH} message conditions are allowed.`;
+  }
+  eff.match.forEach((row, idx) => {
+    if (!row.path.trim()) {
+      errors[`trigger.match[${idx}]`] = "Enter a JSONPath expression (e.g. $.list).";
+    }
+  });
+}
+
 export function validateTriggerDraft(
   saved: FeedProviderDef["trigger"] | undefined,
   draft: TriggerDraft | undefined,
@@ -188,44 +230,8 @@ export function validateTriggerDraft(
       : "Minimum interval must be 1m–7d (e.g. 2m, 15m, 1h).";
   }
 
-  if (eff.kind === "cron") {
-    const expr = eff.cron.trim();
-    if (!expr) {
-      errors["trigger.cron"] = "Enter a five-field UTC cron expression (e.g. 0 * * * *).";
-    } else if (new TextEncoder().encode(expr).length > MAX_CRON_BYTES) {
-      errors["trigger.cron"] = `Cron expression is over ${MAX_CRON_BYTES} bytes.`;
-    } else {
-      const runs = nextRuns(expr, 2);
-      if (!runs) {
-        errors["trigger.cron"] = "Use five fields in UTC, e.g. 0 4 * * *.";
-      } else if (runs.length === 0) {
-        errors["trigger.cron"] = "No runs in the next two years.";
-      }
-    }
-    const jitterSecs = parseCoreDuration(eff.jitter);
-    if (jitterSecs === null || jitterSecs < 0 || jitterSecs > MAX_JITTER_SECS) {
-      errors["trigger.jitter"] = "Jitter must be 0s–1d (e.g. 0s, 5m, 1h).";
-    }
-  }
-
-  if (eff.kind === "sqs") {
-    if ((opts?.requireQueue ?? true) && !eff.queue.trim()) {
-      errors["trigger.queue"] = "Select an SQS queue.";
-    }
-    const backstopSecs = parseCoreDuration(eff.backstop);
-    if (backstopSecs === null || backstopSecs < MIN_INTERVAL_SECS || backstopSecs > MAX_INTERVAL_SECS) {
-      errors["trigger.backstop"] = "Backstop interval must be 1m–7d (e.g. 1h, 6h, 1d).";
-    }
-    if (eff.match.length > MAX_SQS_MATCH) {
-      errors["trigger.match"] = `At most ${MAX_SQS_MATCH} message conditions are allowed.`;
-    }
-    eff.match.forEach((row, idx) => {
-      if (!row.path.trim()) {
-        errors[`trigger.match[${idx}]`] = "Enter a JSONPath expression (e.g. $.list).";
-      }
-    });
-  }
-
+  if (eff.kind === "cron") validateCronFields(eff, errors);
+  if (eff.kind === "sqs") validateSqsFields(eff, opts?.requireQueue ?? true, errors);
   return errors;
 }
 
@@ -233,6 +239,22 @@ function triggerKindLabel(kind: TriggerKind): string {
   if (kind === "cron") return CHECK_TRIGGER.cron?.label ?? "On a schedule";
   if (kind === "sqs") return CHECK_TRIGGER.sqs?.label ?? "SQS queue";
   return CHECK_TRIGGER.dynamic?.label ?? "Learned";
+}
+
+function describeSqsClearedFields(
+  saved: Extract<NonNullable<FeedProviderDef["trigger"]>, { kind: "sqs" }>,
+  queues: readonly SqsQueueDef[],
+): string[] {
+  const queueObj = queues.find((q) => q.id === saved.queue);
+  const queueLabel = queueObj?.name || saved.queue;
+  const cleared: string[] = [];
+  if (queueLabel) cleared.push(`SQS queue (${queueLabel})`);
+  cleared.push(`backstop (${saved.backstop ?? DEFAULT_BACKSTOP})`);
+  const matchCount = saved.match?.length ?? 0;
+  if (matchCount > 0) {
+    cleared.push(`${matchCount} message match ${matchCount === 1 ? "condition" : "conditions"}`);
+  }
+  return cleared;
 }
 
 export function describeTriggerKindSwitch(
@@ -247,26 +269,12 @@ export function describeTriggerKindSwitch(
 
   if (saved.kind === "cron") {
     const cleared: string[] = [`cron expression (${saved.cron})`];
-    if (saved.jitter && saved.jitter !== "0s") {
-      cleared.push(`jitter (${saved.jitter})`);
-    }
+    if (saved.jitter && saved.jitter !== "0s") cleared.push(`jitter (${saved.jitter})`);
     return `Switching from ${fromLabel} to ${toLabel} will clear the saved ${cleared.join(" and ")} on save. Minimum interval (${minInterval}) is preserved.`;
   }
 
   if (saved.kind === "sqs") {
-    const queueObj = queues.find((q) => q.id === saved.queue);
-    const queueLabel = queueObj?.name || saved.queue;
-    const cleared: string[] = [];
-    if (queueLabel) cleared.push(`SQS queue (${queueLabel})`);
-    if (saved.backstop && saved.backstop !== DEFAULT_BACKSTOP) {
-      cleared.push(`backstop (${saved.backstop})`);
-    } else {
-      cleared.push(`backstop (${saved.backstop ?? DEFAULT_BACKSTOP})`);
-    }
-    const matchCount = saved.match?.length ?? 0;
-    if (matchCount > 0) {
-      cleared.push(`${matchCount} message match ${matchCount === 1 ? "condition" : "conditions"}`);
-    }
+    const cleared = describeSqsClearedFields(saved, queues);
     return `Switching from ${fromLabel} to ${toLabel} will clear the saved ${cleared.join(", ")} on save. Minimum interval (${minInterval}) is preserved.`;
   }
 

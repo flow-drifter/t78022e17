@@ -1,32 +1,14 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import type { BundleDef, Discoveries, FeedDef, FeedProviderDef, ProviderFile } from "@/api/types";
+import type { BundleDef, Discoveries, FeedDef, FeedProviderDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
-
-async function choose(label: string, optionLabel: string) {
-  fireEvent.click(await screen.findByRole("combobox", { name: label }));
-  const opt = await screen.findByRole("option", { name: optionLabel });
-  fireEvent.pointerDown(opt);
-  fireEvent.mouseUp(opt);
-  fireEvent.click(opt);
-}
-
-function makeFile(overrides: Partial<ProviderFile> & { file: string }): ProviderFile {
-  return {
-    selected: false,
-    excluded: false,
-    excluded_by: [],
-    feed: null,
-    no_feed: null,
-    detected_format: null,
-    detect_outcome: null,
-    detect_candidates: [],
-    confirmed_format: null,
-    ...overrides,
-  };
-}
+import {
+  chooseComboboxOption as choose,
+  makeProviderFile as makeFile,
+  makeProviderStatus,
+} from "./provider-test-helpers";
 
 describe("Discovery review workflow and pending counts (#1281)", () => {
   it("surfaces pending/reopened review counts distinct from skipped files, links feed_added alerts, supports all outcomes, and retains failed items for retry", async () => {
@@ -86,56 +68,32 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
         path: "/feed-provider-status",
         body: () => ({
           items: [
-            {
+            makeProviderStatus({
               provider: "gh",
               name: "GitHub Feeds",
-              module: "github",
-              enabled: true,
-              checking: false,
-              checks_24h: 1,
-              failures_24h: 0,
               feeds: ["gh-new", "gh-reopened"],
-              lists_files: true,
-              listing_incomplete: false,
               pending_review: discoveries.pending.length,
               skipped: { provider_cap: 1, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-              trigger: "dynamic",
-            },
-            {
+            }),
+            makeProviderStatus({
               provider: "clean",
               name: "Clean Provider",
               module: "http",
-              enabled: true,
-              checking: false,
-              checks_24h: 1,
-              failures_24h: 0,
-              feeds: [],
               lists_files: false,
-              listing_incomplete: false,
-              pending_review: 0,
-              skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-              trigger: "dynamic",
-            },
+            }),
           ],
         }),
       },
       {
         path: "/feed-providers/gh/status",
-        body: () => ({
-          provider: "gh",
-          name: "GitHub Feeds",
-          module: "github",
-          enabled: true,
-          checking: false,
-          checks_24h: 1,
-          failures_24h: 0,
-          feeds: ["gh-new", "gh-reopened"],
-          lists_files: true,
-          listing_incomplete: false,
-          pending_review: discoveries.pending.length,
-          skipped: { provider_cap: 1, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-          trigger: "dynamic",
-        }),
+        body: () =>
+          makeProviderStatus({
+            provider: "gh",
+            name: "GitHub Feeds",
+            feeds: ["gh-new", "gh-reopened"],
+            pending_review: discoveries.pending.length,
+            skipped: { provider_cap: 1, install_limit: 0, pending: 0, cap: 50, limit: 100 },
+          }),
       },
       { path: "/feed-providers/gh/discoveries", body: () => discoveries },
       {
@@ -311,39 +269,11 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
       { path: "/feed-provider-status", body: { items: [] } },
       {
         path: "/feed-providers/p1/status",
-        body: {
-          provider: "p1",
-          name: "Nested Repo",
-          module: "github",
-          enabled: true,
-          checking: false,
-          checks_24h: 1,
-          failures_24h: 0,
-          feeds: [],
-          lists_files: true,
-          listing_incomplete: false,
-          pending_review: 0,
-          skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-          trigger: "dynamic",
-        },
+        body: makeProviderStatus({ provider: "p1", name: "Nested Repo" }),
       },
       {
         path: "/feed-providers/p2/status",
-        body: {
-          provider: "p2",
-          name: "Other Repo",
-          module: "github",
-          enabled: true,
-          checking: false,
-          checks_24h: 0,
-          failures_24h: 0,
-          feeds: [],
-          lists_files: true,
-          listing_incomplete: false,
-          pending_review: 0,
-          skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-          trigger: "dynamic",
-        },
+        body: makeProviderStatus({ provider: "p2", name: "Other Repo", checks_24h: 0 }),
       },
       {
         path: "/feed-providers/p1/listing",

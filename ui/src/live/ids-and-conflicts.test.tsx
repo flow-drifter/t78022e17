@@ -268,27 +268,32 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
   });
 });
 
-function createFeedServer(initialStored: Record<string, unknown>) {
-  let stored = structuredClone(initialStored);
+function createRevisionedEntityServer(opts: {
+  initialStored: Record<string, unknown>;
+  entityPath: string;
+  noun: string;
+  toView: (stored: Record<string, unknown>) => Record<string, unknown> & { effective: unknown };
+  extraRoutes: (helpers: {
+    getStored: () => Record<string, unknown>;
+    effective: () => Record<string, unknown>;
+    view: () => Record<string, unknown>;
+  }) => Route[];
+}) {
+  let stored = structuredClone(opts.initialStored);
   let revNum = 1;
   const revHex = () => revNum.toString(16).padStart(32, "0");
   let raceBeforePut: (() => void) | null = null;
 
-  const view = () => ({ ...feedIntentView(stored), revision: revHex() });
-  const effective = () => feedIntentView(stored).effective as Record<string, unknown>;
+  const view = () => ({ ...opts.toView(stored), revision: revHex() });
+  const effective = () => opts.toView(stored).effective as Record<string, unknown>;
+  const id = String(opts.initialStored.id);
 
   const routes: Route[] = [
-    { method: "GET", path: "/feeds", body: () => ({ items: [effective()], next_cursor: null }) },
-    { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-    {
-      method: "GET",
-      path: `/feeds/${String(initialStored.id)}/status`,
-      body: () => ({ ...fixtures["/feeds/manual-block/status"], feed: initialStored.id, name: stored.name }),
-    },
-    { method: "GET", path: `/feeds/${String(initialStored.id)}/resolved`, body: () => view() },
+    ...opts.extraRoutes({ getStored: () => stored, effective, view }),
+    { method: "GET", path: `${opts.entityPath}/${id}/resolved`, body: () => view() },
     {
       method: "PUT",
-      path: `/feeds/${String(initialStored.id)}`,
+      path: `${opts.entityPath}/${id}`,
       body: (c: Call) => {
         if (raceBeforePut) {
           const fn = raceBeforePut;
@@ -300,13 +305,13 @@ function createFeedServer(initialStored: Record<string, unknown>) {
           return reply(409, {
             error: {
               code: "intent_changed",
-              message: "this feed changed since its settings were read",
+              message: `this ${opts.noun} changed since its settings were read`,
             },
           });
         }
         stored = structuredClone(c.body as Record<string, unknown>);
         revNum += 1;
-        return { id: initialStored.id, entity: effective(), warnings: [] };
+        return { id: opts.initialStored.id, entity: effective(), warnings: [] };
       },
     },
   ];
@@ -328,86 +333,62 @@ function createFeedServer(initialStored: Record<string, unknown>) {
   };
 }
 
-function createProviderServer(initialStored: Record<string, unknown>) {
-  let stored = structuredClone(initialStored);
-  let revNum = 1;
-  const revHex = () => revNum.toString(16).padStart(32, "0");
-  let raceBeforePut: (() => void) | null = null;
-
-  const view = () => ({ ...providerIntentView(stored), revision: revHex() });
-  const effective = () => providerIntentView(stored).effective as Record<string, unknown>;
-
-  const routes: Route[] = [
-    { method: "GET", path: "/feed-providers", body: () => ({ items: [effective()], next_cursor: null }) },
-    { method: "GET", path: "/feed-provider-status", body: { items: [], next_cursor: null } },
-    {
-      method: "GET",
-      path: `/feed-providers/${String(initialStored.id)}/status`,
-      body: () => ({
-        provider: initialStored.id,
-        name: stored.name,
-        module: stored.module,
-        enabled: stored.enabled !== false,
-        checking: false,
-        checks_24h: 0,
-        failures_24h: 0,
-        feeds: [],
-        lists_files: false,
-        listing_incomplete: false,
-        pending_review: 0,
-        skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
-        trigger: "dynamic",
-      }),
-    },
-    { method: "GET", path: `/feed-providers/${String(initialStored.id)}/resolved`, body: () => view() },
-    {
-      method: "GET",
-      path: "/secrets",
-      body: { items: [{ name: "tok-a" }, { name: "tok-b" }, { name: "tok-c" }], next_cursor: null },
-    },
-    { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
-    { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
-    { method: "GET", path: "/sqs-queues", body: { items: [], next_cursor: null } },
-    {
-      method: "PUT",
-      path: `/feed-providers/${String(initialStored.id)}`,
-      body: (c: Call) => {
-        if (raceBeforePut) {
-          const fn = raceBeforePut;
-          raceBeforePut = null;
-          fn();
-        }
-        const baseRev = c.query.get("base_revision");
-        if (baseRev !== null && baseRev !== revHex()) {
-          return reply(409, {
-            error: {
-              code: "intent_changed",
-              message: "this feed provider changed since its settings were read",
-            },
-          });
-        }
-        stored = structuredClone(c.body as Record<string, unknown>);
-        revNum += 1;
-        return { id: initialStored.id, entity: effective(), warnings: [] };
+function createFeedServer(initialStored: Record<string, unknown>) {
+  return createRevisionedEntityServer({
+    initialStored,
+    entityPath: "/feeds",
+    noun: "feed",
+    toView: feedIntentView,
+    extraRoutes: ({ getStored, effective }) => [
+      { method: "GET", path: "/feeds", body: () => ({ items: [effective()], next_cursor: null }) },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: `/feeds/${String(initialStored.id)}/status`,
+        body: () => ({ ...fixtures["/feeds/manual-block/status"], feed: initialStored.id, name: getStored().name }),
       },
-    },
-  ];
+    ],
+  });
+}
 
-  return {
-    routes,
-    getStored: () => stored,
-    getRevision: () => revHex(),
-    writeElsewhere: (mutate: (cur: Record<string, unknown>) => Record<string, unknown>) => {
-      stored = mutate(structuredClone(stored));
-      revNum += 1;
-    },
-    injectRaceBeforeNextPut: (mutate: (cur: Record<string, unknown>) => Record<string, unknown>) => {
-      raceBeforePut = () => {
-        stored = mutate(structuredClone(stored));
-        revNum += 1;
-      };
-    },
-  };
+function createProviderServer(initialStored: Record<string, unknown>) {
+  return createRevisionedEntityServer({
+    initialStored,
+    entityPath: "/feed-providers",
+    noun: "feed provider",
+    toView: providerIntentView,
+    extraRoutes: ({ getStored, effective }) => [
+      { method: "GET", path: "/feed-providers", body: () => ({ items: [effective()], next_cursor: null }) },
+      { method: "GET", path: "/feed-provider-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: `/feed-providers/${String(initialStored.id)}/status`,
+        body: () => ({
+          provider: initialStored.id,
+          name: getStored().name,
+          module: getStored().module,
+          enabled: getStored().enabled !== false,
+          checking: false,
+          checks_24h: 0,
+          failures_24h: 0,
+          feeds: [],
+          lists_files: false,
+          listing_incomplete: false,
+          pending_review: 0,
+          skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
+          trigger: "dynamic",
+        }),
+      },
+      {
+        method: "GET",
+        path: "/secrets",
+        body: { items: [{ name: "tok-a" }, { name: "tok-b" }, { name: "tok-c" }], next_cursor: null },
+      },
+      { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/sqs-queues", body: { items: [], next_cursor: null } },
+    ],
+  });
 }
 
 describe("concurrent feed and feed provider settings conflict protection (#1303)", () => {

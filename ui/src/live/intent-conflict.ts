@@ -62,8 +62,10 @@ function asPlainObject(value: unknown, noun: string): Record<string, unknown> {
   return value;
 }
 
+const LITERAL_HEADER_SET: ReadonlySet<string> = new Set(LITERAL_HEADERS);
+
 function isLiteralHeader(name: string): boolean {
-  return LITERAL_HEADERS.some((h) => h === name.trim().toLowerCase());
+  return LITERAL_HEADER_SET.has(name.trim().toLowerCase());
 }
 
 type HeaderEntry = { key: string; value: unknown };
@@ -175,7 +177,7 @@ function stripCompetingHeaderCaseVariants(
   for (const [key, value] of Object.entries(theirsNorm.config.headers)) {
     const lower = key.toLowerCase();
     const mineEntry = mineH.get(lower);
-    if (mineChangedLower.has(lower) && (!mineEntry || mineEntry.key !== key)) continue;
+    if (mineChangedLower.has(lower) && mineEntry?.key !== key) continue;
     filteredHeaders[key] = value;
   }
   const nextConfig = { ...theirsNorm.config };
