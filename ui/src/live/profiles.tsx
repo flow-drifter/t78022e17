@@ -1133,8 +1133,7 @@ function ProfileDeleteDialogBody({
         Delete <strong>{safeName}</strong> permanently? This cannot be undone.
       </p>
       <p>
-        Core will queue removal of managed UniFi client groups and device tags (
-        <code>Picket:Default:{safeId}</code>
+        Core will queue removal of managed UniFi client groups and device tags (<code>Picket:Default:{safeId}</code>
         {" and "}
         <code>Picket:Allow:{safeId}</code>) on connected controllers
         {objectsSuffix}
