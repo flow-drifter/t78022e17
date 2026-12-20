@@ -8,12 +8,11 @@ import {
   Plus,
   RefreshCw,
   ScanSearch,
-  Trash2,
   X,
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { nextOrder, readOrder } from "@/api/order";
-import { useSecrets } from "@/api/queries/core";
+import { useReferences, useSecrets } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
@@ -53,7 +52,6 @@ import { generateEntityId } from "@/lib/ids";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
-  Action,
   ActionHint,
   Choice,
   FactList,
@@ -118,7 +116,7 @@ import {
 } from "./provider-trigger";
 import { asRecord } from "./helpers";
 import { describeQueueActivity } from "./queue-activity";
-import { EntityConflictBanner, RetryNote } from "./references";
+import { EntityConflictBanner, LiveDeleteSection, RetryNote } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
 
@@ -1488,15 +1486,25 @@ function RemoveActiveFeedsConfirm({
   confirmed: boolean;
   onConfirmedChange: (next: boolean) => void;
 }>) {
+  const profilesQuery = useEntities("profiles", { enabled: affectedBundles.length > 0 });
+  const affectedBundleIds = new Set(affectedBundles.map((b) => b.id).filter((id): id is string => Boolean(id)));
+  const affectedProfiles = (profilesQuery.data ?? []).filter((p) => {
+    const ids = [...(p.block ?? []), ...(p.allow ?? [])];
+    return ids.some((bid) => affectedBundleIds.has(bid));
+  });
   const names = removable
     .map((f) => {
       const found = feeds.find((item) => item.id === f.feed);
       return escapeControl(found?.name || f.feed || f.file);
     })
     .join(", ");
+  const profileSuffix =
+    affectedBundles.length > 0 && profilesQuery.data
+      ? ` Affects ${fmt(affectedProfiles.length)} ${affectedProfiles.length === 1 ? "profile" : "profiles"}.`
+      : "";
   const bundleSuffix =
     affectedBundles.length > 0
-      ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.`
+      ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.${profileSuffix}`
       : "";
   const feedNoun = removable.length === 1 ? "feed" : "feeds";
   const filePronoun = removable.length === 1 ? "its file" : "their files";
@@ -2901,6 +2909,7 @@ function ProviderSettingsTab({
   const { notify } = useLiveSession();
   const resolvedQuery = useProviderResolved(provider.id);
   const deleteProvider = useDeleteEntity("feed-providers");
+  const refsQuery = useReferences("feed_provider", provider.id);
 
   async function handleDelete() {
     try {
@@ -2940,21 +2949,16 @@ function ProviderSettingsTab({
         />
       )}
 
-      {!provider.system && (
-        <QuickActions>
-          <Action
-            label="Delete provider"
-            title="Delete this provider?"
-            submit="Delete provider"
-            danger
-            deletesRecord
-            icon={<Trash2 size={15} />}
-            apply={handleDelete}
-          >
-            <p>Delete {escapeControl(provider.name || provider.id)}.</p>
-          </Action>
-        </QuickActions>
-      )}
+      <LiveDeleteSection
+        noun="provider"
+        name={provider.name || provider.id}
+        references={refsQuery.data}
+        referencesPending={refsQuery.isPending}
+        referencesError={refsQuery.isError && !refsQuery.data}
+        onRetryReferences={() => void refsQuery.refetch()}
+        disabledReason={provider.system ? "Built-in system providers cannot be deleted." : undefined}
+        onDelete={handleDelete}
+      />
     </>
   );
 }

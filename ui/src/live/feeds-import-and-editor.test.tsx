@@ -584,4 +584,145 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(lastPut?.query.get("base_version")).toBe("ver-remote-2");
     expect(lastPut?.body).toBe("||remote-second.example^\n||merged.example^\n");
   });
+
+  it("blocks upload on failed version read with Retry, allows empty 404 manual feed, warns on replace, and validates mismatches (#1297)", async () => {
+    let fileMode: "500" | "404" | "ok" | "conflict" = "500";
+    const api = mockApi([
+      ...manualFeedRoutes("manual-imp", "Manual imp"),
+      {
+        method: "GET",
+        path: "/feeds/manual-imp/file",
+        body: () => {
+          if (fileMode === "500") return reply(500, { error: { code: "internal", message: "disk busy" } });
+          if (fileMode === "404") return reply(404, { error: { code: "not_found", message: 'feed "manual-imp" has no file yet' } });
+          if (fileMode === "conflict") {
+            return { content: "||v2.example^\n", version: "ver-2", saved_at: "2026-12-19T12:01:00Z", size: 14 };
+          }
+          return { content: "||v1.example^\n", version: "ver-1", saved_at: "2026-12-19T12:00:00Z", size: 14 };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feeds/manual-imp/import",
+        refuses: true,
+        body: (call: Call) => {
+          if (fileMode === "conflict" && call.query.get("base_version") !== "ver-2") {
+            return reply(409, { error: { code: "conflict", message: "file changed elsewhere" } });
+          }
+          return { feed: "manual-imp", created: false, mode: call.query.get("mode") ?? "merge", added: 1, removed: 0, unchanged: 0, errors: 0 };
+        },
+      },
+    ]);
+
+    renderLive("/feeds/manual-imp/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+
+    // 1. Failed version read blocks Import and offers Retry.
+    expect(await screen.findByText("Could not check current file version")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: "||a.example^\n" } });
+    expect(submitImportButton()).toBeDisabled();
+
+    // 2. Retry succeeds with 404 (brand-new empty manual feed): allows import without base_version and warns on replace.
+    fileMode = "404";
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+
+    fireEvent.click(screen.getByRole("switch", { name: "Replace existing entries" }));
+    expect(screen.getByText(/Replacing overwrites every existing rule and comment in Manual imp/i)).toBeInTheDocument();
+
+    // Format mismatch in export is blocked before upload.
+    const wrongFormatExport = JSON.stringify({
+      picket_feed_export: 1,
+      feed: { id: "other", format: "hosts", category: "mixed" },
+      entries: [{ raw: "0.0.0.0 bad.example" }],
+    });
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: wrongFormatExport } });
+    expect(submitImportButton()).toBeDisabled();
+
+    // Mixed-format export is also blocked before upload.
+    const mixedExport = "# picket-feed-export: 1\n# feed: other\n# format: adblock\n# mixed_format_settings: true\n||a.example^\n";
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: mixedExport } });
+    expect(submitImportButton()).toBeDisabled();
+
+    // Valid content submits without base_version for the 404 empty feed.
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: "||fresh.example^\n" } });
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      const imp = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/manual-imp/import");
+      expect(imp?.query.get("mode")).toBe("replace");
+      expect(imp?.query.get("base_version")).toBeNull();
+    });
+
+    // 3. Reopen with existing version, hit 409 conflict, verify refetch refreshes to ver-2 and second submit succeeds.
+    fileMode = "ok";
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||next.example^\n" } });
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+
+    fileMode = "conflict";
+    fireEvent.click(submitImportButton());
+    expect(await screen.findByText(/file changed elsewhere/i)).toBeInTheDocument();
+
+    await waitFor(() => {
+      const fileGets = api.calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-imp/file");
+      expect(fileGets.length).toBeGreaterThanOrEqual(4);
+    });
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      const imps = api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/manual-imp/import");
+      expect(imps.at(-1)?.query.get("base_version")).toBe("ver-2");
+    });
+  });
+
+  it("omits default category when MISP metadata appears past 256 KiB and sends plain-list options for bare lists (#1297)", async () => {
+    const { api, fileInput } = await openNewFeedImport("late-misp-feed");
+
+    // 1. Late MISP picket_feed beyond HEAD_BYTES: query must omit default category=mixed.
+    const padList = Array.from({ length: 12000 }, (_, i) => `item-${String(i).padStart(5, "0")}.example.com`);
+    const lateMisp = JSON.stringify({
+      name: "Late MISP",
+      type: "hostname",
+      list: padList,
+      picket_feed: { id: "late-misp-feed", name: "Late MISP", format: "misp-warninglist", category: "security" },
+    });
+    const lateFile = new File([lateMisp], "late-misp.json", { type: "application/json" });
+    fireEvent.change(fileInput, { target: { files: [lateFile] } });
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+    fireEvent.click(submitImportButton());
+
+    await waitFor(() => {
+      const call = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/import");
+      expect(call).toBeDefined();
+      expect(call?.query.get("category")).toBeNull();
+      expect(call?.query.get("format")).toBeNull();
+      expect(call?.query.get("id")).toBeNull();
+    });
+
+    // 2. Bare plain list passes domains_as=subdomains and strict_hostnames=true.
+    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+    fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "example.org\n" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Import format" }));
+    const plainOpt = await screen.findByRole("option", { name: "Plain domains" });
+    fireEvent.pointerDown(plainOpt);
+    fireEvent.mouseUp(plainOpt);
+    fireEvent.click(plainOpt);
+
+    fireEvent.click(await screen.findByRole("combobox", { name: "Import domain matching" }));
+    const subOpt = await screen.findByRole("option", { name: /subdomains/i });
+    fireEvent.pointerDown(subOpt);
+    fireEvent.mouseUp(subOpt);
+    fireEvent.click(subOpt);
+
+    fireEvent.click(screen.getByRole("switch", { name: "Strict hostnames" }));
+    fireEvent.click(submitImportButton());
+
+    await waitFor(() => {
+      const calls = api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import");
+      expect(calls).toHaveLength(2);
+      expect(calls[1]?.query.get("format")).toBe("plain");
+      expect(calls[1]?.query.get("domains_as")).toBe("subdomains");
+      expect(calls[1]?.query.get("strict_hostnames")).toBe("true");
+    });
+  });
 });

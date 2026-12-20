@@ -95,6 +95,53 @@ describe("feed imports (api.md §7, feeds.md §4)", () => {
     expect(inspectImport("ads.example\n").kind).toBe("list");
     expect(topLevelKeys('{"a":"x\\"y","b":{"c":[1,"}"]},"d":[')?.keys).toEqual(["a", "b", "d"]);
   });
+
+  it("extracts declared settings past the 256 KiB preview for late MISP metadata, large JSON exports, and mixed-format headers (#1297)", async () => {
+    const padList = Array.from({ length: 12000 }, (_, i) => `item-${String(i).padStart(5, "0")}.example.com`);
+    const lateMisp = JSON.stringify({
+      name: "Late MISP",
+      type: "hostname",
+      list: padList,
+      picket_feed: { id: "late-misp", name: "Late MISP", format: "misp-warninglist", category: "security" },
+    });
+    expect(lateMisp.length).toBeGreaterThan(256 * 1024);
+    const mispFile = new File([lateMisp], "late-misp.json", { type: "application/json" });
+    const mispInfo = await inspectFile(mispFile);
+    expect(mispInfo.partial).toBe(true);
+    const settledMisp = await importBody({ file: mispFile, text: "", info: mispInfo });
+    expect(settledMisp.kind).toBe("misp-export");
+    expect(settledMisp.declared).toMatchObject({
+      id: "late-misp",
+      name: "Late MISP",
+      format: "misp-warninglist",
+      category: "security",
+      misp_type: "hostname",
+    });
+
+    const largeJsonExport = JSON.stringify({
+      picket_feed_export: 1,
+      feed: { id: "big-json", name: "Big JSON", format: "plain", category: "privacy", format_options: { domains_as: "subdomains" } },
+      entries: padList.map((raw) => ({ raw })),
+    });
+    expect(largeJsonExport.length).toBeGreaterThan(256 * 1024);
+    const jsonFile = new File([largeJsonExport], "big-export.json", { type: "application/json" });
+    const jsonInfo = await inspectFile(jsonFile);
+    const settledJson = await importBody({ file: jsonFile, text: "", info: jsonInfo });
+    expect(settledJson.kind).toBe("json-export");
+    expect(settledJson.body.type).toBe("application/json");
+    expect(settledJson.declared).toMatchObject({
+      id: "big-json",
+      format: "plain",
+      category: "privacy",
+      format_options: { domains_as: "subdomains" },
+    });
+
+    const mixedHeader = "# picket-feed-export: 1\n# feed: mixed-a\n# format: plain\n# mixed_format_settings: true\nexample.com\n";
+    expect(inspectImport(mixedHeader)).toMatchObject({
+      kind: "file-export",
+      declared: { id: "mixed-a", format: "plain", mixed_format_settings: true },
+    });
+  });
 });
 
 describe("the edges' encrypted DNS", () => {

@@ -1,10 +1,11 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Layers, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
+import { ArrowUpRight, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
 import { client, unwrap } from "@/api/http";
 import { readOrder } from "@/api/order";
+import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
@@ -31,7 +32,6 @@ import { generateEntityId } from "@/lib/ids";
 import { BUNDLE_PURPOSE, BUILD_STATE, failedBuildEffect } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
-  Action,
   ActionHint,
   Choice,
   FactList,
@@ -56,6 +56,7 @@ import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { LiveSuricataCoverage } from "./ids";
 import { effectiveMemberRuleTypes } from "./permanent-rule";
 import { useLiveSession } from "./provider";
+import { LiveDeleteSection } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { LiveBundleSafetySection } from "./safety";
 import { LiveBundleTrialCard } from "./trials";
@@ -635,6 +636,7 @@ function BundleSettingsPanel({
   const { notify } = useLiveSession();
   const saveBundle = useSaveEntity("bundles");
   const deleteBundle = useDeleteEntity("bundles");
+  const refsQuery = useReferences("bundle", bundle.id);
 
   const [draft, setDraft] = useState<BundleSettingsDraft | null>(null);
   const base = draft?.base ?? bundle;
@@ -816,24 +818,16 @@ function BundleSettingsPanel({
         </Section>
       </InlineEdit>
 
-      {!bundle.system && (
-        <QuickActions>
-          <Action
-            label="Delete bundle"
-            title="Delete this bundle?"
-            submit="Delete bundle"
-            danger
-            deletesRecord
-            icon={<Trash2 size={15} />}
-            apply={handleDelete}
-          >
-            <p>
-              Delete {escapeControl(bundle.name || bundle.id)}. Reference bundles selected in global safety settings
-              cannot be deleted until removed from Safety settings.
-            </p>
-          </Action>
-        </QuickActions>
-      )}
+      <LiveDeleteSection
+        noun="bundle"
+        name={bundle.name || bundle.id}
+        references={refsQuery.data}
+        referencesPending={refsQuery.isPending}
+        referencesError={refsQuery.isError && !refsQuery.data}
+        onRetryReferences={() => void refsQuery.refetch()}
+        disabledReason={bundle.system ? "Built-in system bundles cannot be deleted." : undefined}
+        onDelete={handleDelete}
+      />
     </>
   );
 }

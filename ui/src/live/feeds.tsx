@@ -33,11 +33,12 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { ruleReach } from "@/features/bundles/rule";
-import { bundlesOf, feedState, FEED_STATE, sum } from "@/features/feeds/state";
+import { bundlesOf, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { FEED_FORMATS } from "@/lib/feed-formats";
 import { generateEntityId } from "@/lib/ids";
 import {
   DEFAULT_DOWNLOAD_MIB,
+  declaresSettings,
   EMPTY_SOURCE,
   HEAD_BYTES,
   hasSource,
@@ -198,7 +199,7 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
   );
 }
 
-function buildImportQuery(
+export function buildImportQuery(
   feed: (FeedDef & { id: string }) | undefined,
   kind: ReturnType<typeof inspectImport>["kind"],
   declared: ReturnType<typeof inspectImport>["declared"] | undefined,
@@ -206,7 +207,10 @@ function buildImportQuery(
     generatedId: string;
     name: string;
     format: FeedFormat;
+    domainsAs?: "exact" | "subdomains";
+    strictHostnames?: boolean;
     category: Category;
+    categoryTouched?: boolean;
     replace: boolean;
     baseVersion?: string;
   },
@@ -218,14 +222,19 @@ function buildImportQuery(
     };
   }
   const trimmedName = opts.name.trim();
+  const declares = declaresSettings(kind);
   const isExport = kind === "json-export" || kind === "misp-export" || kind === "file-export";
-  const isExportOrMisp = isExport || kind === "misp-list";
+  const isBareList = !declares && kind !== "misp-list";
   const hasExplicitId = isExport || Boolean(declared?.id?.trim());
+  const sendFormat = isBareList && !declared?.format;
+  const sendCategory = !declared?.category && (!declares || Boolean(opts.categoryTouched));
   return {
     ...(trimmedName ? { name: trimmedName } : {}),
     ...(!hasExplicitId ? { id: opts.generatedId } : {}),
-    ...(!isExportOrMisp && !declared?.format ? { format: opts.format } : {}),
-    ...(!declared?.category ? { category: opts.category } : {}),
+    ...(sendFormat ? { format: opts.format } : {}),
+    ...(sendFormat && opts.format === "plain" && opts.domainsAs ? { domains_as: opts.domainsAs } : {}),
+    ...(sendFormat && opts.strictHostnames ? { strict_hostnames: true } : {}),
+    ...(sendCategory ? { category: opts.category } : {}),
   };
 }
 
@@ -233,8 +242,9 @@ function importStatusText(reading: boolean, source: ImportSourceValue): string |
   if (reading) return "Reading file…";
   if (!source.info) return null;
   const label = escapeControl(KIND_LABEL[source.info.kind]);
-  if (source.file) return `Detected input: ${label} (${escapeControl(source.file.name)})`;
-  return `Detected input: ${label}`;
+  const suffix = source.info.partial ? " (full metadata will be checked on import)" : "";
+  if (source.file) return `Detected input: ${label} (${escapeControl(source.file.name)})${suffix}`;
+  return `Detected input: ${label}${suffix}`;
 }
 
 function ImportFeedPanel({
@@ -248,12 +258,20 @@ function ImportFeedPanel({
   const settingsQuery = useSettings();
   const importFeed = useImportFeed();
   const [opened, setOpened] = useState(false);
-  const fileQuery = useFeedFile(feed?.id, opened && Boolean(feed && !feed.provider));
+  const isManualExisting = Boolean(feed && !feed.provider);
+  const fileQuery = useFeedFile(feed?.id, opened && isManualExisting);
+  const mispStatusQuery = useFeedStatus(
+    feed?.format === "misp-warninglist" ? feed.id : undefined,
+    opened && feed?.format === "misp-warninglist",
+  );
 
   const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [format, setFormat] = useState<FeedFormat>(feed?.format ?? "adblock");
+  const [domainsAs, setDomainsAs] = useState<"exact" | "subdomains">("exact");
+  const [strictHostnames, setStrictHostnames] = useState(false);
   const [category, setCategory] = useState<Category>(feed?.category ?? "mixed");
+  const [categoryTouched, setCategoryTouched] = useState(false);
   const [replace, setReplace] = useState(false);
   const [source, setSource] = useState<ImportSourceValue>(EMPTY_SOURCE);
   const [reading, setReading] = useState(false);
@@ -263,8 +281,30 @@ function ImportFeedPanel({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
-  const cap = { bytes: maxMib * MIB, fromSettings: Boolean(settingsQuery.data) };
-  const loadingBaseVersion = Boolean(feed && !feed.provider) && fileQuery.isFetching;
+  const cap = useMemo(() => ({ bytes: maxMib * MIB, fromSettings: Boolean(settingsQuery.data) }), [maxMib, settingsQuery.data]);
+  const loadingBaseVersion = isManualExisting && (fileQuery.isPending || fileQuery.isFetching);
+  const fileNotFound = fileQuery.error instanceof ApiError && fileQuery.error.status === 404;
+  const fileReadError = isManualExisting && Boolean(fileQuery.error) && !fileNotFound && !fileQuery.isSuccess;
+
+  const runMispType = mispStatusQuery.data?.latest_run?.parse?.misp_type;
+  const currentFileContent = fileQuery.data?.content;
+  const currentMispType = useMemo(() => {
+    if (feed?.format !== "misp-warninglist") return undefined;
+    if (runMispType) return runMispType;
+    if (currentFileContent) {
+      return inspectImport(currentFileContent.slice(0, HEAD_BYTES), currentFileContent.length <= HEAD_BYTES).declared?.misp_type;
+    }
+    return undefined;
+  }, [feed?.format, runMispType, currentFileContent]);
+
+  const previewMismatch = useMemo(
+    () => (source.info ? importMismatch(source.info.declared, feed, currentMispType) : null),
+    [source.info, feed, currentMispType],
+  );
+  const previewDeclares = Boolean(source.info && declaresSettings(source.info.kind));
+  const previewIsMisp = source.info?.kind === "misp-export" || source.info?.kind === "misp-list";
+  const showBareListOptions = !feed && (!source.info || (!previewDeclares && !previewIsMisp));
+  const showCategoryChoice = !feed && (!source.info || (!previewDeclares && !source.info.declared?.category));
 
   function invalidateSource() {
     choiceRef.current += 1;
@@ -310,47 +350,80 @@ function ImportFeedPanel({
   }
 
   function handleTextChange(text: string) {
-    choiceRef.current += 1;
+    const token = ++choiceRef.current;
     setReading(false);
     setFileError("");
     if (fileInputRef.current) fileInputRef.current.value = "";
-    setSource(
-      text
-        ? { file: null, text, info: inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES) }
-        : EMPTY_SOURCE,
-    );
+    if (!text) {
+      setSource(EMPTY_SOURCE);
+      return;
+    }
+    const next: ImportSourceValue = {
+      file: null,
+      text,
+      info: inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES),
+    };
+    setSource(next);
+    void importSizeProblem(next, cap).then((sizeProblem) => {
+      if (choiceRef.current === token && sizeProblem) {
+        setFileError(sizeProblem);
+      }
+    });
   }
 
   async function handleImport() {
+    if (fileReadError) {
+      throw new Error("Retry loading the current file version before importing.");
+    }
     if (reading || loadingBaseVersion || fileError || !hasSource(source)) {
       throw new Error("Choose a file or paste rules to import.");
+    }
+    if (previewMismatch) {
+      throw new Error(previewMismatch);
     }
     setSubmitting(true);
     try {
       const sizeProblem = await importSizeProblem(source, cap);
       if (sizeProblem) throw new Error(sizeProblem);
 
-      const { body, kind } = await importBody(source);
-      const query = buildImportQuery(feed, kind, source.info?.declared, {
+      const { body, kind, declared } = await importBody(source);
+      const fullMismatch = importMismatch(declared, feed, currentMispType);
+      if (fullMismatch) throw new Error(fullMismatch);
+
+      const query = buildImportQuery(feed, kind, declared, {
         generatedId,
         name,
         format,
+        domainsAs,
+        strictHostnames,
         category,
+        categoryTouched,
         replace,
-        baseVersion: !feed?.provider && fileQuery.isSuccess ? fileQuery.data.version : undefined,
+        baseVersion: isManualExisting && fileQuery.isSuccess ? fileQuery.data.version : undefined,
       });
 
       const result = await importFeed.mutateAsync({ id: feed?.id, body, query });
       notify(`Imported into ${result.feed}`);
       if (!feed) go("feeds", result.feed);
     } catch (e) {
+      if (isManualExisting && e instanceof ApiError && e.status === 409) {
+        void fileQuery.refetch();
+      }
       throw new Error(mapWriteError(e).message, { cause: e });
     } finally {
       setSubmitting(false);
     }
   }
 
-  const ready = hasSource(source) && !reading && !loadingBaseVersion && !fileError && !submitting && !importFeed.isPending;
+  const ready =
+    hasSource(source) &&
+    !reading &&
+    !loadingBaseVersion &&
+    !fileReadError &&
+    !fileError &&
+    !previewMismatch &&
+    !submitting &&
+    !importFeed.isPending;
 
   return (
     <PanelAction
@@ -366,41 +439,101 @@ function ImportFeedPanel({
           setGeneratedId(generateEntityId());
           setName("");
           setFormat(feed?.format ?? "adblock");
+          setDomainsAs("exact");
+          setStrictHostnames(false);
           setCategory(feed?.category ?? "mixed");
+          setCategoryTouched(false);
           setReplace(false);
-          if (feed && !feed.provider) void fileQuery.refetch();
+          if (isManualExisting) void fileQuery.refetch();
         }
       }}
       apply={handleImport}
     >
       <p>Maximum file size: {fmt(maxMib)} MiB (up to 32× for Picket JSON exports).</p>
+      {fileReadError && (
+        <Note
+          severity="warning"
+          title="Could not check current file version"
+          action={
+            <button type="button" className="text-link" onClick={() => void fileQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(fileQuery.error)}</p>
+        </Note>
+      )}
       {!feed && (
         <>
           <label className="field">
-            <span>Feed name (optional for Picket/MISP exports)</span>
+            <span>
+              {source.info?.declared?.id
+                ? `Feed name (optional; export declares "${escapeControl(source.info.declared.name || source.info.declared.id)}")`
+                : "Feed name (optional for Picket exports)"}
+            </span>
             <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="Imported list" />
           </label>
-          <div className="field">
-            <span>Format (for plain list files)</span>
-            <Choice
-              label="Import format"
-              value={format}
-              options={FORMAT_OPTIONS}
-              onChange={(v) => setFormat(v as FeedFormat)}
-            />
-          </div>
-          <div className="field">
-            <span>Category</span>
-            <Choice
-              label="Import category"
-              value={category}
-              options={CATEGORY_OPTIONS}
-              onChange={(v) => setCategory(v as Category)}
-            />
-          </div>
+          {showBareListOptions && (
+            <>
+              <div className="field">
+                <span>Format (for plain list files)</span>
+                <Choice
+                  label="Import format"
+                  value={format}
+                  options={FORMAT_OPTIONS}
+                  onChange={(v) => setFormat(v as FeedFormat)}
+                />
+              </div>
+              {format === "plain" && (
+                <div className="field">
+                  <span>Domain matching</span>
+                  <Choice
+                    label="Import domain matching"
+                    value={domainsAs}
+                    options={[
+                      { value: "exact", label: DOMAINS_AS.exact?.label ?? "The name itself" },
+                      { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "The name and its subdomains" },
+                    ]}
+                    onChange={(v) => setDomainsAs(v as "exact" | "subdomains")}
+                  />
+                </div>
+              )}
+              <Toggle
+                label="Strict hostnames"
+                help="Require valid IDNA2008 hostname literals when parsing entries."
+                value={strictHostnames}
+                onChange={setStrictHostnames}
+              />
+            </>
+          )}
+          {showCategoryChoice && (
+            <div className="field">
+              <span>Category</span>
+              <Choice
+                label="Import category"
+                value={category}
+                options={CATEGORY_OPTIONS}
+                onChange={(v) => {
+                  setCategory(v as Category);
+                  setCategoryTouched(true);
+                }}
+              />
+            </div>
+          )}
         </>
       )}
-      {feed && !feed.provider && <Toggle label="Replace existing entries" value={replace} onChange={setReplace} />}
+      {isManualExisting && (
+        <>
+          <Toggle label="Replace existing entries" value={replace} onChange={setReplace} />
+          {replace && (
+            <Note severity="warning">
+              <p>
+                Replacing overwrites every existing rule and comment in {escapeControl(feed?.name || feed?.id || "")}.
+              </p>
+            </Note>
+          )}
+        </>
+      )}
       <label className="field">
         <span>Choose file</span>
         <input
@@ -424,7 +557,11 @@ function ImportFeedPanel({
           placeholder="||example.org^"
         />
       </label>
-      {fileError && <Note severity="warning">{fileError}</Note>}
+      {(fileError || previewMismatch) && (
+        <Note severity="warning">
+          <p>{fileError || previewMismatch}</p>
+        </Note>
+      )}
       <small>
         <output>{importStatusText(reading, source)}</output>
       </small>
