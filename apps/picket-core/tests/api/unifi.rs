@@ -3879,6 +3879,51 @@ async fn assignment_pruning_uses_unifi_window_at_both_retention_boundaries() {
     }
 }
 
+/// Reads dated while Core's clock ran ahead don't keep `unifi_read_failed` open once the clock
+/// steps back: a newer stored read still resolves it, both the recovery read that replaces the
+/// future-dated snapshot and a later one after a fresh rejection (#1431).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_failed_resolves_after_core_clock_steps_back() {
+    let base = Timestamp::from_second(1_796_500_000).unwrap();
+    let time = picket_core::clock::ManualTime::starting_at(base + jiff::SignedDuration::from_hours(2));
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let no_groups = |id: &str| {
+        let mut r = read(id, time.now(), true, "Emma");
+        r["capabilities"]["groups"] = json!(false);
+        r["site"]["groups"] = json!([]);
+        r["site"]["clients"][0]["groups"] = json!([]);
+        r
+    };
+    let post = async |r: &Value, stored: bool| {
+        let (st, v) = post_read(&c, &e1, r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(stored)), "{v}");
+    };
+    let open = async || {
+        let (_, a) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+        a["items"].as_array().map_or(0, Vec::len)
+    };
+
+    post(&read("r-future", time.now(), true, "Emma"), true).await;
+    time.advance(Duration::from_secs(10));
+    post(&no_groups("r-rej-future"), false).await;
+    assert_eq!(open().await, 1);
+
+    time.step_wall(jiff::SignedDuration::from_hours(-2));
+    post(&read("r-rec", time.now(), true, "Emma"), true).await;
+    assert_eq!(open().await, 0, "the recovery read resolves it");
+
+    time.advance(Duration::from_secs(60));
+    post(&no_groups("r-rej"), false).await;
+    assert_eq!(open().await, 1);
+    time.advance(Duration::from_secs(60));
+    post(&read("r-ok", time.now(), true, "Emma"), true).await;
+    assert_eq!(
+        open().await,
+        0,
+        "the future-dated reads still held don't block it"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clock_set_back_recovery_removes_future_dated_membership_rows() {
     let base = Timestamp::from_second(1_796_500_000).unwrap();

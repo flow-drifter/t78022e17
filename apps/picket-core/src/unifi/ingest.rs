@@ -35,7 +35,8 @@ use crate::edge_api::api::{BODY_DEADLINE, BodyError, error, read_capped, refused
 use crate::error::CoreError;
 use crate::state::SharedState;
 
-/// The alert a read core refuses to store raises, per edge; a complete read resolves it.
+/// The alert a read core refuses to store raises, per edge; a stored complete read newer than
+/// every other complete read resolves it.
 pub const READ_FAILED: &str = "unifi_read_failed";
 
 pub(super) const NO_CONTROLLER: &str = "no_controller";
@@ -809,8 +810,20 @@ fn record_read_alert(
         None => {
             // Only a read that takes the snapshot shows the reads work again, and only when no
             // complete read observed at or after it is held: a late read older than the
-            // rejection that raised the alert says nothing of the controller now.
-            if !stored || super::store::later_complete_read(tx, ctx.edge, &inv.read_id, ctx.observed_s)? {
+            // rejection that raised the alert says nothing of the controller now. Reads dated
+            // past the skew `store_complete_site` allows are left out, as they are there.
+            let ahead = ctx.now.as_second().saturating_add(super::MAX_SKEW_S);
+            let future =
+                jiff::Timestamp::from_second(ahead.saturating_add(1)).unwrap_or(jiff::Timestamp::MAX);
+            if !stored
+                || super::store::later_complete_read(
+                    tx,
+                    ctx.edge,
+                    &inv.read_id,
+                    ctx.observed_s,
+                    &crate::util::ts(&future),
+                )?
+            {
                 return Ok(());
             }
             ctx.alerts.resolve_in(
