@@ -77,9 +77,11 @@ pub fn is_relevant_address_event(line: &str) -> bool {
 
 /// Returns true iff an `ip -4 monitor address route` line reports an IPv4 default route added
 /// (not deleted), in any table: UniFi gateways keep WAN default routes in policy tables (201 and
-/// up). Unreachable and blackhole defaults don't count.
+/// up). Unreachable and blackhole defaults don't count, nor one over a link that is down (another
+/// WAN's, unplugged), which would only spend the restart's cooldown.
 pub fn is_default_route_added(line: &str) -> bool {
-    line.split_whitespace().next() == Some("default")
+    let mut tokens = line.split_whitespace();
+    tokens.next() == Some("default") && !tokens.any(|t| t == "linkdown")
 }
 
 /// systemd-timesyncd's flag, present once it has synchronised the clock since boot.
@@ -591,6 +593,9 @@ mod tests {
             "unreachable default table 201 metric 4278198272"
         ));
         assert!(!is_default_route_added("blackhole default"));
+        assert!(!is_default_route_added(
+            "default via 198.51.100.1 dev eth9 table 202 proto dhcp linkdown"
+        ));
         assert!(!is_default_route_added(
             "203.0.113.0/24 dev eth4 proto kernel scope link src 203.0.113.10"
         ));

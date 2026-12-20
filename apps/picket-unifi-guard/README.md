@@ -290,7 +290,8 @@ On a fresh install before provisioning, `try-restart` leaves `watch` stopped; wh
 (which performs a startup reconcile against the controller). The oneshot guard and files services,
 check timer, and `unifi-core.service` are not restarted automatically during `install`.
 
-1. Store a local UniFi admin API key (only needed for `provision-unifi`):
+1. Store a local UniFi admin API key. `provision-unifi`, `unprovision-unifi`, `watch` and
+   `check --repair` use it, so keep it on the gateway:
 
    ```sh
    install -m 600 /dev/null /data/picket-unifi-guard/unifi-api-key
@@ -354,23 +355,25 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
 ## Picket's local DNS recovery
 
 `picket-edge-helper dns-bypass on`, the local recovery when the edge is down
-(`docs/unifi-dns-redirection.md`), does not restore DNS through the gateway while this guard is
-active. Queries to the gateway reach UniFi's own resolver, and the guard blocks what it forwards:
-Layer 1 drops it in `*raw OUTPUT` (in enforce mode), and Layer 2's SNAT exemption covers only
-Picket's user and DHCP, whatever Layer 1's mode. The guard keeps no exception for it, since a
+(`docs/unifi-dns-redirection.md`), does not restore DNS through the gateway while this guard
+enforces Layer 1 or has Layer 2 provisioned. Queries to the gateway reach UniFi's own resolver, and
+the guard blocks what it forwards: Layer 1 drops it in `*raw OUTPUT` (in enforce mode; monitor mode
+only logs), and Layer 2's SNAT exemption covers only Picket's user and DHCP, whatever Layer 1's
+mode. The guard keeps no exception for it, since a
 gateway resolver forwarding to any upstream is the egress it exists to block; `dns-bypass on`
 warns when it finds the guard's hooks. Until the edge is back, give clients an outside resolver
-(the network's DHCP DNS server), or lift the guard. Disable its units first: otherwise
-`check --repair` puts it back within 10 minutes, and a reboot puts it back at boot.
-`unprovision-unifi` needs the UniFi controller and the API key, and `remove` refuses while the
-Layer 2 SNAT rules are still in the firewall, so with the controller down only clients set to an
-outside resolver by hand get answers.
+(the network's DHCP DNS server), or lift the guard. Stop its timer, check and watch service
+first, or `check --repair` puts it back within 10 minutes. Disable its units only once the guard is
+lifted, or a reboot puts it back at boot; disabling them while UniFi still holds the SNAT rules
+would drop Picket's exemption at the next boot. `unprovision-unifi` needs the UniFi controller and
+the API key, and `remove` refuses while the Layer 2 SNAT rules are still in the firewall, so with
+the controller down only clients set to an outside resolver by hand get answers.
 
 ```sh
-systemctl disable --now picket-unifi-guard.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service
-systemctl stop picket-unifi-guard-check.service
-/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi
-/data/picket-unifi-guard/picket-unifi-guard remove
+systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
+/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi &&
+  /data/picket-unifi-guard/picket-unifi-guard remove &&
+  systemctl disable --now picket-unifi-guard.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service
 ```
 
 Once the edge is back (and `dns-bypass off`), enable the units again and provision the guard as in
