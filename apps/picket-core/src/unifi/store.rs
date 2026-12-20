@@ -800,6 +800,22 @@ pub fn prune_reads(tx: &Transaction, edge: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Whether `edge` has a complete read without a controller error, other than `read_id`, observed
+/// at or after `observed_at` (both formatted by `util::ts`, so they compare as text).
+pub fn later_complete_read(
+    tx: &Transaction<'_>,
+    edge: &str,
+    read_id: &str,
+    observed_at: &str,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM unifi_reads WHERE edge_id = ?1 AND complete = 1
+           AND error_code IS NULL AND read_id <> ?2 AND observed_at >= ?3)",
+        params![edge, read_id, observed_at],
+        |r| r.get(0),
+    )
+}
+
 /// The observed time of `edge`'s snapshot.
 pub fn snapshot_observed(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<Option<String>> {
     tx.query_row(

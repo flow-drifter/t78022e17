@@ -737,9 +737,9 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
     assert_eq!(alerts["items"], json!([]), "a controller error alone: {alerts}");
     // A complete read core refuses (no networks, where the snapshot has some) raises it at
-    // once; a later read failing with a controller error leaves it open, and the next complete
-    // read (`r0` below) resolves it. A read core has, or one older than the snapshot, renews
-    // nothing.
+    // once; a later read failing with a controller error leaves it open, and only the next
+    // complete read core stores (`r4` below) resolves it. A read core has, or one older than the
+    // snapshot, renews and resolves nothing.
     let mut empty = read("r2b", Timestamp::now(), true, "Changed");
     empty["site"]["networks"] = json!([]);
     let (st, v) = post_read(&c, &e1, &empty).await;
@@ -774,7 +774,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (_, v) = post_read(&c, &e1, &read("r0", older, true, "Emma")).await;
     assert_eq!(v["stored"], false, "an older read never replaces the snapshot");
     let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
-    assert_eq!(alerts["items"], json!([]), "{alerts}");
+    assert_eq!(alerts["items"].as_array().map(Vec::len), Some(1), "{alerts}");
     // A read dated ahead of core is refused: it could never be aged.
     let ahead = Timestamp::now() + jiff::SignedDuration::from_hours(48);
     assert_error(
@@ -1343,6 +1343,81 @@ async fn asked(c: &common::Core, edge: &FakeEdge) -> Vec<(String, Value)> {
     l.into_iter()
         .map(|w| (w.id, serde_json::to_value(w.op).unwrap()))
         .collect()
+}
+
+/// A `unifi_read_failed` raised by a rejected complete read (`capability_lost` or
+/// `empty_networks`) stays open for complete reads that don't show the controller works again:
+/// one older than or equal to the snapshot, one Core already has, and one Core stores but that is
+/// no newer than the rejection. Only a stored read newer than the rejection resolves it (#1431).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_newer_stored_read_resolves_a_rejected_read() {
+    for code in ["capability_lost", "empty_networks"] {
+        let (c, e1, _e2) = setup(json!({})).await;
+        let now = Timestamp::now();
+        let at = |s: i64| now - jiff::SignedDuration::from_secs(s);
+        let good = |id: &str, t: Timestamp| read(id, t, true, "Emma");
+        let open = async || {
+            let (_, a) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+            a["items"].as_array().cloned().unwrap_or_default()
+        };
+        let still_open = async |what: &str| {
+            let items = open().await;
+            assert_eq!(
+                items.len(),
+                1,
+                "{code}: {what} must leave the alert open: {items:?}"
+            );
+            assert_eq!(items[0]["details"]["code"], code, "{code}: {what}: {items:?}");
+            assert_eq!(items[0]["count"], 1, "{code}: {what} raised it again: {items:?}");
+        };
+        let post = async |r: &Value, stored: bool, what: &str| {
+            let (st, v) = post_read(&c, &e1, r).await;
+            assert_eq!(
+                (st, &v["stored"]),
+                (StatusCode::OK, &json!(stored)),
+                "{code}: {what}: {v}"
+            );
+        };
+
+        post(&good("r1", at(600)), true, "the first snapshot").await;
+        let mut rejected = good("r-rej", at(300));
+        if code == "capability_lost" {
+            rejected["capabilities"]["groups"] = json!(false);
+            rejected["site"]["groups"] = json!([]);
+            rejected["site"]["clients"][0]["groups"] = json!([]);
+        } else {
+            rejected["site"]["networks"] = json!([]);
+        }
+        post(&rejected, false, "the rejection").await;
+        still_open("the rejection").await;
+
+        post(&good("r-old", at(700)), false, "a read older than the snapshot").await;
+        still_open("a read older than the snapshot").await;
+        post(&good("r-same", at(600)), false, "a read as old as the snapshot").await;
+        still_open("a read as old as the snapshot").await;
+        post(&good("r1", at(600)), false, "the snapshot's read again").await;
+        still_open("the snapshot's read again").await;
+        post(&rejected, false, "the rejection again").await;
+        still_open("the rejection again").await;
+        // Newer than the snapshot, so stored, but older than the rejection.
+        post(
+            &good("r-between", at(400)),
+            true,
+            "a read between snapshot and rejection",
+        )
+        .await;
+        still_open("a read between snapshot and rejection").await;
+        // Newer than the snapshot it now holds, so stored, but as old as the rejection.
+        post(&good("r-tie", at(300)), true, "a read as old as the rejection").await;
+        still_open("a read as old as the rejection").await;
+
+        post(&good("r-new", at(100)), true, "a read newer than the rejection").await;
+        assert_eq!(
+            open().await,
+            Vec::<Value>::new(),
+            "{code}: a newer stored read resolves it"
+        );
+    }
 }
 
 /// A client's or device's profiles are set through Picket's own groups, on a recent read's role
