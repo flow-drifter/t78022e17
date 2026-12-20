@@ -177,6 +177,7 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
       },
     ];
     let firstDismissStillOwned = true;
+    let policyReadFailed = false;
     const putPolicyCalls: unknown[] = [];
     const dismissCalls: string[] = [];
 
@@ -218,7 +219,7 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
             bindings: [],
           },
         ],
-        policies: () => policies,
+        policies: () => policyReadFailed ? reply(503, { error: { code: "unavailable", message: "Unavailable" } }) : policies,
         extra: [
           {
             method: "PUT",
@@ -287,6 +288,11 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(await screen.findByText("Routed (VPN) network")).toBeInTheDocument();
     expect(screen.getByText("Policy can only be turned off")).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeDisabled();
+    policyReadFailed = true;
+    await v3.qc.invalidateQueries({ queryKey: ["unifi"] });
+    await screen.findByText("Showing last loaded network policy");
+    expect(screen.getByRole("button", { name: "Turn policy off" })).toBeEnabled();
+    policyReadFailed = false;
     fireEvent.click(screen.getByRole("button", { name: "Turn policy off" }));
     expect(await screen.findByText("Network policy turned off")).toBeInTheDocument();
     expect(putPolicyCalls[0]).toMatchObject({
@@ -355,14 +361,16 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
       },
     ];
     let firstSaveStale = true;
+    let refreshFailed = false;
+    const unavailable = () => reply(503, { error: { code: "unavailable", message: "Unavailable" } });
     const deletedPayloads: unknown[] = [];
 
     mockApi(
       baseRoutes({
         // No current network, no policy row, no NAT row, and controller has no complete read yet.
-        networks: () => [],
+        networks: () => refreshFailed ? unavailable() : [],
         policies: () => [],
-        bindings: () => bindings,
+        bindings: () => refreshFailed ? unavailable() : bindings,
         status: () => ({
           edges: [
             {
@@ -433,6 +441,12 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     // Preview removal, hit 409 snapshot_changed, re-preview, and remove both bindings together.
     fireEvent.click(screen.getByRole("button", { name: "Preview removal" }));
     expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
+    refreshFailed = true;
+    await view.qc.invalidateQueries({ queryKey: ["unifi"] });
+    await screen.findByText("Showing last loaded network inventory");
+    await within(screen.getByRole("tabpanel", { name: "Settings" })).findByText("Showing last loaded network assignments");
+    expect(screen.getByRole("button", { name: "Remove assignments" })).toBeEnabled();
+    refreshFailed = false;
     fireEvent.click(screen.getByRole("button", { name: "Remove assignments" }));
     expect(await screen.findByText("Preview out of date")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Remove assignments" })).toBeDisabled();

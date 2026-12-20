@@ -1211,21 +1211,28 @@ function OrphanedAdditionalFieldset({
 
 function NamedAdditionalProfilesFieldset({
   profiles,
+  removalOnly,
   draftPrimary,
   savedAdditional,
   draftAdditional,
   onToggle,
 }: Readonly<{
   profiles: readonly ProfileDef[];
+  removalOnly: boolean;
   draftPrimary: string;
   savedAdditional: readonly string[];
   draftAdditional: readonly string[];
   onToggle: (profileId: string, checked: boolean) => void;
 }>) {
+  const selected = [...new Set([...savedAdditional, ...draftAdditional])];
+  const choices = removalOnly
+    ? selected.map((value) => ({ value, label: profileDisplayName(profiles, value) }))
+    : profileChoices(profiles, selected);
+  if (!choices.length) return null;
   return (
     <fieldset className="field">
       <legend>Additional profiles (named DoH / DoT)</legend>
-      {profileChoices(profiles, [...savedAdditional, ...draftAdditional])
+      {choices
         .filter(({ value }) => value !== draftPrimary)
         .map(({ value, label }) => (
           <label key={value} className="row">
@@ -1478,10 +1485,11 @@ function NetworkAssignmentEditor({
           />
         )}
 
-        {draftPrimary && !upsertsBlocked && (
+        {draftPrimary && !isWan && !isDisabled && profilesStatus !== "pending" && (
           <NamedAdditionalProfilesFieldset
             savedAdditional={savedAdditional}
             profiles={profiles}
+            removalOnly={upsertsBlocked}
             draftPrimary={draftPrimary}
             draftAdditional={draftAdditional}
             onToggle={(pid, checked) => {
@@ -1745,7 +1753,7 @@ function NetworkPolicyEditor({ policyRow, stale }: Readonly<{ policyRow: PolicyR
               <button
                 type="button"
                 className="action secondary"
-                disabled={stale || savePolicy.isPending}
+                disabled={savePolicy.isPending}
                 onClick={() => void handleTurnOff()}
               >
                 {savePolicy.isPending ? "Turning off…" : "Turn policy off"}
@@ -2647,7 +2655,7 @@ function NetworkInspectorAssignmentPanel({
   additional: BindingView[];
   profiles: ProfileDef[];
   generationForCleanup: string;
-  networksQuery: Pick<UseQueryResult, "status" | "errorUpdateCount">;
+  networksQuery: Pick<UseQueryResult, "status" | "errorUpdateCount" | "isLoadingError">;
   bindingsQuery: Pick<UseQueryResult, "status" | "errorUpdateCount" | "isLoadingError">;
   profilesQuery: Pick<UseQueryResult, "status" | "errorUpdateCount">;
 }>) {
@@ -2674,7 +2682,8 @@ function NetworkInspectorAssignmentPanel({
       />
     );
   }
-  if (stale) return null;
+  // Cached inactive bindings can still be removed. Core validates the preview token at save.
+  if (networksQuery.isLoadingError) return null;
   if (networksQuery.status === "pending") {
     return (
       <Section title="Network profile assignment">

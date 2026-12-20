@@ -40,9 +40,13 @@ describe("every paged list guards Load more against in-flight refreshes", () => 
           new RegExp(`isFetching=\\{${queryVar}\\.isFetching\\}`).test(context) &&
           /disabled=\{isFetching\}/.test(src);
         const loadingPropGuarded = new RegExp(`loading:\\s*${queryVar}\\.isFetching`).test(context);
+        // A retry can share one handler for multiple reads. Each busy query must be skipped.
+        const guardedRetry = src.slice(Math.max(0, idx - 260), idx).trimEnd().replace(/\s+/g, " ").endsWith(
+          `if (${queryVar}.isFetching) continue; if (${queryVar}.isFetchNextPageError) void`,
+        );
 
         expect(
-          inlineGuarded || propGuarded || loadingPropGuarded,
+          inlineGuarded || propGuarded || loadingPropGuarded || guardedRetry,
           `${file}: ${queryVar}.fetchNextPage() must disable its Load more button on ${queryVar}.isFetching`,
         ).toBe(true);
         checked.push(`${file}:${queryVar}`);

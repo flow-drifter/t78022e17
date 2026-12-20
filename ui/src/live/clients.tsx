@@ -747,6 +747,7 @@ export function LiveClientsPage({
         seenPendingWithClients={seenQuery.isPending && (clientsQuery.data?.length ?? 0) > 0}
         onRetrySeen={() => {
           for (const query of failedReads) {
+            if (query.isFetching) continue;
             if (query.isFetchNextPageError) void query.fetchNextPage();
             else void query.refetch();
           }
