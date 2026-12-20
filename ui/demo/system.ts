@@ -103,7 +103,12 @@ interface SystemState {
   /** The keys stored (`SettingsView.stored`): a key not listed follows its default. */
   stored: Set<string>;
   secrets: { name: string; has_value: boolean }[];
-  account: { theme: "light" | "dark" | null; initial_password: boolean; password_changed_at: string | null };
+  account: {
+    theme: "light" | "dark" | null;
+    compact_rows: boolean;
+    initial_password: boolean;
+    password_changed_at: string | null;
+  };
 }
 
 const states = new WeakMap<DemoState, SystemState>();
@@ -149,7 +154,7 @@ function system(s: DemoState): SystemState {
       // The name this page answers to is the demo's own (network.ts `webNames`), set there.
       stored: new Set([...view.stored, "web.names"]),
       secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
-      account: { theme: null, initial_password: false, password_changed_at: iso(s.startedAt) },
+      account: { theme: null, compact_rows: false, initial_password: false, password_changed_at: iso(s.startedAt) },
     };
     states.set(s, st);
   }
@@ -723,13 +728,17 @@ export function withSystem(inner: Inner): Inner {
       const b = body as Record<string, unknown> | undefined;
       if (!b || typeof b !== "object" || Array.isArray(b)) return refuse(400, "bad_request", "invalid account preferences");
       const keys = Object.keys(b);
-      if (!("theme" in b) || keys.some((k) => k !== "theme")) {
-        return refuse(422, "invalid", "theme is required and unknown fields are not allowed");
+      if (keys.length === 0 || keys.some((k) => k !== "theme" && k !== "compact_rows")) {
+        return refuse(422, "invalid", "name theme or compact_rows, and nothing else");
       }
-      if (b.theme !== null && b.theme !== "light" && b.theme !== "dark") {
+      if ("theme" in b && b.theme !== null && b.theme !== "light" && b.theme !== "dark") {
         return refuse(422, "invalid", "theme must be light, dark or null");
       }
-      st.account.theme = b.theme;
+      if ("compact_rows" in b && typeof b.compact_rows !== "boolean") {
+        return refuse(422, "invalid", "compact_rows must be true or false");
+      }
+      if ("theme" in b) st.account.theme = b.theme as "light" | "dark" | null;
+      if ("compact_rows" in b) st.account.compact_rows = b.compact_rows as boolean;
       return ok({ user: "admin", provider: "local", ...st.account });
     }
 

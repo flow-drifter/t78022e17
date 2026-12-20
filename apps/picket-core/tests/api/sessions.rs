@@ -1296,15 +1296,22 @@ async fn account_preferences_first_login_and_password_bounds() {
         assert_eq!(body["theme"], "dark");
     }
     let r = put(json!({"theme": null})).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["theme"], Value::Null);
     assert_eq!(body["compact_rows"], true);
-    let r = put(json!({"theme": "dark", "compact_rows": true})).await.unwrap();
+    // Both in one body change both.
+    let r = put(json!({"theme": "dark", "compact_rows": false}))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
     let body: Value = r.json().await.unwrap();
     assert_eq!(
         (&body["theme"], &body["compact_rows"]),
-        (&json!("dark"), &json!(true))
+        (&json!("dark"), &json!(false))
     );
+    let r = put(json!({"compact_rows": true})).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
 
     // Empty, control characters, and >1,024 UTF-8 bytes are rejected; 1,024 bytes and short passwords work.
     let over_utf8 = "é".repeat(513);

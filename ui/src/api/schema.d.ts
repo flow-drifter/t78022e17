@@ -10681,7 +10681,7 @@ export type TemporaryAllows = {
 };
 
 /**
- * Required nullable theme field for `PUT account/preferences` (`light`, `dark`, or `null`).
+ * The `theme` of `PUT account/preferences`: `light`, `dark`, or `null` to follow the browser.
  */
 export type ThemeChoice = UiTheme | null;
 
@@ -11857,6 +11857,10 @@ export type PutAccountPreferencesErrors = {
      * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
+    /**
+     * `invalid`: the body names no preference, or a value core doesn't take; nothing was saved.
+     */
+    422: Error;
     /**
      * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
      */

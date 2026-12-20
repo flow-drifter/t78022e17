@@ -36,7 +36,7 @@ describe("the demo Secrets endpoint", () => {
     expect(request("GET", "/instance/backup").status).toBe(403);
   });
 
-  it("persists account theme preferences and enforces password policy without a 12-character minimum", () => {
+  it("persists account theme and Compact rows preferences and enforces password policy without a 12-character minimum", () => {
     const request = demo();
     expect(request("GET", "/account")).toMatchObject({ status: 200, body: { user: "admin", provider: "local", theme: null, initial_password: false } });
     expect(request("PUT", "/account/preferences", { theme: "dark" })).toMatchObject({ status: 200, body: { theme: "dark" } });
@@ -44,6 +44,11 @@ describe("the demo Secrets endpoint", () => {
     expect(request("PUT", "/account/preferences", { theme: null })).toMatchObject({ status: 200, body: { theme: null } });
     expect(request("PUT", "/account/preferences", {}).status).toBe(422);
     expect(request("PUT", "/account/preferences", { theme: "sepia" }).status).toBe(422);
+    expect(request("GET", "/account")).toMatchObject({ body: { compact_rows: false } });
+    expect(request("PUT", "/account/preferences", { compact_rows: true })).toMatchObject({ status: 200, body: { theme: null, compact_rows: true } });
+    expect(request("PUT", "/account/preferences", { theme: "dark" })).toMatchObject({ status: 200, body: { theme: "dark", compact_rows: true } });
+    expect(request("PUT", "/account/preferences", { compact_rows: null }).status).toBe(422);
+    expect(request("PUT", "/account/preferences", { compact_rows: true, extra: 1 }).status).toBe(422);
 
     expect(request("POST", "/account/password", { current: "wrong", new: "a" }).status).toBe(403);
     expect(request("POST", "/account/password", { current: "old", new: "" }).status).toBe(422);
