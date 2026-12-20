@@ -880,7 +880,8 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     save(&c, "wg", "||x.other.example^\n||y.other.example^\n").await;
     build(&c, "wb").await.unwrap();
     idle(&c).await;
-    // An allow finding on wb, as a downloaded allow feed would make one (none in tests).
+    // An allow finding on wb (and its allow_override alert), as a downloaded allow feed would make
+    // one (none in tests).
     c.state
         .db
         .write(|db| {
@@ -894,13 +895,54 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
         })
         .await
         .unwrap();
+    c.state
+        .alerts
+        .raise(
+            picket_core::alerts::RaiseSpec::new(
+                "allow_override",
+                picket_core::alerts::Severity::Info,
+                "allow_override:allow-common:wb",
+                "Allow bundle allow-common overrides blocks of bundle wb",
+                json!({
+                    "by_bundle": "allow-common",
+                    "pair": "wb",
+                    "new": 1,
+                    "sample": ["ads.mycompany.example"],
+                    "open_findings": 1,
+                }),
+            )
+            .bundle("wb"),
+        )
+        .await
+        .unwrap();
 
     // A-40: counts by kind for the feed filter; kind= narrows the items only.
     let items = |v: &Value| v["findings"]["items"].as_array().unwrap().clone();
+    let alert_keys = |v: &Value| -> Vec<String> {
+        let mut keys: Vec<String> = v["alerts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["dedupe_key"].as_str().map(str::to_string))
+            .collect();
+        keys.sort();
+        keys
+    };
     let (st, w) = get(&c, "/bundles/wb/safety-findings").await;
     assert_eq!(st, 200, "{w}");
     assert_eq!(w["counts"], json!({"warn": 3, "allow": 1, "complete": true}));
     assert_eq!(items(&w).len(), 4);
+    // Block bundle includes both its allow_override alert and feed-scoped safety_finding alerts
+    // without duplicating allow_override.
+    assert_eq!(
+        alert_keys(&w),
+        vec![
+            "allow_override:allow-common:wb",
+            "safety_finding:warn-common:wf",
+            "safety_finding:warn-common:wg",
+        ],
+        "block bundle safety-findings must include feed-scoped and allow alerts once: {w}"
+    );
     let (_, w) = get(&c, "/bundles/wb/safety-findings?feed=wg").await;
     assert_eq!(w["counts"], json!({"warn": 2, "allow": 0, "complete": true}));
     assert!(
@@ -917,11 +959,40 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     assert!(w["findings"]["next_cursor"].is_null(), "{w}");
     let (st, _) = get(&c, "/bundles/wb/safety-findings?kind=block").await;
     assert_eq!(st, 400);
-    // A reference bundle's findings: by the block feed, or by its own feed that raised them.
+    // A reference bundle's findings and alerts include its feed-scoped safety_finding alerts.
     let (_, w) = get(&c, "/bundles/warn-common/safety-findings?feed=wf").await;
     assert_eq!(w["counts"]["warn"], 1, "{w}");
+    assert_eq!(
+        alert_keys(&w),
+        vec!["safety_finding:warn-common:wf", "safety_finding:warn-common:wg",],
+        "reference bundle safety-findings must include its safety_finding alerts: {w}"
+    );
     let (_, w) = get(&c, "/bundles/warn-common/safety-findings?feed=manual-warn").await;
     assert_eq!(w["counts"]["warn"], 3, "{w}");
+    // The allow bundle sees its allow_override alert via details.by_bundle / warnings.
+    let (_, w_allow) = get(&c, "/bundles/allow-common/safety-findings").await;
+    assert_eq!(
+        alert_keys(&w_allow),
+        vec!["allow_override:allow-common:wb"],
+        "allow bundle safety-findings must include its allow_override alert: {w_allow}"
+    );
+    // An unrelated block bundle must never receive wb's feed-scoped safety_finding alerts.
+    manual_feed(&c, "clean-f", json!({"category": "security"})).await;
+    save(&c, "clean-f", "||unrelated.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "wb-unrelated",
+        json!({"id": "wb-unrelated", "name": "Unrelated", "feeds": [{"feed": "clean-f"}]}),
+    )
+    .await;
+    build(&c, "wb-unrelated").await.unwrap();
+    idle(&c).await;
+    let (_, w_unrel) = get(&c, "/bundles/wb-unrelated/safety-findings").await;
+    assert!(
+        alert_keys(&w_unrel).is_empty(),
+        "unrelated bundle must not receive safety alerts: {w_unrel}"
+    );
 
     // A-42: the build checked wb against warn-common.
     let check = |v: &Value, bundle: &str, reference: &str| {

@@ -414,6 +414,20 @@ fn row_to_alert(r: &rusqlite::Row<'_>) -> rusqlite::Result<Alert> {
     })
 }
 
+/// Returns open alerts whose `dedupe_key` is in `keys`, newest first.
+pub(crate) fn open_by_dedupe_keys(c: &rusqlite::Connection, keys: &[String]) -> rusqlite::Result<Vec<Alert>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let json = serde_json::to_string(keys).unwrap_or_else(|_| "[]".into());
+    let mut st = c.prepare_cached(&format!(
+        "SELECT {ALERT_COLUMNS} FROM alerts
+         WHERE state = 'open' AND dedupe_key IN (SELECT value FROM json_each(?1))
+         ORDER BY last_seen DESC, id DESC"
+    ))?;
+    st.query_map([json], row_to_alert)?.collect()
+}
+
 /// New alerts per kind and in total (README §2, Bounded: each kind gets a capped share of the
 /// table; an alert that doesn't fit is dropped and counted). Repeats of existing alerts always
 /// count.

@@ -1516,6 +1516,16 @@ fn check_ip_rows(
     Ok(())
 }
 
+/// Builds the operational alert dedupe key for a warning row's `(kind, by_bundle_id, pair)`.
+pub(crate) fn alert_dedupe_key(kind: &str, by_bundle: &str, pair: &str) -> Option<String> {
+    let alert_kind = match kind {
+        "warn" => "safety_finding",
+        "allow" => "allow_override",
+        _ => return None,
+    };
+    Some(format!("{alert_kind}:{by_bundle}:{pair}"))
+}
+
 /// Applies warning changes in a transaction, raising `safety_finding` / `allow_override` for new
 /// warnings and resolving them when a pair has none open.
 pub fn apply(
@@ -1605,7 +1615,9 @@ pub fn apply(
         } else {
             ("allow_override", "bundle_id")
         };
-        let key = format!("{alert_kind}:{by}:{pair}");
+        let Some(key) = alert_dedupe_key(kind, &by, &pair) else {
+            continue;
+        };
         let open: i64 = tx.query_row(
             &format!("SELECT count(*) FROM warnings WHERE kind = ?1 AND by_bundle_id = ?2 AND {col} = ?3 AND status = 'open'"),
             params![kind, by, pair],
