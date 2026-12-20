@@ -76,10 +76,12 @@ pub fn is_relevant_address_event(line: &str) -> bool {
 }
 
 /// Returns true iff an `ip -4 monitor address route` line reports an IPv4 default route added
-/// (not deleted) in the main table.
+/// (not deleted), in any table: UniFi gateways keep WAN default routes in policy tables (201 and
+/// up). Unreachable and blackhole defaults don't count, nor one over a link that is down (another
+/// WAN's, unplugged), which would only spend the restart's cooldown.
 pub fn is_default_route_added(line: &str) -> bool {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    tokens.first() == Some(&"default") && !tokens.windows(2).any(|w| w[0] == "table" && w[1] != "main")
+    let mut tokens = line.split_whitespace();
+    tokens.next() == Some("default") && !tokens.any(|t| t == "linkdown")
 }
 
 /// systemd-timesyncd's flag, present once it has synchronised the clock since boot.
@@ -134,10 +136,10 @@ fn kick_timesync(last: &Mutex<Option<Instant>>) {
     );
 }
 
-/// Whether the main table has an IPv4 default route now.
+/// Whether any table has an IPv4 default route now.
 fn has_default_route() -> bool {
     Command::new("ip")
-        .args(["-4", "route", "show", "default"])
+        .args(["-4", "route", "show", "table", "all", "default"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -579,12 +581,20 @@ mod tests {
         assert!(is_default_route_added(
             "default via 203.0.113.1 dev eth4 table main proto dhcp"
         ));
-        // Deletions, other tables, other routes, address lines.
+        assert!(is_default_route_added(
+            "default via 203.0.113.1 dev eth4 table 201 proto static"
+        ));
+        assert!(is_default_route_added("default dev ppp0 table 202 scope link"));
+        // Deletions, unreachable defaults, other routes, address lines.
         assert!(!is_default_route_added(
             "Deleted default via 203.0.113.1 dev eth4 proto dhcp"
         ));
         assert!(!is_default_route_added(
-            "default via 203.0.113.1 dev eth4 table 201 proto static"
+            "unreachable default table 201 metric 4278198272"
+        ));
+        assert!(!is_default_route_added("blackhole default"));
+        assert!(!is_default_route_added(
+            "default via 198.51.100.1 dev eth9 table 202 proto dhcp linkdown"
         ));
         assert!(!is_default_route_added(
             "203.0.113.0/24 dev eth4 proto kernel scope link src 203.0.113.10"

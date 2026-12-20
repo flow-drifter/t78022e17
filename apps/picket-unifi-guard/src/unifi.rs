@@ -1452,7 +1452,7 @@ fn reconcile_nat_backstop(
         bail!(
             "PICKET-EGRESS-NAT exemption is not active in IPv4 *nat POSTROUTING; provisioning \
              UniFi SNAT backstop now would blackhole Picket. Run 'provision-unifi --prep-only', \
-             then 'apply' (or 'systemctl start picket-unifi-guard.service'), then 'provision-unifi' \
+             then 'apply' (or 'systemctl restart picket-unifi-guard.service'), then 'provision-unifi' \
              (or pass --force to bypass this check)."
         );
     }

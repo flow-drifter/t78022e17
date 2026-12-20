@@ -246,7 +246,7 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
   servers before the WAN's default route exists, then sleeps its poll interval (about a minute)
   and a new route doesn't wake it. Picket's edge serves DNS from its saved UniFi assignment only
   once the clock is synchronised, so `picket-unifi-guard-watch.service` also follows IPv4 default
-  routes: when one appears (or exists when it starts) while the clock is unsynchronised, it
+  routes in every routing table: when one appears (or exists when it starts) while the clock is unsynchronised, it
   restarts `systemd-timesyncd.service`, which then synchronises within a second.
 
 ## Building
@@ -290,7 +290,8 @@ On a fresh install before provisioning, `try-restart` leaves `watch` stopped; wh
 (which performs a startup reconcile against the controller). The oneshot guard and files services,
 check timer, and `unifi-core.service` are not restarted automatically during `install`.
 
-1. Store a local UniFi admin API key (only needed for `provision-unifi`):
+1. Store a local UniFi admin API key. `provision-unifi`, `unprovision-unifi`, `watch` and
+   `check --repair` use it, so keep it on the gateway:
 
    ```sh
    install -m 600 /dev/null /data/picket-unifi-guard/unifi-api-key
@@ -328,7 +329,7 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
 
    ```sh
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi --prep-only
-   systemctl start picket-unifi-guard.service picket-unifi-guard-files.service
+   systemctl restart picket-unifi-guard.service picket-unifi-guard-files.service
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi --dry-run
    /data/picket-unifi-guard/picket-unifi-guard provision-unifi
    systemctl start picket-unifi-guard-check.timer picket-unifi-guard-watch.service
@@ -354,23 +355,33 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
 ## Picket's local DNS recovery
 
 `picket-edge-helper dns-bypass on`, the local recovery when the edge is down
-(`docs/unifi-dns-redirection.md`), does not restore DNS through the gateway while this guard is
-active. Queries to the gateway reach UniFi's own resolver, and the guard blocks what it forwards:
-Layer 1 drops it in `*raw OUTPUT` (in enforce mode), and Layer 2's SNAT exemption covers only
-Picket's user and DHCP, whatever Layer 1's mode. The guard keeps no exception for it, since a
+(`docs/unifi-dns-redirection.md`), does not restore DNS through the gateway while this guard
+enforces Layer 1 or has Layer 2 provisioned. Queries to the gateway reach UniFi's own resolver, and
+the guard blocks what it forwards: Layer 1 drops it in `*raw OUTPUT` (in enforce mode; monitor mode
+only logs), and Layer 2's SNAT exemption covers only Picket's user and DHCP, whatever Layer 1's
+mode. The guard keeps no exception for it, since a
 gateway resolver forwarding to any upstream is the egress it exists to block; `dns-bypass on`
 warns when it finds the guard's hooks. Until the edge is back, give clients an outside resolver
-(the network's DHCP DNS server), or lift the guard. Stop the check timer and watch service first,
-or `check --repair` puts it back within 10 minutes:
+(the network's DHCP DNS server), or lift the guard. Stop its timer, check and watch service
+first, or `check --repair` puts it back within 10 minutes. `unprovision-unifi` needs the UniFi
+controller and the API key, and `remove` refuses while the Layer 2 SNAT rules are still in the
+firewall: with the controller down, only a guard without Layer 2 provisioned can be lifted. Disable
+its units once `remove` succeeds, or a reboot puts the guard back at boot; disabling them while
+UniFi still holds the SNAT rules would drop Picket's exemption at the next boot.
 
 ```sh
 systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
 /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi
-/data/picket-unifi-guard/picket-unifi-guard remove
+/data/picket-unifi-guard/picket-unifi-guard remove &&
+  systemctl disable --now picket-unifi-guard.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service
 ```
 
-Once the edge is back (and `dns-bypass off`), provision the guard again as in steps 3 and 4 of
-Installing on a UniFi OS Gateway; step 3 also starts the timer and watch service again.
+Once the edge is back (and `dns-bypass off`), enable the units again and provision the guard as in
+steps 3 and 4 of Installing on a UniFi OS Gateway; step 3 also starts the timer and watch service.
+
+```sh
+systemctl enable picket-unifi-guard.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service
+```
 
 ## Rollback / Removal
 
