@@ -7,6 +7,7 @@ import type { Issue, TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
+import { escapeControl } from "@/lib/text";
 import { Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
