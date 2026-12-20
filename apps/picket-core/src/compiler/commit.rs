@@ -58,23 +58,26 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let clock = cx.clock.clone();
     let entries = cx.entries.clone();
     let members = ctx.spec.members.clone();
+    // Per member feed, the rule types the bundle compiles from it.
+    let compiled: Vec<(String, Vec<String>)> = ctx
+        .spec
+        .members
+        .iter()
+        .map(|m| {
+            let types = ctx
+                .spec
+                .compiled_types(m)
+                .iter()
+                .map(|t| t.as_str().to_owned())
+                .collect();
+            (m.feed.clone(), types)
+        })
+        .collect();
     // The feeds and rule types whose rules this bundle compiles as blocks: the only ones a
     // public-suffix hit can come from (#49).
     let psl_members: super::guard::PslMembers =
         if ctx.spec.purpose == crate::config::model::BundlePurpose::Block {
-            ctx.spec
-                .members
-                .iter()
-                .map(|m| {
-                    let types = ctx
-                        .spec
-                        .compiled_types(m)
-                        .iter()
-                        .map(|t| t.as_str().to_owned())
-                        .collect();
-                    (m.feed.clone(), types)
-                })
-                .collect()
+            compiled.clone()
         } else {
             Vec::new()
         };
@@ -377,6 +380,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 &alerts,
                 &b,
                 &members,
+                &compiled,
                 &psl_members,
                 &runs,
                 &findings,

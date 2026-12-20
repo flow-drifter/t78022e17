@@ -39,18 +39,8 @@ export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
   });
   const items = query.data?.pages.flatMap((p) => p.items) ?? [];
   const total = query.data?.pages[0]?.total;
-  let body: ReactNode;
-  if (query.error) {
-    body = (
-      <Note severity="warning" title="Cancelling rules unavailable">
-        <p>{escapeControl(errorMessage(query.error))}</p>
-      </Note>
-    );
-  } else if (query.isPending) {
-    body = <p>Loading…</p>;
-  } else if (items.length === 0) {
-    body = <p>No cancelling rules are left.</p>;
-  } else {
+  let body: ReactNode = null;
+  if (items.length > 0) {
     body = (
       <ul className="sample-list">
         {items.map((item) => (
@@ -68,6 +58,10 @@ export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
         ))}
       </ul>
     );
+  } else if (query.isPending) {
+    body = <p>Loading…</p>;
+  } else if (!query.error) {
+    body = <p>No cancelling rules are left.</p>;
   }
 
   return (
@@ -76,13 +70,39 @@ export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
         Exceptions and <code>$badfilter</code> rules in feed <strong>{escapeControl(feed)}</strong> undo rules that
         other feeds of bundle <strong>{escapeControl(bundle)}</strong> add.
       </p>
+      {query.error && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title={items.length > 0 ? "Could not refresh or load more cancelling rules" : "Could not load the cancelling rules"}
+            action={
+              <button
+                type="button"
+                className="text-link"
+                disabled={query.isFetching}
+                onClick={() => {
+                  if (query.isFetchNextPageError) {
+                    void query.fetchNextPage();
+                  } else {
+                    void query.refetch();
+                  }
+                }}
+              >
+                Retry
+              </button>
+            }
+          >
+            <p>{escapeControl(errorMessage(query.error))}</p>
+          </Note>
+        </div>
+      )}
       {body}
-      {query.hasNextPage && (
+      {items.length > 0 && query.hasNextPage && (
         <div className="live-banner-actions">
           <button
             type="button"
             className="action secondary"
-            disabled={query.isFetchingNextPage}
+            disabled={query.isFetching}
             onClick={() => void query.fetchNextPage()}
           >
             {query.isFetchingNextPage ? "Loading…" : "Load more"}

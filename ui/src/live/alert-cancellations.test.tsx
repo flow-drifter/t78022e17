@@ -2,7 +2,7 @@ import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { Alert, CancellerItem } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { cancelledLabel } from "./alert-cancellations";
 import { LiveApp } from "./app";
 
@@ -37,7 +37,7 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     );
   });
 
-  it("lists every cancelling rule of the alert's feed with its line, count and sample, a page at a time", async () => {
+  it("lists every cancelling rule of the alert's feed with its line, count and sample, a page at a time, keeping them on a failed read", async () => {
     const alert: Alert = {
       id: 9,
       type: "operational",
@@ -45,13 +45,13 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
       kind: "bundle_guardrail",
       area: "lists",
       dedupe_key: "bundle_guardrail:b1:cross_feed_cancellation:adguard",
-      title: "3 rules in feed adguard cancel at least 1,003 rules of other feeds in bundle b1",
+      title: "3 rules in feed adguard cancel rules of other feeds in bundle b1 (at least 1003 cancellations; the scan couldn't check them all)",
       details: {
         warning: "cross_feed_cancellation",
         bundle: "b1",
         feed: "adguard",
         cancellers: 3,
-        cancelled: 1003,
+        cancellations: 1003,
         exhaustive: false,
         unproven: 0,
         preview: [],
@@ -76,17 +76,20 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
       canceller("||tracker.example^$badfilter", 41, 1),
     ];
     const reads: Call[] = [];
+    let failNext = true;
     mockApi([
       { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
       { method: "GET", path: "/alerts/9", body: { alert, history: [], history_dropped: 0 } },
       {
         method: "GET",
         path: "/bundles/b1/cancellations",
+        refuses: true,
         body: (c: Call) => {
           reads.push(c);
-          return c.query.get("cursor") === "page-2"
-            ? { total: 3, items: items.slice(2), next_cursor: null }
-            : { total: 3, items: items.slice(0, 2), next_cursor: "page-2" };
+          if (c.query.get("cursor") !== "page-2") return { total: 3, items: items.slice(0, 2), next_cursor: "page-2" };
+          return failNext
+            ? reply(503, { error: { code: "unavailable", message: "core busy" } })
+            : { total: 3, items: items.slice(2), next_cursor: null };
         },
       },
     ]);
@@ -101,9 +104,15 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     expect(screen.getByText(/Line 40 · Cancels 2 rules/)).toBeInTheDocument();
     expect(screen.queryByText("||tracker.example^$badfilter")).not.toBeInTheDocument();
 
+    // A failed next page keeps what was loaded and offers Retry, which reads that page again.
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("Could not refresh or load more cancelling rules")).toBeInTheDocument();
+    expect(screen.getByText("@@||example.org^")).toBeInTheDocument();
+    failNext = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("||tracker.example^$badfilter")).toBeInTheDocument();
     expect(reads.at(-1)?.query.get("cursor")).toBe("page-2");
+    expect(screen.queryByText("Could not refresh or load more cancelling rules")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
   });
 });

@@ -37,9 +37,11 @@ describe("UI WebSocket events (api.md §7)", () => {
     );
     spy.mockClear();
     applyEvent(qc, { type: "bundle_version", data: { bundle: "b" } });
+    // Only the built bundle's cancelling rules (#1345).
     expect(keys()).toEqual(
-      expect.arrayContaining(['["bundles"]', '["bundlePublicSuffixes"]', '["bundleCancellations"]', '["browser-lists"]']),
+      expect.arrayContaining(['["bundles"]', '["bundlePublicSuffixes"]', '["bundleCancellations","b"]', '["browser-lists"]']),
     );
+    expect(keys()).not.toContain('["bundleCancellations"]');
     // Events keep it fresh, so the socket's first open reads it once more.
     expect(keptByEvents(["bundlePublicSuffixes", "b", "f"])).toBe(true);
     expect(keptByEvents(["bundleCancellations", "b", "f"])).toBe(true);

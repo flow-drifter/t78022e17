@@ -1164,7 +1164,7 @@ async fn guardrails_raise_once_and_resolve() {
     assert_eq!(cancel.len(), 1, "one warning per cancelling feed");
     assert_eq!(cancel[0].dedupe_key, cancel_key("gb1", "gb"));
     assert_eq!(cancel[0].details["cancellers"], 1, "{}", cancel[0].details);
-    assert_eq!(cancel[0].details["cancelled"], 1);
+    assert_eq!(cancel[0].details["cancellations"], 1);
     assert_eq!(cancel[0].details["exhaustive"], true);
     assert_eq!(cancel[0].details["preview"][0]["rule"], "@@||ads.example^");
     // A rebuild with the rules still there raises nothing new (count stays 1).
@@ -2429,13 +2429,13 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
     assert_eq!(a.feed.as_deref(), Some("cb"));
     assert_eq!(
         a.title,
-        "5 rules in feed cb cancel 6 rules of other feeds in bundle c1"
+        "5 rules in feed cb cancel rules of other feeds in bundle c1 (6 cancellations)"
     );
     let d = &a.details;
     assert_eq!(
         (
             d["cancellers"].clone(),
-            d["cancelled"].clone(),
+            d["cancellations"].clone(),
             d["unproven"].clone()
         ),
         (json!(5), json!(6), json!(0)),
@@ -2508,7 +2508,10 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
     let a = alert_of(&c, &cancel_key("c1", "cb")).await;
     assert!(is_open(&a));
     assert_eq!(
-        (a.details["cancellers"].clone(), a.details["cancelled"].clone()),
+        (
+            a.details["cancellers"].clone(),
+            a.details["cancellations"].clone()
+        ),
         (json!(4), json!(5))
     );
     assert_eq!(a.count, count, "a summary update isn't an occurrence");
@@ -2531,11 +2534,65 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
     assert_eq!(a.details["cancellers"], 5, "{}", a.details);
 
     // The rules they cancelled leave while the cancelling rules stay: a complete scan finds no
-    // cancellation left and resolves it.
+    // cancellation left and resolves it; one resolved by hand can no longer be reopened.
+    resolve_by_hand(&c, &cancel_key("c1", "cb")).await;
     save(&c, "ca", "||other.example^\n").await;
     build(&c, "c1").await.unwrap();
-    assert!(!is_open(&alert_of(&c, &cancel_key("c1", "cb")).await));
+    let a = alert_of(&c, &cancel_key("c1", "cb")).await;
+    assert!(!is_open(&a) && !a.resolved_by_hand, "{a:?}");
     assert!(cancellations(&c, "c1").await.is_empty());
+}
+
+/// #1345: an incremental build whose exception pattern meets only the changed keys still drops
+/// the rules it checked in full and found cancelling nothing (so their feed's warning resolves),
+/// and an exception pattern's count it can't recount becomes a lower bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
+    let c = core().await;
+    for f in ["ia", "ib", "ic"] {
+        manual_feed(&c, f, json!({})).await;
+    }
+    put_entity(
+        &c,
+        "bundles",
+        "i1",
+        json!({"id": "i1", "name": "i1", "feeds": [{"feed": "ia"}, {"feed": "ib"}, {"feed": "ic"}]}),
+    )
+    .await;
+    save(&c, "ia", "||ads.example^\n||p1.example^\n").await;
+    save(&c, "ib", "@@||ads.example^\n").await;
+    save(&c, "ic", "@@/^p[0-9]\\.example$/\n").await;
+    build(&c, "i1").await.unwrap();
+    for f in ["ib", "ic"] {
+        let a = alert_of(&c, &cancel_key("i1", f)).await;
+        assert!(is_open(&a), "{a:?}");
+        assert_eq!(a.details["exhaustive"], true, "{}", a.details);
+    }
+
+    // A key added: the exception pattern meets only the changed keys, so its count can't be
+    // exact any more; the keyed exception is checked in full again.
+    save(&c, "ia", "||ads.example^\n||p1.example^\n||p2.example^\n").await;
+    build(&c, "i1").await.unwrap();
+    let found = cancellations(&c, "i1").await;
+    let p = &found[r"@@/^p[0-9]\.example$/"];
+    assert_eq!(
+        (p["proven"].clone(), p["exhaustive"].clone()),
+        (json!(true), json!(false)),
+        "{p}"
+    );
+    assert!(p["cancelled"].as_u64().unwrap() >= 1, "{p}");
+    assert_eq!(found["@@||ads.example^"]["exhaustive"], true);
+    let a = alert_of(&c, &cancel_key("i1", "ic")).await;
+    assert!(a.title.contains("at least"), "{}", a.title);
+
+    // The only rule the keyed exception cancelled leaves, on an incremental build that doesn't
+    // sweep every key: its feed's warning resolves; the pattern's stands.
+    save(&c, "ia", "||p1.example^\n||p2.example^\n").await;
+    build(&c, "i1").await.unwrap();
+    assert!(!is_open(&alert_of(&c, &cancel_key("i1", "ib")).await));
+    assert!(is_open(&alert_of(&c, &cancel_key("i1", "ic")).await));
+    let found = cancellations(&c, "i1").await;
+    assert_eq!(found.len(), 1, "{:?}", found.keys());
 }
 
 /// Issue 115: a suffix named by many rules lists only the first few of them in the suffix page,
