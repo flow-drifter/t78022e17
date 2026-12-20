@@ -814,6 +814,115 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
   });
 });
 
+describe("bounded related-alert verification", () => {
+  const detail = makeDetail({
+    id: "2026112401_e-home_boot1_206", qname: "broken.example", decision: "servfail", rcode: "SERVFAIL", answer_id: null,
+  });
+  const match = {
+    id: 1, answer_id: null, at: "2026-11-24T01:31:00Z", name: detail.qname, qtype: "A",
+    outcome: "bogus", kind: "servfail", zone: detail.qname, group: "cloudflare",
+    edges: ["e-home"], clients: ["192.0.2.15"], groups: ["cloudflare"],
+  };
+  const alert = makeDnssecBogusAlert({
+    id: 803, name: detail.qname, title: "Verified fallback alert", at: match.at, group: match.group,
+  });
+  const search = (newer: number, readAlerts: (c: Call) => unknown) => {
+    const rows = Array.from({ length: newer }, (_, i) => ({
+      ...match, id: newer + 1 - i, at: "2026-11-24T01:32:00Z", clients: ["192.0.2.99"],
+    }));
+    rows.push(match);
+    const api = mockApi(inspectorRoutes(detail, [
+      {
+        path: "/dnssec/results",
+        body: (c: Call) => {
+          const limit = Number(c.query.get("limit"));
+          return { items: rows.slice(0, limit), next_cursor: rows.length > limit ? "more" : null };
+        },
+      },
+      {
+        path: "/alerts",
+        body: (c: Call) => c.query.has("state") ? { items: [], next_cursor: null } : readAlerts(c),
+      },
+    ]));
+    renderLive("/queries/" + detail.id);
+    return api;
+  };
+
+  it.each([10, 11])("verifies a match at position %i while showing the newest validation separately", async (position) => {
+    const unrelated = { ...alert, id: 804, title: "Other zone", details: { ...alert.details, zone: "elsewhere.example" } };
+    const { calls } = search(position - 1, () => ({ items: [unrelated, alert], next_cursor: null }));
+    const link = await screen.findByRole("link", { name: /Verified fallback alert/ });
+    expect(link).toHaveAttribute("href", "/alerts/803");
+    const read = calls.find((c) => c.path === "/dnssec/results");
+    expect(read?.query.get("name")).toBe(detail.qname);
+    expect(read?.query.get("qtype")).toBe("A");
+    const dnssec = within(screen.getByText("DNSSEC validation").closest("section")!);
+    expect(dnssec.getByText(`#${position}`)).toBeInTheDocument();
+    expect(dnssec.getByText(/No answer ID was recorded/)).toBeInTheDocument();
+    expect(screen.queryByText("Other zone")).not.toBeInTheDocument();
+    expect(screen.queryByText(/search incomplete/i)).not.toBeInTheDocument();
+  });
+
+  it("reports the validation limit without linking a different client's result", async () => {
+    search(100, () => ({ items: [alert], next_cursor: null }));
+    expect(await screen.findByText(/only the newest 100 validations/i)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Verified fallback alert/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Browse traffic alerts" })).toHaveAttribute("href", "/alerts?area=traffic");
+  });
+
+  it("does not substitute a newer answer for an exact match beyond the search limit", async () => {
+    const query = { ...detail, answer_id: "reused", received_at: "2026-11-24T01:30:00Z" };
+    const newer = Array.from({ length: 10 }, (_, i) => ({
+      ...match, id: 12 - i, kind: "answer", answer_id: query.answer_id, received_at: "2026-11-24T01:31:00Z",
+    }));
+    mockApi(inspectorRoutes(query, [
+      { path: "/alerts", body: { items: [alert], next_cursor: null } },
+      {
+        path: "/dnssec/results",
+        body: (c: Call) => ({ items: newer.slice(0, Number(c.query.get("limit"))), next_cursor: "more" }),
+      },
+    ]));
+    renderLive("/queries/" + query.id);
+    await screen.findByText(/No exact match in the newest 10 validations/);
+    expect(screen.getByText("Related alert search incomplete")).toBeInTheDocument();
+    expect(screen.getByText("#12")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Verified fallback alert/ })).not.toBeInTheDocument();
+  });
+
+  it("retries a failed all-alerts read independently of the validation lookup", async () => {
+    let failed = true;
+    const api = search(0, () => failed
+      ? reply(503, { error: { code: "unavailable", message: "alert read failed" } })
+      : { items: [alert], next_cursor: null });
+    const note = (await screen.findByText("Could not load related alerts")).closest(".note")!;
+    expect(note).toHaveTextContent("alert read failed");
+    failed = false;
+    fireEvent.click(within(note as HTMLElement).getByRole("button", { name: "Retry" }));
+    await screen.findByRole("link", { name: /Verified fallback alert/ });
+    expect(screen.queryByText("Could not load related alerts")).not.toBeInTheDocument();
+    expect(api.calls.filter((c) => c.path === "/dnssec/results")).toHaveLength(1);
+  });
+
+  it.each([true, false])("distinguishes a remaining alert cursor from an exhausted search (more=%s)", async (more) => {
+    const { calls } = search(0, (c) => {
+      const id = Number(c.query.get("cursor") ?? "1");
+      const other = { ...alert, id, title: "Other zone", details: { ...alert.details, zone: "elsewhere.example" } };
+      return { items: [other], next_cursor: more || id < 40 ? String(id + 1) : null };
+    });
+    if (more) {
+      expect(await screen.findByText("Related alert search incomplete")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: "Browse traffic alerts" })).toHaveAttribute("href", "/alerts?area=traffic");
+    } else {
+      await screen.findByText("No related alerts verified.");
+      expect(screen.queryByText("Related alert search incomplete")).not.toBeInTheDocument();
+    }
+    const reads = calls.filter((c) => c.path === "/alerts" && !c.query.has("state"));
+    expect(reads).toHaveLength(40);
+    expect(reads.at(-1)?.query.get("cursor")).toBe("40");
+    expect(screen.queryByText("Other zone")).not.toBeInTheDocument();
+  });
+});
+
 describe("Late delivery refresh and partial background lookup timings (#1251)", () => {
   it("refreshes an already-mounted record without polling when log_delivery arrives, ignores unrelated records, and displays partial cached timings without inventing start_us", async () => {
     const recA = "2026112401_e-home_boot1_301";

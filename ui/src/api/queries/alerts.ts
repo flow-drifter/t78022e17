@@ -1,7 +1,7 @@
 // Alerts. (Investigate area.)
 import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "../http";
-import { fetchAllPages } from "../entities";
+import { fetchAllPages, fetchAllPagesWithMeta } from "../entities";
 import type { Alert, AlertKindView, Page, QueryParams } from "../types";
 import { qk } from "./keys";
 import { pagesLoaded, useLoadedPagesRefresh } from "./paged";
@@ -121,13 +121,13 @@ export function useOpenAlerts(refetchInterval?: number, enabled = true) {
   });
 }
 
-/** All alerts (open and resolved, bounded), for global search. */
+/** All alerts (open and resolved, bounded), shared by global search and query details. */
 export function useAllAlerts(enabled = true) {
   return useQuery({
     enabled,
     queryKey: qk.alerts({ all: true }),
     queryFn: ({ signal }) =>
-      fetchAllPages<Alert>((cursor) =>
+      fetchAllPagesWithMeta<Alert>((cursor) =>
         unwrap(client.GET("/api/ui/v1/alerts", { params: { query: { cursor, limit: 500 } }, signal })),
       ),
   });

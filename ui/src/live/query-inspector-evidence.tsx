@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, FileText, Layers, MonitorSmartphone, Router, ShieldAlert } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
+import type { useAllAlerts } from "@/api/queries/alerts";
 import { qk } from "@/api/queries/keys";
 import type {
   Alert,
@@ -371,11 +372,13 @@ export interface QueryDnssecEvidence {
   exactResult: DnssecResult | undefined;
   exactPending: boolean;
   exactError: unknown;
+  exactTruncatedAt: number | null;
   retryExact: () => void;
   latestResult: DnssecResult | undefined;
   latestResults: readonly DnssecResult[];
   latestPending: boolean;
   latestError: unknown;
+  latestTruncated: boolean;
   retryLatest: () => void;
 }
 
@@ -401,12 +404,14 @@ export function useQueryDnssecEvidence(detail: LogDetail): QueryDnssecEvidence {
     enabled: Boolean(answerId),
   });
 
+  // Only queries without an answer ID use older checks for alert verification.
+  const limit = answerId ? 1 : 100;
   const latestQuery = useQuery({
-    queryKey: [...qk.dnssecResults, "all", "by-name", cleanName.toLowerCase(), qtype],
+    queryKey: [...qk.dnssecResults, "all", "by-name", cleanName.toLowerCase(), qtype, limit],
     queryFn: ({ signal }) =>
       unwrap(
         client.GET("/api/ui/v1/dnssec/results", {
-          params: { query: { name: cleanName, qtype, limit: 10 } },
+          params: { query: { name: cleanName, qtype, limit } },
           signal,
         }),
       ),
@@ -426,11 +431,13 @@ export function useQueryDnssecEvidence(detail: LogDetail): QueryDnssecEvidence {
     exactResult,
     exactPending: Boolean(answerId) && exactQuery.isPending,
     exactError: exactQuery.error,
+    exactTruncatedAt: !exactResult && exactQuery.data?.next_cursor ? exactQuery.data.items.length : null,
     retryExact: () => void exactQuery.refetch(),
     latestResult,
     latestResults,
     latestPending: shouldShow && Boolean(cleanName && qtype) && latestQuery.isPending,
     latestError: latestQuery.error,
+    latestTruncated: !answerId && Boolean(latestQuery.data?.next_cursor),
     retryLatest: () => void latestQuery.refetch(),
   };
 }
@@ -550,6 +557,9 @@ function ExactDnssecBlock({
   }
   if (evidence.exactResult) return <FactList rows={buildDnssecResultRows(evidence.exactResult, flagged)} />;
 
+  if (evidence.exactTruncatedAt !== null) {
+    return <p>No exact match in the newest {fmt(evidence.exactTruncatedAt)} validations for this answer ID.</p>;
+  }
   const expiredFrom = isBeforeDnssecRetention(detail, coverage);
   if (expiredFrom) {
     return (
@@ -776,6 +786,43 @@ function RelatedNamedEntity({
   );
 }
 
+type AlertSearch = Pick<ReturnType<typeof useAllAlerts>, "data" | "error" | "isPending" | "refetch">;
+
+function RelatedAlertStatus({
+  search, dnssec, hasLinks, go,
+}: Readonly<{ search: AlertSearch; dnssec: QueryDnssecEvidence; hasLinks: boolean; go: Go }>) {
+  if (search.error) {
+    return (
+      <Note
+        severity="warning"
+        title="Could not load related alerts"
+        action={<button type="button" className="text-link" onClick={() => void search.refetch()}>Retry</button>}
+      >
+        <p>{errorMessage(search.error)}</p>
+      </Note>
+    );
+  }
+  if (search.data?.truncated || dnssec.latestTruncated || dnssec.exactTruncatedAt !== null) {
+    return (
+      <Note severity="warning" title="Related alert search incomplete">
+        {search.data?.truncated && <p>Only the newest {fmt(search.data.items.length)} alerts were checked.</p>}
+        {dnssec.latestTruncated && (
+          <p>Only the newest {fmt(dnssec.latestResults.length)} validations for this name and type were checked.</p>
+        )}
+        {dnssec.exactTruncatedAt !== null && (
+          <p>Only the newest {fmt(dnssec.exactTruncatedAt)} validations for this answer ID were checked.</p>
+        )}
+        <a className="text-link" {...go.link("alerts", undefined, "", undefined, undefined, { area: "traffic" })}>
+          Browse traffic alerts
+        </a>
+      </Note>
+    );
+  }
+  if (search.isPending || dnssec.latestPending || dnssec.exactPending) return <p>Checking related alerts…</p>;
+  if (dnssec.latestError || dnssec.exactError || hasLinks) return null;
+  return <p>No related alerts verified.</p>;
+}
+
 export function QueryRelatedResourcesSection({
   detail,
   edges,
@@ -789,6 +836,8 @@ export function QueryRelatedResourcesSection({
   knownDevicesPending,
   knownDevicesError,
   verifiedAlerts,
+  alertSearch,
+  dnssec,
   flagged,
   go,
 }: Readonly<{
@@ -804,6 +853,8 @@ export function QueryRelatedResourcesSection({
   knownDevicesPending: boolean;
   knownDevicesError: unknown;
   verifiedAlerts: readonly VerifiedAlertLink[];
+  alertSearch: AlertSearch;
+  dnssec: QueryDnssecEvidence;
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
@@ -868,6 +919,7 @@ export function QueryRelatedResourcesSection({
         />
       ))}
 
+      <RelatedAlertStatus search={alertSearch} dnssec={dnssec} hasLinks={verifiedAlerts.length > 0} go={go} />
       {generalAlerts.map((link) => (
         <LinkRow
           key={link.alert.id}

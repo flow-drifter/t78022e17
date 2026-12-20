@@ -17,7 +17,6 @@ import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useKnownDevices, useUnifiClients } from "@/api/queries/unifi";
 import type {
-  Alert,
   BundleDef,
   Coverage,
   EdgeView,
@@ -1212,7 +1211,6 @@ function QueryOverviewContent({
   knownDevices,
   knownDevicesPending,
   knownDevicesError,
-  allAlerts,
   checkCatalog,
   providerNames,
   knownProviders,
@@ -1233,7 +1231,6 @@ function QueryOverviewContent({
   knownDevices: readonly KnownDevice[] | undefined;
   knownDevicesPending: boolean;
   knownDevicesError: unknown;
-  allAlerts: readonly Alert[] | undefined;
   checkCatalog: QueryCheckCatalog;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
@@ -1243,6 +1240,8 @@ function QueryOverviewContent({
 }>) {
   const [existingGrantFeedback, setExistingGrantFeedback] = useState<ExistingGrantFeedback | null>(null);
   const dnssecEvidence = useQueryDnssecEvidence(detail);
+  const alertSearch = useAllAlerts();
+  const allAlerts = alertSearch.data?.items;
   const verifiedAlerts = useMemo(
     () =>
       verifyAssociatedAlerts({
@@ -1319,6 +1318,8 @@ function QueryOverviewContent({
         knownDevicesPending={knownDevicesPending}
         knownDevicesError={knownDevicesError}
         verifiedAlerts={verifiedAlerts}
+        alertSearch={alertSearch}
+        dnssec={dnssecEvidence}
         flagged={flagged}
         go={go}
       />
@@ -1480,7 +1481,6 @@ export function LiveQueryInspector({
   const edgesQuery = useEdges();
   const { profiles, bundles, feeds, providers, checkCatalog } = useQueryCheckCatalog();
   const openAlertsQuery = useOpenAlerts();
-  const allAlertsQuery = useAllAlerts();
   const detailEdge = detailQuery.data?.edge;
   const unifiClientsQuery = useUnifiClients(detailEdge, { enabled: Boolean(detailEdge) });
   const knownDevicesQuery = useKnownDevices();
@@ -1540,7 +1540,6 @@ export function LiveQueryInspector({
         knownDevices={knownDevicesQuery.data}
         knownDevicesPending={knownDevicesQuery.isPending}
         knownDevicesError={knownDevicesQuery.error}
-        allAlerts={allAlertsQuery.data}
         checkCatalog={checkCatalog}
         providerNames={providerNames}
         knownProviders={knownProviders}
