@@ -63,6 +63,7 @@ import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { CrossFeedCancellations } from "./alert-cancellations";
 import { LiveAlertEvidence } from "./alert-evidence";
+import { FeedHeldAlertSection } from "./alert-findings";
 import { shouldSelectLiveRow } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -1891,6 +1892,8 @@ function AlertKindBody({
   switch (a.kind) {
     case "edge_activation_failed":
       return <ActivationFailureSection alert={a} history={detail.history} edges={edges} go={go} />;
+    case "feed_held":
+      return <FeedHeldAlertSection alert={a} kindInfo={kindInfo} go={go} />;
     case "dns_redirect_repaired":
     case "dns_redirect_exposure":
       return (

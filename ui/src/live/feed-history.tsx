@@ -1,7 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { useFeedRun, useFeedRuns, useFeedSummaries } from "@/api/queries/lists";
+import { useAcceptFeedRun, useDiscardFeedRun, useFeedRun, useFeedRuns, useFeedSummaries } from "@/api/queries/lists";
 import type {
   ErrorSample,
   FeedStatus,
@@ -15,10 +15,12 @@ import { sum } from "@/features/feeds/state";
 import { formatSeconds } from "@/lib/format";
 import { RULE_TYPE, UPDATE_GATE, UPDATE_KIND, UPDATE_STATUS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, FactList, Note, Section, State, type FactRow } from "../../console/primitives";
+import { Action, Choice, FactList, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { useLiveSession } from "./provider";
+import { mapWriteError } from "./write-feedback";
 
 const RUNS_PAGE_LIMIT = 30;
 
@@ -207,7 +209,94 @@ function ParseDetailsBlock({ parse }: Readonly<{ parse: ParseSummary }>) {
   );
 }
 
-function TypeChangeSummaryList({ changes }: Readonly<{ changes: readonly TypeChange[] }>) {
+export function acceptOutcomeMessage(outcome: { state?: string; reason?: string | null; gate?: string | null }): {
+  error?: string;
+  notice?: string;
+} {
+  if (outcome.state === "accepted") return { notice: "Held update accepted" };
+  if (outcome.state === "queued") return { notice: "Held update queued for re-evaluation" };
+  if (outcome.state === "running") return { notice: "Held update is currently applying" };
+  if (outcome.state === "rejected") {
+    return {
+      error: outcome.reason ? `Held update was rejected: ${outcome.reason}` : "Held update was rejected by another gate.",
+    };
+  }
+  return { notice: "Held update submitted" };
+}
+
+export function FeedPendingReviewActions({
+  feedId,
+  feedLabel,
+  pending,
+  onError,
+}: Readonly<{
+  feedId: string;
+  feedLabel: string;
+  pending: NonNullable<FeedStatus["pending_update"]>;
+  onError: (message: string) => void;
+}>) {
+  const { notify } = useLiveSession();
+  const acceptRun = useAcceptFeedRun();
+  const discardRun = useDiscardFeedRun();
+
+  async function handleAccept() {
+    if (!pending.blob) return;
+    onError("");
+    try {
+      const outcome = await acceptRun.mutateAsync({ id: feedId, run: pending.run, blob: pending.blob });
+      const msg = acceptOutcomeMessage(outcome);
+      if (msg.error) {
+        onError(msg.error);
+        throw new Error(msg.error);
+      }
+      if (msg.notice) notify(msg.notice);
+    } catch (e) {
+      const message = mapWriteError(e).message;
+      onError(message);
+      throw new Error(message, { cause: e });
+    }
+  }
+
+  async function handleDiscard() {
+    onError("");
+    try {
+      await discardRun.mutateAsync({ id: feedId, run: pending.run });
+      notify("Pending update discarded");
+    } catch (e) {
+      const message = mapWriteError(e).message;
+      onError(message);
+      throw new Error(message, { cause: e });
+    }
+  }
+
+  const canAccept = pending.actions.includes("accept") && Boolean(pending.blob);
+  const canDiscard = pending.actions.includes("discard");
+
+  return (
+    <>
+      {canAccept && (
+        <Action
+          label="Accept update"
+          title="Accept held update?"
+          submit="Accept update"
+          icon={<Check size={15} />}
+          apply={handleAccept}
+        >
+          <p>
+            Apply run #{pending.run} as the active version of {escapeControl(feedLabel)}.
+          </p>
+        </Action>
+      )}
+      {canDiscard && (
+        <Action label="Discard update" title="Discard pending update?" submit="Discard" apply={handleDiscard}>
+          <p>Discard run #{pending.run}. The current active entries remain unchanged.</p>
+        </Action>
+      )}
+    </>
+  );
+}
+
+export function TypeChangeSummaryList({ changes }: Readonly<{ changes: readonly TypeChange[] }>) {
   if (changes.length === 0) return null;
   return (
     <ul className="sample-list">
