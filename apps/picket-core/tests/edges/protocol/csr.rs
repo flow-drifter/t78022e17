@@ -996,12 +996,52 @@ fn asked_to_retry(r: &str) {
     assert!(r.contains("can't be checked now"), "{r:?}");
 }
 
+/// The raw response refuses the request with `403` and no `Retry-After`.
+fn forbidden_only(r: &str) {
+    assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
+    assert!(!r.to_ascii_lowercase().contains("\r\nretry-after:"), "{r:?}");
+}
+
+/// Sends a WebSocket upgrade request (`GET /v1/session`) on an open connection and reads its HTTP
+/// response.
+async fn session_upgrade(s: &mut Tls) -> String {
+    use tokio::io::AsyncWriteExt;
+    let head = concat!(
+        "GET /v1/session HTTP/1.1\r\n",
+        "Host: core\r\n",
+        "Connection: Upgrade\r\n",
+        "Upgrade: websocket\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "\r\n",
+    );
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.flush().await.unwrap();
+    response_within(s, Duration::from_secs(10)).await
+}
+
+/// Sends one HTTP/1.1 request on a connection that core may close during initial admission, and
+/// returns whatever arrived.
+async fn try_exchange(s: &mut Tls, method: &str, path: &str, body: &[u8]) -> String {
+    use tokio::io::AsyncWriteExt;
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: core\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).await.ok();
+    s.write_all(body).await.ok();
+    s.flush().await.ok();
+    response_within(s, Duration::from_secs(10)).await
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn a_csr_whose_registration_cant_be_checked_is_asked_to_retry_and_other_requests_keep_their_answer() {
-    // #132: when the registry doesn't vouch for a key and core.db can't be read, whether the key
-    // is still registered isn't known: a CSR is asked to retry (503, Retry-After), not refused as
-    // if its key had gone. Every other request keeps its answer (refused); a confirmed denial stays
-    // 403 (the CSR tests above).
+async fn requests_whose_registration_cant_be_checked_are_asked_to_retry_and_confirmed_denials_stay_403() {
+    // When the registry doesn't vouch for a key and core.db can't be read, whether the key is
+    // still registered isn't known: every request on an admitted connection (CSR, session
+    // upgrade, config object, logs) is asked to retry (503, Retry-After) rather than refused with
+    // 403 as if the edge were waiting for approval, while a fresh connection still closes on a
+    // failed admission lookup. Once core.db is readable again requests succeed, and a confirmed
+    // key replacement, edge deletion, or unapproved key stays 403.
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     let body = csr_body("dot").to_string().into_bytes();
@@ -1012,19 +1052,69 @@ async fn a_csr_whose_registration_cant_be_checked_is_asked_to_retry_and_other_re
     assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
     let mut for_other = connect_tls(&a).await;
     let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
-    assert!(r.starts_with("HTTP/1.1 "), "{r:?}");
-    let mut for_get_csr = connect_tls(&a).await;
-    let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
-    assert!(r.starts_with("HTTP/1.1 405"), "{r:?}");
+    assert!(r.starts_with("HTTP/1.1 200"), "{r:?}");
+    let mut for_get_csr = admitted_tls(&a).await;
+    let mut for_session = admitted_tls(&a).await;
+    let mut for_logs = admitted_tls(&a).await;
+
     registration_unreadable(&c, true).await;
     asked_to_retry(&exchange(&mut for_csr, "POST", "/v1/csr", &body).await);
-    let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
-    assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
-    assert!(!r.to_ascii_lowercase().contains("\r\nretry-after:"));
-    let r = exchange(&mut for_other, "GET", &a.config_path(), b"").await;
-    assert!(r.starts_with("HTTP/1.1 403"), "{r:?}");
+    asked_to_retry(&exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await);
+    asked_to_retry(&exchange(&mut for_other, "GET", &a.config_path(), b"").await);
+    asked_to_retry(&session_upgrade(&mut for_session).await);
+    asked_to_retry(&exchange(&mut for_logs, "POST", "/v1/logs", b"{}").await);
+    // Initial admission on a fresh connection still closes without answering 403.
+    let mut fresh = connect_tls(&a).await;
+    assert_eq!(
+        try_exchange(&mut fresh, "GET", &a.config_path(), b"").await,
+        "",
+        "initial admission closes on a database read failure"
+    );
+
+    // Once core.db is readable again, every endpoint recovers.
     registration_unreadable(&c, false).await;
     assert_eq!(post_csr(&a).await.unwrap().status(), 200);
+    assert_eq!(a.config(None).await.0, 200);
+    assert_eq!(
+        a.post_logs(&[
+            json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 1, "kind": "test"})
+        ])
+        .await
+        .status(),
+        200
+    );
+    let (ws, welcome) = a.session(hello("b1")).await;
+    assert_eq!(welcome["edge_id"], a.id.as_str());
+    drop(ws);
+
+    // A confirmed key replacement on already-admitted connections stays 403 (no Retry-After).
+    let mut gone_session = admitted_tls(&a).await;
+    let mut gone_other = admitted_tls(&a).await;
+    let mut gone_logs = admitted_tls(&a).await;
+    let mut gone_csr = admitted_tls(&a).await;
+    let new = FakeEdge::new(&c, "edge-a");
+    replace_key(&c, &a.id, &new.fingerprint).await;
+    forbidden_only(&session_upgrade(&mut gone_session).await);
+    forbidden_only(&exchange(&mut gone_other, "GET", &a.config_path(), b"").await);
+    forbidden_only(&exchange(&mut gone_logs, "POST", "/v1/logs", b"{}").await);
+    forbidden_only(&exchange(&mut gone_csr, "POST", "/v1/csr", &body).await);
+
+    // A confirmed edge deletion on already-admitted connections stays 403 (no Retry-After).
+    let d = FakeEdge::registered(&c, "edge-d").await;
+    let mut del_session = admitted_tls(&d).await;
+    let mut del_other = admitted_tls(&d).await;
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(d.id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    forbidden_only(&session_upgrade(&mut del_session).await);
+    forbidden_only(&exchange(&mut del_other, "GET", &d.config_path(), b"").await);
+
+    // An unapproved key on a fresh connection still receives 403 at initial admission.
+    let unapproved = FakeEdge::new(&c, "edge-unapproved");
+    let mut unapproved_tls = connect_tls(&unapproved).await;
+    forbidden_only(&session_upgrade(&mut unapproved_tls).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1696,11 +1786,12 @@ async fn a_csr_held_back_at_the_last_allowance_while_its_key_cant_be_decoded_kee
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unreadable_name_refuses_ordinary_requests_as_before_and_admits_csr_submissions() {
-    // #132: with the registry stale (an edge's row can't be read whole: its name), ordinary
-    // requests on an established connection keep the full registration check they had, refused
-    // while the row can't be read; so does GET /v1/csr. Only a CSR submission (POST /v1/csr)
-    // judges the edge by its own id and key, which can be read: it is admitted and released.
+async fn an_unreadable_name_asks_ordinary_requests_to_retry_and_admits_csr_submissions() {
+    // With the registry stale (an edge's row can't be read whole: its name), ordinary requests on
+    // an established connection keep the full registration check (`edges::by_key`), so while the
+    // row can't be read they fail closed and ask to retry (503, Retry-After) rather than refusing
+    // with 403; so does GET /v1/csr. Only a CSR submission (POST /v1/csr) judges the edge by its
+    // own id and key, which can be read: it is admitted and released.
     let c = common::start_core(plain()).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
     let body = csr_body("dot").to_string().into_bytes();
@@ -1726,10 +1817,8 @@ async fn an_unreadable_name_refuses_ordinary_requests_as_before_and_admits_csr_s
         .await
     );
     assert!(c.state.edges.hub.registry_stale());
-    let r = exchange(&mut for_get, "GET", &a.config_path(), b"").await;
-    assert!(r.starts_with("HTTP/1.1 403"), "ordinary request: {r:?}");
-    let r = exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await;
-    assert!(r.starts_with("HTTP/1.1 403"), "GET /v1/csr: {r:?}");
+    asked_to_retry(&exchange(&mut for_get, "GET", &a.config_path(), b"").await);
+    asked_to_retry(&exchange(&mut for_get_csr, "GET", "/v1/csr", b"").await);
     let r = exchange(&mut for_post, "POST", "/v1/csr", &body).await;
     assert!(r.starts_with("HTTP/1.1 200"), "POST /v1/csr: {r:?}");
     assert!(as_a_commit(&c, format!("UPDATE edges SET name = 'edge-a' WHERE id = '{id}';")).await);

@@ -973,6 +973,93 @@ async fn key_mismatch_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_and_fetches_treat_503_as_transient_and_403_as_not_approved() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    core.set_config(&config_doc(8, None, json!({})));
+    core.with(|s| {
+        s.session_status = Some(503);
+        s.config_unavailable = true;
+        s.log_default = 503;
+    });
+    let r = start(&d, tuning(&d), |_| {}).await;
+    let edge = Arc::clone(&r.edge);
+
+    // A 503 with Retry-After during startup is transient: stay Connecting, never NotApproved.
+    assert!(
+        wait_until(T, || {
+            let s = edge.session.load();
+            let c = edge.convergence.load();
+            s.last_error.as_deref().is_some_and(|e| e.contains("503"))
+                && c.last_error.as_deref().is_some_and(|e| e.contains("503"))
+        })
+        .await
+    );
+    assert_eq!(edge.session.load().state, CoreState::Connecting);
+
+    // Recovery: session comes up and config converges.
+    core.with(|s| {
+        s.session_status = None;
+        s.config_unavailable = false;
+        s.log_default = 200;
+    });
+    assert!(
+        wait_until(T, || {
+            edge.session.load().state == CoreState::Connected
+                && edge.active().config.is_some()
+                && edge.convergence.load().last_error.is_none()
+        })
+        .await
+    );
+
+    // Mid-run 503 on reconnect, config fetch and log upload stays Connecting and recovers.
+    let attempts_before = core.with(|s| s.log_attempts);
+    core.with(|s| {
+        s.session_status = Some(503);
+        s.config_unavailable = true;
+        s.log_default = 503;
+    });
+    core.kick();
+    edge.fetch_now.notify_one();
+    edge.logs
+        .event("test", picket_edge::logs::fields(&[("n", 1.into())]));
+    assert!(
+        wait_until(T, || {
+            let s = edge.session.load();
+            let c = edge.convergence.load();
+            s.last_error.as_deref().is_some_and(|e| e.contains("503"))
+                && c.last_error.as_deref().is_some_and(|e| e.contains("503"))
+                && core.with(|m| m.log_attempts > attempts_before)
+        })
+        .await
+    );
+    assert_eq!(edge.session.load().state, CoreState::Connecting);
+
+    core.with(|s| {
+        s.session_status = None;
+        s.config_unavailable = false;
+        s.log_default = 200;
+    });
+    assert!(
+        wait_until(T, || {
+            edge.session.load().state == CoreState::Connected
+                && edge.convergence.load().last_error.is_none()
+                && core.with(|s| s.logs.iter().any(|l| l["kind"] == "test" && l["n"] == 1))
+        })
+        .await
+    );
+
+    // A genuine 403 on the session still maps to NotApproved.
+    core.with(|s| s.session_status = Some(403));
+    core.kick();
+    assert!(wait_until(T, || edge.session.load().state == CoreState::NotApproved).await);
+    let err = edge.session.load().last_error.clone().unwrap();
+    assert!(err.contains(&edge.identity.fingerprint), "{err}");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn logs_carry_answers_spool_while_core_fails_and_drain_in_order() {
     let core = MockCore::start().await;
     let d = dirs();
