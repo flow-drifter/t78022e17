@@ -188,16 +188,17 @@ function encryptedProxyAdvisory(
   return `DoT members connect through HTTP(S) proxy “${proxyLabel}” (typically port 853). Many HTTP proxies allow CONNECT only to port 443, so DoT may be refused there while DoH works.`;
 }
 
-function collectProxyRoutingGuidance(
-  proxyId: string,
-  ids: readonly string[],
-  transport: ReturnType<typeof groupTransport>,
-  upstreams: readonly UpstreamDef[],
-  proxies: readonly ProxyDef[],
-  req: ProxyReachRequirement | undefined,
-  errors: string[],
-  warnings: string[],
-) {
+function collectProxyRoutingGuidance(params: {
+  proxyId: string;
+  ids: readonly string[];
+  transport: ReturnType<typeof groupTransport>;
+  upstreams: readonly UpstreamDef[];
+  proxies: readonly ProxyDef[];
+  req: ProxyReachRequirement | undefined;
+  errors: string[];
+  warnings: string[];
+}) {
+  const { proxyId, ids, transport, upstreams, proxies, req, errors, warnings } = params;
   const proxy = proxies.find((p) => p.id === proxyId);
   if (!proxy) {
     errors.push(`Selected proxy “${escapeControl(proxyId)}” does not exist.`);
@@ -240,7 +241,7 @@ export function groupRoutingGuidance(
   }
 
   if (group.proxy) {
-    collectProxyRoutingGuidance(group.proxy, ids, transport, upstreams, proxies, req, errors, warnings);
+    collectProxyRoutingGuidance({ proxyId: group.proxy, ids, transport, upstreams, proxies, req, errors, warnings });
   }
 
   return { errors, warnings };

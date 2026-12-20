@@ -829,16 +829,17 @@ function validateSelfTestDraft(
   }
 }
 
-function validateStoredIntegerBound(
-  stored: Record<string, unknown>,
-  path: readonly string[],
-  min: number,
-  max: number,
-  label: string,
-  fieldKey: string,
-  fields: Record<string, string>,
-  summaries: string[],
-) {
+function validateStoredIntegerBound(params: {
+  stored: Record<string, unknown>;
+  path: readonly string[];
+  min: number;
+  max: number;
+  label: string;
+  fieldKey: string;
+  fields: Record<string, string>;
+  summaries: string[];
+}) {
+  const { stored, path, min, max, label, fieldKey, fields, summaries } = params;
   if (!hasNested(stored, path)) return;
   const err = validateIntegerBound(getNested(stored, path), min, max, label);
   if (err) {
@@ -854,37 +855,37 @@ function validatePolicyDraft(
   summaries: string[],
 ) {
   validateSelfTestDraft(draft, effective, fields, summaries);
-  validateStoredIntegerBound(
-    draft.stored,
-    ["before_answer_timeout_ms"],
-    BEFORE_TIMEOUT_MIN,
-    BEFORE_TIMEOUT_MAX,
-    "Before-answer timeout (ms)",
-    "before_answer_timeout_ms",
+  validateStoredIntegerBound({
+    stored: draft.stored,
+    path: ["before_answer_timeout_ms"],
+    min: BEFORE_TIMEOUT_MIN,
+    max: BEFORE_TIMEOUT_MAX,
+    label: "Before-answer timeout (ms)",
+    fieldKey: "before_answer_timeout_ms",
     fields,
     summaries,
-  );
-  validateStoredIntegerBound(
-    draft.stored,
-    ["after_answer_timeout_ms"],
-    AFTER_TIMEOUT_MIN,
-    AFTER_TIMEOUT_MAX,
-    "Background timeout (ms)",
-    "after_answer_timeout_ms",
+  });
+  validateStoredIntegerBound({
+    stored: draft.stored,
+    path: ["after_answer_timeout_ms"],
+    min: AFTER_TIMEOUT_MIN,
+    max: AFTER_TIMEOUT_MAX,
+    label: "Background timeout (ms)",
+    fieldKey: "after_answer_timeout_ms",
     fields,
     summaries,
-  );
+  });
   for (const spec of CACHE_TTL_FIELDS) {
-    validateStoredIntegerBound(
-      draft.stored,
-      ["cache", spec.key],
-      CACHE_TTL_MIN,
-      CACHE_TTL_MAX,
-      spec.label,
-      `cache.${spec.key}`,
+    validateStoredIntegerBound({
+      stored: draft.stored,
+      path: ["cache", spec.key],
+      min: CACHE_TTL_MIN,
+      max: CACHE_TTL_MAX,
+      label: spec.label,
+      fieldKey: `cache.${spec.key}`,
       fields,
       summaries,
-    );
+    });
   }
   if (draft.qtypesDraft !== undefined) {
     const badQtype = parseCsv(draft.qtypesDraft)
