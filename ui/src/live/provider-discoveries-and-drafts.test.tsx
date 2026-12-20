@@ -116,6 +116,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
           prefixes: [],
           next_cursor: null,
           listing: { files: 4, whole: true },
+          source_version: "1",
         },
       },
       {
@@ -231,7 +232,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
         (c) => c.method === "POST" && c.path === "/feed-providers/gh/discoveries/review",
       );
       expect(reviewCalls).toHaveLength(2);
-      expect(reviewCalls[1]?.body).toEqual({ feeds: ["gh-new"], action: "keep" });
+      expect(reviewCalls[1]?.body).toEqual({ feeds: ["gh-new"], action: "keep", source_version: "1" });
     });
     // Once all pending feeds are reviewed, no stale review selection keeps data-unsaved stuck.
     await waitFor(() => {
@@ -308,6 +309,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
             prefixes: [],
             next_cursor: cursor === page2Cursor ? null : page2Cursor,
             listing: { files: 3, whole: true },
+            source_version: "1",
           };
         },
       },
@@ -318,6 +320,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
           prefixes: [],
           next_cursor: null,
           listing: { files: 1, whole: true },
+          source_version: "1",
         },
       },
       { path: "/feed-providers/p1/resolved", body: { stored: p1, effective: p1, revision: "rev-1" } },

@@ -1622,11 +1622,10 @@ pub async fn probe_files(
         anyhow::bail!("provider configuration changed while preparing probe");
     }
     let source_gen = expected_source_gen.or(pstate.source_gen);
-    let route_gen = state
-        .feeds
-        .with(|i| i.providers.get(&pdef.id).map(|p| p.generations.route))
-        .flatten()
-        .unwrap_or_default();
+    let route_gen = super::proxy::RouteRevision {
+        creation_gen: pstate.creation_gen,
+        proxy_gen: pstate.proxy_gen,
+    };
     let provider_store = super::provider_store::DbStore::bound(
         state,
         super::provider_store::Bound {

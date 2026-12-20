@@ -60,7 +60,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
       { path: "/feed-provider-status", body: () => ({ items: [status] }) },
       { path: "/feed-providers/gh/status", body: () => status },
       { path: "/feed-providers/gh/checks", body: () => ({ items: checks, next_cursor: null }) },
-      { path: "/feed-providers/gh/listing", body: () => ({ items: files, next_cursor: null }) },
+      { path: "/feed-providers/gh/listing", body: () => ({ items: files, next_cursor: null, source_version: "1" }) },
       { path: "/feeds", body: { items: [] } },
       { path: "/bundles", body: { items: [] } },
       { path: "/sqs-queues", body: { items: [] } },
@@ -268,8 +268,8 @@ describe("provider background checks, unread/incomplete status, SQS details, and
       { path: "/feed-providers/single-http/status", body: singleStatus },
       { path: "/feed-providers/sqs-prov/checks", body: { items: [], next_cursor: null } },
       { path: "/feed-providers/single-http/checks", body: { items: [], next_cursor: null } },
-      { path: "/feed-providers/sqs-prov/listing", body: { items: [], next_cursor: null } },
-      { path: "/feed-providers/single-http/listing", body: { items: [], next_cursor: null } },
+      { path: "/feed-providers/sqs-prov/listing", body: { items: [], next_cursor: null, source_version: "1" } },
+      { path: "/feed-providers/single-http/listing", body: { items: [], next_cursor: null, source_version: "1" } },
       {
         path: "/sqs-queues",
         body: {

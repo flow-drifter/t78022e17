@@ -4778,3 +4778,307 @@ async fn listing_exclusions_and_prospective_pattern_preserve_templates_and_refus
         .expect("ex in provider status list");
     assert_eq!(list_row["pending_review"], 1, "{list_row}");
 }
+
+/// Provider file actions and probes bind to the provider's source generation (`source_version`):
+/// switching the provider source refuses stale writes (409 `source_changed`) including identical
+/// paths and round-tripping back to an earlier URL, and whole-listing ignores refuse vanished files
+/// (`unknown_file`).
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_file_actions_reject_stale_source_version_including_identical_paths() {
+    use picket_provider_sdk::testkit::tar;
+
+    const HOST: &str = "sources.example";
+    let s1 = tar(&[
+        (b"only-s1.txt", 0, b"||from-s1.example^\n"),
+        (b"common.txt", 0, b"||common-s1.example^\n"),
+    ]);
+    let s2 = tar(&[
+        (b"only-s2.txt", 0, b"||from-s2.example^\n"),
+        (b"common.txt", 0, b"0.0.0.0 common-s2.example\n"),
+    ]);
+    let srv = TestServer::start(&[HOST], move |s: &Seen| match s.path.as_str() {
+        "/s1.tar" => Reply::ok(s1.clone()),
+        "/s2.tar" => Reply::ok(s2.clone()),
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let c = core_with(Some(&srv), None).await;
+    let wait_listing_has = |expected_file: &'static str| {
+        let c = &c;
+        async move {
+            wait_until("provider listing to populate", || async {
+                let l = get_json(c, "/feed-providers/src/listing").await;
+                l["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["file"] == expected_file))
+            })
+            .await;
+            settle(c, "src").await;
+        }
+    };
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "src",
+            "name": "Source Bound",
+            "module": "http",
+            "config": {"url": format!("https://{HOST}/s1.tar"), "archive": "tar"},
+            "files": []
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_listing_has("only-s1.txt").await;
+
+    let listing1 = get_json(&c, "/feed-providers/src/listing").await;
+    let status1 = get_json(&c, "/feed-providers/src/status").await;
+    let v1 = listing1["source_version"]
+        .as_str()
+        .expect("listing must expose source_version")
+        .to_string();
+    assert!(!v1.is_empty(), "{listing1}");
+    assert_eq!(status1["source_version"].as_str(), Some(v1.as_str()), "{status1}");
+
+    // Another session switches the provider to Source 2 (which also contains `common.txt`).
+    let mut updated = get_json(&c, "/feed-providers/src/resolved").await["stored"].clone();
+    updated["config"]["url"] = json!(format!("https://{HOST}/s2.tar"));
+    let (st, v) = put(&c, "/feed-providers/src", updated).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_listing_has("only-s2.txt").await;
+
+    let listing2 = get_json(&c, "/feed-providers/src/listing").await;
+    let status2 = get_json(&c, "/feed-providers/src/status").await;
+    let v2 = listing2["source_version"]
+        .as_str()
+        .expect("listing2 must expose source_version")
+        .to_string();
+    assert_ne!(v1, v2, "source change must produce a new source_version");
+    assert_eq!(status2["source_version"].as_str(), Some(v2.as_str()), "{status2}");
+
+    // Every stale write or probe carrying v1 is refused with 409 source_changed, including
+    // identical paths (`common.txt`), ignore, add, inclusion_pattern, probe, single-file add,
+    // and discovery review.
+    for (label, path, body) in [
+        (
+            "ignore old-only path",
+            "/feed-providers/src/files/apply",
+            json!({"source_version": v1, "ignore": ["only-s1.txt"]}),
+        ),
+        (
+            "ignore identical path",
+            "/feed-providers/src/files/apply",
+            json!({"source_version": v1, "ignore": ["common.txt"]}),
+        ),
+        (
+            "add identical path",
+            "/feed-providers/src/files/apply",
+            json!({"source_version": v1, "add": [{"file": "common.txt", "format": "adblock"}]}),
+        ),
+        (
+            "inclusion pattern",
+            "/feed-providers/src/files/apply",
+            json!({"source_version": v1, "inclusion_pattern": "*.txt"}),
+        ),
+        (
+            "probe identical path",
+            "/feed-providers/src/files/probe",
+            json!({"source_version": v1, "files": ["common.txt"]}),
+        ),
+        (
+            "single add identical path",
+            "/feed-providers/src/files",
+            json!({"source_version": v1, "file": "common.txt", "feed": {"format": "adblock"}}),
+        ),
+        (
+            "discovery review stale source",
+            "/feed-providers/src/discoveries/review",
+            json!({"source_version": v1, "feeds": ["nonexistent"], "action": "keep"}),
+        ),
+    ] {
+        let (st, resp) = post(&c, path, body).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{label}: {resp}");
+        assert_eq!(resp["error"]["code"], "source_changed", "{label}: {resp}");
+    }
+
+    // Persisted readback confirms Source 2 was untouched by every rejected write.
+    let prov_after = get_json(&c, "/feed-providers/src").await;
+    assert_eq!(prov_after["exclude"], json!([]), "{prov_after}");
+    assert_eq!(prov_after["files"], json!([]), "{prov_after}");
+    let feeds_resp = get_json(&c, "/feeds").await;
+    let src_feeds: Vec<&Value> = feeds_resp["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["provider"] == "src")
+        .collect();
+    assert!(src_feeds.is_empty(), "{src_feeds:?}");
+
+    // Even with current source_version v2, ignoring a vanished/absent file from a whole listing is refused.
+    let (st, resp) = post(
+        &c,
+        "/feed-providers/src/files/apply",
+        json!({"source_version": v2, "ignore": ["only-s1.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{resp}");
+    assert_eq!(resp["error"]["issues"][0]["code"], "unknown_file", "{resp}");
+    assert_eq!(get_json(&c, "/feed-providers/src").await["exclude"], json!([]));
+
+    // Applying with fresh source_version v2 on Source 2's actual file succeeds and persists.
+    let (st, resp) = post(
+        &c,
+        "/feed-providers/src/files/apply",
+        json!({"source_version": v2, "ignore": ["only-s2.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/src").await["exclude"],
+        json!(["only-s2.txt"])
+    );
+
+    // Round-tripping back to s1.tar allocates a fresh v3 != v1, so v1 stays permanently rejected.
+    let mut back = get_json(&c, "/feed-providers/src/resolved").await["stored"].clone();
+    back["config"]["url"] = json!(format!("https://{HOST}/s1.tar"));
+    let (st, v) = put(&c, "/feed-providers/src", back).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_listing_has("only-s1.txt").await;
+    let v3 = get_json(&c, "/feed-providers/src/listing").await["source_version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(v3, v1);
+    assert_ne!(v3, v2);
+    let (st, resp) = post(
+        &c,
+        "/feed-providers/src/files/apply",
+        json!({"source_version": v1, "ignore": ["only-s1.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"]["code"], "source_changed", "{resp}");
+}
+
+/// Under the same provider source (`source_version` unchanged), an upstream re-check that drops
+/// one file refuses applying the vanished path (`422 unknown_file`) while allowing the surviving
+/// file with its manual format to apply cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn same_source_vanished_file_refused_while_surviving_file_applies() {
+    use picket_provider_sdk::testkit::tar;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const HOST: &str = "vanish.example";
+    let v1_tar = tar(&[
+        (b"dir/keep.txt", 0, b"bare1.example\n"),
+        (b"dir/vanish.txt", 0, b"bare2.example\n"),
+    ]);
+    let v2_tar = tar(&[(b"dir/keep.txt", 0, b"bare1.example\n")]);
+    let dropped = std::sync::Arc::new(AtomicBool::new(false));
+    let dropped_srv = dropped.clone();
+    let srv = TestServer::start(&[HOST], move |s: &Seen| match s.path.as_str() {
+        "/archive.tar" => {
+            if dropped_srv.load(Ordering::Relaxed) {
+                Reply::ok(v2_tar.clone())
+            } else {
+                Reply::ok(v1_tar.clone())
+            }
+        }
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "ghost",
+            "name": "Ghost Archive",
+            "module": "http",
+            "config": {"url": format!("https://{HOST}/archive.tar"), "archive": "tar"},
+            "files": []
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("initial two-file listing", || async {
+        get_json(&c, "/feed-providers/ghost/listing").await["items"]
+            .as_array()
+            .is_some_and(|items| items.len() == 2)
+    })
+    .await;
+    settle(&c, "ghost").await;
+    let sv_before = get_json(&c, "/feed-providers/ghost/listing").await["source_version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Upstream archive removes `dir/vanish.txt`; re-check the same source.
+    dropped.store(true, Ordering::Relaxed);
+    check_provider(&c, "ghost").await;
+    wait_until("listing drops dir/vanish.txt", || async {
+        let items = get_json(&c, "/feed-providers/ghost/listing").await["items"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        items.len() == 1 && items[0]["file"] == "dir/keep.txt"
+    })
+    .await;
+    settle(&c, "ghost").await;
+
+    let sv_after = get_json(&c, "/feed-providers/ghost/listing").await["source_version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(sv_before, sv_after, "same-source re-check keeps source_version");
+
+    // Attempting to add both files fails atomically with unknown_file on add[1] and creates no feed.
+    let (st, resp) = post(
+        &c,
+        "/feed-providers/ghost/files/apply",
+        json!({
+            "source_version": sv_after,
+            "add": [
+                {"file": "dir/keep.txt", "format": "adblock"},
+                {"file": "dir/vanish.txt", "format": "hosts"}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{resp}");
+    assert_eq!(resp["error"]["issues"][0]["field"], "add[1]", "{resp}");
+    assert_eq!(resp["error"]["issues"][0]["code"], "unknown_file", "{resp}");
+    let feeds_before = get_json(&c, "/feeds").await;
+    let ghost_feeds_before: Vec<&Value> = feeds_before["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["provider"] == "ghost")
+        .collect();
+    assert!(ghost_feeds_before.is_empty(), "{ghost_feeds_before:?}");
+
+    // After removing the vanished path, applying the surviving file with its manual format succeeds.
+    let (st, resp) = post(
+        &c,
+        "/feed-providers/ghost/files/apply",
+        json!({
+            "source_version": sv_after,
+            "add": [{"file": "dir/keep.txt", "format": "adblock"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let feeds_after = get_json(&c, "/feeds").await;
+    let ghost_feeds_after: Vec<&Value> = feeds_after["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["provider"] == "ghost")
+        .collect();
+    assert_eq!(ghost_feeds_after.len(), 1, "{ghost_feeds_after:?}");
+    assert_eq!(ghost_feeds_after[0]["file"], "dir/keep.txt");
+    assert_eq!(ghost_feeds_after[0]["format"], "adblock");
+}

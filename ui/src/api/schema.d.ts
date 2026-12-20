@@ -188,6 +188,11 @@ export type AddFile = {
      */
     feed?: unknown;
     file: string;
+    /**
+     * Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+     * if the provider's source changed since that read.
+     */
+    source_version?: string | null;
 };
 
 /**
@@ -736,6 +741,11 @@ export type ApplyFilesRequest = {
      * Existing feed IDs owned by this provider to remove explicitly.
      */
     remove?: Array<string>;
+    /**
+     * Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+     * if the provider's source changed since that read.
+     */
+    source_version?: string | null;
     unignore?: Array<string>;
 };
 
@@ -5401,6 +5411,11 @@ export type ListingPage = {
      */
     next_cursor?: string | null;
     prefixes: Array<FilePrefix>;
+    /**
+     * Opaque token identifying the provider's source generation when this listing was read.
+     * Pass as `source_version` to `/files/apply`, `/files/probe`, `/files`, or `/discoveries/review`.
+     */
+    source_version: string;
 };
 
 /**
@@ -7721,6 +7736,11 @@ export type PrivateReverse = 'nxdomain' | 'upstream';
  */
 export type ProbeFilesRequest = {
     files: Array<string>;
+    /**
+     * Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+     * if the provider's source changed since that read.
+     */
+    source_version?: string | null;
 };
 
 /**
@@ -8079,6 +8099,10 @@ export type ProviderStatus = {
      * from alerts: `GET feed-providers/{id}/skipped` lists them.
      */
     skipped: SkippedCounts;
+    /**
+     * Opaque token identifying the provider's current source generation (module, config, route).
+     */
+    source_version: string;
     /**
      * An `sqs` trigger: its queue, its last nudge, and the queue's state.
      */
@@ -9042,6 +9066,11 @@ export type ReviewBody = {
      * The provider's feeds, 1 to 256.
      */
     feeds: Array<string>;
+    /**
+     * Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+     * if the provider's source changed since that read.
+     */
+    source_version?: string | null;
 };
 
 /**
@@ -15285,7 +15314,7 @@ export type ReviewFeedProviderDiscoveriesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and review again. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -15331,7 +15360,7 @@ export type AddFeedProviderFileErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -15377,7 +15406,7 @@ export type ApplyFeedProviderFilesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -15423,7 +15452,7 @@ export type ProbeFeedProviderFilesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and probe again. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

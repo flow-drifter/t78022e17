@@ -1501,7 +1501,11 @@ pub fn routes() -> Routes {
                 "feeds",
             )
             .body::<AddFile>()
-            .ok::<crate::config::Outcome>(),
+            .ok::<crate::config::Outcome>()
+            .err(
+                "409",
+                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed.",
+            ),
             add_as_feed,
         )
         .route(
@@ -1512,7 +1516,11 @@ pub fn routes() -> Routes {
                 "feeds",
             )
             .body::<ProbeFilesRequest>()
-            .ok_with(openapi::list::<super::check::FileFormatProbe>),
+            .ok_with(openapi::list::<super::check::FileFormatProbe>)
+            .err(
+                "409",
+                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and probe again.",
+            ),
             probe_provider_files,
         )
         .route(
@@ -1523,7 +1531,11 @@ pub fn routes() -> Routes {
                 "feeds",
             )
             .body::<ApplyFilesRequest>()
-            .ok::<ApplyFilesResult>(),
+            .ok::<ApplyFilesResult>()
+            .err(
+                "409",
+                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed.",
+            ),
             apply_provider_files,
         )
         .route(
@@ -1996,6 +2008,8 @@ pub struct ProviderStatus {
     /// Its feeds currently awaiting discovery review (including reopened feeds without an open
     /// `feed_added` alert), matching `GET feed-providers/{id}/discoveries`.
     pub pending_review: u64,
+    /// Opaque token identifying the provider's current source generation (module, config, route).
+    pub source_version: String,
 }
 
 async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<ProviderStatus> {
@@ -2072,6 +2086,7 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
         nudged_at: st.nudged_at.map(|t| crate::util::ts(&t)),
         skipped: super::discovery::skipped_counts(s, &id).await?,
         pending_review,
+        source_version: store::source_version_of(st.source_gen),
     })
 }
 
@@ -2298,6 +2313,9 @@ pub struct ListingPage {
     pub next_cursor: Option<String>,
     /// The stored listing, summarised: none before the first, or for a module that lists none.
     pub listing: Option<ListingSummary>,
+    /// Opaque token identifying the provider's source generation when this listing was read.
+    /// Pass as `source_version` to `/files/apply`, `/files/probe`, `/files`, or `/discoveries/review`.
+    pub source_version: String,
 }
 
 /// The longest `q` on a provider's listing: longer is refused (`400`, README §2 Untrusted input).
@@ -2405,12 +2423,13 @@ async fn provider_listing(
         .get(&id)
         .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
     let i = id.clone();
-    let (listing, skips, file_formats) =
+    let (listing, skips, file_formats, source_gen) =
         s.db.read(move |c| {
             Ok::<_, anyhow::Error>((
                 super::select::stored_listing(c, &i)?,
                 super::discovery::skip_state(c, &i)?,
                 store::load_provider_file_formats(c, &i)?,
+                store::provider_source_gen(c, &i)?,
             ))
         })
         .await?;
@@ -2453,7 +2472,26 @@ async fn provider_listing(
         items,
         next_cursor: page.next_cursor,
         listing: listing_summary,
+        source_version: store::source_version_of(source_gen),
     }))
+}
+
+const SOURCE_CHANGED_MSG: &str =
+    "this feed provider's source changed since its files were read: refresh its files and try again";
+
+pub(super) fn check_source_version(
+    expected: Option<&str>,
+    current: Option<i64>,
+) -> crate::error::CoreResult<()> {
+    if let Some(exp) = expected
+        && exp != store::source_version_of(current)
+    {
+        return Err(crate::error::CoreError::ConflictCode(
+            "source_changed",
+            SOURCE_CHANGED_MSG.into(),
+        ));
+    }
+    Ok(())
 }
 
 /// **Add as feed**: a file to add to the provider's `files`, with the settings of its feed.
@@ -2465,6 +2503,10 @@ pub struct AddFile {
     /// `emerging_threats`, else `adblock`).
     #[serde(default)]
     pub feed: Option<Value>,
+    /// Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+    /// if the provider's source changed since that read.
+    #[serde(default)]
+    pub source_version: Option<String>,
 }
 
 /// The feed settings a file added with `given` takes: the module's defaults
@@ -2521,24 +2563,36 @@ async fn add_file_to(
     id: &str,
     file: &str,
     feed: Option<Value>,
+    source_version: Option<String>,
     actor: Actor,
 ) -> ApiResult<crate::config::Outcome> {
     let id = id.to_owned();
+    let check_id = id.clone();
     let file = file.to_owned();
-    let out =
+    let (out, ()) =
         s.config
-            .apply_from(
-                crate::config::EntityKind::FeedProvider,
+            .apply_reading(
+                crate::config::model::EntityKind::FeedProvider,
                 actor,
                 Default::default(),
-                move |model| {
-                    let mut p = model.feed_providers.get(&id).cloned().ok_or_else(|| {
+                move |m| {
+                    let mut p = m.feed_providers.get(&id).cloned().ok_or_else(|| {
                         crate::error::CoreError::NotFound(format!("no feed provider {id:?}"))
                     })?;
-                    select_file(model, &mut p, &file, feed);
-                    // Its intent (#70): what it inherits stays inherited.
-                    let body = crate::config::feed_live::provider_body(&p);
-                    Ok(crate::config::Op::Update(id, body))
+                    select_file(m, &mut p, &file, feed);
+                    // What it inherits stays inherited.
+                    Ok(crate::config::Op::Update(
+                        id,
+                        crate::config::feed_live::provider_body(&p),
+                    ))
+                },
+                move |tx, _| {
+                    if source_version.is_some() {
+                        let current_gen = store::provider_source_gen(tx, &check_id)
+                            .map_err(|e| crate::error::CoreError::Other(e.into()))?;
+                        check_source_version(source_version.as_deref(), current_gen)?;
+                    }
+                    Ok(())
                 },
             )
             .await?;
@@ -2552,7 +2606,7 @@ async fn add_as_feed(
     crate::web::error::ApiJson(body): crate::web::error::ApiJson<AddFile>,
 ) -> ApiResult<Json<crate::config::Outcome>> {
     Ok(Json(
-        add_file_to(&s, &id, &body.file, body.feed, actor(peer)).await?,
+        add_file_to(&s, &id, &body.file, body.feed, body.source_version, actor(peer)).await?,
     ))
 }
 
@@ -2560,6 +2614,36 @@ async fn add_as_feed(
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct ProbeFilesRequest {
     pub files: Vec<String>,
+    /// Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+    /// if the provider's source changed since that read.
+    #[serde(default)]
+    pub source_version: Option<String>,
+}
+
+async fn authoritative_provider_source(
+    s: &SharedState,
+    id: &str,
+) -> ApiResult<(crate::config::model::FeedProviderDef, Option<i64>)> {
+    let pid = id.to_owned();
+    let modules = s.config.modules.clone();
+    let (pdef, source_gen) =
+        s.db.read(move |c| {
+            let model = crate::config::store::load_selected(
+                c,
+                Some(crate::config::model::EntityKind::FeedProvider),
+                &modules,
+            )?;
+            let pdef = model.feed_providers.get(&pid).cloned();
+            let source_gen = if pdef.is_some() {
+                store::provider_source_gen(c, &pid)?
+            } else {
+                None
+            };
+            Ok::<_, anyhow::Error>((pdef, source_gen))
+        })
+        .await?;
+    let pdef = pdef.ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
+    Ok((pdef, source_gen))
 }
 
 async fn probe_provider_files(
@@ -2567,22 +2651,31 @@ async fn probe_provider_files(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ProbeFilesRequest>,
 ) -> ApiResult<Json<Vec<super::check::FileFormatProbe>>> {
-    let _ = provider_of(&s, &id).await?;
-    let (pdef, source_gen) = s
-        .feeds
-        .with(|i| {
-            i.providers
-                .get(&id)
-                .and_then(|p| p.def.as_ref().map(|d| (d.clone(), p.generations.source)))
-        })
-        .flatten()
-        .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
+    let (pdef, source_gen) = authoritative_provider_source(&s, &id).await?;
+    check_source_version(body.source_version.as_deref(), source_gen)?;
     if body.files.len() > 50 {
         return Err(ApiError::bad_request("at most 50 files per probe request"));
     }
-    let probes = super::check::probe_files(&s, &pdef, &body.files, source_gen)
-        .await
-        .map_err(|e| ApiError::unprocessable(e.to_string()))?;
+    let probes = match super::check::probe_files(&s, &pdef, &body.files, source_gen).await {
+        Ok(probes) => probes,
+        Err(e) => {
+            if body.source_version.is_some() {
+                let pid = id.clone();
+                let after_gen =
+                    s.db.read(move |c| Ok::<_, anyhow::Error>(store::provider_source_gen(c, &pid)?))
+                        .await?;
+                check_source_version(body.source_version.as_deref(), after_gen)?;
+            }
+            return Err(ApiError::unprocessable(e.to_string()));
+        }
+    };
+    if body.source_version.is_some() {
+        let pid = id.clone();
+        let after_gen =
+            s.db.read(move |c| Ok::<_, anyhow::Error>(store::provider_source_gen(c, &pid)?))
+                .await?;
+        check_source_version(body.source_version.as_deref(), after_gen)?;
+    }
     Ok(Json(probes))
 }
 
@@ -2616,6 +2709,10 @@ pub struct ApplyFilesRequest {
     /// Optional single prospective inclusion glob pattern (`""` clears globs; `None` keeps current).
     #[serde(default)]
     pub inclusion_pattern: Option<String>,
+    /// Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
+    /// if the provider's source changed since that read.
+    #[serde(default)]
+    pub source_version: Option<String>,
 }
 
 /// Result of `POST /feed-providers/{id}/files/apply`.
@@ -2841,30 +2938,46 @@ struct ApplyResolveInput<'a> {
 }
 
 fn validate_apply_ignores(
-    pid: &str,
+    input: &ApplyResolveInput<'_>,
     ignore: &[String],
-    active_by_file: &std::collections::BTreeMap<&str, &crate::config::model::FeedDef>,
+    existing_excludes: &[String],
     issues: &mut Vec<crate::config::validate::Issue>,
 ) {
     for (idx, ig) in ignore.iter().enumerate() {
         let field = format!("ignore[{idx}]");
         if ig.trim().is_empty() {
             issues.push(provider_apply_issue(
-                pid,
+                input.pid,
                 &field,
                 "empty_file",
                 "file path cannot be empty".into(),
             ));
             continue;
         }
-        if active_by_file.contains_key(ig.as_str()) {
+        if input.active_by_file.contains_key(ig.as_str()) {
             issues.push(provider_apply_issue(
-                pid,
+                input.pid,
                 &field,
                 "active_feed",
                 format!(
                     "file {ig:?} already has an active feed; remove the feed explicitly instead of ignoring it"
                 ),
+            ));
+            continue;
+        }
+        let escaped = crate::modules::download::glob::escape(ig);
+        let already_excluded = existing_excludes.iter().any(|x| x == ig || x == &escaped);
+        if input.lists
+            && !already_excluded
+            && input
+                .listing
+                .is_some_and(|l| l.whole && !l.files.iter().any(|f| f == ig))
+        {
+            issues.push(provider_apply_issue(
+                input.pid,
+                &field,
+                "unknown_file",
+                format!("file {ig:?} is not in the provider's listing"),
             ));
         }
     }
@@ -3188,6 +3301,7 @@ struct ApplyTxContext<'a> {
     pid: &'a str,
     actor: &'a crate::config::store::Actor,
     modules: &'a crate::modules::Catalogues,
+    initial_source_gen: Option<i64>,
 }
 
 fn attach_apply_bundles_tx(
@@ -3293,6 +3407,15 @@ fn apply_provider_files_tx(
             ctx.pid
         )));
     };
+    let current_source_gen =
+        store::provider_source_gen(tx, ctx.pid).map_err(|e| crate::error::CoreError::Other(e.into()))?;
+    check_source_version(body.source_version.as_deref(), current_source_gen)?;
+    if current_source_gen != ctx.initial_source_gen {
+        return Err(crate::error::CoreError::ConflictCode(
+            "source_changed",
+            SOURCE_CHANGED_MSG.into(),
+        ));
+    }
     let md = ctx.modules.downloads.get(&p_before.module);
     let lists = md.as_ref().is_some_and(|m| m.can_list(&p_before.config));
     let listing =
@@ -3309,18 +3432,15 @@ fn apply_provider_files_tx(
         .filter(|f| f.provider.as_deref() == Some(ctx.pid) && !remove_set.contains(f.id.as_str()))
         .filter_map(|f| f.file.as_deref().map(|file| (file, f)))
         .collect();
-    validate_apply_ignores(ctx.pid, &body.ignore, &active_by_file, &mut issues);
-    let resolved_adds = resolve_apply_adds(
-        &ApplyResolveInput {
-            pid: ctx.pid,
-            lists,
-            listing: listing.as_ref(),
-            file_formats: &file_formats,
-            active_by_file: &active_by_file,
-        },
-        body,
-        &mut issues,
-    );
+    let resolve_input = ApplyResolveInput {
+        pid: ctx.pid,
+        lists,
+        listing: listing.as_ref(),
+        file_formats: &file_formats,
+        active_by_file: &active_by_file,
+    };
+    validate_apply_ignores(&resolve_input, &body.ignore, &p_before.exclude, &mut issues);
+    let resolved_adds = resolve_apply_adds(&resolve_input, body, &mut issues);
     let (prospective, model_after_remove) = build_prospective_apply(
         &ProspectiveApplyInput {
             before: &before,
@@ -3423,18 +3543,10 @@ async fn apply_provider_files(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ApplyFilesRequest>,
 ) -> ApiResult<Json<ApplyFilesResult>> {
-    let _ = provider_of(&s, &id).await?;
-    let (pdef, source_gen) = s
-        .feeds
-        .with(|i| {
-            i.providers
-                .get(&id)
-                .and_then(|p| p.def.as_ref().map(|d| (d.clone(), p.generations.source)))
-        })
-        .flatten()
-        .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
+    let (pdef, initial_source_gen) = authoritative_provider_source(&s, &id).await?;
+    check_source_version(body.source_version.as_deref(), initial_source_gen)?;
     let actor = actor(peer);
-    probe_missing_apply_formats(&s, &id, &pdef, source_gen, &body).await?;
+    probe_missing_apply_formats(&s, &id, &pdef, initial_source_gen, &body).await?;
 
     let modules = s.config.modules.clone();
     let clock = s.clock.clone();
@@ -3447,6 +3559,7 @@ async fn apply_provider_files(
                 pid: &pid,
                 actor: &actor,
                 modules: &modules,
+                initial_source_gen,
             };
             apply_provider_files_tx(tx, &ctx, &body)
         })
@@ -3767,7 +3880,7 @@ async fn add_by_url(
                 }
                 // Its feed was deleted: added again.
                 Some(p) => {
-                    let outcome = add_file_to(&s, &p.id, http::FILE, Some(template), actor).await?;
+                    let outcome = add_file_to(&s, &p.id, http::FILE, Some(template), None, actor).await?;
                     (p.id, false, outcome)
                 }
                 None => {

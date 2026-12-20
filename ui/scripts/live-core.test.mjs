@@ -5856,3 +5856,254 @@ test("dataset recovery takes precedence over stale gateway, controller, lookup a
   // Mutation settlement refreshes the profile once. A resource-conflict retry would refresh it again.
   assert.equal(revisionReads, 1);
 });
+
+test("provider files reject stale source writes across concurrent sessions and recover vanished files without losing formats", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-source-bind-", {
+    env: { PICKET_CLOCK_SYNCED: "1" },
+  });
+  const ctxA = await browser.newContext({ ignoreHTTPSErrors: true });
+  const ctxB = await browser.newContext({ ignoreHTTPSErrors: true });
+  t.after(async () => {
+    await ctxA.close();
+    await ctxB.close();
+  });
+  const pageA = await ctxA.newPage();
+  const pageB = await ctxB.newPage();
+  pageA.setDefaultTimeout(15_000);
+  pageB.setDefaultTimeout(15_000);
+
+  await pageA.goto(core.adminUrl);
+  await completeFirstRunLogin(pageA, core, "source-bind-pass");
+  await pageB.goto(core.adminUrl);
+  await pageB.getByLabel("Password", { exact: true }).fill("source-bind-pass");
+  await pageB.getByRole("button", { name: "Sign in", exact: true }).click();
+  await pageB.getByRole("navigation", { name: "Main navigation" }).waitFor();
+
+  const apiA = (method, route, body) => apiJson(pageA, method, core.adminUrl + "/api/ui/v1" + route, body);
+  const apiB = (method, route, body) => apiJson(pageB, method, core.adminUrl + "/api/ui/v1" + route, body);
+
+  const { caCertPem, keyPem, certPem } = await generateLoopbackTlsCert(core.dataDir, "srcbind");
+  await apiA("POST", "/trust-stores", { id: "sb-ca", name: "SB CA", pem: caCertPem, mozilla_roots: false });
+
+  async function makeTar(filesMap) {
+    const dir = await mkdtemp(path.join(core.dataDir, "tar-"));
+    try {
+      const relPaths = [];
+      for (const [rel, content] of Object.entries(filesMap)) {
+        const full = path.join(dir, rel);
+        await mkdir(path.dirname(full), { recursive: true });
+        await writeFile(full, content, "utf8");
+        relPaths.push(rel);
+      }
+      return execFileSync("tar", ["-cf", "-", "-C", dir, ...relPaths]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  const routes = new Map();
+  routes.set("/s1.tar", await makeTar({ "only-s1.txt": "||s1.example^\n", "common.txt": "||s1-common.example^\n" }));
+  routes.set("/s2.tar", await makeTar({ "only-s2.txt": "||s2.example^\n", "common.txt": "0.0.0.0 s2-common.example\n" }));
+  routes.set("/ghost.tar", await makeTar({ "dir/keep.txt": "bare1.example\n" }));
+
+  const server = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+    const buf = routes.get(pathnameOf(new URL(req.url || "/", "https://127.0.0.1").toString()));
+    if (!buf) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/x-tar", "Content-Length": buf.length });
+    res.end(buf);
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  const origin = "https://127.0.0.1:" + server.address().port;
+
+  // 1. Same-session Settings source switch clears Files selection and blocks wrong-source writes.
+  await apiA("POST", "/feed-providers", {
+    id: "src-bind",
+    name: "Source Bind",
+    module: "http",
+    trust_store: "sb-ca",
+    config: { url: origin + "/s1.tar", archive: "tar" },
+    files: [],
+  });
+  await waitUntil("s1 listed", async () =>
+    (await apiA("GET", "/feed-providers/src-bind/listing")).items.some((i) => i.file === "only-s1.txt"));
+
+  await pageA.goto(core.adminUrl + "/providers/src-bind/files");
+  await pageA.getByRole("checkbox", { name: "Select only-s1.txt" }).waitFor();
+  await pageA.getByRole("checkbox", { name: "Select only-s1.txt" }).click();
+  await pageA.getByRole("button", { name: /1 selected/ }).click();
+  await pickChoice(pageA, "File action", /^Ignore files$/);
+
+  await pageA.getByRole("tab", { name: "Settings" }).click();
+  await pageA.getByLabel("Download URL", { exact: true }).fill(origin + "/s2.tar");
+  await pageA.getByRole("button", { name: "Apply Changes", exact: true }).click();
+  await pageA.getByText("Provider saved").waitFor();
+  await waitUntil("s2 listed and settled", async () => {
+    const [st, l] = await Promise.all([
+      apiA("GET", "/feed-providers/src-bind/status"),
+      apiA("GET", "/feed-providers/src-bind/listing"),
+    ]);
+    return !st.checking && l.items.some((i) => i.file === "only-s2.txt");
+  });
+
+  await pageA.getByRole("tab", { name: "Files" }).click();
+  await pageA.getByRole("checkbox", { name: "Select only-s2.txt" }).waitFor();
+  assert.equal(await pageA.getByRole("button", { name: /selected/ }).count(), 0);
+  assert.deepEqual((await apiB("GET", "/feed-providers/src-bind")).exclude, []);
+
+  // 2. Concurrent second-session source switch (with identical path `common.txt`):
+  //    real Core rejects pageA's stale POST /files/apply with 409 source_changed, leaves Source 2
+  //    untouched, refreshes pageA to s2.tar, and allows a fresh apply afterward.
+  await apiA("POST", "/feed-providers", {
+    id: "src-race",
+    name: "Source Race",
+    module: "http",
+    trust_store: "sb-ca",
+    config: { url: origin + "/s1.tar", archive: "tar" },
+    files: [],
+  });
+  await waitUntil("src-race s1 listed and settled", async () => {
+    const [st, l] = await Promise.all([
+      apiA("GET", "/feed-providers/src-race/status"),
+      apiA("GET", "/feed-providers/src-race/listing"),
+    ]);
+    return !st.checking && l.items.some((i) => i.file === "only-s1.txt");
+  });
+
+  await pageA.goto(core.adminUrl + "/providers/src-race/files");
+  await pageA.getByRole("checkbox", { name: "Select common.txt" }).waitFor();
+  await pageA.getByRole("checkbox", { name: "Select common.txt" }).click();
+  await pageA.getByRole("button", { name: /1 selected/ }).click();
+  await pickChoice(pageA, "File action", /^Ignore files$/);
+  await pageA.getByRole("button", { name: "Apply selection", exact: true }).waitFor();
+
+  const storedRace = (await apiB("GET", "/feed-providers/src-race/resolved")).stored;
+  await apiB("PUT", "/feed-providers/src-race", {
+    ...storedRace,
+    config: { ...storedRace.config, url: origin + "/s2.tar" },
+  });
+  await waitUntil("src-race s2 listed and settled", async () => {
+    const [st, l] = await Promise.all([
+      apiB("GET", "/feed-providers/src-race/status"),
+      apiB("GET", "/feed-providers/src-race/listing"),
+    ]);
+    return !st.checking && l.items.some((i) => i.file === "only-s2.txt");
+  });
+
+  const staleRespPromise = pageA.waitForResponse(
+    (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/src-race/files/apply",
+  );
+  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  const staleResp = await staleRespPromise;
+  assert.equal(staleResp.status(), 409);
+  assert.equal((await staleResp.json()).error.code, "source_changed");
+
+  await pageA.getByText("Provider source changed", { exact: true }).waitFor();
+  await pageA.getByRole("checkbox", { name: "Select only-s2.txt" }).waitFor();
+  assert.equal(await pageA.getByRole("button", { name: /selected/ }).count(), 0);
+
+  const persistedAfterConflict = await apiB("GET", "/feed-providers/src-race");
+  assert.deepEqual(persistedAfterConflict.exclude, []);
+  assert.deepEqual(persistedAfterConflict.files, []);
+
+  // Re-selecting on refreshed Source 2 succeeds and persists cleanly.
+  await pageA.getByRole("checkbox", { name: "Select only-s2.txt" }).click();
+  await pageA.getByRole("button", { name: /1 selected/ }).click();
+  await pickChoice(pageA, "File action", /^Ignore files$/);
+  const freshRespPromise = pageA.waitForResponse(
+    (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/src-race/files/apply",
+  );
+  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  assert.equal((await freshRespPromise).status(), 200);
+  assert.deepEqual((await apiB("GET", "/feed-providers/src-race")).exclude, ["only-s2.txt"]);
+
+  // 3. Vanished file during dirty manual-format selection hits real Core 422 unknown_file, flags the
+  //    removed file for individual removal without losing dir/keep.txt's manual format, and persists on retry.
+  await apiA("POST", "/feed-providers", {
+    id: "ghost-bind",
+    name: "Ghost Bind",
+    module: "http",
+    trust_store: "sb-ca",
+    config: { url: origin + "/ghost.tar", archive: "tar" },
+    files: [],
+  });
+  await waitUntil("ghost listed", async () =>
+    (await apiA("GET", "/feed-providers/ghost-bind/listing")).items.some((i) => i.file === "dir/keep.txt"));
+
+  // Inject one prior member on listing reads until right before Apply so the user selects both and
+  // sets manual formats before it vanishes; Apply and every refresh afterward hit real Core directly.
+  let serveVanished = true;
+  const injectVanishedWhileOpen = async (route) => {
+    if (!serveVanished) {
+      await route.continue();
+      return;
+    }
+    const resp = await route.fetch();
+    const body = await resp.json();
+    body.items = [
+      ...body.items,
+      {
+        file: "dir/vanish.txt",
+        selected: false,
+        excluded: false,
+        excluded_by: [],
+        feed: null,
+        no_feed: null,
+        detected_format: null,
+        detect_outcome: null,
+        detect_candidates: [],
+        confirmed_format: null,
+      },
+    ];
+    if (body.listing) body.listing = { ...body.listing, files: body.items.length };
+    await route.fulfill({ response: resp, json: body });
+  };
+  await pageA.route("**/api/ui/v1/feed-providers/ghost-bind/listing*", injectVanishedWhileOpen);
+
+  await pageA.goto(core.adminUrl + "/providers/ghost-bind/files");
+  await pageA.getByRole("checkbox", { name: "Select dir/vanish.txt" }).waitFor();
+  await pageA.getByRole("checkbox", { name: "Select dir/keep.txt" }).click();
+  await pageA.getByRole("checkbox", { name: "Select dir/vanish.txt" }).click();
+  await pageA.getByRole("button", { name: /2 selected/ }).click();
+  await pickChoice(pageA, "Format for dir/keep.txt", "Adblock");
+  await pickChoice(pageA, "Format for dir/vanish.txt", "Hosts");
+
+  // Stop injecting the vanished member; applying hits real Core's 422 unknown_file, refreshes listing, and flags dir/vanish.txt.
+  serveVanished = false;
+  await pageA.unroute("**/api/ui/v1/feed-providers/ghost-bind/listing*", injectVanishedWhileOpen);
+  const unknownRespPromise = pageA.waitForResponse(
+    (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/ghost-bind/files/apply",
+  );
+  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  const unknownResp = await unknownRespPromise;
+  assert.equal(unknownResp.status(), 422);
+  assert.equal((await unknownResp.json()).error.issues[0].code, "unknown_file");
+
+  await pageA.getByText("Not in listing", { exact: true }).waitFor();
+  await pageA.getByRole("button", { name: "Remove dir/vanish.txt from selection" }).click();
+
+  await pageA.getByRole("button", { name: /1 selected/ }).waitFor();
+  assert.match(await pageA.getByRole("combobox", { name: "Format for dir/keep.txt" }).innerText(), /Adblock/);
+
+  const applyOkPromise = pageA.waitForResponse(
+    (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/ghost-bind/files/apply",
+  );
+  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  assert.equal((await applyOkPromise).status(), 200);
+
+  const feedsAfter = (await apiB("GET", "/feeds")).items.filter((f) => f.provider === "ghost-bind");
+  assert.equal(feedsAfter.length, 1);
+  assert.equal(feedsAfter[0].file, "dir/keep.txt");
+  assert.equal(feedsAfter[0].format, "adblock");
+  await pageA.unrouteAll({ behavior: "ignoreErrors" });
+});

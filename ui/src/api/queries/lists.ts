@@ -454,8 +454,21 @@ export function useInstallFeedPreset() {
 export function useProbeProviderFiles() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, files }: { id: string; files: string[] }): Promise<FileFormatProbe[]> =>
-      unwrap(client.POST("/api/ui/v1/feed-providers/{id}/files/probe", { params: { path: { id } }, body: { files } })),
+    mutationFn: ({
+      id,
+      files,
+      source_version,
+    }: {
+      id: string;
+      files: string[];
+      source_version?: string;
+    }): Promise<FileFormatProbe[]> =>
+      unwrap(
+        client.POST("/api/ui/v1/feed-providers/{id}/files/probe", {
+          params: { path: { id } },
+          body: { files, ...(source_version ? { source_version } : {}) },
+        }),
+      ),
     onSettled: (_data, _err, vars) => {
       void qc.invalidateQueries({ queryKey: ["feed-providers", vars.id] });
     },
