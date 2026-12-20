@@ -442,11 +442,81 @@ function FirstRunPasswordField({
   );
 }
 
+function postChangeRefreshError(
+  accountQuery: { isError: boolean; error: unknown },
+  sessionQuery: { isError: boolean; error: unknown },
+): { title: string; error: unknown } | null {
+  if (accountQuery.isError && sessionQuery.isError) {
+    return { title: "Could not refresh account and session details", error: accountQuery.error };
+  }
+  if (accountQuery.isError) {
+    return { title: "Could not refresh account details", error: accountQuery.error };
+  }
+  if (sessionQuery.isError) {
+    return { title: "Could not refresh session details", error: sessionQuery.error };
+  }
+  return null;
+}
+
+function FirstRunRefreshFrame({
+  refreshing,
+  readError,
+  signOutPending,
+  onRetry,
+  onSignOut,
+}: Readonly<{
+  refreshing: boolean;
+  readError: { title: string; error: unknown } | null;
+  signOutPending: boolean;
+  onRetry: () => void;
+  onSignOut: () => void;
+}>) {
+  const retryRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    retryRef.current?.focus();
+  }, []);
+
+  return (
+    <SignedOutFrame title="Password changed">
+      <p>Your administrator password was changed and this session was renewed.</p>
+      <IncompleteSignOutBanner />
+      <SignOutFailureBanner />
+      {readError && !refreshing ? (
+        <div role="alert">
+          <Note severity="warning" title={readError.title}>
+            <p>{errorMessage(readError.error)}</p>
+          </Note>
+        </div>
+      ) : (
+        <p>Refreshing account details…</p>
+      )}
+      <div className="signed-out-actions">
+        <button
+          ref={retryRef}
+          type="button"
+          className="primary full"
+          disabled={refreshing}
+          onClick={onRetry}
+        >
+          {refreshing ? "Refreshing…" : "Retry"}
+        </button>
+        <button
+          type="button"
+          className="text-link"
+          disabled={refreshing || signOutPending}
+          onClick={onSignOut}
+        >
+          Log out
+        </button>
+      </div>
+    </SignedOutFrame>
+  );
+}
+
 export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
   const qc = useQueryClient();
   const { account, accountQuery, sessionView, sessionQuery, notify, signOut, signOutPending } = useLiveSession();
   const currentRef = useRef<HTMLInputElement>(null);
-  const retryRef = useRef<HTMLButtonElement>(null);
   const notifiedChangedRef = useRef(false);
   const [current, setCurrent] = useState("");
   const [nextPassword, setNextPassword] = useState("");
@@ -457,8 +527,7 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
   const [passwordChanged, setPasswordChanged] = useState(false);
 
   useEffect(() => {
-    if (passwordChanged) retryRef.current?.focus();
-    else currentRef.current?.focus();
+    if (!passwordChanged) currentRef.current?.focus();
   }, [passwordChanged]);
 
   useEffect(() => {
@@ -510,48 +579,14 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
   }
 
   if (passwordChanged) {
-    const refreshing = accountQuery.isFetching || sessionQuery.isFetching;
-    const readError = accountQuery.isError ? accountQuery.error : sessionQuery.isError ? sessionQuery.error : null;
-    const errorTitle =
-      accountQuery.isError && sessionQuery.isError
-        ? "Could not refresh account and session details"
-        : accountQuery.isError
-          ? "Could not refresh account details"
-          : "Could not refresh session details";
     return (
-      <SignedOutFrame title="Password changed">
-        <p>Your administrator password was changed and this session was renewed.</p>
-        <IncompleteSignOutBanner />
-        <SignOutFailureBanner />
-        {readError && !refreshing ? (
-          <div role="alert">
-            <Note severity="warning" title={errorTitle}>
-              <p>{errorMessage(readError)}</p>
-            </Note>
-          </div>
-        ) : (
-          <p>Refreshing account details…</p>
-        )}
-        <div className="signed-out-actions">
-          <button
-            ref={retryRef}
-            type="button"
-            className="primary full"
-            disabled={refreshing}
-            onClick={() => void retryPostChangeRefresh()}
-          >
-            {refreshing ? "Refreshing…" : "Retry"}
-          </button>
-          <button
-            type="button"
-            className="text-link"
-            disabled={refreshing || signOutPending}
-            onClick={() => void signOut()}
-          >
-            Log out
-          </button>
-        </div>
-      </SignedOutFrame>
+      <FirstRunRefreshFrame
+        refreshing={accountQuery.isFetching || sessionQuery.isFetching}
+        readError={postChangeRefreshError(accountQuery, sessionQuery)}
+        signOutPending={signOutPending}
+        onRetry={() => void retryPostChangeRefresh()}
+        onSignOut={() => void signOut()}
+      />
     );
   }
 

@@ -57,7 +57,7 @@ import {
   type Dependency,
   type FactRow,
 } from "../../console/primitives";
-import { useDiscardPrompt } from "../../console/drafts";
+import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import {
@@ -2084,29 +2084,22 @@ export function NewUpstreamGroupDialog({
   onCreated: (id: string) => void;
 }>) {
   const active = useShellOverlay();
-  const popupRef = useRef<HTMLDivElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const lastFocusedRef = useRef<HTMLElement | null>(null);
-  const discardingRef = useRef(false);
-  const { guard, clear: clearDiscard, dialog: discardDialog } = useDiscardPrompt(bodyRef, {
-    finalFocus: () => {
-      if (discardingRef.current) return false;
-      const last = lastFocusedRef.current;
-      if (last?.isConnected && popupRef.current?.contains(last)) return last;
-      return popupRef.current;
-    },
-  });
+  const {
+    popupRef,
+    bodyRef,
+    guard,
+    reset: resetDiscard,
+    beginClose,
+    dialog: discardDialog,
+    onFocusCapture,
+  } = useScopedDiscardDialog();
 
   useEffect(() => {
-    if (!open) {
-      discardingRef.current = false;
-      clearDiscard();
-    }
-  }, [open, clearDiscard]);
+    if (!open) resetDiscard();
+  }, [open, resetDiscard]);
 
   function closeNow() {
-    discardingRef.current = true;
-    clearDiscard();
+    beginClose();
     onOpenChange(false);
   }
 
@@ -2116,7 +2109,7 @@ export function NewUpstreamGroupDialog({
       onOpenChange={(next, details) => {
         if (!active) return;
         if (next) {
-          discardingRef.current = false;
+          resetDiscard();
           onOpenChange(true);
           return;
         }
@@ -2132,11 +2125,7 @@ export function NewUpstreamGroupDialog({
           className="popup editor"
           inert={!active || undefined}
           finalFocus={active ? undefined : false}
-          onFocusCapture={(e) => {
-            if (e.target instanceof HTMLElement && popupRef.current?.contains(e.target)) {
-              lastFocusedRef.current = e.target;
-            }
-          }}
+          onFocusCapture={onFocusCapture}
         >
           <div className="editor-head">
             <Dialog.Title>New upstream group</Dialog.Title>

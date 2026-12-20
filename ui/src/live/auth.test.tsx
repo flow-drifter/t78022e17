@@ -800,14 +800,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       {
         method: "GET",
         path: "/session",
-        body: () => ({
-          user: "admin",
-          provider: "local",
-          created_at: "2026-11-24T01:00:00Z",
-          expires_at: "2026-11-24T13:00:00Z",
-          idle_timeout_s: 3600,
-          id: sessionId,
-        }),
+        body: () => testSession(sessionId),
       },
       {
         method: "DELETE",
@@ -971,6 +964,17 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
   });
 
+  function testSession(id: string, createdAt = "2026-11-24T01:00:00Z") {
+    return {
+      user: "admin",
+      provider: "local",
+      created_at: createdAt,
+      expires_at: "2026-11-24T13:00:00Z",
+      idle_timeout_s: 3600,
+      id,
+    };
+  }
+
   it("hides Finder, menus, confirmation and nested dialogs on session expiry, restores sign-in focus, and preserves drafts without resuming destructive actions (#1234)", async () => {
     let expired = false;
     let deleteCalls = 0;
@@ -982,28 +986,14 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
         body: () =>
           expired
             ? reply(401, { error: { code: "session_expired", message: "session expired" } })
-            : {
-                user: "admin",
-                provider: "local",
-                created_at: "2026-11-24T01:00:00Z",
-                expires_at: "2026-11-24T13:00:00Z",
-                idle_timeout_s: 3600,
-                id: "sess-active",
-              },
+            : testSession("sess-active"),
       },
       {
         method: "POST",
         path: "/session",
         body: () => {
           expired = false;
-          return {
-            user: "admin",
-            provider: "local",
-            created_at: "2026-11-24T01:00:00Z",
-            expires_at: "2026-11-24T13:00:00Z",
-            idle_timeout_s: 3600,
-            id: "sess-reauth",
-          };
+          return testSession("sess-reauth");
         },
       },
       {
@@ -1238,14 +1228,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
             return reply(503, { error: { code: "unavailable", message: "confirm offline" } });
           }
           if (signedIn || sessionProbeStatus === 200) {
-            return {
-              user: "admin",
-              provider: "local",
-              created_at: "2026-11-24T01:00:00Z",
-              expires_at: "2026-11-24T13:00:00Z",
-              idle_timeout_s: 3600,
-              id: sessionId,
-            };
+            return testSession(sessionId);
           }
           return reply(401, { error: { code: "session_expired", message: "session ended" } });
         },
@@ -1303,23 +1286,21 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     await screen.findByRole("heading", { name: "Session expired" });
 
     // Definite 401 does NOT send a follow-up GET /session?activity=false.
+    const activityFalseProbes = () =>
+      api.calls.filter((c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false");
     signInMode = "401";
-    const probesBefore401 = api.calls.filter((c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false").length;
+    const probesBefore401 = activityFalseProbes().length;
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText("The password is wrong.")).toBeInTheDocument();
-    expect(
-      api.calls.filter((c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false").length,
-    ).toBe(probesBefore401);
+    expect(activityFalseProbes()).toHaveLength(probesBefore401);
 
     // Dropped sign-in response with unavailable confirmation endpoint shows "Sign-in not confirmed" (not wrong credentials).
     signInMode = "network";
     sessionProbeStatus = 503;
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText("Sign-in not confirmed")).toBeInTheDocument();
-    expect(
-      api.calls.filter((c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false").length,
-    ).toBe(probesBefore401 + 1);
+    expect(activityFalseProbes()).toHaveLength(probesBefore401 + 1);
 
     // 504 on sign-in where Core created the session confirms via GET /session?activity=false and enters FirstRunSetup.
     signInMode = "504";
@@ -1335,19 +1316,14 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "newpw" } });
     fireEvent.click(screen.getByRole("button", { name: "Change password" }));
     expect(await screen.findByText("Password change unconfirmed")).toBeInTheDocument();
-    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/account/password").length).toBe(pwCallsBefore + 1);
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/account/password")).toHaveLength(pwCallsBefore + 1);
 
     // Dropped response on password change also rechecks GET /session?activity=false without claiming definite failure.
     pwMode = "network";
-    const probesBeforeDrop = api.calls.filter(
-      (c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false",
-    ).length;
+    const probesBeforeDrop = activityFalseProbes().length;
     fireEvent.click(screen.getByRole("button", { name: "Change password" }));
     expect(await screen.findByText(/The password may or may not have changed/i)).toBeInTheDocument();
-    expect(
-      api.calls.filter((c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false")
-        .length,
-    ).toBe(probesBeforeDrop + 1);
+    expect(activityFalseProbes()).toHaveLength(probesBeforeDrop + 1);
 
     // 409 conflict on password change rechecks GET /session?activity=false even without a WebSocket -> Session expired.
     pwMode = "409";
@@ -1363,14 +1339,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       {
         method: "GET",
         path: "/session",
-        body: () => ({
-          user: "admin",
-          provider: "local",
-          created_at: "2026-11-24T01:00:00Z",
-          expires_at: "2026-11-24T13:00:00Z",
-          idle_timeout_s: 3600,
-          id: sessionId,
-        }),
+        body: () => testSession(sessionId),
       },
       {
         method: "POST",
@@ -1414,14 +1383,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           if (authState === "signed_out") {
             return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
           }
-          return {
-            user: "admin",
-            provider: "local",
-            created_at: "2026-11-24T01:00:00Z",
-            expires_at: "2026-11-24T13:00:00Z",
-            idle_timeout_s: 3600,
-            id: sessionId,
-          };
+          return testSession(sessionId);
         },
       },
       {
@@ -1497,14 +1459,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
         body: () =>
           failSession
             ? reply(500, { error: { code: "internal", message: "session read failed" } })
-            : {
-                user: "admin",
-                provider: "local",
-                created_at: createdAt,
-                expires_at: "2026-11-24T13:00:00Z",
-                idle_timeout_s: 3600,
-                id: sessionId,
-              },
+            : testSession(sessionId, createdAt),
       },
       {
         method: "GET",
@@ -1580,14 +1535,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           if (sessionMode === "401") {
             return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
           }
-          return {
-            user: "admin",
-            provider: "local",
-            created_at: "2026-11-24T01:00:00Z",
-            expires_at: "2026-11-24T13:00:00Z",
-            idle_timeout_s: 3600,
-            id: "sess-http",
-          };
+          return testSession("sess-http");
         },
       },
       {
@@ -1671,14 +1619,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           refuses: true,
           body: () =>
             signedIn
-              ? {
-                  user: "admin",
-                  provider: "local",
-                  created_at: "2026-11-24T01:00:00Z",
-                  expires_at: "2026-11-24T13:00:00Z",
-                  idle_timeout_s: 3600,
-                  id: "sess-no-mm",
-                }
+              ? testSession("sess-no-mm")
               : reply(401, { error: { code: "unauthenticated", message: "sign in first" } }),
         },
         {
@@ -1686,14 +1627,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           path: "/session",
           body: () => {
             signedIn = true;
-            return {
-              user: "admin",
-              provider: "local",
-              created_at: "2026-11-24T01:00:00Z",
-              expires_at: "2026-11-24T13:00:00Z",
-              idle_timeout_s: 3600,
-              id: "sess-no-mm",
-            };
+            return testSession("sess-no-mm");
           },
         },
       ]);

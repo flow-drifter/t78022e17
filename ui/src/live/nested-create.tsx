@@ -10,7 +10,7 @@ import { isIpAddress } from "@/lib/ip";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { Choice, Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
-import { useDiscardPrompt } from "../../console/drafts";
+import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { UpstreamGroupCreateForm } from "./upstreams";
@@ -420,30 +420,25 @@ function NestedCreateDialogContent({
 }>) {
   const activeRequestRef = useRef<Dependency | null>(request);
   const active = useShellOverlay();
-  const popupRef = useRef<HTMLDivElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const lastFocusedRef = useRef<HTMLElement | null>(null);
-  const discardingRef = useRef(false);
-
-  const { guard, clear: clearDiscard, dialog: discardDialog } = useDiscardPrompt(bodyRef, {
-    finalFocus: () => {
-      if (discardingRef.current) return false;
-      const last = lastFocusedRef.current;
-      if (last?.isConnected && popupRef.current?.contains(last)) return last;
-      return popupRef.current;
-    },
-  });
+  const {
+    popupRef,
+    bodyRef,
+    guard,
+    reset: resetDiscard,
+    beginClose,
+    dialog: discardDialog,
+    onFocusCapture,
+  } = useScopedDiscardDialog();
 
   useEffect(() => {
     activeRequestRef.current = request;
-    discardingRef.current = false;
-    clearDiscard();
+    resetDiscard();
     return () => {
       if (activeRequestRef.current === request) {
         activeRequestRef.current = null;
       }
     };
-  }, [request, clearDiscard]);
+  }, [request, resetDiscard]);
 
   function isActive() {
     return activeRequestRef.current === request;
@@ -451,9 +446,8 @@ function NestedCreateDialogContent({
 
   function finish(createdId?: string) {
     if (!isActive()) return;
-    discardingRef.current = true;
     activeRequestRef.current = null;
-    clearDiscard();
+    beginClose();
     const trigger = request.trigger.current;
     if (createdId) request.select(createdId);
     onClose();
@@ -480,11 +474,7 @@ function NestedCreateDialogContent({
           aria-label={DIALOG_TITLES[request.page]}
           inert={!active || undefined}
           finalFocus={active ? request.trigger : false}
-          onFocusCapture={(e) => {
-            if (e.target instanceof HTMLElement && popupRef.current?.contains(e.target)) {
-              lastFocusedRef.current = e.target;
-            }
-          }}
+          onFocusCapture={onFocusCapture}
         >
           <div className="panel-head">
             <Dialog.Title>{DIALOG_TITLES[request.page]}</Dialog.Title>

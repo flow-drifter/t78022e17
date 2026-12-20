@@ -1186,8 +1186,8 @@ describe("Administration demo password form", () => {
     expect(form.repeat().value).toBe("");
     expect(form.demo.access.changedAt).toBeGreaterThan(0);
     expect(JSON.stringify(form.demo.access)).not.toContain("same-demo-pw");
-    expect(localStorage.length).toBe(0);
-    expect(sessionStorage.length).toBe(0);
+    expect(localStorage).toHaveLength(0);
+    expect(sessionStorage).toHaveLength(0);
 
     // Short Unicode passwords (no minimum length floor) succeed.
     fillPasswords(form, "old", "é 🔑!", "é 🔑!");

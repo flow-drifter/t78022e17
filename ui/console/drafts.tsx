@@ -1,5 +1,13 @@
 import { Dialog } from "@base-ui/react/dialog";
-import { useCallback, useEffect, useState, type ComponentProps, type RefObject } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type FocusEvent,
+  type RefObject,
+} from "react";
 import { useShellOverlay } from "./overlay-context";
 
 // Settings and Records stay mounted when another inspector tab is visible.
@@ -64,4 +72,33 @@ export function useDiscardPrompt(scope?: RefObject<ParentNode | null>, options?:
     </Dialog.Root>
   );
   return { guard, clear, dialog };
+}
+
+export function useScopedDiscardDialog() {
+  const popupRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const discardingRef = useRef(false);
+  const { guard, clear, dialog } = useDiscardPrompt(bodyRef, {
+    finalFocus: () => {
+      if (discardingRef.current) return false;
+      const last = lastFocusedRef.current;
+      if (last?.isConnected && popupRef.current?.contains(last)) return last;
+      return popupRef.current;
+    },
+  });
+  const onFocusCapture = useCallback((e: FocusEvent) => {
+    if (e.target instanceof HTMLElement && popupRef.current?.contains(e.target)) {
+      lastFocusedRef.current = e.target;
+    }
+  }, []);
+  const reset = useCallback(() => {
+    discardingRef.current = false;
+    clear();
+  }, [clear]);
+  const beginClose = useCallback(() => {
+    discardingRef.current = true;
+    clear();
+  }, [clear]);
+  return { popupRef, bodyRef, guard, reset, beginClose, dialog, onFocusCapture };
 }

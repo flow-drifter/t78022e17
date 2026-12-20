@@ -1131,7 +1131,8 @@ function useLiveRouter(
     const onPop = (event: PopStateEvent) => {
       if (!active) {
         const previousIndex = navigationIndex(event.state);
-        const nextIndex = previousIndex ?? liveHistoryIndex + 1;
+        // An unstamped entry sits behind the console's stamped entries; revert forward so Back cannot ping-pong.
+        const nextIndex = previousIndex ?? liveHistoryIndex - 1;
         if (nextIndex !== liveHistoryIndex) {
           history.go(liveHistoryIndex - nextIndex);
         }
@@ -1507,64 +1508,71 @@ function BootstrapErrorFrame({
   );
 }
 
+function renderBootstrapStep(
+  hasError: boolean,
+  error: unknown,
+  errorTitle: string,
+  loadingText: string,
+  onRetry: () => void,
+  onSignOut?: () => void,
+  signOutPending?: boolean,
+) {
+  if (hasError) {
+    return (
+      <BootstrapErrorFrame
+        title={errorTitle}
+        error={error}
+        onRetry={onRetry}
+        onSignOut={onSignOut}
+        signOutPending={signOutPending}
+      />
+    );
+  }
+  return (
+    <SignedOutFrame title="Connecting to Picket">
+      <p>{loadingText}</p>
+    </SignedOutFrame>
+  );
+}
+
 function renderBootstrapFrame(ctx: ReturnType<typeof useLiveSession>) {
   const { signedIn, sessionQuery, account, accountQuery, identity, identityQuery, signOut, signOutPending } = ctx;
+  const doSignOut = () => void signOut();
   if (!signedIn) {
-    if (sessionQuery.error) {
-      const forbidden = sessionQuery.error instanceof ApiError && sessionQuery.error.status === 403;
-      return (
-        <BootstrapErrorFrame
-          title={forbidden ? "Access refused" : "Unable to reach Picket Core"}
-          error={sessionQuery.error}
-          onRetry={() => void sessionQuery.refetch()}
-          onSignOut={forbidden ? () => void signOut() : undefined}
-          signOutPending={forbidden ? signOutPending : undefined}
-        />
-      );
-    }
-    return (
-      <SignedOutFrame title="Connecting to Picket">
-        <p>Checking your session with Picket Core…</p>
-      </SignedOutFrame>
+    const forbidden = sessionQuery.error instanceof ApiError && sessionQuery.error.status === 403;
+    return renderBootstrapStep(
+      Boolean(sessionQuery.error),
+      sessionQuery.error,
+      forbidden ? "Access refused" : "Unable to reach Picket Core",
+      "Checking your session with Picket Core…",
+      () => void sessionQuery.refetch(),
+      forbidden ? doSignOut : undefined,
+      forbidden ? signOutPending : undefined,
     );
   }
   if (!account) {
-    if (accountQuery.isError) {
-      return (
-        <BootstrapErrorFrame
-          title="Unable to load account"
-          error={accountQuery.error}
-          onRetry={() => void accountQuery.refetch()}
-          onSignOut={() => void signOut()}
-          signOutPending={signOutPending}
-        />
-      );
-    }
-    return (
-      <SignedOutFrame title="Connecting to Picket">
-        <p>Loading your account…</p>
-      </SignedOutFrame>
+    return renderBootstrapStep(
+      accountQuery.isError,
+      accountQuery.error,
+      "Unable to load account",
+      "Loading your account…",
+      () => void accountQuery.refetch(),
+      doSignOut,
+      signOutPending,
     );
   }
   if (!identity) {
-    if (identityQuery.isError) {
-      return (
-        <BootstrapErrorFrame
-          title="Unable to load Core identity"
-          error={identityQuery.error}
-          onRetry={() => {
-            void identityQuery.refetch();
-            void accountQuery.refetch();
-          }}
-          onSignOut={() => void signOut()}
-          signOutPending={signOutPending}
-        />
-      );
-    }
-    return (
-      <SignedOutFrame title="Connecting to Picket">
-        <p>Loading Core identity…</p>
-      </SignedOutFrame>
+    return renderBootstrapStep(
+      identityQuery.isError,
+      identityQuery.error,
+      "Unable to load Core identity",
+      "Loading Core identity…",
+      () => {
+        void identityQuery.refetch();
+        void accountQuery.refetch();
+      },
+      doSignOut,
+      signOutPending,
     );
   }
   return null;
@@ -1595,6 +1603,17 @@ function resolveMountedOverlay(
   return null;
 }
 
+function nextMountedAccountKey(
+  mountedAccountKey: string | null,
+  currentAccountKey: string | null,
+  needsFirstRun: boolean,
+  sessionState: string,
+): string | null {
+  if (currentAccountKey && !needsFirstRun) return currentAccountKey;
+  if (sessionState === "signed_out") return null;
+  return mountedAccountKey;
+}
+
 function LiveWorkspace() {
   const qc = useQueryClient();
   const ctx = useLiveSession();
@@ -1609,10 +1628,9 @@ function LiveWorkspace() {
 
   // Keep the shell mounted (hidden + inert) across session expiry so unsaved drafts survive re-sign-in,
   // while unmounting completely on explicit sign-out.
-  if (currentAccountKey && !needsFirstRun && mountedAccountKey !== currentAccountKey) {
-    setMountedAccountKey(currentAccountKey);
-  } else if (sessionState === "signed_out" && mountedAccountKey !== null) {
-    setMountedAccountKey(null);
+  const desiredMountedKey = nextMountedAccountKey(mountedAccountKey, currentAccountKey, needsFirstRun, sessionState);
+  if (desiredMountedKey !== mountedAccountKey) {
+    setMountedAccountKey(desiredMountedKey);
   }
 
   useEffect(() => {
@@ -1628,19 +1646,16 @@ function LiveWorkspace() {
   }, [title]);
 
   const bootstrapFrame = sessionState === "ok" ? renderBootstrapFrame(ctx) : null;
-  const overlay =
-    mountedAccountKey !== null
-      ? resolveMountedOverlay(sessionState, bootstrapFrame, needsFirstRun, () =>
-          setSkippedSessionId(currentSessionId),
-        )
-      : null;
-  const hidden = mountedAccountKey !== null ? overlay !== null : false;
+  const overlay = resolveMountedOverlay(sessionState, bootstrapFrame, needsFirstRun, () =>
+    setSkippedSessionId(currentSessionId),
+  );
 
   if (sessionState === "signed_out") {
     return <SignInScreen />;
   }
 
   if (mountedAccountKey !== null) {
+    const hidden = overlay !== null;
     return (
       <>
         <div hidden={hidden} inert={hidden || undefined}>
@@ -1657,16 +1672,8 @@ function LiveWorkspace() {
     );
   }
 
-  if (sessionState === "expired") {
-    return <SignInScreen />;
-  }
-
-  if (bootstrapFrame) {
-    return bootstrapFrame;
-  }
-
-  if (needsFirstRun) {
-    return <FirstRunSetup onSkip={() => setSkippedSessionId(currentSessionId)} />;
+  if (overlay) {
+    return overlay;
   }
 
   return (
