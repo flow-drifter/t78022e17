@@ -353,8 +353,10 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
         return Boolean(f.lookup_provider || f.lookup_timing);
       };
       invPaged(["logs", "list"], (q) => affectedByBgTrace(q.queryKey[2]));
-      stale.push({ queryKey: ["logs", "totals"], predicate: (q) => affectedByBgTrace(q.queryKey[2]) });
-      stale.push({ queryKey: ["lookup-providers"], predicate: (q) => q.queryKey[2] === "logs" });
+      stale.push(
+        { queryKey: ["logs", "totals"], predicate: (q) => affectedByBgTrace(q.queryKey[2]) },
+        { queryKey: ["lookup-providers"], predicate: (q) => q.queryKey[2] === "logs" },
+      );
       break;
     }
     case "log_delivery": {

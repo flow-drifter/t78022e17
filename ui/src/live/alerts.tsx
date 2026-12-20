@@ -2001,42 +2001,48 @@ interface ProviderAttributionEntry {
   evidenceRetained?: boolean;
 }
 
+function parseCategoryBlockedProviders(rawProviders: unknown): ProviderAttributionEntry[] {
+  if (!Array.isArray(rawProviders)) return [];
+  const out: ProviderAttributionEntry[] = [];
+  for (const raw of rawProviders) {
+    const rec = detailsObject(raw);
+    const provider = strField(rec, "provider");
+    if (!provider) continue;
+    out.push({
+      provider,
+      category: strField(rec, "category"),
+      score: numField(rec, "score"),
+      reason: strField(rec, "reason"),
+      detail: formatSafeLookupDetail(rec.detail),
+      cached: typeof rec.cached === "boolean" ? rec.cached : undefined,
+    });
+  }
+  return out;
+}
+
+function parseCategoryAnsweredProvider(d: Record<string, unknown>): ProviderAttributionEntry[] {
+  if (strField(d, "by") !== "provider") return [];
+  const provider = strField(d, "provider");
+  if (!provider) return [];
+  return [
+    {
+      provider,
+      providerName: strField(d, "provider_name"),
+      score: numField(d, "score"),
+      reason: strField(d, "reason"),
+      detail: formatSafeLookupDetail(d.detail),
+      obtainedAt: strField(d, "obtained_at"),
+      blockSource: strField(d, "block_source"),
+      answers: numField(d, "answers"),
+      unrecordedAnswers: numField(d, "unrecorded_answers"),
+      evidenceRetained: typeof d.evidence_retained === "boolean" ? d.evidence_retained : undefined,
+    },
+  ];
+}
+
 function parseProviderAttribution(kind: string, d: Record<string, unknown>): ProviderAttributionEntry[] {
-  if (kind === "category_blocked" && Array.isArray(d.providers)) {
-    const out: ProviderAttributionEntry[] = [];
-    for (const raw of d.providers) {
-      const rec = detailsObject(raw);
-      const provider = strField(rec, "provider");
-      if (!provider) continue;
-      out.push({
-        provider,
-        category: strField(rec, "category"),
-        score: numField(rec, "score"),
-        reason: strField(rec, "reason"),
-        detail: formatSafeLookupDetail(rec.detail),
-        cached: typeof rec.cached === "boolean" ? rec.cached : undefined,
-      });
-    }
-    return out;
-  }
-  if (kind === "category_answered" && strField(d, "by") === "provider") {
-    const provider = strField(d, "provider");
-    if (!provider) return [];
-    return [
-      {
-        provider,
-        providerName: strField(d, "provider_name"),
-        score: numField(d, "score"),
-        reason: strField(d, "reason"),
-        detail: formatSafeLookupDetail(d.detail),
-        obtainedAt: strField(d, "obtained_at"),
-        blockSource: strField(d, "block_source"),
-        answers: numField(d, "answers"),
-        unrecordedAnswers: numField(d, "unrecorded_answers"),
-        evidenceRetained: typeof d.evidence_retained === "boolean" ? d.evidence_retained : undefined,
-      },
-    ];
-  }
+  if (kind === "category_blocked") return parseCategoryBlockedProviders(d.providers);
+  if (kind === "category_answered") return parseCategoryAnsweredProvider(d);
   return [];
 }
 

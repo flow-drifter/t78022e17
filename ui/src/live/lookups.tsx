@@ -1471,13 +1471,7 @@ function joinMetaNodes(items: readonly { key: string; node: ReactNode }[]): Reac
   );
 }
 
-function renderProviderHealthCell(
-  summary: LookupProviderStatusSummary | undefined,
-  statusPending: boolean,
-): ReactNode {
-  if (!summary) {
-    return statusPending ? "Checking…" : <State tone="gray">Unknown</State>;
-  }
+function collectProviderHealthMeta(summary: LookupProviderStatusSummary): { key: string; node: ReactNode }[] {
   const metaParts: { key: string; node: ReactNode }[] = [];
   if (summary.paused_until) {
     metaParts.push({ key: "paused", node: "Paused" });
@@ -1493,6 +1487,17 @@ function renderProviderHealthCell(
   if (summary.flush_state === "pending") {
     metaParts.push({ key: "flush", node: "Flush pending" });
   }
+  return metaParts;
+}
+
+function renderProviderHealthCell(
+  summary: LookupProviderStatusSummary | undefined,
+  statusPending: boolean,
+): ReactNode {
+  if (!summary) {
+    return statusPending ? "Checking…" : <State tone="gray">Unknown</State>;
+  }
+  const metaParts = collectProviderHealthMeta(summary);
 
   if (summary.state !== "active") {
     return (
