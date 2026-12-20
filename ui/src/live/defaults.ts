@@ -8,6 +8,16 @@ export const corePortDefaults = {
   metrics: 9464,
 } as const;
 
+export const sessionLimitDefaults = {
+  idle: "1h",
+  idleSecs: 3600,
+  minIdleSecs: 300,
+  maxIdleSecs: 7 * 86_400,
+  lifetime: "12h",
+  lifetimeSecs: 12 * 3600,
+  maxLifetimeSecs: 30 * 86_400,
+} as const;
+
 export const SETTING_DEFAULTS: Record<string, string | boolean> = {
   "retention.short_term": "3d",
   "retention.long_term": "60d",
@@ -20,6 +30,10 @@ export const SETTING_DEFAULTS: Record<string, string | boolean> = {
   "dnssec.max_per_minute": "120",
   "crosscheck.enabled": false,
   "crosscheck.group": "",
+  "crosscheck.negative": true,
+  "crosscheck.sinkhole": true,
+  "crosscheck.dedupe_window": "24h",
+  "crosscheck.max_per_minute": "60",
   resolver: "system",
   "metrics.enabled": false,
   "metrics.port": String(corePortDefaults.metrics),

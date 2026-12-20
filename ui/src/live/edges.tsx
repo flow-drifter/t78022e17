@@ -135,7 +135,7 @@ import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ReadErrorNote } from "./read-note";
-import { LiveReferences, secretDisplayName } from "./references";
+import { isSelectableSecret, LiveReferences, secretDisplayName } from "./references";
 import {
   decodeUnifiDeviceId,
   findUnifiDevice,
@@ -184,7 +184,8 @@ function connectionBadgeTone(tone: string): string {
 function CoreEnrolmentSection({
   title = "Connect to Core",
   awaitingFirstReport = false,
-}: Readonly<{ title?: string; awaitingFirstReport?: boolean }>) {
+  go,
+}: Readonly<{ title?: string; awaitingFirstReport?: boolean; go?: Go }>) {
   const { identity } = useLiveSession();
   const settingsQuery = useSettings();
   if (!identity) return null;
@@ -205,8 +206,18 @@ function CoreEnrolmentSection({
       ) : (
         <p>
           Edges require Core's literal IP address on port <code>{edgePort}</code> (for example{" "}
-          <code>https://&lt;core-ip&gt;:{edgePort}</code>). Configure <code>web.addresses</code> or open the console by
-          IP address to show a copyable address.
+          <code>https://&lt;core-ip&gt;:{edgePort}</code>). Configure{" "}
+          {go ? (
+            <>
+              <a className="text-link" {...go.link("admin", undefined, undefined, undefined, "Advertised addresses")}>
+                Advertised addresses
+              </a>{" "}
+              (<code>web.addresses</code>)
+            </>
+          ) : (
+            <code>web.addresses</code>
+          )}{" "}
+          or open the console by IP address to show a copyable address.
         </p>
       )}
       <div className="subscription">
@@ -710,7 +721,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
       </div>
       <div className="panel-body">
         <div className="tab-body">
-          <CoreEnrolmentSection title="Connect gateways to Core" />
+          <CoreEnrolmentSection title="Connect gateways to Core" go={go} />
           {showPendingSection && (
             <Section title="Pending keys">
               {expiredNotice && (
@@ -2257,15 +2268,25 @@ function buildControllerTrustOptions(
 }
 
 function buildControllerSecretOptions(
-  secrets: ReadonlyArray<{ name: string; label?: string | null }> | undefined,
+  secrets: ReadonlyArray<{
+    name: string;
+    display_name?: string | null;
+    source?: string;
+    source_unavailable?: boolean;
+  }> | undefined,
   secretName: string,
 ): Array<{ value: string; label: string }> {
-  const secretOptions = (secrets ?? []).map((s) => ({
-    value: s.name,
-    label: escapeControl(secretDisplayName(s)),
-  }));
+  const secretOptions = (secrets ?? [])
+    .filter(isSelectableSecret)
+    .map((s) => ({
+      value: s.name,
+      label: escapeControl(secretDisplayName(s)),
+    }));
   if (secretName && !secretOptions.some((o) => o.value === secretName)) {
-    return [{ value: secretName, label: escapeControl(secretName) }, ...secretOptions];
+    const existing = secrets?.find((s) => s.name === secretName);
+    const suffix = existing?.source_unavailable ? " (source unavailable)" : " (missing)";
+    const label = secrets === undefined ? escapeControl(secretName) : `${escapeControl(secretName)}${suffix}`;
+    return [{ value: secretName, label }, ...secretOptions];
   }
   return [{ value: "", label: "Select secret…" }, ...secretOptions];
 }
@@ -3296,7 +3317,7 @@ function EdgeOverviewBody({
       <ExternalHealthSection entries={otherExternal} />
       <ApGuardRolloutSection status={status} />
       <DnsEndpointsSection endpoints={status.dns_endpoints} />
-      {!hasReported && <CoreEnrolmentSection awaitingFirstReport />}
+      {!hasReported && <CoreEnrolmentSection awaitingFirstReport go={go} />}
       <EdgeControllerSummarySection
         unifiStatus={unifiStatus}
         controller={controller}

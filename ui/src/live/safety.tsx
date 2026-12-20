@@ -1,7 +1,12 @@
 import { useState } from "react";
 import { ArrowLeft, ArrowRight, ArrowUpRight, ShieldAlert } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { StaleSettings, useSaveSettings, useSettings } from "@/api/queries/core";
+import {
+  StaleSettings,
+  usePinnedSettingsVersion,
+  useSaveSettings,
+  useSettings,
+} from "@/api/queries/core";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEntities } from "@/api/queries/entities";
 import { useBundleSafetyFindings, useSafetyFindingsByReference } from "@/api/queries/lists";
@@ -14,16 +19,20 @@ import {
   SAFETY_FINDING,
 } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FactList, InlineEdit, LinkRow, Note, Section, State } from "../../console/primitives";
+import { FactList, InheritedField, InlineEdit, LinkRow, Note, Section, State } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
 const CATEGORIES = ["security", "privacy", "mixed"] as const;
-type FeedCategory = (typeof CATEGORIES)[number];
+export type SafetyCategory = (typeof CATEGORIES)[number];
+export type SafetyDraft = Partial<Record<SafetyCategory, string[] | null>>;
 
-const DEFAULT_SAFETY: Record<FeedCategory, string[]> = {
+export const SAFETY_SETTING_PATHS: readonly string[] = CATEGORIES.map((cat) => `safety_checks.${cat}`);
+
+const DEFAULT_SAFETY: Record<SafetyCategory, readonly string[]> = {
   security: ["warn-common"],
   privacy: [],
   mixed: [],
@@ -31,10 +40,10 @@ const DEFAULT_SAFETY: Record<FeedCategory, string[]> = {
 
 function readCategoryRefs(
   cfg: SafetyChecksSettings | undefined,
-  cat: FeedCategory,
+  cat: SafetyCategory,
 ): string[] {
   const list = cfg?.[cat];
-  return Array.isArray(list) ? list : DEFAULT_SAFETY[cat];
+  return Array.isArray(list) ? list : [...DEFAULT_SAFETY[cat]];
 }
 
 function sameList(a: readonly string[], b: readonly string[]): boolean {
@@ -43,53 +52,257 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
   return sa.length === sb.length && sa.every((v, i) => v === sb[i]);
 }
 
+function isSafetyCategoryDirty(
+  draft: SafetyDraft,
+  savedCfg: SafetyChecksSettings | undefined,
+  stored: ReadonlySet<string>,
+  cat: SafetyCategory,
+): boolean {
+  if (!Object.hasOwn(draft, cat)) return false;
+  const val = draft[cat];
+  const key = `safety_checks.${cat}`;
+  if (val === null) return stored.has(key);
+  if (val === undefined) return false;
+  return !sameList(val, readCategoryRefs(savedCfg, cat));
+}
+
+export function isSafetyCategoryOverridden(
+  draft: SafetyDraft,
+  stored: ReadonlySet<string>,
+  cat: SafetyCategory,
+): boolean {
+  if (Object.hasOwn(draft, cat)) return draft[cat] !== null;
+  return stored.has(`safety_checks.${cat}`);
+}
+
+export function countSafetyOverrides(draft: SafetyDraft, stored: ReadonlySet<string>): number {
+  return CATEGORIES.filter((cat) => isSafetyCategoryOverridden(draft, stored, cat)).length;
+}
+
+function categoryBaselineLabel(cat: SafetyCategory, references: readonly BundleDef[]): string {
+  const defaults = DEFAULT_SAFETY[cat];
+  if (defaults.length === 0) return "None";
+  return defaults
+    .map((id) => {
+      const found = references.find((r) => r.id === id);
+      return escapeControl(found?.name || id);
+    })
+    .join(", ");
+}
+
+function referenceOptionsFor(references: readonly BundleDef[], selected: readonly string[]): Array<{ id: string; label: string }> {
+  const out = references
+    .filter((ref): ref is BundleDef & { id: string } => Boolean(ref.id))
+    .map((ref) => ({ id: ref.id, label: escapeControl(ref.name || ref.id) }));
+  const seen = new Set(out.map((o) => o.id));
+  for (const id of selected) {
+    if (!seen.has(id)) {
+      out.push({ id, label: escapeControl(id) });
+      seen.add(id);
+    }
+  }
+  return out;
+}
+
 function CategoryReferenceSelector({
   category,
   references,
+  bundlesPending,
+  bundlesError,
   selected,
+  isReset,
+  isDirty,
+  canReset,
   disabled,
+  fieldError,
+  onReset,
   onToggle,
 }: Readonly<{
-  category: FeedCategory;
+  category: SafetyCategory;
   references: readonly BundleDef[];
+  bundlesPending: boolean;
+  bundlesError: boolean;
   selected: readonly string[];
+  isReset: boolean;
+  isDirty: boolean;
+  canReset: boolean;
   disabled?: boolean;
+  fieldError?: string;
+  onReset?: () => void;
   onToggle: (bundleId: string) => void;
 }>) {
   const label = CATEGORY[category]?.label ?? category;
+  const options = referenceOptionsFor(references, selected);
+  const baseline = categoryBaselineLabel(category, references);
+  let emptyBody: React.ReactNode = null;
+  if (options.length === 0) {
+    if (bundlesPending) emptyBody = <p className="muted">Loading reference bundles…</p>;
+    else if (bundlesError) emptyBody = <p className="muted">Reference bundles unavailable.</p>;
+    else emptyBody = <p className="muted">No reference bundles available.</p>;
+  }
   return (
-    <fieldset className="inherited-field" aria-label={label} disabled={disabled}>
-      <div className="field-source">
-        <strong>{label}</strong>
-        <small className="muted">{CATEGORY[category]?.help}</small>
-      </div>
-      {references.length === 0 ? (
-        <p className="muted">No reference bundles available.</p>
-      ) : (
-        <div className="chips">
-          {references.map((ref) => {
-            const id = ref.id ?? "";
-            const checked = selected.includes(id);
-            return (
-              <label key={id} className="row">
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  disabled={disabled}
-                  onChange={() => onToggle(id)}
-                  aria-label={`${label}: ${ref.name || id}`}
-                />
-                <span>{escapeControl(ref.name || id)}</span>
-              </label>
-            );
-          })}
-        </div>
+    <div>
+      <InheritedField
+        label={label}
+        description={CATEGORY[category]?.help}
+        baseline={baseline}
+        reset={canReset ? onReset : undefined}
+      >
+        {isReset && <small className="muted">Resetting to Picket default ({baseline})</small>}
+        {options.length === 0 ? (
+          emptyBody
+        ) : (
+          <div className="chips">
+            {options.map((opt) => {
+              const checked = selected.includes(opt.id);
+              return (
+                <label key={opt.id} className="row">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={disabled}
+                    data-unsaved={isDirty ? "true" : undefined}
+                    onChange={() => onToggle(opt.id)}
+                    aria-label={`${label}: ${opt.label}`}
+                  />
+                  <span>{opt.label}</span>
+                </label>
+              );
+            })}
+          </div>
+        )}
+      </InheritedField>
+      {fieldError && (
+        <span className="field-error" role="alert">
+          {fieldError}
+        </span>
       )}
-    </fieldset>
+    </div>
   );
 }
 
-export function LiveSafetySettingsSection({ go }: Readonly<{ go: Go }>) {
+function ReferenceFindingsSection({
+  go,
+  isPending,
+  error,
+  items,
+  onRetry,
+}: Readonly<{
+  go: Go;
+  isPending: boolean;
+  error: unknown;
+  items: ReadonlyArray<{
+    bundle: string;
+    name?: string | null;
+    incomplete?: boolean;
+    open_findings: number;
+    checked_feeds: readonly string[];
+    unassigned_feeds?: readonly string[];
+  }>;
+  onRetry: () => void;
+}>) {
+  if (!isPending && !error && items.length === 0) return null;
+  return (
+    <Section title="Reference bundles">
+      {isPending && items.length === 0 && <p className="muted">Loading reference bundle findings…</p>}
+      {error != null && (
+        <Note
+          severity="warning"
+          title="Could not load reference bundle findings"
+          action={
+            <button type="button" className="text-link" onClick={onRetry}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(error)}</p>
+        </Note>
+      )}
+      {items.map((item) => (
+        <LinkRow
+          key={item.bundle}
+          go={go}
+          page="bundles"
+          id={item.bundle}
+          label={escapeControl(item.name || item.bundle)}
+          meta={referenceMeta(item)}
+        />
+      ))}
+    </Section>
+  );
+}
+
+function buildSafetySettingsPatch(
+  draft: SafetyDraft,
+  savedCfg: SafetyChecksSettings | undefined,
+  stored: ReadonlySet<string>,
+): Record<string, unknown> {
+  const safety_checks: Record<string, string[] | null> = {};
+  for (const cat of CATEGORIES) {
+    if (!isSafetyCategoryDirty(draft, savedCfg, stored, cat)) continue;
+    const val = draft[cat];
+    safety_checks[cat] = val === null ? null : (val ?? readCategoryRefs(savedCfg, cat));
+  }
+  return { safety_checks };
+}
+
+function SafetyLoadStatusNotes({
+  hasSettings,
+  settingsPending,
+  settingsError,
+  bundlesError,
+  onRetrySettings,
+  onRetryBundles,
+}: Readonly<{
+  hasSettings: boolean;
+  settingsPending: boolean;
+  settingsError: unknown;
+  bundlesError: unknown;
+  onRetrySettings: () => void;
+  onRetryBundles: () => void;
+}>) {
+  return (
+    <>
+      {settingsError != null && (
+        <Note
+          severity={hasSettings ? "warning" : "critical"}
+          title={hasSettings ? "Could not refresh settings" : "Could not load settings"}
+          action={
+            <button type="button" className="text-link" onClick={onRetrySettings}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(settingsError)}</p>
+        </Note>
+      )}
+      {bundlesError != null && (
+        <Note
+          severity="warning"
+          title="Could not load reference bundles"
+          action={
+            <button type="button" className="text-link" onClick={onRetryBundles}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(bundlesError)}</p>
+        </Note>
+      )}
+      {settingsPending && !hasSettings && <p>Loading safety settings…</p>}
+    </>
+  );
+}
+
+export function LiveSafetySettingsSection({
+  go,
+  overridesOnly = false,
+  onDraftChange,
+}: Readonly<{
+  go: Go;
+  overridesOnly?: boolean;
+  onDraftChange?: (next: SafetyDraft) => void;
+}>) {
   const { notify } = useLiveSession();
   const settingsQuery = useSettings();
   const bundlesQuery = useEntities("bundles");
@@ -97,78 +310,122 @@ export function LiveSafetySettingsSection({ go }: Readonly<{ go: Go }>) {
   const openAlertsQuery = useOpenAlerts();
   const saveSettings = useSaveSettings();
 
-  const [draft, setDraft] = useState<Partial<Record<FeedCategory, string[]>>>({});
-  const [pinnedVersion, setPinnedVersion] = useState<string | null>(null);
+  const [draft, setDraft] = useState<SafetyDraft>({});
+  const [pinnedVersion, setPinnedVersion] = usePinnedSettingsVersion();
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [saveError, setSaveError] = useState("");
   const [staleConflict, setStaleConflict] = useState<StaleSettings | null>(null);
-  const [overwriteError, setOverwriteError] = useState("");
-  const [overwriteBusy, setOverwriteBusy] = useState(false);
 
-  const settingsReady = Boolean(settingsQuery.data) && !settingsQuery.isPending && !settingsQuery.isError;
+  function replaceDraft(next: SafetyDraft) {
+    setDraft(next);
+    onDraftChange?.(next);
+  }
+
+  function clearDraftState() {
+    replaceDraft({});
+    setPinnedVersion(null);
+    setFieldErrors({});
+    setSaveError("");
+    setStaleConflict(null);
+  }
+
+  const conflictReload = useSettingsConflictReload(clearDraftState);
+
+  function resetAllDraft() {
+    conflictReload.clearReloadError();
+    clearDraftState();
+  }
+
+  const hasSettings = Boolean(settingsQuery.data);
+  const stored = new Set(settingsQuery.data?.stored ?? []);
   const savedCfg = settingsQuery.data?.settings.safety_checks;
   const references = (bundlesQuery.data ?? []).filter((b) => b.purpose === "reference" && b.id);
   const incompleteAlerts = (openAlertsQuery.data ?? []).filter((a) => a.kind === "safety_check_incomplete");
 
-  const currentFor = (cat: FeedCategory) => draft[cat] ?? readCategoryRefs(savedCfg, cat);
-  const dirty = settingsReady && CATEGORIES.some((cat) => !sameList(currentFor(cat), readCategoryRefs(savedCfg, cat)));
+  const currentFor = (cat: SafetyCategory): string[] => {
+    if (!Object.hasOwn(draft, cat)) return readCategoryRefs(savedCfg, cat);
+    const val = draft[cat];
+    if (val === null) return [...DEFAULT_SAFETY[cat]];
+    return val ?? readCategoryRefs(savedCfg, cat);
+  };
+  const isDirty = (cat: SafetyCategory) => hasSettings && isSafetyCategoryDirty(draft, savedCfg, stored, cat);
+  const isOverridden = (cat: SafetyCategory) => isSafetyCategoryOverridden(draft, stored, cat);
+  const dirty = CATEGORIES.some((cat) => isDirty(cat));
+  const visibleCategories = CATEGORIES.filter((cat) => !overridesOnly || isOverridden(cat) || isDirty(cat));
 
-  function toggleRef(cat: FeedCategory, refId: string) {
-    if (!settingsReady) return;
-    if (pinnedVersion === null && settingsQuery.data.version) {
-      setPinnedVersion(settingsQuery.data.version);
+  function updateCategoryDraft(cat: SafetyCategory, nextVal: string[] | null | undefined) {
+    if (!hasSettings) return;
+    conflictReload.clearReloadError();
+    setStaleConflict(null);
+    setSaveError("");
+    const fieldKey = `safety_checks.${cat}`;
+    setFieldErrors((prev) =>
+      prev[fieldKey] ? Object.fromEntries(Object.entries(prev).filter(([k]) => k !== fieldKey)) : prev,
+    );
+    const next: SafetyDraft = { ...draft };
+    const saved = readCategoryRefs(savedCfg, cat);
+    if (nextVal === undefined || (Array.isArray(nextVal) && sameList(nextVal, saved))) {
+      Reflect.deleteProperty(next, cat);
+    } else {
+      next[cat] = nextVal;
     }
+    replaceDraft(next);
+    const hasPending = CATEGORIES.some((c) => Object.hasOwn(next, c));
+    if (!hasPending) setPinnedVersion(null);
+    else if (pinnedVersion === null && settingsQuery.data?.version) setPinnedVersion(settingsQuery.data.version);
+  }
+
+  function toggleRef(cat: SafetyCategory, refId: string) {
     const cur = currentFor(cat);
     const next = cur.includes(refId)
       ? cur.filter((x) => x !== refId)
       : [...cur, refId].toSorted((x, y) => x.localeCompare(y));
-    setDraft((prev) => ({ ...prev, [cat]: next }));
-    setStaleConflict(null);
-    setOverwriteError("");
+    updateCategoryDraft(cat, next);
   }
 
-  function buildPatch(): Record<string, unknown> {
-    const safety_checks: Record<string, string[]> = {};
-    for (const cat of CATEGORIES) {
-      safety_checks[cat] = currentFor(cat);
-    }
-    return { safety_checks };
+  function resetCategory(cat: SafetyCategory) {
+    const key = `safety_checks.${cat}`;
+    updateCategoryDraft(cat, stored.has(key) ? null : undefined);
   }
 
   async function save(forceOverwrite = false) {
+    setSaveError("");
     const loadedVersion = pinnedVersion ?? settingsQuery.data?.version;
     if (!forceOverwrite && !loadedVersion) {
       throw new Error("Settings have not finished loading yet. Reload and try again.");
     }
-    const patch = buildPatch();
-    const baseVersion = forceOverwrite ? undefined : loadedVersion;
+    const patch = buildSafetySettingsPatch(draft, savedCfg, stored);
+    setFieldErrors({});
+    conflictReload.clearReloadError();
+    setStaleConflict(null);
     try {
-      await saveSettings.mutateAsync({ patch, baseVersion });
-      setDraft({});
-      setPinnedVersion(null);
-      setStaleConflict(null);
-      setOverwriteError("");
+      await saveSettings.mutateAsync({
+        patch,
+        baseVersion: forceOverwrite ? undefined : loadedVersion,
+      });
+      resetAllDraft();
       notify("Safety check settings saved");
     } catch (e) {
-      if (e instanceof StaleSettings) {
-        setStaleConflict(e);
+      const mapped = mapWriteError(e);
+      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
+      if (mapped.staleSettings) {
+        setStaleConflict(mapped.staleSettings);
         return;
       }
-      const msg = mapWriteError(e).message;
-      if (forceOverwrite) {
-        setOverwriteError(msg);
-        return;
-      }
-      throw new Error(msg, { cause: e });
+      throw new Error(mapped.message, { cause: e });
     }
   }
 
-  async function handleForceOverwrite() {
-    setOverwriteBusy(true);
-    setOverwriteError("");
-    try {
-      await save(true);
-    } finally {
-      setOverwriteBusy(false);
-    }
+  const handleOverwrite = () => {
+    void save(true).catch((err: unknown) => {
+      setSaveError(err instanceof Error ? err.message : String(err));
+    });
+  };
+
+  const hasAlertsOrErrors =
+    incompleteAlerts.length > 0 || settingsQuery.isError || bundlesQuery.isError || refFindingsQuery.isError;
+  if (overridesOnly && visibleCategories.length === 0 && !dirty && !hasAlertsOrErrors) {
+    return null;
   }
 
   return (
@@ -200,81 +457,65 @@ export function LiveSafetySettingsSection({ go }: Readonly<{ go: Go }>) {
         </Note>
       ))}
 
-      {settingsQuery.error && (
-        <Note severity="critical" title="Could not load settings">
-          <p>{errorMessage(settingsQuery.error)}</p>
-        </Note>
-      )}
-
-      {staleConflict && (
-        <Note severity="warning" title="Settings changed elsewhere">
-          <p>{staleConflict.message}</p>
-          {overwriteError && <p>{overwriteError}</p>}
-          <div className="live-banner-actions">
-            <button
-              type="button"
-              className="action secondary"
-              onClick={() => {
-                setDraft({});
-                setPinnedVersion(null);
-                setStaleConflict(null);
-                setOverwriteError("");
-                void settingsQuery.refetch();
-              }}
-            >
-              Reload
-            </button>
-            <button
-              type="button"
-              className="action primary"
-              disabled={overwriteBusy || saveSettings.isPending}
-              onClick={() => void handleForceOverwrite()}
-            >
-              {overwriteBusy ? "Saving…" : "Save mine over it"}
-            </button>
-          </div>
-        </Note>
-      )}
-
-      {settingsQuery.isPending && <p>Loading safety settings…</p>}
+      <SafetyLoadStatusNotes
+        hasSettings={hasSettings}
+        settingsPending={settingsQuery.isPending}
+        settingsError={settingsQuery.isError ? settingsQuery.error : null}
+        bundlesError={bundlesQuery.isError ? bundlesQuery.error : null}
+        onRetrySettings={() => void settingsQuery.refetch()}
+        onRetryBundles={() => void bundlesQuery.refetch()}
+      />
 
       <InlineEdit
         dirty={dirty}
-        submitDisabled={!settingsReady || overwriteBusy}
-        cancel={() => {
-          setDraft({});
-          setPinnedVersion(null);
-          setStaleConflict(null);
-          setOverwriteError("");
-        }}
+        error={saveError}
+        submitDisabled={!hasSettings || saveSettings.isPending}
+        cancel={resetAllDraft}
         apply={() => save(false)}
+        footerNote={
+          staleConflict && (
+            <SettingsConflictBanner
+              conflict={staleConflict}
+              saving={saveSettings.isPending}
+              reloading={conflictReload.reloading}
+              reloadError={conflictReload.reloadError}
+              onReload={() => void conflictReload.reloadSettings()}
+              onOverwrite={handleOverwrite}
+            />
+          )
+        }
       >
-        {CATEGORIES.map((cat) => (
-          <CategoryReferenceSelector
-            key={cat}
-            category={cat}
-            references={references}
-            selected={currentFor(cat)}
-            disabled={!settingsReady}
-            onToggle={(refId) => toggleRef(cat, refId)}
-          />
-        ))}
+        {visibleCategories.map((cat) => {
+          const isReset = draft[cat] === null;
+          const catDirty = isDirty(cat);
+          const canReset = !isReset && (stored.has(`safety_checks.${cat}`) || catDirty);
+          return (
+            <CategoryReferenceSelector
+              key={cat}
+              category={cat}
+              references={references}
+              bundlesPending={bundlesQuery.isPending && !bundlesQuery.data}
+              bundlesError={bundlesQuery.isError}
+              selected={currentFor(cat)}
+              isReset={isReset}
+              isDirty={catDirty}
+              canReset={canReset}
+              disabled={!hasSettings}
+              fieldError={fieldErrors[`safety_checks.${cat}`]}
+              onReset={() => resetCategory(cat)}
+              onToggle={(refId) => toggleRef(cat, refId)}
+            />
+          );
+        })}
       </InlineEdit>
 
-      {(refFindingsQuery.data ?? []).length > 0 && (
-        <Section title="Reference bundles">
-          {(refFindingsQuery.data ?? []).map((item) => (
-            <LinkRow
-              key={item.bundle}
-              go={go}
-              page="bundles"
-              id={item.bundle}
-              label={escapeControl(item.name || item.bundle)}
-              meta={referenceMeta(item)}
-            />
-          ))}
-        </Section>
-      )}
+      <ReferenceFindingsSection
+        go={go}
+        isPending={refFindingsQuery.isPending}
+        error={refFindingsQuery.error}
+        items={refFindingsQuery.data ?? []}
+        onRetry={() => void refFindingsQuery.refetch()}
+      />
     </section>
   );
 }
@@ -372,7 +613,7 @@ export function LiveBundleSafetySection({
     <Section
       title="Safety checks"
       action={
-        <a className="text-link" {...go.link("settings")}>
+        <a className="text-link" {...go.link("settings", "safety")}>
           Safety settings <ArrowUpRight size={14} />
         </a>
       }

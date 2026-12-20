@@ -6,7 +6,7 @@ import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, Note, type Dependency } from "../../console/primitives";
 import { timestamp } from "../../console/time";
-import { parseCoreDuration } from "./feed-settings";
+import { parseCoreDuration } from "@/lib/duration";
 
 export type TriggerKind = "dynamic" | "cron" | "sqs";
 

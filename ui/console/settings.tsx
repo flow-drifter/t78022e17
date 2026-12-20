@@ -323,6 +323,10 @@ export function SystemSettings({ ctx, section }: Readonly<{ ctx: Omit<DetailProp
   const { encrypted, independent, unavailable } = dnsGroups(data);
   const pause = data.alerts.find((a) => a.kind === "crosscheck_paused" && a.state === "open");
   const enabled = edits["crosscheck.enabled"] === undefined ? settings.crosscheck?.enabled : edits["crosscheck.enabled"] === true;
+  let metricsEnabled: boolean;
+  if (edits["metrics.enabled"] === undefined) metricsEnabled = Boolean(settings.metrics?.enabled);
+  else if (edits["metrics.enabled"] === null) metricsEnabled = readSettingValue(defaults, "metrics.enabled") === "true";
+  else metricsEnabled = edits["metrics.enabled"] === true;
   const count = sections.flatMap((s) => s.fields)
     .filter((f) => (f.path !== "crosscheck.group" || enabled) && modified(f)).length;
   function update(key: string, next: Change) {
@@ -350,6 +354,16 @@ export function SystemSettings({ ctx, section }: Readonly<{ ctx: Omit<DetailProp
     }
     if (edits.resolver && !encrypted.some((g) => g.id === edits.resolver)) {
       throw new Error("Choose an encrypted upstream group accessible to Core.");
+    }
+    let metricsPortVal: unknown;
+    if (edits["metrics.port"] === undefined) metricsPortVal = settings.metrics?.port;
+    else if (edits["metrics.port"] === null) metricsPortVal = Number(readSettingValue(defaults, "metrics.port"));
+    else metricsPortVal = Number(edits["metrics.port"]);
+    if (
+      metricsEnabled &&
+      (typeof metricsPortVal !== "number" || !Number.isInteger(metricsPortVal) || metricsPortVal < 1 || metricsPortVal > 65535)
+    ) {
+      throw new Error("Metrics port must be from 1 to 65535 when the metrics endpoint is enabled.");
     }
   }
   function apply() {
@@ -426,7 +440,7 @@ export function SystemSettings({ ctx, section }: Readonly<{ ctx: Omit<DetailProp
                 >
                   <SettingFieldControl
                     sectionId={id}
-                    field={field}
+                    field={field.path === "metrics.port" ? { ...field, min: metricsEnabled ? 1 : 0 } : field}
                     value={value}
                     edited={edited}
                     groups={data.groups}

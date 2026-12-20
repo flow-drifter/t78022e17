@@ -24,7 +24,7 @@ import { escapeControl } from "@/lib/text";
 import { deviceKind } from "../../console/art";
 import { pages, type LiveFilters, type Page } from "../../console/routes";
 import { fieldPath } from "../../console/setting-focus";
-import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_PORTS } from "./administration";
+import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_BIND_FIELDS, ADMIN_CORE_PORTS } from "./administration";
 import { clientSearchFields, combineClients, type CombinedClientRow } from "./clients";
 import { findGatewayDevice, isPrimaryGatewayDevice } from "./edges";
 import { encodeNetworkKey } from "./network-model";
@@ -149,16 +149,16 @@ const ADMIN_STATIC_DESCRIPTORS: readonly SettingDescriptor[] = [
   },
   {
     page: "admin",
-    name: "Idle timeout (minutes)",
-    field: "Idle timeout (minutes)",
-    aliases: "session limits idle timeout",
+    name: "Idle timeout",
+    field: "Idle timeout",
+    aliases: "session limits idle timeout minutes duration web.session_idle",
     detail: "Administration · Session limits",
   },
   {
     page: "admin",
-    name: "Maximum session (minutes)",
-    field: "Maximum session (minutes)",
-    aliases: "session limits lifetime",
+    name: "Maximum session",
+    field: "Maximum session",
+    aliases: "session limits lifetime minutes duration web.session_lifetime",
     detail: "Administration · Session limits",
   },
   ...ADMIN_ACCESS_FIELDS.map(
@@ -166,7 +166,7 @@ const ADMIN_STATIC_DESCRIPTORS: readonly SettingDescriptor[] = [
       page: "admin",
       name: label,
       field: label,
-      aliases: "https tls certificate dns doh dot hostnames",
+      aliases: "https tls certificate dns doh dot hostnames advertised addresses ip web.addresses",
       detail: "Administration · HTTPS and DNS",
     }),
   ),
@@ -189,8 +189,17 @@ const ADMIN_STATIC_DESCRIPTORS: readonly SettingDescriptor[] = [
       page: "admin",
       name: label,
       field: label,
-      aliases: `core ports ${base}`,
-      detail: "Administration · Core ports",
+      aliases: `core ports binds ${base}`,
+      detail: "Administration · Core ports and binds",
+    }),
+  ),
+  ...ADMIN_CORE_BIND_FIELDS.map(
+    (label): SettingDescriptor => ({
+      page: "admin",
+      name: label,
+      field: label,
+      aliases: "core ports bind address plain http downloads listener",
+      detail: "Administration · Core ports and binds",
     }),
   ),
   {
@@ -315,7 +324,9 @@ const ALL_SYSTEM_DESCRIPTORS: readonly SettingDescriptor[] = [
       section: f.section,
       name: f.label,
       field: f.label,
-      ...(f.path === "crosscheck.group" ? { fallback: "Cross-check unsigned answers" } : {}),
+      ...(f.path.startsWith("crosscheck.") && f.path !== "crosscheck.enabled"
+        ? { fallback: "Cross-check unsigned answers" }
+        : {}),
       aliases: `${f.sectionTitle} ${f.path} ${f.aliases}`,
       detail: `Settings · ${f.sectionTitle}`,
     }),

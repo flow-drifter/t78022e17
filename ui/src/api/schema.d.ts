@@ -9410,10 +9410,15 @@ export type SecretView = {
      */
     revision?: string | null;
     /**
-     * The source that provides it (`local`: core's own store); empty for a name an edge needs
-     * that no source lists now (its source can't be reached, or nothing provides it).
+     * The source that provides it (`local`: core's own store); empty for a referenced name that
+     * no source lists now (its source can't be reached, or nothing provides it).
      */
     source: string;
+    /**
+     * True when no listed source returned this name and at least one secret source could not be
+     * read, so absence is not confirmed and creating a local shadow is unsafe.
+     */
+    source_unavailable: boolean;
     /**
      * When the value was last set, where the source knows it.
      */

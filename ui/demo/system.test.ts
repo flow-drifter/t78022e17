@@ -173,4 +173,24 @@ describe("the demo Queues endpoints", () => {
       expect(byTs.get(bucket0900), `${line.name} 09:00 exact`).toBeNull();
     }
   });
+
+  it("preserves disabled metrics.port 0 in PUT /settings and rejects 0 when metrics are enabled", () => {
+    const request = demo();
+    expect(request("PUT", "/settings", { metrics: { enabled: false, port: 0 } }).status).toBe(200);
+    const saved = request("GET", "/settings").body as { settings: { metrics: { enabled: boolean; port: number }; retention: { short_term: string } } };
+    expect(saved.settings.metrics).toMatchObject({ enabled: false, port: 0 });
+
+    // Unrelated setting save succeeds and preserves disabled metrics.port = 0.
+    expect(request("PUT", "/settings", { retention: { short_term: "5d" } }).status).toBe(200);
+    const afterUnrelated = request("GET", "/settings").body as { settings: { metrics: { enabled: boolean; port: number }; retention: { short_term: string } } };
+    expect(afterUnrelated.settings.metrics).toMatchObject({ enabled: false, port: 0 });
+    expect(afterUnrelated.settings.retention.short_term).toBe("5d");
+
+    // Enabling metrics while stored port is 0 is rejected, as is patching enabled+port 0 together.
+    expect(request("PUT", "/settings", { metrics: { enabled: true } }).status).toBe(422);
+    expect(request("PUT", "/settings", { metrics: { enabled: true, port: 0 } }).status).toBe(422);
+
+    // Providing a valid port allows enabling metrics.
+    expect(request("PUT", "/settings", { metrics: { enabled: true, port: 9464 } }).status).toBe(200);
+  });
 });

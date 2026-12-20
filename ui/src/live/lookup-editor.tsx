@@ -36,7 +36,7 @@ import {
 } from "./dns-groups";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
-import { secretDisplayName } from "./references";
+import { isSelectableSecret, secretDisplayName } from "./references";
 import type { WriteFeedback } from "./write-feedback";
 
 export type LookupPresetInfo = LookupModuleInfo["presets"][number];
@@ -1504,7 +1504,9 @@ function HttpHeadersEditor({
           label="Insert secret header"
           inherited="Insert secret reference…"
           value=""
-          options={secrets.map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) }))}
+          options={secrets
+            .filter(isSelectableSecret)
+            .map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) }))}
           create={{ page: "secrets", open: onOpenNested }}
           onChange={(secretName) => {
             if (!secretName) return;

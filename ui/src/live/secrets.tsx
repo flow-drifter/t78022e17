@@ -1,12 +1,19 @@
 import { useMemo, useState } from "react";
 import { KeyRound, Lock, Plus, Router, X } from "lucide-react";
-import { errorMessage } from "@/api/errors";
-import { StaleSecret, useDeleteSecret, useReferences, useSaveSecret, useSecrets } from "@/api/queries/core";
+import { ApiError, errorMessage } from "@/api/errors";
+import {
+  StaleSecret,
+  useDeleteSecret,
+  useReferences,
+  useSaveSecret,
+  useSecrets,
+} from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useControllers } from "@/api/queries/unifi";
 import type { SecretView } from "@/api/types";
 import { slugFromName } from "@/lib/ids";
 import { SECRET_NAME } from "@/lib/secret-refs";
+import { SECRET_DELIVERY } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import {
@@ -31,9 +38,12 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
+  UniFiControllerImpactNote,
   liveCountText,
   secretDisplayName,
   shouldSelectLiveRow,
+  useEntityConflictReload,
+  type UniFiControllerImpact,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -54,7 +64,13 @@ function edgeDeliveryBadge(state: SecretView["edges"][number]["state"]): { label
 
 function secretSourceBadge(secret: SecretView, verbose = false): { tone: string; label: string } {
   if (secret.writable) return { tone: "blue", label: verbose ? "Local secret" : "Local" };
-  if (secret.source) return { tone: "gray", label: verbose ? `External · ${escapeControl(secret.source)}` : escapeControl(secret.source) };
+  if (secret.source) {
+    return {
+      tone: "gray",
+      label: verbose ? `External · ${escapeControl(secret.source)}` : escapeControl(secret.source),
+    };
+  }
+  if (secret.source_unavailable) return { tone: "amber", label: "Source unavailable" };
   return { tone: "red", label: verbose ? "Missing secret" : "Missing" };
 }
 
@@ -70,6 +86,7 @@ function secretSaveNotice(isMissing: boolean, valueChanged: boolean): string {
 }
 
 function edgeDeliverySummary(secret: SecretView): { label: string; tone: string } {
+  if (secret.source_unavailable && !secret.has_value) return { label: "Source unavailable", tone: "amber" };
   if (!secret.has_value) return { label: "Missing value", tone: "red" };
   if (secret.edges.length === 0) return { label: "Core only", tone: "gray" };
   const pending = secret.edges.filter((e) => e.state !== "applied");
@@ -205,8 +222,14 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
     if (!SECRET_NAME.test(key)) {
       throw new Error("Secret key must be 1–64 lowercase letters, digits, hyphens, or underscores.");
     }
-    if ((secretsQuery.data ?? []).some((s) => s.name === key && Boolean(s.source))) {
+    const existing = (secretsQuery.data ?? []).find((s) => s.name === key);
+    if (existing?.source) {
       throw new Error(`Secret "${key}" already exists. Choose a different key or edit the existing secret.`);
+    }
+    if (existing?.source_unavailable) {
+      throw new Error(
+        `An external secret source is unavailable, so Core cannot confirm whether "${key}" already exists there. Retry once the source responds.`,
+      );
     }
     if (!value) {
       throw new Error("Enter a secret value.");
@@ -297,16 +320,59 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
   );
 }
 
-function SecretSettingsTab({
+function SecretReadOnlyNotice({
   secret,
-  usedByControllers,
+  isSourceUnavailable,
+  onReloadSecrets,
 }: Readonly<{
   secret: SecretView;
-  usedByControllers: boolean;
+  isSourceUnavailable: boolean;
+  onReloadSecrets: () => Promise<unknown>;
+}>) {
+  if (isSourceUnavailable) {
+    return (
+      <Note
+        severity="warning"
+        title="External secret source unavailable"
+        action={
+          <button type="button" className="text-link" onClick={() => void onReloadSecrets()}>
+            Retry
+          </button>
+        }
+      >
+        <p>
+          Core cannot reach an external secret source to confirm whether{" "}
+          <code>{`\${secret:${escapeControl(secret.name)}}`}</code> is provided there. Creating a local replacement is
+          disabled until the source responds so an existing external secret is not shadowed.
+        </p>
+      </Note>
+    );
+  }
+  return (
+    <Note title="Managed by external source">
+      <p>
+        This secret is provided by <strong>{escapeControl(secret.source)}</strong>. Its value and display name are
+        defined by that source and cannot be edited from Picket Core.
+      </p>
+    </Note>
+  );
+}
+
+function SecretSettingsTab({
+  secret,
+  controllerImpact,
+  onReloadSecrets,
+  onRetryUsage,
+}: Readonly<{
+  secret: SecretView;
+  controllerImpact: UniFiControllerImpact;
+  onReloadSecrets: () => Promise<{ isError: boolean; status: string; error: unknown; data: unknown }>;
+  onRetryUsage: () => void;
 }>) {
   const { notify } = useLiveSession();
   const saveSecret = useSaveSecret();
-  const isMissingPlaceholder = !secret.source;
+  const isSourceUnavailable = !secret.source && secret.source_unavailable;
+  const isMissingPlaceholder = !secret.source && !secret.source_unavailable;
   const savedLabel = secret.display_name ?? "";
   const [displayNameDraft, setDisplayNameDraft] = useState<string | null>(null);
   const [newValue, setNewValue] = useState("");
@@ -321,18 +387,7 @@ function SecretSettingsTab({
   const valueChanged = newValue.length > 0;
   const dirty = isMissingPlaceholder ? valueChanged : labelChanged || valueChanged;
 
-  if (!secret.writable && !isMissingPlaceholder) {
-    return (
-      <Note title="Managed by external source">
-        <p>
-          This secret is provided by <strong>{escapeControl(secret.source)}</strong>. Its value and display name are
-          defined by that source and cannot be edited from Picket Core.
-        </p>
-      </Note>
-    );
-  }
-
-  function resetForm() {
+  function clearDraftState() {
     setDisplayNameDraft(null);
     setNewValue("");
     setEditBase(null);
@@ -340,9 +395,47 @@ function SecretSettingsTab({
     setStaleSecret(null);
   }
 
+  const conflictReload = useEntityConflictReload(onReloadSecrets, clearDraftState);
+
+  function resetForm() {
+    conflictReload.clearReloadError();
+    clearDraftState();
+  }
+
+  if (isSourceUnavailable || (!secret.writable && !isMissingPlaceholder)) {
+    return (
+      <SecretReadOnlyNotice
+        secret={secret}
+        isSourceUnavailable={isSourceUnavailable}
+        onReloadSecrets={onReloadSecrets}
+      />
+    );
+  }
+
+  function handleDisplayNameChange(next: string) {
+    setStaleSecret(null);
+    conflictReload.clearReloadError();
+    if (next === savedLabel || (editBase !== null && next === baseLabel)) {
+      setDisplayNameDraft(null);
+      if (!newValue) setEditBase(null);
+      return;
+    }
+    if (editBase === null) setEditBase(secret);
+    setDisplayNameDraft(next);
+  }
+
+  function handleValueChange(next: string) {
+    setStaleSecret(null);
+    conflictReload.clearReloadError();
+    if (!next && displayNameDraft === null) setEditBase(null);
+    else if (next && editBase === null) setEditBase(secret);
+    setNewValue(next);
+  }
+
   async function applyChanges(overwrite: boolean) {
     setSaveError("");
     setStaleSecret(null);
+    conflictReload.clearReloadError();
     if (isMissingPlaceholder && !valueChanged) {
       throw new Error("Enter a secret value to create this local secret.");
     }
@@ -379,8 +472,14 @@ function SecretSettingsTab({
             title="Secret changed elsewhere"
             message={staleSecret.message}
             busy={saveSecret.isPending}
-            onReload={resetForm}
-            onOverwrite={() => void applyChanges(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
+            reloading={conflictReload.reloading}
+            reloadError={conflictReload.reloadError}
+            onReload={conflictReload.reload}
+            onOverwrite={
+              isMissingPlaceholder
+                ? undefined
+                : () => void applyChanges(true).catch((err: unknown) => setSaveError(errorMessage(err)))
+            }
           />
         )
       }
@@ -403,17 +502,7 @@ function SecretSettingsTab({
           placeholder={secret.name}
           value={displayName}
           {...editMark(labelChanged)}
-          onChange={(e) => {
-            const next = e.target.value;
-            setStaleSecret(null);
-            if (next === savedLabel || (editBase !== null && next === baseLabel)) {
-              setDisplayNameDraft(null);
-              if (!newValue) setEditBase(null);
-            } else {
-              if (editBase === null) setEditBase(secret);
-              setDisplayNameDraft(next);
-            }
-          }}
+          onChange={(e) => handleDisplayNameChange(e.target.value)}
         />
       </div>
       <div className="field">
@@ -432,22 +521,16 @@ function SecretSettingsTab({
           placeholder={isMissingPlaceholder ? "Enter secret value" : "Leave blank to keep current value"}
           value={newValue}
           {...editMark(valueChanged)}
-          onChange={(e) => {
-            const next = e.target.value;
-            setStaleSecret(null);
-            if (!next && displayNameDraft === null) setEditBase(null);
-            else if (next && editBase === null) setEditBase(secret);
-            setNewValue(next);
-          }}
+          onChange={(e) => handleValueChange(e.target.value)}
         />
       </div>
-      {usedByControllers && valueChanged && (
-        <Note severity="warning" title="UniFi controller generation will renew">
-          <p>
-            Rotating this secret's value starts a new UniFi controller generation for every gateway using it. Changing
-            only the display name leaves controller generations untouched.
-          </p>
-        </Note>
+      {valueChanged && (
+        <UniFiControllerImpactNote
+          impact={controllerImpact}
+          actionDescription="Rotating this secret's value"
+          confirmedDetail="Changing only the display name leaves controller generations untouched."
+          onRetry={onRetryUsage}
+        />
       )}
     </InlineEdit>
   );
@@ -486,60 +569,156 @@ function SecretDeleteControl({
   );
 }
 
+function SecretEdgeDeliverySection({
+  edges,
+  go,
+}: Readonly<{
+  edges: SecretView["edges"];
+  go: Go;
+}>) {
+  if (edges.length === 0) return null;
+  return (
+    <Section title="Edge delivery">
+      {edges.map((e) => {
+        const delivery = edgeDeliveryBadge(e.state);
+        const guidance = SECRET_DELIVERY[e.state]?.help;
+        return (
+          <div key={e.edge} className="live-card">
+            <LinkRow
+              go={go}
+              page="unifi"
+              id={e.edge}
+              label={escapeControl(e.name || e.edge)}
+              meta={
+                <span className="row">
+                  <State tone={e.online ? "green" : "gray"}>{e.online ? "Online" : "Offline"}</State>
+                  <State tone={delivery.tone}>{delivery.label}</State>
+                </span>
+              }
+              icon={<Router size={16} />}
+            />
+            <details className="settings-group">
+              <summary>Delivery details for {escapeControl(e.name || e.edge)}</summary>
+              {guidance && <p className="muted">{guidance}</p>}
+              <FactList
+                rows={[
+                  { label: "Connectivity", value: e.online ? "Online" : "Offline" },
+                  { label: "Sent revision", value: e.sent_revision ? <code>{escapeControl(e.sent_revision)}</code> : "—" },
+                  {
+                    label: "Applied revision",
+                    value: e.applied_revision ? <code>{escapeControl(e.applied_revision)}</code> : "—",
+                  },
+                ]}
+              />
+            </details>
+          </div>
+        );
+      })}
+    </Section>
+  );
+}
+
 function SecretOverviewTab({
   secret,
   matchingControllers,
+  controllersError,
   edgeNames,
   refsQuery,
+  refsNotFound,
   go,
+  onOpenSettings,
+  onRetrySecrets,
+  onRetryControllers,
   onDelete,
 }: Readonly<{
   secret: SecretView;
   matchingControllers: ReturnType<typeof useControllers>["data"];
+  controllersError: unknown;
   edgeNames: Map<string, string>;
   refsQuery: ReturnType<typeof useReferences>;
+  refsNotFound: boolean;
   go: Go;
+  onOpenSettings: () => void;
+  onRetrySecrets: () => void;
+  onRetryControllers: () => void;
   onDelete: () => Promise<void>;
 }>) {
   const title = secretDisplayName(secret);
   const badge = secretSourceBadge(secret, true);
   const controllers = matchingControllers ?? [];
+  const isSourceUnavailable = !secret.source && secret.source_unavailable;
+  const isConfirmedMissing = !secret.source && !secret.source_unavailable;
+  let sourceLabel = "Not stored";
+  if (secret.source) sourceLabel = escapeControl(secret.source);
+  else if (isSourceUnavailable) sourceLabel = "External source unavailable";
+
   return (
     <>
       <Identity icon={secret.writable ? <KeyRound size={22} /> : <Lock size={22} />} title={escapeControl(title)}>
         <State tone={badge.tone}>{badge.label}</State>
       </Identity>
 
+      {isSourceUnavailable && (
+        <Note
+          severity="warning"
+          title="External secret source unavailable"
+          action={
+            <button type="button" className="text-link" onClick={onRetrySecrets}>
+              Retry
+            </button>
+          }
+        >
+          <p>
+            Core cannot reach an external secret source to confirm whether this secret exists there. Wait for the
+            source to recover before creating a local secret.
+          </p>
+        </Note>
+      )}
+
+      {isConfirmedMissing && (
+        <Note
+          severity="warning"
+          title="Secret not stored in Core"
+          action={
+            <button type="button" className="action primary" onClick={onOpenSettings}>
+              Create local secret
+            </button>
+          }
+        >
+          <p>
+            No secret named <code>{escapeControl(secret.name)}</code> is currently provided by Core or an external
+            source. Create a local secret in Settings to supply its write-only value.
+          </p>
+        </Note>
+      )}
+
       <Section title="Secret details">
         <FactList
           rows={[
             { label: "Reference key", value: <CopyValue label="Copy secret reference" value={`\${secret:${secret.name}}`} /> },
             { label: "Display name", value: secret.display_name ? escapeControl(secret.display_name) : "—" },
-            { label: "Source", value: secret.source ? escapeControl(secret.source) : "Not stored" },
+            { label: "Source", value: sourceLabel },
             { label: "Value stored", value: secret.has_value ? "Yes (write-only)" : "No" },
-            { label: "Revision", value: secret.revision ? escapeControl(secret.revision.slice(0, 16)) : "—" },
+            { label: "Revision", value: secret.revision ? <code>{escapeControl(secret.revision)}</code> : "—" },
             { label: "Last updated", value: secret.updated_at ? timestamp(secret.updated_at) : "—" },
           ]}
         />
       </Section>
 
-      {secret.edges.length > 0 && (
-        <Section title="Edge delivery">
-          {secret.edges.map((e) => {
-            const delivery = edgeDeliveryBadge(e.state);
-            return (
-              <LinkRow
-                key={e.edge}
-                go={go}
-                page="unifi"
-                id={e.edge}
-                label={escapeControl(e.name || e.edge)}
-                meta={<State tone={delivery.tone}>{delivery.label}</State>}
-                icon={<Router size={16} />}
-              />
-            );
-          })}
-        </Section>
+      <SecretEdgeDeliverySection edges={secret.edges} go={go} />
+
+      {controllersError != null && (
+        <Note
+          severity="warning"
+          title="Could not check UniFi controllers"
+          action={
+            <button type="button" className="text-link" onClick={onRetryControllers}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(controllersError)}</p>
+        </Note>
       )}
 
       {controllers.length > 0 && (
@@ -558,7 +737,13 @@ function SecretOverviewTab({
         </Section>
       )}
 
-      <LiveReferences kind="secret" id={secret.name} go={go} showUses={false} />
+      {refsNotFound ? (
+        <Section title="Used by">
+          <p className="muted">Not referenced by any configured resource yet.</p>
+        </Section>
+      ) : (
+        <LiveReferences kind="secret" id={secret.name} go={go} showUses={false} />
+      )}
 
       <SecretDeleteControl secret={secret} title={title} refsQuery={refsQuery} onDelete={onDelete} />
     </>
@@ -590,13 +775,35 @@ export function LiveSecretInspector({
   }
 
   const secret = secretsQuery.data?.find((s) => s.name === secretName);
+  const refsNotFound =
+    refsQuery.isError && refsQuery.error instanceof ApiError && refsQuery.error.status === 404;
+  const refsFailed = refsQuery.isError && !refsQuery.data && !refsNotFound;
   const matchingControllers = (controllersQuery.data ?? []).filter((c) => c.api_key_secret === secretName);
+  const refControllerEdges = (refsQuery.data?.used_by ?? [])
+    .filter((u) => u.kind === "edge" && u.field === "unifi.api_key_secret")
+    .map((u) => u.id);
   const edgeNames = new Map((edgesQuery.data ?? []).map((e) => [e.id ?? "", e.name || e.id || ""]));
+  const confirmedControllerGateways = [
+    ...new Set([...matchingControllers.map((c) => c.edge), ...refControllerEdges]),
+  ].map((id) => edgeNames.get(id) || id);
+  const controllerImpact: UniFiControllerImpact = {
+    gateways: confirmedControllerGateways,
+    pending:
+      (controllersQuery.isPending && !controllersQuery.data) || (refsQuery.isPending && !refsQuery.data),
+    error:
+      (controllersQuery.isError && !controllersQuery.data ? controllersQuery.error : null) ??
+      (refsFailed ? refsQuery.error : null),
+  };
 
   async function handleDelete() {
     await deleteSecret.mutateAsync(secretName);
     notify("Secret deleted");
     go("secrets");
+  }
+
+  function retryUsageChecks() {
+    if (controllersQuery.isError || !controllersQuery.data) void controllersQuery.refetch();
+    if (refsFailed || (!refsQuery.data && !refsNotFound)) void refsQuery.refetch();
   }
 
   function renderBody() {
@@ -610,18 +817,38 @@ export function LiveSecretInspector({
         />
       );
     }
-    if (!secret) {
-      return (
-        <>
+
+    let resolvedSecret = secret;
+    if (!resolvedSecret) {
+      if (!SECRET_NAME.test(secretName)) {
+        return (
           <Note severity="warning" title="Secret not stored in Core">
             <p>
-              No secret named <code>{escapeControl(secretName)}</code> is currently provided by Core or an external
-              source. Any references below are missing and need a secret value.
+              <code>{escapeControl(secretName)}</code> is not a valid secret key (use 1–64 lowercase letters, digits,
+              hyphens, or underscores).
             </p>
           </Note>
-          <LiveReferences kind="secret" id={secretName} go={go} showUses={false} />
-        </>
-      );
+        );
+      }
+      if (refsQuery.isPending) return <p>Checking secret references…</p>;
+      if (refsFailed) {
+        return (
+          <InspectorErrorState
+            title="Could not check secret references"
+            error={refsQuery.error}
+            onRetry={() => void refsQuery.refetch()}
+          />
+        );
+      }
+      resolvedSecret = {
+        name: secretName,
+        reference: `\${secret:${secretName}}`,
+        source: "",
+        writable: false,
+        has_value: false,
+        source_unavailable: false,
+        edges: [],
+      };
     }
 
     return (
@@ -633,11 +860,16 @@ export function LiveSecretInspector({
             label: "Overview",
             content: (
               <SecretOverviewTab
-                secret={secret}
+                secret={resolvedSecret}
                 matchingControllers={matchingControllers}
+                controllersError={controllersQuery.isError && !controllersQuery.data ? controllersQuery.error : null}
                 edgeNames={edgeNames}
                 refsQuery={refsQuery}
+                refsNotFound={refsNotFound}
                 go={go}
+                onOpenSettings={() => setTab("Settings")}
+                onRetrySecrets={() => void secretsQuery.refetch()}
+                onRetryControllers={() => void controllersQuery.refetch()}
                 onDelete={handleDelete}
               />
             ),
@@ -646,9 +878,11 @@ export function LiveSecretInspector({
             label: "Settings",
             content: (
               <SecretSettingsTab
-                key={secret.name}
-                secret={secret}
-                usedByControllers={matchingControllers.length > 0}
+                key={resolvedSecret.name}
+                secret={resolvedSecret}
+                controllerImpact={controllerImpact}
+                onReloadSecrets={() => secretsQuery.refetch()}
+                onRetryUsage={retryUsageChecks}
               />
             ),
           },

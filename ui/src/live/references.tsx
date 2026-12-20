@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { useReferences } from "@/api/queries/core";
+import { reloadAfterConflict, useReferences } from "@/api/queries/core";
 import type { Alert, Outcome, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { icons } from "../../console/icons";
@@ -220,30 +220,147 @@ function summarizeUsers(usedBy: readonly RefItem[]): string {
   return `In use by ${labels.join(", ")}${extra}. Update or remove those references first.`;
 }
 
+export function useEntityConflictReload(
+  refetch: (() => Promise<{ isError: boolean; status: string; data: unknown; error: unknown }>) | undefined,
+  onReset: () => void,
+) {
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState("");
+
+  async function reload() {
+    if (!refetch) {
+      onReset();
+      return;
+    }
+    setReloading(true);
+    setReloadError("");
+    try {
+      const res = await reloadAfterConflict(refetch);
+      if (res.ok) onReset();
+      else setReloadError(errorMessage(res.error));
+    } finally {
+      setReloading(false);
+    }
+  }
+
+  return {
+    reloading,
+    reloadError,
+    clearReloadError: () => setReloadError(""),
+    reload: () => void reload(),
+  };
+}
+
+export interface UniFiControllerImpact {
+  gateways: readonly string[];
+  pending: boolean;
+  error: unknown;
+}
+
+export function UniFiControllerImpactNote({
+  impact,
+  actionDescription,
+  confirmedDetail,
+  onRetry,
+}: Readonly<{
+  impact: UniFiControllerImpact;
+  actionDescription: string;
+  confirmedDetail?: string;
+  onRetry?: () => void;
+}>) {
+  if (impact.gateways.length > 0) {
+    const count = impact.gateways.length;
+    const summary =
+      count === 1
+        ? `gateway ${escapeControl(impact.gateways[0] ?? "")}`
+        : `${count} gateways (${impact.gateways.map((g) => escapeControl(g)).join(", ")})`;
+    return (
+      <Note
+        severity="warning"
+        title="UniFi controller generation will renew"
+        action={
+          impact.error != null && onRetry ? (
+            <button type="button" className="text-link" onClick={onRetry}>
+              Retry check
+            </button>
+          ) : undefined
+        }
+      >
+        <p>
+          {actionDescription} starts a new UniFi controller generation for {summary}.
+          {confirmedDetail ? ` ${confirmedDetail}` : ""}
+        </p>
+        {impact.pending && <p>Checking whether additional UniFi controllers use this…</p>}
+        {impact.error != null && (
+          <p>Could not verify all controller references ({errorMessage(impact.error)}).</p>
+        )}
+      </Note>
+    );
+  }
+  if (impact.pending) {
+    return (
+      <Note severity="warning" title="Checking UniFi controller usage">
+        <p>
+          Controller impact is still loading. {actionDescription} starts a new UniFi controller generation for any
+          gateway using it.
+        </p>
+      </Note>
+    );
+  }
+  if (impact.error != null) {
+    return (
+      <Note
+        severity="warning"
+        title="Could not check UniFi controller usage"
+        action={
+          onRetry ? (
+            <button type="button" className="text-link" onClick={onRetry}>
+              Retry
+            </button>
+          ) : undefined
+        }
+      >
+        <p>
+          {errorMessage(impact.error)} {actionDescription} starts a new UniFi controller generation if any gateway uses
+          it.
+        </p>
+      </Note>
+    );
+  }
+  return null;
+}
+
 export function EntityConflictBanner({
   title,
   message,
   busy,
+  reloading = false,
+  reloadError,
   onReload,
   onOverwrite,
 }: Readonly<{
   title: string;
   message: string;
   busy: boolean;
+  reloading?: boolean;
+  reloadError?: string;
   onReload: () => void;
-  onOverwrite: () => void;
+  onOverwrite?: () => void;
 }>) {
   return (
     <div role="alert">
       <Note severity="warning" title={title}>
         <p>{message}</p>
+        {reloadError && <p className="field-error">Could not reload: {reloadError}</p>}
         <div className="live-conflict-actions">
-          <button type="button" className="action secondary" onClick={onReload}>
-            Reload
+          <button type="button" className="action secondary" disabled={reloading} onClick={onReload}>
+            {reloading ? "Reloading…" : "Reload"}
           </button>
-          <button type="button" className="action primary" disabled={busy} onClick={onOverwrite}>
-            Save mine over it
-          </button>
+          {onOverwrite && (
+            <button type="button" className="action primary" disabled={busy || reloading} onClick={onOverwrite}>
+              Save mine over it
+            </button>
+          )}
         </div>
       </Note>
     </div>
@@ -320,13 +437,20 @@ export function InspectorErrorState({
   );
 }
 
+/** Core marks unlisted missing-secret placeholders with an empty `source` string. */
+export function isSelectableSecret(secret: { source?: string }): boolean {
+  return secret.source !== "";
+}
+
 export function buildSecretOptions(
   secrets: readonly SecretView[] | undefined,
   referencedNames: readonly string[],
   emptyLabel: string,
   confirmed = true,
 ): { value: string; label: string }[] {
-  const known = secrets ?? [];
+  const all = secrets ?? [];
+  const known = all.filter(isSelectableSecret);
+  const unavailable = new Set(all.filter((s) => s.source_unavailable).map((s) => s.name));
   const missing = referencedNames.filter(
     (name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx && !known.some((s) => s.name === name),
   );
@@ -334,7 +458,10 @@ export function buildSecretOptions(
   return [
     { value: "", label: emptyLabel },
     ...known.map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) })),
-    ...missing.map((name) => ({ value: name, label: `${escapeControl(name)}${missingSuffix}` })),
+    ...missing.map((name) => ({
+      value: name,
+      label: `${escapeControl(name)}${unavailable.has(name) ? " (source unavailable)" : missingSuffix}`,
+    })),
   ];
 }
 

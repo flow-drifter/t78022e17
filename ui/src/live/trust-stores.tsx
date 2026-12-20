@@ -30,9 +30,12 @@ import {
   LiveDeleteSection,
   LiveReferences,
   ResourceAlertsSection,
+  UniFiControllerImpactNote,
   alertDetailString,
   liveCountText,
   shouldSelectLiveRow,
+  useEntityConflictReload,
+  type UniFiControllerImpact,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -341,15 +344,37 @@ export function PemFileImportButton({
   );
 }
 
+function validateTrustStoreBody(
+  draft: TrustStoreDraft,
+  existingId: string | undefined,
+): { ok: true; body: TrustStoreDef } | { ok: false; message: string; fieldErrors?: Record<string, string> } {
+  const trimmedName = draft.name.trim();
+  const trimmedId = (existingId ?? draft.id).trim();
+  if (!trimmedName) return { ok: false, message: "Enter a trust store name." };
+  if (!existingId && !isSlug(trimmedId)) {
+    return { ok: false, message: "ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _." };
+  }
+  const problem = pemProblem(draft.pem, draft.mozillaRoots);
+  if (problem) return { ok: false, message: problem, fieldErrors: { pem: problem } };
+  return {
+    ok: true,
+    body: { id: trimmedId, name: trimmedName, mozilla_roots: draft.mozillaRoots, pem: draft.pem },
+  };
+}
+
 function TrustStoreForm({
   existing,
-  usedByUniFi,
+  unifiImpact,
+  onRetryUsage,
+  onReloadStores,
   onSaveStart,
   onSaved,
   onCancel,
 }: Readonly<{
   existing?: TrustStoreDef;
-  usedByUniFi: boolean;
+  unifiImpact: UniFiControllerImpact;
+  onRetryUsage?: () => void;
+  onReloadStores?: () => Promise<{ isError: boolean; status: string; error: unknown; data: unknown }>;
   onSaveStart?: () => void;
   onSaved: (id: string, warnings: Issue[]) => void;
   onCancel: () => void;
@@ -376,9 +401,25 @@ function TrustStoreForm({
     ? Boolean(name || id || pem || !mozillaRoots)
     : edits !== null && (name !== baseDraft.name || trustChanged);
 
+  function clearDraftState() {
+    setEdits(null);
+    setEditBase(undefined);
+    setFieldErrors({});
+    setSaveError("");
+    setStaleEntity(null);
+  }
+
+  const conflictReload = useEntityConflictReload(onReloadStores, clearDraftState);
+
+  const resetForm = () => {
+    conflictReload.clearReloadError();
+    clearDraftState();
+  };
+
   function patchDraft(patch: Partial<TrustStoreDraft>) {
     setSaveError("");
     setStaleEntity(null);
+    conflictReload.clearReloadError();
     const next = { ...draft, ...patch };
     const matches = (other: TrustStoreDraft) =>
       next.name === other.name && next.mozillaRoots === other.mozillaRoots && next.pem === other.pem;
@@ -396,34 +437,23 @@ function TrustStoreForm({
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
-    const trimmedName = name.trim();
-    const trimmedId = (existing?.id ?? id).trim();
-    if (!trimmedName) throw new Error("Enter a trust store name.");
-    if (isNew && !isSlug(trimmedId)) {
-      throw new Error("ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _.");
+    conflictReload.clearReloadError();
+    const validated = validateTrustStoreBody(draft, existing?.id);
+    if (!validated.ok) {
+      if (validated.fieldErrors) setFieldErrors(validated.fieldErrors);
+      throw new Error(validated.message);
     }
-    const problem = pemProblem(pem, mozillaRoots);
-    if (problem) {
-      setFieldErrors({ pem: problem });
-      throw new Error(problem);
-    }
-    const body: TrustStoreDef = {
-      id: trimmedId,
-      name: trimmedName,
-      mozilla_roots: mozillaRoots,
-      pem,
-    };
     try {
       const outcome = await saveStore.mutateAsync({
         id: existing?.id,
-        body,
+        body: validated.body,
         base: overwrite ? undefined : baseStore,
       });
-      const warnings = trustStoreSaveWarnings(outcome, trimmedId);
+      const warnings = trustStoreSaveWarnings(outcome, validated.body.id);
       setEdits(null);
       setEditBase(undefined);
       notify(trustStoreSavedToast(isNew, warnings.length > 0));
-      onSaved(trimmedId, warnings);
+      onSaved(validated.body.id, warnings);
     } catch (e) {
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -434,14 +464,6 @@ function TrustStoreForm({
       throw new Error(mapped.message, { cause: e });
     }
   }
-
-  const resetForm = () => {
-    setEdits(null);
-    setEditBase(undefined);
-    setFieldErrors({});
-    setSaveError("");
-    setStaleEntity(null);
-  };
 
   return (
     <InlineEdit
@@ -456,7 +478,9 @@ function TrustStoreForm({
             title="Trust store changed elsewhere"
             message={staleEntity.message}
             busy={saveStore.isPending}
-            onReload={resetForm}
+            reloading={conflictReload.reloading}
+            reloadError={conflictReload.reloadError}
+            onReload={conflictReload.reload}
             onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
         )
@@ -530,13 +554,12 @@ function TrustStoreForm({
           </span>
         )}
       </div>
-      {usedByUniFi && trustChanged && (
-        <Note severity="warning" title="UniFi controller generation will renew">
-          <p>
-            Changing this trust store's certificates or Mozilla roots starts a new UniFi controller generation for
-            every gateway trusting it.
-          </p>
-        </Note>
+      {trustChanged && (
+        <UniFiControllerImpactNote
+          impact={unifiImpact}
+          actionDescription="Changing this trust store's certificates or Mozilla roots"
+          onRetry={onRetryUsage}
+        />
       )}
     </InlineEdit>
   );
@@ -593,7 +616,7 @@ export function LiveTrustStoreInspector({
         <div className="panel-body">
           <div className="tab-body">
             <TrustStoreForm
-              usedByUniFi={false}
+              unifiImpact={{ gateways: [], pending: false, error: null }}
               onSaved={(id, warnings) => {
                 if (warnings.length > 0) {
                   pendingCreateNotices.set(qc, { storeId: id, action: "created", warnings });
@@ -612,9 +635,14 @@ export function LiveTrustStoreInspector({
 
   const store = storesQuery.data?.find((s) => s.id === storeId);
   const matchingAlerts = alertsForTrustStore(openAlertsQuery.data ?? [], storeId);
-  const usedByUniFi = (refsQuery.data?.used_by ?? []).some(
-    (u) => u.kind === "edge" && u.field === "unifi.trust_store",
-  );
+  const unifiControllers = (refsQuery.data?.used_by ?? [])
+    .filter((u) => u.kind === "edge" && u.field === "unifi.trust_store")
+    .map((u) => u.name || u.id);
+  const unifiImpact: UniFiControllerImpact = {
+    gateways: unifiControllers,
+    pending: refsQuery.isPending && !refsQuery.data,
+    error: refsQuery.isError && !refsQuery.data ? refsQuery.error : null,
+  };
 
   async function handleDelete() {
     await deleteStore.mutateAsync(storeId);
@@ -735,7 +763,9 @@ export function LiveTrustStoreInspector({
                 <TrustStoreForm
                   key={store.id}
                   existing={store}
-                  usedByUniFi={usedByUniFi}
+                  unifiImpact={unifiImpact}
+                  onRetryUsage={() => void refsQuery.refetch()}
+                  onReloadStores={() => storesQuery.refetch()}
                   onSaveStart={() => setSaveNotice(null)}
                   onSaved={(id, warnings) =>
                     setSaveNotice(warnings.length > 0 ? { storeId: id, action: "saved", warnings } : null)

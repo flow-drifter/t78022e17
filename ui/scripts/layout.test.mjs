@@ -739,7 +739,7 @@ async function installLiveCoreStub(
     if (apiPath === "/settings" && req.method() === "PUT") {
       state.putDatasetHeaders.push(req.headers()["x-picket-dataset"] ?? null);
       const body = req.postDataJSON();
-      if (body?.web?.session_idle === "800m") {
+      if (body?.web?.session_idle === "2h") {
         return json(422, {
           error: {
             code: "invalid",
@@ -1502,7 +1502,7 @@ async function verifyPopulatedLivePhoneViewport(page, width) {
 
   await page.goto(liveURL + "/admin");
   await page.getByRole("heading", { name: "Administration", level: 1 }).waitFor();
-  await page.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).waitFor({ state: "visible" });
+  await page.getByRole("textbox", { name: "Idle timeout" }).waitFor({ state: "visible" });
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /admin at ${width}px`);
 }
 
@@ -1673,13 +1673,13 @@ test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, 
   // 1. Administration: Core 422 inline field error, then valid PUT /settings carrying X-Picket-Dataset.
   await page.goto(liveURL + "/admin");
   await page.getByRole("heading", { name: "Administration", level: 1 }).waitFor();
-  const idleInput = page.getByRole("spinbutton", { name: "Idle timeout (minutes)" });
+  const idleInput = page.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
-  await idleInput.fill("800");
+  await idleInput.fill("2h");
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await page.locator(".field-error", { hasText: /must be at least web\.session_idle/i }).waitFor();
 
-  await idleInput.fill("90");
+  await idleInput.fill("90m");
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await page.getByText("Changes saved").waitFor();
   assert.deepEqual(live.putDatasetHeaders, ["d-layout-1", "d-layout-1"]);

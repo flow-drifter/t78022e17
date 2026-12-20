@@ -702,16 +702,21 @@ impl ConfigStore {
         &self.sources
     }
 
-    /// Refuses a write to `name` when another source provides it: names are unique across
-    /// sources, so a reference never means two things.
+    /// Refuses a write to `name` when another source provides it, or when `name` is not already
+    /// local while an external source is unavailable: names are unique across sources, so a
+    /// reference never means two things and an unavailable external secret is never shadowed.
     async fn writable_here(&self, name: &str) -> CoreResult<()> {
-        match self.sources.provider(name).await? {
+        let (found, external_unavailable) = self.sources.provider_with_status(name).await?;
+        match found {
             Some((source, _)) if source != sources::LOCAL => Err(CoreError::ConflictCode(
                 "read_only_source",
                 format!(
                     "secret {name:?} comes from source {source:?}, which core can only read: change it there"
                 ),
             )),
+            None if external_unavailable => Err(CoreError::Unavailable(format!(
+                "cannot confirm whether secret {name:?} belongs to an external source while a secret source is unavailable"
+            ))),
             _ => Ok(()),
         }
     }

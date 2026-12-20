@@ -844,10 +844,10 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     ]);
 
     renderLive("/admin");
-    const idleInput = await screen.findByRole("spinbutton", { name: "Idle timeout (minutes)" });
+    const idleInput = await screen.findByRole("textbox", { name: "Idle timeout" });
     expect(screen.queryByText("Core data replaced")).not.toBeInTheDocument();
 
-    fireEvent.change(idleInput, { target: { value: "75" } });
+    fireEvent.change(idleInput, { target: { value: "75m" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText("Core data replaced")).toBeInTheDocument();
