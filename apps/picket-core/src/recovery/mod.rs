@@ -709,6 +709,7 @@ pub struct SnapshotRoom {
 
 impl SnapshotRoom {
     /// Total free bytes required on the data volume (`db_bytes + margin`, saturating).
+    #[cfg(test)]
     pub fn required_bytes(self) -> u64 {
         self.db_bytes.saturating_add(self.margin)
     }

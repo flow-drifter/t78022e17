@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { download } from "@/api/http";
 import { qk } from "@/api/queries/keys";
-import { session, type SessionState } from "@/api/session";
+import { session } from "@/api/session";
 import type { Page } from "../../console/routes";
 
 export type BackupTransferPhase = "idle" | "downloading" | "completed" | "cancelled" | "error";
@@ -253,11 +253,10 @@ export function useBackupTransfer(): BackupTransferSnapshot {
  */
 export function useBackupTransferShellLifecycle(opts: {
   page: Page;
-  sessionState: SessionState;
   datasetReplaced: boolean;
   notify: (message: string) => void;
 }) {
-  const { page, sessionState, datasetReplaced: replaced, notify } = opts;
+  const { page, datasetReplaced: replaced, notify } = opts;
   const qc = useQueryClient();
   const transfer = useBackupTransfer();
 
@@ -280,21 +279,6 @@ export function useBackupTransferShellLifecycle(opts: {
       dismissBackupBannerError();
     }
   }, [page]);
-
-  useEffect(() => {
-    if (sessionState === "signed_out") {
-      resetBackupTransfer("signed_out");
-    } else if (sessionState === "expired" && active) {
-      abortActive("expired", {
-        phase: "error",
-        received: 0,
-        total: null,
-        statusMessage: "",
-        errorMessage: "Backup download stopped because the session expired. Sign in again to retry.",
-        unseenError: false,
-      });
-    }
-  }, [sessionState]);
 
   useEffect(() => {
     datasetReplaced = replaced;

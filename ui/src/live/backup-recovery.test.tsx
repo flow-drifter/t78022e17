@@ -619,7 +619,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
               error: {
                 code: "no_room",
                 message:
-                  "the data disk has too little free space for the backup's snapshot (at least 256 MiB must stay free besides it)",
+                  "the data volume has too little free space for the backup's snapshot (needs 12 MiB for core.db and WAL plus at least 256 MiB free margin)",
               },
             }),
             { status: 507, headers: { "content-type": "application/json" } },
@@ -661,7 +661,9 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     // 2. 507 preserves Core's actionable free-space margin message.
     attempt = "disk";
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText(/at least 256 MiB must stay free besides it/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/needs 12 MiB for core\.db and WAL plus at least 256 MiB free margin/i),
+    ).toBeInTheDocument();
 
     // 3. Mid-stream interruption shows an error (never "cancelled") and does not save a partial file.
     attempt = "interrupted";

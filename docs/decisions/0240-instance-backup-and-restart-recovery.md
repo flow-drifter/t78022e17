@@ -47,11 +47,11 @@ A backup leaves out the query logs, `metrics.db`, the generated browser and Suri
 (rebuilt at start), `tmp/`, `staging/`, `recovery/` and `initial-password`. The snapshot holds
 empty the tables that follow the logs or `metrics.db` (`recovery::backup::CLEARED`): progress
 through partitions by row id, analysis waiting on records, transition windows, metric increments,
-`edge_events`, `browser_lists`, `suricata_lists`, `suricata_build_state` and `suricata_coverage`. The positions in the logs that kept rows hold are reset too
-(`recovery::backup::RESET`): an alert's evidence backfill, and a running tier dry run, which starts
-again. Kept, they would point into partitions that a recovered instance doesn't have, or into a
-new partition with the same hour's name. A recovered instance starts with empty logs and
-metrics, as a new instance does.
+`edge_events`, `browser_lists`, `suricata_lists`, `suricata_build_state` and `suricata_coverage`.
+The positions in the logs that kept rows hold are reset too (`recovery::backup::RESET`): an
+alert's evidence backfill, and a running tier dry run, which starts again. Kept, they would point
+into partitions that a recovered instance doesn't have, or into a new partition with the same
+hour's name. A recovered instance starts with empty logs and metrics, as a new instance does.
 
 **Sensitive.** A backup holds `secrets.key` beside the secrets it opens, core's identity key and
 the LAN CA's key. It is as sensitive as the data directory. Core never keeps a copy: the archive is

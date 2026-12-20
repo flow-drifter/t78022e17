@@ -20,8 +20,6 @@ import {
 } from "./backup-transfer";
 import { useLiveSession } from "./provider";
 
-const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
-
 function isUpgradeOperation(op: RecoveryOperation): boolean {
   return op.source === "upgrade" || Boolean(op.upgrade_to);
 }
@@ -89,13 +87,6 @@ function outcomeSummary(op: RecoveryOperation): string {
   }
 }
 
-function addDaysIso(iso: string | null | undefined, days: number): string | null {
-  if (!iso) return null;
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return null;
-  return new Date(ms + days * (SEVEN_DAYS_MS / 7)).toISOString();
-}
-
 function retentionNote(op: RecoveryOperation): ReactNode {
   const upgrade = isUpgradeOperation(op);
   if (op.previous_kept_until) {
@@ -116,17 +107,9 @@ function retentionNote(op: RecoveryOperation): ReactNode {
         </>
       );
     }
-    const keptUntil = addDaysIso(op.finished_at, 7);
     return (
       <>
-        Failed copy (<code>recovery/failed/{escapeControl(op.id)}</code>) kept for 7 days
-        {keptUntil ? (
-          <>
-            {" "}
-            (until {timestamp(keptUntil, undefined, { inline: true })})
-          </>
-        ) : null}
-        .
+        Failed copy (<code>recovery/failed/{escapeControl(op.id)}</code>) kept for 7 days after rollback.
       </>
     );
   }
@@ -286,8 +269,8 @@ export function hasVisibleBackupBanner(page: Page, transfer: BackupTransferSnaps
 
 /** Connects the shell's session, dataset, and toast hooks to the persistent backup transfer controller. */
 export function useLiveBackupTransferLifecycle(page: Page) {
-  const { sessionState, datasetReplaced, notify } = useLiveSession();
-  useBackupTransferShellLifecycle({ page, sessionState, datasetReplaced, notify });
+  const { datasetReplaced, notify } = useLiveSession();
+  useBackupTransferShellLifecycle({ page, datasetReplaced, notify });
 }
 
 /** Compact shell-level banner shown when a backup transfer is running (or failed unseen) while away from /backup. */

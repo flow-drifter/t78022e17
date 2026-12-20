@@ -181,21 +181,8 @@ fn validate_in(
     if !archive::valid_timestamp(&marker.created_at) {
         return Err(invalid("the backup's marker has an invalid created_at timestamp"));
     }
-    match picket_api::update::compare_versions(&marker.confirmed_release, crate::instance::UPGRADE_FLOOR) {
-        Some(std::cmp::Ordering::Less) => {
-            return Err(invalid(format!(
-                "the backup's release {} is below the upgrade floor {}",
-                marker.confirmed_release,
-                crate::instance::UPGRADE_FLOOR
-            )));
-        }
-        None => {
-            return Err(invalid(format!(
-                "the backup's marker has an unrecognized release {}",
-                diagnostic_id(&marker.confirmed_release)
-            )));
-        }
-        Some(std::cmp::Ordering::Equal | std::cmp::Ordering::Greater) => {}
+    if let Some(why) = crate::instance::unsupported_release(&marker.confirmed_release) {
+        return Err(invalid(format!("the backup's {why}")));
     }
     let identity =
         crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR)).map_err(|e| {
