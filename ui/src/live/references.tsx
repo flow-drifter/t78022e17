@@ -324,15 +324,17 @@ export function buildSecretOptions(
   secrets: readonly SecretView[] | undefined,
   referencedNames: readonly string[],
   emptyLabel: string,
+  confirmed = true,
 ): { value: string; label: string }[] {
   const known = secrets ?? [];
   const missing = referencedNames.filter(
     (name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx && !known.some((s) => s.name === name),
   );
+  const missingSuffix = confirmed ? " (missing)" : " (saved)";
   return [
     { value: "", label: emptyLabel },
     ...known.map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) })),
-    ...missing.map((name) => ({ value: name, label: `${escapeControl(name)} (missing)` })),
+    ...missing.map((name) => ({ value: name, label: `${escapeControl(name)}${missingSuffix}` })),
   ];
 }
 

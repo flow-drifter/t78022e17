@@ -64,6 +64,13 @@ export function connections(seg: string[]): { status: number; body: unknown } | 
   return one ? { status: 200, body: one } : { status: 404, body: { error: { code: "not_found", message: `no such ${c.what}` } } };
 }
 
+/** `GET sqs-queue-status`: every SQS queue's polling status. */
+export function allQueueStatuses(s: DemoState, providers: FeedProviderDef[], now: number): Schemas["QueueStatus"][] {
+  return SQS_QUEUES.map((q) => queueStatus(s, q.id, providers, now)).filter(
+    (st): st is Schemas["QueueStatus"] => st !== null,
+  );
+}
+
 /** `GET sqs-queues/{id}/status`: core reads a queue while a provider that is on subscribes to it. */
 export function queueStatus(s: DemoState, id: string, providers: FeedProviderDef[], now: number): Schemas["QueueStatus"] | null {
   const queue = SQS_QUEUES.find((q) => q.id === id);

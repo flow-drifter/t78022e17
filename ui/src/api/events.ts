@@ -249,6 +249,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.attention,
   ["feeds"],
   ["feed-providers"],
+  ["sqs-queues"],
   qk.config("feeds"),
   qk.config("feed-providers"),
   qk.edges,
@@ -335,6 +336,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.settings);
       inv(qk.attention);
       inv(["queues"]);
+      inv(["sqs-queues"]);
       break;
     case "edge_status": {
       inv(qk.edges);
@@ -469,6 +471,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.config("feed-providers"));
       inv(qk.attention);
       inv(["queues"]);
+      inv(["sqs-queues"]);
       break;
     }
     case "bundle_version": {

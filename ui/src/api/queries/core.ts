@@ -409,6 +409,19 @@ export function useDeleteSecret() {
   });
 }
 
+/** Live poll status for every configured SQS queue (`GET sqs-queue-status`). */
+export function useSqsQueueStatuses(enabled = true) {
+  return useQuery({
+    queryKey: qk.sqsQueueStatuses,
+    queryFn: ({ signal }) =>
+      fetchAllPages<QueueStatus>((cursor) =>
+        request<Page<QueueStatus>>("GET", "/sqs-queue-status", { query: { cursor }, signal }),
+      ),
+    enabled,
+    refetchInterval: 30_000,
+  });
+}
+
 /** Live poll status for one SQS queue (`GET sqs-queues/{id}/status`). */
 export function useSqsQueueStatus(id: string | undefined, enabled = true) {
   return useQuery({

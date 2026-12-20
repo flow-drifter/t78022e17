@@ -1,9 +1,12 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { QueueStatus, SqsQueueDef } from "@/api/types";
+import type { FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SecretView, SqsQueueDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { alertFrame } from "@/test/events";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { openSocket, socket } from "@/test/sockets";
 import { LiveApp } from "./app";
+import { chooseComboboxOption, makeProviderStatus, makeProxy, makeSecret } from "./provider-test-helpers";
 
 const BASE_QUEUE: SqsQueueDef = {
   id: "feed-q",
@@ -37,7 +40,7 @@ function queueStatus(overrides: Partial<QueueStatus> = {}): QueueStatus {
   };
 }
 
-function baseRoutes(statusRoute: Route): Route[] {
+function baseRoutes(statusRoute: Route, bulkStatusRoute?: Route): Route[] {
   return [
     {
       method: "GET",
@@ -50,6 +53,17 @@ function baseRoutes(statusRoute: Route): Route[] {
       path: "/sqs-queues",
       pure: true,
       body: { items: [BASE_QUEUE], next_cursor: null },
+    },
+    bulkStatusRoute ?? {
+      method: "GET",
+      path: "/sqs-queue-status",
+      pure: true,
+      body: (c: Call) => {
+        const single = typeof statusRoute.body === "function"
+          ? (statusRoute.body as (call: Call) => unknown)(c)
+          : statusRoute.body;
+        return { items: single ? [single] : [], next_cursor: null };
+      },
     },
     {
       method: "GET",
@@ -364,32 +378,49 @@ describe("live SQS queue polling status (#1089)", () => {
 
   it("distinguishes pending and failed status reads from confirmed idle, supports retry, and warns on refresh errors", async () => {
     let resolveInitial!: (value: unknown) => void;
+    let resolveBulkInitial!: (value: unknown) => void;
     let attempt = 0;
+    let bulkAttempt = 0;
 
     mockApi(
-      baseRoutes({
-        method: "GET",
-        path: "/sqs-queues/feed-q/status",
-        body: () => {
-          attempt += 1;
-          if (attempt === 1) {
-            return new Promise((resolve) => {
-              resolveInitial = resolve;
-            });
-          }
-          if (attempt === 2) {
-            return queueStatus({
-              polled: true,
-              subscribers: ["partner-feed"],
-              last_receive_at: "2026-12-19T05:10:00Z",
-              received: 7,
-              matched: 5,
-              unmatched: 2,
-            });
-          }
-          return reply(503, { error: { code: "unavailable", message: "Core status backend temporarily busy" } });
+      baseRoutes(
+        {
+          method: "GET",
+          path: "/sqs-queues/feed-q/status",
+          body: () => {
+            attempt += 1;
+            if (attempt === 1) {
+              return new Promise((resolve) => {
+                resolveInitial = resolve;
+              });
+            }
+            if (attempt === 2) {
+              return queueStatus({
+                polled: true,
+                subscribers: ["partner-feed"],
+                last_receive_at: "2026-12-19T05:10:00Z",
+                received: 7,
+                matched: 5,
+                unmatched: 2,
+              });
+            }
+            return reply(503, { error: { code: "unavailable", message: "Core status backend temporarily busy" } });
+          },
         },
-      }),
+        {
+          method: "GET",
+          path: "/sqs-queue-status",
+          body: () => {
+            bulkAttempt += 1;
+            if (bulkAttempt === 1) {
+              return new Promise((resolve) => {
+                resolveBulkInitial = resolve;
+              });
+            }
+            return reply(500, { error: { code: "internal", message: "bulk status failed" } });
+          },
+        },
+      ),
     );
 
     const { qc } = renderLiveQueue();
@@ -405,6 +436,7 @@ describe("live SQS queue polling status (#1089)", () => {
 
     // 2. Initial load fails: header shows Status unavailable (amber), never Idle.
     resolveInitial(reply(500, { error: { code: "internal", message: "status query failed" } }));
+    resolveBulkInitial(reply(500, { error: { code: "internal", message: "bulk status failed" } }));
 
     await waitFor(() => {
       expect(getHeaderState()).toHaveTextContent("Status unavailable");
@@ -434,5 +466,398 @@ describe("live SQS queue polling status (#1089)", () => {
     expect(within(activity).getByText("Showing the last read status.")).toBeInTheDocument();
     expect(screen.getByText("Refresh failed", { selector: ".state" })).toHaveClass("amber");
     expect(factValue(activity, "Received")).toHaveTextContent("7");
+  });
+});
+
+describe("SQS list parity, subscriber check separation, and WS alert refresh (#1270)", () => {
+  it("reports real polling statuses in the list via one bulk endpoint, surfaces failed alert reads, and shows proxy name + separate subscriber check outcomes", async () => {
+    const queues: SqsQueueDef[] = [
+      { ...BASE_QUEUE, id: "q-skip", name: "Skipped Queue", proxy: "egress" },
+      { ...BASE_QUEUE, id: "q-early", name: "Early Failing Queue", proxy: undefined },
+      { ...BASE_QUEUE, id: "q-idle", name: "Idle Queue", proxy: undefined },
+    ];
+    const proxies: ProxyDef[] = [
+      makeProxy({ id: "egress", name: "Core Egress Proxy" }),
+    ];
+    const providers: FeedProviderDef[] = [
+      {
+        id: "prov-ok",
+        name: "Healthy Subscriber",
+        module: "http",
+        enabled: true,
+        trigger: { kind: "sqs", queue: "q-skip" },
+      },
+      {
+        id: "prov-fail",
+        name: "Failing Subscriber",
+        module: "http",
+        enabled: true,
+        trigger: { kind: "sqs", queue: "q-skip" },
+      },
+      {
+        id: "prov-off",
+        name: "Disabled Subscriber",
+        module: "http",
+        enabled: false,
+        trigger: { kind: "sqs", queue: "q-skip" },
+      },
+    ];
+    const providerStatuses: ProviderStatus[] = [
+      makeProviderStatus({
+        provider: "prov-ok",
+        name: "Healthy Subscriber",
+        last_check: "2026-12-19T14:50:00Z",
+        last_ok: "2026-12-19T14:50:00Z",
+      }),
+      makeProviderStatus({
+        provider: "prov-fail",
+        name: "Failing Subscriber",
+        last_check: "2026-12-19T14:55:00Z",
+        failing_since: "2026-12-19T14:40:00Z",
+        failures_24h: 3,
+      }),
+      makeProviderStatus({
+        provider: "prov-off",
+        name: "Disabled Subscriber",
+        enabled: false,
+        last_check: null,
+        last_ok: null,
+      }),
+    ];
+    const bulkStatuses: QueueStatus[] = [
+      queueStatus({
+        queue: "q-skip",
+        name: "Skipped Queue",
+        polled: true,
+        subscribers: ["prov-ok", "prov-fail", "prov-off"],
+        skipped_reason: "No proxy route",
+      }),
+      queueStatus({
+        queue: "q-early",
+        name: "Early Failing Queue",
+        polled: true,
+        subscribers: ["prov-ok"],
+        receive_failing_since: "2026-12-19T14:59:00Z",
+        alert: false,
+      }),
+      queueStatus({
+        queue: "q-idle",
+        name: "Idle Queue",
+        polled: false,
+        subscribers: [],
+      }),
+    ];
+
+    let failAlerts = true;
+    const api = mockApi([
+      { path: "/sqs-queues", body: { items: queues, next_cursor: null } },
+      { path: "/sqs-queue-status", body: () => ({ items: bulkStatuses, next_cursor: null }) },
+      { path: "/sqs-queues/q-skip/status", body: () => bulkStatuses[0] },
+      { path: "/proxies", body: { items: proxies, next_cursor: null } },
+      { path: "/feed-providers", body: { items: providers, next_cursor: null } },
+      { path: "/feed-provider-status", body: { items: providerStatuses, next_cursor: null } },
+      {
+        path: "/alerts",
+        body: () =>
+          failAlerts
+            ? reply(503, { error: { code: "unavailable", message: "alerts backend busy" } })
+            : { items: [], next_cursor: null },
+      },
+      {
+        path: "/references",
+        body: (c: Call) => ({
+          kind: c.query.get("kind") ?? "sqs_queue",
+          id: c.query.get("id") ?? "q-skip",
+          complete: true,
+          used_by: [{ kind: "feed_provider", id: "prov-ok", name: "Healthy Subscriber", via: "trigger.queue" }],
+          uses: [],
+        }),
+      },
+    ]);
+
+    renderLiveQueue("/queues/q-skip");
+
+    const table = await screen.findByRole("table", { name: "SQS queues" });
+    await waitFor(() => {
+      expect(within(table).getByText("Polling skipped")).toBeInTheDocument();
+      expect(within(table).getByText("Receive failing")).toBeInTheDocument();
+      expect(within(table).getByText("Idle")).toBeInTheDocument();
+    });
+    expect(within(table).queryByText("Configured")).toBeNull();
+
+    // Bounded requests: list uses /sqs-queue-status, NOT per-row /status calls for unselected queues.
+    expect(api.calls.filter((c) => c.path === "/sqs-queue-status").length).toBeGreaterThan(0);
+    expect(api.calls.some((c) => c.path === "/sqs-queues/q-early/status")).toBe(false);
+    expect(api.calls.some((c) => c.path === "/sqs-queues/q-idle/status")).toBe(false);
+
+    // Failed alert read surfaced clearly in both list and inspector instead of pretending 0 alerts.
+    expect(screen.getByText("Could not load SQS alerts")).toBeInTheDocument();
+    expect(screen.getByText("Could not load queue alerts")).toBeInTheDocument();
+    failAlerts = false;
+    for (const btn of screen.getAllByRole("button", { name: "Retry" })) fireEvent.click(btn);
+    await waitFor(() => {
+      expect(screen.queryByText("Could not load SQS alerts")).toBeNull();
+    });
+
+    // Inspector shows proxy display name (not raw ID) and separate subscriber check outcomes.
+    const detailsSection = screen.getByRole("heading", { level: 3, name: "Queue details" }).closest("section");
+    expect(detailsSection).not.toBeNull();
+    expect(factValue(detailsSection as HTMLElement, "Proxy")).toHaveTextContent("Core Egress Proxy");
+
+    const subsList = screen.getByRole("list", { name: "Subscribed providers" });
+    const items = within(subsList).getAllByRole("listitem");
+    expect(items).toHaveLength(3);
+    expect(within(subsList).getByText("Healthy Subscriber").closest("li")).toHaveTextContent("Last check succeeded");
+    expect(within(subsList).getByText("Failing Subscriber").closest("li")).toHaveTextContent("Last check failed");
+    const disabledRow = within(subsList).getByText("Disabled Subscriber").closest("li");
+    expect(disabledRow).toHaveTextContent("Disabled");
+    expect(disabledRow).toHaveTextContent("Not checked yet");
+  });
+
+  it("refreshes both list and open inspector on WebSocket alert events through failure and automatic recovery", async () => {
+    let current = queueStatus({
+      polled: true,
+      subscribers: ["partner-feed"],
+      last_receive_at: "2026-12-19T14:55:00Z",
+      alert: false,
+    });
+    mockApi(
+      baseRoutes({
+        method: "GET",
+        path: "/sqs-queues/feed-q/status",
+        body: () => current,
+      }),
+    );
+
+    renderLiveQueue("/queues/feed-q");
+    openSocket();
+
+    const table = await screen.findByRole("table", { name: "SQS queues" });
+    await waitFor(() => {
+      expect(within(table).getByText("Polling")).toBeInTheDocument();
+      expect(getHeaderState()).toHaveTextContent("Polling");
+    });
+
+    // sqs_queue_down alert opens -> WS alert event refreshes both list and inspector immediately.
+    current = queueStatus({
+      polled: true,
+      subscribers: ["partner-feed"],
+      receive_failing_since: "2026-12-19T15:00:00Z",
+      last_error: "SQS answered HTTP 503",
+      last_error_at: "2026-12-19T15:02:00Z",
+      alert: true,
+    });
+    await act(async () => {
+      socket().emit(alertFrame([{ id: 1, kind: "sqs_queue_down" }]));
+    });
+    await waitFor(() => {
+      expect(within(table).getByText("Receive failing")).toBeInTheDocument();
+      expect(getHeaderState()).toHaveTextContent("Receive failing");
+      expect(getHeaderState()).toHaveClass("red");
+    });
+
+    // Alert resolves -> automatic recovery to green Polling in both views.
+    current = queueStatus({
+      polled: true,
+      subscribers: ["partner-feed"],
+      last_receive_at: "2026-12-19T15:05:00Z",
+      last_error: "SQS answered HTTP 503",
+      last_error_at: "2026-12-19T15:02:00Z",
+      alert: false,
+    });
+    await act(async () => {
+      socket().emit(alertFrame([{ id: 1, kind: "sqs_queue_down" }]));
+    });
+    await waitFor(() => {
+      expect(within(table).getByText("Polling")).toBeInTheDocument();
+      expect(getHeaderState()).toHaveTextContent("Polling");
+      expect(getHeaderState()).toHaveClass("green");
+    });
+  });
+});
+
+describe("SQS queue dependency failures, gateway-only proxies, and editor validation (#1271)", () => {
+  it("preserves references and allows renaming during proxy/secret outages, then validates deleted & gateway-only proxies after recovery", async () => {
+    let savedQueue: SqsQueueDef = {
+      ...BASE_QUEUE,
+      proxy: "core-proxy",
+    };
+    let failProxies = true;
+    let failSecrets = true;
+    let proxies: ProxyDef[] = [
+      makeProxy({ id: "core-proxy", name: "Core Egress" }),
+      makeProxy({
+        id: "edge-only",
+        name: "Gateway Only Proxy",
+        address: "192.0.2.20:3128",
+        reachable_from: { core: false, edges: "all" },
+      }),
+    ];
+    let secrets: SecretView[] = [
+      makeSecret({ name: "aws_secret", display_name: "AWS Secret Key" }),
+      makeSecret({ name: "aws_secret_2", display_name: "Rotated AWS Secret" }),
+    ];
+
+    const api = mockApi([
+      { path: "/sqs-queues", body: () => ({ items: [savedQueue], next_cursor: null }) },
+      { method: "GET", path: "/sqs-queues/feed-q", body: () => savedQueue },
+      {
+        method: "PUT",
+        path: "/sqs-queues/feed-q",
+        body: (c: Call) => {
+          savedQueue = c.body as SqsQueueDef;
+          return { entity: savedQueue, effects: { none: true } };
+        },
+      },
+      { path: "/sqs-queues/feed-q/status", body: () => queueStatus() },
+      { path: "/sqs-queue-status", body: () => ({ items: [queueStatus()], next_cursor: null }) },
+      {
+        path: "/proxies",
+        body: () =>
+          failProxies
+            ? reply(503, { error: { code: "unavailable", message: "proxy list unavailable" } })
+            : { items: proxies, next_cursor: null },
+      },
+      {
+        path: "/secrets",
+        body: () =>
+          failSecrets
+            ? reply(503, { error: { code: "unavailable", message: "secrets list unavailable" } })
+            : { items: secrets, next_cursor: null },
+      },
+      {
+        path: "/references",
+        body: () => ({
+          kind: "sqs_queue",
+          id: "feed-q",
+          complete: true,
+          used_by: [{ kind: "feed_provider", id: "partner-feed", name: "Partner Feed", via: "trigger.queue" }],
+          uses: [],
+        }),
+      },
+    ]);
+
+    renderLiveQueue("/queues/feed-q");
+
+    // Deletion is blocked while queue is used by a provider.
+    expect(await screen.findByRole("heading", { level: 3, name: "Used by" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete SQS queue" })).toHaveAttribute("aria-disabled", "true");
+
+    // Switch to Settings during outage.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText("Could not load proxies")).toBeInTheDocument();
+    expect(screen.getByText("Could not load secrets")).toBeInTheDocument();
+    // Must NOT misclaim the saved proxy is unreachable or the secret is missing during outage.
+    expect(screen.queryByText(/not reachable from Core/i)).toBeNull();
+    expect(screen.queryByText(/\(missing\)/)).toBeNull();
+    // Must NOT expose ${secret:...} syntax in rendered DOM.
+    expect(document.body.textContent).not.toContain("${secret:");
+
+    // Rename succeeds while preserving saved proxy and secret references.
+    const nameInput = screen.getByLabelText("Name");
+    fireEvent.change(nameInput, { target: { value: "Renamed Partner Queue" } });
+    expect(nameInput).toHaveAttribute("data-edited", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("SQS queue saved")).toBeInTheDocument();
+    const putBody = api.calls.find((c) => c.method === "PUT" && c.path === "/sqs-queues/feed-q")?.body as SqsQueueDef;
+    expect(putBody.name).toBe("Renamed Partner Queue");
+    expect(putBody.proxy).toBe("core-proxy");
+    expect(putBody.secret_access_key).toBe("${secret:aws_secret}");
+
+    // Recover proxy and secret reads.
+    failProxies = false;
+    failSecrets = false;
+    for (const btn of screen.getAllByRole("button", { name: "Retry" })) fireEvent.click(btn);
+    await waitFor(() => {
+      expect(screen.queryByText("Could not load proxies")).toBeNull();
+      expect(screen.queryByText("Could not load secrets")).toBeNull();
+    });
+
+    // Gateway-only proxy is shown as unavailable (disabled) with Core-reachability explanation.
+    fireEvent.click(screen.getByRole("combobox", { name: "Proxy" }));
+    const gwOption = await screen.findByRole("option", { name: /Gateway Only Proxy/ });
+    expect(gwOption).toHaveAttribute("aria-disabled", "true");
+    expect(gwOption).toHaveTextContent("Core must be able to reach this proxy");
+    const directOpt = screen.getByRole("option", { name: "Direct HTTPS" });
+    fireEvent.pointerDown(directOpt);
+    fireEvent.mouseUp(directOpt);
+    fireEvent.click(directOpt);
+
+    // Edited-field feedback applies to credentials and proxy controls without exposing secret values.
+    expect(screen.getByRole("combobox", { name: "Proxy" })).toHaveAttribute("data-edited", "true");
+    await chooseComboboxOption("Secret access key", "Rotated AWS Secret");
+    expect(screen.getByRole("combobox", { name: "Secret access key" })).toHaveAttribute("data-edited", "true");
+    await chooseComboboxOption("Access key ID source", "Stored secret");
+    expect(screen.getByRole("combobox", { name: "Access key ID source" })).toHaveAttribute("data-edited", "true");
+    expect(document.body.textContent).not.toContain("${secret:");
+
+    // Cancel discards edits cleanly without sending PUT.
+    const putsBeforeCancel = api.calls.filter((c) => c.method === "PUT").length;
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(putsBeforeCancel);
+    expect(screen.getByRole("combobox", { name: "Proxy" })).not.toHaveAttribute("data-edited");
+
+    // Deleted proxy & deleted secret on confirmed successful read are reported and block invalid saves.
+    proxies = [
+      makeProxy({
+        id: "edge-only",
+        name: "Gateway Only Proxy",
+        address: "192.0.2.20:3128",
+        reachable_from: { core: false, edges: "all" },
+      }),
+    ];
+    secrets = [];
+    savedQueue = { ...savedQueue, proxy: "edge-only" };
+
+    // Re-open on a fresh render with confirmed deleted secret + saved gateway-only proxy.
+    renderLiveQueue("/queues/feed-q");
+    fireEvent.click((await screen.findAllByRole("tab", { name: "Settings" })).at(-1) as HTMLElement);
+    expect(await screen.findByText(/Core must be able to reach this proxy\. Choose a Core-reachable proxy/)).toBeInTheDocument();
+    expect(screen.getByText(/Referenced secret was deleted/)).toBeInTheDocument();
+  });
+
+  it("detects concurrent edits and lets the operator reload or overwrite", async () => {
+    let remoteQueue: SqsQueueDef = { ...BASE_QUEUE, proxy: undefined };
+    const api = mockApi([
+      { path: "/sqs-queues", body: () => ({ items: [remoteQueue], next_cursor: null }) },
+      { method: "GET", path: "/sqs-queues/feed-q", body: () => remoteQueue },
+      {
+        method: "PUT",
+        path: "/sqs-queues/feed-q",
+        body: (c: Call) => {
+          remoteQueue = c.body as SqsQueueDef;
+          return { entity: remoteQueue, effects: { none: true } };
+        },
+      },
+      { path: "/sqs-queues/feed-q/status", body: () => queueStatus() },
+      { path: "/sqs-queue-status", body: () => ({ items: [queueStatus()], next_cursor: null }) },
+      { path: "/proxies", body: { items: [], next_cursor: null } },
+      {
+        path: "/secrets",
+        body: {
+          items: [makeSecret({ name: "aws_secret", display_name: "AWS Secret Key" })],
+        },
+      },
+      {
+        path: "/references",
+        body: () => ({ kind: "sqs_queue", id: "feed-q", complete: true, used_by: [], uses: [] }),
+      },
+    ]);
+
+    renderLiveQueue("/queues/feed-q");
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+    const nameInput = await screen.findByLabelText("Name");
+    fireEvent.change(nameInput, { target: { value: "My Name" } });
+
+    // Another operator modifies the queue remotely before save.
+    remoteQueue = { ...remoteQueue, name: "Someone Else's Name" };
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(await screen.findByText("SQS queue changed elsewhere")).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    expect(await screen.findByText("SQS queue saved")).toBeInTheDocument();
+    expect(remoteQueue.name).toBe("My Name");
   });
 });

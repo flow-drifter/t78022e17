@@ -1,10 +1,11 @@
-import { useMemo, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Inbox, Plus, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useReferences, useSecrets, useSqsQueueStatus } from "@/api/queries/core";
+import { useReferences, useSecrets, useSqsQueueStatus, useSqsQueueStatuses } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
-import type { Alert, QueueStatus, SqsQueueDef } from "@/api/types";
+import { useProviderStatuses } from "@/api/queries/lists";
+import type { Alert, FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SqsQueueDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
@@ -42,6 +43,20 @@ import { mapWriteError } from "./write-feedback";
 
 const SQS_URL_RE = /^https:\/\/sqs\.[a-z0-9-]{1,32}\.amazonaws\.com\/\d{12}\/([A-Za-z0-9_-]+(?:\.fifo)?)$/;
 const ACCESS_KEY_RE = /^[A-Za-z0-9]{16,128}$/;
+const CORE_PROXY_REQUIRED_MSG = "Core must be able to reach this proxy.";
+
+type DependencyReadState = "loading" | "error" | "stale" | "ready";
+
+function dependencyReadState(query: {
+  isPending: boolean;
+  isError: boolean;
+  data: unknown;
+}): DependencyReadState {
+  if (query.isPending && query.data === undefined) return "loading";
+  if (query.isError && query.data === undefined) return "error";
+  if (query.isError) return "stale";
+  return "ready";
+}
 
 function alertsForQueue(alerts: readonly Alert[], queueId: string): Alert[] {
   return alerts.filter((a) => {
@@ -49,6 +64,22 @@ function alertsForQueue(alerts: readonly Alert[], queueId: string): Alert[] {
     const detailQueue = alertDetailString(a, "queue");
     return detailQueue !== undefined ? detailQueue === queueId : a.dedupe_key === `sqs_queue_down:${queueId}`;
   });
+}
+
+function listQueueBadge(
+  status: QueueStatus | undefined,
+  statusError: boolean,
+  hasOpenAlert: boolean,
+): { label: string; tone: QueueActivitySummary["badgeTone"]; attention?: boolean } {
+  const activity = describeQueueActivity(status, statusError);
+  if (status && !status.alert && hasOpenAlert && !activity.activeFailure && !activity.skippedReason) {
+    return { label: "Polling failing", tone: "red", attention: true };
+  }
+  return {
+    label: activity.badgeLabel,
+    tone: activity.badgeTone,
+    attention: activity.badgeAttention,
+  };
 }
 
 export function LiveQueuesPage({
@@ -67,12 +98,17 @@ export function LiveQueuesPage({
   go: Go;
 }>) {
   const queuesQuery = useEntities("sqs-queues");
+  const statusesQuery = useSqsQueueStatuses();
   const proxiesQuery = useEntities("proxies");
   const openAlertsQuery = useOpenAlerts();
   const total = queuesQuery.data?.length ?? 0;
   const needle = search.trim().toLowerCase();
 
   const proxyNames = new Map((proxiesQuery.data ?? []).map((p) => [p.id, p.name || p.id]));
+  const statusesById = useMemo(
+    () => new Map((statusesQuery.data ?? []).map((s) => [s.queue, s])),
+    [statusesQuery.data],
+  );
   const queues = useMemo(() => {
     const items = queuesQuery.data ?? [];
     if (!needle) return items;
@@ -111,6 +147,36 @@ export function LiveQueuesPage({
           </Note>
         </div>
       )}
+      {statusesQuery.isError && !queuesQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={statusesQuery.data ? "Could not refresh SQS polling status" : "Could not load SQS polling status"}
+            action={
+              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusesQuery.error)}</p>
+          </Note>
+        </div>
+      )}
+      {openAlertsQuery.isError && !queuesQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title="Could not load SQS alerts"
+            action={
+              <button type="button" className="text-link" onClick={() => void openAlertsQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(openAlertsQuery.error)}</p>
+          </Note>
+        </div>
+      )}
       <div className="grid-scroll">
         <table aria-label="SQS queues" className="grid">
           <thead>
@@ -122,7 +188,9 @@ export function LiveQueuesPage({
           </thead>
           <tbody>
             {queues.map((q) => {
-              const alerts = alertsForQueue(openAlerts, q.id);
+              const st = statusesById.get(q.id);
+              const hasOpenAlert = alertsForQueue(openAlerts, q.id).length > 0;
+              const badge = listQueueBadge(st, statusesQuery.isError, hasOpenAlert);
               const route = q.proxy ? escapeControl(proxyNames.get(q.proxy) ?? q.proxy) : "Direct";
               return (
                 <tr
@@ -140,9 +208,15 @@ export function LiveQueuesPage({
                   </td>
                   <td>{route}</td>
                   <td>
-                    <State tone={alerts.length > 0 ? "amber" : "green"}>
-                      {alerts.length > 0 ? "Alert open" : "Configured"}
+                    <State tone={badge.tone} attention={badge.attention}>
+                      {badge.label}
                     </State>
+                    {statusesQuery.isError && st && (
+                      <>
+                        {" "}
+                        <State tone="amber">Stale</State>
+                      </>
+                    )}
                   </td>
                 </tr>
               );
@@ -188,9 +262,23 @@ function draftFromQueue(q?: SqsQueueDef): QueueDraft {
   };
 }
 
-function resolveAccessKeyId(draft: QueueDraft): { value?: string; fieldError?: Record<string, string>; error?: string } {
+interface QueueDependencyContext {
+  proxiesConfirmed: boolean;
+  proxies: readonly ProxyDef[];
+  secretsConfirmed: boolean;
+  secretNames: ReadonlySet<string>;
+}
+
+function resolveAccessKeyId(
+  draft: QueueDraft,
+  deps: QueueDependencyContext,
+): { value?: string; fieldError?: Record<string, string>; error?: string } {
   if (draft.accessMode === "secret") {
     if (!draft.accessKeySecret) return { error: "Select a secret for the AWS access key ID." };
+    if (deps.secretsConfirmed && !deps.secretNames.has(draft.accessKeySecret)) {
+      const msg = "Referenced access key ID secret was deleted. Select or create a secret.";
+      return { fieldError: { access_key_id: msg }, error: msg };
+    }
     return { value: secretReference(draft.accessKeySecret) };
   }
   const plain = draft.accessKeyPlain.trim();
@@ -201,10 +289,30 @@ function resolveAccessKeyId(draft: QueueDraft): { value?: string; fieldError?: R
   return { value: plain };
 }
 
+function validateQueueProxy(
+  proxyId: string,
+  deps: QueueDependencyContext,
+): { fieldErrors: Record<string, string>; error: string } | null {
+  if (!proxyId) return null;
+  const knownProxy = deps.proxies.find((p) => p.id === proxyId);
+  if (knownProxy) {
+    if (knownProxy.reachable_from?.core === false) {
+      const msg = `${CORE_PROXY_REQUIRED_MSG} Choose a Core-reachable proxy or Direct HTTPS.`;
+      return { fieldErrors: { proxy: msg }, error: msg };
+    }
+    return null;
+  }
+  if (deps.proxiesConfirmed) {
+    const msg = "Saved proxy no longer exists. Choose a Core-reachable proxy or Direct HTTPS.";
+    return { fieldErrors: { proxy: msg }, error: msg };
+  }
+  return null;
+}
+
 function buildQueueDef(
   draft: QueueDraft,
   existing: SqsQueueDef | undefined,
-  coreProxyIds: ReadonlySet<string>,
+  deps: QueueDependencyContext,
 ): { body?: SqsQueueDef; fieldErrors?: Record<string, string>; error?: string } {
   const id = (existing?.id ?? draft.id).trim();
   const name = draft.name.trim();
@@ -218,13 +326,16 @@ function buildQueueDef(
     const msg = "Use a queue URL like https://sqs.eu-west-1.amazonaws.com/123456789012/lists.";
     return { fieldErrors: { queue_url: msg }, error: msg };
   }
-  const access = resolveAccessKeyId(draft);
+  const access = resolveAccessKeyId(draft, deps);
   if (!access.value) return { fieldErrors: access.fieldError, error: access.error };
   if (!draft.secretKeySecret) return { error: "Select a secret for the AWS secret access key." };
-  if (draft.proxy && !coreProxyIds.has(draft.proxy)) {
-    const msg = "Select a proxy reachable from Core.";
-    return { fieldErrors: { proxy: msg }, error: msg };
+  if (deps.secretsConfirmed && !deps.secretNames.has(draft.secretKeySecret)) {
+    const msg = "Referenced secret access key was deleted. Select or create a secret.";
+    return { fieldErrors: { secret_access_key: msg }, error: msg };
   }
+  const proxyProblem = validateQueueProxy(draft.proxy, deps);
+  if (proxyProblem) return proxyProblem;
+
   return {
     body: {
       id,
@@ -237,19 +348,97 @@ function buildQueueDef(
   };
 }
 
-function QueueForm({
+function DependencyReadNotice({
+  state,
+  noun,
+  error,
+  onRetry,
+}: Readonly<{
+  state: DependencyReadState;
+  noun: string;
+  error: unknown;
+  onRetry: () => void;
+}>) {
+  if (state === "ready") return null;
+  if (state === "loading") {
+    return <p className="muted">Loading {noun}…</p>;
+  }
+  const title = state === "error" ? `Could not load ${noun}` : `Could not refresh ${noun}`;
+  const detail =
+    state === "error"
+      ? `Existing ${noun} references are preserved and unrelated edits can still be saved.`
+      : `Showing previously loaded ${noun}.`;
+  return (
+    <Note
+      severity="warning"
+      title={title}
+      action={
+        <button type="button" className="text-link" onClick={onRetry}>
+          Retry
+        </button>
+      }
+    >
+      <p>
+        {errorMessage(error)} {detail}
+      </p>
+    </Note>
+  );
+}
+
+function buildQueueProxyOptions(
+  proxies: readonly ProxyDef[],
+  selectedProxy: string,
+  proxiesConfirmed: boolean,
+): { value: string; label: string }[] {
+  const options = [
+    { value: "", label: "Direct HTTPS" },
+    ...proxies.map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
+  ];
+  if (selectedProxy && !proxies.some((p) => p.id === selectedProxy)) {
+    const suffix = proxiesConfirmed ? " (deleted proxy)" : " (saved proxy)";
+    options.push({ value: selectedProxy, label: `${escapeControl(selectedProxy)}${suffix}` });
+  }
+  return options;
+}
+
+function queueProxyWarning(
+  selectedProxy: string,
+  proxies: readonly ProxyDef[],
+  proxiesConfirmed: boolean,
+): string | null {
+  if (!selectedProxy) return null;
+  const known = proxies.find((p) => p.id === selectedProxy);
+  if (known?.reachable_from?.core === false) {
+    return `${CORE_PROXY_REQUIRED_MSG} Choose a Core-reachable proxy or Direct HTTPS.`;
+  }
+  if (!known && proxiesConfirmed) {
+    return "Saved proxy no longer exists. Choose a Core-reachable proxy or Direct HTTPS.";
+  }
+  return null;
+}
+
+export function QueueForm({
   existing,
   onSaved,
   onCancel,
+  isActive = true,
+  onDirtyChange,
 }: Readonly<{
   existing?: SqsQueueDef;
   onSaved: (id: string) => void;
   onCancel: () => void;
+  isActive?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }>) {
   const { notify } = useLiveSession();
   const saveQueue = useSaveEntity("sqs-queues");
   const secretsQuery = useSecrets();
   const proxiesQuery = useEntities("proxies");
+
+  const isActiveRef = useRef(isActive);
+  useEffect(() => {
+    isActiveRef.current = isActive;
+  }, [isActive]);
 
   const isNew = !existing;
   const savedDraft = useMemo(() => draftFromQueue(existing), [existing]);
@@ -269,22 +458,47 @@ function QueueForm({
     ? JSON.stringify(draft) !== JSON.stringify(savedDraft)
     : edits !== null && JSON.stringify(draft) !== JSON.stringify(initial);
 
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+
+  const proxiesState = dependencyReadState(proxiesQuery);
+  const secretsState = dependencyReadState(secretsQuery);
+  const proxiesConfirmed = proxiesState === "ready";
+  const secretsConfirmed = secretsState === "ready";
+
+  const proxies = useMemo(() => proxiesQuery.data ?? [], [proxiesQuery.data]);
+  const secretNames = useMemo(
+    () => new Set((secretsQuery.data ?? []).map((s) => s.name)),
+    [secretsQuery.data],
+  );
   const secretOptions = buildSecretOptions(
     secretsQuery.data,
     [draft.accessKeySecret, draft.secretKeySecret],
     "Select secret",
+    secretsConfirmed,
   );
-  const coreProxies = (proxiesQuery.data ?? []).filter((p) => p.reachable_from?.core !== false);
-  const proxyOptions = [
-    { value: "", label: "Direct HTTPS" },
-    ...coreProxies.map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
-    ...(draft.proxy && !coreProxies.some((p) => p.id === draft.proxy)
-      ? [{ value: draft.proxy, label: `${escapeControl(draft.proxy)} (not reachable from Core)` }]
-      : []),
-  ];
+  const proxyOptions = buildQueueProxyOptions(proxies, draft.proxy, proxiesConfirmed);
+  const proxyIssue = queueProxyWarning(draft.proxy, proxies, proxiesConfirmed);
+  const accessSecretMissing =
+    secretsConfirmed && draft.accessMode === "secret" && Boolean(draft.accessKeySecret) && !secretNames.has(draft.accessKeySecret);
+  const secretKeyMissing =
+    secretsConfirmed && Boolean(draft.secretKeySecret) && !secretNames.has(draft.secretKeySecret);
+
+  function proxyUnavailableReason(id: string): string | undefined {
+    if (!id) return undefined;
+    const found = proxies.find((p) => p.id === id);
+    if (found) {
+      return found.reachable_from?.core === false
+        ? `${CORE_PROXY_REQUIRED_MSG} Gateway-only proxy.`
+        : undefined;
+    }
+    return proxiesConfirmed ? "Proxy no longer exists" : undefined;
+  }
 
   function patchDraft(nextPatch: Partial<QueueDraft>) {
     setSaveError("");
+    setFieldErrors({});
     setStaleEntity(null);
     const next = { ...draft, ...nextPatch };
     const nextJson = JSON.stringify(next);
@@ -298,11 +512,17 @@ function QueueForm({
   }
 
   async function applySave(overwrite: boolean) {
+    if (saveQueue.isPending) return;
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
 
-    const built = buildQueueDef(draft, existing, new Set(coreProxies.map((p) => p.id)));
+    const built = buildQueueDef(draft, existing, {
+      proxiesConfirmed,
+      proxies,
+      secretsConfirmed,
+      secretNames,
+    });
     if (!built.body) {
       if (built.fieldErrors) setFieldErrors(built.fieldErrors);
       throw new Error(built.error ?? "Check the highlighted fields.");
@@ -313,11 +533,13 @@ function QueueForm({
         body: built.body,
         base: overwrite ? undefined : baseQueue,
       });
+      if (!isActiveRef.current) return;
       setEdits(null);
       setEditBase(undefined);
       notify(isNew ? "SQS queue created" : "SQS queue saved");
       onSaved(built.body.id);
     } catch (e) {
+      if (!isActiveRef.current) return;
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
       if (mapped.staleEntity) {
@@ -340,6 +562,7 @@ function QueueForm({
     <>
       <InlineEdit
         dirty={dirty}
+        submitDisabled={saveQueue.isPending}
         error={saveError}
         submit={isNew ? "Create SQS queue" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}
@@ -356,6 +579,18 @@ function QueueForm({
           )
         }
       >
+        <DependencyReadNotice
+          state={secretsState}
+          noun="secrets"
+          error={secretsQuery.error}
+          onRetry={() => void secretsQuery.refetch()}
+        />
+        <DependencyReadNotice
+          state={proxiesState}
+          noun="proxies"
+          error={proxiesQuery.error}
+          onRetry={() => void proxiesQuery.refetch()}
+        />
         <label className="field">
           <span>Name</span>
           <input
@@ -414,6 +649,7 @@ function QueueForm({
           <Choice
             label="Access key ID source"
             value={draft.accessMode}
+            edited={!isNew && draft.accessMode !== initial.accessMode}
             options={[
               { value: "plain", label: "Plain access key ID" },
               { value: "secret", label: "Stored secret" },
@@ -431,6 +667,9 @@ function QueueForm({
               required
               spellCheck={false}
               value={draft.accessKeyPlain}
+              {...editMark(
+                !isNew && (draft.accessMode !== initial.accessMode || draft.accessKeyPlain !== initial.accessKeyPlain),
+              )}
               onChange={(e) => patchDraft({ accessKeyPlain: e.target.value })}
             />
             {fieldErrors.access_key_id && (
@@ -445,10 +684,19 @@ function QueueForm({
             <Choice
               label="Access key ID secret"
               value={draft.accessKeySecret}
+              edited={
+                !isNew &&
+                (draft.accessMode !== initial.accessMode || draft.accessKeySecret !== initial.accessKeySecret)
+              }
               options={secretOptions}
               create={{ page: "secrets", open: setNestedReq }}
               onChange={(accessKeySecret) => patchDraft({ accessKeySecret })}
             />
+            {(fieldErrors.access_key_id || accessSecretMissing) && (
+              <span className="field-error" role="alert">
+                {fieldErrors.access_key_id ?? "Referenced secret was deleted. Select or create a secret."}
+              </span>
+            )}
           </div>
         )}
         <div className="field">
@@ -456,26 +704,34 @@ function QueueForm({
           <Choice
             label="Secret access key"
             value={draft.secretKeySecret}
+            edited={!isNew && draft.secretKeySecret !== initial.secretKeySecret}
             options={secretOptions}
             create={{ page: "secrets", open: setNestedReq }}
             onChange={(secretKeySecret) => patchDraft({ secretKeySecret })}
           />
+          {(fieldErrors.secret_access_key || secretKeyMissing) && (
+            <span className="field-error" role="alert">
+              {fieldErrors.secret_access_key ?? "Referenced secret was deleted. Select or create a secret."}
+            </span>
+          )}
         </div>
         <div className="field">
           <SettingLabel
             label="Proxy"
-            help="Optional Core-reachable proxy for SQS API traffic (no direct fallback)."
+            help="Optional Core-reachable proxy for SQS API traffic (no direct fallback). Gateway-only proxies cannot be used."
           />
           <Choice
             label="Proxy"
             value={draft.proxy}
+            edited={!isNew && draft.proxy !== initial.proxy}
             options={proxyOptions}
+            unavailable={proxyUnavailableReason}
             create={{ page: "proxies", coreRequired: true, open: setNestedReq }}
             onChange={(proxy) => patchDraft({ proxy })}
           />
-          {fieldErrors.proxy && (
+          {(fieldErrors.proxy || proxyIssue) && (
             <span className="field-error" role="alert">
-              {fieldErrors.proxy}
+              {fieldErrors.proxy ?? proxyIssue}
             </span>
           )}
         </div>
@@ -585,6 +841,142 @@ function QueueActivitySection({
   );
 }
 
+function subscriberCheckBadge(
+  pStatus: ProviderStatus | undefined,
+  statusesPending: boolean,
+  statusesError: boolean,
+): { label: string; tone: "green" | "red" | "blue" | "amber" | "gray"; detail?: ReactNode } {
+  if (pStatus?.checking) return { label: "Checking", tone: "blue" };
+  if (pStatus?.failing_since) {
+    return { label: "Last check failed", tone: "red", detail: relativeTime(pStatus.failing_since) };
+  }
+  if (pStatus?.last_ok) {
+    return {
+      label: "Last check succeeded",
+      tone: "green",
+      detail: relativeTime(pStatus.last_check ?? pStatus.last_ok),
+    };
+  }
+  if (pStatus) return { label: "Not checked yet", tone: "gray" };
+  if (statusesError) return { label: "Check status unavailable", tone: "amber" };
+  if (statusesPending) return { label: "Loading check status…", tone: "gray" };
+  return { label: "Check status unavailable", tone: "amber" };
+}
+
+function QueueSubscribersSection({
+  queueId,
+  status,
+  providers,
+  providersError,
+  onRetryProviders,
+  providerStatuses,
+  providerStatusesPending,
+  providerStatusesError,
+  onRetryProviderStatuses,
+  go,
+}: Readonly<{
+  queueId: string;
+  status: QueueStatus | undefined;
+  providers: readonly FeedProviderDef[];
+  providersError: unknown;
+  onRetryProviders: () => void;
+  providerStatuses: readonly ProviderStatus[];
+  providerStatusesPending: boolean;
+  providerStatusesError: unknown;
+  onRetryProviderStatuses: () => void;
+  go: Go;
+}>) {
+  const providerById = new Map<string, FeedProviderDef>();
+  const subscribedFromProviders: string[] = [];
+  for (const p of providers) {
+    if (!p.id) continue;
+    providerById.set(p.id, p);
+    if (p.trigger?.kind === "sqs" && p.trigger.queue === queueId) {
+      subscribedFromProviders.push(p.id);
+    }
+  }
+  const statusByProvider = new Map(providerStatuses.map((s) => [s.provider, s]));
+  const subscriberIds = Array.from(
+    new Set([...(status?.subscribers ?? []), ...subscribedFromProviders]),
+  ).sort((a, b) => a.localeCompare(b));
+
+  return (
+    <Section title="Subscribed providers">
+      <p className="under">Each subscriber’s provider check outcome is tracked separately from SQS polling.</p>
+      {Boolean(providersError) && (
+        <Note
+          severity="warning"
+          title="Could not load feed providers"
+          action={
+            <button type="button" className="text-link" onClick={onRetryProviders}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(providersError)}</p>
+        </Note>
+      )}
+      {Boolean(providerStatusesError) && (
+        <Note
+          severity="warning"
+          title="Could not load subscriber check status"
+          action={
+            <button type="button" className="text-link" onClick={onRetryProviderStatuses}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(providerStatusesError)}</p>
+        </Note>
+      )}
+      {subscriberIds.length === 0 ? (
+        <p className="muted">No feed providers subscribe to this queue.</p>
+      ) : (
+        <div className="check-history">
+          <ol aria-label="Subscribed providers">
+            {subscriberIds.map((subId) => {
+              const provider = providerById.get(subId);
+              const pStatus = statusByProvider.get(subId);
+              const check = subscriberCheckBadge(pStatus, providerStatusesPending, Boolean(providerStatusesError));
+              const disabled = provider?.enabled === false;
+              return (
+                <li key={subId}>
+                  <div className="row">
+                    <span>
+                      <a className="text-link" {...go.link("providers", subId)}>
+                        {escapeControl(provider?.name || subId)}
+                      </a>
+                      {provider && (
+                        <>
+                          {" "}
+                          <State tone={disabled ? "gray" : "green"}>{disabled ? "Disabled" : "Enabled"}</State>
+                        </>
+                      )}
+                    </span>
+                    <State tone={check.tone}>{check.label}</State>
+                  </div>
+                  {check.detail && <div className="under">Checked {check.detail}</div>}
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      )}
+    </Section>
+  );
+}
+
+function queueProxyDisplay(
+  proxyId: string | null | undefined,
+  proxies: readonly ProxyDef[] | undefined,
+  proxiesConfirmed: boolean,
+): string {
+  if (!proxyId) return "Direct HTTPS";
+  const found = proxies?.find((p) => p.id === proxyId);
+  if (found) return escapeControl(found.name || found.id);
+  return proxiesConfirmed ? `${escapeControl(proxyId)} (deleted)` : escapeControl(proxyId);
+}
+
 export function LiveQueueInspector({
   queueId,
   tab,
@@ -600,6 +992,9 @@ export function LiveQueueInspector({
 }>) {
   const { notify } = useLiveSession();
   const queuesQuery = useEntities("sqs-queues");
+  const proxiesQuery = useEntities("proxies");
+  const providersQuery = useEntities("feed-providers");
+  const providerStatusesQuery = useProviderStatuses();
   const statusQuery = useSqsQueueStatus(queueId, queueId !== CREATE_ID);
   const openAlertsQuery = useOpenAlerts();
   const refsQuery = useReferences("sqs_queue", queueId, queueId !== CREATE_ID);
@@ -626,6 +1021,7 @@ export function LiveQueueInspector({
   const queue = queuesQuery.data?.find((q) => q.id === queueId);
   const status = statusQuery.data;
   const matchingAlerts = alertsForQueue(openAlertsQuery.data ?? [], queueId);
+  const proxiesConfirmed = dependencyReadState(proxiesQuery) === "ready";
 
   async function handleDelete() {
     await deleteQueue.mutateAsync(queueId);
@@ -666,6 +1062,20 @@ export function LiveQueueInspector({
           {statusQuery.isError && status && <State tone="amber">Refresh failed</State>}
         </Identity>
 
+        {openAlertsQuery.isError && (
+          <Note
+            severity="warning"
+            title="Could not load queue alerts"
+            action={
+              <button type="button" className="text-link" onClick={() => void openAlertsQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(openAlertsQuery.error)}</p>
+          </Note>
+        )}
+
         <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Queue alerts" />
 
         <QueueActivitySection
@@ -681,10 +1091,23 @@ export function LiveQueueInspector({
             rows={[
               { label: "ID", value: escapeControl(queue.id) },
               { label: "Queue URL", value: <code>{escapeControl(queue.queue_url)}</code> },
-              { label: "Proxy", value: queue.proxy ? escapeControl(queue.proxy) : "Direct HTTPS" },
+              { label: "Proxy", value: queueProxyDisplay(queue.proxy, proxiesQuery.data, proxiesConfirmed) },
             ]}
           />
         </Section>
+
+        <QueueSubscribersSection
+          queueId={queue.id}
+          status={status}
+          providers={providersQuery.data ?? []}
+          providersError={providersQuery.error}
+          onRetryProviders={() => void providersQuery.refetch()}
+          providerStatuses={providerStatusesQuery.data ?? []}
+          providerStatusesPending={providerStatusesQuery.isPending}
+          providerStatusesError={providerStatusesQuery.error}
+          onRetryProviderStatuses={() => void providerStatusesQuery.refetch()}
+          go={go}
+        />
 
         <LiveReferences kind="sqs_queue" id={queue.id} go={go} />
 

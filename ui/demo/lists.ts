@@ -6,7 +6,7 @@
 // core answers them.
 import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
-import { connections, queueStatus } from "./connections";
+import { allQueueStatuses, connections, queueStatus } from "./connections";
 import { initInvestigate, type Rule } from "./investigate";
 import type { FeedStatus, MatchKindCounts, RunRow, TypeCounts } from "../src/api/schema";
 import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoRequest, type DemoState } from "./seed";
@@ -663,6 +663,9 @@ function listsGet(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
   if (provider) return provider;
   const connection = connections(seg);
   if (connection) return connection;
+  if (seg[0] === "sqs-queue-status" && seg.length === 1) {
+    return ok({ items: allQueueStatuses(s, l.providers, now), next_cursor: null });
+  }
   if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
     const status = queueStatus(s, seg[1] ?? "", l.providers, now);
     return status ? ok(status) : notFound("SQS queue");
