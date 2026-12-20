@@ -921,6 +921,11 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     ttl: { min: 15, max: 120 },
   });
 
+  // The profile check reads published data. Creating a bundle only queues its first build.
+  for (const id of ["prof-block", "prof-allow"]) {
+    await waitForSettledBundleHead(page, core.adminUrl, id, { expectedDnsKeys: 1 });
+  }
+
   // 3. Create a real test forward zone through the live UI (/new/zones).
   await page.goto(core.adminUrl + "/new/zones");
   await page.getByRole("textbox", { name: "DNS zone", exact: true }).fill("lab.example");
