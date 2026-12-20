@@ -366,6 +366,17 @@ function liveQueryString(page: Page, search?: string, filters?: LiveFilters, ran
   return qs ? "?" + qs : "";
 }
 
+function liveFourthSegment(
+  page: Page,
+  mode: string | undefined,
+  field: string | undefined,
+  copy: string | undefined,
+): string | undefined {
+  if (mode === "settings") return field;
+  if (page === "alerts" && mode === "evidence") return copy;
+  return undefined;
+}
+
 function livePathSegments(
   page: Page,
   id: string | undefined,
@@ -376,8 +387,7 @@ function livePathSegments(
   if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return [page, field];
   if (page === "settings") return [page, id, field];
   const mode = tab ? tabPaths.get(tab) : undefined;
-  const fourth = mode === "settings" ? field : page === "alerts" && mode === "evidence" ? copy : undefined;
-  return [page, id, mode, fourth];
+  return [page, id, mode, liveFourthSegment(page, mode, field, copy)];
 }
 
 export function livePathOf({ page, id, search, filters, tab, field, copy, range }: LiveRoute): string {

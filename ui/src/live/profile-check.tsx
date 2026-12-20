@@ -362,9 +362,39 @@ export function profileCheckScope(
 export interface ProfileSnapshotRevisions {
   bundles?: readonly BundleDef[];
   feeds?: readonly FeedDef[];
-  bundleStatuses?: readonly BundleStatus[];
-  feedStatuses?: readonly FeedStatus[];
-  liveChangeSeq?: number;
+}
+
+export function projectScopedBundles(bundles: readonly BundleDef[], bundleIds: ReadonlySet<string>) {
+  return bundles
+    .filter((b) => Boolean(b.id && bundleIds.has(b.id)))
+    .toSorted((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .map((b) => [
+      b.id,
+      b.revision ?? null,
+      b.purpose ?? null,
+      (b.feeds ?? []).map((f) => [f.feed, f.rule_types ?? null, f.tier ?? null]),
+    ]);
+}
+
+export function projectScopedFeeds(feeds: readonly FeedDef[], feedIds: ReadonlySet<string>) {
+  return feeds
+    .filter((f) => Boolean(f.id && feedIds.has(f.id)))
+    .toSorted((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .map((f) => [f.id, f.enabled ?? true, f.provider ?? null, f.format ?? null, f.modes ?? null, f.rule_policy ?? null]);
+}
+
+export function projectScopedBundleHeads(bundleStatuses: readonly BundleStatus[], bundleIds: ReadonlySet<string>) {
+  return bundleStatuses
+    .filter((s) => bundleIds.has(s.bundle))
+    .toSorted((a, b) => a.bundle.localeCompare(b.bundle))
+    .map((s) => [s.bundle, s.head ?? null]);
+}
+
+export function projectScopedFeedRevisions(feedStatuses: readonly FeedStatus[], feedIds: ReadonlySet<string>) {
+  return feedStatuses
+    .filter((s) => feedIds.has(s.feed))
+    .toSorted((a, b) => a.feed.localeCompare(b.feed))
+    .map((s) => [s.feed, s.enabled, s.version ?? null, s.last_change ?? null, s.totals, s.active_by_kind]);
 }
 
 export function profileCheckSnapshot(
@@ -378,47 +408,16 @@ export function profileCheckSnapshot(
   const scope = profileCheckScope(profile, zones, bundles, providers);
   const relevantZones = zones
     .filter((z) => Boolean(z.id && scope.zoneIds.has(z.id)))
-    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .toSorted((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
     .map((z) => [z.id, z.zone, z.group]);
   const relevantGroups = groups
     .filter((g) => Boolean(g.id && scope.groupIds.has(g.id)))
-    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .toSorted((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
     .map((g) => [g.id, g.name]);
   const relevantProviders = providers
     .filter((p) => Boolean(p.id && scope.providerIds.has(p.id)))
-    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .toSorted((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
     .map((p) => [p.id, p.name, p.scope]);
-  const relevantBundles = bundles
-    .filter((b) => Boolean(b.id && scope.bundleIds.has(b.id)))
-    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
-    .map((b) => [
-      b.id,
-      b.revision ?? null,
-      b.purpose ?? null,
-      (b.feeds ?? []).map((f) => [f.feed, f.rule_types ?? null, f.tier ?? null]),
-    ]);
-  const relevantFeeds = (revisions.feeds ?? [])
-    .filter((f) => Boolean(f.id && scope.feedIds.has(f.id)))
-    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
-    .map((f) => [f.id, f.enabled ?? true, f.provider ?? null, f.format ?? null, f.modes ?? null, f.rule_policy ?? null]);
-  const relevantBundleStatuses = (revisions.bundleStatuses ?? [])
-    .filter((s) => scope.bundleIds.has(s.bundle))
-    .sort((a, b) => a.bundle.localeCompare(b.bundle))
-    .map((s) => [s.bundle, s.head ?? null, s.status, s.behind_feeds, s.feed_runs]);
-  const relevantFeedStatuses = (revisions.feedStatuses ?? [])
-    .filter((s) => scope.feedIds.has(s.feed))
-    .sort((a, b) => a.feed.localeCompare(b.feed))
-    .map((s) => [
-      s.feed,
-      s.enabled,
-      s.version ?? null,
-      s.saved_at ?? null,
-      s.last_change ?? null,
-      s.latest_run?.id ?? null,
-      s.latest_run?.status ?? null,
-      s.totals,
-      s.active_by_kind,
-    ]);
 
   return JSON.stringify({
     id: profile.id,
@@ -432,11 +431,8 @@ export function profileCheckSnapshot(
     zones: relevantZones,
     groups: relevantGroups,
     providers: relevantProviders,
-    bundles: relevantBundles,
-    feeds: relevantFeeds,
-    bundleStatuses: relevantBundleStatuses,
-    feedStatuses: relevantFeedStatuses,
-    liveChangeSeq: revisions.liveChangeSeq ?? 0,
+    bundles: projectScopedBundles(bundles, scope.bundleIds),
+    feeds: projectScopedFeeds(revisions.feeds ?? [], scope.feedIds),
   });
 }
 

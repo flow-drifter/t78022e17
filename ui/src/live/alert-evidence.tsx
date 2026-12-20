@@ -60,6 +60,10 @@ import {
   prerequisiteError,
   profileCheckScope,
   profileCheckSnapshot,
+  projectScopedBundleHeads,
+  projectScopedBundles,
+  projectScopedFeedRevisions,
+  projectScopedFeeds,
   shouldRunResponseChecks,
   useAsyncCheckRunner,
   type AnswerCheckResult,
@@ -120,15 +124,19 @@ interface LiveCheckCatalog {
   retryProfiles: () => void;
   bundles: readonly BundleDef[];
   bundlesPending: boolean;
+  bundlesFetching: boolean;
   bundlesError: unknown;
   feeds: readonly FeedDef[];
   feedsPending: boolean;
+  feedsFetching: boolean;
   feedsError: unknown;
   bundleStatuses: readonly BundleStatus[];
   bundleStatusesPending: boolean;
+  bundleStatusesFetching: boolean;
   bundleStatusesError: unknown;
   feedStatuses: readonly FeedStatus[];
   feedStatusesPending: boolean;
+  feedStatusesFetching: boolean;
   feedStatusesError: unknown;
   zones: readonly ForwardZoneDef[];
   zonesPending: boolean;
@@ -636,7 +644,7 @@ function AvailableCurrentFeedCheck({
     if (ev.type === "bundle_version") {
       const data = detailsObject(ev.data);
       const bundleId = strField(data, "bundle");
-      if (bundleId && scope.bundleIds.has(bundleId)) {
+      if (data.published === true && bundleId && scope.bundleIds.has(bundleId)) {
         setLiveChangeSeq((n) => n + 1);
       }
       return;
@@ -674,67 +682,32 @@ function AvailableCurrentFeedCheck({
   // does not falsely flag a check as stale when Core's underlying lists did not change.
   const currentBundlesSnapshot = useMemo(() => {
     if (catalog.bundlesPending || catalog.bundlesError) return null;
-    return JSON.stringify(
-      catalog.bundles
-        .filter((b) => Boolean(b.id && scope.bundleIds.has(b.id)))
-        .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
-        .map((b) => [
-          b.id,
-          b.revision ?? null,
-          b.purpose ?? null,
-          (b.feeds ?? []).map((f) => [f.feed, f.rule_types ?? null, f.tier ?? null]),
-        ]),
-    );
+    return JSON.stringify(projectScopedBundles(catalog.bundles, scope.bundleIds));
   }, [catalog.bundlesPending, catalog.bundlesError, catalog.bundles, scope.bundleIds]);
 
   const currentFeedsSnapshot = useMemo(() => {
     if (catalog.feedsPending || catalog.feedsError) return null;
-    return JSON.stringify(
-      catalog.feeds
-        .filter((f) => Boolean(f.id && scope.feedIds.has(f.id)))
-        .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
-        .map((f) => [f.id, f.enabled ?? true, f.provider ?? null, f.format ?? null, f.modes ?? null, f.rule_policy ?? null]),
-    );
+    return JSON.stringify(projectScopedFeeds(catalog.feeds, scope.feedIds));
   }, [catalog.feedsPending, catalog.feedsError, catalog.feeds, scope.feedIds]);
 
   const currentBundleStatusesSnapshot = useMemo(() => {
     if (catalog.bundleStatusesPending || catalog.bundleStatusesError) return null;
-    return JSON.stringify(
-      catalog.bundleStatuses
-        .filter((s) => scope.bundleIds.has(s.bundle))
-        .sort((a, b) => a.bundle.localeCompare(b.bundle))
-        .map((s) => [s.bundle, s.head ?? null, s.status, s.behind_feeds, s.feed_runs]),
-    );
+    return JSON.stringify(projectScopedBundleHeads(catalog.bundleStatuses, scope.bundleIds));
   }, [catalog.bundleStatusesPending, catalog.bundleStatusesError, catalog.bundleStatuses, scope.bundleIds]);
 
   const currentFeedStatusesSnapshot = useMemo(() => {
     if (catalog.feedStatusesPending || catalog.feedStatusesError) return null;
-    return JSON.stringify(
-      catalog.feedStatuses
-        .filter((s) => scope.feedIds.has(s.feed))
-        .sort((a, b) => a.feed.localeCompare(b.feed))
-        .map((s) => [
-          s.feed,
-          s.enabled,
-          s.version ?? null,
-          s.saved_at ?? null,
-          s.last_change ?? null,
-          s.latest_run?.id ?? null,
-          s.latest_run?.status ?? null,
-          s.totals,
-          s.active_by_kind,
-        ]),
-    );
+    return JSON.stringify(projectScopedFeedRevisions(catalog.feedStatuses, scope.feedIds));
   }, [catalog.feedStatusesPending, catalog.feedStatusesError, catalog.feedStatuses, scope.feedIds]);
 
   function executeCheck() {
     setOpen(true);
     const snapshots = {
       profileSnapshot: currentProfileSnapshot,
-      bundlesSnapshot: currentBundlesSnapshot,
-      feedsSnapshot: currentFeedsSnapshot,
-      bundleStatusesSnapshot: currentBundleStatusesSnapshot,
-      feedStatusesSnapshot: currentFeedStatusesSnapshot,
+      bundlesSnapshot: catalog.bundlesFetching ? null : currentBundlesSnapshot,
+      feedsSnapshot: catalog.feedsFetching ? null : currentFeedsSnapshot,
+      bundleStatusesSnapshot: catalog.bundleStatusesFetching ? null : currentBundleStatusesSnapshot,
+      feedStatusesSnapshot: catalog.feedStatusesFetching ? null : currentFeedStatusesSnapshot,
       liveChangeSeq,
     };
     void runner.run((signal, isCurrent) =>
@@ -1001,9 +974,24 @@ export function joinEvidencePage(
 ): Partial<EvidenceView> {
   const neededLogIds = new Set(restItems.map((it) => it.answer_id).filter((id): id is string => Boolean(id)));
   const preservedFromOverlap = overlappedPage.answers.filter(
-    (ans) => ans.source !== "log" || neededLogIds.has(ans.answer_id),
+    (ans) => ans.source === "log" && neededLogIds.has(ans.answer_id),
   );
   return { answers: mergeEvidenceAnswers(newestLast.answers, preservedFromOverlap) };
+}
+
+function countRemovedInPrefix(
+  prevPages: readonly EvidenceView[],
+  newestIds: ReadonlySet<string>,
+  lastSharedPageIdx: number,
+): number {
+  const overlapPage = prevPages[lastSharedPageIdx];
+  if (!overlapPage) return 0;
+  const lastSharedIdx = overlapPage.items.findLastIndex((r) => newestIds.has(r.id));
+  const prefixItems = [
+    ...prevPages.slice(0, lastSharedPageIdx).flatMap((p) => p.items),
+    ...overlapPage.items.slice(0, lastSharedIdx + 1),
+  ];
+  return prefixItems.filter((row) => !newestIds.has(row.id)).length;
 }
 
 export function evidenceNeedsFullReconcile(
@@ -1016,37 +1004,18 @@ export function evidenceNeedsFullReconcile(
   if (!prevFirst || !newestFirst) return false;
 
   const joinedItems = joined.pages.flatMap((p) => p.items);
-  if (joinedItems.length > newestFirst.total) return true;
-  if (newestFirst.total < prevFirst.total) return true;
+  if (joinedItems.length > newestFirst.total || newestFirst.total < prevFirst.total) return true;
 
   const newestItems = newest.pages.flatMap((p) => p.items);
   if (joinedItems.length <= newestItems.length) return false;
 
-  const prevIds = new Set(prev.pages.flatMap((p) => p.items.map((r) => r.id)));
   const newestIds = new Set(newestItems.map((r) => r.id));
   const lastSharedPageIdx = prev.pages.findLastIndex((p) => p.items.some((r) => newestIds.has(r.id)));
   if (lastSharedPageIdx < 0) return false;
 
-  const overlapPage = prev.pages[lastSharedPageIdx];
-  if (!overlapPage) return false;
-  const lastSharedIdx = overlapPage.items.findLastIndex((r) => newestIds.has(r.id));
-  let removedInPrefix = 0;
-  for (let p = 0; p < lastSharedPageIdx; p++) {
-    const prevPage = prev.pages[p];
-    if (!prevPage) continue;
-    for (const row of prevPage.items) {
-      if (!newestIds.has(row.id)) removedInPrefix++;
-    }
-  }
-  for (let j = 0; j <= lastSharedIdx; j++) {
-    const item = overlapPage.items[j];
-    if (item && !newestIds.has(item.id)) removedInPrefix++;
-  }
-
-  let added = 0;
-  for (const row of newestItems) {
-    if (!prevIds.has(row.id)) added++;
-  }
+  const prevIds = new Set(prev.pages.flatMap((p) => p.items.map((r) => r.id)));
+  const removedInPrefix = countRemovedInPrefix(prev.pages, newestIds, lastSharedPageIdx);
+  const added = newestItems.filter((row) => !prevIds.has(row.id)).length;
 
   const unaccountedEvictions = added - (newestFirst.total - prevFirst.total) - removedInPrefix;
   return unaccountedEvictions > 0;
@@ -1712,15 +1681,19 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       retryProfiles: () => void refetchProfiles(),
       bundles: bundlesQuery.data ?? [],
       bundlesPending: bundlesQuery.isPending,
+      bundlesFetching: bundlesQuery.isFetching,
       bundlesError: bundlesQuery.error,
       feeds: feedsQuery.data ?? [],
       feedsPending: feedsQuery.isPending,
+      feedsFetching: feedsQuery.isFetching,
       feedsError: feedsQuery.error,
       bundleStatuses: bundleStatusesQuery.data ?? [],
       bundleStatusesPending: hasProfile && bundleStatusesQuery.isPending,
+      bundleStatusesFetching: hasProfile && bundleStatusesQuery.isFetching,
       bundleStatusesError: hasProfile ? bundleStatusesQuery.error : null,
       feedStatuses: feedStatusesQuery.data ?? [],
       feedStatusesPending: hasProfile && feedStatusesQuery.isPending,
+      feedStatusesFetching: hasProfile && feedStatusesQuery.isFetching,
       feedStatusesError: hasProfile ? feedStatusesQuery.error : null,
       zones: zonesQuery.data ?? [],
       zonesPending: needsZones && zonesQuery.isPending,
@@ -1752,18 +1725,22 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       refetchProfiles,
       bundlesQuery.data,
       bundlesQuery.isPending,
+      bundlesQuery.isFetching,
       bundlesQuery.error,
       refetchBundles,
       feedsQuery.data,
       feedsQuery.isPending,
+      feedsQuery.isFetching,
       feedsQuery.error,
       refetchFeeds,
       bundleStatusesQuery.data,
       bundleStatusesQuery.isPending,
+      bundleStatusesQuery.isFetching,
       bundleStatusesQuery.error,
       refetchBundleStatuses,
       feedStatusesQuery.data,
       feedStatusesQuery.isPending,
+      feedStatusesQuery.isFetching,
       feedStatusesQuery.error,
       refetchFeedStatuses,
       hasProfile,
@@ -1838,19 +1815,7 @@ export function LiveAlertEvidence({
 
   const pages = useMemo(() => evidenceQuery.data?.pages ?? [], [evidenceQuery.data?.pages]);
   const firstPage = pages[0];
-  const items: EvidenceRecord[] = useMemo(() => {
-    const seen = new Set<string>();
-    const out: EvidenceRecord[] = [];
-    for (const p of pages) {
-      for (const row of p.items) {
-        if (!seen.has(row.id)) {
-          seen.add(row.id);
-          out.push(row);
-        }
-      }
-    }
-    return out;
-  }, [pages]);
+  const items: EvidenceRecord[] = useMemo(() => pages.flatMap((p) => p.items), [pages]);
   const answers: EvidenceAnswer[] = useMemo(() => {
     const seen = new Set<string>();
     const out: EvidenceAnswer[] = [];
@@ -1873,14 +1838,12 @@ export function LiveAlertEvidence({
     return answers.filter((a) => a.source !== "log" || !refIds.has(a.answer_id));
   }, [items, answers]);
 
-  if (selectedRecordId !== null && dismissedDefault) {
-    setDismissedDefault(false);
-  }
   if (!dismissedDefault && selectedRecordId === null && defaultRecordId === null && items[0]?.id) {
     setDefaultRecordId(items[0].id);
   }
 
-  const activeRecordId = selectedRecordId ?? (!dismissedDefault ? (defaultRecordId ?? items[0]?.id ?? null) : null);
+  const fallbackRecordId = dismissedDefault ? null : (defaultRecordId ?? items[0]?.id ?? null);
+  const activeRecordId = selectedRecordId ?? fallbackRecordId;
   const activeCopyIndex = activeRecordId ? items.findIndex((it) => it.id === activeRecordId) : -1;
   const activeLoadedItem = activeCopyIndex >= 0 ? items[activeCopyIndex] : undefined;
   const loadedCopy: EvidenceCopy | undefined = useMemo(() => {
@@ -1916,7 +1879,6 @@ export function LiveAlertEvidence({
   });
 
   function chooseCopy(recordId: string) {
-    setDismissedDefault(false);
     selectCopy(recordId);
   }
 
@@ -1937,8 +1899,11 @@ export function LiveAlertEvidence({
       if (error.status === 503 || error.code === "busy") {
         return `Too many evidence exports are running on Core (${errorMessage(error)}). Wait a moment and try again.`;
       }
-      if (error.status === 0 && error.code === "network") {
+      if (error.code === "interrupted") {
         return "The evidence export stream was interrupted before finishing. No partial file was saved; try again.";
+      }
+      if (error.status === 0 && error.code === "network") {
+        return "Could not reach picket-core. No partial file was saved; try again.";
       }
     }
     return errorMessage(error);

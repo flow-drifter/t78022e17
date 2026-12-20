@@ -203,7 +203,7 @@ export async function download(path: string, query?: RequestOptions["query"], fa
     if (isDownloadCancelled(e, opts.signal)) {
       throw new ApiError(0, "aborted", "The download was cancelled.");
     }
-    throw networkError(e);
+    throw new ApiError(0, "interrupted", "The download stream was interrupted before finishing.");
   }
   if (opts.signal?.aborted) {
     throw new ApiError(0, "aborted", "The download was cancelled.");
@@ -268,6 +268,9 @@ async function readBlob(r: Response, { signal, onProgress }: DownloadOptions): P
     }
   } finally {
     signal?.removeEventListener("abort", stop);
+  }
+  if (!r.headers.get("content-encoding") && total !== null && received < total) {
+    throw new Error("The download ended before all bytes arrived.");
   }
   if (pending.length) parts.push(new Blob(pending));
   onProgress?.(received, total);

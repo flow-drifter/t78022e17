@@ -818,21 +818,6 @@ function RefusedAllowSection({
 
   const reportedAt = alertReportedAt ?? matchedGrant?.reported_at ?? undefined;
   const recordMeta = matchedGrant ? "Verified grant query record" : "Verified query record";
-  const scopedNameFilters: LiveFilters | undefined = targetName
-    ? {
-        ...(edgeId ? { edge: edgeId } : {}),
-        ...(verifiedDeviceId ? { device: verifiedDeviceId } : sourceAddr ? { source_addr: sourceAddr } : {}),
-        qname: targetName,
-        match: "suffix",
-      }
-    : undefined;
-  const scopedClientFilters: LiveFilters | undefined =
-    verifiedDeviceId || sourceAddr
-      ? {
-          ...(edgeId ? { edge: edgeId } : {}),
-          ...(verifiedDeviceId ? { device: verifiedDeviceId } : { source_addr: sourceAddr }),
-        }
-      : undefined;
 
   const rows: FactRow[] = [
     ...(edgeId ? [{ label: "Gateway", value: edgeName(edges, edgeId) }] : []),
@@ -930,32 +915,6 @@ function RefusedAllowSection({
           >
             <p>{errorMessage(recordError)}</p>
           </Note>
-        )}
-        {targetName && scopedNameFilters && (
-          <LinkRow
-            go={go}
-            page="queries"
-            filters={scopedNameFilters}
-            label={`Recent queries · ${displayText(targetName, flagged)}`}
-            meta="Scoped query search"
-            icon={<Search size={16} />}
-          />
-        )}
-        {scopedClientFilters && (
-          <LinkRow
-            go={go}
-            page="queries"
-            filters={scopedClientFilters}
-            label={
-              verifiedDevice
-                ? `Device queries · ${escapeControl(verifiedDevice.label)}`
-                : verifiedDeviceId
-                  ? `Device queries · ${escapeControl(deviceMac || verifiedDeviceId)}`
-                  : `Address queries · ${escapeControl(sourceAddr ?? "")}`
-            }
-            meta="Scoped query search"
-            icon={<Search size={16} />}
-          />
         )}
       </Section>
     </>

@@ -259,6 +259,87 @@ describe("alert replay links and verified retention (#1206)", () => {
     expect(screen.queryByRole("link", { name: /Recorded query ·/i })).not.toBeInTheDocument();
   });
 
+  it("shows History tab query check failure with Retry and keeps verified record link when unrecorded_answers > 0", async () => {
+    const alert = {
+      id: 604,
+      kind: "category_answered",
+      dedupe_key: "category_answered:mixed:mixed.example",
+      title: "Mixed recorded and unrecorded answers",
+      type: "security",
+      area: "traffic",
+      severity: "warning",
+      edge: "e-home",
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-12-06T10:00:00Z",
+      last_seen: "2026-12-06T10:05:00Z",
+      count: 3,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        name: "mixed.example",
+        edge: "e-home",
+        answered_at: "2026-12-06T10:00:00Z",
+        record: "rec-hist-retry",
+        unrecorded_answers: 2,
+      },
+    };
+    let failLog = true;
+    mockApi([
+      {
+        method: "GET",
+        path: "/coverage",
+        body: {
+          query_logs: { retained_from: "2026-12-02T00:00:00Z", retention_s: 86400 * 5, sample_s: null },
+          dnssec_results: { retained_from: null, retention_s: 86400 * 5, sample_s: null },
+          metrics: { retained_from: null, retention_s: 86400 * 30, sample_s: 300 },
+          alerts: { retained_from: null, retention_s: null, sample_s: null },
+        },
+      },
+      { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/604",
+        body: {
+          alert,
+          device_id: null,
+          device_context: null,
+          history: [{ at: "2026-12-06T10:00:00Z", change: "raised", detail: { record: "rec-hist-retry" } }],
+          history_dropped: 0,
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/rec-hist-retry",
+        refuses: true,
+        body: () => {
+          if (failLog) return reply(503, { error: { code: "unavailable", message: "log reader unavailable" } });
+          return makeLogDetail("rec-hist-retry", "mixed.example");
+        },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/604");
+    // Unrecorded answers note is visible, and initial failed log check is surfaced in History with Retry.
+    expect(await screen.findByText("Answers without retained query records")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "History" }));
+    expect(await screen.findByText("Query check failed")).toBeInTheDocument();
+
+    failLog = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("link", { name: "View query" })).toHaveAttribute("href", "/queries/rec-hist-retry");
+
+    // Returning to Overview confirms verified record link is shown alongside the unrecorded_answers note.
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(await screen.findByText("Answers without retained query records")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Recorded query · mixed\[\.\]example/i })).toHaveAttribute(
+      "href",
+      "/queries/rec-hist-retry",
+    );
+  });
+
   it("preserves genuine partial answer intervals and handles refused-grant errors and expired grant logs", async () => {
     const partialAlert = {
       id: 602,
@@ -400,7 +481,7 @@ describe("alert replay links and verified retention (#1206)", () => {
     expect(await screen.findByRole("link", { name: "View query" })).toHaveAttribute("href", "/queries/rec-ok");
     first.unmount();
 
-    // Refused grant: failed grants read shows Retry; matching grant with expired log shows expiry note & scoped search.
+    // Refused grant: failed grants read shows Retry; matching grant with expired log shows expiry note without dead query link.
     renderLive("/alerts/603");
     expect(await screen.findByText("Could not load refused allow grants")).toBeInTheDocument();
     failGrants = false;
@@ -408,9 +489,6 @@ describe("alert replay links and verified retention (#1206)", () => {
     fireEvent.click(within(grantsNote).getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Blocked query expired from query log")).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Blocked query ·/i })).not.toBeInTheDocument();
-    const scoped = screen.getByRole("link", { name: /Recent queries · ads\.example/i });
-    expect(scoped.getAttribute("href")).toContain("edge=e-home");
-    expect(scoped.getAttribute("href")).toContain("qname=ads.example");
   });
 });
 
@@ -516,9 +594,15 @@ describe("paginated evidence reconciliation and answer preservation (#1207)", ()
     let storeOrder = ["rec-4", "rec-3", "rec-2", "rec-1"];
 
     function slicePage(cursor: string | null): EvidenceView {
-      const start = cursor === null ? 0 : cursor === "MjA" ? 2 : cursor === "MTA" ? 4 : storeOrder.length;
+      let start = storeOrder.length;
+      if (cursor === null) start = 0;
+      else if (cursor === "MjA") start = 2;
+      else if (cursor === "MTA") start = 4;
       const pageIds = storeOrder.slice(start, start + 2);
-      const next = start + 2 < storeOrder.length ? (start === 0 ? "MjA" : "MTA") : null;
+      let next: string | null = null;
+      if (start + 2 < storeOrder.length) {
+        next = start === 0 ? "MjA" : "MTA";
+      }
       const items = pageIds.map((id) => itemsById[id]!);
       const answers = items
         .map((it) => (it.answer_id ? answersById[it.answer_id] : undefined))
@@ -832,12 +916,28 @@ describe("addressable evidence copy URL, log failure vs expiry, and copy refresh
     fireEvent.click(within(copyErrNote).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByText("Could not refresh evidence copy")).not.toBeInTheDocument());
 
-    // 3. Browser Back restores rec-page2; leaving Recorded evidence tab clears copy from URL.
+    // 3. Browser Back restores rec-page2; Close -> Back -> Forward keeps the copy closed; leaving tab clears copy.
     act(() => {
       window.history.replaceState(null, "", "/alerts/901/evidence/rec-page2");
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     expect(await screen.findByRole("heading", { name: /Evidence copy · rec-page2/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Close copy" }));
+    expect(window.location.pathname).toBe("/alerts/901/evidence");
+    expect(screen.queryByRole("heading", { name: /Evidence copy ·/i })).not.toBeInTheDocument();
+
+    act(() => {
+      window.history.replaceState(null, "", "/alerts/901/evidence/rec-page2");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(await screen.findByRole("heading", { name: /Evidence copy · rec-page2/i })).toBeInTheDocument();
+
+    act(() => {
+      window.history.replaceState(null, "", "/alerts/901/evidence");
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() => expect(screen.queryByRole("heading", { name: /Evidence copy ·/i })).not.toBeInTheDocument());
 
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(window.location.pathname).toBe("/alerts/901");
@@ -870,6 +970,10 @@ describe("current-feed check invalidation on list changes and metadata errors (#
     let bundlesRevision = "rev-1";
     let unrelatedRevision = "unrel-1";
     let failFeedsMeta = true;
+    let feedRunId = 1;
+    let feedRunStatus = "accepted";
+    let bundleBuildStatus = "ok";
+    let bundleHead = "h1";
 
     mockApi([
       { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
@@ -902,16 +1006,41 @@ describe("current-feed check invalidation on list changes and metadata errors (#
           return { items: [{ id: "f-main", name: "Main feed", enabled: true }, { id: "f-other", name: "Other feed", enabled: true }], next_cursor: null };
         },
       },
-      { method: "GET", path: "/bundle-status", body: [{ bundle: "b-main", purpose: "block", status: "ok", attempt: 1, building: false, head: "h1", built_at: "2026-12-18T13:00:00Z", feed_runs: { "f-main": 1 }, behind_feeds: [] }] },
+      {
+        method: "GET",
+        path: "/bundle-status",
+        body: () => [
+          {
+            bundle: "b-main",
+            purpose: "block",
+            status: bundleBuildStatus,
+            attempt: 1,
+            building: false,
+            head: bundleHead,
+            built_at: "2026-12-18T13:00:00Z",
+            feed_runs: { "f-main": 1 },
+            behind_feeds: [],
+          },
+        ],
+      },
       {
         method: "GET",
         path: "/feed-status",
-        body: {
+        body: () => ({
           items: [
-            { feed: "f-main", enabled: true, version: "v1", saved_at: "2026-12-18T13:00:00Z", last_change: "2026-12-18T13:00:00Z", latest_run: { id: 1, status: "accepted", total: { dns: 1, ip: 0, browser: 0 } }, totals: { dns: 1, ip: 0, browser: 0 }, active_by_kind: {} },
+            {
+              feed: "f-main",
+              enabled: true,
+              version: "v1",
+              saved_at: "2026-12-18T13:00:00Z",
+              last_change: "2026-12-18T13:00:00Z",
+              latest_run: { id: feedRunId, status: feedRunStatus, total: { dns: 1, ip: 0, browser: 0 } },
+              totals: { dns: 1, ip: 0, browser: 0 },
+              active_by_kind: {},
+            },
           ],
           next_cursor: null,
-        },
+        }),
       },
       {
         method: "GET",
@@ -946,13 +1075,20 @@ describe("current-feed check invalidation on list changes and metadata errors (#
     fireEvent.click(within(metaNote).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByText("Some list metadata is unavailable")).not.toBeInTheDocument());
 
-    // Unrelated bundle edit & unrelated feed_run must NOT mark check stale.
+    // Unrelated bundle edit, unrelated feed_run, no-op held run, and unpublished build must NOT mark check stale.
     unrelatedRevision = "unrel-2";
+    feedRunId = 2;
+    feedRunStatus = "held";
+    bundleBuildStatus = "failed";
     await act(async () => {
       await qc.invalidateQueries({ queryKey: ["config", "bundles"] });
+      await qc.invalidateQueries({ queryKey: ["feeds", "status"] });
+      await qc.invalidateQueries({ queryKey: ["bundles", "status"] });
     });
     act(() => {
       socket().emit(feedRunFrame([{ feed: "f-other", run: 9, kind: "save", status: "accepted" }]));
+      socket().emit(feedRunFrame([{ feed: "f-main", run: 2, kind: "download", status: "held" }]));
+      socket().emit({ type: "bundle_version", data: { bundle: "b-main", head: "h1", published: false, stats: {} } });
     });
     expect(screen.queryByText("Referenced lists changed since this check")).not.toBeInTheDocument();
 
@@ -966,9 +1102,19 @@ describe("current-feed check invalidation on list changes and metadata errors (#
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
     await waitFor(() => expect(screen.queryByText("Referenced lists changed since this check")).not.toBeInTheDocument());
 
-    // Relevant feed_run WS event marks result stale immediately.
+    // Published bundle_version WS event marks result stale; rerun clears it.
+    bundleHead = "h2";
     act(() => {
-      socket().emit(feedRunFrame([{ feed: "f-main", run: 2, kind: "save", status: "accepted" }]));
+      socket().emit({ type: "bundle_version", data: { bundle: "b-main", head: "h2", published: true, stats: {} } });
+    });
+    expect(await screen.findByText("Referenced lists changed since this check")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    await waitFor(() => expect(screen.queryByText("Referenced lists changed since this check")).not.toBeInTheDocument());
+
+    // Relevant accepted feed_run WS event marks result stale immediately.
+    act(() => {
+      socket().emit(feedRunFrame([{ feed: "f-main", run: 3, kind: "save", status: "accepted" }]));
     });
     expect(await screen.findByText("Referenced lists changed since this check")).toBeInTheDocument();
   });
@@ -1004,7 +1150,7 @@ describe("safe evidence snapshot export cancellation and stream interruption (#1
     };
     const copy = makeEvidenceCopy({ id: "rec-exp-a", qname: "exp1.example" });
 
-    let mode: "hang" | "busy" | "interrupt" | "ok" = "hang";
+    let mode: "hang" | "busy" | "interrupt" | "network" | "ok" = "hang";
     const signals: AbortSignal[] = [];
     const saveSpy = vi.spyOn(http, "saveBlob").mockImplementation(() => undefined);
 
@@ -1022,7 +1168,10 @@ describe("safe evidence snapshot export cancellation and stream interruption (#1
         throw new http.ApiError(503, "busy", "too many evidence exports are running; try again in a moment");
       }
       if (mode === "interrupt") {
-        throw new http.ApiError(0, "network", "Core can't be reached");
+        throw new http.ApiError(0, "interrupted", "The download stream was interrupted before finishing.");
+      }
+      if (mode === "network") {
+        throw new http.ApiError(0, "network", "Could not reach picket-core.");
       }
       opts?.onProgress?.(8192, 8192);
       http.saveBlob(new Blob(['{"evidence":{"total":2}}']), "picket-alert-1101.json");
@@ -1056,10 +1205,15 @@ describe("safe evidence snapshot export cancellation and stream interruption (#1
     fireEvent.click(screen.getByRole("button", { name: /Export evidence/i }));
     expect(await screen.findByText(/Too many evidence exports are running on Core/i)).toBeInTheDocument();
 
-    // 3. Interrupted stream reports clean error without saving partial file.
+    // 3. Interrupted stream reports clean error without saving partial file; pre-header network failure says unreachable.
     mode = "interrupt";
     fireEvent.click(screen.getByRole("button", { name: /Export evidence/i }));
     expect(await screen.findByText(/stream was interrupted before finishing/i)).toBeInTheDocument();
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    mode = "network";
+    fireEvent.click(screen.getByRole("button", { name: /Export evidence/i }));
+    expect(await screen.findByText(/Could not reach picket-core\. No partial file was saved/i)).toBeInTheDocument();
     expect(saveSpy).not.toHaveBeenCalled();
 
     // 4. Successful retry completes.
@@ -1076,10 +1230,10 @@ describe("safe evidence snapshot export cancellation and stream interruption (#1
     expect(inFlightSignal?.aborted).toBe(false);
     fireEvent.click(screen.getByRole("link", { name: /Blocked exp2\[\.\]example/i }));
     await waitFor(() => expect(inFlightSignal?.aborted).toBe(true));
-    expect(downloadSpy).toHaveBeenCalledTimes(5);
+    expect(downloadSpy).toHaveBeenCalledTimes(6);
   });
 
-  it("wraps mid-stream download interruption cleanly in http.download without calling saveBlob", async () => {
+  it("wraps mid-stream download interruption and truncated bodies cleanly in http.download without calling saveBlob", async () => {
     const { fetchMock } = mockApi();
     const downloads = captureDownloads();
     const brokenStream = new ReadableStream({
@@ -1097,7 +1251,24 @@ describe("safe evidence snapshot export cancellation and stream interruption (#1
     const err = await http.download("/alerts/1/evidence/export", undefined, "export.json").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(http.ApiError);
     expect((err as http.ApiError).status).toBe(0);
-    expect((err as http.ApiError).code).toBe("network");
+    expect((err as http.ApiError).code).toBe("interrupted");
+    expect(downloads).toHaveLength(0);
+
+    const shortStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array([123, 34]));
+        controller.close();
+      },
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(shortStream, {
+        status: 200,
+        headers: { "content-type": "application/json", "content-length": "100" },
+      }),
+    );
+    const shortErr = await http.download("/alerts/1/evidence/export", undefined, "export.json").catch((e: unknown) => e);
+    expect(shortErr).toBeInstanceOf(http.ApiError);
+    expect((shortErr as http.ApiError).code).toBe("interrupted");
     expect(downloads).toHaveLength(0);
   });
 });
@@ -1121,6 +1292,14 @@ describe("verified device destination for retained evidence and alerts (#1332 ch
     expect(
       resolveVerifiedDeviceTarget({ edgeId: "e-home", deviceId: "dev-1", mac: "02:11:22:33:44:55", knownDevices, edges }),
     ).toEqual({ page: "clients", id: "e-home|dev-1", label: "Family tablet", meta: "Client device" });
+
+    // MAC fallback when deviceId is absent stays strictly on the recorded gateway even with duplicate names elsewhere.
+    expect(
+      resolveVerifiedDeviceTarget({ edgeId: "e-office", mac: "02:99:88:77:66:55", knownDevices, edges }),
+    ).toEqual({ page: "clients", id: "e-office|dev-1", label: "Family tablet", meta: "Client device" });
+    expect(
+      resolveVerifiedDeviceTarget({ edgeId: "e-home", mac: "02:99:88:77:66:55", knownDevices, edges }),
+    ).toBeNull();
 
     // Non-gateway UniFi switch links to /unifi/dev:<edge>:<id>; primary gateway links to /unifi/<edge>.
     expect(

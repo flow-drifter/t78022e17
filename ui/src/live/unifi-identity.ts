@@ -95,6 +95,56 @@ function normalizedMac(value: string | null | undefined): string | null {
   return trimmed.toLowerCase().replaceAll("-", ":");
 }
 
+function matchKnownDeviceOnEdge(
+  onEdge: readonly KnownDevice[],
+  deviceId: string | null,
+  mac: string | null,
+): KnownDevice | null {
+  if (deviceId) {
+    const byId = onEdge.filter((d) => d.id === deviceId);
+    if (byId.length !== 1) return null;
+    const candidate = byId[0];
+    if (!candidate) return null;
+    const candidateMac = normalizedMac(candidate.mac);
+    if (mac && candidateMac && candidateMac !== mac) return null;
+    return candidate;
+  }
+  if (!mac) return null;
+  const byMac = onEdge.filter((d) => normalizedMac(d.mac) === mac);
+  return byMac.length === 1 ? (byMac[0] ?? null) : null;
+}
+
+function formatVerifiedDeviceTarget(
+  matched: KnownDevice,
+  edgeId: string,
+  edges?: readonly EdgeView[],
+): VerifiedDeviceTarget {
+  const defaultLabel = matched.name?.trim() || matched.mac || matched.id;
+  if (!matched.unifi_device) {
+    return {
+      page: "clients",
+      id: encodeClientKey(edgeId, matched.id),
+      label: defaultLabel,
+      meta: "Client device",
+    };
+  }
+  const edge = edges?.find((e) => e.id === edgeId);
+  if (edge?.gateway_id && edge.gateway_id === matched.id) {
+    return {
+      page: "unifi",
+      id: edgeId,
+      label: edge.name || matched.name?.trim() || edgeId,
+      meta: "Gateway",
+    };
+  }
+  return {
+    page: "unifi",
+    id: encodeUnifiDeviceId(edgeId, matched.id),
+    label: defaultLabel,
+    meta: "UniFi device",
+  };
+}
+
 /**
  * Resolves a verified console destination for a device recorded on a specific gateway.
  * Checks gateway and device identity together without matching by display name or across gateways.
@@ -115,45 +165,6 @@ export function resolveVerifiedDeviceTarget(params: {
   if (!deviceId && !mac) return null;
 
   const onEdge = params.knownDevices.filter((d) => d.edge === edgeId);
-  if (onEdge.length === 0) return null;
-
-  let matched: KnownDevice | undefined;
-  if (deviceId) {
-    const byId = onEdge.filter((d) => d.id === deviceId);
-    if (byId.length !== 1) return null;
-    const candidate = byId[0];
-    if (!candidate) return null;
-    const candidateMac = normalizedMac(candidate.mac);
-    if (mac && candidateMac && candidateMac !== mac) return null;
-    matched = candidate;
-  } else if (mac) {
-    const byMac = onEdge.filter((d) => normalizedMac(d.mac) === mac);
-    if (byMac.length !== 1) return null;
-    matched = byMac[0];
-  }
-
-  if (!matched) return null;
-  if (!matched.unifi_device) {
-    return {
-      page: "clients",
-      id: encodeClientKey(edgeId, matched.id),
-      label: matched.name?.trim() || matched.mac || matched.id,
-      meta: "Client device",
-    };
-  }
-  const edge = params.edges?.find((e) => e.id === edgeId);
-  if (edge?.gateway_id && edge.gateway_id === matched.id) {
-    return {
-      page: "unifi",
-      id: edgeId,
-      label: edge.name || matched.name?.trim() || edgeId,
-      meta: "Gateway",
-    };
-  }
-  return {
-    page: "unifi",
-    id: encodeUnifiDeviceId(edgeId, matched.id),
-    label: matched.name?.trim() || matched.mac || matched.id,
-    meta: "UniFi device",
-  };
+  const matched = onEdge.length > 0 ? matchKnownDeviceOnEdge(onEdge, deviceId, mac) : null;
+  return matched ? formatVerifiedDeviceTarget(matched, edgeId, params.edges) : null;
 }
