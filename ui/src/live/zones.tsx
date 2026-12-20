@@ -2,8 +2,9 @@ import { useMemo, useState } from "react";
 import { Plus, Route, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
+import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
-import type { ForwardZoneDef, ProfileDef, UpstreamGroupDef } from "@/api/types";
+import type { ForwardZoneDef, Outcome, ProfileDef, UpstreamGroupDef } from "@/api/types";
 import { zoneUsers } from "@/features/network/references";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { ZONE_FALLBACK, label as termLabel, options as termOptions } from "@/lib/terms";
@@ -22,7 +23,9 @@ import {
   type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, countLabel, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
+import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import {
   EntityConflictBanner,
@@ -32,8 +35,7 @@ import {
   liveCountText,
   shouldSelectLiveRow,
 } from "./references";
-import { NewUpstreamGroupDialog } from "./upstreams";
-import { mapWriteError } from "./write-feedback";
+import { mapWriteError, type WriteFeedback } from "./write-feedback";
 
 type ZoneFallback = NonNullable<ForwardZoneDef["fallback"]>;
 
@@ -239,11 +241,58 @@ function validateZoneSubmission(input: {
   return errs;
 }
 
-function groupOptionsOf(groups: readonly UpstreamGroupDef[]): { value: string; label: string }[] {
-  return groups.map((g) => {
+function outcomeWarningMessages(outcome: Outcome | undefined): string[] {
+  if (!outcome || !Array.isArray(outcome.warnings)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const issue of outcome.warnings) {
+    const msg = typeof issue.message === "string" ? issue.message.trim() : "";
+    if (msg && !seen.has(msg)) {
+      seen.add(msg);
+      out.push(msg);
+    }
+  }
+  return out;
+}
+
+function formatSavedNotice(base: string, warnings: readonly string[]): string {
+  if (warnings.length === 0) return base;
+  const label = warnings.length === 1 ? "warning" : `${warnings.length} warnings`;
+  return `${base} (with ${label}: ${warnings.join("; ")})`;
+}
+
+function mapZoneWriteFields(mapped: WriteFeedback): Record<string, string> {
+  const next = { ...mapped.fields };
+  if (!next.group) {
+    const groupIssue = mapped.issues?.find(
+      (issue) => issue.severity === "error" && issue.entity === "upstream_group",
+    );
+    const proxyMessage = groupIssue?.message ?? next.proxy;
+    if (proxyMessage) next.group = proxyMessage;
+  }
+  return next;
+}
+
+function groupOptionsOf(
+  groups: readonly UpstreamGroupDef[],
+  currentGroup: string,
+  groupsError: boolean,
+  groupsPending: boolean,
+): { value: string; label: string }[] {
+  const options = groups.map((g) => {
     const gid = g.id ?? "";
     return { value: gid, label: escapeControl(g.name || gid) };
   });
+  if (currentGroup && !groups.some((g) => g.id === currentGroup)) {
+    let label = `${escapeControl(currentGroup)} (missing)`;
+    if (groupsError) {
+      label = `${escapeControl(currentGroup)} (unavailable — choices failed to load)`;
+    } else if (groupsPending) {
+      label = escapeControl(currentGroup);
+    }
+    options.push({ value: currentGroup, label });
+  }
+  return options;
 }
 
 function ForwardZoneForm({
@@ -252,12 +301,16 @@ function ForwardZoneForm({
   onCancel,
 }: Readonly<{
   existing?: ForwardZoneDef;
-  onSaved: (id: string) => void;
+  onSaved: (id: string, warnings: string[]) => void;
   onCancel: () => void;
 }>) {
   const { notify } = useLiveSession();
   const saveZone = useSaveEntity("forward-zones");
   const groupsQuery = useEntities("upstream-groups");
+  const profilesQuery = useEntities("profiles");
+  const upstreamsQuery = useEntities("upstreams");
+  const proxiesQuery = useEntities("proxies");
+  const edgesQuery = useEdges();
 
   const isNew = !existing;
   const [edits, setEdits] = useState<ForwardZoneDraft | null>(null);
@@ -265,10 +318,9 @@ function ForwardZoneForm({
   const [idEdited, setIdEdited] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
+  const [savedWarnings, setSavedWarnings] = useState<string[]>([]);
   const [staleEntity, setStaleEntity] = useState<StaleEntity<ForwardZoneDef> | null>(null);
   const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
-
-  const creatingGroup = groupCreateReq !== null;
 
   const savedDraft = draftFromZone(existing);
   const draft = edits ?? savedDraft;
@@ -282,11 +334,42 @@ function ForwardZoneForm({
     : edits !== null &&
       (zone !== baseDraft.zone || group !== baseDraft.group || fallback !== baseDraft.fallback);
 
-  const groupOptions = useMemo(() => groupOptionsOf(groupsQuery.data ?? []), [groupsQuery.data]);
+  const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
+  const isAssignedToProfile = useMemo(() => {
+    const existingId = existing?.id;
+    if (!existingId) return false;
+    return (profilesQuery.data ?? []).some((p) => (p.forward_zones ?? []).includes(existingId));
+  }, [existing?.id, profilesQuery.data]);
+  const edgesRequired = isAssignedToProfile && edges.length > 0;
+
+  const dnsGroups = useMemo(
+    () =>
+      classifyLiveDnsGroups({
+        groups: groupsQuery.data ?? [],
+        upstreams: upstreamsQuery.data ?? [],
+        proxies: proxiesQuery.data ?? [],
+        profiles: profilesQuery.data ?? [],
+        edges,
+      }),
+    [groupsQuery.data, upstreamsQuery.data, proxiesQuery.data, profilesQuery.data, edges],
+  );
+
+  const groupOptions = useMemo(
+    () => groupOptionsOf(groupsQuery.data ?? [], group, groupsQuery.isError, groupsQuery.isPending),
+    [groupsQuery.data, group, groupsQuery.isError, groupsQuery.isPending],
+  );
   const fallbackOptions = useMemo(
     () => termOptions(ZONE_FALLBACK).map((opt) => ({ value: opt.value, label: opt.label })),
     [],
   );
+
+  function groupUnavailable(val: string): string | undefined {
+    if (!val || val === "$create") return undefined;
+    if (groupsQuery.isError || groupsQuery.data === undefined) return undefined;
+    if (!groupsQuery.data.some((g) => g.id === val)) return "Missing group";
+    if (upstreamsQuery.data === undefined || proxiesQuery.data === undefined) return undefined;
+    return dnsGroups.forwardingUnavailable(val, { requireEdges: edgesRequired });
+  }
 
   function clearFieldError(keys: readonly string[]) {
     setFieldErrors((prev) => {
@@ -300,6 +383,7 @@ function ForwardZoneForm({
 
   function patchDraft(patch: Partial<ForwardZoneDraft>) {
     setSaveError("");
+    setSavedWarnings([]);
     setStaleEntity(null);
     clearFieldError(Object.keys(patch));
     const next = { ...draft, ...patch };
@@ -316,6 +400,7 @@ function ForwardZoneForm({
 
   async function applySave(overwrite: boolean) {
     setSaveError("");
+    setSavedWarnings([]);
     setFieldErrors({});
     setStaleEntity(null);
 
@@ -342,19 +427,22 @@ function ForwardZoneForm({
     };
 
     try {
-      await saveZone.mutateAsync({
+      const outcome = await saveZone.mutateAsync({
         id: existing?.id,
         body,
         base: overwrite ? undefined : baseZone,
       });
+      const warnings = outcomeWarningMessages(outcome);
       setEdits(null);
       setEditBase(undefined);
       setFieldErrors({});
-      notify(isNew ? "Forward zone created" : "Forward zone saved");
-      onSaved(trimmedId);
+      setSavedWarnings(warnings);
+      notify(formatSavedNotice(isNew ? "Forward zone created" : "Forward zone saved", warnings));
+      onSaved(trimmedId, warnings);
     } catch (e) {
       const mapped = mapWriteError(e);
-      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
+      const nextFields = mapZoneWriteFields(mapped);
+      if (Object.keys(nextFields).length > 0) setFieldErrors(nextFields);
       if (mapped.staleEntity) {
         setStaleEntity(mapped.staleEntity as StaleEntity<ForwardZoneDef>);
         return;
@@ -368,11 +456,28 @@ function ForwardZoneForm({
     setEditBase(undefined);
     setFieldErrors({});
     setSaveError("");
+    setSavedWarnings([]);
     setStaleEntity(null);
+    setGroupCreateReq(null);
   };
 
   return (
     <>
+      {savedWarnings.length > 0 && (
+        <Note
+          severity="warning"
+          title={savedWarnings.length === 1 ? "Saved with a warning" : "Saved with warnings"}
+          action={
+            <button type="button" className="text-link" onClick={() => setSavedWarnings([])}>
+              Dismiss
+            </button>
+          }
+        >
+          {savedWarnings.map((w) => (
+            <p key={w}>{escapeControl(w)}</p>
+          ))}
+        </Note>
+      )}
       <InlineEdit
         dirty={dirty}
         unsaved={isNew ? hasNewInput : dirty}
@@ -468,8 +573,13 @@ function ForwardZoneForm({
             value={group}
             inherited="Select an upstream group"
             options={groupOptions}
+            unavailable={groupUnavailable}
             edited={!isNew && group !== baseDraft.group}
-            create={{ page: "groups", open: setGroupCreateReq }}
+            create={{
+              page: "groups",
+              open: setGroupCreateReq,
+              ...(edgesRequired ? { edgesRequired: true } : {}),
+            }}
             onChange={(v) => patchDraft({ group: v })}
           />
           {fieldErrors.group && (
@@ -516,19 +626,7 @@ function ForwardZoneForm({
         )}
       </InlineEdit>
 
-      <NewUpstreamGroupDialog
-        open={creatingGroup}
-        onOpenChange={(open) => {
-          if (!open) {
-            const trigger = groupCreateReq?.trigger.current;
-            setGroupCreateReq(null);
-            queueMicrotask(() => trigger?.focus());
-          }
-        }}
-        onCreated={(createdId) => {
-          patchDraft({ group: createdId });
-        }}
-      />
+      <NestedCreateDialog request={groupCreateReq} onClose={() => setGroupCreateReq(null)} />
     </>
   );
 }
@@ -552,6 +650,7 @@ export function LiveForwardZoneInspector({
   const groupsQuery = useEntities("upstream-groups");
   const refsQuery = useReferences("forward_zone", zoneId, !isCreate);
   const deleteZone = useDeleteEntity("forward-zones");
+  const [createWarnings, setCreateWarnings] = useState<{ id: string; messages: string[] } | null>(null);
 
   if (isCreate) {
     return (
@@ -564,7 +663,13 @@ export function LiveForwardZoneInspector({
         </div>
         <div className="panel-body">
           <div className="tab-body">
-            <ForwardZoneForm onSaved={(id) => go("zones", id)} onCancel={dismiss} />
+            <ForwardZoneForm
+              onSaved={(id, warnings) => {
+                setCreateWarnings(warnings.length > 0 ? { id, messages: warnings } : null);
+                go("zones", id);
+              }}
+              onCancel={dismiss}
+            />
           </div>
         </div>
       </>
@@ -573,6 +678,7 @@ export function LiveForwardZoneInspector({
 
   const zone = zonesQuery.data?.find((z) => z.id === zoneId);
   const groups = groupsQuery.data;
+  const activeCreateWarnings = createWarnings?.id === zoneId ? createWarnings.messages : [];
 
   async function handleDelete() {
     await deleteZone.mutateAsync(zoneId);
@@ -623,6 +729,22 @@ export function LiveForwardZoneInspector({
           )}
         </Identity>
 
+        {activeCreateWarnings.length > 0 && (
+          <Note
+            severity="warning"
+            title={activeCreateWarnings.length === 1 ? "Saved with a warning" : "Saved with warnings"}
+            action={
+              <button type="button" className="text-link" onClick={() => setCreateWarnings(null)}>
+                Dismiss
+              </button>
+            }
+          >
+            {activeCreateWarnings.map((w) => (
+              <p key={w}>{escapeControl(w)}</p>
+            ))}
+          </Note>
+        )}
+
         <Section title="Routing">
           <FactList
             rows={[
@@ -654,6 +776,7 @@ export function LiveForwardZoneInspector({
           references={refsQuery.data}
           referencesPending={refsQuery.isPending}
           referencesError={refsQuery.isError}
+          onRetryReferences={() => void refsQuery.refetch()}
           onDelete={handleDelete}
         />
       </>
@@ -667,7 +790,14 @@ export function LiveForwardZoneInspector({
           { label: "Overview", content: overview },
           {
             label: "Settings",
-            content: <ForwardZoneForm key={id} existing={zone} onSaved={() => undefined} onCancel={dismiss} />,
+            content: (
+              <ForwardZoneForm
+                key={id}
+                existing={zone}
+                onSaved={() => setCreateWarnings(null)}
+                onCancel={dismiss}
+              />
+            ),
           },
         ]}
       />

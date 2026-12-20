@@ -174,7 +174,7 @@ function formatProfileDecision(params: {
         label: "Local answer",
         tone: "blue",
         reason: `The edge answers ${escapeControl(name)} locally with ${decision.answer}.`,
-        notes: [],
+        notes: preview.could_change.filter((caveat) => caveat.length > 0),
       };
     case "forward": {
       const zone = zones.find((z) => z.id === decision.zone);
@@ -185,7 +185,7 @@ function formatProfileDecision(params: {
         label: "Forwarded",
         tone: "blue",
         reason: `Matches forward zone ${escapeControl(zoneLabel)} and routes to ${escapeControl(groupLabel)}.`,
-        notes: [],
+        notes: preview.could_change.filter((caveat) => caveat.length > 0),
       };
     }
     case "allow":
