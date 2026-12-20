@@ -222,12 +222,20 @@ function parseReplayTimestamps(
   details: Record<string, unknown>,
 ): number[] {
   // Prefer the recorded answer interval when supplied so retroactive alerts raised days later
-  // do not combine the original answer time with the later detection time.
-  const answerPoints = parseTimestampList([
-    strField(details, "first_answered_at"),
-    strField(details, "answered_at"),
-  ]);
-  if (answerPoints.length > 0) return answerPoints;
+  // do not combine an earlier answer with a later detection time, while preserving the earlier
+  // first_seen bound for repeated live alerts (where first_seen <= answered_at).
+  const firstAnswered = parseTimestampList([strField(details, "first_answered_at")]);
+  const latestAnswered = parseTimestampList([strField(details, "answered_at")]);
+  if (firstAnswered.length > 0 || latestAnswered.length > 0) {
+    if (firstAnswered.length === 0 && latestAnswered.length === 1) {
+      const firstSeenMs = Date.parse(firstSeen);
+      const answeredMs = latestAnswered[0];
+      if (!Number.isNaN(firstSeenMs) && answeredMs !== undefined && firstSeenMs <= answeredMs) {
+        return [firstSeenMs, answeredMs];
+      }
+    }
+    return [...firstAnswered, ...latestAnswered];
+  }
   return parseTimestampList([firstSeen, lastSeen, strField(details, "at")]);
 }
 
@@ -433,7 +441,7 @@ function AlertHistoryPanel({
                     <span>
                       {" "}
                       ·{" "}
-                      {check?.data && (
+                      {check?.isSuccess && (
                         <a className="text-link" {...go.link("queries", recordId)}>
                           View query
                         </a>
@@ -447,7 +455,7 @@ function AlertHistoryPanel({
                           </button>
                         </>
                       )}
-                      {!check?.data && !logExpired && !logError && <small>Checking query log…</small>}
+                      {!check?.isSuccess && !logExpired && !logError && <small>Checking query log…</small>}
                       {keepsEvidence && (
                         <>
                           {" "}
@@ -769,7 +777,7 @@ function VerifiedQueryLink({
     retry: false,
   });
   if (!recordId) return null;
-  if (liveRecordQuery.data) {
+  if (liveRecordQuery.isSuccess) {
     return <LinkRow go={go} page="queries" id={recordId} label={label} meta={meta} icon={<Globe size={16} />} />;
   }
   const recordExpired = liveRecordQuery.error instanceof ApiError && liveRecordQuery.error.status === 404;

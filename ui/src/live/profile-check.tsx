@@ -401,7 +401,7 @@ export function projectScopedFeedRevisions(feedStatuses: readonly FeedStatus[], 
   return feedStatuses
     .filter((s) => feedIds.has(s.feed))
     .toSorted((a, b) => a.feed.localeCompare(b.feed))
-    .map((s) => [s.feed, s.enabled, s.version ?? null, s.last_change ?? null, s.totals, s.active_by_kind]);
+    .map((s) => [s.feed, s.enabled, s.last_change ?? null, s.totals, s.active_by_kind]);
 }
 
 export function profileCheckSnapshot(

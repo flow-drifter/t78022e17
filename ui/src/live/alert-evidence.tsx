@@ -123,19 +123,19 @@ interface LiveCheckCatalog {
   profilesError: unknown;
   retryProfiles: () => void;
   bundles: readonly BundleDef[];
-  bundlesPending: boolean;
+  bundlesLoaded: boolean;
   bundlesFetching: boolean;
   bundlesError: unknown;
   feeds: readonly FeedDef[];
-  feedsPending: boolean;
+  feedsLoaded: boolean;
   feedsFetching: boolean;
   feedsError: unknown;
   bundleStatuses: readonly BundleStatus[];
-  bundleStatusesPending: boolean;
+  bundleStatusesLoaded: boolean;
   bundleStatusesFetching: boolean;
   bundleStatusesError: unknown;
   feedStatuses: readonly FeedStatus[];
-  feedStatusesPending: boolean;
+  feedStatusesLoaded: boolean;
   feedStatusesFetching: boolean;
   feedStatusesError: unknown;
   zones: readonly ForwardZoneDef[];
@@ -679,27 +679,27 @@ function AvailableCurrentFeedCheck({
     [spec, qname, profile, catalog.zones, catalog.groups, catalog.providers],
   );
 
-  // Track each optional metadata source only when loaded, so initial load or retry recovery
-  // does not falsely flag a check as stale when Core's underlying lists did not change.
+  // Track each optional metadata source once loaded, so initial load/recovery does not
+  // falsely flag staleness while a later background read error preserves any known stale diff.
   const currentBundlesSnapshot = useMemo(() => {
-    if (catalog.bundlesPending || catalog.bundlesError) return null;
+    if (!catalog.bundlesLoaded) return null;
     return JSON.stringify(projectScopedBundles(catalog.bundles, scope.bundleIds));
-  }, [catalog.bundlesPending, catalog.bundlesError, catalog.bundles, scope.bundleIds]);
+  }, [catalog.bundlesLoaded, catalog.bundles, scope.bundleIds]);
 
   const currentFeedsSnapshot = useMemo(() => {
-    if (catalog.feedsPending || catalog.feedsError) return null;
+    if (!catalog.feedsLoaded) return null;
     return JSON.stringify(projectScopedFeeds(catalog.feeds, scope.feedIds));
-  }, [catalog.feedsPending, catalog.feedsError, catalog.feeds, scope.feedIds]);
+  }, [catalog.feedsLoaded, catalog.feeds, scope.feedIds]);
 
   const currentBundleStatusesSnapshot = useMemo(() => {
-    if (catalog.bundleStatusesPending || catalog.bundleStatusesError) return null;
+    if (!catalog.bundleStatusesLoaded) return null;
     return JSON.stringify(projectScopedBundleHeads(catalog.bundleStatuses, scope.bundleIds));
-  }, [catalog.bundleStatusesPending, catalog.bundleStatusesError, catalog.bundleStatuses, scope.bundleIds]);
+  }, [catalog.bundleStatusesLoaded, catalog.bundleStatuses, scope.bundleIds]);
 
   const currentFeedStatusesSnapshot = useMemo(() => {
-    if (catalog.feedStatusesPending || catalog.feedStatusesError) return null;
+    if (!catalog.feedStatusesLoaded) return null;
     return JSON.stringify(projectScopedFeedRevisions(catalog.feedStatuses, scope.feedIds));
-  }, [catalog.feedStatusesPending, catalog.feedStatusesError, catalog.feedStatuses, scope.feedIds]);
+  }, [catalog.feedStatusesLoaded, catalog.feedStatuses, scope.feedIds]);
 
   function executeCheck() {
     setOpen(true);
@@ -1201,7 +1201,7 @@ function SelectedEvidenceCopy({
   const logExpired = liveLogQuery.error instanceof ApiError && liveLogQuery.error.status === 404;
   const logError = liveLogQuery.error && !logExpired ? liveLogQuery.error : null;
   let logStatus: "available" | "expired" | "error" | "pending" = "pending";
-  if (liveLogQuery.data) logStatus = "available";
+  if (liveLogQuery.isSuccess) logStatus = "available";
   else if (logExpired) logStatus = "expired";
   else if (logError) logStatus = "error";
 
@@ -1421,15 +1421,27 @@ function buildRecordedWireRows(record: unknown, flagged: ReadonlySet<string>): F
   return rows.length > 0 ? rows : [{ label: "Gateway recorded", value: "No comparable fields recorded" }];
 }
 
+function formatDecodedQuery(inner: Record<string, unknown>, show: (value: string) => string): string | null {
+  const qname = strField(inner, "qname");
+  if (!qname) return null;
+  const qtypeVal = inner.qtype;
+  if (typeof qtypeVal === "string" || typeof qtypeVal === "number") {
+    return `${show(qname)} (${escapeControl(String(qtypeVal))})`;
+  }
+  return show(qname);
+}
+
 function appendDecodedInnerRows(
   rows: FactRow[],
   inner: Record<string, unknown>,
   show: (value: string) => string,
 ) {
+  const query = formatDecodedQuery(inner, show);
   const addrs = formatStringList(inner.addrs, escapeControl);
   const hints = formatStringList(inner.hints, escapeControl);
   const chain = formatStringList(inner.chain, show);
   const targets = formatStringList(inner.targets, show);
+  if (query !== null) rows.push({ label: "Core decoded query", value: query });
   if (addrs !== null) rows.push({ label: "Core decoded addresses", value: addrs });
   if (hints !== null && hints !== "None") rows.push({ label: "Core decoded address hints", value: hints });
   if (chain !== null) rows.push({ label: "Core decoded CNAME chain", value: chain });
@@ -1688,19 +1700,19 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       profilesError: profilesQuery.error,
       retryProfiles: () => void refetchProfiles(),
       bundles: bundlesQuery.data ?? [],
-      bundlesPending: bundlesQuery.isPending,
+      bundlesLoaded: bundlesQuery.data !== undefined,
       bundlesFetching: bundlesQuery.isFetching,
       bundlesError: bundlesQuery.error,
       feeds: feedsQuery.data ?? [],
-      feedsPending: feedsQuery.isPending,
+      feedsLoaded: feedsQuery.data !== undefined,
       feedsFetching: feedsQuery.isFetching,
       feedsError: feedsQuery.error,
       bundleStatuses: bundleStatusesQuery.data ?? [],
-      bundleStatusesPending: hasProfile && bundleStatusesQuery.isPending,
+      bundleStatusesLoaded: hasProfile && bundleStatusesQuery.data !== undefined,
       bundleStatusesFetching: hasProfile && bundleStatusesQuery.isFetching,
       bundleStatusesError: hasProfile ? bundleStatusesQuery.error : null,
       feedStatuses: feedStatusesQuery.data ?? [],
-      feedStatusesPending: hasProfile && feedStatusesQuery.isPending,
+      feedStatusesLoaded: hasProfile && feedStatusesQuery.data !== undefined,
       feedStatusesFetching: hasProfile && feedStatusesQuery.isFetching,
       feedStatusesError: hasProfile ? feedStatusesQuery.error : null,
       zones: zonesQuery.data ?? [],
@@ -1732,22 +1744,18 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       profilesQuery.error,
       refetchProfiles,
       bundlesQuery.data,
-      bundlesQuery.isPending,
       bundlesQuery.isFetching,
       bundlesQuery.error,
       refetchBundles,
       feedsQuery.data,
-      feedsQuery.isPending,
       feedsQuery.isFetching,
       feedsQuery.error,
       refetchFeeds,
       bundleStatusesQuery.data,
-      bundleStatusesQuery.isPending,
       bundleStatusesQuery.isFetching,
       bundleStatusesQuery.error,
       refetchBundleStatuses,
       feedStatusesQuery.data,
-      feedStatusesQuery.isPending,
       feedStatusesQuery.isFetching,
       feedStatusesQuery.error,
       refetchFeedStatuses,

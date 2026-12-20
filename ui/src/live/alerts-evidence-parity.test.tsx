@@ -340,6 +340,56 @@ describe("alert replay links and verified retention (#1206)", () => {
     );
   });
 
+  it("preserves full [first_seen, answered_at] interval for repeated live alerts", async () => {
+    const repeatedLive = {
+      id: 605,
+      kind: "category_blocked",
+      dedupe_key: "category_blocked:e-home:repeat.example",
+      title: "Blocked repeat.example",
+      type: "security",
+      area: "traffic",
+      severity: "warning",
+      edge: "e-home",
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-12-06T08:00:00Z",
+      last_seen: "2026-12-06T12:00:02Z",
+      count: 4,
+      state: "open",
+      resolved_by_hand: false,
+      details: {
+        name: "repeat.example",
+        edge: "e-home",
+        answered_at: "2026-12-06T12:00:00Z",
+      },
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/coverage",
+        body: {
+          query_logs: { retained_from: "2026-12-02T00:00:00Z", retention_s: 86400 * 5, sample_s: null },
+          dnssec_results: { retained_from: null, retention_s: 86400 * 5, sample_s: null },
+          metrics: { retained_from: null, retention_s: 86400 * 30, sample_s: 300 },
+          alerts: { retained_from: null, retention_s: null, sample_s: null },
+        },
+      },
+      { method: "GET", path: "/alerts", body: { items: [repeatedLive], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/605",
+        body: { alert: repeatedLive, device_id: null, device_context: null, history: [], history_dropped: 0 },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/605");
+    const replay = await screen.findByRole("link", { name: /Open in Queries · repeat\[\.\]example/i });
+    expect(replay.getAttribute("href")).toContain("from=2026-12-06T07%3A59%3A00Z");
+    expect(replay.getAttribute("href")).toContain("to=2026-12-06T12%3A01%3A00Z");
+  });
+
   it("preserves genuine partial answer intervals and handles refused-grant errors and expired grant logs", async () => {
     const partialAlert = {
       id: 602,
@@ -761,6 +811,8 @@ describe("evidence breakdown overflow, DNS authority/additional, and wire compar
               },
               decoded: {
                 decoded: {
+                  qname: "decoded.mismatch.example",
+                  qtype: 1,
                   addrs: ["198.51.100.88"],
                   hints: ["198.51.100.89"],
                   chain: ["alias.example"],
@@ -800,6 +852,7 @@ describe("evidence breakdown overflow, DNS authority/additional, and wire compar
     expect(screen.getByText(/Additional records \(1\)/i)).toBeInTheDocument();
 
     // Wire comparison shows both recorded and decoded sides plus missing-side fallbacks and wire download.
+    expect(screen.getByText("decoded.mismatch.example (1)")).toBeInTheDocument();
     expect(screen.getByText("192.0.2.99")).toBeInTheDocument();
     expect(screen.getByText("198.51.100.88")).toBeInTheDocument();
     expect(screen.getByText("198.51.100.89")).toBeInTheDocument();
@@ -972,6 +1025,7 @@ describe("current-feed check invalidation on list changes and metadata errors (#
     let failFeedsMeta = true;
     let feedRunId = 1;
     let feedRunStatus = "accepted";
+    let feedFileVersion = "v1";
     let bundleBuildStatus = "ok";
     let bundleHead = "h1";
 
@@ -1031,7 +1085,7 @@ describe("current-feed check invalidation on list changes and metadata errors (#
             {
               feed: "f-main",
               enabled: true,
-              version: "v1",
+              version: feedFileVersion,
               saved_at: "2026-12-18T13:00:00Z",
               last_change: "2026-12-18T13:00:00Z",
               latest_run: { id: feedRunId, status: feedRunStatus, total: { dns: 1, ip: 0, browser: 0 } },
@@ -1075,10 +1129,11 @@ describe("current-feed check invalidation on list changes and metadata errors (#
     fireEvent.click(within(metaNote).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.queryByText("Some list metadata is unavailable")).not.toBeInTheDocument());
 
-    // Unrelated bundle edit, unrelated feed_run, no-op held run, and unpublished build must NOT mark check stale.
+    // Unrelated bundle edit, unrelated feed_run, no-op held/rejected save (even with new file version), and unpublished build must NOT mark check stale.
     unrelatedRevision = "unrel-2";
     feedRunId = 2;
-    feedRunStatus = "held";
+    feedRunStatus = "rejected";
+    feedFileVersion = "v2-rejected";
     bundleBuildStatus = "failed";
     await act(async () => {
       await qc.invalidateQueries({ queryKey: ["config", "bundles"] });
