@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type Dispatch, type ReactNode, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -24,11 +24,13 @@ import {
   useInstallFeedPreset,
   useProbeProviderFiles,
   useProviderChecks,
+  useProviderDiscoveries,
   useProviderListing,
   useProviderResolved,
   useProviderSkipped,
   useProviderStatus,
   useProviderStatuses,
+  useReviewQueue,
 } from "@/api/queries/lists";
 import type { FeedFormat } from "@/api/schema";
 import type {
@@ -36,9 +38,11 @@ import type {
   ApplyFilesRequest,
   BundleDef,
   CheckNow,
+  Discoveries,
   FeedDef,
   FeedProviderDef,
   Page,
+  PendingFeed,
   ProviderCheckView,
   ProviderFile,
   ProviderStatus,
@@ -82,6 +86,11 @@ import {
   type IntentConflict,
 } from "./intent-conflict";
 import { useLiveSession } from "./provider";
+import {
+  initialDiscoveryReviewState,
+  ProviderDiscoveryReviewSection,
+  type DiscoveryReviewState,
+} from "./provider-discoveries";
 import { applySource, ProviderSource, type SourceDraft } from "./provider-source";
 import {
   buildProviderTrigger,
@@ -584,18 +593,29 @@ export function LiveProvidersPage({
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
-  const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled">("all");
+  const reviewQuery = useReviewQueue();
+  const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled" | "review">("all");
 
   const providers = providersQuery.data ?? [];
   const statuses = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
     [statusesQuery.data],
   );
+  const pendingReviewByProvider = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of reviewQuery.data ?? []) {
+      if (!item.provider) continue;
+      counts.set(item.provider, (counts.get(item.provider) ?? 0) + 1);
+    }
+    return counts;
+  }, [reviewQuery.data]);
+  const totalPendingReview = reviewQuery.data?.length ?? 0;
 
   const needle = search.trim().toLowerCase();
   const visible = providers.filter((p) => {
     if (stateFilter === "enabled" && p.enabled === false) return false;
     if (stateFilter === "disabled" && p.enabled !== false) return false;
+    if (stateFilter === "review" && (pendingReviewByProvider.get(p.id ?? "") ?? 0) === 0) return false;
     if (!needle) return true;
     return (
       (p.name ?? "").toLowerCase().includes(needle) ||
@@ -624,11 +644,15 @@ export function LiveProvidersPage({
           small
           label="Filter providers"
           value={stateFilter}
-          onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled")}
+          onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled" | "review")}
           options={[
             { value: "all", label: "All" },
             { value: "enabled", label: "Enabled" },
             { value: "disabled", label: "Disabled" },
+            {
+              value: "review",
+              label: totalPendingReview > 0 ? `Needs review (${fmt(totalPendingReview)})` : "Needs review",
+            },
           ]}
         />
         <InstallPresetPanel />
@@ -651,6 +675,8 @@ export function LiveProvidersPage({
               const id = p.id ?? "";
               const st = statuses.get(id);
               const badge = providerStatusBadge(p, st);
+              const pendingCount = pendingReviewByProvider.get(id) ?? 0;
+              const skippedCount = skippedTotal(st?.skipped);
               return (
                 <tr
                   key={id}
@@ -670,7 +696,17 @@ export function LiveProvidersPage({
                     <State tone={badge.tone}>{badge.label}</State>
                   </td>
                   <td className="col-secondary">{triggerSummary(p)}</td>
-                  <td className="col-secondary">{st ? fmt(st.feeds.length) : "—"}</td>
+                  <td className="col-secondary">
+                    {st ? fmt(st.feeds.length) : "—"}
+                    {pendingCount > 0 && (
+                      <div>
+                        <State tone="blue">{fmt(pendingCount)} to review</State>
+                      </div>
+                    )}
+                    {skippedCount > 0 && (
+                      <div className="under">{fmt(skippedCount)} skipped</div>
+                    )}
+                  </td>
                   <td>{st?.last_check ? relativeTime(st.last_check, undefined, { inline: true }) : "—"}</td>
                 </tr>
               );
@@ -784,15 +820,19 @@ function ProviderCheckStatusNote({
 function ProviderOverviewTab({
   provider,
   status,
+  pendingReview,
   check,
   go,
   onOpenFiles,
+  onOpenReview,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
+  pendingReview: readonly PendingFeed[];
   check: ReturnType<typeof useProviderCheck>;
   go: Go;
   onOpenFiles: () => void;
+  onOpenReview: () => void;
 }>) {
   const checksQuery = useProviderChecks(provider.id);
   const feedsQuery = useEntities("feeds");
@@ -803,6 +843,7 @@ function ProviderOverviewTab({
   const skipped = status?.skipped;
   const skippedCount = skippedTotal(skipped);
   const hitLimitCount = skippedLimitTotal(skipped);
+  const reopenedCount = pendingReview.filter((p) => p.reopened).length;
 
   return (
     <>
@@ -842,6 +883,23 @@ function ProviderOverviewTab({
         </Note>
       )}
 
+      {pendingReview.length > 0 && (
+        <Note
+          title={`${fmt(pendingReview.length)} discovered ${pendingReview.length === 1 ? "feed awaits" : "feeds await"} review`}
+          action={
+            <button type="button" className="text-link" onClick={onOpenReview}>
+              Review in Files
+            </button>
+          }
+        >
+          <p>
+            Enabled feeds outside any bundle wait for review
+            {reopenedCount > 0 ? ` (${fmt(reopenedCount)} reopened)` : ""}. Keep them, assign bundles, disable, or
+            delete them in Files.
+          </p>
+        </Note>
+      )}
+
       {skipped && skippedCount > 0 && (
         <Note
           severity={hitLimitCount > 0 ? "warning" : undefined}
@@ -868,6 +926,7 @@ function ProviderOverviewTab({
             { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
             { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
             { label: "Feeds", value: fmt(ownedFeeds.length) },
+            ...(pendingReview.length > 0 ? [{ label: "Pending review", value: fmt(pendingReview.length) }] : []),
             ...(skippedCount > 0 ? [{ label: "Skipped files", value: fmt(skippedCount) }] : []),
             { label: "24h failures", value: fmt(status?.failures_24h ?? 0) },
           ]}
@@ -1033,6 +1092,7 @@ function ProviderFilesBatchPanel({
   onTargetBundleChange,
   error,
   busy,
+  writesBlocked = false,
   onClear,
   onApply,
 }: Readonly<{
@@ -1050,6 +1110,7 @@ function ProviderFilesBatchPanel({
   onTargetBundleChange: (id: string) => void;
   error: string;
   busy: boolean;
+  writesBlocked?: boolean;
   onClear: () => void;
   onApply: () => void;
 }>) {
@@ -1180,7 +1241,7 @@ function ProviderFilesBatchPanel({
       <button
         type="button"
         className={effectiveAction === "remove" ? "action secondary danger" : "action primary"}
-        disabled={busy || unresolved || removeNeedsConfirm}
+        disabled={writesBlocked || busy || unresolved || removeNeedsConfirm}
         onClick={onApply}
       >
         {busy
@@ -1302,37 +1363,114 @@ function ProviderSkippedFilesSection({
   );
 }
 
+type ProviderFileStatusFilter = "all" | "feed" | "available" | "excluded" | "pending_review" | "skipped";
+
+interface ProviderFilesState {
+  search: string;
+  statusFilter: ProviderFileStatusFilter;
+  cursorStack: string[];
+  // Retain full ProviderFile records across pages and tab switches so selections validate and
+  // submit cleanly.
+  selectedMap: Map<string, ProviderFile>;
+  batchOpen: boolean;
+  action: FileBatchAction;
+  removeConfirmed: boolean;
+  manualFormats: Map<string, FeedFormat>;
+  targetBundle: string;
+  batchError: string;
+  probeNotice: string;
+  patternDraft: string | null;
+  review: DiscoveryReviewState;
+}
+
+function initialProviderFilesState(): ProviderFilesState {
+  return {
+    search: "",
+    statusFilter: "all",
+    cursorStack: [],
+    selectedMap: new Map(),
+    batchOpen: false,
+    action: "add",
+    removeConfirmed: false,
+    manualFormats: new Map(),
+    targetBundle: "",
+    batchError: "",
+    probeNotice: "",
+    patternDraft: null,
+    review: initialDiscoveryReviewState(),
+  };
+}
+
+function matchesFileStatusFilter(
+  file: ProviderFile,
+  filter: ProviderFileStatusFilter,
+  pendingByFeedId: ReadonlyMap<string, PendingFeed>,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "feed") return Boolean(file.feed);
+  if (filter === "available") return !file.feed && !file.excluded && !file.no_feed;
+  if (filter === "excluded") return Boolean(file.excluded);
+  if (filter === "pending_review") return Boolean(file.feed && pendingByFeedId.has(file.feed));
+  return Boolean(file.no_feed);
+}
+
 function ProviderFilesTab({
   provider,
   status,
+  discoveries,
+  discoveriesPending,
+  discoveriesError,
+  onRetryDiscoveries,
   feeds,
   bundles,
   listsFiles,
   formatOptions,
+  filesState,
+  onFilesStateChange,
+  settingsDirty,
+  onOpenSettings,
   go,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
+  discoveries: Discoveries | undefined;
+  discoveriesPending: boolean;
+  discoveriesError: unknown;
+  onRetryDiscoveries: () => void;
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
   listsFiles: boolean;
   formatOptions: readonly { value: string; label: string }[];
+  filesState: ProviderFilesState;
+  onFilesStateChange: Dispatch<SetStateAction<ProviderFilesState>>;
+  settingsDirty: boolean;
+  onOpenSettings: () => void;
   go: Go;
 }>) {
   const { notify } = useLiveSession();
-  const [search, setSearch] = useState("");
-  const [cursorStack, setCursorStack] = useState<string[]>([]);
-  // Retain full ProviderFile records across pages so cross-page selections validate and submit
-  // every selected file cleanly.
-  const [selectedMap, setSelectedMap] = useState<Map<string, ProviderFile>>(() => new Map());
-  const [batchOpen, setBatchOpen] = useState(false);
-  const [action, setAction] = useState<FileBatchAction>("add");
-  const [removeConfirmed, setRemoveConfirmed] = useState(false);
-  const [manualFormats, setManualFormats] = useState<Map<string, FeedFormat>>(() => new Map());
-  const [targetBundle, setTargetBundle] = useState("");
-  const [batchError, setBatchError] = useState("");
-  const [probeNotice, setProbeNotice] = useState("");
   const [removingExclusion, setRemovingExclusion] = useState<string | null>(null);
+
+  const {
+    search,
+    statusFilter,
+    cursorStack,
+    selectedMap,
+    batchOpen,
+    action,
+    removeConfirmed,
+    manualFormats,
+    targetBundle,
+    batchError,
+    probeNotice,
+    patternDraft,
+    review,
+  } = filesState;
+
+  const pendingReview = useMemo(() => discoveries?.pending ?? [], [discoveries?.pending]);
+  const pendingByFeedId = useMemo(
+    () => new Map(pendingReview.map((item) => [item.feed, item])),
+    [pendingReview],
+  );
 
   const globEntries = useMemo(
     () => (provider.files ?? []).filter((f) => hasUnescapedStar(f.match)),
@@ -1343,7 +1481,6 @@ function ProviderFilesTab({
   const currentGlob = singleGlob?.match ?? "";
   const singleGlobTemplate = singleGlob ? describeFileTemplate(singleGlob) : null;
   const effectiveExclusions = provider.exclude ?? [];
-  const [patternDraft, setPatternDraft] = useState<string | null>(null);
   const effectivePattern = patternDraft ?? currentGlob;
 
   const probeFiles = useProbeProviderFiles();
@@ -1358,6 +1495,10 @@ function ProviderFilesTab({
   });
 
   const items = useMemo(() => listingQuery.data?.items ?? [], [listingQuery.data?.items]);
+  const visibleItems = useMemo(
+    () => items.filter((f) => matchesFileStatusFilter(f, statusFilter, pendingByFeedId)),
+    [items, statusFilter, pendingByFeedId],
+  );
   const liveByPath = useMemo(() => new Map(items.map((f) => [f.file, f])), [items]);
   const chosen = useMemo(
     () => Array.from(selectedMap.values(), (saved) => liveByPath.get(saved.file) ?? saved),
@@ -1375,19 +1516,27 @@ function ProviderFilesTab({
         : chosen.length
       : items.filter((i) => !i.detect_outcome || i.detect_outcome === "error").length;
 
+  function patchFiles(partial: Partial<ProviderFilesState>) {
+    onFilesStateChange((prev) => ({ ...prev, ...partial }));
+  }
+
   function toggleFile(file: ProviderFile) {
-    setBatchError("");
-    setProbeNotice("");
-    setRemoveConfirmed(false);
-    setSelectedMap((prev) => {
-      const next = new Map(prev);
+    onFilesStateChange((prev) => {
+      const next = new Map(prev.selectedMap);
       if (next.has(file.file)) next.delete(file.file);
       else next.set(file.file, file);
-      return next;
+      return {
+        ...prev,
+        selectedMap: next,
+        batchError: "",
+        probeNotice: "",
+        removeConfirmed: false,
+      };
     });
   }
 
   async function handleProbeSelected() {
+    if (settingsDirty) return;
     const probingUnprobed = chosen.length === 0 || unprobedChosen.length > 0;
     const rawTargets =
       chosen.length > 0
@@ -1396,52 +1545,57 @@ function ProviderFilesTab({
     const targets = rawTargets.slice(0, MAX_PROBE_BATCH);
     const remaining = rawTargets.length - targets.length;
     if (targets.length === 0) return;
-    setBatchError("");
-    setProbeNotice("");
+    patchFiles({ batchError: "", probeNotice: "" });
     try {
       const probes = await probeFiles.mutateAsync({ id: provider.id, files: targets });
       const byFile = new Map(probes.map((p) => [p.file, p]));
-      setSelectedMap((prev) => {
-        let changed = false;
-        const next = new Map(prev);
-        for (const [path, file] of prev) {
-          const p = byFile.get(path);
-          if (!p) continue;
-          changed = true;
-          next.set(path, {
-            ...file,
-            detect_outcome: p.outcome,
-            detected_format: p.detected_format ?? null,
-            detect_candidates: p.candidates,
-          });
-        }
-        return changed ? next : prev;
-      });
-      if (remaining > 0) {
-        setProbeNotice(
-          probingUnprobed
+      const nextNotice =
+        remaining > 0
+          ? probingUnprobed
             ? `Probed ${fmt(targets.length)} of ${fmt(rawTargets.length)} files (maximum ${MAX_PROBE_BATCH} per request). ${fmt(remaining)} remaining — click Probe formats again to continue.`
-            : `Probed the first ${fmt(targets.length)} of ${fmt(rawTargets.length)} selected files (maximum ${MAX_PROBE_BATCH} per request). Select up to ${MAX_PROBE_BATCH} files at a time to re-probe the rest.`,
-        );
-      }
+            : `Probed the first ${fmt(targets.length)} of ${fmt(rawTargets.length)} selected files (maximum ${MAX_PROBE_BATCH} per request). Select up to ${MAX_PROBE_BATCH} files at a time to re-probe the rest.`
+          : "";
       const failed = probes.filter((p) => p.outcome === "error");
+      let nextError = "";
       if (failed.length > 0) {
         const preview = failed
           .slice(0, 5)
           .map((p) => `${p.file}: ${p.error ?? "probe error"}`)
           .join("; ");
         const extra = failed.length > 5 ? ` (+${fmt(failed.length - 5)} more)` : "";
-        setBatchError(`${fmt(failed.length)} of ${fmt(probes.length)} files failed probing — ${preview}${extra}.`);
+        nextError = `${fmt(failed.length)} of ${fmt(probes.length)} files failed probing — ${preview}${extra}.`;
       } else {
         notify(`Probed ${fmt(probes.length)} ${probes.length === 1 ? "file" : "files"}`);
       }
+      onFilesStateChange((prev) => {
+        let changed = false;
+        const nextMap = new Map(prev.selectedMap);
+        for (const [path, file] of prev.selectedMap) {
+          const p = byFile.get(path);
+          if (!p) continue;
+          changed = true;
+          nextMap.set(path, {
+            ...file,
+            detect_outcome: p.outcome,
+            detected_format: p.detected_format ?? null,
+            detect_candidates: p.candidates,
+          });
+        }
+        return {
+          ...prev,
+          selectedMap: changed ? nextMap : prev.selectedMap,
+          probeNotice: nextNotice,
+          batchError: nextError,
+        };
+      });
     } catch (e) {
-      setBatchError(mapWriteError(e).message);
+      patchFiles({ batchError: mapWriteError(e).message });
     }
   }
 
   async function handleRemoveExclusion(pattern: string) {
-    setBatchError("");
+    if (settingsDirty) return;
+    patchFiles({ batchError: "" });
     setRemovingExclusion(pattern);
     try {
       await applyFiles.mutateAsync({
@@ -1450,20 +1604,23 @@ function ProviderFilesTab({
       });
       notify(`Removed exclusion ${pattern}`);
     } catch (e) {
-      setBatchError(mapWriteError(e).message);
+      patchFiles({ batchError: mapWriteError(e).message });
     } finally {
       setRemovingExclusion(null);
     }
   }
 
   async function handleSavePattern() {
-    setBatchError("");
+    if (settingsDirty) {
+      throw new Error("Save or cancel your unsaved Settings changes before updating files.");
+    }
+    patchFiles({ batchError: "" });
     try {
       await applyFiles.mutateAsync({
         id: provider.id,
         body: { inclusion_pattern: effectivePattern.trim() },
       });
-      setPatternDraft(null);
+      patchFiles({ patternDraft: null });
       notify("Inclusion pattern updated (prospective only)");
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
@@ -1471,29 +1628,68 @@ function ProviderFilesTab({
   }
 
   async function handleApplyBatch() {
-    if (chosen.length === 0) return;
-    setBatchError("");
+    if (settingsDirty || chosen.length === 0) return;
+    patchFiles({ batchError: "" });
     const body = buildApplyFilesBody(chosen, action, manualFormats, targetBundle, bundles, feeds);
     try {
       await applyFiles.mutateAsync({ id: provider.id, body });
       notify(`Updated ${fmt(chosen.length)} ${chosen.length === 1 ? "file" : "files"}`);
-      setSelectedMap(new Map());
-      setBatchOpen(false);
-      setRemoveConfirmed(false);
-      setTargetBundle("");
-      setManualFormats(new Map());
-      setProbeNotice("");
+      patchFiles({
+        selectedMap: new Map(),
+        batchOpen: false,
+        removeConfirmed: false,
+        targetBundle: "",
+        manualFormats: new Map(),
+        probeNotice: "",
+      });
     } catch (e) {
-      setBatchError(mapWriteError(e).message);
+      patchFiles({ batchError: mapWriteError(e).message });
     }
   }
 
-  const hasSkipped = skippedTotal(status?.skipped) > 0;
+  const skippedInfo = status?.skipped ?? discoveries?.skipped;
+  const skippedCount = skippedTotal(skippedInfo);
+  const hasSkipped = skippedCount > 0;
+  const showReviewSection =
+    pendingReview.length > 0 || statusFilter === "pending_review" || Boolean(discoveriesError);
 
   return (
     <div className="feed-records provider-files">
-      {hasSkipped && status?.skipped && (
-        <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={status.skipped} />
+      {settingsDirty && (
+        <Note
+          severity="warning"
+          title="Unsaved provider settings"
+          action={
+            <button type="button" className="text-link" onClick={onOpenSettings}>
+              Go to Settings
+            </button>
+          }
+        >
+          <p>
+            Save or cancel your pending changes in Settings before applying file changes or reviewing discoveries, so
+            writes do not target the wrong source.
+          </p>
+        </Note>
+      )}
+      {showReviewSection && (
+        <ProviderDiscoveryReviewSection
+          providerId={provider.id}
+          pending={pendingReview}
+          loading={discoveriesPending}
+          error={discoveriesError}
+          onRetry={onRetryDiscoveries}
+          feeds={feeds}
+          bundles={bundles}
+          go={go}
+          writesBlocked={settingsDirty}
+          state={review}
+          onStateChange={(updater) =>
+            onFilesStateChange((prev) => ({ ...prev, review: updater(prev.review) }))
+          }
+        />
+      )}
+      {hasSkipped && skippedInfo && (
+        <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={skippedInfo} />
       )}
       {(listsFiles || globEntries.length > 0) && (
         <Section title="Prospective inclusion pattern">
@@ -1542,7 +1738,8 @@ function ProviderFilesTab({
               )}
               <InlineEdit
                 dirty={patternDraft !== null && patternDraft.trim() !== currentGlob}
-                cancel={() => setPatternDraft(null)}
+                submitDisabled={settingsDirty}
+                cancel={() => patchFiles({ patternDraft: null })}
                 apply={handleSavePattern}
               >
                 <label className="field">
@@ -1551,7 +1748,7 @@ function ProviderFilesTab({
                     aria-label="Inclusion pattern"
                     value={effectivePattern}
                     placeholder="e.g. domains/*.txt (empty for manual selection only)"
-                    onChange={(e) => setPatternDraft(e.target.value)}
+                    onChange={(e) => patchFiles({ patternDraft: e.target.value })}
                   />
                 </label>
               </InlineEdit>
@@ -1578,7 +1775,7 @@ function ProviderFilesTab({
                         type="button"
                         className="text-link"
                         aria-label={`Remove exclusion ${pattern}`}
-                        disabled={applyFiles.isPending}
+                        disabled={settingsDirty || applyFiles.isPending}
                         onClick={() => void handleRemoveExclusion(pattern)}
                       >
                         {removingExclusion === pattern ? "Removing…" : "Remove"}
@@ -1596,15 +1793,33 @@ function ProviderFilesTab({
         <ListSearch
           label="Search files"
           value={search}
-          onChange={(e) => {
-            setSearch(e.target.value);
-            setCursorStack([]);
-          }}
+          onChange={(e) => patchFiles({ search: e.target.value, cursorStack: [] })}
+        />
+        <Choice
+          small
+          label="Filter file status"
+          value={statusFilter}
+          onChange={(v) => patchFiles({ statusFilter: v as ProviderFileStatusFilter })}
+          options={[
+            { value: "all", label: "All" },
+            { value: "feed", label: "Feeds" },
+            { value: "available", label: "Available" },
+            { value: "excluded", label: "Excluded" },
+            {
+              value: "pending_review",
+              label:
+                pendingReview.length > 0 ? `Pending review (${fmt(pendingReview.length)})` : "Pending review",
+            },
+            {
+              value: "skipped",
+              label: skippedCount > 0 ? `Skipped (${fmt(skippedCount)})` : "Skipped",
+            },
+          ]}
         />
         <button
           type="button"
           className="action secondary"
-          disabled={probeFiles.isPending || (items.length === 0 && chosen.length === 0)}
+          disabled={settingsDirty || probeFiles.isPending || (items.length === 0 && chosen.length === 0)}
           onClick={() => void handleProbeSelected()}
         >
           <ScanSearch size={15} />{" "}
@@ -1619,7 +1834,7 @@ function ProviderFilesTab({
             type="button"
             className="text-link"
             aria-expanded={batchOpen}
-            onClick={() => setBatchOpen((prev) => !prev)}
+            onClick={() => patchFiles({ batchOpen: !batchOpen })}
           >
             {fmt(chosen.length)} selected <ChevronDown size={14} />
           </button>
@@ -1631,31 +1846,31 @@ function ProviderFilesTab({
             bundles={bundles}
             formatOptions={formatOptions}
             action={action}
-            onActionChange={(next) => {
-              setAction(next);
-              setRemoveConfirmed(false);
-              setBatchError("");
-            }}
+            onActionChange={(next) => patchFiles({ action: next, removeConfirmed: false, batchError: "" })}
             removeConfirmed={removeConfirmed}
-            onRemoveConfirmedChange={setRemoveConfirmed}
+            onRemoveConfirmedChange={(next) => patchFiles({ removeConfirmed: next })}
             manualFormats={manualFormats}
             onManualFormatChange={(file, val) => {
-              const next = new Map(manualFormats);
-              next.set(file, val);
-              setManualFormats(next);
-              setBatchError("");
+              onFilesStateChange((prev) => {
+                const next = new Map(prev.manualFormats);
+                next.set(file, val);
+                return { ...prev, manualFormats: next, batchError: "" };
+              });
             }}
             targetBundle={targetBundle}
-            onTargetBundleChange={setTargetBundle}
+            onTargetBundleChange={(next) => patchFiles({ targetBundle: next })}
             error={batchError}
             busy={applyFiles.isPending}
-            onClear={() => {
-              setSelectedMap(new Map());
-              setBatchOpen(false);
-              setRemoveConfirmed(false);
-              setBatchError("");
-              setProbeNotice("");
-            }}
+            writesBlocked={settingsDirty}
+            onClear={() =>
+              patchFiles({
+                selectedMap: new Map(),
+                batchOpen: false,
+                removeConfirmed: false,
+                batchError: "",
+                probeNotice: "",
+              })
+            }
             onApply={() => void handleApplyBatch()}
           />
         )}
@@ -1684,10 +1899,11 @@ function ProviderFilesTab({
             </tr>
           </thead>
           <tbody>
-            {items.map((f) => {
+            {visibleItems.map((f) => {
               const st = fileStateLabel(f);
               const checked = selectedMap.has(f.file);
               const excludedBy = f.excluded_by ?? [];
+              const pendingItem = f.feed ? pendingByFeedId.get(f.feed) : undefined;
               return (
                 <tr key={f.file} aria-selected={checked || undefined}>
                   <td>
@@ -1711,6 +1927,14 @@ function ProviderFilesTab({
                   <td>{fileFormatBadge(f)}</td>
                   <td>
                     <State tone={st.tone}>{st.label}</State>
+                    {pendingItem && (
+                      <>
+                        {" "}
+                        <State tone={pendingItem.reopened ? "amber" : "blue"}>
+                          {pendingItem.reopened ? "Reopened" : "Pending review"}
+                        </State>
+                      </>
+                    )}
                     {f.excluded && excludedBy.length > 0 && (
                       <div className="under">
                         {f.feed ? "Excluded from future selection by" : "Excluded by"}{" "}
@@ -1727,6 +1951,9 @@ function ProviderFilesTab({
         {!listingQuery.isPending && items.length === 0 && (
           <p className="log-empty">No files discovered yet. Run Check now to fetch the listing.</p>
         )}
+        {!listingQuery.isPending && items.length > 0 && visibleItems.length === 0 && (
+          <p className="log-empty">No files on this page match the selected status filter.</p>
+        )}
       </div>
 
       {(cursorStack.length > 0 || listingQuery.data?.next_cursor) && (
@@ -1736,7 +1963,9 @@ function ProviderFilesTab({
             className="icon"
             aria-label="Previous files page"
             disabled={cursorStack.length === 0}
-            onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
+            onClick={() =>
+              onFilesStateChange((prev) => ({ ...prev, cursorStack: prev.cursorStack.slice(0, -1) }))
+            }
           >
             <ArrowLeft size={15} />
           </button>
@@ -1747,7 +1976,12 @@ function ProviderFilesTab({
             disabled={!listingQuery.data?.next_cursor}
             onClick={() => {
               const nextCursor = listingQuery.data?.next_cursor;
-              if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
+              if (nextCursor) {
+                onFilesStateChange((prev) => ({
+                  ...prev,
+                  cursorStack: [...prev.cursorStack, nextCursor],
+                }));
+              }
             }}
           >
             <ArrowRight size={15} />
@@ -1763,6 +1997,27 @@ interface ProviderSettingsDraft {
   name?: string;
   enabled?: boolean;
   trigger?: TriggerDraft;
+}
+
+interface ProviderSettingsState {
+  editSnapshot: {
+    base: IntentBaseline<FeedProviderDef>;
+    effective: FeedProviderDef;
+  } | null;
+  draft: ProviderSettingsDraft;
+  saveError: string;
+  serverErrors: Record<string, string>;
+  conflict: IntentConflict<FeedProviderDef> | null;
+}
+
+function initialProviderSettingsState(): ProviderSettingsState {
+  return {
+    editSnapshot: null,
+    draft: {},
+    saveError: "",
+    serverErrors: {},
+    conflict: null,
+  };
 }
 
 function asProviderDef(value: unknown, fallback: FeedProviderDef): FeedProviderDef {
@@ -1788,10 +2043,14 @@ function isProviderDraftDirty(
 function ProviderSettingsForm({
   provider,
   resolved,
+  settingsState,
+  onSettingsStateChange,
   onReload,
 }: {
   provider: FeedProviderDef & { id: string };
   resolved: ResolvedView;
+  settingsState: ProviderSettingsState;
+  onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onReload: () => Promise<unknown>;
 }) {
   const qc = useQueryClient();
@@ -1805,14 +2064,7 @@ function ProviderSettingsForm({
   );
   const liveStored = useMemo(() => asProviderDef(resolved.stored, provider), [provider, resolved.stored]);
 
-  const [editSnapshot, setEditSnapshot] = useState<{
-    base: IntentBaseline<FeedProviderDef>;
-    effective: FeedProviderDef;
-  } | null>(null);
-  const [draft, setDraft] = useState<ProviderSettingsDraft>({});
-  const [saveError, setSaveError] = useState("");
-  const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
-  const [conflict, setConflict] = useState<IntentConflict<FeedProviderDef> | null>(null);
+  const { editSnapshot, draft, saveError, serverErrors, conflict } = settingsState;
 
   const activeProvider = editSnapshot?.effective ?? liveEffective;
   const activeStored = editSnapshot?.base.stored ?? liveStored;
@@ -1833,31 +2085,34 @@ function ProviderSettingsForm({
     [serverErrors, clientTriggerErrors],
   );
 
+  function patchSettings(partial: Partial<ProviderSettingsState>) {
+    onSettingsStateChange((prev) => ({ ...prev, ...partial }));
+  }
+
   function updateDraft(updater: (prev: ProviderSettingsDraft) => ProviderSettingsDraft) {
-    setSaveError("");
-    setServerErrors({});
-    const next = updater(draft);
-    if (!isProviderDraftDirty(activeProvider, next, triggerInherited)) {
-      setDraft({});
-      setEditSnapshot(null);
-      setConflict(null);
-      return;
-    }
-    if (!editSnapshot) {
-      setEditSnapshot({
-        base: { stored: liveStored, revision: resolved.revision ?? null },
-        effective: liveEffective,
-      });
-    }
-    setDraft(next);
+    onSettingsStateChange((prev) => {
+      const next = updater(prev.draft);
+      const baseEffective = prev.editSnapshot?.effective ?? liveEffective;
+      const baseStored = prev.editSnapshot?.base.stored ?? liveStored;
+      const inherited = Boolean(baseEffective.preset && baseStored.trigger === undefined);
+      if (!isProviderDraftDirty(baseEffective, next, inherited)) {
+        return initialProviderSettingsState();
+      }
+      return {
+        ...prev,
+        editSnapshot: prev.editSnapshot ?? {
+          base: { stored: liveStored, revision: resolved.revision ?? null },
+          effective: liveEffective,
+        },
+        draft: next,
+        saveError: "",
+        serverErrors: {},
+      };
+    });
   }
 
   function resetForm() {
-    setDraft({});
-    setEditSnapshot(null);
-    setConflict(null);
-    setSaveError("");
-    setServerErrors({});
+    onSettingsStateChange(initialProviderSettingsState());
   }
 
   function handleReload() {
@@ -1867,13 +2122,14 @@ function ProviderSettingsForm({
   }
 
   async function handleSave(reviewed: IntentConflict<FeedProviderDef> | null) {
-    setSaveError("");
-    setServerErrors({});
+    patchSettings({ saveError: "", serverErrors: {} });
     if (triggerDirty) {
       const errs = validateTriggerDraft(activeProvider.trigger, draft.trigger);
       if (Object.keys(errs).length > 0) {
-        setServerErrors(errs);
-        setSaveError(Object.values(errs)[0] ?? "Fix the highlighted schedule settings.");
+        patchSettings({
+          serverErrors: errs,
+          saveError: Object.values(errs)[0] ?? "Fix the highlighted schedule settings.",
+        });
         return;
       }
     }
@@ -1890,7 +2146,7 @@ function ProviderSettingsForm({
       }
     } catch (e) {
       const feedback = mapWriteError(e);
-      setSaveError(feedback.message);
+      patchSettings({ saveError: feedback.message });
       return;
     }
     try {
@@ -1903,31 +2159,37 @@ function ProviderSettingsForm({
       notify("Provider saved");
     } catch (e) {
       if (e instanceof IntentConflictError) {
-        setConflict((prev) => ({
-          current: e.current,
-          currentStored: e.currentStored as FeedProviderDef,
-          currentRevision: e.currentRevision,
-          fields: e.fields,
-          count: (prev?.count ?? 0) + 1,
+        onSettingsStateChange((prev) => ({
+          ...prev,
+          conflict: {
+            current: e.current,
+            currentStored: e.currentStored as FeedProviderDef,
+            currentRevision: e.currentRevision,
+            fields: e.fields,
+            count: (prev.conflict?.count ?? 0) + 1,
+          },
         }));
         return;
       }
       if (isIntentChangedError(e)) {
         const latest = await fetchProviderResolved(provider.id).catch(() => null);
-        setConflict((prev) => ({
-          current: latest ?? prev?.current ?? resolved,
-          currentStored: asProviderDef(latest?.stored, prev?.currentStored ?? base.stored),
-          currentRevision: latest?.revision ?? prev?.currentRevision ?? null,
-          fields: prev?.fields ?? [],
-          count: (prev?.count ?? 0) + 1,
+        onSettingsStateChange((prev) => ({
+          ...prev,
+          conflict: {
+            current: latest ?? prev.conflict?.current ?? resolved,
+            currentStored: asProviderDef(latest?.stored, prev.conflict?.currentStored ?? base.stored),
+            currentRevision: latest?.revision ?? prev.conflict?.currentRevision ?? null,
+            fields: prev.conflict?.fields ?? [],
+            count: (prev.conflict?.count ?? 0) + 1,
+          },
         }));
         return;
       }
       const feedback = mapWriteError(e);
-      if (Object.keys(feedback.fields).length > 0) {
-        setServerErrors(feedback.fields);
-      }
-      setSaveError(feedback.message);
+      patchSettings({
+        serverErrors: Object.keys(feedback.fields).length > 0 ? feedback.fields : {},
+        saveError: feedback.message,
+      });
     }
   }
 
@@ -1944,7 +2206,9 @@ function ProviderSettingsForm({
             message={formatConflictMessage("provider", conflict.fields, conflict.count)}
             busy={saveProvider.isPending}
             onReload={handleReload}
-            onOverwrite={() => void handleSave(conflict).catch((err: unknown) => setSaveError(errorMessage(err)))}
+            onOverwrite={() =>
+              void handleSave(conflict).catch((err: unknown) => patchSettings({ saveError: errorMessage(err) }))
+            }
           />
         )
       }
@@ -1971,7 +2235,19 @@ function ProviderSettingsForm({
   );
 }
 
-function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { id: string }; go: Go }) {
+function ProviderSettingsTab({
+  provider,
+  settingsState,
+  onSettingsStateChange,
+  onClearDrafts,
+  go,
+}: {
+  provider: FeedProviderDef & { id: string };
+  settingsState: ProviderSettingsState;
+  onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
+  onClearDrafts: () => void;
+  go: Go;
+}) {
   const { notify } = useLiveSession();
   const resolvedQuery = useProviderResolved(provider.id);
   const deleteProvider = useDeleteEntity("feed-providers");
@@ -1979,6 +2255,7 @@ function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { i
   async function handleDelete() {
     try {
       await deleteProvider.mutateAsync(provider.id);
+      onClearDrafts();
       notify(`Deleted provider ${provider.name || provider.id}`);
       go("providers");
     } catch (e) {
@@ -2006,6 +2283,8 @@ function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { i
         <ProviderSettingsForm
           provider={provider}
           resolved={resolvedQuery.data}
+          settingsState={settingsState}
+          onSettingsStateChange={onSettingsStateChange}
           onReload={() => resolvedQuery.refetch()}
         />
       )}
@@ -2047,17 +2326,31 @@ export function LiveProviderInspector({
   const bundlesQuery = useEntities("bundles");
   const modulesQuery = useDownloadModules();
 
+  const [filesState, setFilesState] = useState<ProviderFilesState>(initialProviderFilesState);
+  const [settingsState, setSettingsState] = useState<ProviderSettingsState>(initialProviderSettingsState);
+
   const provider = providersQuery.data?.find(
     (p): p is FeedProviderDef & { id: string } => p.id === providerId,
   );
   const check = useProviderCheck(providerId, provider?.enabled);
   const statusQuery = check.statusQuery;
+  const discoveriesQuery = useProviderDiscoveries(providerId, Boolean(provider));
   const mod = modulesQuery.data?.find((m) => m.id === provider?.module);
   const listsFiles = statusQuery.data?.lists_files ?? false;
   const allowedFormats = useMemo(
     () => moduleFormats(mod).map((value) => ({ value, label: feedFormatLabel(value) })),
     [mod],
   );
+  const settingsDirty = settingsState.editSnapshot !== null;
+  const savedGlobs = (provider?.files ?? []).filter((f) => hasUnescapedStar(f.match));
+  const savedSingleGlob = savedGlobs.length === 1 ? (savedGlobs[0]?.match ?? "") : "";
+  const patternDirty =
+    filesState.patternDraft !== null && filesState.patternDraft.trim() !== savedSingleGlob;
+  const filesDirty =
+    patternDirty ||
+    filesState.selectedMap.size > 0 ||
+    filesState.review.selected.size > 0;
+  const pendingReview = discoveriesQuery.data?.pending ?? [];
 
   function renderContent() {
     if (providersQuery.isPending) return <div className="tab-body"><p>Loading provider…</p></div>;
@@ -2087,9 +2380,14 @@ export function LiveProviderInspector({
           <ProviderOverviewTab
             provider={provider}
             status={statusQuery.data}
+            pendingReview={pendingReview}
             check={check}
             go={go}
             onOpenFiles={() => setTab("Files")}
+            onOpenReview={() => {
+              setFilesState((prev) => ({ ...prev, statusFilter: "pending_review" }));
+              setTab("Files");
+            }}
           />
         ),
       },
@@ -2100,15 +2398,38 @@ export function LiveProviderInspector({
             key={provider.id}
             provider={provider}
             status={statusQuery.data}
+            discoveries={discoveriesQuery.data}
+            discoveriesPending={discoveriesQuery.isPending}
+            discoveriesError={discoveriesQuery.error}
+            onRetryDiscoveries={() => void discoveriesQuery.refetch()}
             feeds={feedsQuery.data ?? []}
             bundles={bundlesQuery.data ?? []}
             listsFiles={listsFiles}
             formatOptions={allowedFormats}
+            filesState={filesState}
+            onFilesStateChange={setFilesState}
+            settingsDirty={settingsDirty}
+            onOpenSettings={() => setTab("Settings")}
             go={go}
           />
         ),
       },
-      { label: "Settings", content: <ProviderSettingsTab key={provider.id} provider={provider} go={go} /> },
+      {
+        label: "Settings",
+        content: (
+          <ProviderSettingsTab
+            key={provider.id}
+            provider={provider}
+            settingsState={settingsState}
+            onSettingsStateChange={setSettingsState}
+            onClearDrafts={() => {
+              setSettingsState(initialProviderSettingsState());
+              setFilesState(initialProviderFilesState());
+            }}
+            go={go}
+          />
+        ),
+      },
     ];
     return <Panels items={items} tab={tab} setTab={setTab} />;
   }
@@ -2121,7 +2442,9 @@ export function LiveProviderInspector({
           <X />
         </button>
       </div>
-      <div className="panel-body">{renderContent()}</div>
+      <div className="panel-body" data-unsaved={settingsDirty || filesDirty || undefined}>
+        {renderContent()}
+      </div>
     </>
   );
 }

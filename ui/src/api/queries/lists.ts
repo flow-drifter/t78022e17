@@ -7,6 +7,7 @@ import type {
   ApplyFilesRequest,
   BundleDetail,
   BundleSafetyFindings,
+  Discoveries,
   FeedDailySummary,
   FeedStatus,
   FileFormatProbe,
@@ -15,6 +16,8 @@ import type {
   ProviderStatus,
   QueryParams,
   ResolvedView,
+  ReviewBody,
+  Reviewed,
   RunDetail,
   SaveResult,
   SkippedPage,
@@ -206,6 +209,15 @@ export function useProviderSkipped(
   });
 }
 
+export function useProviderDiscoveries(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.provider(id ?? "", "discoveries"),
+    queryFn: ({ signal }): Promise<Discoveries> =>
+      unwrap(client.GET("/api/ui/v1/feed-providers/{id}/discoveries", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id) && enabled,
+  });
+}
+
 export function useReviewQueue() {
   return useQuery({
     queryKey: qk.review,
@@ -369,9 +381,38 @@ export function useApplyProviderFiles() {
       entityWrite("feed-providers", id, () =>
         unwrap(client.POST("/api/ui/v1/feed-providers/{id}/files/apply", { params: { path: { id } }, body })),
       ),
-    onSettled: async () => {
+    onSettled: async (_data, _err, vars) => {
       invalidateConfig(qc, "feeds");
       invalidateConfig(qc, "bundles");
+      void qc.invalidateQueries({ queryKey: qk.provider(vars.id, "discoveries") });
+      void qc.invalidateQueries({ queryKey: qk.review });
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
+      await refreshConfig(qc, "feed-providers");
+    },
+  });
+}
+
+export function useReviewProviderDiscoveries() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: ReviewBody }): Promise<Reviewed> =>
+      entityWrite("feed-providers", id, () =>
+        unwrap(
+          client.POST("/api/ui/v1/feed-providers/{id}/discoveries/review", {
+            params: { path: { id } },
+            body,
+          }),
+        ),
+      ),
+    onSettled: async (_data, _err, vars) => {
+      invalidateConfig(qc, "feeds");
+      invalidateConfig(qc, "bundles");
+      void qc.invalidateQueries({ queryKey: qk.provider(vars.id, "discoveries") });
+      void qc.invalidateQueries({ queryKey: qk.provider(vars.id, "listing") });
+      void qc.invalidateQueries({ queryKey: qk.provider(vars.id, "skipped") });
+      void qc.invalidateQueries({ queryKey: qk.providerStatus });
+      void qc.invalidateQueries({ queryKey: qk.review });
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
       await refreshConfig(qc, "feed-providers");
     },
   });
