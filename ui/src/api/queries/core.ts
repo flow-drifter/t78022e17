@@ -159,8 +159,66 @@ export class StaleSettings extends Error {
   constructor(
     readonly refusal: ApiError,
     readonly current: SettingsView | null,
+    readonly refreshError?: unknown,
   ) {
     super("These settings changed since you started editing: reload them or keep your changes, then save again.");
+  }
+}
+
+type SettingsVersionListener = (prevVersion: string, nextVersion: string) => void;
+const settingsVersionListeners = new WeakMap<QueryClient, Set<SettingsVersionListener>>();
+
+function notifySettingsVersionAdvance(qc: QueryClient, prevVersion: string, nextVersion: string) {
+  if (prevVersion === nextVersion) return;
+  const set = settingsVersionListeners.get(qc);
+  if (!set) return;
+  for (const listener of set) listener(prevVersion, nextVersion);
+}
+
+/**
+ * Subscribe to conditional settings saves (`PUT /settings?base_version=...`) on the same
+ * QueryClient so sibling editors on the page can advance their pinned `editBaseVersion` without
+ * self-conflicting, while real external writes and unconditional overwrites still trigger `409`.
+ */
+export function useOnSettingsVersionAdvance(onAdvance: SettingsVersionListener) {
+  const qc = useQueryClient();
+  const latestRef = React.useRef(onAdvance);
+  React.useLayoutEffect(() => {
+    latestRef.current = onAdvance;
+  }, [onAdvance]);
+  React.useEffect(() => {
+    let set = settingsVersionListeners.get(qc);
+    if (!set) {
+      set = new Set();
+      settingsVersionListeners.set(qc, set);
+    }
+    const listener: SettingsVersionListener = (prev, next) => latestRef.current(prev, next);
+    set.add(listener);
+    return () => {
+      set.delete(listener);
+    };
+  }, [qc]);
+}
+
+/**
+ * Refetches fresh data for a conflict Reload action and only succeeds when fresh data actually
+ * arrived, so callers keep the draft and conflict visible when Reload itself fails.
+ */
+export async function reloadAfterConflict<T>(
+  refetch: () => Promise<{ isError: boolean; status: string; data: T | undefined; error: unknown }>,
+): Promise<{ ok: true; data: T } | { ok: false; error: unknown }> {
+  const res = await refetch();
+  if (!res.isError && res.status === "success" && res.data !== undefined) {
+    return { ok: true, data: res.data };
+  }
+  return { ok: false, error: res.error ?? new Error("Could not reload current data.") };
+}
+
+async function fetchSettingsAfterConflict(): Promise<{ current: SettingsView | null; refreshError?: unknown }> {
+  try {
+    return { current: await fetchSettings() };
+  } catch (refreshError) {
+    return { current: null, refreshError };
   }
 }
 
@@ -184,21 +242,33 @@ export function useSaveSettings() {
         try {
           return await request<SettingsView | undefined>("PUT", "/settings", { body: patch, query: baseVersion === undefined ? undefined : { base_version: baseVersion } });
         } catch (e) {
-          if (e instanceof ApiError && e.status === 409 && e.code === SETTINGS_CHANGED) throw new StaleSettings(e, await fetchSettings().catch(() => null));
+          if (e instanceof ApiError && e.status === 409 && e.code === SETTINGS_CHANGED) {
+            const { current, refreshError } = await fetchSettingsAfterConflict();
+            throw new StaleSettings(e, current, refreshError);
+          }
           throw e;
         }
       }),
     // Core answers with the settings as they are now: shown at once, and the next save is based
     // on their version without waiting for a read.
-    onSuccess: (view) => {
-      if (isSettingsView(view)) qc.setQueryData(qk.settings, view);
+    onSuccess: (view, variables) => {
+      if (isSettingsView(view)) {
+        qc.setQueryData(qk.settings, view);
+        if (variables.baseVersion !== undefined) {
+          notifySettingsVersionAdvance(qc, variables.baseVersion, view.version);
+        }
+      }
     },
     onError: (e) => {
       // What the settings are now, at once: the form says what changed under its draft.
       if (e instanceof StaleSettings && e.current) qc.setQueryData(qk.settings, e.current);
     },
-    onSettled: () => {
-      void qc.invalidateQueries({ queryKey: qk.settings });
+    onSettled: (_data, error) => {
+      // On a 409 settings_changed conflict we already attempted an immediate refresh (putting fresh
+      // data into the cache on success, or preserving the failed refresh state for explicit Reload).
+      if (!(error instanceof StaleSettings)) {
+        void qc.invalidateQueries({ queryKey: qk.settings });
+      }
       void qc.invalidateQueries({ queryKey: qk.issues });
       void qc.invalidateQueries({ queryKey: ["devices"] });
       // The sign-in limits are settings (`web.session_idle`, `web.session_lifetime`), and they
@@ -234,6 +304,7 @@ export class StaleRoot extends Error {
   constructor(
     readonly refusal: ApiError,
     readonly current: SettingsView | null,
+    readonly refreshError?: unknown,
   ) {
     super(refusal.message);
   }
@@ -291,10 +362,12 @@ export function useRotateLanca() {
           lost = new ApiError(200, "no_view", "Core's answer didn't carry the settings.");
         } catch (e) {
           if (e instanceof ApiError && e.status === 409 && e.code === LANCA_ROOT_CHANGED) {
-            throw new StaleRoot(e, await fetchSettings().catch(() => null));
+            const { current, refreshError } = await fetchSettingsAfterConflict();
+            throw new StaleRoot(e, current, refreshError);
           }
           if (e instanceof ApiError && e.status === 409 && e.code === SETTINGS_CHANGED) {
-            throw new StaleSettings(e, await fetchSettings().catch(() => null));
+            const { current, refreshError } = await fetchSettingsAfterConflict();
+            throw new StaleSettings(e, current, refreshError);
           }
           if (!answerLost(e)) throw e;
           lost = e as ApiError;

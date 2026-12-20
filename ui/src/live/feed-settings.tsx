@@ -17,6 +17,8 @@ import type {
 } from "@/api/types";
 import { CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { parseCoreDuration } from "@/lib/duration";
+export { parseCoreDuration };
 import {
   Action,
   Choice,
@@ -68,14 +70,6 @@ interface GateSpec {
 const MAX_CONFIRM_AFTER_SECONDS = 7 * 86_400;
 const MIN_EXPIRE_AFTER_SECONDS = 3_600;
 const MAX_EXPIRE_AFTER_SECONDS = 366 * 86_400;
-
-const DURATION_UNITS: Record<string, number> = {
-  s: 1,
-  m: 60,
-  h: 3_600,
-  d: 86_400,
-  w: 604_800,
-};
 
 const GATE_SPEC_BY_KEY: Record<GateKey, GateSpec> = {
   max_change_ratio: {
@@ -188,42 +182,6 @@ const MODE_SHORT_LABELS: Record<FeedModeKey, string> = {
   browser: RULE_TYPE.browser?.label ?? "Browser",
   suricata: "IDS",
 };
-
-function parseDurationTerm(digits: string, unit: string): number | null {
-  const mult = DURATION_UNITS[unit];
-  if (!digits || mult === undefined) return null;
-  const amount = Number(digits);
-  const part = amount * mult;
-  if (!Number.isSafeInteger(amount) || !Number.isSafeInteger(part)) return null;
-  return part;
-}
-
-/**
- * Parses a Core duration string (`DurationStr::parse` in `crates/picket-api/src/duration.rs`):
- * a non-negative integer of seconds, or concatenated `<integer><unit>` terms with lowercase
- * `s`, `m`, `h`, `d`, `w`. Returns whole seconds or `null` when invalid.
- */
-export function parseCoreDuration(raw: string): number | null {
-  const s = raw.trim();
-  if (!s) return null;
-  if (/^\d+$/.test(s)) {
-    const n = Number(s);
-    return Number.isSafeInteger(n) ? n : null;
-  }
-  let total = 0;
-  let digits = "";
-  for (const ch of s) {
-    if (ch >= "0" && ch <= "9") {
-      digits += ch;
-      continue;
-    }
-    const part = parseDurationTerm(digits, ch);
-    if (part === null || !Number.isSafeInteger(total + part)) return null;
-    total += part;
-    digits = "";
-  }
-  return digits ? null : total;
-}
 
 export function ratioToPercentString(ratio: number | null | undefined): string {
   if (ratio == null || !Number.isFinite(ratio)) return "";
