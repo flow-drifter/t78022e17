@@ -2115,6 +2115,9 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
+  // Keep file chooser interception enabled between cancel and retry.
+  const choosers = [];
+  page.on("filechooser", (chooser) => choosers.push(chooser));
   for (const nested of [false, true]) {
     await page.goto(liveURL + (nested ? "/upstreams" : "/stores"));
     await page.getByRole("button", { name: nested ? "New upstream" : "New trust store" }).click();
@@ -2125,7 +2128,7 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
       await page.getByRole("option", { name: /Create trust store/ }).click();
     }
     const pem = page.getByRole("textbox", { name: "Additional CA certificates (PEM)" });
-    await pem.focus();
+    await pem.click();
     await page.keyboard.press("Shift+Tab");
     const upload = page.getByLabel("Import PEM");
     assert.ok(await upload.evaluate((el) => el === document.activeElement), "Shift+Tab must reach Import PEM");
@@ -2144,6 +2147,8 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
       assert.equal(await parent.getByLabel("Name", { exact: true }).inputValue(), "Unsaved upstream");
     }
   }
+  assert.equal(choosers.length, 4);
+  assert.ok(choosers.every((chooser) => !chooser.isMultiple()));
   assert.deepEqual(live.requests.filter((req) => /^(POST|PUT) \/(upstreams|trust-stores)/.test(req)), []);
 });
 
