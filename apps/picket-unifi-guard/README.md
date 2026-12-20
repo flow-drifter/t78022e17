@@ -363,16 +363,16 @@ mode. The guard keeps no exception for it, since a
 gateway resolver forwarding to any upstream is the egress it exists to block; `dns-bypass on`
 warns when it finds the guard's hooks. Until the edge is back, give clients an outside resolver
 (the network's DHCP DNS server), or lift the guard. Stop its timer, check and watch service
-first, or `check --repair` puts it back within 10 minutes. Disable its units only once the guard is
-lifted, or a reboot puts it back at boot; disabling them while UniFi still holds the SNAT rules
-would drop Picket's exemption at the next boot. `unprovision-unifi` needs the UniFi controller and
-the API key, and `remove` refuses while the Layer 2 SNAT rules are still in the firewall, so with
-the controller down only clients set to an outside resolver by hand get answers.
+first, or `check --repair` puts it back within 10 minutes. `unprovision-unifi` needs the UniFi
+controller and the API key, and `remove` refuses while the Layer 2 SNAT rules are still in the
+firewall: with the controller down, only a guard without Layer 2 provisioned can be lifted. Disable
+its units once `remove` succeeds, or a reboot puts the guard back at boot; disabling them while
+UniFi still holds the SNAT rules would drop Picket's exemption at the next boot.
 
 ```sh
 systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
-/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi &&
-  /data/picket-unifi-guard/picket-unifi-guard remove &&
+/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi
+/data/picket-unifi-guard/picket-unifi-guard remove &&
   systemctl disable --now picket-unifi-guard.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service
 ```
 

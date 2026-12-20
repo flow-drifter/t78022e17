@@ -310,8 +310,8 @@ fn guard_warning(raw: &str, nat: &str) -> Option<String> {
          outside resolver (the network's DHCP DNS server in UniFi), or lift the guard: \
          systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service \
          picket-unifi-guard-watch.service, then /data/picket-unifi-guard/picket-unifi-guard \
-         unprovision-unifi, /data/picket-unifi-guard/picket-unifi-guard remove, and only if both \
-         succeed systemctl disable --now picket-unifi-guard.service picket-unifi-guard-check.timer \
+         unprovision-unifi, /data/picket-unifi-guard/picket-unifi-guard remove, and only if that \
+         succeeds systemctl disable --now picket-unifi-guard.service picket-unifi-guard-check.timer \
          picket-unifi-guard-watch.service (its README's Picket's local DNS recovery section says \
          how to restore it).",
         layers.join("; ")
@@ -541,7 +541,7 @@ mod tests {
         assert!(both.contains("unprovision-unifi"), "{both}");
         // Disabled once lifted, not only stopped: a reboot would put the guard back.
         assert!(
-            both.contains("only if both succeed systemctl disable --now picket-unifi-guard.service"),
+            both.contains("only if that succeeds systemctl disable --now picket-unifi-guard.service"),
             "{both}"
         );
         let l1 = guard_warning(raw, "*nat\nCOMMIT\n").expect("layer 1");
