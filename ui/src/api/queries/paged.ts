@@ -188,6 +188,9 @@ export function resetPagedLists(qc: QueryClient) {
 /** Whether a query is a `usePagedList`'s. */
 export const isPagedList = (q: { meta?: Record<string, unknown> }) => q.meta?.pagedList === true;
 
+/** Maximum pages `readRemainingPages` re-reads in one reconciliation pass; older pages reload via Load more. */
+const RECONCILE_PAGES_MAX = NEWEST_PAGES_MAX * 2;
+
 /** Reads remaining fresh pages after `newest` up to `targetPages` to reconcile middle evictions. */
 async function readRemainingPages<P extends ListPage>(
   newest: ListData<P>,
@@ -289,7 +292,12 @@ export function usePagedList<P extends ListPage>({
         if (!unchanged()) return false;
         const joined = withNewest(query.state.data, newest, rowKey, joinPage);
         const reconciled = needsFullReconcile?.(query.state.data, newest, joined)
-          ? await readRemainingPages(newest, query.state.data.pages.length, fetchPage, ctrl.signal)
+          ? await readRemainingPages(
+              newest,
+              Math.min(query.state.data.pages.length, RECONCILE_PAGES_MAX),
+              fetchPage,
+              ctrl.signal,
+            )
           : joined;
         if (!unchanged()) return false;
         qc.setQueryData(query.queryKey, keep ? pruned(reconciled, keep()) : reconciled);

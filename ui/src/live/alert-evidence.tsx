@@ -653,10 +653,11 @@ function AvailableCurrentFeedCheck({
       const { runs, truncated } = feedRunsOf(ev.data);
       const affectsScope =
         truncated ||
-        runs.some((run) => {
-          if (scope.feedIds.size === 0 && scope.bundleIds.size > 0 && catalog.bundlesError) return true;
-          return scope.feedIds.has(run.feed) && (run.status === "accepted" || run.status === "entries_expired");
-        });
+        runs.some(
+          (run) =>
+            (run.status === "accepted" || run.status === "entries_expired") &&
+            (scope.feedIds.has(run.feed) || (scope.feedIds.size === 0 && scope.bundleIds.size > 0 && Boolean(catalog.bundlesError))),
+        );
       if (affectsScope) {
         setLiveChangeSeq((n) => n + 1);
       }
