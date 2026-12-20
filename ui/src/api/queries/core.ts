@@ -74,8 +74,11 @@ export function useSaveAccountPreferences() {
     onSuccess: (view: AccountView) => {
       // A save that ends after an account switch must not stand in for the account signed in now.
       const held = qc.getQueryData<AccountView>(qk.account);
-      if (held?.user === view.user && held.provider === view.provider) qc.setQueryData(qk.account, view);
-      else void qc.invalidateQueries({ queryKey: qk.account, exact: true });
+      if (held?.user === view.user && held.provider === view.provider) {
+        // A refetch started before the save committed can still return the old preferences.
+        void qc.cancelQueries({ queryKey: qk.account, exact: true });
+        qc.setQueryData(qk.account, view);
+      } else void qc.invalidateQueries({ queryKey: qk.account, exact: true });
     },
   });
 }

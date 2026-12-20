@@ -595,6 +595,48 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     expect(themes.operator).toBeNull();
   });
 
+  it("keeps a saved preference when an older account read finishes late", async () => {
+    installMatchMedia(false);
+    const account = {
+      user: "admin",
+      provider: "local",
+      initial_password: false,
+      password_changed_at: "2026-11-24T01:00:00Z",
+      theme: null,
+      compact_rows: false,
+    };
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let reads = 0;
+    mockApi([
+      {
+        method: "GET",
+        path: "/account",
+        body: async () => {
+          reads++;
+          if (reads === 2) await held;
+          return account;
+        },
+      },
+      { method: "PUT", path: "/account/preferences", body: { ...account, compact_rows: true } },
+    ]);
+    const { qc, container } = renderLive("/");
+    await screen.findByRole("heading", { name: "Overview" });
+    await waitFor(() => expect(qc.getQueryData(qk.account)).toMatchObject({ compact_rows: false }));
+
+    const refetch = qc.refetchQueries({ queryKey: qk.account, exact: true });
+    await waitFor(() => expect(reads).toBe(2));
+    fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
+    fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "Compact rows" }));
+    await waitFor(() => expect(qc.getQueryData(qk.account)).toMatchObject({ compact_rows: true }));
+    await act(async () => {
+      release();
+      await refetch;
+    });
+    expect(qc.getQueryData(qk.account)).toMatchObject({ compact_rows: true });
+    expect(container.querySelector(".console.compact")).not.toBeNull();
+  });
+
   it("saves Compact rows per account, restores it on reload, keeps theme and sidebar, reverts a failed save, and never leaks across accounts", async () => {
     installMatchMedia(false);
     type User = "admin" | "operator";
