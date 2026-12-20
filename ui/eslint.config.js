@@ -39,7 +39,7 @@ const safetyBans = [
 ];
 
 export default tseslint.config(
-  { ignores: ["dist", "node_modules", "src/api/schema.d.ts", "coverage"] },
+  { ignores: ["dist", "dist-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
   {
     files: ["src/**/*.{ts,tsx}"],
     extends: [
@@ -84,6 +84,18 @@ export default tseslint.config(
     extends: [js.configs.recommended],
     languageOptions: { ecmaVersion: 2023, globals: { ...globals.node, ...globals.browser } },
     rules: { "no-restricted-syntax": ["error", ...htmlSinks] },
+  },
+  {
+    // Node automation scripts (ES modules). The HTML-sink bans are left out: they would flag
+    // Node stream and socket write() calls.
+    files: ["scripts/**/*.mjs"],
+    extends: [js.configs.recommended],
+    languageOptions: { ecmaVersion: 2023, globals: globals.nodeBuiltin },
+  },
+  {
+    // Browser globals for the callbacks these Playwright tests pass to page.evaluate.
+    files: ["scripts/layout.test.mjs", "scripts/live-core.test.mjs"],
+    languageOptions: { globals: { ...globals.nodeBuiltin, ...globals.browser } },
   },
   {
     files: ["console/**/*.{ts,tsx}"],
