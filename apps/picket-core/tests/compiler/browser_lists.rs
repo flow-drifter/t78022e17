@@ -2046,6 +2046,35 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
     assert_eq!(nitems[0]["feed_id"], "cov-f");
     assert!(nitems[0]["narrowing_exception"].is_string(), "{narrowed}");
 
+    // Search matches displayed reason labels (full and partial) with accurate filtered_total.
+    let (code, by_exact_label) = get(&c, "/bundles/cov-b/suricata-coverage?q=Exact%20only").await;
+    assert_eq!(code, 200, "{by_exact_label}");
+    assert_eq!(by_exact_label["totals"]["filtered_total"], 1, "{by_exact_label}");
+    assert_eq!(
+        by_exact_label["items"][0]["reason"], "descendant_exception",
+        "{by_exact_label}"
+    );
+    let (code, by_wildcard_label) = get(&c, "/bundles/cov-b/suricata-coverage?q=Wildcard%20pattern").await;
+    assert_eq!(code, 200, "{by_wildcard_label}");
+    assert_eq!(
+        by_wildcard_label["totals"]["filtered_total"], 1,
+        "{by_wildcard_label}"
+    );
+    assert_eq!(
+        by_wildcard_label["items"][0]["reason"], "wildcard_pattern",
+        "{by_wildcard_label}"
+    );
+    let (code, by_partial_label) = get(&c, "/bundles/cov-b/suricata-coverage?q=exact").await;
+    assert_eq!(code, 200, "{by_partial_label}");
+    assert_eq!(
+        by_partial_label["totals"]["filtered_total"], 1,
+        "{by_partial_label}"
+    );
+    assert_eq!(
+        by_partial_label["items"][0]["reason"], "descendant_exception",
+        "{by_partial_label}"
+    );
+
     // Empty cursor -> 400; stale revision -> 410 version_not_retained.
     let (code, _) = get(&c, "/bundles/cov-b/suricata-coverage?cursor=").await;
     assert_eq!(code, 400);

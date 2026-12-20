@@ -1290,6 +1290,20 @@ fn escape_like(needle: &str) -> String {
     out
 }
 
+/// Displayed reason labels matched alongside raw snake_case reason codes during coverage search.
+const REASON_LABELS: &[(&str, &str)] = &[
+    ("regex", "regex"),
+    ("wildcard_pattern", "wildcard pattern"),
+    ("rewrite_pattern", "rewrite pattern"),
+    ("rich_domain", "rich dns rule"),
+    ("overridden_by_pattern", "overridden by pattern"),
+    ("descendant_exception", "exact only"),
+    ("overriding_pattern", "narrowed by pattern"),
+    ("rich_ip", "rich ip rule"),
+    ("ip_pattern_override", "ip overridden by pattern"),
+    ("ip_sid_cap", "ip sid limit"),
+];
+
 /// Reads a SQL-filtered, ordinal-paginated coverage page for `bundle` from `suricata_coverage`,
 /// validating the live `bundles` join so disabled, deleted, recreated, or repurposed bundles
 /// return `NotFound`.
@@ -1383,18 +1397,34 @@ pub fn query_coverage(
         has_filter = true;
     }
     if let Some(needle) = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let like = escape_like(&needle.to_ascii_lowercase());
+        let lower = needle.to_ascii_lowercase();
+        let like = escape_like(&lower);
+        let matched_reasons: Vec<&'static str> = REASON_LABELS
+            .iter()
+            .filter(|(_, label)| label.contains(&lower))
+            .map(|(code, _)| *code)
+            .collect();
         where_sql.push_str(
             " AND (lower(rule) LIKE ? ESCAPE '\\'
                    OR lower(feed_id) LIKE ? ESCAPE '\\'
                    OR lower(feed_name) LIKE ? ESCAPE '\\'
                    OR lower(reason) LIKE ? ESCAPE '\\'
                    OR lower(coalesce(narrowing_exception, '')) LIKE ? ESCAPE '\\'
-                   OR lower(coalesce(affected_subdomains, '')) LIKE ? ESCAPE '\\')",
+                   OR lower(coalesce(affected_subdomains, '')) LIKE ? ESCAPE '\\'",
         );
         for _ in 0..6 {
             filter_params.push(like.clone().into());
         }
+        if !matched_reasons.is_empty() {
+            let placeholders = std::iter::repeat_n("?", matched_reasons.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            where_sql.push_str(&format!(" OR reason IN ({placeholders})"));
+            for code in matched_reasons {
+                filter_params.push(code.to_string().into());
+            }
+        }
+        where_sql.push(')');
         has_filter = true;
     }
 
