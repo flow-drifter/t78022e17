@@ -1897,13 +1897,13 @@ function useAlertEvidenceLiveEvents(
 
 function EvidenceRefreshError({
   error,
-  fetching,
+  isFetching,
   isFetchNextPageError,
   onFetchNextPage,
   onRefetch,
 }: Readonly<{
   error: unknown;
-  fetching: boolean;
+  isFetching: boolean;
   isFetchNextPageError: boolean;
   onFetchNextPage: () => void;
   onRefetch: () => void;
@@ -1917,7 +1917,7 @@ function EvidenceRefreshError({
           <button
             type="button"
             className="text-link"
-            disabled={fetching}
+            disabled={isFetching}
             onClick={() => {
               if (isFetchNextPageError) {
                 onFetchNextPage();
@@ -2221,7 +2221,7 @@ export function LiveAlertEvidence({
       {evidenceQuery.error && firstPage && (
         <EvidenceRefreshError
           error={evidenceQuery.error}
-          fetching={evidenceQuery.isFetching}
+          isFetching={evidenceQuery.isFetching}
           isFetchNextPageError={evidenceQuery.isFetchNextPageError}
           onFetchNextPage={() => void evidenceQuery.fetchNextPage()}
           onRefetch={() => void evidenceQuery.refetch()}
