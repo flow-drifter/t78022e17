@@ -346,6 +346,21 @@ describe('the popup', () => {
     expect(rows('allows')).toHaveLength(0);
   });
 
+  it('shows a partial-list notice when a truncated change could not refresh the remaining allows', async () => {
+    background({
+      getState: () => state(),
+      listAllows: () => list(allows),
+      endAllow: () => ({ ok: true, value: { allows: [allows[0]], skewMs: 0, truncated: true } }),
+    });
+    await startPopup(env());
+    document.querySelector<HTMLButtonElement>('#allows li button')?.click();
+    await vi.waitFor(() => {
+      expect(rows('allows')).toHaveLength(1);
+    });
+    expect($('allows-status').hidden).toBe(false);
+    expect($('allows-status').textContent).toContain('partial list');
+  });
+
   it('summarises blocks', () => {
     expect(blockSummary({ host: 'a', kind: 'dns', at: 1 })).toBe('blocked');
   });

@@ -1,8 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { applyEvent } from "@/api/events";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
+import { unifiClientRowId } from "./unifi-identity";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -334,6 +336,10 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     expect(await screen.findByText(/Queued on Core while this gateway is offline/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
+    const revokeDialog = await screen.findByRole("dialog");
+    expect(within(revokeDialog).getByText("Cancel pending temporary allow?")).toBeInTheDocument();
+    expect(within(revokeDialog).getByText(/Branch gateway is currently offline/i)).toBeInTheDocument();
+    fireEvent.click(within(revokeDialog).getByRole("button", { name: "Cancel request" }));
     expect(await screen.findByText("Pending temporary allow revoked")).toBeInTheDocument();
     expect(revoked).toEqual(["g-offline-001"]);
     expect(await screen.findByText("Revoked")).toBeInTheDocument();
@@ -572,6 +578,301 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     expect(screen.getByText(/Existing grant covers exact domain only and expires/i)).toBeInTheDocument();
     expect(screen.queryByText(/Temporary allow requested; awaiting gateway confirmation/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Temporarily allowed" })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("confirms temporary allow revocation in Query details for pending and acknowledged grants, sends once, and stays recoverable on failure (#1290)", async () => {
+    const detail = makeBlockedDetail({ id: "2026121910_e-home_boot1_33", edge: "e-home" });
+    let failRevoke = true;
+    const revokeCalls: string[] = [];
+    let grants = [
+      makeGrant("g-pend-1", {
+        edge: "e-home",
+        record: detail.id,
+        target: "ads.example.com",
+        subdomains: true,
+        device: "aa:bb:cc:dd:ee:01",
+        state: "requested",
+      }),
+      makeGrant("g-ack-1", {
+        edge: "e-home",
+        record: detail.id,
+        target: "ads.example.com",
+        subdomains: false,
+        device: "aa:bb:cc:dd:ee:01",
+        state: "made",
+        allow_state: "active",
+      }),
+    ];
+
+    mockApi([
+      { method: "GET", path: `/logs/${detail.id}`, body: detail },
+      { method: "GET", path: "/edges", body: { items: [makeEdge("e-home", "Home gateway", true)], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [makeProfile("home", "Home")], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: () => ({ items: grants, next_cursor: null }) },
+      {
+        method: "POST",
+        path: "/edges/e-home/allows/g-pend-1/revoke",
+        refuses: true,
+        body: () => {
+          revokeCalls.push("g-pend-1");
+          grants = grants.map((g) => (g.id === "g-pend-1" ? { ...g, state: "revoked" } : g));
+          return { request_id: "req-p-1" };
+        },
+      },
+      {
+        method: "POST",
+        path: "/edges/e-home/allows/g-ack-1/revoke",
+        refuses: true,
+        body: () => {
+          revokeCalls.push("g-ack-1");
+          if (failRevoke) {
+            return reply(503, { error: { code: "unavailable", message: "gateway temporarily busy" } });
+          }
+          grants = grants.map((g) => (g.id === "g-ack-1" ? { ...g, allow_state: "revoke_pending" } : g));
+          return { request_id: "req-a-1" };
+        },
+      },
+    ]);
+
+    renderLive(`/queries/${detail.id}`);
+    const revokeButtons = await screen.findAllByRole("button", { name: "Revoke" });
+    expect(revokeButtons).toHaveLength(2);
+
+    // Clicking Revoke on pending grant opens confirmation; Cancel sends nothing.
+    fireEvent.click(revokeButtons[0]!);
+    const pendingDialog = await screen.findByRole("dialog");
+    expect(within(pendingDialog).getByText("Cancel pending temporary allow?")).toBeInTheDocument();
+    expect(within(pendingDialog).getByText("Domain and subdomains")).toBeInTheDocument();
+    expect(within(pendingDialog).getByText("aa:bb:cc:dd:ee:01")).toBeInTheDocument();
+    expect(within(pendingDialog).getByText(/Cancelling removes this pending request from Core/i)).toBeInTheDocument();
+    fireEvent.click(within(pendingDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(revokeCalls).toEqual([]);
+
+    // Confirming pending grant sends once.
+    fireEvent.click(screen.getAllByRole("button", { name: "Revoke" })[0]!);
+    const confirmPending = await screen.findByRole("dialog");
+    fireEvent.click(within(confirmPending).getByRole("button", { name: "Cancel request" }));
+    expect(await screen.findByText("Pending temporary allow revoked")).toBeInTheDocument();
+    expect(revokeCalls).toEqual(["g-pend-1"]);
+
+    // Acknowledged grant confirmation shows exact domain scope and gateway revocation copy; failure stays recoverable.
+    const remainingRevoke = await screen.findByRole("button", { name: "Revoke" });
+    fireEvent.click(remainingRevoke);
+    const ackDialog = await screen.findByRole("dialog");
+    expect(within(ackDialog).getByText("Revoke temporary access?")).toBeInTheDocument();
+    expect(within(ackDialog).getByText("Exact domain only")).toBeInTheDocument();
+    expect(within(ackDialog).getByText(/Requests revocation on the gateway/i)).toBeInTheDocument();
+    fireEvent.click(within(ackDialog).getByRole("button", { name: "Revoke access" }));
+    expect(await within(ackDialog).findByText(/gateway temporarily busy/i)).toBeInTheDocument();
+    expect(revokeCalls).toEqual(["g-pend-1", "g-ack-1"]);
+
+    // Retry succeeds from the open dialog.
+    failRevoke = false;
+    fireEvent.click(within(ackDialog).getByRole("button", { name: "Revoke access" }));
+    expect(await screen.findByText("Temporary allow revoke requested")).toBeInTheDocument();
+    expect(revokeCalls).toEqual(["g-pend-1", "g-ack-1", "g-ack-1"]);
+  });
+
+  it("refreshes open Query details automatically when an offline pending grant expires by clock (#1291)", async () => {
+    const baseMs = Date.parse("2026-12-20T10:00:00Z");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseMs);
+    try {
+      const detail = makeBlockedDetail({ id: "2026121910_e-off_boot1_44", edge: "e-off" });
+      const expiresAt = new Date(baseMs + 5_000).toISOString();
+      let grantReads = 0;
+
+      mockApi([
+        { method: "GET", path: `/logs/${detail.id}`, body: detail },
+        { method: "GET", path: "/edges", body: { items: [makeEdge("e-off", "Branch gateway", false)], next_cursor: null } },
+        { method: "GET", path: "/profiles", body: { items: [makeProfile("home", "Home")], next_cursor: null } },
+        {
+          method: "GET",
+          path: "/allow-grants",
+          body: () => {
+            grantReads += 1;
+            const expired = Date.now() >= baseMs + 5_000;
+            return {
+              items: [
+                makeGrant("g-exp-1", {
+                  edge: "e-off",
+                  record: detail.id,
+                  state: expired ? "expired" : "requested",
+                  expires_at: expiresAt,
+                }),
+              ],
+              next_cursor: null,
+            };
+          },
+        },
+      ]);
+
+      renderLive(`/queries/${detail.id}`);
+      expect(await screen.findByText("Pending")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Revoke" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Temporary allow pending" })).toHaveAttribute("aria-disabled", "true");
+
+      await vi.advanceTimersByTimeAsync(5_500);
+
+      await waitFor(() => expect(screen.getByText("Expired")).toBeInTheDocument());
+      expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Allow temporarily" })).not.toHaveAttribute("aria-disabled", "true");
+      expect(grantReads).toBeGreaterThanOrEqual(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refreshes query eligibility, pending refusal, and deleted refusal alert link via live events without manual reload (#1291)", async () => {
+    const detailId = "2026121910_e-home_boot1_55";
+    let policyPermits = true;
+    let grantState: Record<string, unknown> = makeGrant("g-live-1", {
+      edge: "e-home",
+      record: detailId,
+      state: "requested",
+    });
+
+    mockApi([
+      {
+        method: "GET",
+        path: `/logs/${detailId}`,
+        body: () =>
+          makeBlockedDetail({
+            id: detailId,
+            edge: "e-home",
+            temporary_allow: policyPermits
+              ? {
+                  eligible: true,
+                  max_duration_s: 3600,
+                  limiting_profile: "home",
+                  limiting_profile_name: "Home",
+                  governing_profiles: [{ id: "home", name: "Home", max_duration_s: 3600 }],
+                }
+              : {
+                  eligible: false,
+                  reason: "Profile no longer permits temporary allows.",
+                  governing_profiles: [],
+                },
+          }),
+      },
+      { method: "GET", path: "/edges", body: { items: [makeEdge("e-home", "Home gateway", true)], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [makeProfile("home", "Home")], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: () => ({ items: [grantState], next_cursor: null }) },
+    ]);
+
+    const { qc } = renderLive(`/queries/${detailId}`);
+    expect(await screen.findByText("Pending")).toBeInTheDocument();
+
+    // Policy withdrawal refuses the pending grant and makes the query ineligible.
+    policyPermits = false;
+    grantState = makeGrant("g-live-1", {
+      edge: "e-home",
+      record: detailId,
+      state: "refused",
+      refusal: "bypass_off",
+      alert_id: 777,
+    });
+    act(() => {
+      applyEvent(qc, {
+        type: "temp_allow",
+        data: { edges: ["e-home"], edges_truncated: false, ingested: 0, expired: 0, revoke_requested: 0, revoke_acked: 0 },
+      });
+    });
+
+    expect(await screen.findByText("Refused")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Refused temporary allow alert #777/i })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Allow temporarily" })).toHaveAttribute("aria-disabled", "true"),
+    );
+
+    // Deleting the linked alert clears the refusal alert link without reloading unrelated query lists.
+    grantState = { ...grantState, alert_id: null };
+    act(() => {
+      applyEvent(qc, {
+        type: "alert",
+        data: { id: 777, kind: "temporary_allow_refused", deleted: true },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("link", { name: /Refused temporary allow alert #777/i })).not.toBeInTheDocument(),
+    );
+  });
+
+  it("refreshes pending grant expiry in an open Client Devices inspector without manual reload (#1291)", async () => {
+    const baseMs = Date.parse("2026-12-20T12:00:00Z");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(baseMs);
+    try {
+      const expiresAt = new Date(baseMs + 4_000).toISOString();
+      mockApi([
+        { method: "GET", path: "/edges", body: { items: [makeEdge("e-off", "Branch gateway", false)], next_cursor: null } },
+        { method: "GET", path: "/profiles", body: { items: [makeProfile("home", "Home")], next_cursor: null } },
+        { method: "GET", path: "/unifi/status", body: { edges: [] } },
+        {
+          method: "GET",
+          path: "/unifi/clients",
+          body: [
+            {
+              edge: "e-off",
+              generation: "g1",
+              id: "cli-1",
+              mac: "aa:bb:cc:dd:ee:01",
+              name: "Living Room TV",
+              hostname: "living-room-tv",
+              ips: ["192.0.2.40"],
+              network_id: "lan",
+              active: true,
+              profiles: ["home"],
+              allowed: [],
+              effective: [
+                {
+                  edge: "e-off",
+                  assignment: "lease-1",
+                  ordinary: { profile: "home", selected: "group_profile", refusal: null },
+                  named: { profiles: ["home"], refusal: null },
+                },
+              ],
+            },
+          ],
+        },
+        { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
+        { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
+        {
+          method: "GET",
+          path: "/allow-grants",
+          body: () => {
+            const expired = Date.now() >= baseMs + 4_000;
+            return {
+              items: [
+                makeGrant("g-cli-exp", {
+                  edge: "e-off",
+                  record: "2026121910_e-off_boot1_99",
+                  device: "aa:bb:cc:dd:ee:01",
+                  device_id: "cli-1",
+                  source_addr: "192.0.2.40",
+                  state: expired ? "expired" : "requested",
+                  expires_at: expiresAt,
+                }),
+              ],
+              next_cursor: null,
+            };
+          },
+        },
+      ]);
+
+      renderLive(`/clients/${encodeURIComponent(unifiClientRowId({ edge: "e-off", id: "cli-1", mac: "aa:bb:cc:dd:ee:01" }))}`);
+      expect(await screen.findByRole("heading", { name: "Living Room TV" })).toBeInTheDocument();
+      expect(await screen.findByText("Temporary allow pending")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Revoke" })).toBeInTheDocument();
+
+      await vi.advanceTimersByTimeAsync(4_500);
+
+      await waitFor(() => expect(screen.queryByText("Temporary allow pending")).not.toBeInTheDocument());
+      expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -758,6 +758,7 @@ export type ActionProps = {
   hint?: string;
   title: string;
   submit: string;
+  submitDisabled?: boolean;
   children: ReactNode;
   apply: () => void | Promise<void>;
   icon?: ReactNode;
@@ -797,6 +798,7 @@ function ActionDialogBody({
   busy,
   danger,
   submit,
+  submitDisabled = false,
   error,
   onSubmit,
   children,
@@ -805,6 +807,7 @@ function ActionDialogBody({
   busy: boolean;
   danger: boolean;
   submit: string;
+  submitDisabled?: boolean;
   error: string;
   onSubmit: () => void;
   children: ReactNode;
@@ -818,7 +821,7 @@ function ActionDialogBody({
       onSubmit={(e) => {
         e.preventDefault();
         e.stopPropagation();
-        if (!busy) onSubmit();
+        if (!busy && !submitDisabled) onSubmit();
       }}
     >
       {children}
@@ -833,7 +836,7 @@ function ActionDialogBody({
         <Dialog.Close className="secondary action" disabled={busy}>
           Cancel
         </Dialog.Close>
-        <button type="submit" className={submitClass} disabled={busy}>
+        <button type="submit" className={submitClass} disabled={busy || submitDisabled}>
           {submit}
         </button>
       </div>
@@ -847,6 +850,7 @@ export function Action({
   hint,
   title,
   submit,
+  submitDisabled = false,
   children,
   apply,
   danger = false,
@@ -934,6 +938,7 @@ export function Action({
             busy={busy}
             danger={danger}
             submit={submit}
+            submitDisabled={submitDisabled}
             error={error}
             onSubmit={handleSubmit}
           >

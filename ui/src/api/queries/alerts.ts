@@ -110,6 +110,7 @@ export function useAlertMutation<V>(fn: (v: V) => Promise<unknown>) {
       void qc.invalidateQueries({ queryKey: ["alerts"] });
       void qc.invalidateQueries({ queryKey: qk.attention });
       void qc.invalidateQueries({ queryKey: qk.review });
+      void qc.invalidateQueries({ queryKey: ["allow-grants"] });
     },
   });
 }

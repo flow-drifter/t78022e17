@@ -277,6 +277,76 @@ describe("bundles on trial, lookups and the checks of the answer", () => {
     expect(Object.keys(p).sort()).toEqual(["could_change", "decision", "policy", "steps"]);
     expect(p.policy).toEqual({ kind: "current_feed_content" });
   });
+
+  it("matches Core/Edge block_response and address family rules for hosts mappings and trial eligibility (#1309)", () => {
+    const v4Only = explained({ host_mapping: ["192.0.2.10"] });
+    const v6Only = explained({ host_mapping: ["2001:db8::10"] });
+    const mixed = explained({ host_mapping: ["192.0.2.10", "2001:db8::10"] });
+
+    // null_ip + matching family rewrites and stays eligible for trials.
+    const aRewrite = run(
+      { block: ["b1"], trial_bundles: ["t1"], block_response: { type: "null_ip", ttl: 60 } },
+      { b1: v4Only, t1: block },
+      { qtype: "A" },
+    );
+    expect(aRewrite.decision).toEqual({ kind: "replace", bundle: "b1", records: true });
+    expect(results(aRewrite)).toEqual(["block_bundle:b1=decides", "trial_bundle:t1=would_block"]);
+
+    const aaaaRewrite = run(
+      { block: ["b1"], trial_bundles: ["t1"], block_response: { type: "null_ip", ttl: 60 } },
+      { b1: v6Only, t1: block },
+      { qtype: "AAAA" },
+    );
+    expect(aaaaRewrite.decision).toEqual({ kind: "replace", bundle: "b1", records: true });
+    expect(results(aaaaRewrite)).toEqual(["block_bundle:b1=decides", "trial_bundle:t1=would_block"]);
+
+    // Mixed addresses rewrite for both A and AAAA, but block for TXT.
+    expect(
+      run({ block: ["b1"], block_response: { type: "null_ip", ttl: 60 } }, { b1: mixed }, { qtype: "A" }).decision,
+    ).toEqual({ kind: "replace", bundle: "b1", records: true });
+    expect(
+      run({ block: ["b1"], block_response: { type: "null_ip", ttl: 60 } }, { b1: mixed }, { qtype: "AAAA" }).decision,
+    ).toEqual({ kind: "replace", bundle: "b1", records: true });
+    const txtBlocked = run(
+      { block: ["b1"], trial_bundles: ["t1"], block_response: { type: "null_ip", ttl: 60 } },
+      { b1: mixed, t1: block },
+      { qtype: "TXT" },
+    );
+    expect(txtBlocked.decision).toEqual({ kind: "block", bundle: "b1" });
+    expect(results(txtBlocked)).toEqual(["block_bundle:b1=decides", "trial_bundle:t1=skipped"]);
+
+    // IPv6-only mapping on A blocks and does not count trials; IPv4-only on AAAA blocks too.
+    const v6OnA = run(
+      { block: ["b1"], trial_bundles: ["t1"], block_response: { type: "null_ip", ttl: 60 } },
+      { b1: v6Only, t1: block },
+      { qtype: "A" },
+    );
+    expect(v6OnA.decision).toEqual({ kind: "block", bundle: "b1" });
+    expect(results(v6OnA)).toEqual(["block_bundle:b1=decides", "trial_bundle:t1=skipped"]);
+
+    const v4OnAAAA = run(
+      { block: ["b1"], trial_bundles: ["t1"], block_response: { type: "null_ip", ttl: 60 } },
+      { b1: v4Only, t1: block },
+      { qtype: "AAAA" },
+    );
+    expect(v4OnAAAA.decision).toEqual({ kind: "block", bundle: "b1" });
+    expect(results(v4OnAAAA)).toEqual(["block_bundle:b1=decides", "trial_bundle:t1=skipped"]);
+
+    // Non-null_ip block responses (nxdomain, refused, custom_ip) always block and never count trials.
+    for (const blockResponse of [
+      { type: "nxdomain" as const, ttl: 60 },
+      { type: "refused" as const, ttl: 60 },
+      { type: "custom_ip" as const, ipv4: "192.0.2.5", ttl: 60 },
+    ]) {
+      const p = run(
+        { block: ["b1"], trial_bundles: ["t1"], block_response: blockResponse },
+        { b1: mixed, t1: block },
+        { qtype: "A" },
+      );
+      expect(p.decision).toEqual({ kind: "block", bundle: "b1" });
+      expect(results(p)).toEqual(["block_bundle:b1=decides", "trial_bundle:t1=skipped"]);
+    }
+  });
 });
 
 describe("what is asked", () => {

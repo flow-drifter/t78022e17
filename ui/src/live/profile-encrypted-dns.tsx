@@ -16,6 +16,8 @@ export interface ProfileEncryptedDnsContext {
   onRetrySettings: () => void;
   usage: ProfileUsage | undefined;
   usagePending: boolean;
+  usageFetching: boolean;
+  usageHasData: boolean;
   usageError: unknown;
   onRetryUsage: () => void;
 }
@@ -54,17 +56,21 @@ function ProfileNamedAccessSummary({
   profileId,
   usage,
   usagePending,
+  usageFetching,
+  usageHasData,
   usageError,
   onRetryUsage,
 }: Readonly<{
   profileId: string;
   usage: ProfileUsage | undefined;
   usagePending: boolean;
+  usageFetching: boolean;
+  usageHasData: boolean;
   usageError: unknown;
   onRetryUsage: () => void;
 }>) {
   const safeId = escapeControl(profileId);
-  if (usagePending) {
+  if (usagePending && !usageHasData) {
     return (
       <p>
         Gateways check each device’s UniFi assignment and refuse named requests unless this profile is permitted as its
@@ -73,7 +79,7 @@ function ProfileNamedAccessSummary({
       </p>
     );
   }
-  if (usageError) {
+  if (usageError && !usageHasData) {
     return (
       <Note
         severity="warning"
@@ -83,9 +89,10 @@ function ProfileNamedAccessSummary({
             type="button"
             className="text-link"
             aria-label="Retry loading named access permissions"
+            disabled={usageFetching}
             onClick={onRetryUsage}
           >
-            Retry
+            {usageFetching ? "Retrying…" : "Retry"}
           </button>
         }
       >
@@ -97,25 +104,54 @@ function ProfileNamedAccessSummary({
     );
   }
 
+  const refreshNote = usageError ? (
+    <Note
+      severity="warning"
+      title="Could not refresh named access permissions"
+      action={
+        <button
+          type="button"
+          className="text-link"
+          aria-label="Retry loading named access permissions"
+          disabled={usageFetching}
+          onClick={onRetryUsage}
+        >
+          {usageFetching ? "Retrying…" : "Retry"}
+        </button>
+      }
+    >
+      <p>Showing last loaded access context. {errorMessage(usageError)}</p>
+    </Note>
+  ) : null;
+
   const parts = namedAccessParts(usage, safeId);
   if (parts.length === 0) {
     return (
-      <Note title="No devices permitted yet">
-        <p>
-          No networks, clients, or UniFi devices currently assign this profile. Gateways refuse named requests until a
-          network default or additional binding, <code>Picket:Default:{safeId}</code>, or{" "}
-          <code>Picket:Allow:{safeId}</code> permits it.
-        </p>
-      </Note>
+      <>
+        {refreshNote}
+        <Note title="No devices permitted yet">
+          <p>
+            {usageError
+              ? "No networks, clients, or UniFi devices were assigned in the last loaded check."
+              : "No networks, clients, or UniFi devices currently assign this profile."}{" "}
+            Gateways refuse named requests until a network default or additional binding,{" "}
+            <code>Picket:Default:{safeId}</code>, or <code>Picket:Allow:{safeId}</code> permits it.
+          </p>
+        </Note>
+      </>
     );
   }
 
   return (
-    <p>
-      Currently assigned to {parts.join(" · ")}. Gateways check each device’s assignment and refuse named requests
-      unless this profile is permitted as its default or via an additional/allow rule (
-      <code>Picket:Default:{safeId}</code> or <code>Picket:Allow:{safeId}</code>).
-    </p>
+    <>
+      {refreshNote}
+      <p>
+        {usageError ? "Last loaded assignment: " : "Currently assigned to "}
+        {parts.join(" · ")}. Gateways check each device’s assignment and refuse named requests unless this profile is
+        permitted as its default or via an additional/allow rule (<code>Picket:Default:{safeId}</code> or{" "}
+        <code>Picket:Allow:{safeId}</code>).
+      </p>
+    </>
   );
 }
 
@@ -212,6 +248,8 @@ export function ProfileEncryptedDnsSection({
             profileId={profileId}
             usage={context.usage}
             usagePending={context.usagePending}
+            usageFetching={context.usageFetching}
+            usageHasData={context.usageHasData}
             usageError={context.usageError}
             onRetryUsage={context.onRetryUsage}
           />

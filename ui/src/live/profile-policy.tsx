@@ -1,6 +1,5 @@
 import { useMemo } from "react";
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import type {
   BundleDef,
   EdgeView,
@@ -12,9 +11,13 @@ import type {
 import { lookupProviderRouteProblem } from "./dns-groups";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import {
+  MAX_TRIAL_BUNDLES,
   isSet,
   moved,
+  profileBlockedWarnings,
   profileWarnings,
+  syncScopesNaming,
+  trialCoverage,
   type Attachment,
   type LookupTiming,
   type ProfileValues,
@@ -40,7 +43,56 @@ import {
   Toggle,
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
+import { ReadErrorNote } from "./read-note";
 import { formatAllowDurationLabel, parseProfileTemporaryAllowPolicy } from "./temporary-allow";
+
+export interface ResourceReadState {
+  pending: boolean;
+  fetching: boolean;
+  hasData: boolean;
+  error: unknown;
+  onRetry: () => void;
+}
+
+export function isResourceConfirmed(status: ResourceReadState | undefined): boolean {
+  if (!status) return true;
+  return status.hasData && !status.pending && !status.error;
+}
+
+export function ResourceReadNote({
+  label,
+  status,
+}: Readonly<{
+  label: string;
+  status: ResourceReadState | undefined;
+}>) {
+  if (!status) return null;
+  if (status.pending && !status.hasData) {
+    return <p>Loading {label}…</p>;
+  }
+  if (status.error && !status.hasData) {
+    return (
+      <ReadErrorNote
+        title={`Could not load ${label}`}
+        error={status.error}
+        retrying={status.fetching}
+        onRetry={status.onRetry}
+      />
+    );
+  }
+  if (status.error && status.hasData) {
+    return (
+      <ReadErrorNote
+        title={`Could not refresh ${label}`}
+        prefix={`Showing last loaded ${label}. `}
+        error={status.error}
+        retrying={status.fetching}
+        onRetry={status.onRetry}
+      />
+    );
+  }
+  return null;
+}
 
 const FEED_CATEGORY_IDS = ["security", "privacy", "mixed"] as const;
 
@@ -58,6 +110,7 @@ export function OrderedBundleField({
   help,
   selected,
   bundles,
+  bundlesStatus,
   blockedIds = [],
   blockedNote,
   fieldError,
@@ -67,27 +120,39 @@ export function OrderedBundleField({
   help: string;
   selected: readonly string[];
   bundles: readonly BundleDef[];
+  bundlesStatus?: ResourceReadState;
   blockedIds?: readonly string[];
   blockedNote?: string;
   fieldError?: string;
   onChange: (next: string[]) => void;
 }>) {
   const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
-  const unavailable = useMemo(
+  const visibleBundles = useMemo(
+    () =>
+      bundles.filter((b) => {
+        const bid = b.id ?? "";
+        return Boolean(bid) && (!b.trial_profile || selected.includes(bid));
+      }),
+    [bundles, selected],
+  );
+  const missingSelected = useMemo(
     () => Array.from(new Set(selected.filter((id) => !byId.has(id)))),
     [selected, byId],
   );
   const blockedSet = useMemo(() => new Set(blockedIds), [blockedIds]);
+  const confirmed = isResourceConfirmed(bundlesStatus);
 
   return (
     <fieldset className="field">
       <legend>
         <SettingLabel label={legend} help={help} />
       </legend>
-      {bundles.length === 0 && unavailable.length === 0 && <p>No {legend.toLowerCase()} configured.</p>}
-      {bundles.map((b) => {
+      <ResourceReadNote label={legend.toLowerCase()} status={bundlesStatus} />
+      {confirmed && visibleBundles.length === 0 && missingSelected.length === 0 && (
+        <p>No {legend.toLowerCase()} configured.</p>
+      )}
+      {visibleBundles.map((b) => {
         const bid = b.id ?? "";
-        if (!bid) return null;
         const checked = selected.includes(bid);
         const blocked = !checked && blockedSet.has(bid);
         return (
@@ -100,17 +165,18 @@ export function OrderedBundleField({
             />
             <span>
               {escapeControl(b.name || bid)}
+              {b.trial_profile && <small> · Generated trial</small>}
               {blocked && blockedNote && <small> · {blockedNote}</small>}
             </span>
           </label>
         );
       })}
-      {unavailable.map((bid) => (
+      {missingSelected.map((bid) => (
         <label key={`missing-${bid}`} className="row">
           <input type="checkbox" checked onChange={() => onChange(selected.filter((x) => x !== bid))} />
           <span>
             {escapeControl(bid)}
-            <small> · Unavailable</small>
+            {confirmed && <small> · Unavailable</small>}
           </span>
         </label>
       ))}
@@ -156,27 +222,217 @@ export function OrderedBundleField({
   );
 }
 
+export interface DuplicateTrialsSource {
+  id: string;
+  name: string;
+  trialBundles: readonly string[];
+}
+
+function DuplicateTrialsNotice({
+  source,
+  byId,
+}: Readonly<{
+  source: DuplicateTrialsSource;
+  byId: ReadonlyMap<string, BundleDef>;
+}>) {
+  if (source.trialBundles.length === 0) return null;
+  const regular: string[] = [];
+  const generated: string[] = [];
+  for (const bid of source.trialBundles) {
+    const b = byId.get(bid);
+    const label = escapeControl(b?.name || bid);
+    if (b?.trial_profile) generated.push(label);
+    else regular.push(label);
+  }
+  return (
+    <Note title="Active trials are not copied automatically">
+      <p>
+        {escapeControl(source.name || source.id)} currently trials{" "}
+        {source.trialBundles.length === 1 ? "1 bundle" : `${source.trialBundles.length} bundles`}. Trials collect
+        matching queries from gateways even when ordinary query logging is restricted or off, so this duplicate starts
+        with no trials selected.
+      </p>
+      {regular.length > 0 && (
+        <p>
+          Existing block {regular.length === 1 ? "bundle" : "bundles"} from source: {regular.join(", ")}. Select{" "}
+          {regular.length === 1 ? "it" : "them"} below to opt in explicitly.
+        </p>
+      )}
+      {generated.length > 0 && (
+        <p>
+          Generated single-feed {generated.length === 1 ? "trial" : "trials"} owned by source: {generated.join(", ")}.
+          These stay tied to the source profile and cannot be copied; start a new single-feed trial from Feeds if
+          needed.
+        </p>
+      )}
+    </Note>
+  );
+}
+
+function trialDisableReason(
+  bid: string,
+  checked: boolean,
+  values: ProfileValues,
+  providers: readonly LookupProviderDef[],
+): string | null {
+  if (checked) return null;
+  if (values.block.includes(bid)) return "Blocks for this profile";
+  const scopes = syncScopesNaming(bid, values, providers);
+  if (scopes.length > 0) {
+    return `In scope of before-answering lookup ${scopes.map(escapeControl).join(", ")}`;
+  }
+  if (values.trial_bundles.length >= MAX_TRIAL_BUNDLES) {
+    return `Trial limit reached (${MAX_TRIAL_BUNDLES})`;
+  }
+  return null;
+}
+
+export function ProfileTrialBundlesField({
+  profileId,
+  values,
+  bundles,
+  bundlesStatus,
+  providers,
+  duplicateSource,
+  fieldError,
+  onChange,
+}: Readonly<{
+  profileId?: string;
+  values: ProfileValues;
+  bundles: readonly BundleDef[];
+  bundlesStatus?: ResourceReadState;
+  providers: readonly LookupProviderDef[];
+  duplicateSource?: DuplicateTrialsSource;
+  fieldError?: string;
+  onChange: (next: string[]) => void;
+}>) {
+  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
+  const selected = values.trial_bundles;
+  const regularBlockBundles = useMemo(
+    () => bundles.filter((b) => Boolean(b.id) && (b.purpose ?? "block") === "block" && !b.trial_profile),
+    [bundles],
+  );
+  const activeGeneratedTrials = useMemo(
+    () => bundles.filter((b) => Boolean(b.id) && Boolean(b.trial_profile) && selected.includes(b.id ?? "")),
+    [bundles, selected],
+  );
+  const missingSelected = useMemo(
+    () => Array.from(new Set(selected.filter((id) => !byId.has(id)))),
+    [selected, byId],
+  );
+  const confirmed = isResourceConfirmed(bundlesStatus);
+
+  return (
+    <fieldset className="field">
+      <legend>
+        <SettingLabel
+          label="Trial bundles"
+          help="Observe what existing block bundles would block without changing DNS replies. Active trials collect matching queries from gateways even when ordinary query logging is restricted or off."
+        />
+      </legend>
+      {duplicateSource && <DuplicateTrialsNotice source={duplicateSource} byId={byId} />}
+      <ResourceReadNote label="trial bundles" status={bundlesStatus} />
+      {confirmed &&
+        regularBlockBundles.length === 0 &&
+        activeGeneratedTrials.length === 0 &&
+        missingSelected.length === 0 && <p>No block bundles available to trial.</p>}
+      {regularBlockBundles.map((b) => {
+        const bid = b.id ?? "";
+        const label = b.name || bid;
+        const checked = selected.includes(bid);
+        const disableReason = trialDisableReason(bid, checked, values, providers);
+        return (
+          <label key={bid} className="row">
+            <input
+              type="checkbox"
+              aria-label={`Trial bundle: ${label}`}
+              checked={checked}
+              disabled={disableReason !== null}
+              onChange={(e) => onChange(toggleStringId(selected, bid, e.target.checked))}
+            />
+            <span>
+              {escapeControl(label)}
+              {disableReason && <small> · {disableReason}</small>}
+            </span>
+          </label>
+        );
+      })}
+      {activeGeneratedTrials.map((b) => {
+        const bid = b.id ?? "";
+        const label = b.name || bid;
+        const ownedHere = Boolean(profileId && b.trial_profile === profileId);
+        return (
+          <label key={`gen-${bid}`} className="row">
+            <input
+              type="checkbox"
+              aria-label={`Trial bundle: ${label}`}
+              checked
+              disabled={ownedHere}
+              onChange={() => onChange(selected.filter((x) => x !== bid))}
+            />
+            <span>
+              {escapeControl(label)}
+              <small>
+                {" "}
+                ·{" "}
+                {ownedHere
+                  ? "Generated single-feed trial (use Enforce or Stop on Overview)"
+                  : "Generated trial"}
+              </small>
+            </span>
+          </label>
+        );
+      })}
+      {missingSelected.map((bid) => (
+        <label key={`missing-trial-${bid}`} className="row">
+          <input
+            type="checkbox"
+            aria-label={`Trial bundle: ${bid}`}
+            checked
+            onChange={() => onChange(selected.filter((x) => x !== bid))}
+          />
+          <span>
+            {escapeControl(bid)}
+            {confirmed && <small> · Unavailable</small>}
+          </span>
+        </label>
+      ))}
+      {selected.length > 0 && values.query_log !== "all" && (
+        <small>{trialCoverage(values.query_log).text}</small>
+      )}
+      {fieldError && (
+        <span className="field-error" role="alert">
+          {fieldError}
+        </span>
+      )}
+    </fieldset>
+  );
+}
+
 function LookupAttachmentScopeDetails({
   attachment,
   displayName,
   bundles,
+  bundlesStatus,
   trialBundles,
   onChange,
 }: Readonly<{
   attachment: Attachment;
   displayName: string;
   bundles: readonly BundleDef[];
+  bundlesStatus?: ResourceReadState;
   trialBundles: readonly string[];
   onChange: (next: Attachment) => void;
 }>) {
   const eligibleBundles = useMemo(
-    () => bundles.filter((b) => Boolean(b.id) && scopeRefusal(b) === null),
+    () => bundles.filter((b) => Boolean(b.id) && !b.trial_profile && scopeRefusal(b) === null),
     [bundles],
   );
   const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
   const trialSet = useMemo(() => new Set(trialBundles), [trialBundles]);
   const isBefore = attachment.timing === "before_answer";
   const scopeCount = attachment.include_bundles.length + attachment.exclude_bundles.length;
+  const confirmed = isResourceConfirmed(bundlesStatus);
 
   function renderScopeList(
     title: string,
@@ -187,7 +443,9 @@ function LookupAttachmentScopeDetails({
     return (
       <fieldset className="field">
         <legend>{title}</legend>
-        {eligibleBundles.length === 0 && extraSelected.length === 0 && <p>No eligible bundles available.</p>}
+        {confirmed && eligibleBundles.length === 0 && extraSelected.length === 0 && (
+          <p>No eligible bundles available.</p>
+        )}
         {eligibleBundles.map((b) => {
           const bid = b.id ?? "";
           const checked = selected.includes(bid);
@@ -218,7 +476,7 @@ function LookupAttachmentScopeDetails({
             />
             <span>
               {escapeControl(byId.get(bid)?.name || bid)}
-              <small> · Unavailable for scope</small>
+              {confirmed && <small> · Unavailable for scope</small>}
             </span>
           </label>
         ))}
@@ -231,6 +489,7 @@ function LookupAttachmentScopeDetails({
       <summary>
         Per-profile scope{scopeCount > 0 ? ` (${scopeCount} selected)` : " (optional)"}
       </summary>
+      <ResourceReadNote label="bundles" status={bundlesStatus} />
       {renderScopeList("Include only bundles", attachment.include_bundles, (include_bundles) =>
         onChange({ ...attachment, include_bundles }),
       )}
@@ -249,6 +508,7 @@ function LookupAttachmentRow({
   isUnavailable,
   routeProblem,
   bundles,
+  bundlesStatus,
   trialBundles,
   onMove,
   onRemove,
@@ -261,6 +521,7 @@ function LookupAttachmentRow({
   isUnavailable: boolean;
   routeProblem?: string | null;
   bundles: readonly BundleDef[];
+  bundlesStatus?: ResourceReadState;
   trialBundles: readonly string[];
   onMove: (step: -1 | 1) => void;
   onRemove: () => void;
@@ -326,6 +587,7 @@ function LookupAttachmentRow({
         attachment={attachment}
         displayName={displayName}
         bundles={bundles}
+        bundlesStatus={bundlesStatus}
         trialBundles={trialBundles}
         onChange={onUpdate}
       />
@@ -337,14 +599,13 @@ export function ProfileLookupProvidersField({
   values,
   defaults,
   providers,
-  providersPending,
-  providersError,
-  onRetryProviders,
+  providersStatus,
   groups,
   upstreams,
   proxies,
   edges,
   bundles,
+  bundlesStatus,
   fieldErrors,
   onChangeAttachments,
   onEditBudget,
@@ -354,20 +615,20 @@ export function ProfileLookupProvidersField({
   values: ProfileValues;
   defaults: ProfileValues;
   providers: readonly LookupProviderDef[];
-  providersPending: boolean;
-  providersError: unknown;
-  onRetryProviders: () => void;
+  providersStatus: ResourceReadState;
   groups?: readonly UpstreamGroupDef[];
   upstreams?: readonly UpstreamDef[];
   proxies?: readonly ProxyDef[];
   edges?: readonly EdgeView[];
   bundles: readonly BundleDef[];
+  bundlesStatus: ResourceReadState;
   fieldErrors: Record<string, string>;
   onChangeAttachments: (next: Attachment[]) => void;
   onEditBudget: (next: number | null) => void;
   onResetBudget: () => void;
   go: Go;
 }>) {
+  const providersConfirmed = isResourceConfirmed(providersStatus);
   const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
   const attachedIds = useMemo(
     () => new Set(values.lookup_providers.map((a) => a.provider)),
@@ -397,8 +658,7 @@ export function ProfileLookupProvidersField({
   const lookupError =
     fieldErrors.lookup_providers ||
     fieldErrors["lookup_providers.include_bundles"] ||
-    fieldErrors["lookup_providers.exclude_bundles"] ||
-    fieldErrors.trial_bundles;
+    fieldErrors["lookup_providers.exclude_bundles"];
 
   return (
     <>
@@ -409,21 +669,8 @@ export function ProfileLookupProvidersField({
             help="Consulted in this order. Providers asked before answering run on the edge within the lookup time budget and can block; providers asked after answering run on Core and only raise alerts."
           />
         </legend>
-        {providersPending && providers.length === 0 && <p>Loading lookup providers…</p>}
-        {Boolean(providersError) && providers.length === 0 && (
-          <Note
-            severity="warning"
-            title="Could not load lookup providers"
-            action={
-              <button type="button" className="text-link" onClick={onRetryProviders}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(providersError)}</p>
-          </Note>
-        )}
-        {!providersPending && !providersError && providers.length === 0 && values.lookup_providers.length === 0 && (
+        <ResourceReadNote label="lookup providers" status={providersStatus} />
+        {providersConfirmed && providers.length === 0 && values.lookup_providers.length === 0 && (
           <p>
             No lookup providers configured.{" "}
             <a className="text-link" {...go.link("lookups")}>
@@ -433,7 +680,7 @@ export function ProfileLookupProvidersField({
         )}
         {values.lookup_providers.map((attachment, idx) => {
           const provider = byId.get(attachment.provider);
-          const isUnavailable = !providersPending && !providersError && !provider;
+          const isUnavailable = providersConfirmed && !provider;
           const routeProblem =
             provider && groups && upstreams && proxies && edges
               ? lookupProviderRouteProblem(provider, {
@@ -454,6 +701,7 @@ export function ProfileLookupProvidersField({
               isUnavailable={isUnavailable}
               routeProblem={routeProblem}
               bundles={bundles}
+              bundlesStatus={bundlesStatus}
               trialBundles={values.trial_bundles}
               onMove={(step) => onChangeAttachments(moved(values.lookup_providers, idx, step))}
               onRemove={() =>
@@ -529,12 +777,14 @@ export function ProfileLookupProvidersField({
 function TrafficAlertsLookupField({
   values,
   providers,
+  providersStatus,
   fieldError,
   onEdit,
   onReset,
 }: Readonly<{
   values: ProfileValues;
   providers: readonly LookupProviderDef[];
+  providersStatus?: ResourceReadState;
   fieldError?: string;
   onEdit: (next: string[] | null) => void;
   onReset: () => void;
@@ -542,10 +792,11 @@ function TrafficAlertsLookupField({
   const selected = values.traffic_alerts.lookup_providers;
   const mode = selected === null ? "all_security" : "specific";
   const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
-  const unavailableSelected = useMemo(
+  const missingSelected = useMemo(
     () => (selected ?? []).filter((id) => !byId.has(id)),
     [selected, byId],
   );
+  const confirmed = isResourceConfirmed(providersStatus);
 
   return (
     <InheritedField
@@ -574,6 +825,7 @@ function TrafficAlertsLookupField({
       />
       {selected !== null && (
         <div className="field">
+          <ResourceReadNote label="lookup providers" status={providersStatus} />
           {providers.map((p) => {
             const pid = p.id ?? "";
             if (!pid) return null;
@@ -593,7 +845,7 @@ function TrafficAlertsLookupField({
               </label>
             );
           })}
-          {unavailableSelected.map((pid) => (
+          {missingSelected.map((pid) => (
             <label key={`missing-${pid}`} className="row">
               <input
                 type="checkbox"
@@ -603,7 +855,7 @@ function TrafficAlertsLookupField({
               />
               <span>
                 {escapeControl(pid)}
-                <small> · Unavailable</small>
+                {confirmed && <small> · Unavailable</small>}
               </span>
             </label>
           ))}
@@ -680,6 +932,7 @@ export function ProfileDnsPolicySections({
   values,
   defaults,
   providers,
+  providersStatus,
   fieldErrors,
   onEdit,
   onReset,
@@ -688,12 +941,14 @@ export function ProfileDnsPolicySections({
   values: ProfileValues;
   defaults: ProfileValues;
   providers: readonly LookupProviderDef[];
+  providersStatus?: ResourceReadState;
   fieldErrors: Record<string, string>;
   onEdit: (path: string, next: unknown) => void;
   onReset: (path: string) => void;
   onToggleTemporaryAllows: (enabled: boolean) => void;
 }>) {
   const warnings = useMemo(() => profileWarnings(values), [values]);
+  const blockedWarnings = useMemo(() => profileBlockedWarnings(values), [values]);
   const queryLogOptions = useMemo(() => asChoiceOptions(QUERY_LOG), []);
   const blockResponseOptions = useMemo(() => asChoiceOptions(BLOCK_RESPONSE), []);
   const responseChecksOptions = useMemo(() => asChoiceOptions(RESPONSE_CHECKS), []);
@@ -807,10 +1062,12 @@ export function ProfileDnsPolicySections({
               {fieldErrors.block_response}
             </span>
           )}
-          {warnings.blocked && (
+          {blockedWarnings.length > 0 && (
             <div className="field">
               <Note severity="warning">
-                <p>{warnings.blocked}</p>
+                {blockedWarnings.map((w) => (
+                  <p key={w}>{w}</p>
+                ))}
               </Note>
             </div>
           )}
@@ -954,6 +1211,7 @@ export function ProfileDnsPolicySections({
         <TrafficAlertsLookupField
           values={values}
           providers={providers}
+          providersStatus={providersStatus}
           fieldError={fieldErrors["traffic_alerts.lookup_providers"]}
           onEdit={(next) => onEdit("traffic_alerts.lookup_providers", next)}
           onReset={() => onReset("traffic_alerts.lookup_providers")}

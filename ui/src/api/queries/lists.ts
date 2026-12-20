@@ -1,5 +1,6 @@
 // Feeds, feed providers, bundles, browser lists, trials and reference bundles. (Lists area.)
-import { useMutation, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
+import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
 import { fetchAllPages } from "../entities";
@@ -329,23 +330,63 @@ export function useSafetyFindingsByReference(enabled = true) {
   });
 }
 
+export type TrialResultsRange =
+  | "1h"
+  | "6h"
+  | "24h"
+  | "72h"
+  | { hours: number }
+  | { from: string; to: string };
+
+const HISTORICAL_RANGE_GRACE_MS = 60_000;
+
+function trialRangeQueryParams(
+  range: TrialResultsRange,
+): { window?: "1h" | "6h" | "24h" | "72h"; from?: string; to?: string } {
+  if (typeof range === "string") return { window: range };
+  if ("hours" in range) {
+    const now = Date.now();
+    return {
+      from: new Date(now - range.hours * 3_600_000).toISOString(),
+      to: new Date(now).toISOString(),
+    };
+  }
+  return { from: range.from, to: range.to };
+}
+
+function trialRangePollMs(
+  range: TrialResultsRange,
+  enabled: boolean,
+  error: unknown,
+): number | false {
+  if (!enabled) return false;
+  if (error instanceof ApiError && error.status >= 400 && error.status < 500) return false;
+  if (typeof range === "object" && "to" in range) {
+    const toMs = Date.parse(range.to);
+    if (Number.isFinite(toMs) && toMs < Date.now() - HISTORICAL_RANGE_GRACE_MS) return false;
+  }
+  return 10_000;
+}
+
 export function useTrialResults(
   profile: string | undefined,
   bundle: string | undefined,
-  window: "1h" | "6h" | "24h" | "72h" = "24h",
+  range: TrialResultsRange = "24h",
   enabled = true,
 ) {
   return useQuery({
-    queryKey: [...qk.trialResults, profile ?? "", bundle ?? "", window] as const,
+    queryKey: [...qk.trialResults, profile ?? "", bundle ?? "", range] as const,
     queryFn: ({ signal }): Promise<TrialResults> =>
       unwrap(
         client.GET("/api/ui/v1/trial-results", {
-          params: { query: { profile: profile ?? "", bundle: bundle ?? "", window } },
+          params: {
+            query: { profile: profile ?? "", bundle: bundle ?? "", ...trialRangeQueryParams(range) },
+          },
           signal,
         }),
       ),
     enabled: Boolean(profile && bundle && enabled),
-    refetchInterval: enabled ? 10_000 : false,
+    refetchInterval: (query) => trialRangePollMs(range, enabled, query.state.error),
   });
 }
 
@@ -559,11 +600,28 @@ export function useStartProfileTrial() {
         ),
       ),
     onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
+      await Promise.all([
+        refreshConfig(qc, "profiles"),
+        refreshConfig(qc, "bundles"),
+        qc.invalidateQueries({ queryKey: qk.trialResults }),
+      ]);
     },
   });
+}
+
+function trialRevisionQuery(baseRevision?: string, bundleRevision?: string) {
+  return {
+    ...(baseRevision ? { base_revision: baseRevision } : {}),
+    ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
+  };
+}
+
+function settleTrialMutation(qc: QueryClient) {
+  return Promise.all([
+    refreshConfig(qc, "profiles"),
+    refreshConfig(qc, "bundles"),
+    qc.invalidateQueries({ queryKey: qk.trialResults }),
+  ]);
 }
 
 export function usePromoteProfileTrial() {
@@ -587,20 +645,13 @@ export function usePromoteProfileTrial() {
           client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/promote", {
             params: {
               path: { id: profileId, bundle: bundleId },
-              query: {
-                ...(baseRevision ? { base_revision: baseRevision } : {}),
-                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
-              },
+              query: trialRevisionQuery(baseRevision, bundleRevision),
             },
             body: { into },
           }),
         ),
       ),
-    onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
-    },
+    onSettled: () => settleTrialMutation(qc),
   });
 }
 
@@ -623,19 +674,12 @@ export function useKeepProfileTrial() {
           client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/keep", {
             params: {
               path: { id: profileId, bundle: bundleId },
-              query: {
-                ...(baseRevision ? { base_revision: baseRevision } : {}),
-                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
-              },
+              query: trialRevisionQuery(baseRevision, bundleRevision),
             },
           }),
         ),
       ),
-    onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
-    },
+    onSettled: () => settleTrialMutation(qc),
   });
 }
 
@@ -658,18 +702,11 @@ export function useStopProfileTrial() {
           client.DELETE("/api/ui/v1/profiles/{id}/trials/{bundle}", {
             params: {
               path: { id: profileId, bundle: bundleId },
-              query: {
-                ...(baseRevision ? { base_revision: baseRevision } : {}),
-                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
-              },
+              query: trialRevisionQuery(baseRevision, bundleRevision),
             },
           }),
         ),
       ),
-    onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
-    },
+    onSettled: () => settleTrialMutation(qc),
   });
 }

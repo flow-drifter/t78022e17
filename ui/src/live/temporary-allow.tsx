@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Timer } from "lucide-react";
 import { errorMessage } from "@/api/errors";
@@ -10,6 +10,7 @@ import { displayText } from "@/lib/defang";
 import { parseDuration } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import {
+  Action,
   Choice,
   FactList,
   LinkRow,
@@ -251,7 +252,7 @@ export function describeGrantState(
       effectiveExpiresAt,
     };
   }
-  if (grant.allow_state === "expired" || (!grant.allow_state && isPastIso(effectiveExpiresAt, nowMs))) {
+  if (grant.allow_state === "expired" || isPastIso(effectiveExpiresAt, nowMs)) {
     return {
       kind: "expired",
       label: "Expired",
@@ -276,6 +277,167 @@ export interface ExistingGrantFeedback {
   grant: AllowGrant;
   requestedDurationS: number;
   requestedSubdomains: boolean;
+}
+
+const MAX_EXPIRY_TIMER_MS = 3_600_000;
+
+function nextLiveGrantExpiryMs(
+  grants: readonly AllowGrant[],
+  asOfMs: number,
+  extraExpiresAt?: readonly (string | null | undefined)[],
+): number | null {
+  let earliest: number | null = null;
+  const consider = (raw: string | null | undefined) => {
+    if (!raw) return;
+    const parsed = Date.parse(raw);
+    if (!Number.isFinite(parsed) || parsed <= asOfMs) return;
+    if (earliest === null || parsed < earliest) earliest = parsed;
+  };
+  for (const g of grants) {
+    const livePending = g.state === "requested";
+    const liveMade = g.state === "made" && (!g.allow_state || g.allow_state === "active");
+    if (!livePending && !liveMade) continue;
+    consider(g.allow_expires_at || g.expires_at);
+  }
+  if (extraExpiresAt) {
+    for (const raw of extraExpiresAt) consider(raw);
+  }
+  return earliest;
+}
+
+/**
+ * Tracks a live timestamp across open inspectors so pending or active temporary grants transition
+ * to expired as soon as their expiry passes, and invokes `onExpire` once per passed expiry boundary.
+ */
+export function useGrantExpiryNow(
+  grants: readonly AllowGrant[],
+  dataUpdatedAt: number,
+  onExpire?: () => void,
+  extraExpiresAt?: readonly (string | null | undefined)[],
+): number {
+  const [tickMs, setTickMs] = useState(() => Date.now());
+  const onExpireRef = useRef(onExpire);
+  useEffect(() => {
+    onExpireRef.current = onExpire;
+  }, [onExpire]);
+
+  const asOfMs = Math.max(dataUpdatedAt, tickMs);
+  const nextExpiryMs = nextLiveGrantExpiryMs(grants, asOfMs, extraExpiresAt);
+
+  useEffect(() => {
+    if (nextExpiryMs === null) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const check = () => {
+      const now = Date.now();
+      if (now >= nextExpiryMs) {
+        setTickMs(now);
+        onExpireRef.current?.();
+        return;
+      }
+      const delay = Math.min(Math.max(1, nextExpiryMs - now), MAX_EXPIRY_TIMER_MS);
+      timer = setTimeout(check, delay);
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible" && Date.now() >= nextExpiryMs) {
+        if (timer !== null) clearTimeout(timer);
+        check();
+      }
+    };
+    check();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      if (timer !== null) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [nextExpiryMs]);
+
+  return asOfMs;
+}
+
+function revokeScopeLabel(kind: "dns" | "ip", subdomains: boolean): string {
+  if (kind === "ip") return "IP address";
+  return subdomains ? "Domain and subdomains" : "Exact domain only";
+}
+
+function revokeConsequenceText(pendingRequest: boolean, edgeOffline: boolean, gatewayName: string): string {
+  if (pendingRequest) {
+    if (edgeOffline) {
+      return `${gatewayName} is currently offline. Cancelling removes this pending request from Core immediately so it will not be sent on reconnect, and queues a revoke in case the gateway already received it.`;
+    }
+    return "Cancelling removes this pending request from Core before activation, and queues a revoke in case the gateway already received it.";
+  }
+  if (edgeOffline) {
+    return `${gatewayName} is currently offline. Revocation stays pending on Core until the gateway reconnects and acknowledges it.`;
+  }
+  return "Requests revocation on the gateway. Temporary access ends once the gateway receives and acknowledges the revocation.";
+}
+
+export function RevokeTemporaryAllowAction({
+  edge,
+  edgeName,
+  edgeOffline,
+  allowId,
+  target,
+  flagged,
+  subdomains,
+  kind = "dns",
+  clientLabel,
+  pendingRequest,
+  profileLabel,
+  expiresAt,
+}: Readonly<{
+  edge: string;
+  edgeName: string;
+  edgeOffline: boolean;
+  allowId: string;
+  target: string;
+  flagged: ReadonlySet<string>;
+  subdomains: boolean;
+  kind?: "dns" | "ip";
+  clientLabel: string;
+  pendingRequest: boolean;
+  profileLabel?: string | null;
+  expiresAt?: string;
+}>) {
+  const { notify } = useLiveSession();
+  const revokeMutation = useRevokeTempAllow();
+  const gatewayName = escapeControl(edgeName || edge);
+  const title = pendingRequest ? "Cancel pending temporary allow?" : "Revoke temporary access?";
+  const submit = pendingRequest ? "Cancel request" : "Revoke access";
+  const rows: FactRow[] = [
+    { label: "Target", value: <code>{displayText(target, flagged)}</code> },
+    { label: "Scope", value: revokeScopeLabel(kind, subdomains) },
+    { label: "Client", value: escapeControl(clientLabel) },
+    {
+      label: "Gateway",
+      value: edgeOffline ? (
+        <>
+          {gatewayName} <State tone="amber">Offline</State>
+        </>
+      ) : (
+        gatewayName
+      ),
+    },
+    ...(profileLabel ? [{ label: "Profile", value: escapeControl(profileLabel) }] : []),
+    { label: "Request", value: <code>{escapeControl(allowId)}</code> },
+    ...(expiresAt ? [{ label: "Expires", value: timestamp(expiresAt) }] : []),
+  ];
+
+  async function applyRevoke() {
+    try {
+      await revokeMutation.mutateAsync({ edge, allowId });
+      notify(pendingRequest ? "Pending temporary allow revoked" : "Temporary allow revoke requested");
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  return (
+    <Action danger label="Revoke" title={title} submit={submit} apply={applyRevoke}>
+      <p>{revokeConsequenceText(pendingRequest, edgeOffline, gatewayName)}</p>
+      <FactList rows={rows} />
+    </Action>
+  );
 }
 
 function upsertAllowGrant(current: readonly AllowGrant[] | undefined, grant: AllowGrant): AllowGrant[] {
@@ -561,6 +723,10 @@ export function LiveTemporaryAllow({
     () => (grantsQuery.data ?? []).filter((g) => g.edge === detail.edge && g.record === detail.id),
     [grantsQuery.data, detail.edge, detail.id],
   );
+  const asOfMs = useGrantExpiryNow(matchingGrants, grantsQuery.dataUpdatedAt, () => {
+    void qc.invalidateQueries({ queryKey: qk.allowGrants({ edge: detail.edge, record: detail.id }) });
+    void qc.invalidateQueries({ queryKey: qk.logRecord(detail.id) });
+  });
 
   if (!isBlock) return null;
 
@@ -570,7 +736,7 @@ export function LiveTemporaryAllow({
   const unavailable = unavailableTempAllowInfo({
     matchingGrants,
     edgeOffline,
-    asOfMs: grantsQuery.dataUpdatedAt,
+    asOfMs,
     eligibility,
     dialogOpen,
     grantsError: grantsQuery.error,
@@ -711,13 +877,10 @@ export function QueryGrantsSection({
   existingFeedback?: ExistingGrantFeedback | null;
   onDismissExistingFeedback?: () => void;
 }>) {
-  const { notify } = useLiveSession();
+  const qc = useQueryClient();
   const isBlock = detail.decision === "block";
   const profilesQuery = useEntities("profiles", { enabled: isBlock });
   const grantsQuery = useAllowGrants({ edge: detail.edge, record: detail.id }, { enabled: isBlock });
-  const revokeMutation = useRevokeTempAllow();
-  const [revokeError, setRevokeError] = useState("");
-  const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const matching = useMemo(
     () => (grantsQuery.data ?? []).filter((g) => g.edge === detail.edge && g.record === detail.id),
@@ -727,12 +890,17 @@ export function QueryGrantsSection({
     () => new Map((profilesQuery.data ?? []).map((p) => [p.id, p.name || p.id])),
     [profilesQuery.data],
   );
+  const asOfMs = useGrantExpiryNow(matching, grantsQuery.dataUpdatedAt, () => {
+    void grantsQuery.refetch();
+    void qc.invalidateQueries({ queryKey: qk.logRecord(detail.id) });
+  });
 
   if (!isBlock) return null;
 
   const edge = edges?.find((e) => e.id === detail.edge);
   const edgeOffline = edge?.status ? !edge.status.online : false;
-  const asOfMs = grantsQuery.dataUpdatedAt;
+  const edgeName = edge?.name || detail.edge;
+  const clientDisplay = detail.device_context?.name || detail.mac || detail.device || detail.source_addr;
   const activeFeedback = existingFeedback?.recordId === detail.id ? existingFeedback : null;
 
   if (grantsQuery.error) {
@@ -777,14 +945,10 @@ export function QueryGrantsSection({
           onDismiss={onDismissExistingFeedback}
         />
       )}
-      {revokeError && (
-        <Note severity="warning" title="Revoke failed">
-          <p>{revokeError}</p>
-        </Note>
-      )}
       {matching.map((g) => {
         const status = describeGrantState(g, edgeOffline, asOfMs);
         const profileLabel = g.profile ? profileNames.get(g.profile) ?? g.profile : null;
+        const clientLabel = g.device || clientDisplay || g.source_addr;
         const rows: FactRow[] = [
           { label: "Request", value: <code>{escapeControl(g.id)}</code> },
           {
@@ -823,28 +987,19 @@ export function QueryGrantsSection({
             )}
             {status.canRevoke && (
               <div className="live-banner-actions">
-                <button
-                  type="button"
-                  className="action secondary"
-                  disabled={revokeMutation.isPending && revokingId === g.id}
-                  onClick={() => {
-                    setRevokeError("");
-                    setRevokingId(g.id);
-                    void revokeMutation
-                      .mutateAsync({ edge: g.edge, allowId: g.id })
-                      .then(() =>
-                        notify(
-                          status.kind === "pending"
-                            ? "Pending temporary allow revoked"
-                            : "Temporary allow revoke requested",
-                        ),
-                      )
-                      .catch((e: unknown) => setRevokeError(mapWriteError(e).message))
-                      .finally(() => setRevokingId(null));
-                  }}
-                >
-                  Revoke
-                </button>
+                <RevokeTemporaryAllowAction
+                  edge={g.edge}
+                  edgeName={edgeName}
+                  edgeOffline={edgeOffline}
+                  allowId={g.id}
+                  target={g.target}
+                  flagged={flagged}
+                  subdomains={g.subdomains}
+                  clientLabel={clientLabel}
+                  pendingRequest={status.kind === "pending"}
+                  profileLabel={profileLabel}
+                  expiresAt={status.effectiveExpiresAt}
+                />
               </div>
             )}
           </div>

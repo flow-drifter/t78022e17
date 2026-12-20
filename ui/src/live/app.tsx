@@ -74,7 +74,7 @@ import { LiveIdsPage, LiveSuricataCoverage } from "./ids";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
-import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
+import { LiveProfileInspector, LiveProfilesPage, type ProfileSaveNotice } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProviderInspector, LiveProvidersPage } from "./providers";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
@@ -496,6 +496,9 @@ function LiveInspectorContent({
   onRangeChange,
   go,
   dismiss,
+  guard,
+  profileSaveNotice,
+  onProfileSaveNotice,
 }: Readonly<{
   page: Page;
   id: string;
@@ -508,6 +511,9 @@ function LiveInspectorContent({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
+  guard: (action: () => void) => void;
+  profileSaveNotice?: ProfileSaveNotice;
+  onProfileSaveNotice: (profileId: string, notice: ProfileSaveNotice | null) => void;
 }>) {
   switch (page) {
     case "queries":
@@ -574,6 +580,9 @@ function LiveInspectorContent({
           onRangeChange={onRangeChange}
           go={go}
           dismiss={dismiss}
+          guard={guard}
+          saveNotice={profileSaveNotice}
+          onSaveNotice={onProfileSaveNotice}
         />
       );
     case "bundles":
@@ -1552,6 +1561,19 @@ function LiveAuthenticatedShell({
     ? sessionView.user.charAt(0).toUpperCase() + sessionView.user.slice(1)
     : "Admin";
 
+  const [profileSaveNotices, setProfileSaveNotices] = useState<Record<string, ProfileSaveNotice>>({});
+  const handleProfileSaveNotice = useCallback((profileId: string, notice: ProfileSaveNotice | null) => {
+    setProfileSaveNotices((prev) => {
+      if (notice === null) {
+        if (!Object.hasOwn(prev, profileId)) return prev;
+        const next = { ...prev };
+        Reflect.deleteProperty(next, profileId);
+        return next;
+      }
+      return { ...prev, [profileId]: notice };
+    });
+  }, []);
+
   const inspector =
     inspecting && id ? (
       <aside className="inspector" tabIndex={-1} ref={panel} aria-label="Details">
@@ -1567,6 +1589,9 @@ function LiveAuthenticatedShell({
           onRangeChange={setRange}
           go={go}
           dismiss={dismissInspector}
+          guard={guard}
+          profileSaveNotice={page === "profiles" ? profileSaveNotices[id] : undefined}
+          onProfileSaveNotice={handleProfileSaveNotice}
         />
       </aside>
     ) : null;

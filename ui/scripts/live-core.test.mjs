@@ -934,8 +934,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await page.getByLabel("Lookup time budget (ms)", { exact: true }).fill("250");
 
   // Attach block and allow bundles.
-  await page.getByRole("checkbox", { name: "Prof block" }).check();
-  await page.getByRole("checkbox", { name: "Prof allow" }).check();
+  await page.getByRole("checkbox", { name: "Prof block", exact: true }).check();
+  await page.getByRole("checkbox", { name: "Prof allow", exact: true }).check();
 
   // Configure query logging, custom IP block response (checking invalid input first), TTL, response checks, private reverse, and traffic alerts.
   await pickChoice(page, "Query log", "Blocked and problem queries");
@@ -974,7 +974,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   );
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await saveRes;
-  await page.getByText("Profile saved").waitFor();
+  await page.getByText("Profile saved", { exact: true }).waitFor();
 
   // 5. Reload /profiles/work and verify persisted policy, forward-zone assignment, and bidirectional navigation.
   await page.goto(core.adminUrl + "/profiles/work");
@@ -1075,7 +1075,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await page.getByRole("button", { name: /Duplicate profile/i }).click();
   assert.equal(await page.getByLabel("Profile ID").inputValue(), "work-copy");
   await page.getByRole("button", { name: "Create profile" }).click();
-  await page.getByText("Profile duplicated").waitFor();
+  await page.getByText("Profile duplicated", { exact: true }).waitFor();
   await page.waitForURL(/\/profiles\/work-copy$/);
   await page.reload();
   const dupResolved = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/profiles/work-copy/resolved");
@@ -1133,7 +1133,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   );
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await swapSaveRes;
-  await page.getByText("Profile saved").waitFor();
+  await page.getByText("Profile saved", { exact: true }).waitFor();
 
   const pausedSettings = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/settings");
   assert.equal(pausedSettings.crosscheck_paused, true);
