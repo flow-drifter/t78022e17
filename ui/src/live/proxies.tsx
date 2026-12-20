@@ -38,6 +38,7 @@ import {
   LiveDeleteSection,
   LiveReferences,
   ResourceAlertsSection,
+  SavedWarningsNote,
   alertDetailString,
   buildSecretOptions,
   buildStoreOptions,
@@ -223,7 +224,7 @@ interface ProxyDraftState {
 function hasControlChar(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.codePointAt(i) ?? 0;
-    if (code < 0x20 || code === 0x7f) return true;
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) return true;
   }
   return false;
 }
@@ -444,7 +445,7 @@ function pushFieldError(target: Record<string, string>, key: string, message: st
 
 function mapProxyIssueField(issue: Issue): string | null {
   if (issue.code === "proxy_unreachable_from") {
-    return issue.message.toLowerCase().includes("edge") ? "reachable_from.edges" : "reachable_from";
+    return issue.message.toLowerCase().startsWith("edge ") ? "reachable_from.edges" : "reachable_from";
   }
   return issue.field ?? null;
 }
@@ -1272,7 +1273,7 @@ export function LiveProxyInspector({
           noun="proxy"
           name={proxy.name || proxy.id}
           references={refsQuery.data}
-          referencesPending={refsQuery.isPending || refsQuery.isFetching}
+          referencesPending={refsQuery.isPending}
           referencesError={refsQuery.isError}
           onRetryReferences={() => void refsQuery.refetch()}
           onDelete={handleDelete}
@@ -1282,23 +1283,11 @@ export function LiveProxyInspector({
 
     return (
       <>
-        {activeWarnings.length > 0 && (
-          <div role="status">
-            <Note
-              severity="warning"
-              title={activeWarnings.length === 1 ? "Proxy saved with warning" : "Proxy saved with warnings"}
-              action={
-                <button type="button" className="text-link" onClick={() => setSavedWarnings(null)}>
-                  Dismiss
-                </button>
-              }
-            >
-              {activeWarnings.map((w, idx) => (
-                <p key={`${w.code}:${w.field ?? ""}:${idx}`}>{escapeControl(w.message)}</p>
-              ))}
-            </Note>
-          </div>
-        )}
+        <SavedWarningsNote
+          warnings={activeWarnings.map((w) => w.message)}
+          title={activeWarnings.length === 1 ? "Proxy saved with warning" : "Proxy saved with warnings"}
+          onDismiss={() => setSavedWarnings(null)}
+        />
         <Panels
           tab={tab}
           setTab={setTab}

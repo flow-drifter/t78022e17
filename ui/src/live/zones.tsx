@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Plus, Route, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
-import type { ForwardZoneDef, Outcome, ProfileDef, UpstreamGroupDef } from "@/api/types";
+import type { ForwardZoneDef, ProfileDef, UpstreamGroupDef } from "@/api/types";
 import { zoneUsers } from "@/features/network/references";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { ZONE_FALLBACK, label as termLabel, options as termOptions } from "@/lib/terms";
@@ -32,12 +32,17 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
+  SavedWarningsNote,
+  formatSavedNotice,
   liveCountText,
+  outcomeWarningMessages,
   shouldSelectLiveRow,
 } from "./references";
 import { mapWriteError, type WriteFeedback } from "./write-feedback";
 
 type ZoneFallback = NonNullable<ForwardZoneDef["fallback"]>;
+
+const pendingZoneWarnings = new Map<string, string[]>();
 
 function isZoneFallback(value: string): value is ZoneFallback {
   return value === "none" || value === "default";
@@ -239,26 +244,6 @@ function validateZoneSubmission(input: {
   }
 
   return errs;
-}
-
-function outcomeWarningMessages(outcome: Outcome | undefined): string[] {
-  if (!outcome || !Array.isArray(outcome.warnings)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const issue of outcome.warnings) {
-    const msg = typeof issue.message === "string" ? issue.message.trim() : "";
-    if (msg && !seen.has(msg)) {
-      seen.add(msg);
-      out.push(msg);
-    }
-  }
-  return out;
-}
-
-function formatSavedNotice(base: string, warnings: readonly string[]): string {
-  if (warnings.length === 0) return base;
-  const label = warnings.length === 1 ? "warning" : `${warnings.length} warnings`;
-  return `${base} (with ${label}: ${warnings.join("; ")})`;
 }
 
 function mapZoneWriteFields(mapped: WriteFeedback): Record<string, string> {
@@ -463,21 +448,7 @@ function ForwardZoneForm({
 
   return (
     <>
-      {savedWarnings.length > 0 && (
-        <Note
-          severity="warning"
-          title={savedWarnings.length === 1 ? "Saved with a warning" : "Saved with warnings"}
-          action={
-            <button type="button" className="text-link" onClick={() => setSavedWarnings([])}>
-              Dismiss
-            </button>
-          }
-        >
-          {savedWarnings.map((w) => (
-            <p key={w}>{escapeControl(w)}</p>
-          ))}
-        </Note>
-      )}
+      <SavedWarningsNote warnings={savedWarnings} onDismiss={() => setSavedWarnings([])} />
       <InlineEdit
         dirty={dirty}
         unsaved={isNew ? hasNewInput : dirty}
@@ -650,7 +621,15 @@ export function LiveForwardZoneInspector({
   const groupsQuery = useEntities("upstream-groups");
   const refsQuery = useReferences("forward_zone", zoneId, !isCreate);
   const deleteZone = useDeleteEntity("forward-zones");
-  const [createWarnings, setCreateWarnings] = useState<{ id: string; messages: string[] } | null>(null);
+  const [createWarnings, setCreateWarnings] = useState<string[]>(() =>
+    isCreate ? [] : (pendingZoneWarnings.get(zoneId) ?? []),
+  );
+
+  useEffect(() => {
+    if (!isCreate) {
+      pendingZoneWarnings.delete(zoneId);
+    }
+  }, [isCreate, zoneId]);
 
   if (isCreate) {
     return (
@@ -665,7 +644,11 @@ export function LiveForwardZoneInspector({
           <div className="tab-body">
             <ForwardZoneForm
               onSaved={(id, warnings) => {
-                setCreateWarnings(warnings.length > 0 ? { id, messages: warnings } : null);
+                if (warnings.length > 0) {
+                  pendingZoneWarnings.set(id, warnings);
+                } else {
+                  pendingZoneWarnings.delete(id);
+                }
                 go("zones", id);
               }}
               onCancel={dismiss}
@@ -678,7 +661,6 @@ export function LiveForwardZoneInspector({
 
   const zone = zonesQuery.data?.find((z) => z.id === zoneId);
   const groups = groupsQuery.data;
-  const activeCreateWarnings = createWarnings?.id === zoneId ? createWarnings.messages : [];
 
   async function handleDelete() {
     await deleteZone.mutateAsync(zoneId);
@@ -729,21 +711,7 @@ export function LiveForwardZoneInspector({
           )}
         </Identity>
 
-        {activeCreateWarnings.length > 0 && (
-          <Note
-            severity="warning"
-            title={activeCreateWarnings.length === 1 ? "Saved with a warning" : "Saved with warnings"}
-            action={
-              <button type="button" className="text-link" onClick={() => setCreateWarnings(null)}>
-                Dismiss
-              </button>
-            }
-          >
-            {activeCreateWarnings.map((w) => (
-              <p key={w}>{escapeControl(w)}</p>
-            ))}
-          </Note>
-        )}
+        <SavedWarningsNote warnings={createWarnings} onDismiss={() => setCreateWarnings([])} />
 
         <Section title="Routing">
           <FactList
@@ -794,7 +762,7 @@ export function LiveForwardZoneInspector({
               <ForwardZoneForm
                 key={id}
                 existing={zone}
-                onSaved={() => setCreateWarnings(null)}
+                onSaved={() => setCreateWarnings([])}
                 onCancel={dismiss}
               />
             ),

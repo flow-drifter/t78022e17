@@ -83,7 +83,14 @@ import {
   type LookupPresetRef,
 } from "./lookup-editor";
 import { useLiveSession } from "./provider";
-import { EntityConflictBanner, InspectorErrorState, LiveDeleteSection, LiveReferences } from "./references";
+import {
+  EntityConflictBanner,
+  InspectorErrorState,
+  LiveDeleteSection,
+  LiveReferences,
+  SavedWarningsNote,
+  outcomeWarningMessages,
+} from "./references";
 import { mapWriteError } from "./write-feedback";
 
 const pendingCreateWarnings = new Map<string, string[]>();
@@ -91,35 +98,6 @@ const pendingCreateWarnings = new Map<string, string[]>();
 function comparableLookupStored(raw: unknown): Record<string, unknown> {
   // Exclude volatile server-managed fields updated asynchronously by self-tests or cache flushes.
   return omitKey(omitKey(asRecord(raw), "last_self_test"), "cache_generation");
-}
-
-function SavedWarningsNote({
-  warnings,
-  onDismiss,
-}: Readonly<{
-  warnings: readonly string[];
-  onDismiss: () => void;
-}>) {
-  if (warnings.length === 0) return null;
-  return (
-    <div role="status">
-      <Note
-        severity="warning"
-        title="Saved with warnings"
-        action={
-          <button type="button" className="text-link" onClick={onDismiss}>
-            Dismiss
-          </button>
-        }
-      >
-        <ul>
-          {warnings.map((w) => (
-            <li key={w}>{w}</li>
-          ))}
-        </ul>
-      </Note>
-    </div>
-  );
 }
 
 function degradedMessage(status: LookupProviderStatus): { severity: "critical" | "warning"; title: string; body: ReactNode } {
@@ -873,7 +851,7 @@ function LookupSettingsForm({
               }
             },
       });
-      const warnings = outcome.warnings.map((w) => w.message).filter(Boolean);
+      const warnings = outcomeWarningMessages(outcome);
       onSavedWarnings(warnings);
       resetDraft();
       notify(warnings.length > 0 ? "Lookup provider saved with warnings" : "Lookup provider saved");
@@ -912,7 +890,7 @@ function LookupSettingsForm({
         )
       }
     >
-      <SavedWarningsNote warnings={savedWarnings} onDismiss={() => onSavedWarnings([])} />
+      <SavedWarningsNote warnings={savedWarnings} title="Saved with warnings" onDismiss={() => onSavedWarnings([])} />
       <div className="field">
         <label htmlFor="lookup-name">Name</label>
         <input
@@ -1077,7 +1055,7 @@ function NewLookupProviderDialog({
     }
     try {
       const outcome = await saveProvider.mutateAsync({ body: buildLookupPayload(computedId, draft) });
-      const warnings = outcome.warnings.map((w) => w.message).filter(Boolean);
+      const warnings = outcomeWarningMessages(outcome);
       if (warnings.length > 0) {
         pendingCreateWarnings.set(computedId, warnings);
       }
@@ -1465,7 +1443,7 @@ export function LiveLookupInspector({
             </>
           )}
         </Identity>
-        <SavedWarningsNote warnings={savedWarnings} onDismiss={() => setSavedWarnings([])} />
+        <SavedWarningsNote warnings={savedWarnings} title="Saved with warnings" onDismiss={() => setSavedWarnings([])} />
         {statusQuery.error && (
           <Note
             severity="warning"

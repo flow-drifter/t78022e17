@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
-import type { Alert, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
+import type { Alert, Outcome, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { icons } from "../../console/icons";
 import { AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
@@ -244,6 +244,55 @@ export function EntityConflictBanner({
             Save mine over it
           </button>
         </div>
+      </Note>
+    </div>
+  );
+}
+
+export function outcomeWarningMessages(outcome: Outcome | undefined): string[] {
+  if (!outcome || !Array.isArray(outcome.warnings)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const issue of outcome.warnings) {
+    const msg = typeof issue.message === "string" ? issue.message.trim() : "";
+    if (msg && !seen.has(msg)) {
+      seen.add(msg);
+      out.push(msg);
+    }
+  }
+  return out;
+}
+
+export function formatSavedNotice(base: string, warnings: readonly string[]): string {
+  if (warnings.length === 0) return base;
+  const label = warnings.length === 1 ? "warning" : `${warnings.length} warnings`;
+  return `${base} (with ${label}: ${warnings.join("; ")})`;
+}
+
+export function SavedWarningsNote({
+  warnings,
+  onDismiss,
+  title,
+}: Readonly<{
+  warnings: readonly string[];
+  onDismiss: () => void;
+  title?: string;
+}>) {
+  if (warnings.length === 0) return null;
+  return (
+    <div role="status">
+      <Note
+        severity="warning"
+        title={title ?? (warnings.length === 1 ? "Saved with a warning" : "Saved with warnings")}
+        action={
+          <button type="button" className="text-link" onClick={onDismiss}>
+            Dismiss
+          </button>
+        }
+      >
+        {warnings.map((w) => (
+          <p key={w}>{escapeControl(w)}</p>
+        ))}
       </Note>
     </div>
   );

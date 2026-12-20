@@ -10,7 +10,6 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
-import { groupUsers } from "@/features/network/references";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { NetStore } from "@/test/net-model";
@@ -1317,12 +1316,9 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     const groupPuts: Record<string, unknown>[] = [];
     const deletedGroups: string[] = [];
 
-    // Unit verify groupUsers & groupConsumerRequirements include active direct HTTP lookup dns_group and ignore proxied HTTP lookup dns_group.
+    // Unit verify groupConsumerRequirements includes active direct HTTP lookup dns_group and ignores proxied HTTP lookup dns_group.
     const directHttpLookup: LookupProviderDef = { id: "lp-direct", name: "Direct Intel", module: "http_json", dns_group: "g-edit" };
     const proxiedHttpLookup: LookupProviderDef = { id: "lp-proxied", name: "Proxied Intel", module: "http_json", proxy: "px-1", dns_group: "g-edit" };
-    const users = groupUsers("g-edit", [], [], { lookupProviders: [directHttpLookup, proxiedHttpLookup] });
-    expect(users).toHaveLength(1);
-    expect(users[0]?.label).toBe("Direct Intel");
     const reqsDirect = groupConsumerRequirements("g-edit", { profiles: [], zones: [], lookups: [directHttpLookup], edges: [] });
     expect(reqsDirect.requiresCore).toBe(true);
     expect(reqsDirect.requiresEncrypted).toBe(true);

@@ -661,6 +661,27 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
           };
         },
       },
+      {
+        method: "POST",
+        path: "/forward-zones",
+        body: (c: Call) => {
+          const created = c.body as ForwardZoneDef;
+          zones = [...zones, created];
+          return reply(201, {
+            id: created.id,
+            entity: created,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "forward_zone",
+                id: created.id,
+                code: "fallback_private",
+                message: "Created private zone falls back to default upstream when down.",
+              },
+            ],
+          });
+        },
+      },
     ]);
 
     renderLive("/zones/corp-lan/settings");
@@ -696,6 +717,22 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     await pickChoice("Upstream group", "Cloudflare");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(zones[0]?.group).toBe("g-cf"));
+
+    // Creating a new forward zone with Core warnings preserves the warning banner across inspector remount.
+    fireEvent.click(screen.getByRole("button", { name: /New forward zone/i }));
+    await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
+    fireEvent.change(await screen.findByLabelText("DNS zone"), { target: { value: "warn.internal" } });
+    await pickChoice("Upstream group", "Cloudflare");
+    await pickChoice("While the group is down", "Use the profile's upstream group");
+    fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/zones/warn-internal"));
+    const inspector = document.querySelector(".inspector") as HTMLElement;
+    expect(await within(inspector).findByText("Saved with a warning")).toBeInTheDocument();
+    expect(
+      within(inspector).getByText("Created private zone falls back to default upstream when down."),
+    ).toBeInTheDocument();
+    fireEvent.click(within(inspector).getByRole("button", { name: "Dismiss" }));
+    expect(within(inspector).queryByText("Saved with a warning")).not.toBeInTheDocument();
   });
 
   it("enforces edge reachability on profile-assigned zones only, ignores late nested group creation after switching drafts, and shows Check a name local caveats", async () => {

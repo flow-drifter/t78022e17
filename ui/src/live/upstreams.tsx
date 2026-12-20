@@ -20,7 +20,6 @@ import {
 import type {
   EdgeView,
   GroupMemberHealth,
-  Outcome,
   ProxyDef,
   ResolvedView,
   TrustStoreDef,
@@ -89,7 +88,10 @@ import {
   InspectorErrorState,
   LiveDeleteSection,
   LiveReferences,
+  SavedWarningsNote,
   buildStoreOptions,
+  formatSavedNotice,
+  outcomeWarningMessages,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -133,51 +135,6 @@ function protocolOptions() {
     { value: "udp", label: "Plain DNS (UDP)" },
     { value: "tcp", label: "Plain DNS (TCP)" },
   ];
-}
-
-function outcomeWarningMessages(outcome: Outcome | undefined): string[] {
-  if (!outcome || !Array.isArray(outcome.warnings)) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const issue of outcome.warnings) {
-    const msg = typeof issue.message === "string" ? issue.message.trim() : "";
-    if (msg && !seen.has(msg)) {
-      seen.add(msg);
-      out.push(msg);
-    }
-  }
-  return out;
-}
-
-function formatSavedNotice(base: string, warnings: readonly string[]): string {
-  if (warnings.length === 0) return base;
-  const label = warnings.length === 1 ? "warning" : `${warnings.length} warnings`;
-  return `${base} (with ${label}: ${warnings.join("; ")})`;
-}
-
-function SavedWarningsNote({
-  warnings,
-  onDismiss,
-}: Readonly<{
-  warnings: readonly string[];
-  onDismiss: () => void;
-}>) {
-  if (warnings.length === 0) return null;
-  return (
-    <Note
-      severity="warning"
-      title={warnings.length === 1 ? "Saved with a warning" : "Saved with warnings"}
-      action={
-        <button type="button" className="text-link" onClick={onDismiss}>
-          Dismiss
-        </button>
-      }
-    >
-      {warnings.map((w) => (
-        <p key={w}>{escapeControl(w)}</p>
-      ))}
-    </Note>
-  );
 }
 
 function clearErrorKeys(prev: Record<string, string>, keys: readonly string[]): Record<string, string> {

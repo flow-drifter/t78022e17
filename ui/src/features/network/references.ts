@@ -62,14 +62,13 @@ export interface GroupNamers {
 
 /**
  * What names an upstream group: the profiles that resolve through it, the forward zones that send
- * their names to it, core's own resolver, the cross-check, the DNSSEC audit, `dns` lookup
- * providers whose verdict queries go to its members, and direct (unproxied) HTTP lookup providers
- * whose endpoint hostnames resolve through it. Core refuses to delete a group any of these names.
+ * their names to it, core's own resolver, the cross-check, the DNSSEC audit, and the `dns` lookup
+ * providers whose verdict queries go to its members. Core refuses to delete a group any of these
+ * names.
  */
 export function groupUsers(id: string, profiles: ProfileDef[], zones: ForwardZoneDef[], more: GroupNamers = {}): Consumer[] {
   const cc = more.settings?.crosscheck;
   const audit = more.settings?.dnssec;
-  const providers = more.lookupProviders ?? [];
   return [
     ...profiles
       .filter((p) => p.upstream_group === id)
@@ -82,12 +81,9 @@ export function groupUsers(id: string, profiles: ProfileDef[], zones: ForwardZon
     ...(audit?.group === id
       ? [{ kind: "Setting", label: "DNSSEC audit", to: "/settings" as const, search: { tab: "dnssec" }, effect: audit.audit?.enabled === false ? "names it (the audit is off)" : "asks it for the keys that sign audited answers" }]
       : []),
-    ...providers
+    ...(more.lookupProviders ?? [])
       .filter((p) => lookupGroupOf(p) === id)
       .map((p) => ({ kind: "Lookup provider", label: p.name || p.id || "", to: "/lookup-providers/$providerId" as const, params: { providerId: p.id ?? "" }, effect: "sends its verdict queries to it" })),
-    ...providers
-      .filter((p) => p.module !== "dns" && !p.proxy && p.dns_group === id)
-      .map((p) => ({ kind: "Lookup provider", label: p.name || p.id || "", to: "/lookup-providers/$providerId" as const, params: { providerId: p.id ?? "" }, effect: "resolves its endpoint hostnames through it" })),
   ];
 }
 
