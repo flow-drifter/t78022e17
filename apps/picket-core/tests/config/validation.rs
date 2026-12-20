@@ -126,6 +126,42 @@ fn profile_ids() {
         .unwrap();
 }
 
+/// #1413: a bundle's feed entry names its feed, and a field it doesn't know is refused, so a
+/// misspelt `rule_types` can't silently take every rule type. `rule_types` and `tier` stay
+/// optional.
+#[test]
+fn a_bundle_feed_names_its_feed_and_nothing_unknown() {
+    let mut c = Cfg::new();
+    c.ok(EntityKind::Feed, feed("f"));
+    let with = |entry: Value| json!({"id": "b", "name": "b", "purpose": "block", "feeds": [entry]});
+    for (entry, says) in [
+        (json!({"id": "f", "tier": "auto"}), "unknown field `id`"),
+        (json!({"tier": "hot"}), "missing field `feed`"),
+        (
+            json!({"feed": "f", "rule_type": ["domain"]}),
+            "unknown field `rule_type`",
+        ),
+        (json!({"feed": "f", "teir": "cold"}), "unknown field `teir`"),
+    ] {
+        match c.create(EntityKind::Bundle, with(entry.clone())) {
+            Err(CoreError::Invalid(m)) => assert!(m.contains(says), "{entry}: {m}"),
+            other => panic!("{entry}: expected a refusal naming {says}, got {other:?}"),
+        }
+    }
+    assert!(!c.model().bundles.contains_key("b"), "nothing refused is stored");
+    c.ok(EntityKind::Bundle, with(json!({"feed": "f"})));
+    let b = &c.model().bundles["b"];
+    assert_eq!(
+        b.feeds,
+        [picket_core::config::model::BundleFeed {
+            feed: "f".into(),
+            rule_types: None,
+            tier: None
+        }],
+        "every rule type, the default tier"
+    );
+}
+
 #[test]
 fn trial_bundles() {
     let mut c = Cfg::new();
@@ -1363,6 +1399,19 @@ fn every_upstream_names_its_operator() {
     );
     assert!(!picket_core::config::validate::is_operator("Cloudflare"));
     assert!(picket_core::config::validate::is_operator("cloudflare"));
+    // TCP as UDP: a custom endpoint names it, whatever its protocol (#1413) …
+    let mut tcp = plain(None);
+    tcp["id"] = json!("dnsmasq-tcp");
+    tcp["protocol"] = json!("tcp");
+    refused(c.create(EntityKind::Upstream, tcp.clone()), "operator_missing");
+    tcp["operator"] = json!("lan");
+    c.ok(EntityKind::Upstream, tcp);
+    // … while one built from a preset inherits its preset's.
+    c.ok(
+        EntityKind::Upstream,
+        json!({"id": "q9", "name": "q", "preset": {"id": "quad9", "params": {"transport": "dot"}}}),
+    );
+    assert_eq!(c.model().upstreams["q9"].operator.as_deref(), Some("quad9"));
 }
 
 #[test]

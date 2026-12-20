@@ -1499,7 +1499,7 @@ function inferBlockingBundle(
     (b) =>
       Boolean(b.id) &&
       blockIds.has(b.id ?? "") &&
-      (b.feeds ?? []).some((member) => Boolean(member.feed) && feedSet.has(member.feed ?? "")),
+      (b.feeds ?? []).some((member) => Boolean(member.feed) && feedSet.has(member.feed)),
   );
   return matching.length === 1 ? matching[0]?.id : undefined;
 }
