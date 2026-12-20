@@ -230,6 +230,32 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await waitFor(() => expect(panel.getAllByText(/no longer present in Core/)).toHaveLength(2));
   });
 
+  it("allows removing a saved additional profile without changing the default during a profile outage", async () => {
+    const routes = baseNetworkRoutes({
+      bindings: () => [
+        makeBinding({ id: "b1", profile: "home" }),
+        makeBinding({ id: "b2", profile: "kids", additional: true }),
+      ],
+      extra: [{
+        method: "POST",
+        path: "/unifi/preview",
+        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+      }],
+    });
+    const api = mockApi(routes);
+    const { qc } = renderLive("/networks/e1%3Alan/settings");
+    await screen.findByRole("checkbox", { name: "Kids Strict" });
+    routes.unshift({ method: "GET", path: "/profiles", status: 503, body: { error: { code: "unavailable", message: "Unavailable" } } });
+    await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
+    await screen.findByText("Showing last loaded profiles");
+    expect(screen.queryByRole("checkbox", { name: "Work DNS" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Kids Strict" }));
+    expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Home Safe");
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await screen.findByText(/Preview ready/);
+    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({ upsert: [], delete: ["b2"] });
+  });
+
   it("can remove just a missing additional profile and reconfirm the default after a refresh failure", async () => {
     const routes = baseNetworkRoutes({
       bindings: () => [
