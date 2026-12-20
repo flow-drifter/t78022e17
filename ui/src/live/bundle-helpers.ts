@@ -28,7 +28,7 @@ export function sameBundleFeeds(a: readonly BundleFeed[], b: readonly BundleFeed
   if (a.length !== b.length) return false;
   return a.every((m, idx) => {
     const o = b[idx];
-    if (!o || m.feed !== o.feed) return false;
+    if (o?.feed !== m.feed) return false;
     if (memberTier(m) !== memberTier(o)) return false;
     const ra = m.rule_types ? [...m.rule_types].toSorted((x, y) => x.localeCompare(y)).join(",") : "";
     const rb = o.rule_types ? [...o.rule_types].toSorted((x, y) => x.localeCompare(y)).join(",") : "";

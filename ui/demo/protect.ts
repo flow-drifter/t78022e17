@@ -212,96 +212,105 @@ function followTrials(p: Protect, profile: string, before: string[], after: stri
  * configuration change does next: core names a new configuration for every edge.
  */
 export function protect(s: DemoState, req: DemoRequest): Answer | null {
-  const { method, path, seg, q, body, now, publish } = req;
+  const { method, seg } = req;
   const p = protectOf(s);
-  if (method === "GET") {
-    if (path === "/trial-results" || (path === "/metrics" && q.get("series") === "trial_would_block")) {
-      const span = windowOf(q);
-      if (span === null) return badWindow;
-      return ok(path === "/trial-results" ? trialResults(s, q, span, now) : trialMetric(s, q, span, now));
-    }
-    if (path === "/config-changes") {
-      const older = (s.fixtures["/config-changes"] as { items: ConfigChange[] }).items;
-      const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
-      return ok({ items: [...p.journal, ...older].slice(0, limit), next_cursor: null });
-    }
-    if (path === "/lookup-providers/q9/status") {
-      const captured = s.fixtures[path] as { cache_generation: string; last_self_test: object };
-      return ok({
-        ...captured,
-        calls: 2_310,
-        errors: 4,
-        timeouts: 3,
-        error_rate: 4 / 2_310,
-        latency_ms: { p50: 14, p99: 61 },
-        queue: 1,
-        queue_by_reason: { recheck: 1 },
-        verdicts: 1_846,
-        tombstones: 6,
-        blocks: 37,
-        verdict_set: { head: hex("verdict-set:q9"), generation: captured.cache_generation, seq: 12, base_records: 1_610, overlay_entries: 236, overlay_bytes: 18_400, base_at: iso(now - 31 * HOUR), published_at: iso(now - HOUR / 4) },
-        last_self_test: { ...captured.last_self_test, at: iso(Math.floor(now / HOUR) * HOUR), next_at: iso(Math.ceil((now + 1) / HOUR) * HOUR) },
-      });
-    }
-    if (path === "/lookup-providers") return ok({ items: [s.fixtures["/lookup-providers/q9"]], next_cursor: null });
-    return null;
-  }
+  if (method === "GET") return protectGet(s, p, req);
   if (seg[0] !== "profiles") return null;
-  const def = body as ProfileDef;
-  if (method === "POST" && seg.length === 1) {
-    const id = def.id ?? "";
-    const dnsName = def.dns_name ?? id;
-    if (!isProfileId(id)) return refused([{ field: "id", code: "bad_profile_id", message: `"${id}" is not a profile id` }], id);
-    if (!isDnsLabel(dnsName)) return refused([{ field: "dns_name", code: "bad_dns_name", message: `"${dnsName}" is not a valid DNS name` }], id);
-    if (s.profiles.some((x) => x.id === id)) return { status: 409, body: { error: { code: "conflict", message: `a profile with the id ${id} exists` } } };
-    if (s.profiles.some((x) => (x.dns_name || x.id) === dnsName)) return refused([{ field: "dns_name", code: "duplicate_dns_name", message: `another profile uses the DNS name "${dnsName}"` }], id);
-    // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
-    const nextIntent = { ...(def as Record<string, unknown>), dns_name: dnsName, system: false };
-    intents(s, "profiles").set(id, nextIntent);
-    const created = { ...(profileIntentView(nextIntent).effective as ProfileDef), system: false };
-    s.profiles.push(created);
-    followTrials(p, id, [], created.trial_bundles ?? [], now);
-    p.journal.unshift(change(++p.seq, now, id, { op: "create", after: created }));
-    publish();
-    return { status: 201, body: { id, entity: created, warnings: [] } };
-  }
+  if (method === "POST" && seg.length === 1) return createProfile(s, p, req);
   const i = s.profiles.findIndex((x) => x.id === seg[1]);
   const before = s.profiles[i];
   if (seg.length !== 2 || !seg[1] || !before) return method === "PUT" || method === "DELETE" ? { status: 404, body: { error: { code: "not_found", message: "no such profile" } } } : null;
-  if (method === "PUT") {
-    // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
-    // Kept only once the save is taken: a refused one changes nothing, its view included.
-    const dnsName = def.dns_name ?? before.dns_name ?? before.id ?? "";
-    if (!isDnsLabel(dnsName)) return refused([{ field: "dns_name", code: "bad_dns_name", message: `"${dnsName}" is not a valid DNS name` }], seg[1]);
-    if (s.profiles.some((x) => x.id !== before.id && (x.dns_name || x.id) === dnsName)) return refused([{ field: "dns_name", code: "duplicate_dns_name", message: `another profile uses the DNS name "${dnsName}"` }], seg[1]);
-    const intent = { ...(def as Record<string, unknown>), id: before.id, dns_name: dnsName, system: before.system };
-    const after = { ...(profileIntentView(intent).effective as ProfileDef), id: before.id, dns_name: dnsName, system: before.system };
-    const twice = (after.trial_bundles ?? []).filter((b) => (after.block ?? []).includes(b));
-    if (twice.length > 0) return refused([{ field: "trial_bundles", code: "trial_in_block", message: `${twice.join(", ")} is also a block bundle of the profile` }], seg[1]);
-    intents(s, "profiles").set(before.id ?? seg[1], intent);
-    const changes = diffOf(before, after);
-    s.profiles[i] = after;
-    if (Object.keys(changes).length > 0) {
-      followTrials(p, seg[1], before.trial_bundles ?? [], after.trial_bundles ?? [], now);
-      p.journal.unshift(change(++p.seq, now, seg[1], { op: "update", changes }));
-      publish();
-    }
-    return ok({ id: seg[1], entity: after, warnings: [] });
-  }
-  if (method === "DELETE") {
-    if (s.unifi.bindings.some(b => b.profile === seg[1])) return { status: 409, body: { error: { code: "conflict", message: "A network uses the profile." } } };
-    if (before.system) return { status: 409, body: { error: { code: "conflict", message: "a system profile cannot be deleted" } } };
-    s.profiles.splice(i, 1);
-    // Its groups and tags go with it.
-    for (const d of s.unifi.stations) {
-      d.profiles = d.profiles.filter(p => p !== seg[1]);
-      d.allowed = d.allowed.filter(p => p !== seg[1]);
-    }
-    intents(s, "profiles").delete(seg[1]);
-    followTrials(p, seg[1], before.trial_bundles ?? [], [], now);
-    p.journal.unshift(change(++p.seq, now, seg[1], { op: "delete", before }));
-    publish();
-    return ok({ id: seg[1], entity: null, warnings: [] });
-  }
+  if (method === "PUT") return updateProfile(s, p, req, i, before, seg[1]);
+  if (method === "DELETE") return deleteProfile(s, p, req, i, before, seg[1]);
   return null;
+}
+
+function protectGet(s: DemoState, p: Protect, { path, q, now }: DemoRequest): Answer | null {
+  if (path === "/trial-results" || (path === "/metrics" && q.get("series") === "trial_would_block")) {
+    const span = windowOf(q);
+    if (span === null) return badWindow;
+    return ok(path === "/trial-results" ? trialResults(s, q, span, now) : trialMetric(s, q, span, now));
+  }
+  if (path === "/config-changes") {
+    const older = (s.fixtures["/config-changes"] as { items: ConfigChange[] }).items;
+    const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
+    return ok({ items: [...p.journal, ...older].slice(0, limit), next_cursor: null });
+  }
+  if (path === "/lookup-providers/q9/status") {
+    const captured = s.fixtures[path] as { cache_generation: string; last_self_test: object };
+    return ok({
+      ...captured,
+      calls: 2_310,
+      errors: 4,
+      timeouts: 3,
+      error_rate: 4 / 2_310,
+      latency_ms: { p50: 14, p99: 61 },
+      queue: 1,
+      queue_by_reason: { recheck: 1 },
+      verdicts: 1_846,
+      tombstones: 6,
+      blocks: 37,
+      verdict_set: { head: hex("verdict-set:q9"), generation: captured.cache_generation, seq: 12, base_records: 1_610, overlay_entries: 236, overlay_bytes: 18_400, base_at: iso(now - 31 * HOUR), published_at: iso(now - HOUR / 4) },
+      last_self_test: { ...captured.last_self_test, at: iso(Math.floor(now / HOUR) * HOUR), next_at: iso(Math.ceil((now + 1) / HOUR) * HOUR) },
+    });
+  }
+  if (path === "/lookup-providers") return ok({ items: [s.fixtures["/lookup-providers/q9"]], next_cursor: null });
+  return null;
+}
+
+function createProfile(s: DemoState, p: Protect, { body, now, publish }: DemoRequest): Answer {
+  const def = body as ProfileDef;
+  const id = def.id ?? "";
+  const dnsName = def.dns_name ?? id;
+  if (!isProfileId(id)) return refused([{ field: "id", code: "bad_profile_id", message: `"${id}" is not a profile id` }], id);
+  if (!isDnsLabel(dnsName)) return refused([{ field: "dns_name", code: "bad_dns_name", message: `"${dnsName}" is not a valid DNS name` }], id);
+  if (s.profiles.some((x) => x.id === id)) return { status: 409, body: { error: { code: "conflict", message: `a profile with the id ${id} exists` } } };
+  if (s.profiles.some((x) => (x.dns_name || x.id) === dnsName)) return refused([{ field: "dns_name", code: "duplicate_dns_name", message: `another profile uses the DNS name "${dnsName}"` }], id);
+  // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
+  const nextIntent = { ...(def as Record<string, unknown>), dns_name: dnsName, system: false };
+  intents(s, "profiles").set(id, nextIntent);
+  const created = { ...(profileIntentView(nextIntent).effective as ProfileDef), system: false };
+  s.profiles.push(created);
+  followTrials(p, id, [], created.trial_bundles ?? [], now);
+  p.journal.unshift(change(++p.seq, now, id, { op: "create", after: created }));
+  publish();
+  return { status: 201, body: { id, entity: created, warnings: [] } };
+}
+
+function updateProfile(s: DemoState, p: Protect, { body, now, publish }: DemoRequest, i: number, before: ProfileDef, id: string): Answer {
+  const def = body as ProfileDef;
+  // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
+  // Kept only once the save is taken: a refused one changes nothing, its view included.
+  const dnsName = def.dns_name ?? before.dns_name ?? before.id ?? "";
+  if (!isDnsLabel(dnsName)) return refused([{ field: "dns_name", code: "bad_dns_name", message: `"${dnsName}" is not a valid DNS name` }], id);
+  if (s.profiles.some((x) => x.id !== before.id && (x.dns_name || x.id) === dnsName)) return refused([{ field: "dns_name", code: "duplicate_dns_name", message: `another profile uses the DNS name "${dnsName}"` }], id);
+  const intent = { ...(def as Record<string, unknown>), id: before.id, dns_name: dnsName, system: before.system };
+  const after = { ...(profileIntentView(intent).effective as ProfileDef), id: before.id, dns_name: dnsName, system: before.system };
+  const twice = (after.trial_bundles ?? []).filter((b) => (after.block ?? []).includes(b));
+  if (twice.length > 0) return refused([{ field: "trial_bundles", code: "trial_in_block", message: `${twice.join(", ")} is also a block bundle of the profile` }], id);
+  intents(s, "profiles").set(before.id ?? id, intent);
+  const changes = diffOf(before, after);
+  s.profiles[i] = after;
+  if (Object.keys(changes).length > 0) {
+    followTrials(p, id, before.trial_bundles ?? [], after.trial_bundles ?? [], now);
+    p.journal.unshift(change(++p.seq, now, id, { op: "update", changes }));
+    publish();
+  }
+  return ok({ id, entity: after, warnings: [] });
+}
+
+function deleteProfile(s: DemoState, p: Protect, { now, publish }: DemoRequest, i: number, before: ProfileDef, id: string): Answer {
+  if (s.unifi.bindings.some(b => b.profile === id)) return { status: 409, body: { error: { code: "conflict", message: "A network uses the profile." } } };
+  if (before.system) return { status: 409, body: { error: { code: "conflict", message: "a system profile cannot be deleted" } } };
+  s.profiles.splice(i, 1);
+  // Its groups and tags go with it.
+  for (const d of s.unifi.stations) {
+    d.profiles = d.profiles.filter(p => p !== id);
+    d.allowed = d.allowed.filter(p => p !== id);
+  }
+  intents(s, "profiles").delete(id);
+  followTrials(p, id, before.trial_bundles ?? [], [], now);
+  p.journal.unshift(change(++p.seq, now, id, { op: "delete", before }));
+  publish();
+  return ok({ id, entity: null, warnings: [] });
 }

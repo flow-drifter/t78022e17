@@ -1661,6 +1661,7 @@ interface PortDraft {
 }
 
 type BindDraftKey = "webBind" | "downloadsBind" | "edgeBind";
+type SettingsPatch = Record<string, Record<string, number | string | null>>;
 
 const CORE_BIND_SPECS: ReadonlyArray<{
   draftKey: BindDraftKey;
@@ -1836,7 +1837,7 @@ function appendCoreBindPatch(
   settings: SettingsView["settings"],
   normalizedBinds: Record<BindDraftKey, string | null>,
   isBindDirty: (spec: (typeof CORE_BIND_SPECS)[number]) => boolean,
-  patch: Record<string, Record<string, number | string | null>>,
+  patch: SettingsPatch,
   changes: RestartSettingChange[],
 ) {
   for (const spec of CORE_BIND_SPECS) {
@@ -1870,11 +1871,11 @@ function buildCorePortsPatchAndChanges({
   httpPortDirty: boolean;
   isBindDirty: (spec: (typeof CORE_BIND_SPECS)[number]) => boolean;
 }): {
-  patch: Record<string, Record<string, number | string | null>>;
+  patch: SettingsPatch;
   changes: RestartSettingChange[];
   anyPortChanged: boolean;
 } {
-  const patch: Record<string, Record<string, number | string | null>> = {};
+  const patch: SettingsPatch = {};
   const changes: RestartSettingChange[] = [];
   let anyPortChanged = false;
   for (const [key] of ADMIN_CORE_PORTS) {

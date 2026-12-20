@@ -718,7 +718,9 @@ async fn retire_deleted_networks(
                     else {
                         return Err(CoreError::Conflict("unifi_inventory_changed".into()));
                     };
-                    let removed = removed_side.lock().unwrap_or_else(|e| e.into_inner());
+                    let removed = removed_side
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if removed.iter().any(|id| !confirmed.contains(id)) {
                         return Err(CoreError::Conflict("unifi_inventory_changed".into()));
                     }

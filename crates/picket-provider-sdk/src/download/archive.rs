@@ -747,6 +747,28 @@ fn add(names: &mut BTreeMap<String, Entry>, path: &str, entry: Entry, limits: &L
     Ok(())
 }
 
+/// Reads the rest of a tar stream after its first zero block: a second zero block, then only
+/// zero padding.
+fn end_of_archive(input: &mut dyn Read, block: &mut [u8; 512]) -> Result<()> {
+    fill(input, block, || {
+        truncated("the stream ends before the second end-of-archive block")
+    })?;
+    ensure!(*block == [0; 512], malformed("data follows a single zero block"));
+    loop {
+        let n = input.read(block)?;
+        if n == 0 {
+            return Ok(());
+        }
+        ensure!(
+            block[..n].iter().all(|b| *b == 0),
+            refuse(
+                ArchiveRefusal::TrailingData,
+                "non-zero bytes follow the end-of-archive blocks"
+            )
+        );
+    }
+}
+
 fn tar_members(
     input: &mut dyn Read,
     limits: &Limits,
@@ -770,23 +792,7 @@ fn tar_members(
                 next.path.is_none() && next.size.is_none(),
                 malformed("the archive ends after an extension record")
             );
-            fill(input, &mut block, || {
-                truncated("the stream ends before the second end-of-archive block")
-            })?;
-            ensure!(block == [0; 512], malformed("data follows a single zero block"));
-            loop {
-                let n = input.read(&mut block)?;
-                if n == 0 {
-                    return Ok(());
-                }
-                ensure!(
-                    block[..n].iter().all(|b| *b == 0),
-                    refuse(
-                        ArchiveRefusal::TrailingData,
-                        "non-zero bytes follow the end-of-archive blocks"
-                    )
-                );
-            }
+            return end_of_archive(input, &mut block);
         }
         let lastname = last.as_deref();
         ensure!(
