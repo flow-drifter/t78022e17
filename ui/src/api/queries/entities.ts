@@ -56,6 +56,12 @@ export function serialised<T>(key: string, fn: () => Promise<T>): Promise<T> {
 
 const entityKey = (kind: EntityKind, id: string) => `${kind}/${id}`;
 
+/** Direct profile writes can delete generated bundles or clear their trial ownership. */
+function refreshAfterWrite(qc: ReturnType<typeof useQueryClient>, kind: EntityKind) {
+  if (kind === "profiles") void qc.invalidateQueries({ queryKey: qk.config("bundles") });
+  return refreshConfig(qc, kind);
+}
+
 /** Runs another write to one entity (an action endpoint that changes it) in its queue. */
 export function entityWrite<T>(kind: EntityKind, id: string, fn: () => Promise<T>): Promise<T> {
   return serialised(entityKey(kind, id), fn);
@@ -95,7 +101,7 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
         : serialised(entityKey(kind, entityId(body)), () => createEntity(kind, body)),
     // The save ends once the kind is read again (#146): a form that takes its saved values as
     // its new start then finds them in what it reads, rather than the values from before.
-    onSettled: () => refreshConfig(qc, kind),
+    onSettled: () => refreshAfterWrite(qc, kind),
   });
 }
 
@@ -198,7 +204,7 @@ export function useModifyEntity<K extends EntityKind>(kind: K) {
   return useMutation({
     mutationFn: ({ id, change, flags }: { id: string; change: (current: EntityTypes[K]) => EntityTypes[K] | null; flags?: SaveFlags }) =>
       modifyEntity(kind, id, change, flags),
-    onSettled: () => refreshConfig(qc, kind),
+    onSettled: () => refreshAfterWrite(qc, kind),
   });
 }
 
@@ -206,7 +212,7 @@ export function useDeleteEntity(kind: EntityKind) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => serialised(entityKey(kind, id), () => deleteEntity(kind, id)),
-    onSuccess: () => invalidateConfig(qc, kind),
+    onSuccess: () => void refreshAfterWrite(qc, kind),
   });
 }
 

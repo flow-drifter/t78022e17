@@ -98,6 +98,9 @@ pub struct SaveOpts {
     /// value, so trial start persists and journals ownership together. Public bundle routes leave
     /// this `false`.
     pub set_trial_profile: bool,
+    /// Profiles: the specific bundle revision an explicit trial action is ending. Direct
+    /// profile changes can only retire the original generated definition.
+    pub trial_end_revision: Option<[u8; 16]>,
     /// Multi-step atomic batch edits (`feeds::api::apply_provider_files`): skip running
     /// `retry_capacity_in` on intermediate feed deletions so another provider cannot take a freed
     /// global slot before the batch's own additions run; the caller runs it once at the end.
@@ -283,7 +286,7 @@ pub(crate) trait Handler {
 
     /// Updates or retires other entities in `after` whose ownership depends on `id`. Runs after
     /// [`Self::store`] or [`Self::remove`] and before validation.
-    fn cascade(_before: &Model, _after: &mut Model, _id: &str, _cascade: &mut Cascade) {}
+    fn cascade(_after: &mut Model, _id: &str, _opts: SaveOpts, _cascade: &mut Cascade) {}
 
     /// Writes the entity's rows.
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()>;
@@ -674,7 +677,7 @@ fn apply_kind<H: Handler>(
             save::<H>(&mut after, body, &mut cx)?
         }
     };
-    H::cascade(&before, &mut after, &id, &mut cascade);
+    H::cascade(&mut after, &id, opts, &mut cascade);
 
     validate_change::<H>(tx, now, &before, &after, &id, saves)?;
 

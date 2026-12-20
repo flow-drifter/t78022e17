@@ -1166,9 +1166,9 @@ export type BundleDef = {
      */
     system?: boolean;
     /**
-     * The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for
-     * any other. When that trial ends, the bundle is deleted unless something else names it; kept,
-     * or still named elsewhere, it becomes an ordinary bundle (read-only).
+     * The profile whose feed trial created this bundle, otherwise null (read-only). Stop and
+     * promote delete an unused bundle. Removing the trial by editing or deleting the profile
+     * deletes it only if also unchanged since trial start. A retained bundle becomes ordinary.
      */
     trial_profile?: string | null;
 };

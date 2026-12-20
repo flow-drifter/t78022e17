@@ -579,7 +579,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             });
         }
         let mut st = conn.prepare(
-            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules, trial_profile FROM bundles"#,
+            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules, trial_profile, trial_start_revision FROM bundles"#,
         )?;
         let rows = st.query_map([], |r| {
             Ok(BundleDef {
@@ -592,6 +592,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 description: r.get(6)?,
                 suricata_rules: r.get::<_, i64>(7)? != 0,
                 trial_profile: r.get(8)?,
+                trial_start_revision: r.get(9)?,
                 revision: None,
                 feeds: vec![],
             })
@@ -921,12 +922,12 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
 
 pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
     tx.execute(
-        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules, trial_profile)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules, trial_profile, trial_start_revision)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
            ON CONFLICT(id) DO UPDATE SET name = excluded.name, "purpose" = excluded."purpose",
               max_shard_keys = excluded.max_shard_keys, hot_max_mib = excluded.hot_max_mib,
               description = excluded.description, suricata_rules = excluded.suricata_rules,
-              trial_profile = excluded.trial_profile"#,
+              trial_profile = excluded.trial_profile, trial_start_revision = excluded.trial_start_revision"#,
         params![
             b.id,
             b.name,
@@ -937,6 +938,7 @@ pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
             b.description,
             i64::from(b.suricata_rules),
             b.trial_profile,
+            b.trial_start_revision,
         ],
     )?;
     tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [&b.id])?;

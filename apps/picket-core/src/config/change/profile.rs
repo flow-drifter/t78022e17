@@ -6,8 +6,8 @@
 //!   `system` is the system's to set. Saves and deletes are checked against the lookup modules
 //!   the edges report ([`Handler::EDGE_MODULES`]).
 //! - **Storage.** The `profiles` row: the effective definition and the intent. Removing a trial
-//!   bundle from its owning profile (or deleting that profile) retires any unused generated trial
-//!   bundle and clears `trial_profile` on one still referenced elsewhere.
+//!   bundle from its owning profile (or deleting that profile) retires unused, unchanged
+//!   generated bundles. Edited or shared bundles stay as ordinary bundles.
 //! - **Sets off.** The configuration objects of the edges that run it
 //!   ([`crate::edges::effects`]). Adding a provider's first `before_answer` attachment makes
 //!   the publisher build its verdict set. Removing its last such attachment retires the set.
@@ -18,7 +18,7 @@ use anyhow::Result;
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
-use super::{Cascade, Decode, Handler, SetOff, object, unresolved};
+use super::{Cascade, Decode, Handler, SaveOpts, SetOff, bundle_revision, object, unresolved};
 use crate::config::model::{EntityKind, Model, ProfileDef};
 use crate::config::store::write_profile;
 use crate::config::system;
@@ -73,7 +73,7 @@ impl Handler for Profile {
         m.profiles.remove(id);
     }
 
-    fn cascade(_before: &Model, after: &mut Model, id: &str, cascade: &mut Cascade) {
+    fn cascade(after: &mut Model, id: &str, opts: SaveOpts, cascade: &mut Cascade) {
         let active: BTreeSet<String> = after
             .profiles
             .get(id)
@@ -92,11 +92,18 @@ impl Handler for Profile {
             .map(|(bid, _)| bid.clone())
             .collect();
         for bid in owned {
-            if refs::of(after, EntityKind::Bundle, &bid).used_by.is_empty() {
+            // A profile revision doesn't cover bundle edits. Only a dedicated trial action
+            // can retire an edited definition, and only the revision it acted on.
+            let b = &after.bundles[&bid];
+            let current = Some(bundle_revision(b));
+            if (b.trial_start_revision == current || opts.trial_end_revision == current)
+                && refs::of(after, EntityKind::Bundle, &bid).used_by.is_empty()
+            {
                 after.bundles.remove(&bid);
                 cascade.deleted.push((EntityKind::Bundle, bid));
             } else if let Some(b) = after.bundles.get_mut(&bid) {
                 b.trial_profile = None;
+                b.trial_start_revision = None;
                 cascade.rewritten.push((EntityKind::Bundle, bid));
             }
         }

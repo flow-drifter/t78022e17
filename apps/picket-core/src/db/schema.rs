@@ -207,9 +207,10 @@ pub struct Schema {
 /// cross-feed cancellation warning (#1345).
 /// Version 77: `edge_grants.network` preserves the blocked query's recorded UniFi network id so
 /// pending grant rechecks retain network context when inventory lacks the client (#1289).
+/// Version 78: `bundles.trial_start_revision` protects edited trial bundles during profile cleanup.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 77,
+    version: 78,
     sql: CORE_SQL,
 };
 
@@ -787,8 +788,7 @@ CREATE TABLE manual_files (
 
 -- incarnation: drawn when the row is created and kept while it is edited, so a build tells a
 -- bundle deleted and created again with its id from the one it read (#168). trial_profile: the
--- profile whose feed trial created the bundle (#664); ending that trial deletes it, or clears
--- this when something else names it.
+-- profile whose feed trial created the bundle. Keep its initial revision until the trial ends.
 CREATE TABLE bundles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -799,7 +799,8 @@ CREATE TABLE bundles (
     description TEXT NOT NULL DEFAULT '',
     suricata_rules INTEGER NOT NULL DEFAULT 0,
     incarnation INTEGER NOT NULL DEFAULT (random()),
-    trial_profile TEXT
+    trial_profile TEXT,
+    trial_start_revision BLOB
 ) STRICT;
 
 -- position keeps the bundle definition's feed order.

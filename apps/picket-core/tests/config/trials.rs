@@ -108,6 +108,136 @@ async fn start(c: &common::Core, feed: &str) -> Value {
 
 const STALE: &str = "00000000000000000000000000000000";
 
+/// A second session replaces the feed without changing the profile the first session read.
+async fn edit_trial(c: &common::Core, session: &str, trial: &str) -> Value {
+    let mut b = bundle(c, trial).await;
+    let rev = b["revision"].as_str().unwrap().to_owned();
+    b["feeds"] = json!([{"feed": "ads"}]);
+    let path = format!("/bundles/{trial}?base_revision={rev}");
+    let response = common::client()
+        .put(common::feeds::url(c, &path))
+        .header("cookie", common::cookie_for(session))
+        .header("X-Picket-UI", "1")
+        .json(&b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let edited = bundle(c, trial).await;
+    assert_ne!(edited["revision"], rev);
+    assert_eq!(edited["trial_profile"], "kids");
+    assert_eq!(feeds(&edited), ["ads"]);
+    edited
+}
+
+async fn profile_cleanup_after_bundle_edit(method: Method) {
+    let c = setup().await;
+    let unchanged = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    let shared = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    put_entity(
+        &c,
+        "profiles",
+        "teens",
+        json!({"id":"teens", "name":"Teens", "block":[shared]}),
+    )
+    .await;
+    let started = start(&c, "malware").await;
+    let trial = started["bundle"].as_str().unwrap();
+    let rev = revision(&c, "kids").await;
+    let session = common::new_session(&c.state);
+    let edited = edit_trial(&c, &session, trial).await;
+    edit_trial(&c, &session, &shared).await;
+    assert_eq!(revision(&c, "kids").await, rev);
+
+    let (status, result) = if method == Method::PUT {
+        send(
+            &c,
+            method.clone(),
+            &format!("/profiles/kids?base_revision={rev}"),
+            Some(json!({"name":"Kids", "block":["base"], "trial_bundles":[]})),
+        )
+        .await
+    } else {
+        send(&c, method.clone(), "/profiles/kids", None).await
+    };
+    assert_eq!(status, StatusCode::OK, "{result}");
+
+    let immediate = get(&c, &format!("/bundles/{trial}")).await;
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let restarted = common::start_core_in(dir, c.init.clone(), Default::default()).await;
+    let persisted = get(&restarted, &format!("/bundles/{trial}")).await;
+    assert_eq!((immediate.0, persisted.0), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(immediate.1, persisted.1);
+    assert_eq!(feeds(&persisted.1), ["ads"]);
+    assert!(persisted.1["trial_profile"].is_null());
+    assert_ne!(persisted.1["revision"], edited["revision"]);
+    assert_eq!(
+        bundle_changes(&restarted, trial).await[0]["diff"]["changes"],
+        json!({"trial_profile":{"before":"kids", "after":null}})
+    );
+    assert!(bundle(&restarted, &unchanged).await.is_null());
+    let retained = bundle(&restarted, &shared).await;
+    assert_eq!(feeds(&retained), ["ads"]);
+    assert!(retained["trial_profile"].is_null());
+    assert_eq!(lists(&restarted, "teens").await.0, json!([shared]));
+    if method == Method::PUT {
+        assert_eq!(lists(&restarted, "kids").await, (json!(["base"]), json!([])));
+    } else {
+        assert_eq!(get(&restarted, "/profiles/kids").await.0, StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_put_preserves_another_sessions_trial_edit() {
+    profile_cleanup_after_bundle_edit(Method::PUT).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_delete_preserves_another_sessions_trial_edit() {
+    profile_cleanup_after_bundle_edit(Method::DELETE).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deliberate_trial_actions_use_the_edited_bundle_revision() {
+    let c = setup().await;
+    let session = common::new_session(&c.state);
+    for (method, suffix, body) in [
+        (Method::DELETE, "", None),
+        (Method::POST, "/keep", None),
+        (Method::POST, "/promote", Some(json!({"into": "base"}))),
+    ] {
+        let started = start(&c, "malware").await;
+        let trial = started["bundle"].as_str().unwrap();
+        let profile_rev = started["revision"].as_str().unwrap();
+        let old = started["bundle_revision"].as_str().unwrap();
+        let edited = edit_trial(&c, &session, trial).await;
+        let current = edited["revision"].as_str().unwrap();
+        let path =
+            format!("/profiles/kids/trials/{trial}{suffix}?base_revision={profile_rev}&bundle_revision=");
+        let (st, v) = send(&c, method.clone(), &format!("{path}{old}"), body.clone()).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], "bundle_changed");
+        assert_eq!(bundle(&c, trial).await, edited);
+        assert_eq!(revision(&c, "kids").await, profile_rev);
+
+        let (st, out) = send(&c, method, &format!("{path}{current}"), body).await;
+        assert_eq!(st, StatusCode::OK, "{out}");
+        assert_eq!(lists(&c, "kids").await.1, json!([]));
+        assert_eq!(out["deleted"], suffix != "/keep");
+        if suffix == "/keep" {
+            let kept = bundle(&c, trial).await;
+            assert_eq!(feeds(&kept), ["ads"]);
+            assert!(kept["trial_profile"].is_null());
+            assert_eq!(lists(&c, "kids").await.0, json!(["base", trial]));
+        } else {
+            assert!(bundle(&c, trial).await.is_null());
+        }
+    }
+    assert_eq!(feeds(&bundle(&c, "base").await), ["malware", "ads"]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_trial_starts_without_enforcing_and_stops_without_leftovers() {
     let c = setup().await;
