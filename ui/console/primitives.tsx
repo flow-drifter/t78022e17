@@ -1018,6 +1018,7 @@ function InlineEditFooter({
 export function InlineEdit({
   submit = "Apply Changes",
   submitDisabled = false,
+  noValidate = false,
   unsaved,
   dirty,
   cancel,
@@ -1029,6 +1030,7 @@ export function InlineEdit({
 }: Readonly<{
   submit?: string;
   submitDisabled?: boolean;
+  noValidate?: boolean;
   unsaved?: boolean;
   dirty: boolean;
   cancel: () => void;
@@ -1047,6 +1049,7 @@ export function InlineEdit({
   return (
     <form
       className="inline-edit"
+      noValidate={noValidate}
       data-unsaved={(unsaved ?? dirty) || undefined}
       onReset={(e) => {
         e.preventDefault();

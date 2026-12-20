@@ -1,4 +1,4 @@
-import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
+import { ApiError, StaleEntity, errorMessage, type Issue } from "@/api/errors";
 import { StaleSettings } from "@/api/queries/core";
 import { OutcomeUnknown } from "@/api/session";
 import { formatSeconds } from "@/lib/format";
@@ -6,6 +6,7 @@ import { formatSeconds } from "@/lib/format";
 export interface WriteFeedback {
   message: string;
   fields: Record<string, string>;
+  issues?: Issue[];
   staleSettings?: StaleSettings;
   staleEntity?: StaleEntity;
   datasetReplaced?: boolean;
@@ -60,6 +61,7 @@ function mapApiWriteError(error: ApiError): WriteFeedback {
   return {
     message: errorMessage(error),
     fields,
+    issues: error.issues,
     retryAfter: error.retryAfter,
   };
 }

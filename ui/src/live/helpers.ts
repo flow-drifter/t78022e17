@@ -229,7 +229,11 @@ export function useLatestAsync() {
   useEffect(() => cancel, [cancel]);
 
   const run = useCallback(
-    async <T,>(fn: (signal: AbortSignal) => Promise<T>, onSuccess: (value: T) => void) => {
+    async <T,>(
+      fn: (signal: AbortSignal) => Promise<T>,
+      onSuccess: (value: T) => void,
+      onError?: (error: unknown) => void,
+    ) => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -239,8 +243,10 @@ export function useLatestAsync() {
         if (seqRef.current === seq && !controller.signal.aborted) {
           onSuccess(result);
         }
-      } catch {
-        // Ignore aborted or preview errors; submit reports authoritative validation.
+      } catch (err) {
+        if (seqRef.current === seq && !controller.signal.aborted) {
+          onError?.(err);
+        }
       }
     },
     [],
