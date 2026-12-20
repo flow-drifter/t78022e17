@@ -39,8 +39,8 @@ describe("live events (temp_allow, dnssec) and what still polls", () => {
     const recordE2Block = qk.logRecord("r-e2-block");
     const grantE1 = qk.allowGrants({ edge: "e-1", record: "r-e1-block" });
     const grantE2 = qk.allowGrants({ edge: "e-2", record: "r-e2-block" });
-    const edgeGrantE1 = [...qk.tempAllows, "grants", "e-1", "all"];
-    const edgeGrantE2 = [...qk.tempAllows, "grants", "e-2", "all"];
+    const edgeGrantE1 = qk.allowGrants({ edge: "e-1", state: "all" });
+    const edgeGrantE2 = qk.allowGrants({ edge: "e-2", state: "all" });
     const logList = ["logs", "list", { window: "24h" }];
     const logTotals = ["logs", "totals", { window: "24h" }];
 
@@ -82,7 +82,7 @@ describe("live events (temp_allow, dnssec) and what still polls", () => {
   it("refreshes both record-scoped and edge-scoped grant queries on alert changes without reloading query lists", () => {
     const qc = new QueryClient();
     const recordGrant = qk.allowGrants({ edge: "e-1", record: "r-1" });
-    const edgeGrant = [...qk.tempAllows, "grants", "e-1", "all"];
+    const edgeGrant = qk.allowGrants({ edge: "e-1", state: "all" });
     const logList = ["logs", "list", { window: "24h" }];
     for (const k of [recordGrant, edgeGrant, logList]) qc.setQueryData(k, []);
 

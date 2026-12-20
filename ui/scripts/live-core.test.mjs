@@ -932,8 +932,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await page.getByLabel("Lookup time budget (ms)", { exact: true }).fill("250");
 
   // Attach block and allow bundles.
-  await page.getByRole("checkbox", { name: "Prof block" }).check();
-  await page.getByRole("checkbox", { name: "Prof allow" }).check();
+  await page.getByRole("checkbox", { name: "Prof block", exact: true }).check();
+  await page.getByRole("checkbox", { name: "Prof allow", exact: true }).check();
 
   // Configure query logging, custom IP block response (checking invalid input first), TTL, response checks, private reverse, and traffic alerts.
   await pickChoice(page, "Query log", "Blocked and problem queries");

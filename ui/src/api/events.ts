@@ -361,7 +361,6 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.config("feed-providers"));
       inv(["lookup-providers"]);
       inv(["allow-grants"]);
-      inv([...qk.tempAllows, "grants"]);
       inv(qk.settings);
       inv(qk.attention);
       inv(["queues"]);
