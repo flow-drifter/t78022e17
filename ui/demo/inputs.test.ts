@@ -113,7 +113,9 @@ describe("a provider's glob", () => {
     expect(request<{ exclude: string[] }>("GET", provider).body.exclude).toContain(file);
     expect(request("POST", provider + "/check").status).toBe(202);
     const listing = request<{ items: unknown[] }>("GET", provider + "/listing?q=" + file, undefined, 7000);
-    expect(listing.body.items).toEqual([{ file, selected: false, feed: null }]);
+    expect(listing.body.items).toEqual([
+      { file, selected: false, excluded: true, excluded_by: [file], feed: null },
+    ]);
   });
 
   it("selects a top-level file with `**` and takes a folder out with it", () => {

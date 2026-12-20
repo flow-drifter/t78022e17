@@ -316,6 +316,8 @@ function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number)
     lists_files: lists,
     listing: lists && listingFiles ? { files: listingFiles.length, whole: true } : null,
     listing_incomplete: false,
+    pending_review: pending(s).filter((f) => f.provider === p.id).length,
+    skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
     paused_until: null,
     sqs: p.trigger?.kind === "sqs" ? { queue: p.trigger.queue, last_nudge_at: iso(s.startedAt - 47 * MIN), last_nudge_message: "8c1f2a64-0b7e-4d53-9c1a-5e0f7b2d6a91", queue_status: queueStatus(s, p.trigger.queue, l.providers, now) } : null,
   };
@@ -352,7 +354,10 @@ export const feedBlocks = (s: DemoState, feed: string) => s.logs.filter((r) => r
 function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams) {
   const files = [...(l.listing[p.id ?? ""] ?? [])].sort(compareCodeUnits);
   const feedOf = (file: string) => s.feeds.find((f) => f.provider === p.id && f.file === file)?.id ?? null;
-  const row = (file: string) => ({ file, selected: selects(p, file), feed: feedOf(file) });
+  const row = (file: string) => {
+    const excludedBy = (p.exclude ?? []).filter((pat) => globMatches(pat, file));
+    return { file, selected: selects(p, file), excluded: excludedBy.length > 0, excluded_by: excludedBy, feed: feedOf(file) };
+  };
   const summary = files.length ? { files: files.length, whole: true } : null;
   const needle = q.get("q")?.toLowerCase();
   if (needle) return { prefixes: [], items: files.filter((f) => f.toLowerCase().includes(needle)).map(row), next_cursor: null, listing: summary };
@@ -581,6 +586,22 @@ function listsGetSingleProvider(s: DemoState, l: Lists, req: DemoRequest): Answe
   if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
   if (seg[2] === "checks") return ok(page(checksOf(provider.id, now)));
   if (seg[2] === "listing") return ok(listing(s, l, provider, q));
+  if (seg[2] === "discoveries") {
+    const provFeeds = s.feeds.filter((f) => f.provider === provider.id);
+    const waiting = pending(s).filter((f) => f.provider === provider.id);
+    return ok({
+      pending: waiting.map((f) => ({
+        feed: f.id ?? "",
+        file: f.file ?? null,
+        name: f.name ?? f.id ?? "",
+        discovered_at: iso(now - 9 * HOUR),
+        reopened: false,
+        alert: s.alerts.find((a) => a.kind === "feed_added" && a.feed === f.id && a.state === "open")?.id ?? null,
+      })),
+      skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
+      reviewed: Math.max(0, provFeeds.length - waiting.length),
+    });
+  }
   return null;
 }
 
