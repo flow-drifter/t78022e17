@@ -48,6 +48,11 @@ impl Clock {
         })
     }
 
+    /// Whether nothing probes this clock (tests, `PICKET_CLOCK_SYNCED`).
+    pub fn pinned(&self) -> bool {
+        self.pinned
+    }
+
     /// The flag, sequentially consistent with [`Clock::set`]: work skipped on an unsynchronised
     /// clock pairs it with a flag of its own (edge.md §12: the bypass re-check stores `skipped`,
     /// then reads this; the task that follows the clock reads this, then swaps `skipped`), and

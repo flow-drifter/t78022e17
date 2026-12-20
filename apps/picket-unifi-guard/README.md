@@ -58,12 +58,11 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
-   - `watch` (`picket-unifi-guard-watch.service`) listens to Linux IPv4 address and route events via
-     `ip -4 monitor address route`, debounces address bursts (5s default, 20s cap),
+   - `watch` (`picket-unifi-guard-watch.service`) listens to Linux IPv4 address events via
+     `ip -4 monitor address`, debounces address bursts (5s default, 20s cap),
      and updates only `PicketGuard:Gateway IPs` in place (by tracked `_id`) when local gateway IPv4 addresses
      change—making zero UniFi API calls on unchanged DHCP renewals and never creating NAT rules if
-     Layer 2 is unprovisioned. A new default route while the clock is unsynchronised restarts
-     systemd-timesyncd (see Clock sync after a reboot, below).
+     Layer 2 is unprovisioned.
    - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
      ipset/rules as a periodic fallback: on steady state it makes zero UniFi write calls for
      SNAT refresh (only running a read-only Pass 2 orphan scan into `warnings` when the UniFi
@@ -257,10 +256,9 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
   `backstop.gateway_ips` is not pinned).
 - **Clock sync after a reboot:** systemd-timesyncd sends its first request to the IP-literal NTP
   servers before the WAN's default route exists, then sleeps its poll interval (about a minute)
-  and a new route doesn't wake it. Picket's edge serves DNS from its saved UniFi assignment only
-  once the clock is synchronised, so `picket-unifi-guard-watch.service` also follows IPv4 default
-  routes in every routing table: when one appears (or exists when it starts) while the clock is unsynchronised, it
-  restarts `systemd-timesyncd.service`, which then synchronises within a second.
+  and a new route doesn't wake it. The guard doesn't handle this: the edge's own units restart
+  systemd-timesyncd when a default route comes up with the clock unsynchronised, with or without
+  the guard (`packaging/edge/picket-edge-timesync.service`).
 
 ## Building
 

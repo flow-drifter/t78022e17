@@ -89,17 +89,20 @@ fn fresh_unifi_install_every_step() {
     assert!(w.sys.links(ACCOUNTS).is_empty());
     assert!(w.sys.links(UPDATE_SERVICE).is_empty());
 
-    // Step 6: reload, enable, then start the helper, the edge, the path unit.
+    // Step 6: reload, enable, then start the helper, the edge, the path units. The clock sync
+    // oneshot only runs when its path unit starts it.
     assert_eq!(
         mutating(&w.sys.calls()),
         [
             "systemctl daemon-reload",
             "systemctl enable picket-edge-helper.service",
+            "systemctl enable picket-edge-timesync.path",
             "systemctl enable picket-edge-update.path",
             "systemctl enable picket-edge.service",
             "systemctl start picket-edge-helper.service",
             "systemctl start picket-edge.service",
             "systemctl start picket-edge-update.path",
+            "systemctl start picket-edge-timesync.path",
         ]
     );
     assert_eq!(

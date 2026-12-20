@@ -1,0 +1,29 @@
+# Written by picket-edge-update; `picket-edge-update units` prints this text.
+# Started by picket-edge-timesync.path. Restarts systemd-timesyncd only while its synchronised
+# flag is absent: after a reboot it otherwise waits up to a minute for its next attempt, and the
+# edge refuses DNS until the clock is synchronised. The unit then stays active for 15 s, and the
+# requests made meanwhile are dropped: at most one restart per 15 s, under systemd's start limit
+# (5 starts in 10 s), however often the edge restarts. A failed restart counts too.
+[Unit]
+Description=Picket edge clock sync restart
+
+[Service]
+Type=oneshot
+ExecStart=/bin/rm -f /run/picket/timesync-restart
+ExecStart=-/bin/sh -c 'if [ -e /run/systemd/timesync/synchronized ]; then echo "Clock already synchronised: leaving systemd-timesyncd alone."; else echo "Default route up with the clock unsynchronised: restarting systemd-timesyncd."; exec /bin/systemctl --no-block try-restart systemd-timesyncd.service; fi'
+ExecStart=/bin/sleep 15
+ExecStopPost=/bin/rm -f /run/picket/timesync-restart
+# Root only to ask systemd for the restart, and to remove the request from picket's 0770 runtime
+# directory.
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+NoNewPrivileges=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service

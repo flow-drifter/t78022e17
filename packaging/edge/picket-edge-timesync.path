@@ -1,0 +1,13 @@
+# Written by picket-edge-update; `picket-edge-update units` prints this text.
+# picket-edge creates the file when an IPv4 default route comes up while the clock isn't
+# synchronised (apps/picket-edge/src/timesync.rs). The edge stays unprivileged: this unit and
+# picket-edge-timesync.service are the only way it can restart systemd-timesyncd.
+[Unit]
+Description=Picket edge clock sync request
+
+[Path]
+PathExists=/run/picket/timesync-restart
+Unit=picket-edge-timesync.service
+
+[Install]
+WantedBy=multi-user.target

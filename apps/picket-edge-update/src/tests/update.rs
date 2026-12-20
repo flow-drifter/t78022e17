@@ -571,11 +571,13 @@ fn readiness_timeout_rolls_back() {
             // Rollback: nothing added, files unchanged; reload, reenable, restart.
             "systemctl daemon-reload",
             "systemctl reenable picket-edge-helper.service",
+            "systemctl reenable picket-edge-timesync.path",
             "systemctl reenable picket-edge-update.path",
             "systemctl reenable picket-edge.service",
             "systemctl restart picket-edge-helper.service",
             "systemctl restart picket-edge.service",
             "systemctl restart picket-edge-accounts.service",
+            "systemctl restart picket-edge-timesync.path",
             "systemctl restart picket-edge-update.path",
         ]
     );
@@ -606,15 +608,17 @@ fn an_edge_refusing_an_incompatible_helper_never_reads_ready_and_rolls_back() {
     assert_eq!(w.version_dirs(), ["1.4.0"]);
     let calls = mutating(&w.sys.calls());
     assert_eq!(
-        calls[calls.len() - 8..],
+        calls[calls.len() - 10..],
         [
             "systemctl daemon-reload",
             "systemctl reenable picket-edge-helper.service",
+            "systemctl reenable picket-edge-timesync.path",
             "systemctl reenable picket-edge-update.path",
             "systemctl reenable picket-edge.service",
             "systemctl restart picket-edge-helper.service",
             "systemctl restart picket-edge.service",
             "systemctl restart picket-edge-accounts.service",
+            "systemctl restart picket-edge-timesync.path",
             "systemctl restart picket-edge-update.path",
         ],
         "the rollback path"
