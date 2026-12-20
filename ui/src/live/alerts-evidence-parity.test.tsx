@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
+import { qk } from "@/api/queries/keys";
 import type { EdgeView, EvidenceAnswer, EvidenceRecord, EvidenceView, KnownDevice } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { captureDownloads } from "@/test/downloads";
@@ -999,6 +1000,80 @@ describe("addressable evidence copy URL, log failure vs expiry, and copy refresh
 });
 
 describe("current-feed check invalidation on list changes and metadata errors (#1212)", () => {
+  it.each([
+    ["/bundles", qk.config("bundles")],
+    ["/feeds", qk.config("feeds")],
+    ["/bundle-status", qk.bundleStatus],
+    ["/feed-status", qk.feedStatus],
+  ] as const)("keeps the %s baseline during a refresh and detects later changes without events", async (path, queryKey) => {
+    const copy = makeEvidenceCopy({ id: "check-me", profile: "kids" });
+    const alert = {
+      id: 1002, kind: "category_blocked", title: "Blocked query", state: "open", count: 1,
+      first_seen: copy.ts, last_seen: copy.ts, area: "traffic", severity: "warning", type: "security", details: {},
+    };
+    let version = 1;
+    let hold = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const sources = [
+      { path: "/bundles", read: () => ({ items: [{ id: "block", revision: String(version), feeds: [{ feed: "main" }] }] }) },
+      { path: "/feeds", read: () => ({ items: [{ id: "main", enabled: version !== 2 }] }) },
+      { path: "/bundle-status", read: () => [{ bundle: "block", head: `head-${version}` }] },
+      { path: "/feed-status", read: () => ({ items: [{ feed: "main", enabled: true, last_change: `2026-12-18T13:0${version}:00Z` }] }) },
+    ];
+    mockApi([
+      { path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { path: "/alerts/1002", body: { alert, history: [], history_dropped: 0 } },
+      { path: "/alerts/1002/evidence", body: makeEvidencePage({ items: [copy], total: 1 }) },
+      { path: "/alerts/1002/evidence/check-me", body: { item: copy, answers: [] } },
+      { path: "/profiles", body: { items: [{ id: "kids", block: ["block"] }] } },
+      ...sources.map((source) => ({
+        path: source.path,
+        body: async () => {
+          if (hold && source.path === path) await gate;
+          return source.read();
+        },
+      })),
+      {
+        path: "/bundles/block/explain",
+        body: {
+          bundle: "block", name: copy.qname, outcome: "block", step: "query", built: "same",
+          feed_runs: { main: 1 }, represents: { kind: "current_feeds", head: null, built_at: null },
+          matches: [{ feed: "main", line: 1, role: "decisive", rule: "||malware.example^" }],
+        },
+      },
+    ]);
+    const { qc } = renderLive("/alerts/1002/evidence");
+    await screen.findByRole("button", { name: "Check current feeds" });
+    const check = () => fireEvent.click(screen.getByRole("button", { name: "Check current feeds" }));
+    await waitFor(() => expect(qc.getQueryState(queryKey)?.status).toBe("success"));
+    const warning = "Referenced lists changed since this check";
+    hold = true;
+    const refresh = qc.refetchQueries({ queryKey });
+    await waitFor(() => expect(qc.isFetching({ queryKey })).toBe(1));
+    check();
+    await screen.findByText("||malware.example^");
+    expect(qc.isFetching({ queryKey })).toBe(1);
+    await act(async () => {
+      hold = false;
+      release();
+      await refresh;
+      // Flush React Query's batched notification before starting the next read.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText(warning)).not.toBeInTheDocument();
+
+    // The first run started during a refresh. The rerun starts with settled metadata.
+    for (version of [2, 3]) {
+      await act(async () => { await qc.refetchQueries({ queryKey }); });
+      expect(await screen.findByText(warning)).toBeInTheDocument();
+      check();
+      await waitFor(() => expect(screen.queryByText(warning)).not.toBeInTheDocument());
+      expect(screen.getByText("||malware.example^")).toBeInTheDocument();
+      expect(screen.getByText("Recorded decision").nextElementSibling).toHaveTextContent("Blocked");
+    }
+  });
+
   it("invalidates on referenced bundle/feed edits and relevant WS runs, ignores unrelated edits, and keeps checks available on metadata failures", async () => {
     const alert = {
       id: 1001,
@@ -1173,6 +1248,9 @@ describe("current-feed check invalidation on list changes and metadata errors (#
       socket().emit(feedRunFrame([{ feed: "f-main", run: 3, kind: "save", status: "accepted" }]));
     });
     expect(await screen.findByText("Referenced lists changed since this check")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    await waitFor(() => expect(screen.queryByText("Referenced lists changed since this check")).not.toBeInTheDocument());
+    expect(screen.getByText("||stale.example^")).toBeInTheDocument();
   });
 });
 
