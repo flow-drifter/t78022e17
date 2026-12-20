@@ -13,8 +13,8 @@ import { ApiError, errorMessage } from "@/api/errors";
 import type { EntityKind } from "@/api/entities";
 import { useEntities } from "@/api/queries/entities";
 import { useFeedStatus } from "@/api/queries/lists";
-import type { Alert, AlertKindView, BundleDef, EdgeView, FeedDef, FeedStatus, ProfileDef } from "@/api/types";
-import { ruleFor, ruleReach, type RuleReach } from "@/features/bundles/rule";
+import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef } from "@/api/types";
+import { ruleFor } from "@/features/bundles/rule";
 import { displayText } from "@/lib/defang";
 import { UPDATE_GATE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -24,9 +24,7 @@ import { timestamp } from "../../console/time";
 import { CrossFeedCancellations } from "./alert-cancellations";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
 import {
-  bundleTakesFeedRuleType,
   LivePermanentRule,
-  ruleTypeForTarget,
   type PermanentRuleLogContext,
   type PermanentRuleTargetChoice,
 } from "./permanent-rule";
@@ -1194,20 +1192,24 @@ export function SafetyCheckIncompleteSection({
   );
 }
 
-function crossFeedCancellationFacts(d: Record<string, unknown>, flagged: ReadonlySet<string>): FactRow[] {
+function crossFeedCancellationFacts(d: Record<string, unknown>): FactRow[] {
   const rows: FactRow[] = [{ label: "Finding", value: "Cross-feed rule cancellation" }];
-  const rule = strVal(d, "rule");
-  const line = numVal(d, "line");
-  const proven = boolVal(d, "proven");
+  const cancellers = numVal(d, "cancellers");
+  const cancellations = numVal(d, "cancellations");
+  const unproven = numVal(d, "unproven");
   const exhaustive = boolVal(d, "exhaustive");
-  const cancelled = numVal(d, "cancelled");
-  if (rule) rows.push({ label: "Rule", value: <code>{displayText(rule, flagged)}</code> });
-  if (line !== undefined) rows.push({ label: "Line", value: fmt(line) });
-  if (cancelled !== undefined) {
-    rows.push({ label: "Cancelled rules", value: exhaustive === false ? `At least ${fmt(cancelled)}` : fmt(cancelled) });
+  if (cancellers !== undefined) rows.push({ label: "Cancelling rules", value: fmt(cancellers) });
+  if (cancellations !== undefined) {
+    rows.push({
+      label: "Cancelled rules",
+      value: exhaustive === false ? `At least ${fmt(cancellations)}` : fmt(cancellations),
+    });
   }
-  if (proven !== undefined) {
-    rows.push({ label: "Proof", value: proven ? "Proven" : "Not proven within scan limits" });
+  if (unproven !== undefined && unproven > 0) {
+    rows.push({ label: "Unproven within scan limits", value: fmt(unproven) });
+  }
+  if (exhaustive !== undefined) {
+    rows.push({ label: "Scan coverage", value: exhaustive ? "Exhaustive" : "Lower bound (hit scan limit)" });
   }
   return rows;
 }
@@ -1222,6 +1224,32 @@ function publicSuffixGuardrailFacts(d: Record<string, unknown>): FactRow[] {
   if (suffixes !== undefined) rows.push({ label: "Blocked suffixes", value: fmt(suffixes) });
   if (rules !== undefined) rows.push({ label: "Matching rules", value: fmt(rules) });
   if (addedCount !== undefined && addedCount > 0) rows.push({ label: "Newly added suffixes", value: fmt(addedCount) });
+  return rows;
+}
+
+function genericGuardrailFacts(
+  warning: string | undefined,
+  d: Record<string, unknown>,
+  flagged: ReadonlySet<string>,
+): FactRow[] {
+  const rows: FactRow[] = [];
+  if (warning) rows.push({ label: "Warning", value: escapeControl(warning) });
+  const patterns = numVal(d, "patterns");
+  const mappings = numVal(d, "mappings");
+  const count = numVal(d, "count");
+  const limit = numVal(d, "limit") ?? numVal(d, "cap");
+  const shards = numVal(d, "shards");
+  const part = strVal(d, "part");
+  const rule = strVal(d, "rule");
+  const detail = strVal(d, "detail");
+  if (patterns !== undefined) rows.push({ label: "Patterns", value: fmt(patterns) });
+  if (mappings !== undefined) rows.push({ label: "Host-IP mappings", value: fmt(mappings) });
+  if (count !== undefined) rows.push({ label: "Measured count", value: fmt(count) });
+  if (limit !== undefined) rows.push({ label: "Limit", value: fmt(limit) });
+  if (shards !== undefined) rows.push({ label: "Shards", value: fmt(shards) });
+  if (part) rows.push({ label: "Bundle part", value: escapeControl(part) });
+  if (rule) rows.push({ label: "Rule", value: <code>{displayText(rule, flagged)}</code> });
+  if (detail) rows.push({ label: "Detail", value: escapeControl(detail) });
   return rows;
 }
 
@@ -1240,15 +1268,9 @@ function buildGuardrailFacts(
   if (warning === "cancel_scan_incomplete") {
     return [{ label: "Check", value: "Cross-feed cancellation scan incomplete" }];
   }
-  if (warning === "cross_feed_cancellation") return crossFeedCancellationFacts(d, flagged);
+  if (warning === "cross_feed_cancellation") return crossFeedCancellationFacts(d);
   if (warning === "public_suffix") return publicSuffixGuardrailFacts(d);
-  const rows: FactRow[] = [];
-  if (warning) rows.push({ label: "Warning", value: escapeControl(warning) });
-  const count = numVal(d, "count");
-  const limit = numVal(d, "limit");
-  if (count !== undefined) rows.push({ label: "Measured count", value: fmt(count) });
-  if (limit !== undefined) rows.push({ label: "Limit", value: fmt(limit) });
-  return rows;
+  return genericGuardrailFacts(warning, d, flagged);
 }
 
 export function BundleGuardrailSection({
@@ -1274,7 +1296,7 @@ export function BundleGuardrailSection({
   const addedCount = numVal(d, "added_count");
   const totalSuffixes = numVal(d, "suffixes");
   const isCrossFeedCancellation = warning === "cross_feed_cancellation";
-  const isPublicSuffix = !isCrossFeedCancellation;
+  const isPublicSuffix = warning === "public_suffix";
   const facts = buildGuardrailFacts(warning, d, flagged);
 
   return (
@@ -1290,7 +1312,9 @@ export function BundleGuardrailSection({
       >
         <FactList rows={facts} />
         <BoundedSamples title="Scan gaps" items={reasons} />
-        <BoundedSamples title="Cancelled rule samples" items={sample} total={numVal(d, "cancelled")} flagged={flagged} />
+        {!isCrossFeedCancellation && (
+          <BoundedSamples title="Dropped pattern samples" items={sample} total={numVal(d, "count")} flagged={flagged} />
+        )}
         {isPublicSuffix && (
           <BoundedSamples title="Public suffix preview" items={preview} total={totalSuffixes} flagged={flagged} />
         )}
@@ -1324,7 +1348,15 @@ function buildTrafficTargetChoices(
   suggestedLine: string | undefined,
   flagged: ReadonlySet<string>,
 ): PermanentRuleTargetChoice[] | undefined {
-  if (!exactName || !groupedDomain || exactName.toLowerCase() === groupedDomain.toLowerCase()) return undefined;
+  if (
+    !exactName ||
+    !groupedDomain ||
+    exactName === "." ||
+    groupedDomain === "." ||
+    exactName.toLowerCase() === groupedDomain.toLowerCase()
+  ) {
+    return undefined;
+  }
   const domainMatchesSuggested =
     Boolean(suggestedLine) && suggestedLine?.trim().toLowerCase() === ruleFor(action, groupedDomain).toLowerCase();
   const exactChoice: PermanentRuleTargetChoice = {
@@ -1340,32 +1372,31 @@ function buildTrafficTargetChoices(
   return [exactChoice, domainChoice];
 }
 
-function combinedBlockingReach(
-  feedIds: readonly string[],
-  feeds: readonly FeedDef[],
-  bundles: readonly BundleDef[],
+function trafficAlertFeedIds(alert: Alert, d: Record<string, unknown>): string[] {
+  const fromEntries = objArray(d, "feeds")
+    .map((entry) => strVal(entry, "feed"))
+    .filter((id): id is string => Boolean(id));
+  return [...new Set([alert.feed, ...fromEntries].filter((id): id is string => Boolean(id)))];
+}
+
+function inferBlockingBundle(
+  profileId: string | undefined,
+  blockingFeedIds: readonly string[],
   profiles: readonly ProfileDef[],
-  target: string,
-): RuleReach | undefined {
-  if (feedIds.length === 0) return undefined;
-  const rt = ruleTypeForTarget(target);
-  const bundleMap = new Map<string, BundleDef>();
-  const profileMap = new Map<string, RuleReach["profiles"][number]>();
-  for (const feedId of feedIds) {
-    const feed = feeds.find((f) => f.id === feedId);
-    const effective = bundles.filter(
-      (b) => ((b.purpose ?? "block") === "block" || b.purpose === "allow") && bundleTakesFeedRuleType(b, feed, feedId, rt),
-    );
-    const reach = ruleReach("block", feedId, effective, [...profiles]);
-    for (const b of reach.bundles) {
-      if (b.id) bundleMap.set(b.id, b);
-    }
-    for (const entry of reach.profiles) {
-      if (entry.profile.id) profileMap.set(entry.profile.id, entry);
-    }
-  }
-  if (bundleMap.size === 0 && profileMap.size === 0) return undefined;
-  return { bundles: [...bundleMap.values()], profiles: [...profileMap.values()], elsewhere: [] };
+  bundles: readonly BundleDef[],
+): string | undefined {
+  if (!profileId || blockingFeedIds.length === 0) return undefined;
+  const profile = profiles.find((p) => p.id === profileId);
+  const blockIds = new Set(profile?.block ?? []);
+  if (blockIds.size === 0) return undefined;
+  const feedSet = new Set(blockingFeedIds);
+  const matching = bundles.filter(
+    (b) =>
+      Boolean(b.id) &&
+      blockIds.has(b.id ?? "") &&
+      (b.feeds ?? []).some((member) => Boolean(member.feed) && feedSet.has(member.feed ?? "")),
+  );
+  return matching.length === 1 ? matching[0]?.id : undefined;
 }
 
 function resolveSuggestedLiteral(
@@ -1380,9 +1411,9 @@ function resolveSuggestedLiteral(
 }
 
 function buildTrafficLogContext(
-  alert: Alert,
   d: Record<string, unknown>,
   isBlocked: boolean,
+  blockingBundleId: string | undefined,
 ): PermanentRuleLogContext | undefined {
   const profileId = strVal(d, "profile");
   if (!profileId) return undefined;
@@ -1392,7 +1423,7 @@ function buildTrafficLogContext(
   return {
     profile: profileId,
     decision: isBlocked ? "block" : (strVal(d, "decision") ?? "allow"),
-    ...(isBlocked && alert.bundle ? { reason: { bundle: alert.bundle } } : {}),
+    ...(isBlocked && blockingBundleId ? { reason: { bundle: blockingBundleId } } : {}),
     ...(qtype ? { qtype } : {}),
     ...(sourceAddr ? { source_addr: sourceAddr } : {}),
     ...(deviceMac ? { device: deviceMac } : {}),
@@ -1412,9 +1443,9 @@ export function TrafficAlertPolicyActions({
 }>) {
   const isAnswered = alert.kind === "category_answered";
   const isBlocked = alert.kind === "category_blocked";
-  const feedsQuery = useEntities("feeds", { enabled: isBlocked });
-  const bundlesQuery = useEntities("bundles", { enabled: isBlocked });
-  const profilesQuery = useEntities("profiles", { enabled: isBlocked });
+  const needsBundleInference = isBlocked && !alert.bundle;
+  const bundlesQuery = useEntities("bundles", { enabled: needsBundleInference });
+  const profilesQuery = useEntities("profiles", { enabled: needsBundleInference });
 
   if (!isAnswered && !isBlocked) return null;
 
@@ -1428,20 +1459,12 @@ export function TrafficAlertPolicyActions({
   if (!defaultName || defaultName === ".") return null;
 
   const defaultLiteral = resolveSuggestedLiteral(isAnswered, suggestedLine, targetChoices, defaultName);
-  const log = buildTrafficLogContext(alert, d, isBlocked);
-  const blockingFeedIds = isBlocked
-    ? [...new Set([alert.feed, ...strArray(d, "feeds")].filter((id): id is string => Boolean(id)))]
-    : [];
-  const blockingReach =
-    isBlocked && !log
-      ? combinedBlockingReach(
-          blockingFeedIds,
-          feedsQuery.data ?? [],
-          bundlesQuery.data ?? [],
-          profilesQuery.data ?? [],
-          defaultName,
-        )
-      : undefined;
+  const blockingFeedIds = isBlocked ? trafficAlertFeedIds(alert, d) : [];
+  const blockingBundleId = isBlocked
+    ? (alert.bundle ??
+      inferBlockingBundle(strVal(d, "profile"), blockingFeedIds, profilesQuery.data ?? [], bundlesQuery.data ?? []))
+    : undefined;
+  const log = buildTrafficLogContext(d, isBlocked, blockingBundleId);
   const contextNote = log
     ? undefined
     : "No specific profile was recorded on this alert. Review the affected bundles and profiles below before saving.";
@@ -1458,7 +1481,6 @@ export function TrafficAlertPolicyActions({
         buttonLabel={isAnswered ? "Block domain" : "Allow permanently"}
         contextNote={contextNote}
         log={log}
-        blockingReach={blockingReach}
       />
     </QuickActions>
   );
@@ -1473,7 +1495,7 @@ export function TrafficAlertRelatedPolicyLinks({
 }>) {
   const d = asRecord(alert.details);
   const profileId = strVal(d, "profile");
-  const feedIds = [...new Set([alert.feed, ...strArray(d, "feeds")].filter((id): id is string => Boolean(id)))];
+  const feedIds = trafficAlertFeedIds(alert, d);
 
   if (!profileId && feedIds.length === 0) return null;
   return (

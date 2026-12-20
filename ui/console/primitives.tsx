@@ -703,7 +703,6 @@ export function LinkRow({
   id,
   search,
   tab,
-  field,
   filters,
   label,
   showType,
@@ -715,7 +714,6 @@ export function LinkRow({
   id?: string;
   search?: string;
   tab?: NonNullable<Parameters<Go["link"]>[3]>;
-  field?: string;
   filters?: LiveFilters;
   label: ReactNode;
   showType?: boolean;
@@ -723,7 +721,7 @@ export function LinkRow({
   icon?: ReactNode;
 }>) {
   return (
-    <a className="linkrow" {...go.link(page, id, search, tab, field, filters)}>
+    <a className="linkrow" {...go.link(page, id, search, tab, undefined, filters)}>
       {icon}
       <span>{label}</span>
       {meta && <small>{meta}</small>}

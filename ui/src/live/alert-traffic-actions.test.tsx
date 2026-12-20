@@ -228,7 +228,7 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
         profile: "kids",
         device: "02:11:22:33:44:55",
         source_addr: "192.0.2.21",
-        feeds: ["ads-list"],
+        feeds: [{ feed: "ads-list", category: "security" }],
       },
     });
 
@@ -257,6 +257,43 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     expect(await screen.findByText("Rule already in this feed")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add allow rule" })).toBeDisabled();
 
+    // When a profile has no allow bundle but the blocking bundle itself includes a manual feed,
+    // inferring the single blocking bundle from details.feeds still enables block-bundle exceptions.
+    cleanup();
+    const blockBundleOnlyFeeds = [
+      { id: "manual-block", name: "Manual Block", format: "adblock", enabled: true },
+      { id: "ads-list", name: "Ads Feed", provider: "p-ads", format: "adblock", enabled: true },
+    ];
+    const blockBundleOnlyBundles = [
+      {
+        id: "b-block",
+        name: "Main Block",
+        purpose: "block",
+        feeds: [{ feed: "manual-block" }, { feed: "ads-list" }],
+      },
+    ];
+    const blockBundleOnlyProfiles = [{ id: "kids", name: "Kids Profile", block: ["b-block"], allow: [] }];
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [blockedDetail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/203", body: blockedDetail },
+      { method: "GET", path: "/feeds", body: { items: blockBundleOnlyFeeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: blockBundleOnlyBundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: blockBundleOnlyProfiles, next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-block/file", body: { content: "", version: "v1" } },
+      { method: "GET", path: "/edges", body: { items: [{ id: "e-home", name: "Home gateway" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/203");
+    let blockBundleAllowBtn!: HTMLElement;
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: /Allow permanently/i });
+      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
+      blockBundleAllowBtn = btn;
+    });
+    fireEvent.click(blockBundleAllowBtn);
+    expect(await screen.findByText("Manual Block")).toBeInTheDocument();
+    expect(screen.getByText("@@||sub.shop.example^")).toBeInTheDocument();
+
     // Unavailable destinations render UnavailableAction instead of failing or hiding silently.
     cleanup();
     mockApi([
@@ -271,5 +308,29 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     renderLive("/alerts/203");
     const unavailableBtn = await screen.findByRole("button", { name: /Allow permanently/i });
     expect(unavailableBtn).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("never offers the root zone '.' as a block or allow target", async () => {
+    const rootDetail = makeTrafficDetail({
+      id: 204,
+      kind: "category_answered",
+      title: "Device got an answer for .",
+      details: {
+        name: ".",
+        domain: ".",
+        profile: "kids",
+      },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [rootDetail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/204", body: rootDetail },
+      { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/204");
+    expect(await screen.findByRole("link", { name: /Kids Profile.*Profile/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Block domain/i })).not.toBeInTheDocument();
   });
 });

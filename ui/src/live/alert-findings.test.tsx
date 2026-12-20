@@ -256,7 +256,10 @@ describe("LAN CA and trust store findings (#1203)", () => {
         issuer: "CN=Corp Root",
         not_after: "2026-12-01T00:00:00Z",
         fingerprint: "SHA256:beef",
-        used_by: ["upstream:corp-dot", "proxy:egress"],
+        used_by: [
+          { kind: "upstream", id: "corp-dot", name: "Corp DoT" },
+          { kind: "unifi_controller", id: "e-home", name: "Home gateway" },
+        ],
       },
     });
     const deletedStore = makeDetail({
@@ -270,7 +273,7 @@ describe("LAN CA and trust store findings (#1203)", () => {
         trust_store_name: "Old CA",
         subject: "CN=Old Root",
         not_after: "2027-01-05T00:00:00Z",
-        used_by: ["upstream:old"],
+        used_by: [{ kind: "upstream", id: "old", name: null }],
       },
     });
     const missingStore = makeDetail({
@@ -293,7 +296,8 @@ describe("LAN CA and trust store findings (#1203)", () => {
     renderLive("/alerts/111");
     expect(await screen.findByText("Trust store certificate expired")).toBeInTheDocument();
     expect(screen.getAllByText("CN=Corp Root").length).toBeGreaterThan(0);
-    expect(screen.getByText("upstream:corp-dot")).toBeInTheDocument();
+    expect(screen.getByText("Corp DoT (upstream)")).toBeInTheDocument();
+    expect(screen.getByText("Home gateway (unifi controller)")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Corp CA.*Trust store/i })).toHaveAttribute("href", "/stores/corp-ca");
 
     cleanup();
@@ -342,6 +346,7 @@ describe("DNS validation, crosscheck, root zone, and proxy findings (#1332 check
         resolver: {
           rcode: "NOERROR",
           addresses: ["198.51.100.5"],
+          ede: [9, 23],
           server: { group: "g-indep", upstream: "u-indep", ip: "203.0.113.10", port: 853, route: "direct" },
         },
       },
@@ -415,7 +420,7 @@ describe("DNS validation, crosscheck, root zone, and proxy findings (#1332 check
     renderLive("/alerts/121");
     expect(await screen.findByText("Cross-check disagreement")).toBeInTheDocument();
     expect(screen.getByText("NXDOMAIN")).toBeInTheDocument();
-    expect(screen.getByText(/NOERROR · 198\.51\.100\.5/)).toBeInTheDocument();
+    expect(screen.getByText(/NOERROR · 198\.51\.100\.5 · EDE 9, 23/)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /ISP Group.*Upstream group/i })).toHaveAttribute("href", "/groups/g-isp");
     expect(screen.getByRole("link", { name: /Independent DNS check settings/i })).toHaveAttribute("href", "/settings/crosscheck");
 
@@ -561,17 +566,31 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       area: "lists",
       bundle: "b-main",
       feed: "f-allow",
-      title: "Cross-feed cancellation in b-main",
+      title: "2 rules in feed f-allow cancel at least 8 rules in bundle b-main",
       details: {
         warning: "cross_feed_cancellation",
         bundle: "b-main",
         feed: "f-allow",
-        rule: "@@||example.org^",
-        line: 42,
-        proven: true,
+        cancellers: 2,
+        cancellations: 8,
         exhaustive: false,
-        cancelled: 8,
-        sample: ["sub.example.org"],
+        unproven: 1,
+        preview: [{ rule: "@@||example.org^", line: 42, cancelled: 8, proven: true, exhaustive: false }],
+        more: 0,
+      },
+    });
+    const guardrailPatterns = makeDetail({
+      id: 136,
+      kind: "bundle_guardrail",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      title: "Bundle b-main: 3 pattern(s) past the memory budget are dropped",
+      details: {
+        warning: "patterns_over_budget",
+        bundle: "b-main",
+        count: 3,
+        sample: ["/bad-regex-[0-9]+/"],
       },
     });
 
@@ -586,6 +605,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
             safetyIncomplete.alert,
             guardrailPsl.alert,
             guardrailCancel.alert,
+            guardrailPatterns.alert,
           ],
           next_cursor: null,
         },
@@ -595,6 +615,26 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       { method: "GET", path: "/alerts/133", body: safetyIncomplete },
       { method: "GET", path: "/alerts/134", body: guardrailPsl },
       { method: "GET", path: "/alerts/135", body: guardrailCancel },
+      { method: "GET", path: "/alerts/136", body: guardrailPatterns },
+      {
+        method: "GET",
+        path: "/bundles/b-main/cancellations",
+        body: {
+          items: [
+            {
+              id: "c-1",
+              rule: "@@||example.org^",
+              line: 42,
+              cancelled: 8,
+              proven: true,
+              exhaustive: false,
+              sample: ["sub.example.org"],
+            },
+          ],
+          total: 2,
+          next_cursor: null,
+        },
+      },
       {
         method: "GET",
         path: "/bundles",
@@ -650,9 +690,15 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
     renderLive("/alerts/135");
     expect(await screen.findByText("Cross-feed rule cancellation")).toBeInTheDocument();
     expect(screen.getByText("At least 8")).toBeInTheDocument();
-    expect(screen.getByText("@@||example.org^")).toBeInTheDocument();
+    expect(screen.getByText("Lower bound (hit scan limit)")).toBeInTheDocument();
+    expect(await screen.findByText("@@||example.org^")).toBeInTheDocument();
     const related = screen.getByRole("heading", { name: "Related items" }).closest("section");
     expect(related).not.toBeNull();
     expect(within(related!).getByRole("link", { name: /Allow Feed.*Feed/i })).toHaveAttribute("href", "/feeds/f-allow");
+
+    cleanup();
+    renderLive("/alerts/136");
+    expect(await screen.findByText(/Dropped pattern samples \(Showing 1 of 3\)/)).toBeInTheDocument();
+    expect(screen.getByText("/bad-regex-[0-9]+/")).toBeInTheDocument();
   });
 });

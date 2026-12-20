@@ -156,11 +156,14 @@ export function DnssecBogusDetailsBlock({
 function formatAnswerSide(side: Record<string, unknown>): string | undefined {
   const rcode = strVal(side, "rcode");
   const addrs = strArray(side, "addresses");
-  const ede = numVal(side, "ede");
+  const rawEde = side.ede;
+  const edes = Array.isArray(rawEde)
+    ? rawEde.filter((x): x is number => typeof x === "number" && Number.isFinite(x))
+    : [];
   const parts: string[] = [];
   if (rcode) parts.push(escapeControl(rcode));
   if (addrs.length > 0) parts.push(addrs.map(escapeControl).join(", "));
-  if (ede !== undefined) parts.push(`EDE ${fmt(ede)}`);
+  if (edes.length > 0) parts.push(`EDE ${edes.map((n) => fmt(n)).join(", ")}`);
   return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
@@ -569,6 +572,16 @@ export function LanCaListenerAlertSection({
   );
 }
 
+function formatTrustStoreUser(entry: Record<string, unknown>): string | undefined {
+  const name = strVal(entry, "name");
+  const id = strVal(entry, "id");
+  const kind = strVal(entry, "kind");
+  const label = name ?? id;
+  if (!label) return undefined;
+  const kindLabel = kind ? escapeControl(kind.replaceAll("_", " ")) : undefined;
+  return kindLabel ? `${escapeControl(label)} (${kindLabel})` : escapeControl(label);
+}
+
 export function TrustStoreExpirySection({
   alert,
   kindInfo,
@@ -586,7 +599,9 @@ export function TrustStoreExpirySection({
   const issuer = strVal(d, "issuer");
   const notAfter = strVal(d, "not_after");
   const fingerprint = strVal(d, "fingerprint");
-  const usedBy = strArray(d, "used_by");
+  const usedBy = objArray(d, "used_by")
+    .map(formatTrustStoreUser)
+    .filter((consumer): consumer is string => Boolean(consumer));
 
   const facts: FactRow[] = [];
   if (storeName || storeId) facts.push({ label: "Trust store", value: escapeControl(storeName || storeId || "") });

@@ -4135,9 +4135,21 @@ async function verifyExpiredCopyCheckAndExport(page, core, { malwareAlertId, old
   await page.locator(".inspector").getByText("55 of 55", { exact: true }).waitFor();
 
   // Check current feeds evaluates live policy separately from historical evidence.
-  await page.locator(".inspector").getByRole("button", { name: "Check current feeds" }).click();
-  await page.locator(".inspector").getByText(/Blocked/i).first().waitFor();
-  await page.locator(".inspector").getByText(/E2E Alert Block|E2E Security Feed/).first().waitFor();
+  const checkSection = page.locator(".inspector section.section", {
+    has: page.getByRole("heading", { name: "Current feeds check", exact: true }),
+  });
+  await checkSection.getByRole("button", { name: "Check current feeds" }).click();
+  const checkOutput = checkSection.locator("output.check-result").first();
+  await checkOutput.waitFor({ timeout: 15_000 });
+  await checkSection.getByText(/Checking current feeds/).waitFor({ state: "detached", timeout: 15_000 });
+  const checkOutputText = (await checkOutput.textContent()) ?? "";
+  assert.match(checkOutputText, /Blocked/i, `Current feeds check must report Blocked, got: ${checkOutputText}`);
+  const checkSectionText = (await checkSection.textContent()) ?? "";
+  assert.match(
+    checkSectionText,
+    /E2E Alert Block|E2E Security Feed/,
+    `Current feeds check must identify the matching live bundle/feed, got: ${checkSectionText}`,
+  );
 
   // Trigger an actual browser download of the atomic JSON snapshot and compare against all 55 retained copies.
   const [download] = await Promise.all([
