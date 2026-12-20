@@ -119,6 +119,8 @@ describe("cached UniFi thumbnails", () => {
     mockApi(routes("https://controller.example/udm.png"));
     renderLive("/unifi/e1");
     const generic = (await screen.findByRole("heading", { name: "Office gateway" })).closest<HTMLElement>(".identity")!;
+    // Only once the gateway's device has loaded does its icon decide the artwork.
+    await screen.findByText("Edge-verified gateway-originated traffic only");
     expect(generic.querySelector("svg.lucide-router")).toBeInTheDocument();
     expect(document.querySelector("img.device-art")).toBeNull();
   });
