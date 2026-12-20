@@ -10,6 +10,7 @@ import { useLogTotals, useSeenDevices } from "@/api/queries/telemetry";
 import { useUnifiClients } from "@/api/queries/unifi";
 import type { AlertGroup, Waiting, WatchedCondition } from "@/api/types";
 import { connectionWords } from "@/features/edges/facts";
+import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import {
   buildOverviewDnsMetrics,
   buildOverviewRecordChangesSummary,
@@ -697,6 +698,7 @@ function ActiveDevicesAndProfilesCard({
 function GatewaysCard({ go }: Readonly<{ go: Go }>) {
   const edgesQuery = useEdges();
   const edges = edgesQuery.data ?? [];
+  useReadAgainWhenSilent(edges.map((e) => e.status ?? undefined), { refreshList: true });
   const onlineEdges = edges.filter((e) => e.status?.online).length;
 
   let body: ReactNode;

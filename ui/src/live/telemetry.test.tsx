@@ -1427,6 +1427,30 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.queryByText("Partial results")).not.toBeInTheDocument();
   });
 
+  it("refreshes Overview when the last heartbeat expires without a disconnect event", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const now = Date.now();
+    const status = { edge: "gateway", online: true, last_seen: new Date(now - 85_000).toISOString() };
+    const api = mockApi(
+      makeOverviewRoutes({
+        from: new Date(now - 3_600_000).toISOString(),
+        to: new Date(now).toISOString(),
+        edges: [{ id: "gateway", name: "Test gateway", status }],
+        metrics: (c) => ({ step_s: 300, range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300), series: [] }),
+      }),
+    );
+    renderLive("/");
+    expect(await screen.findByText("Gateways (1 / 1 online)")).toBeInTheDocument();
+    const reads = () => api.calls.filter((c) => c.path === "/edges").length;
+    const before = reads();
+    status.online = false;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(7_000);
+    });
+    expect(reads()).toBeGreaterThan(before);
+    expect(await screen.findByText("Gateways (0 / 1 online)")).toBeInTheDocument();
+  });
+
   it("links Overview Record changes to Feeds and Gateways to UniFi Devices with preview limit notice (#1268)", async () => {
     const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
     const t0 = Math.floor(baseMs / 1000);
