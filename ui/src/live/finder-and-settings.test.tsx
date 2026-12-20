@@ -1129,3 +1129,75 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     disabledSelfTestLink.unmount();
   });
 });
+
+describe("live Finder resource names and page aliases", () => {
+  it("refreshes DNS names and group labels, preserves gateway keys and opens exact destinations", async () => {
+    const profile = { id: "p1", name: "Family", dns_name: "first-label" };
+    const group = { id: "g1", name: "First resolver" };
+    const network = { id: "shared", generation: "g1", bindings: [], name: "Office" };
+    mockApi([
+      { path: "/profiles", body: { items: [profile], next_cursor: null } },
+      { path: "/upstream-groups", body: { items: [group], next_cursor: null } },
+      { path: "/forward-zones", body: { items: [{ id: "z1", zone: "sub.unsafe.test", group: "g1" }], next_cursor: null } },
+      { path: "/unifi/networks", body: [
+        { ...network, edge: "north", subnets: ["10.1.0.1/24"] },
+        { ...network, edge: "south", subnets: ["10.2.0.1/24", "fd00:2::1/64"] },
+      ] },
+      { path: "/alerts", body: { items: [{
+        id: 99, kind: "category_blocked", type: "security", area: "traffic", severity: "warning", state: "open",
+        title: "Blocked unsafe.test", details: { name: "unsafe.test" }, first_seen: T0, last_seen: T0,
+        count: 1, dedupe_key: "test", resolved_by_hand: false,
+      }], next_cursor: null } },
+    ]);
+
+    const { qc } = renderLive("/overview");
+    await screen.findByRole("heading", { name: "Overview", level: 1 });
+    let input = await openFinder("first-label");
+    const result = (href: string) => document.querySelector<HTMLAnchorElement>(`.matches a[href="${href}"]`);
+    const search = (value: string) => fireEvent.change(input, { target: { value } });
+    await waitFor(() => expect(result("/profiles/p1")).toHaveTextContent("Family"));
+    input.focus();
+    for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+      expect(fireEvent.keyDown(input, { key: "ArrowDown", ...ime })).toBe(true);
+      expect(input).toHaveFocus();
+    }
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(result("/profiles/p1")).toHaveFocus();
+    fireEvent.keyDown(result("/profiles/p1")!, { key: "ArrowUp" });
+    expect(input).toHaveFocus();
+    search("First resolver");
+    await waitFor(() => expect(result("/zones/z1")).toHaveTextContent("sub[.]unsafe[.]test"));
+    expect(result("/groups/g1")).toHaveTextContent("First resolver");
+    qc.setQueryData(qk.config("profiles"), [{ ...profile, dns_name: "second-label" }]);
+    qc.setQueryData(qk.config("upstream-groups"), [{ ...group, name: "Second resolver" }]);
+    await waitFor(() => expect(result("/zones/z1")).toBeNull());
+    expect(result("/groups/g1")).toBeNull();
+    search("first-label");
+    expect(result("/profiles/p1")).toBeNull();
+    search("10.1.0.1/24");
+    expect(result("/networks/north%3Ashared")).toHaveTextContent("Office");
+    expect(result("/networks/south%3Ashared")).toBeNull();
+    search("g1");
+    expect(result("/zones/z1")).toHaveTextContent("sub[.]unsafe[.]test");
+    search("sub[.]unsafe[.]test");
+    expect(result("/zones/z1")).toHaveTextContent("sub[.]unsafe[.]test");
+    expect(result("/queries?qname=sub.unsafe.test")).toHaveTextContent("sub[.]unsafe[.]test");
+
+    for (const [query, href] of [
+      ["SECOND-LABEL", "/profiles/p1"],
+      ["Second resolver", "/zones/z1"],
+      ["FD00:2::1/64", "/networks/south%3Ashared"],
+      ["Browser extension", "/browser"],
+      ["Browser lists", "/browser"],
+      ["Suricata rules", "/ids"],
+    ] as const) {
+      if (!input.isConnected) input = await openFinder(query);
+      else search(query);
+      await waitFor(() => expect(result(href)).toBeInTheDocument());
+      fireEvent.click(result(href)!);
+      expect(window.location.pathname + window.location.search).toBe(href);
+      window.history.back();
+      await waitFor(() => expect(window.location.pathname).toBe("/overview"));
+    }
+  });
+});

@@ -7,6 +7,9 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import type { Chart } from "../src/api/types";
 import { PASSWORD_CONTROL_HINT } from "../src/lib/password";
 import { buildCoreResources, buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
+import { MembershipChoices } from "./actions";
+import { FilterPanel } from "./table";
+import { RecordTitle } from "./title";
 import { Administration, Diagnostics } from "./administration";
 import { BrowserIntegration } from "./browser";
 import { ChartBars, interval as formatInterval, type ChartPoint } from "./charts";
@@ -1693,5 +1696,75 @@ describe("demo Diagnostics source identity, All kept range, offline gateway link
     render(<Diagnostics ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:e-down" search="" />);
     expect(screen.getByRole("link", { name: "Open gateway" })).toHaveAttribute("href", "#unifi/e-down");
     expect(screen.getByRole("link", { name: "Search Core logs" })).toHaveAttribute("href", "#diagnostics/core/e-down");
+  });
+});
+
+describe("input method candidate keys", () => {
+  const composing = [{ isComposing: true }, { isComposing: false, keyCode: 229 }];
+
+  it.each(["profile", "device"] as const)("leaves a single %s match alone until ordinary Enter", (kind) => {
+    const options = Array.from({ length: 7 }, (_, index) => {
+      const id = "entry-" + index;
+      return { id, label: id, text: id };
+    });
+    const change = vi.fn();
+    render(<FilterPanel groups={[{ kind, options }]} selected={{}} onChange={change} clear={() => {}} />);
+    const input = screen.getByRole("searchbox");
+    fireEvent.change(input, { target: { value: "entry-4" } });
+    fireEvent.compositionStart(input);
+    fireEvent.compositionEnd(input);
+    for (const ime of composing) expect(fireEvent.keyDown(input, { key: "Enter", ...ime })).toBe(true);
+    expect(change).not.toHaveBeenCalled();
+    expect(input).toHaveValue("entry-4");
+    expect(screen.getByRole("button", { name: "entry-4" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(change).toHaveBeenCalledExactlyOnceWith(kind, "entry-4");
+  });
+
+  it("keeps the edited title open until an ordinary Enter saves once", () => {
+    const demo = session();
+    const data = demo.read();
+    const profile = data.profiles[0]!;
+    const edit = vi.spyOn(demo, "editProfile");
+    const ctx: DetailProps = {
+      demo, data, go: noopGo, range: preset(24), tab: "Overview", nameDraft: [profile.name, () => {}],
+      changed: () => {}, createDependency: () => {}, openTrial: () => {}, healthSource: ["", () => {}],
+      duplicate: () => ({ href: "#", onClick: () => {} }), overridesOnly: false, toggleOverrides: () => {},
+      setTab: Object.assign(() => {}, { link: () => ({ href: "#", onClick: () => {} }) }),
+    };
+    render(<RecordTitle page="profiles" id={profile.id} saved={profile.name} ctx={ctx}>{profile.name}</RecordTitle>);
+    fireEvent.click(screen.getByRole("button", { name: "Rename " + profile.name }));
+    const input = screen.getByLabelText("Rename");
+    fireEvent.change(input, { target: { value: "家庭" } });
+    fireEvent.compositionStart(input);
+    fireEvent.compositionEnd(input);
+    for (const ime of composing) {
+      expect(fireEvent.keyDown(input, { key: "Enter", ...ime })).toBe(true);
+      expect(fireEvent.keyDown(input, { key: "Escape", ...ime })).toBe(true);
+    }
+    expect(input).toHaveFocus();
+    expect(edit).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(edit).toHaveBeenCalledExactlyOnceWith(profile.id, { name: "家庭" });
+    expect(input).not.toBeInTheDocument();
+  });
+
+  it("keeps Source feeds search and selection stable during composition", async () => {
+    const select = vi.fn();
+    render(<MembershipChoices title="Source feeds" options={[{ id: "a", name: "Family" }, { id: "b", name: "Office" }]}
+      selected={["b"]} select={select} />);
+    fireEvent.click(screen.getByLabelText("Source feeds"));
+    const input = await screen.findByLabelText("Search source feeds");
+    fireEvent.change(input, { target: { value: "Family" } });
+    const match = await screen.findByRole("option", { name: "Family" });
+    fireEvent.compositionStart(input);
+    fireEvent.compositionEnd(input);
+    for (const ime of composing) fireEvent.keyDown(input, { key: "Enter", ...ime });
+    expect(select).not.toHaveBeenCalled();
+    expect(input).toHaveValue("Family");
+    expect(match).toHaveAttribute("aria-selected", "false");
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select.mock.calls[0]?.[0]).toEqual(["b", "a"]);
   });
 });

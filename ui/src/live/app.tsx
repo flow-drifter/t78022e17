@@ -30,11 +30,13 @@ import {
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey } from "../../console/finder-input";
+import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
 import { ShellOverlayContext, useShellOverlay } from "../../console/overlay-context";
 import { AlertIcon, LinkRow, Note, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
+  CREATE_ID,
   link,
   livePathOf,
   lowerLabel,
@@ -112,7 +114,7 @@ import {
 import { LiveForwardZoneInspector, LiveForwardZonesPage } from "./zones";
 
 function moveFinderFocus(e: ReactKeyboardEvent<HTMLElement>, input: HTMLInputElement | null) {
-  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+  if (isComposingKey(e.nativeEvent) || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
   e.preventDefault();
   const target = e.currentTarget;
   if (e.key === "ArrowDown") {
@@ -602,6 +604,7 @@ function LiveInspectorContent({
   onRangeChange,
   go,
   dismiss,
+  onAlertDeleted,
   guard,
   profileSaveNotice,
   onProfileSaveNotice,
@@ -619,6 +622,7 @@ function LiveInspectorContent({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
+  onAlertDeleted: () => void;
   guard: (action: () => void) => void;
   profileSaveNotice?: ProfileSaveNotice;
   onProfileSaveNotice: (profileId: string, notice: ProfileSaveNotice | null) => void;
@@ -641,6 +645,7 @@ function LiveInspectorContent({
         <LiveAlertInspector
           key={id}
           alertId={id}
+          onDeleted={onAlertDeleted}
           tab={tab}
           selectedCopy={copy ?? null}
           selectCopy={selectCopy}
@@ -1041,6 +1046,10 @@ function leavesLiveEditor(current: LiveRoute, next: LiveRoute): boolean {
   return current.page !== next.page || (current.page !== "settings" && current.id !== next.id);
 }
 
+function selectedRowLink() {
+  return document.querySelector<HTMLAnchorElement>(".workspace tr[aria-selected=true] a.row-link");
+}
+
 function isFinderShortcutKey(e: KeyboardEvent, typing: boolean): boolean {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") return true;
   return e.key === "/" && !typing;
@@ -1052,15 +1061,30 @@ function handleLiveShortcutKey(
   onOpenFinder: () => void,
   onDismissInspector: () => void,
 ) {
-  if (e.defaultPrevented || !(e.target instanceof Element)) return;
+  if (e.defaultPrevented || isComposingKey(e) || !(e.target instanceof Element)) return;
   if (overlayBlocksShortcut(e.target)) return;
-  const typing = e.target.matches("input,textarea");
+  const typing = Boolean(e.target.closest("input,textarea,select,[contenteditable]"));
   if (isFinderShortcutKey(e, typing)) {
     e.preventDefault();
     onOpenFinder();
     return;
   }
-  if (e.key === "Escape" && inspecting) onDismissInspector();
+  if (!inspecting) return;
+  if (e.key === "Escape") {
+    onDismissInspector();
+    return;
+  }
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || hasDraft()) return;
+  // Leave arrows in tabs, editors, pickers and other controls to their owners.
+  if (!e.target.matches('.inspector, .inspector [aria-label="Close details"]')) return;
+  const selected = selectedRowLink()?.closest("tr");
+  const adjacent = e.key === "ArrowDown" ? selected?.nextElementSibling : selected?.previousElementSibling;
+  const link = adjacent?.querySelector<HTMLAnchorElement>("a.row-link");
+  if (link) {
+    e.preventDefault();
+    link.click();
+  }
 }
 
 function useLiveShortcuts(
@@ -1080,11 +1104,28 @@ function useLiveShortcuts(
 // Tracks this window's active history entry index so a cancelled Back/Forward traversal returns here.
 let liveHistoryIndex = 0;
 
-function syncHistoryUrl(nextPath: string, replace: boolean) {
+type ListEntry = { index: number; path: string };
+
+function inspectorListEntry(): ListEntry | undefined {
+  return (history.state as { picketList?: ListEntry } | null)?.picketList;
+}
+
+function syncHistoryUrl(current: LiveRoute, next: LiveRoute, replace: boolean) {
+  const nextPath = livePathOf(next);
   const curPath = window.location.pathname + window.location.search;
   if (nextPath === curPath) return;
+  // Keep the opening list across tabs and row switches. Back can still revisit
+  // clicked rows, while Close returns directly to the list that opened them.
+  let list: ListEntry | undefined;
+  if (current.page === next.page && next.id && next.id !== CREATE_ID) {
+    if (current.id) list = inspectorListEntry();
+    else if (!replace && !current.deviceResolveId && !current.notFound) {
+      list = { index: liveHistoryIndex, path: livePathOf(current) };
+    }
+  }
   if (!replace) liveHistoryIndex++;
-  history[replace ? "replaceState" : "pushState"]({ picketIndex: liveHistoryIndex }, "", nextPath);
+  const state = { picketIndex: liveHistoryIndex, ...(list && { picketList: list }) };
+  history[replace ? "replaceState" : "pushState"](state, "", nextPath);
 }
 
 const LEAVE_PENDING_ROOT_CONFIRM =
@@ -1094,6 +1135,7 @@ function handleLivePopState(
   event: PopStateEvent,
   current: LiveRoute,
   hasPendingRoot: () => boolean,
+  approvedClose: ListEntry | undefined,
   onCommit: (next: LiveRoute) => void,
 ) {
   const previousIndex = navigationIndex(event.state);
@@ -1102,7 +1144,9 @@ function handleLivePopState(
   if (previousIndex === undefined) history.replaceState({ picketIndex: nextIndex }, "");
   const next = readLiveRoute();
   const blocksRoot = current.page === "ca" && next.page !== "ca" && hasPendingRoot() && !window.confirm(LEAVE_PENDING_ROOT_CONFIRM);
-  const blocksDraft = !blocksRoot && leavesLiveEditor(current, next) && hasDraft() && !window.confirm("Discard unsaved changes?");
+  const discarded = approvedClose?.index === nextIndex && approvedClose.path === livePathOf(next);
+  const blocksDraft = !blocksRoot && !discarded && leavesLiveEditor(current, next) && hasDraft() &&
+    !window.confirm("Discard unsaved changes?");
   if (blocksRoot || blocksDraft) {
     history.go(liveHistoryIndex - nextIndex);
     return;
@@ -1124,6 +1168,9 @@ function useLiveRouter(
   const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
   const [revealSeq, setRevealSeq] = useState(() => (route.field ? 1 : 0));
   const latestRouteRef = useRef(route);
+  const approvedClose = useRef<ListEntry | undefined>(undefined);
+  const focusRow = useRef<HTMLElement | null>(null);
+  const focusInspector = useRef(false);
   const [queriesFallbackSpan, setQueriesFallbackSpan] = useState<TimeSpan>(() =>
     presetRange(DEFAULT_PRESET_HOURS, snapToSecond(Date.now())),
   );
@@ -1154,11 +1201,20 @@ function useLiveRouter(
 
   useLayoutEffect(() => {
     latestRouteRef.current = route;
+    if (focusInspector.current) {
+      focusInspector.current = false;
+      document.querySelector<HTMLElement>('.inspector [aria-label="Close details"]')?.focus({ preventScroll: true });
+    }
+    if (!route.id && focusRow.current) {
+      focusRow.current.focus();
+      focusRow.current = null;
+    }
   }, [route]);
 
   useLayoutEffect(() => {
-    liveHistoryIndex = navigationIndex(history.state) ?? 0;
-    history.replaceState({ picketIndex: liveHistoryIndex }, "");
+    const index = navigationIndex(history.state);
+    liveHistoryIndex = index ?? 0;
+    if (index === undefined) history.replaceState({ picketIndex: liveHistoryIndex }, "");
   }, []);
 
   // Advance relative preset windows ("Last N hours") periodically so live views do not freeze at initial load time.
@@ -1209,7 +1265,7 @@ function useLiveRouter(
       syncRangeForRoute(next, nextFallback);
       setRoute(next);
       if (reveal && next.field) setRevealSeq((n) => n + 1);
-      syncHistoryUrl(livePathOf(next), replace);
+      syncHistoryUrl(cur, next, replace);
     },
     [onClearManageMode, queriesFallbackSpan, syncRangeForRoute],
   );
@@ -1233,9 +1289,13 @@ function useLiveRouter(
     return () => window.clearInterval(timer);
   }, [queriesFollowing, queriesFallbackSpan, applyCommittedRoute]);
 
+  function guardRoute(next: LiveRoute, proceed: () => void) {
+    if (leavesLiveEditor(route, next)) guard(proceed, next.page);
+    else proceed();
+  }
+
   function navigate(next: LiveRoute, replace = false, reveal = false) {
-    if (leavesLiveEditor(route, next)) guard(() => commitRoute(next, replace, reveal), next.page);
-    else commitRoute(next, replace, reveal);
+    guardRoute(next, () => commitRoute(next, replace, reveal));
   }
 
   const updateRoute = useCallback(
@@ -1362,37 +1422,43 @@ function useLiveRouter(
     commitRoute({ ...route, range: nextRange }, true);
   }
 
-  function dismissInspector() {
-    const opener = document.querySelector<HTMLElement>(".workspace tr[aria-selected=true] a");
+  function closeInspector(deleted: boolean) {
+    const list = { page, search, filters, range: route.range };
     guard(() => {
-      commitRoute(
-        { page, search, filters, ...(TIME_SCOPED_PAGES.has(page) && route.range ? { range: route.range } : {}) },
-        true,
-      );
-      requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
+      focusRow.current = selectedRowLink() ?? document.querySelector<HTMLElement>('.workspace input[type="search"]');
+      const entry = inspectorListEntry();
+      if (!deleted && entry && entry.index < liveHistoryIndex && entry.path === livePathOf(list)) {
+        // The discard dialog already guarded this particular traversal.
+        if (approvedClose.current) return;
+        approvedClose.current = entry;
+        history.go(entry.index - liveHistoryIndex);
+      } else {
+        // Direct links, deleted records and changed filters have no equivalent list to return to.
+        commitRoute(list, true);
+      }
     }, page);
   }
 
-  const rowLink = (targetPage: Page) => (rowId: string) => {
-    const next: LiveRoute = {
-      page: targetPage,
-      id: rowId,
-      search,
-      filters: targetPage === page ? filters : undefined,
-      ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
-    };
-    return link(livePathOf(next), () => navigate(next));
-  };
+  const rowRoute = (targetPage: Page, rowId: string): LiveRoute => ({
+    page: targetPage,
+    id: rowId,
+    search,
+    filters: targetPage === page ? filters : undefined,
+    ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
+  });
 
-  const selectRow = (targetPage: Page) => (rowId: string) => {
-    navigate({
-      page: targetPage,
-      id: rowId,
-      search,
-      filters: targetPage === page ? filters : undefined,
-      ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),
+  const rowLink = (targetPage: Page) => (rowId: string) => {
+    const next = rowRoute(targetPage, rowId);
+    return link(livePathOf(next), (event) => {
+      const keyboard = event.detail === 0;
+      guardRoute(next, () => {
+        focusInspector.current = keyboard;
+        commitRoute(next);
+      });
     });
   };
+
+  const selectRow = (targetPage: Page) => (rowId: string) => navigate(rowRoute(targetPage, rowId));
 
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
@@ -1405,7 +1471,9 @@ function useLiveRouter(
         }
         return;
       }
-      handleLivePopState(event, route, hasPendingRoot, (next) => {
+      const approved = approvedClose.current;
+      approvedClose.current = undefined;
+      handleLivePopState(event, route, hasPendingRoot, approved, (next) => {
         onClearDiscard();
         setQueriesFollow(false);
         if (shouldResetManageMode(page, next.page)) onClearManageMode();
@@ -1458,7 +1526,8 @@ function useLiveRouter(
     go,
     setTab,
     selectCopy,
-    dismissInspector,
+    dismissInspector: () => closeInspector(false),
+    onAlertDeleted: () => closeInspector(true),
     rowLink,
     selectRow,
     updateRoute,
@@ -1638,6 +1707,7 @@ function LiveAuthenticatedShell({
     setTab,
     selectCopy,
     dismissInspector,
+    onAlertDeleted,
     rowLink,
     selectRow,
     updateRoute,
@@ -1742,6 +1812,7 @@ function LiveAuthenticatedShell({
           onRangeChange={setRange}
           go={go}
           dismiss={dismissInspector}
+          onAlertDeleted={onAlertDeleted}
           guard={guard}
           profileSaveNotice={page === "profiles" ? profileSaveNotices[id] : undefined}
           onProfileSaveNotice={handleProfileSaveNotice}

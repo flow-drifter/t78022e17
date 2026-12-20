@@ -1,3 +1,4 @@
+import { isComposingKey } from "./keyboard";
 import { Children, useState, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight, Check } from "lucide-react";
 import { ListSearch, MultiCheck } from "./primitives";
@@ -103,7 +104,7 @@ function FilterChoices({
         value={search}
         onChange={(e) => setSearch(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && results.length === 1 && results[0] && !e.nativeEvent.isComposing) {
+          if (e.key === "Enter" && results.length === 1 && results[0] && !isComposingKey(e.nativeEvent)) {
             e.preventDefault();
             onChange(results[0].id);
           }

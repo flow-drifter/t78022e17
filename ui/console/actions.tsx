@@ -7,6 +7,7 @@ import { creation, demoId, isArea, providerAllowedFormats, providerFixedFile, pr
 import type { Duplicable } from "./layers";
 import { DnsAddresses, ProfilePolicy, useProfilePolicy } from "./profile-policy";
 import { icons } from "./icons";
+import { isComposingKey } from "./keyboard";
 import {
   ArrowUp,
   ArrowDown,
@@ -859,7 +860,11 @@ function handleSingleMatchEnter(
   selected: string[],
   select: (ids: string[]) => void,
 ) {
-  if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
+  if (isComposingKey(e.nativeEvent)) {
+    e.preventBaseUIHandler();
+    return;
+  }
+  if (e.key !== "Enter") return;
   if (e.currentTarget.getAttribute("aria-activedescendant")) return;
   e.preventDefault();
   e.preventBaseUIHandler();

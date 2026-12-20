@@ -154,9 +154,9 @@ export function LiveSecretsPage({
           <thead>
             <tr>
               <th>Secret</th>
-              <th>Source</th>
+              <th className="col-secondary">Source</th>
               <th>Delivery</th>
-              <th>Updated</th>
+              <th className="col-secondary">Updated</th>
             </tr>
           </thead>
           <tbody>
@@ -180,13 +180,13 @@ export function LiveSecretsPage({
                       </span>
                     </a>
                   </td>
-                  <td>
+                  <td className="col-secondary">
                     <State tone={secretSourceBadge(s).tone}>{secretSourceBadge(s).label}</State>
                   </td>
                   <td>
                     <State tone={delivery.tone}>{delivery.label}</State>
                   </td>
-                  <td>{s.updated_at ? relativeTime(s.updated_at, undefined, { inline: true }) : "—"}</td>
+                  <td className="col-secondary">{s.updated_at ? relativeTime(s.updated_at, undefined, { inline: true }) : "—"}</td>
                 </tr>
               );
             })}

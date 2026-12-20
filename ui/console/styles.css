@@ -138,7 +138,8 @@ button:disabled {
   opacity: 0.36;
   cursor: default;
 }
-:focus-visible {
+:focus-visible,
+.upload-label:focus-within {
   outline: 2px solid var(--blue);
   outline-offset: 2px;
 }
@@ -4869,6 +4870,10 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.grid.profiles a.row-link > .profile {
+  display: block;
+  flex: 0 1 auto;
 }
 .grid a.row-link > small {
   flex: none;

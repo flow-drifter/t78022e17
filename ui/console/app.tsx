@@ -27,7 +27,8 @@ import { CoverageDetails, IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
-import { handleFinderInputKey } from "./finder-input";
+import { handleFinderInputKey, pageMatchesFinder } from "./finder-input";
+import { isComposingKey } from "./keyboard";
 import { icons } from "./icons";
 import { Details } from "./details";
 import { Collection, type ListFilters } from "./collections";
@@ -165,17 +166,6 @@ const FINDER_INVENTORY_PAGES = [
   "alerts",
   ...(Object.keys(catalogPages) as Area[]),
 ] as const;
-
-function pageMatchesFinder(page: string, name: string, needle: string) {
-  if (name.toLowerCase().includes(needle)) return true;
-  if (page === "admin") return "password session instance identity".includes(needle);
-  if (page === "diagnostics") return "logs".includes(needle);
-  if (page === "ids") return "suricata rules".includes(needle);
-  if (page === "browser") {
-    return ["browser lists", "browser extension", "brave", "firefox"].some((alias) => alias.includes(needle));
-  }
-  return false;
-}
 
 function finderItemFields(item: Data[(typeof FINDER_INVENTORY_PAGES)[number]][number]) {
   const fields = [item.name.replaceAll("[.]", "."), item.id];
@@ -410,6 +400,7 @@ function Finder({
     input.current?.parentElement?.nextElementSibling?.scrollTo(0, 0);
   }
   function onMatchKeyDown(e: ReactKeyboardEvent<HTMLElement>) {
+    if (isComposingKey(e.nativeEvent)) return;
     const t = e.currentTarget;
     if (e.key === "ArrowUp" || e.key === "ArrowDown") e.preventDefault();
     if (e.key === "ArrowDown") (t.nextElementSibling as HTMLElement | null)?.focus();
@@ -563,7 +554,7 @@ function handleAppKeydown(
   },
 ) {
   const target = e.target as HTMLElement;
-  if (e.defaultPrevented || overlayBlocksShortcut(target)) return;
+  if (e.defaultPrevented || isComposingKey(e) || overlayBlocksShortcut(target)) return;
   // The inspector overlays the table. Shift+Tab from its first control should
   // return to the selected row without visiting the pager underneath it.
   tryInspectorShiftTab(e, target, handlers.panel, handlers.panelOpener);

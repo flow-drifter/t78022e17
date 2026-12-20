@@ -2879,6 +2879,7 @@ export function LiveAlertInspector({
   setTab,
   go,
   dismiss,
+  onDeleted,
 }: Readonly<{
   alertId: string;
   tab: string;
@@ -2887,6 +2888,7 @@ export function LiveAlertInspector({
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
+  onDeleted: () => void;
 }>) {
   const { notify } = useLiveSession();
   const edgesQuery = useEdges();
@@ -2953,7 +2955,7 @@ export function LiveAlertInspector({
         notify("Alert reopened");
       } else {
         await deleteMutation.mutateAsync(id);
-        dismiss();
+        onDeleted();
         notify("Alert deleted");
       }
     } catch (e) {

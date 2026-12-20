@@ -209,13 +209,13 @@ export function memory(b: number): string {
 }
 
 // Let the browser handle new tabs, new windows and the link context menu.
-export function link(href: string, activate: () => void): LinkProps {
+export function link(href: string, activate: MouseEventHandler<HTMLAnchorElement>): LinkProps {
   return {
     href,
     onClick(event) {
       if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
       event.preventDefault();
-      activate();
+      activate(event);
     },
   };
 }
