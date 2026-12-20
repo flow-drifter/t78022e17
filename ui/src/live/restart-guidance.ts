@@ -163,7 +163,8 @@ function parseUrlPort(raw: string | null | undefined): { protocol: string; port:
   if (!raw) return null;
   try {
     const u = new URL(raw);
-    const port = u.port ? Number(u.port) : u.protocol === "http:" ? 80 : 443;
+    const defaultPort = u.protocol === "http:" ? 80 : 443;
+    const port = u.port ? Number(u.port) : defaultPort;
     return Number.isInteger(port) && port >= 1 && port <= 65535 ? { protocol: u.protocol, port } : null;
   } catch {
     return null;

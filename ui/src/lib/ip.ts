@@ -37,7 +37,7 @@ function parseIpv6Groups(s: string): number[] | null {
   if (halves.length > 2) return null;
   if (halves.length === 1) {
     const groups = parseIpv6SegmentList(s.split(":"));
-    return groups && groups.length === 8 ? groups : null;
+    return groups?.length === 8 ? groups : null;
   }
   const leftRaw = halves[0] ?? "";
   const rightRaw = halves[1] ?? "";
@@ -47,7 +47,7 @@ function parseIpv6Groups(s: string): number[] | null {
   if (!left || !right) return null;
   const missing = 8 - left.length - right.length;
   if (missing < 1) return null;
-  return [...left, ...Array<number>(missing).fill(0), ...right];
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
 function formatIpv6(groups: readonly number[]): string {

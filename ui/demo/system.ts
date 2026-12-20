@@ -264,48 +264,58 @@ function isPortInRange(v: unknown, min: number): boolean {
   return typeof v === "number" && Number.isInteger(v) && v >= min && v <= 65_535;
 }
 
-/** What core refuses of a settings patch, as far as the demo checks: invalid ports or retention durations. */
-function settingsIssues(patch: Rec, current: Rec) {
-  const issues: unknown[] = [];
+function settingError(id: string, message: string) {
+  return { severity: "error", entity: "settings", id, field: null, code: "bad_setting", message };
+}
+
+function corePortIssues(patch: Rec, issues: unknown[]) {
   for (const key of ["web.port", "downloads.port", "downloads.http_port", "edge_api.port"]) {
     const [section, field] = key.split(".");
     if (!section || !field) continue;
     const v = (patch[section] as Rec | null | undefined)?.[field];
-    if (v === undefined || v === null) continue;
-    if (!isPortInRange(v, 1)) issues.push({ severity: "error", entity: "settings", id: key, field: null, code: "bad_setting", message: `${key} must be a port from 1 to 65535` });
+    if (v !== undefined && v !== null && !isPortInRange(v, 1)) {
+      issues.push(settingError(key, `${key} must be a port from 1 to 65535`));
+    }
   }
+}
+
+function resolveMetricsField(patchVal: unknown, currentVal: unknown, key: string): unknown {
+  if (patchVal === undefined) return currentVal;
+  if (patchVal === null) return defaultFor(key, undefined);
+  return patchVal;
+}
+
+function metricsPortIssues(patch: Rec, current: Rec, issues: unknown[]) {
   const metricsPatch = patch.metrics as Rec | null | undefined;
   const metricsCurrent = current.metrics as Rec | undefined;
-  let metricsEnabled: boolean;
-  if (metricsPatch?.enabled === undefined) metricsEnabled = Boolean(metricsCurrent?.enabled);
-  else if (metricsPatch.enabled === null) metricsEnabled = Boolean(defaultFor("metrics.enabled", undefined));
-  else metricsEnabled = metricsPatch.enabled === true;
-  let metricsPort: unknown;
-  if (metricsPatch?.port === undefined) metricsPort = metricsCurrent?.port;
-  else if (metricsPatch.port === null) metricsPort = defaultFor("metrics.port", undefined);
-  else metricsPort = metricsPatch.port;
+  const metricsEnabled = resolveMetricsField(metricsPatch?.enabled, metricsCurrent?.enabled, "metrics.enabled") === true;
+  const metricsPort = resolveMetricsField(metricsPatch?.port, metricsCurrent?.port, "metrics.port");
   const portPatched = metricsPatch?.port !== undefined && metricsPatch.port !== null;
-  if (portPatched && !isPortInRange(metricsPort, metricsEnabled ? 1 : 0)) {
-    const min = metricsEnabled ? 1 : 0;
-    issues.push({ severity: "error", entity: "settings", id: "metrics.port", field: null, code: "bad_setting", message: `metrics.port must be a port from ${min} to 65535` });
+  const min = metricsEnabled ? 1 : 0;
+  if (portPatched && !isPortInRange(metricsPort, min)) {
+    issues.push(settingError("metrics.port", `metrics.port must be a port from ${min} to 65535`));
   } else if (!portPatched && metricsEnabled && !isPortInRange(metricsPort, 1)) {
-    issues.push({ severity: "error", entity: "settings", id: "metrics.port", field: null, code: "bad_setting", message: "metrics.port must be a port from 1 to 65535" });
+    issues.push(settingError("metrics.port", "metrics.port must be a port from 1 to 65535"));
   }
+}
+
+function retentionIssues(patch: Rec, issues: unknown[]) {
   for (const field of ["short_term", "long_term"] as const) {
     const v = (patch.retention as Rec | null | undefined)?.[field];
     if (v === undefined || v === null) continue;
     const secs = typeof v === "string" ? durationSecs(v) : null;
     if (secs === null || secs < 3600 || secs > 366 * 86_400) {
-      issues.push({
-        severity: "error",
-        entity: "settings",
-        id: `retention.${field}`,
-        field: null,
-        code: "bad_setting",
-        message: `retention.${field}: a retention window must be between 1h and 366d`,
-      });
+      issues.push(settingError(`retention.${field}`, `retention.${field}: a retention window must be between 1h and 366d`));
     }
   }
+}
+
+/** What core refuses of a settings patch, as far as the demo checks: invalid ports or retention durations. */
+function settingsIssues(patch: Rec, current: Rec) {
+  const issues: unknown[] = [];
+  corePortIssues(patch, issues);
+  metricsPortIssues(patch, current, issues);
+  retentionIssues(patch, issues);
   return issues;
 }
 

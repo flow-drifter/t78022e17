@@ -1052,27 +1052,48 @@ function computeAccessDirty(draft: AccessDraft, saved: SavedAccessValues, stored
   };
 }
 
-function computeAccessHostPreview(
-  draft: AccessDraft,
-  saved: SavedAccessValues,
-  currentNamesVal: string,
-  currentTls: string,
+function resolvePreviewWebNames(
   namesDirty: boolean,
-  tlsDirty: boolean,
-  zones: readonly string[],
-  openedLoc: Pick<Location, "protocol" | "hostname" | "port" | "origin">,
-): { currentHostExcluded: boolean; immediateHostUrl: string | null; postRestartUrl: string | null } {
+  draftNames: AccessDraft["names"],
+  currentNamesVal: string,
+  savedNames: readonly string[],
+): string[] {
+  if (!namesDirty) return [...savedNames];
+  if (draftNames === null) return [];
+  return currentNamesVal
+    .split(/[\s,]+/)
+    .map((n) => n.trim().toLowerCase().replace(/\.$/, ""))
+    .filter(Boolean);
+}
+
+function originEffectivePort(openedLoc: Pick<Location, "protocol" | "port">): number {
+  if (openedLoc.port) return Number(openedLoc.port);
+  return openedLoc.protocol === "http:" ? 80 : 443;
+}
+
+function computeAccessHostPreview({
+  draft,
+  saved,
+  currentNamesVal,
+  currentTls,
+  namesDirty,
+  tlsDirty,
+  zones,
+  openedLoc,
+}: {
+  draft: AccessDraft;
+  saved: SavedAccessValues;
+  currentNamesVal: string;
+  currentTls: string;
+  namesDirty: boolean;
+  tlsDirty: boolean;
+  zones: readonly string[];
+  openedLoc: Pick<Location, "protocol" | "hostname" | "port" | "origin">;
+}): { currentHostExcluded: boolean; immediateHostUrl: string | null; postRestartUrl: string | null } {
   if (!namesDirty && !tlsDirty) {
     return { currentHostExcluded: false, immediateHostUrl: null, postRestartUrl: null };
   }
-  const parsed = namesDirty
-    ? draft.names === null
-      ? []
-      : currentNamesVal
-          .split(/[\s,]+/)
-          .map((n) => n.trim().toLowerCase().replace(/\.$/, ""))
-          .filter(Boolean)
-    : [...saved.names];
+  const parsed = resolvePreviewWebNames(namesDirty, draft.names, currentNamesVal, saved.names);
   const effectiveNextNames = parsed.length > 0 ? parsed : [`picket.${zones[0] ?? "home.arpa"}`];
   const browserHost = normalizeBrowserHost(openedLoc.hostname);
   const currentHostExcluded =
@@ -1081,7 +1102,7 @@ function computeAccessHostPreview(
     !isIpAddress(browserHost) &&
     browserHost !== "localhost" &&
     !effectiveNextNames.includes(browserHost);
-  const runningPort = openedLoc.port ? Number(openedLoc.port) : openedLoc.protocol === "http:" ? 80 : 443;
+  const runningPort = originEffectivePort(openedLoc);
   const runningTls = openedLoc.protocol === "http:" ? "off" : "managed";
   const immediateCandidate = namesDirty
     ? computeNextConsoleOrigin(runningTls, effectiveNextNames, runningPort, openedLoc)
@@ -1120,6 +1141,32 @@ function buildTlsWebPatch(
   }
 }
 
+function applyWebAddressesPatch(
+  draftAddresses: AccessDraft["addresses"],
+  currentAddressesVal: string,
+  webPatch: Record<string, unknown>,
+  fieldErrors: Record<string, string>,
+) {
+  if (draftAddresses === null) {
+    webPatch.addresses = null;
+    return;
+  }
+  const addrRes = parseAndValidateWebAddresses(currentAddressesVal);
+  if (!addrRes.ok) fieldErrors["web.addresses"] = addrRes.error;
+  else webPatch.addresses = addrRes.addresses;
+}
+
+function resolvePatchWebNames(
+  namesDirty: boolean,
+  draftNames: AccessDraft["names"],
+  currentNamesVal: string,
+  zones: readonly string[],
+  savedNames: readonly string[],
+): readonly string[] {
+  if (!namesDirty) return savedNames;
+  return draftNames === null ? [] : parseWebNames(currentNamesVal, zones);
+}
+
 function buildAccessSettingsPatch(
   draft: AccessDraft,
   saved: SavedAccessValues,
@@ -1133,26 +1180,11 @@ function buildAccessSettingsPatch(
   const patch: Record<string, unknown> = {};
   const fieldErrors: Record<string, string> = {};
   const currentTls = draft.tls === null ? "managed" : (draft.tls ?? saved.tls);
-  const currentCert = draft.cert ?? saved.cert;
-  const currentKey = draft.key ?? saved.key;
-  let parsedNames: readonly string[] = saved.names;
-  if (draft.names === null) parsedNames = [];
-  else if (flags.namesDirty) parsedNames = parseWebNames(currentNamesVal, zones);
+  const parsedNames = resolvePatchWebNames(flags.namesDirty, draft.names, currentNamesVal, zones, saved.names);
 
-  buildTlsWebPatch(webPatch, draft.tls, currentTls, currentCert, currentKey, saved.tls, flags);
+  buildTlsWebPatch(webPatch, draft.tls, currentTls, draft.cert ?? saved.cert, draft.key ?? saved.key, saved.tls, flags);
   if (flags.namesDirty) webPatch.names = draft.names === null ? null : parsedNames;
-  if (flags.addressesDirty) {
-    if (draft.addresses === null) {
-      webPatch.addresses = null;
-    } else {
-      const addrRes = parseAndValidateWebAddresses(currentAddressesVal);
-      if (!addrRes.ok) {
-        fieldErrors["web.addresses"] = addrRes.error;
-      } else {
-        webPatch.addresses = addrRes.addresses;
-      }
-    }
-  }
+  if (flags.addressesDirty) applyWebAddressesPatch(draft.addresses, currentAddressesVal, webPatch, fieldErrors);
   if (Object.keys(webPatch).length > 0) patch.web = webPatch;
   if (flags.dnsDirty) {
     patch.edge_dns = {
@@ -1283,6 +1315,108 @@ function buildAccessRestartChanges(
   return changes;
 }
 
+function AccessHostAndDnsFields({
+  draft,
+  stored,
+  zones,
+  flags,
+  currentNamesVal,
+  currentAddressesVal,
+  currentDnsVal,
+  fieldErrors,
+  onUpdateDraft,
+}: Readonly<{
+  draft: AccessDraft;
+  stored: ReadonlySet<string>;
+  zones: readonly string[];
+  flags: AccessDirtyFlags;
+  currentNamesVal: string;
+  currentAddressesVal: string;
+  currentDnsVal: string;
+  fieldErrors: Record<string, string>;
+  onUpdateDraft: (patch: Partial<AccessDraft>, errorKeys: readonly string[]) => void;
+}>) {
+  const primaryZone = zones[0] ?? "home.arpa";
+  const resetHandler = (key: "names" | "addresses" | "dns", path: string, dirty: boolean) =>
+    draft[key] !== null && (stored.has(path) || dirty)
+      ? () => onUpdateDraft({ [key]: stored.has(path) ? null : undefined }, [path])
+      : undefined;
+
+  return (
+    <>
+      <div>
+        <InheritedField
+          inline
+          label={ADMIN_ACCESS_FIELDS[1]}
+          help="Comma-separated names under a permitted LAN CA zone. The first name is used for the console and gateways."
+          baseline={`picket.${primaryZone}`}
+          reset={resetHandler("names", "web.names", flags.namesDirty)}
+        >
+          <input
+            aria-label={ADMIN_ACCESS_FIELDS[1]}
+            spellCheck={false}
+            placeholder={draft.names === null ? "Picket default" : `picket.${primaryZone}`}
+            value={currentNamesVal}
+            {...editMark(flags.namesDirty)}
+            onChange={(e) => onUpdateDraft({ names: e.target.value }, ["web.names"])}
+          />
+        </InheritedField>
+        {fieldErrors["web.names"] && (
+          <span className="field-error" role="alert">
+            {fieldErrors["web.names"]}
+          </span>
+        )}
+      </div>
+      <div>
+        <InheritedField
+          inline
+          label={ADMIN_ACCESS_FIELDS[2]}
+          help="Optional comma-separated IPv4 or IPv6 literals for forwarded hosts (e.g. container or WSL host IPs). Core accepts them in Host checks and edges answer Core's names with them; listener binds stay separate below."
+          baseline="Core interface addresses"
+          reset={resetHandler("addresses", "web.addresses", flags.addressesDirty)}
+        >
+          <input
+            aria-label={ADMIN_ACCESS_FIELDS[2]}
+            spellCheck={false}
+            placeholder={draft.addresses === null ? "Core interface addresses" : "e.g. 192.0.2.50, fd00::50"}
+            value={currentAddressesVal}
+            {...editMark(flags.addressesDirty)}
+            onChange={(e) => onUpdateDraft({ addresses: e.target.value }, ["web.addresses"])}
+          />
+        </InheritedField>
+        {fieldErrors["web.addresses"] && (
+          <span className="field-error" role="alert">
+            {fieldErrors["web.addresses"]}
+          </span>
+        )}
+      </div>
+      <div>
+        <InheritedField
+          inline
+          label={ADMIN_ACCESS_FIELDS[3]}
+          help="All gateways share this name under a permitted LAN CA zone. Leave blank to turn off DoH and DoT."
+          baseline={`dns.${primaryZone}`}
+          reset={resetHandler("dns", "edge_dns.name", flags.dnsDirty)}
+        >
+          <input
+            aria-label={ADMIN_ACCESS_FIELDS[3]}
+            spellCheck={false}
+            placeholder={draft.dns === null ? "Picket default" : "Off"}
+            value={currentDnsVal}
+            {...editMark(flags.dnsDirty)}
+            onChange={(e) => onUpdateDraft({ dns: e.target.value }, ["edge_dns.name"])}
+          />
+        </InheritedField>
+        {fieldErrors["edge_dns.name"] && (
+          <span className="field-error" role="alert">
+            {fieldErrors["edge_dns.name"]}
+          </span>
+        )}
+      </div>
+    </>
+  );
+}
+
 function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   const qc = useQueryClient();
   const { identity, notify } = useLiveSession();
@@ -1321,7 +1455,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   const currentAddressesVal = draft.addresses === null ? "" : (draft.addresses ?? saved.addressesStr);
   const currentDnsVal = draft.dns === null ? "" : (draft.dns ?? saved.dns);
   const flags = computeAccessDirty(draft, saved, stored);
-  const { tlsDirty, certDirty, keyDirty, namesDirty, addressesDirty, dnsDirty, dirty } = flags;
+  const { tlsDirty, certDirty, keyDirty, namesDirty, addressesDirty, dirty } = flags;
 
   const fallbackReconnect = computeNextConsoleOrigin(saved.tls, saved.names, saved.port, openedLoc);
   const pendingRestart = computePendingRestartSummary(
@@ -1344,7 +1478,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
 
   const tlsChanged = tlsDirty || certDirty || keyDirty;
   const dnsTurningOff = Boolean(saved.dns) && draft.dns !== null && currentDnsVal.trim() === "";
-  const { currentHostExcluded, immediateHostUrl, postRestartUrl } = computeAccessHostPreview(
+  const { currentHostExcluded, immediateHostUrl, postRestartUrl } = computeAccessHostPreview({
     draft,
     saved,
     currentNamesVal,
@@ -1353,7 +1487,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
     tlsDirty,
     zones,
     openedLoc,
-  );
+  });
   const warnings = buildAccessWarnings({
     tlsChanged,
     namesChanged: namesDirty,
@@ -1500,87 +1634,17 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
             onChangeKey={(value) => updateDraft({ key: value }, ["web.key_file"])}
           />
         )}
-        <div>
-          <InheritedField
-            inline
-            label={ADMIN_ACCESS_FIELDS[1]}
-            help="Comma-separated names under a permitted LAN CA zone. The first name is used for the console and gateways."
-            baseline={`picket.${zones[0] ?? "home.arpa"}`}
-            reset={
-              draft.names !== null && (stored.has("web.names") || namesDirty)
-                ? () => updateDraft({ names: stored.has("web.names") ? null : undefined }, ["web.names"])
-                : undefined
-            }
-          >
-            <input
-              aria-label={ADMIN_ACCESS_FIELDS[1]}
-              spellCheck={false}
-              placeholder={draft.names === null ? "Picket default" : `picket.${zones[0] ?? "home.arpa"}`}
-              value={currentNamesVal}
-              {...editMark(namesDirty)}
-              onChange={(e) => updateDraft({ names: e.target.value }, ["web.names"])}
-            />
-          </InheritedField>
-          {fieldErrors["web.names"] && (
-            <span className="field-error" role="alert">
-              {fieldErrors["web.names"]}
-            </span>
-          )}
-        </div>
-        <div>
-          <InheritedField
-            inline
-            label={ADMIN_ACCESS_FIELDS[2]}
-            help="Optional comma-separated IPv4 or IPv6 literals for forwarded hosts (e.g. container or WSL host IPs). Core accepts them in Host checks and edges answer Core's names with them; listener binds stay separate below."
-            baseline="Core interface addresses"
-            reset={
-              draft.addresses !== null && (stored.has("web.addresses") || addressesDirty)
-                ? () => updateDraft({ addresses: stored.has("web.addresses") ? null : undefined }, ["web.addresses"])
-                : undefined
-            }
-          >
-            <input
-              aria-label={ADMIN_ACCESS_FIELDS[2]}
-              spellCheck={false}
-              placeholder={draft.addresses === null ? "Core interface addresses" : "e.g. 192.0.2.50, fd00::50"}
-              value={currentAddressesVal}
-              {...editMark(addressesDirty)}
-              onChange={(e) => updateDraft({ addresses: e.target.value }, ["web.addresses"])}
-            />
-          </InheritedField>
-          {fieldErrors["web.addresses"] && (
-            <span className="field-error" role="alert">
-              {fieldErrors["web.addresses"]}
-            </span>
-          )}
-        </div>
-        <div>
-          <InheritedField
-            inline
-            label={ADMIN_ACCESS_FIELDS[3]}
-            help="All gateways share this name under a permitted LAN CA zone. Leave blank to turn off DoH and DoT."
-            baseline={`dns.${zones[0] ?? "home.arpa"}`}
-            reset={
-              draft.dns !== null && (stored.has("edge_dns.name") || dnsDirty)
-                ? () => updateDraft({ dns: stored.has("edge_dns.name") ? null : undefined }, ["edge_dns.name"])
-                : undefined
-            }
-          >
-            <input
-              aria-label={ADMIN_ACCESS_FIELDS[3]}
-              spellCheck={false}
-              placeholder={draft.dns === null ? "Picket default" : "Off"}
-              value={currentDnsVal}
-              {...editMark(dnsDirty)}
-              onChange={(e) => updateDraft({ dns: e.target.value }, ["edge_dns.name"])}
-            />
-          </InheritedField>
-          {fieldErrors["edge_dns.name"] && (
-            <span className="field-error" role="alert">
-              {fieldErrors["edge_dns.name"]}
-            </span>
-          )}
-        </div>
+        <AccessHostAndDnsFields
+          draft={draft}
+          stored={stored}
+          zones={zones}
+          flags={flags}
+          currentNamesVal={currentNamesVal}
+          currentAddressesVal={currentAddressesVal}
+          currentDnsVal={currentDnsVal}
+          fieldErrors={fieldErrors}
+          onUpdateDraft={updateDraft}
+        />
         {warnings}
       </InlineEdit>
     </section>
@@ -1768,6 +1832,26 @@ function buildPortWarnings({
   );
 }
 
+function appendCoreBindPatch(
+  draft: PortDraft,
+  settings: SettingsView["settings"],
+  normalizedBinds: Record<BindDraftKey, string | null>,
+  isBindDirty: (spec: (typeof CORE_BIND_SPECS)[number]) => boolean,
+  patch: Record<string, Record<string, number | string | null>>,
+  changes: RestartSettingChange[],
+) {
+  for (const spec of CORE_BIND_SPECS) {
+    if (!isBindDirty(spec)) continue;
+    const nextBind = draft[spec.draftKey] === null ? null : normalizedBinds[spec.draftKey];
+    patch[spec.service] = { ...patch[spec.service], bind: nextBind };
+    changes.push({
+      path: spec.path,
+      before: settings[spec.service]?.bind ?? null,
+      after: nextBind,
+    });
+  }
+}
+
 function buildCorePortsPatchAndChanges({
   draft,
   settings,
@@ -1797,11 +1881,12 @@ function buildCorePortsPatchAndChanges({
   for (const [key] of ADMIN_CORE_PORTS) {
     if (!isPortDirty(key)) continue;
     anyPortChanged = true;
-    patch[key] = { ...patch[key], port: draft[key] === null ? null : effectivePorts[key] };
+    const nextPort = draft[key] === null ? null : effectivePorts[key];
+    patch[key] = { ...patch[key], port: nextPort };
     changes.push({
       path: `${key}.port`,
       before: settings[key]?.port ?? corePortDefaults[key],
-      after: draft[key] === null ? corePortDefaults[key] : effectivePorts[key],
+      after: nextPort ?? corePortDefaults[key],
     });
   }
   if (httpPortDirty && httpPortRes.ok) {
@@ -1814,16 +1899,7 @@ function buildCorePortsPatchAndChanges({
       after: nextHttp,
     });
   }
-  for (const spec of CORE_BIND_SPECS) {
-    if (!isBindDirty(spec)) continue;
-    const nextBind = draft[spec.draftKey] === null ? null : normalizedBinds[spec.draftKey];
-    patch[spec.service] = { ...patch[spec.service], bind: nextBind };
-    changes.push({
-      path: spec.path,
-      before: settings[spec.service]?.bind ?? null,
-      after: nextBind,
-    });
-  }
+  appendCoreBindPatch(draft, settings, normalizedBinds, isBindDirty, patch, changes);
   return { patch, changes, anyPortChanged };
 }
 
@@ -2015,6 +2091,58 @@ function CoreServicePortRow({
   );
 }
 
+function deriveCorePortsState(draft: PortDraft, view: SettingsView) {
+  const stored = new Set(view.stored);
+  const s = view.settings;
+  const savedPort = (key: CorePortKey) => String(s[key]?.port ?? corePortDefaults[key]);
+  const savedHttpPort = s.downloads?.http_port != null ? String(s.downloads.http_port) : "";
+  const savedBind = (service: CorePortKey) => s[service]?.bind ?? "";
+
+  const isPortDirty = (key: CorePortKey) => isFieldDirty(draft[key], savedPort(key), stored.has(`${key}.port`));
+  const httpPortDirty = isFieldDirty(draft.downloadsHttp, savedHttpPort, stored.has("downloads.http_port"));
+  const isBindDirty = (spec: (typeof CORE_BIND_SPECS)[number]) =>
+    isFieldDirty(draft[spec.draftKey], savedBind(spec.service), stored.has(spec.path));
+  const isServiceBindDirty = (service: CorePortKey) =>
+    CORE_BIND_SPECS.some((spec) => spec.service === service && isBindDirty(spec));
+
+  const effectivePorts: Record<CorePortKey, number | null> = {
+    web: draft.web === null ? corePortDefaults.web : parseCorePort(draft.web ?? savedPort("web")),
+    downloads: draft.downloads === null ? corePortDefaults.downloads : parseCorePort(draft.downloads ?? savedPort("downloads")),
+    edge_api: draft.edge_api === null ? corePortDefaults.edge_api : parseCorePort(draft.edge_api ?? savedPort("edge_api")),
+  };
+  const httpPortInputVal = draft.downloadsHttp === null ? "" : (draft.downloadsHttp ?? savedHttpPort);
+  const httpPortRes =
+    draft.downloadsHttp === null ? ({ ok: true, value: null } as const) : parseOptionalCorePort(httpPortInputVal);
+  const bindValues: Record<BindDraftKey, string> = {
+    webBind: draft.webBind === null ? "" : (draft.webBind ?? savedBind("web")),
+    downloadsBind: draft.downloadsBind === null ? "" : (draft.downloadsBind ?? savedBind("downloads")),
+    edgeBind: draft.edgeBind === null ? "" : (draft.edgeBind ?? savedBind("edge_api")),
+  };
+  const dirty =
+    ADMIN_CORE_PORTS.some(([key]) => isPortDirty(key)) ||
+    httpPortDirty ||
+    CORE_BIND_SPECS.some((spec) => isBindDirty(spec));
+
+  return {
+    stored,
+    savedPort,
+    savedHttpPort,
+    savedBind,
+    isPortDirty,
+    httpPortDirty,
+    isBindDirty,
+    isServiceBindDirty,
+    effectivePorts,
+    httpPortInputVal,
+    httpPortRes,
+    bindValues,
+    dirty,
+    webChanged: isPortDirty("web") || isServiceBindDirty("web"),
+    downloadsChanged: isPortDirty("downloads") || httpPortDirty || isServiceBindDirty("downloads"),
+    edgeChanged: isPortDirty("edge_api") || isServiceBindDirty("edge_api"),
+  };
+}
+
 function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
   const qc = useQueryClient();
   const { identity, notify } = useLiveSession();
@@ -2043,44 +2171,26 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
     origin: window.location.origin,
   }));
 
-  const stored = new Set(view.stored);
   const s = view.settings;
-  const savedPort = (key: CorePortKey) => String(s[key]?.port ?? ADMIN_CORE_PORTS.find(([k]) => k === key)?.[2] ?? "");
-  const savedHttpPort = s.downloads?.http_port != null ? String(s.downloads.http_port) : "";
-  const savedBind = (service: CorePortKey) => s[service]?.bind ?? "";
-
-  const isPortDirty = (key: CorePortKey) => {
-    const val = draft[key];
-    if (val === null) return stored.has(`${key}.port`);
-    return val !== undefined && val !== savedPort(key);
-  };
-  const httpPortDirty =
-    draft.downloadsHttp === null
-      ? stored.has("downloads.http_port")
-      : draft.downloadsHttp !== undefined && draft.downloadsHttp !== savedHttpPort;
-  const isBindDirty = (spec: (typeof CORE_BIND_SPECS)[number]) => {
-    const val = draft[spec.draftKey];
-    if (val === null) return stored.has(spec.path);
-    return val !== undefined && val !== savedBind(spec.service);
-  };
-  const dirty =
-    ADMIN_CORE_PORTS.some(([key]) => isPortDirty(key)) ||
-    httpPortDirty ||
-    CORE_BIND_SPECS.some((spec) => isBindDirty(spec));
-
-  const effectivePorts: Record<CorePortKey, number | null> = {
-    web: draft.web === null ? corePortDefaults.web : parseCorePort(draft.web ?? savedPort("web")),
-    downloads: draft.downloads === null ? corePortDefaults.downloads : parseCorePort(draft.downloads ?? savedPort("downloads")),
-    edge_api: draft.edge_api === null ? corePortDefaults.edge_api : parseCorePort(draft.edge_api ?? savedPort("edge_api")),
-  };
-  const httpPortInputVal = draft.downloadsHttp === null ? "" : (draft.downloadsHttp ?? savedHttpPort);
-  const httpPortRes =
-    draft.downloadsHttp === null ? ({ ok: true, value: null } as const) : parseOptionalCorePort(httpPortInputVal);
-  const bindValues: Record<BindDraftKey, string> = {
-    webBind: draft.webBind === null ? "" : (draft.webBind ?? savedBind("web")),
-    downloadsBind: draft.downloadsBind === null ? "" : (draft.downloadsBind ?? savedBind("downloads")),
-    edgeBind: draft.edgeBind === null ? "" : (draft.edgeBind ?? savedBind("edge_api")),
-  };
+  const state = deriveCorePortsState(draft, view);
+  const {
+    stored,
+    savedPort,
+    savedHttpPort,
+    savedBind,
+    isPortDirty,
+    httpPortDirty,
+    isBindDirty,
+    isServiceBindDirty,
+    effectivePorts,
+    httpPortInputVal,
+    httpPortRes,
+    bindValues,
+    dirty,
+    webChanged,
+    downloadsChanged,
+    edgeChanged,
+  } = state;
 
   const nextConsoleUrl =
     effectivePorts.web != null
@@ -2098,12 +2208,6 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
     recorded,
     savedConsoleUrl && savedConsoleUrl !== openedLoc.origin ? savedConsoleUrl : null,
   );
-
-  const isServiceBindDirty = (service: CorePortKey) =>
-    CORE_BIND_SPECS.some((spec) => spec.service === service && isBindDirty(spec));
-  const webChanged = isPortDirty("web") || isServiceBindDirty("web");
-  const downloadsChanged = isPortDirty("downloads") || httpPortDirty || isServiceBindDirty("downloads");
-  const edgeChanged = isPortDirty("edge_api") || isServiceBindDirty("edge_api");
   const warnings = buildPortWarnings({
     webChanged,
     downloadsChanged,
