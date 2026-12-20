@@ -1858,3 +1858,613 @@ async fn backup_and_restore_preserves_secret_display_names_alert_resolved_at_and
         "recovery history records the restore: {rec}"
     );
 }
+
+/// #1196 / #1200: offline backup documents generated browser and Suricata outputs in `excluded`
+/// without archiving `lists/`, writes cleanly to separate destination storage while enforcing
+/// `create_new`, and leaves the source instance untouched when output creation fails.
+#[test]
+fn offline_backup_manifest_exclusions_separate_destination_and_create_new() {
+    let (dir, init, _, _) = common::init_dir();
+    std::fs::create_dir_all(dir.path().join("lists/suricata")).unwrap();
+    std::fs::write(dir.path().join("lists/b1.txt"), b"example.com\n").unwrap();
+    std::fs::write(dir.path().join("lists/suricata/b1.tar.gz"), b"suricata-bytes").unwrap();
+
+    let dest = tempfile::tempdir().unwrap();
+    let file = dest.path().join("separate-backup.tar.zst");
+    let out = common::run_bin(&[
+        "backup",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--output",
+        file.to_str().unwrap(),
+    ]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let saved = std::fs::read(&file).unwrap();
+
+    let (m, seen) = unpacked(&file, &dest.path().join("unpacked"));
+    assert_eq!(m.instance_id, init.marker.instance_id);
+    assert!(
+        m.excluded
+            .iter()
+            .any(|line| line.contains("browser") && line.contains("Suricata") && line.contains("lists/")),
+        "manifest exclusions must cover both browser and Suricata outputs: {:?}",
+        m.excluded
+    );
+    assert!(
+        seen.iter().all(|u| !u.rel.starts_with("lists/")),
+        "generated lists/ files must remain excluded from archive contents"
+    );
+
+    // create_new refuses to overwrite an existing file and leaves its bytes intact.
+    let retry = common::run_bin(&[
+        "backup",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--output",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(retry.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("cannot create"));
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+
+    // An invalid output destination fails as an output error and leaves source & work_dir clean.
+    let missing = dest.path().join("no-such-dir/backup.tar.zst");
+    let failed = common::run_bin(&[
+        "backup",
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--output",
+        missing.to_str().unwrap(),
+    ]);
+    assert_eq!(failed.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.contains("cannot create"), "{stderr}");
+    assert!(!stderr.contains("data volume"), "{stderr}");
+    assert!(!missing.exists());
+    assert!(
+        std::fs::read_dir(recovery::work_dir(dir.path())).map_or(true, |mut rd| rd.next().is_none()),
+        "backup snapshot work dir must be cleaned up"
+    );
+    assert_eq!(
+        picket_core::instance::require_marker(dir.path())
+            .unwrap()
+            .instance_id,
+        init.marker.instance_id
+    );
+}
+
+/// #1195: recovery bounds and sanitizes parser, configuration, bundle metadata and marker errors
+/// without echoing raw untrusted values, validates manifest/marker metadata formats, preserves
+/// normal round trips, and leaves the working instance untouched on every refusal.
+#[test]
+fn recovery_bounds_diagnostics_and_validates_manifest_and_marker_metadata() {
+    const RAW_LEAK: &str = "SYNTHETIC-LEAK-TOKEN";
+
+    let (source, source_init, _, _) = common::init_dir();
+    let origin = recovery::backup::Origin {
+        data_dir: source.path().to_owned(),
+        store_root: source.path().to_owned(),
+        core: None,
+    };
+    let mut good_bytes = Vec::new();
+    recovery::backup::snapshot(&origin)
+        .unwrap()
+        .write(&mut good_bytes)
+        .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let good_file = tmp.path().join("good.tar.zst");
+    std::fs::write(&good_file, &good_bytes).unwrap();
+    let fresh = |name: &str| {
+        let d = tmp.path().join(name);
+        let (m, _) = unpacked(&good_file, &d);
+        (d, m)
+    };
+
+    let raw_payload = format!("{RAW_LEAK}\n\r\u{1b}[31m{}", "é".repeat(512));
+    let mut cases: Vec<(&str, Vec<u8>, &str)> = Vec::new();
+
+    // 1. Raw manifest.json with wrong type embedding a synthetic raw value.
+    {
+        let bad_manifest = serde_json::json!({
+            "format": archive::FORMAT,
+            "format_version": raw_payload,
+        })
+        .to_string();
+        let mut tar = Vec::new();
+        let mut h = [0u8; 512];
+        let name = archive::MANIFEST.as_bytes();
+        h[..name.len()].copy_from_slice(name);
+        h[100..108].copy_from_slice(b"0000600\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        let size_oct = format!("{:011o}\0", bad_manifest.len());
+        h[124..136].copy_from_slice(size_oct.as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
+        let sum_oct = format!("{sum:06o}\0 ");
+        h[148..156].copy_from_slice(sum_oct.as_bytes());
+        tar.extend_from_slice(&h);
+        tar.extend_from_slice(bad_manifest.as_bytes());
+        let pad = (512 - bad_manifest.len() % 512) % 512;
+        tar.resize(tar.len() + pad + 1024, 0);
+        let z = ruzstd::encoding::compress_to_vec(&tar[..], ruzstd::encoding::CompressionLevel::Fastest);
+        cases.push(("manifest json", z, "manifest is unreadable"));
+    }
+
+    // 2. Malformed and long manifest metadata fields.
+    type MetadataCase = (&'static str, fn(&mut archive::Manifest, &str), &'static str);
+    let metadata_cases: [MetadataCase; 5] = [
+        (
+            "bad manifest instance_id",
+            |m, raw| m.instance_id = raw.into(),
+            "invalid instance_id",
+        ),
+        (
+            "bad manifest created_at",
+            |m, raw| m.created_at = raw.into(),
+            "invalid created_at",
+        ),
+        (
+            "bad manifest core_version",
+            |m, raw| m.core_version = raw.into(),
+            "invalid core_version",
+        ),
+        (
+            "bad manifest fingerprint",
+            |m, raw| m.fingerprint = raw.into(),
+            "invalid identity fingerprint",
+        ),
+        (
+            "bad manifest lanca_fingerprint",
+            |m, raw| m.lanca_fingerprint = raw.into(),
+            "invalid LAN CA fingerprint",
+        ),
+    ];
+    for (label, mutate, want) in metadata_cases {
+        let (d, m) = fresh(label);
+        cases.push((label, repack(&d, &m, |m| mutate(m, &raw_payload)), want));
+    }
+
+    // 3. Malformed marker JSON, invalid marker created_at, and unrecognized long confirmed_release.
+    {
+        let (d, m) = fresh("marker-json");
+        let bad = serde_json::json!({ "format": raw_payload }).to_string();
+        std::fs::write(d.join("data").join(picket_core::instance::MARKER), bad).unwrap();
+        cases.push(("marker json", repack(&d, &m, |_| {}), "marker is unreadable"));
+    }
+    {
+        let (d, m) = fresh("marker-created-at");
+        let p = d.join("data").join(picket_core::instance::MARKER);
+        let mut marker: picket_core::instance::Marker =
+            serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        marker.created_at = "2026-01-01T00:00:00Z".into();
+        std::fs::write(&p, serde_json::to_vec(&marker).unwrap()).unwrap();
+        cases.push((
+            "marker created_at",
+            repack(&d, &m, |_| {}),
+            "marker has an invalid created_at",
+        ));
+    }
+    {
+        let (d, m) = fresh("marker-release");
+        let p = d.join("data").join(picket_core::instance::MARKER);
+        let mut marker: picket_core::instance::Marker =
+            serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        marker.confirmed_release = format!("bad\n\r\u{1b}{}", "é".repeat(512));
+        std::fs::write(&p, serde_json::to_vec(&marker).unwrap()).unwrap();
+        cases.push(("marker release", repack(&d, &m, |_| {}), "unrecognized release"));
+    }
+
+    // 4. Malformed bundle_store JSON with raw value in wrong-typed field.
+    {
+        let (d, m) = fresh("bundle-store-json");
+        let bad_files = serde_json::json!([{
+            "file": "1-b.kv",
+            "bytes": raw_payload,
+            "blake3": "00".repeat(32)
+        }])
+        .to_string();
+        rusqlite::Connection::open(d.join("data/core.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO bundle_store(bundle_id, dir, files_json, counts_json, damaged)
+                 VALUES ('b1', 1, ?1, '{}', NULL)",
+                [bad_files],
+            )
+            .unwrap();
+        cases.push((
+            "bundle_store json",
+            repack(&d, &m, |_| {}),
+            "bundle_store row of the backup is unreadable",
+        ));
+    }
+
+    // 5. Malformed proxies.body_json triggering load_selected serde_json error.
+    {
+        let (d, m) = fresh("proxy-config-json");
+        let bad_proxy = serde_json::json!({
+            "id": "p1",
+            "name": "P1",
+            "protocol": raw_payload,
+            "address": "127.0.0.1:8080"
+        })
+        .to_string();
+        rusqlite::Connection::open(d.join("data/core.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO proxies(id, body_json) VALUES ('p1', ?1)",
+                [bad_proxy],
+            )
+            .unwrap();
+        cases.push((
+            "proxy config json",
+            repack(&d, &m, |_| {}),
+            "configuration doesn't load",
+        ));
+    }
+
+    // 6. Provider bad_config with a raw payload + multiple unknown_* errors with long Unicode IDs.
+    {
+        let (d, m) = fresh("provider-bad-config");
+        let bad_cfg = serde_json::json!({ "url": raw_payload, "timeout_s": raw_payload }).to_string();
+        rusqlite::Connection::open(d.join("data/core.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO feed_providers
+                 (id, name, enabled, module, config_json, trigger_json, files_json)
+                 VALUES ('p1', 'P1', 1, 'http', ?1, '{\"kind\":\"dynamic\"}', '[]')",
+                [bad_cfg],
+            )
+            .unwrap();
+        cases.push((
+            "provider bad_config",
+            repack(&d, &m, |_| {}),
+            "feed_provider p1: invalid config",
+        ));
+    }
+    {
+        let (d, m) = fresh("many-config-errors");
+        let c = rusqlite::Connection::open(d.join("data/core.db")).unwrap();
+        for i in 0..8 {
+            let pid = format!("p{i}\n{}", "é".repeat(200));
+            let module = format!("mod{i}\r{}", "🦀".repeat(200));
+            c.execute(
+                "INSERT INTO feed_providers
+                 (id, name, enabled, module, config_json, trigger_json, files_json)
+                 VALUES (?1, 'P', 1, ?2, '{}', '{\"kind\":\"dynamic\"}', '[]')",
+                rusqlite::params![pid, module],
+            )
+            .unwrap();
+        }
+        cases.push((
+            "many config errors",
+            repack(&d, &m, |_| {}),
+            "can't run the backup's configuration",
+        ));
+    }
+
+    let (target, target_init, _, _) = common::init_dir();
+    let before = common::listing(target.path());
+
+    for (label, bytes, want) in cases {
+        let out = recover_dir(target.path(), &bytes);
+        assert_eq!(out.status.code(), Some(1), "{label}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let trimmed = stderr.trim_end_matches('\n');
+        assert!(trimmed.contains(want), "{label}: {trimmed}");
+        assert!(
+            !trimmed.contains(RAW_LEAK),
+            "{label}: echoed raw value: {trimmed}"
+        );
+        assert_eq!(
+            trimmed.lines().count(),
+            1,
+            "{label}: multi-line stderr: {trimmed}"
+        );
+        assert!(
+            !trimmed
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "{label}: control char in stderr: {trimmed:?}"
+        );
+        assert!(
+            trimmed.len() <= 700,
+            "{label}: unbounded stderr ({} B)",
+            trimmed.len()
+        );
+
+        let state = recovery::read_state(target.path()).unwrap();
+        assert!(state.current.is_none(), "{label}");
+        let recent = &state.recent[0];
+        assert_eq!(recent.phase, recovery::Phase::Rejected, "{label}");
+        let err = recent.error.as_deref().unwrap();
+        assert!(err.contains(want), "{label}: {err}");
+        assert!(
+            !err.contains(RAW_LEAK),
+            "{label}: echoed raw value in state.json: {err}"
+        );
+        assert_eq!(err.lines().count(), 1, "{label}: multi-line error in state.json");
+        assert!(
+            !err.chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "{label}: control char in state.json: {err:?}"
+        );
+        assert!(
+            err.len() <= 520,
+            "{label}: unbounded state.json error ({} B)",
+            err.len()
+        );
+        assert!(
+            !recovery::candidate_dir(target.path(), &recent.id).exists(),
+            "{label}"
+        );
+
+        // The working instance stays completely untouched across every refusal.
+        let mut after = common::listing(target.path());
+        after.retain(|n| n != recovery::DIR);
+        assert_eq!(after, before, "{label}");
+        assert_eq!(
+            picket_core::instance::require_marker(target.path())
+                .unwrap()
+                .instance_id,
+            target_init.marker.instance_id,
+            "{label}"
+        );
+    }
+
+    // Normal round trip succeeds and records validated bounded metadata in stdout and state.json.
+    let ok = recover_dir(target.path(), &good_bytes);
+    assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stderr));
+    let stdout = String::from_utf8(ok.stdout).unwrap();
+    let line = stdout.trim_end_matches('\n');
+    assert_eq!(line.lines().count(), 1, "{line}");
+    assert!(line.contains(&source_init.marker.instance_id), "{line}");
+    let state = recovery::read_state(target.path()).unwrap();
+    let accepted = state.current.expect("accepted operation recorded");
+    assert_eq!(accepted.phase, recovery::Phase::Accepted);
+    let info = accepted.backup.expect("BackupInfo recorded");
+    assert_eq!(info.instance_id, source_init.marker.instance_id);
+    assert_eq!(info.fingerprint, source_init.fingerprint);
+    assert_eq!(info.core_version, picket_api::release_version());
+    assert_eq!(info.created_at.len(), 27);
+    assert!(line.contains(&info.created_at), "{line}");
+}
+
+/// #1199: recovery carries `edge_external_health` alongside `edge_status` for matching gateways
+/// (same id and key), including updated and cleared entries, surfaces them immediately on restart
+/// before the next heartbeat, keeps non-matching keys isolated, and restores pre-recovery state on
+/// rollback.
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_keeps_gateway_and_external_health_from_same_report() {
+    use common::edge::{heartbeat, hello, send};
+    use picket_api::session::ExternalHealthStatus;
+
+    let srv = server().await;
+    let a = core_with(&srv).await;
+
+    let e1 = FakeEdge::registered(&a, "gw-changed").await;
+    let e2 = FakeEdge::registered(&a, "gw-rotated").await;
+    let e3 = FakeEdge::registered(&a, "gw-cleared").await;
+
+    // 1. Initial reports before the backup.
+    let mut h1 = hello("b1");
+    h1["external_health"] = json!([
+        {
+            "name": "picket-unifi-guard",
+            "status": "ok",
+            "version": "0.1.0",
+            "summary": "initial gateway guard",
+            "checked_at_unix": 1700000000_u64,
+            "max_age_secs": 1800_u64
+        },
+        {
+            "name": "picket-unifi-guard-ap-020000000053",
+            "status": "ok",
+            "version": "0.1.0",
+            "summary": "initial AP guard",
+            "checked_at_unix": 1700000005_u64,
+            "max_age_secs": 1800_u64
+        }
+    ]);
+    let (mut ws1, _) = e1.session(h1).await;
+
+    let mut h2 = hello("b2");
+    h2["external_health"] = json!([{
+        "name": "picket-unifi-guard",
+        "status": "ok",
+        "version": "0.1.0",
+        "summary": "backup key guard",
+        "checked_at_unix": 1700000010_u64,
+        "max_age_secs": 1800_u64
+    }]);
+    let (ws2, _) = e2.session(h2).await;
+
+    let mut h3 = hello("b3");
+    h3["external_health"] = json!([{
+        "name": "picket-unifi-guard",
+        "status": "ok",
+        "version": "0.1.0",
+        "summary": "will be cleared",
+        "checked_at_unix": 1700000020_u64,
+        "max_age_secs": 1800_u64
+    }]);
+    let (mut ws3, _) = e3.session(h3).await;
+
+    wait_until("initial external_health rows stored", || async {
+        q_i64(&a, "SELECT count(*) FROM edge_external_health").await == 4
+    })
+    .await;
+
+    let backup = backup_bytes(&a).await;
+
+    // 2. Post-backup reports:
+    // - e1 (matching key): updated gateway guard + AP guard entry removed.
+    let mut hb1 = heartbeat("b1", a.state.clock.now(), 2500, 42);
+    hb1["external_health"] = json!([{
+        "name": "picket-unifi-guard",
+        "status": "ok",
+        "version": "0.2.0",
+        "summary": "updated gateway guard",
+        "checked_at_unix": 1700000900_u64,
+        "max_age_secs": 900_u64
+    }]);
+    send(&mut ws1, json!({"type": "heartbeat", "data": hb1})).await;
+
+    // - e3 (matching key): all external health entries cleared.
+    let mut hb3 = heartbeat("b3", a.state.clock.now(), 3500, 7);
+    hb3["external_health"] = json!([]);
+    send(&mut ws3, json!({"type": "heartbeat", "data": hb3})).await;
+
+    // - e2: rotate to a replacement key and report newer external health under that key.
+    drop(ws2);
+    let mut e2_new = FakeEdge::new(&a, "gw-rotated");
+    e2_new.id = e2.id.clone();
+    let r = ui(&a, Method::PUT, &format!("/edges/{}", e2.id))
+        .json(&json!({"name": "gw-rotated", "key": e2_new.fingerprint}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let mut h2_new = hello("b2-new");
+    h2_new["external_health"] = json!([{
+        "name": "picket-unifi-guard",
+        "status": "ok",
+        "version": "0.2.0",
+        "summary": "replacement key guard",
+        "checked_at_unix": 1700000950_u64,
+        "max_age_secs": 900_u64
+    }]);
+    let (mut ws2_new, _) = e2_new.session(h2_new).await;
+    let mut hb2_new = heartbeat("b2-new", a.state.clock.now(), 4500, 99);
+    hb2_new["external_health"] = json!([{
+        "name": "picket-unifi-guard",
+        "status": "ok",
+        "version": "0.2.0",
+        "summary": "replacement key guard",
+        "checked_at_unix": 1700000950_u64,
+        "max_age_secs": 900_u64
+    }]);
+    send(&mut ws2_new, json!({"type": "heartbeat", "data": hb2_new})).await;
+
+    wait_until("post-backup heartbeats and external health stored", || async {
+        q_i64(
+            &a,
+            "SELECT count(*) FROM edge_external_health WHERE checked_at_unix IN (1700000900, 1700000950)",
+        )
+        .await
+            == 2
+            && q_i64(&a, "SELECT count(*) FROM edge_external_health").await == 2
+            && q_i64(
+                &a,
+                "SELECT count(*) FROM edge_status WHERE json_extract(heartbeat_json, '$.up_ms') IN (2500, 3500, 4500)",
+            )
+            .await
+                == 3
+    })
+    .await;
+
+    drop(ws1);
+    drop(ws2_new);
+    drop(ws3);
+
+    // Snapshot post-backup state twice: once for successful recovery, once for rollback.
+    a.stop.cancel();
+    let dir_ok = tempfile::tempdir().unwrap();
+    common::snapshot_dir(a.dir.path(), dir_ok.path());
+    let dir_rb = tempfile::tempdir().unwrap();
+    common::snapshot_dir(a.dir.path(), dir_rb.path());
+
+    // 3. Recover from the older backup and start WITHOUT any edge connecting (before next heartbeat).
+    let out = recover_dir(dir_ok.path(), &backup);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let restored = common::start_core_in(dir_ok, a.init.clone(), opts(&srv)).await;
+
+    let v1 = picket_core::edges::status::view(&restored.state, &e1.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        v1.heartbeat.as_ref().and_then(|h| h["up_ms"].as_u64()),
+        Some(2500),
+        "e1 keeps carried newer heartbeat before next heartbeat"
+    );
+    assert_eq!(v1.external_health.len(), 1, "{:?}", v1.external_health);
+    assert_eq!(v1.external_health[0].name, "picket-unifi-guard");
+    assert_eq!(v1.external_health[0].status, ExternalHealthStatus::Ok);
+    assert_eq!(v1.external_health[0].version.as_deref(), Some("0.2.0"));
+    assert_eq!(
+        v1.external_health[0].summary.as_deref(),
+        Some("updated gateway guard")
+    );
+    assert_eq!(v1.external_health[0].checked_at_unix, 1700000900);
+    assert_eq!(v1.external_health[0].max_age_secs, Some(900));
+
+    let v3 = picket_core::edges::status::view(&restored.state, &e3.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        v3.heartbeat.as_ref().and_then(|h| h["up_ms"].as_u64()),
+        Some(3500)
+    );
+    assert!(
+        v3.external_health.is_empty(),
+        "e3's cleared external health must not revert to stale backup entries: {:?}",
+        v3.external_health
+    );
+
+    let v2 = picket_core::edges::status::view(&restored.state, &e2.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        v2.external_health.len(),
+        1,
+        "non-matching key keeps backup external health: {:?}",
+        v2.external_health
+    );
+    assert_eq!(v2.external_health[0].version.as_deref(), Some("0.1.0"));
+    assert_eq!(v2.external_health[0].summary.as_deref(), Some("backup key guard"));
+    assert_eq!(v2.external_health[0].checked_at_unix, 1700000010);
+    assert_eq!(v2.external_health[0].max_age_secs, Some(1800));
+
+    // 4. Rollback preserves pre-recovery status and external health for every edge.
+    let out = recover_dir(dir_rb.path(), &backup);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rb_id = recovery::read_state(dir_rb.path()).unwrap().current.unwrap().id;
+    rusqlite::Connection::open(recovery::candidate_dir(dir_rb.path(), &rb_id).join("data/core.db"))
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 999")
+        .unwrap();
+    let o = picket_core::run::StartOptions {
+        any_port: true,
+        clock_synced: Some(true),
+        disk_watch: false,
+        ..opts(&srv)
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let first = picket_core::run::start_with(dir_rb.path(), stop, o).await;
+    assert_eq!(first.err().expect("bad candidate must fail").code, 1);
+
+    let rolled = common::start_core_in(dir_rb, a.init.clone(), opts(&srv)).await;
+    let rv1 = picket_core::edges::status::view(&rolled.state, &e1.id)
+        .await
+        .unwrap();
+    assert_eq!(rv1.external_health.len(), 1);
+    assert_eq!(rv1.external_health[0].checked_at_unix, 1700000900);
+    let rv2 = picket_core::edges::status::view(&rolled.state, &e2.id)
+        .await
+        .unwrap();
+    assert_eq!(rv2.external_health.len(), 1);
+    assert_eq!(rv2.external_health[0].checked_at_unix, 1700000950);
+    assert_eq!(
+        rv2.external_health[0].summary.as_deref(),
+        Some("replacement key guard")
+    );
+    let rv3 = picket_core::edges::status::view(&rolled.state, &e3.id)
+        .await
+        .unwrap();
+    assert!(rv3.external_health.is_empty());
+}
