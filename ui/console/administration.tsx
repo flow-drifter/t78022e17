@@ -1,7 +1,7 @@
 import { nextTimeRowIndex, timestamp } from "./time";
 import { escapeControl } from "../src/lib/text";
 import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound } from "lucide-react";
 import { coreHosts, corePortDefaults, isDnsLabel } from "./model";
 import { CopyValue } from "./copy";
@@ -154,17 +154,18 @@ function CorePorts({ ctx }: Readonly<{ ctx: Context }>) {
 
 export function Administration({ ctx }: Readonly<{ ctx: Context }>) {
   const { data, demo, changed } = ctx;
+  const simNoteId = useId();
   const [fields, setFields] = useState(blank);
   const [pasteError, setPasteError] = useState("");
   const { idle, lifetime, changedAt } = demo.access;
   const [minutes, setMinutes] = useState({ idle: String(idle), lifetime: String(lifetime) });
   function changePassword() {
     if (!fields.current) throw new Error("Enter the current password.");
-    if (fields.password !== fields.repeat) throw new Error("The new passwords don’t match.");
-    if (fields.password === fields.current) throw new Error("Choose a different password.");
     const problem = validateNewPassword(fields.password);
     if (problem) throw new Error(problem);
+    if (fields.password !== fields.repeat) throw new Error("The new passwords don't match.");
     setFields(blank);
+    setPasteError("");
     demo.access.changedAt = Date.now();
     changed("Password change simulated");
   }
@@ -175,7 +176,7 @@ export function Administration({ ctx }: Readonly<{ ctx: Context }>) {
           <KeyRound size={16} />
           Admin password
         </h2>
-        <p>Use made-up passwords. This preview discards them and keeps you signed in.</p>
+        <p id={simNoteId}>Use made-up passwords. This preview discards them and keeps you signed in.</p>
         {changedAt > 0 && <small>Last simulated change · {timestamp(changedAt)}</small>}
         <InlineEdit
           dirty={Object.values(fields).some(Boolean)}
@@ -186,17 +187,18 @@ export function Administration({ ctx }: Readonly<{ ctx: Context }>) {
         >
           {(
             [
-              ["current", "Current password"],
-              ["password", "New password"],
-              ["repeat", "Confirm new password"],
+              ["current", "Current password", "current-password", "demo-current-password"],
+              ["password", "New password", "new-password", "demo-new-password"],
+              ["repeat", "Confirm new password", "new-password", "demo-confirm-password"],
             ] as const
-          ).map(([key, label]) => (
+          ).map(([key, label, autoComplete, fieldName]) => (
             <label className="field" key={key}>
               {label}
               <input
                 type="password"
-                autoComplete="new-password"
-                required
+                name={fieldName}
+                autoComplete={autoComplete}
+                aria-describedby={simNoteId}
                 value={fields[key]}
                 onPaste={(e) => {
                   // Password inputs can silently remove line breaks before onChange.

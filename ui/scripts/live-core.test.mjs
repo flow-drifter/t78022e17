@@ -21,7 +21,7 @@ function pathnameOf(url) {
   }
 }
 
-async function startCore(dataDir) {
+async function initCore(dataDir) {
   try {
     // Discard init output so the generated initial admin password and runtime paths stay out of buffers and logs.
     execFileSync(CORE_BIN, ["init", "--data-dir", dataDir, "--web-addresses", "127.0.0.1"], {
@@ -34,7 +34,10 @@ async function startCore(dataDir) {
   const initPasswordPath = path.join(dataDir, "initial-password");
   const initialPassword = (await readFile(initPasswordPath, "utf8")).trim();
   assert.ok(initialPassword.length > 0, "initial-password should be non-empty");
+  return { initialPassword, initPasswordPath };
+}
 
+async function launchCore(dataDir) {
   const child = spawn(CORE_BIN, ["run", "--any-port", "--data-dir", dataDir], {
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, RUST_LOG: "info" },
@@ -86,8 +89,6 @@ async function startCore(dataDir) {
 
   return {
     adminUrl,
-    initialPassword,
-    initPasswordPath,
     stop: async () => {
       if (child.exitCode === null && child.signalCode === null) {
         await new Promise((resolve) => {
@@ -101,6 +102,27 @@ async function startCore(dataDir) {
           child.kill("SIGTERM");
         });
       }
+    },
+  };
+}
+
+async function startCore(dataDir) {
+  const { initialPassword, initPasswordPath } = await initCore(dataDir);
+  let instance = await launchCore(dataDir);
+  return {
+    dataDir,
+    initialPassword,
+    initPasswordPath,
+    get adminUrl() {
+      return instance.adminUrl;
+    },
+    stop: async () => {
+      await instance.stop();
+    },
+    restart: async () => {
+      await instance.stop();
+      instance = await launchCore(dataDir);
+      return instance.adminUrl;
     },
   };
 }
@@ -1251,4 +1273,502 @@ test("embedded live checks fail on a broken live write or missing bundle version
   );
   await staleUiPage.close();
   await setupPage.close();
+});
+
+// Signs in on a separate browser context and rotates the admin password so Core genuinely revokes
+// every other browser's session and closes its WebSockets with 4401. Never logs credentials or cookies.
+async function rotatePasswordFromOtherBrowser(otherContext, adminUrl, currentPassword, nextPassword) {
+  const loginRes = await otherContext.request.post(`${adminUrl}/api/ui/v1/session`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
+    data: { user: "admin", password: currentPassword },
+  });
+  assert.equal(loginRes.status(), 200, `Other-browser POST /api/ui/v1/session failed with status ${loginRes.status()}`);
+
+  const changeRes = await otherContext.request.post(`${adminUrl}/api/ui/v1/account/password`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
+    data: { current: currentPassword, new: nextPassword },
+  });
+  assert.equal(
+    changeRes.status(),
+    204,
+    `Other-browser POST /api/ui/v1/account/password failed with status ${changeRes.status()}`,
+  );
+}
+
+async function assertSessionExpiredAccessible(page, forbiddenText) {
+  const heading = page.getByRole("heading", { name: "Session expired" });
+  await heading.waitFor();
+  await page.getByLabel("Password", { exact: true }).waitFor();
+  await page.waitForFunction(() => document.activeElement?.matches('input[name="password"]') === true);
+
+  assert.equal(await page.getByRole("dialog").count(), 0, "Authenticated dialogs must close on session expiry");
+  assert.equal(await page.getByRole("alertdialog").count(), 0, "Confirmation alertdialogs must close on session expiry");
+
+  const state = await page.evaluate((textToCheck) => {
+    const expiredHeading = [...document.querySelectorAll("h1, h2")].find((el) =>
+      el.textContent?.includes("Session expired"),
+    );
+    const pw = document.querySelector('input[name="password"]');
+    const visibleOverlays = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .scrim, .popup, .finder')].some(
+      (el) => {
+        if (el.closest("[hidden], [inert]")) return false;
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+      },
+    );
+    const hiddenShell = document.querySelector("[hidden][inert]");
+    const visibleForbidden = textToCheck
+      ? [...document.querySelectorAll("*")].some(
+          (el) =>
+            !el.closest("[hidden], [inert]") &&
+            el.children.length === 0 &&
+            (el.textContent ?? "").includes(textToCheck) &&
+            getComputedStyle(el).display !== "none" &&
+            getComputedStyle(el).visibility !== "hidden",
+        )
+      : false;
+    return {
+      headingFound: Boolean(expiredHeading),
+      headingHidden: Boolean(expiredHeading?.closest('[aria-hidden="true"], [inert], [hidden]')),
+      pwFound: Boolean(pw),
+      pwHidden: Boolean(pw?.closest('[aria-hidden="true"], [inert], [hidden]')),
+      pwFocused: document.activeElement === pw,
+      visibleOverlays,
+      hasInertHiddenShell: Boolean(hiddenShell),
+      visibleForbidden,
+    };
+  }, forbiddenText);
+
+  assert.deepEqual(state, {
+    headingFound: true,
+    headingHidden: false,
+    pwFound: true,
+    pwHidden: false,
+    pwFocused: true,
+    visibleOverlays: false,
+    hasInertHiddenShell: true,
+    visibleForbidden: false,
+  });
+}
+
+async function holdStartupScripts(page) {
+  let heldCount = 0;
+  let resolveFirstHeld;
+  const firstHeld = new Promise((resolve) => {
+    resolveFirstHeld = resolve;
+  });
+  let releaseGate;
+  const gate = new Promise((resolve) => {
+    releaseGate = resolve;
+  });
+  const handler = async (route) => {
+    heldCount += 1;
+    resolveFirstHeld();
+    await gate;
+    await route.continue();
+  };
+  await page.route("**/assets/*.js", handler);
+  return {
+    firstHeld,
+    count: () => heldCount,
+    release: async () => {
+      releaseGate();
+      await page.unroute("**/assets/*.js", handler);
+    },
+  };
+}
+
+async function submitUiWrongPassword(page, candidate) {
+  const [res] = await Promise.all([
+    page.waitForResponse(
+      (r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/ui/v1/session",
+    ),
+    (async () => {
+      await page.getByLabel("Password", { exact: true }).fill(candidate);
+      await page.getByRole("button", { name: "Sign in" }).click();
+    })(),
+  ]);
+  return res;
+}
+
+async function waitForAlertKind(page, adminUrl, kind, { timeout = 15_000 } = {}) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const data = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/alerts?state=open&limit=50`);
+    const found = Array.isArray(data.items) ? data.items.find((a) => a.kind === kind) : undefined;
+    if (found) return found;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error(`Timed out waiting for open alert of kind ${kind}`);
+}
+
+test("session expiry dismisses open dialogs and preserves drafts, multi-tab replacement refreshes protected reads, and logout retry resets root URL", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-session-e2e-");
+  const contextA = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const contextB = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  t.after(async () => {
+    await contextB.close();
+    await contextA.close();
+  });
+
+  const pw1 = "session-pass-1!";
+  const pw2 = "session-pass-2!";
+  const pw3 = "session-pass-3!";
+  const pw4 = "session-pass-4!";
+
+  const tab1 = await contextA.newPage();
+  tab1.setDefaultTimeout(15_000);
+  await tab1.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(tab1, core, pw1);
+  await tab1.waitForFunction(() => !document.querySelector(".live-status"));
+
+  // (a.1) Session expiry with a destructive confirmation alertdialog open ("Discard unsaved changes?").
+  await tab1.goto(`${core.adminUrl}/admin`);
+  await tab1.getByRole("heading", { name: "Administration" }).waitFor();
+  const idleInput = tab1.getByRole("spinbutton", { name: "Idle timeout (minutes)" });
+  await idleInput.waitFor();
+  await idleInput.fill("95");
+  await tab1.getByRole("link", { name: /^Overview/ }).first().click();
+  await tab1.getByRole("alertdialog").waitFor();
+  await tab1.getByText("Discard unsaved changes?").waitFor();
+
+  await rotatePasswordFromOtherBrowser(contextB, core.adminUrl, pw1, pw2);
+  await assertSessionExpiredAccessible(tab1, "Discard unsaved changes?");
+
+  // Keyboard typing (relying on automatic focus) and real pointer hit-testing on Sign in must work.
+  await tab1.keyboard.type(pw2);
+  await tab1.getByRole("button", { name: "Sign in" }).click();
+  await tab1.getByRole("heading", { name: "Session expired" }).waitFor({ state: "detached" });
+
+  // Draft survives reauthentication and the pending destructive discard/navigation does NOT auto-resume.
+  assert.equal(new URL(tab1.url()).pathname, "/admin");
+  assert.equal(await idleInput.inputValue(), "95");
+  assert.equal(await tab1.getByRole("alertdialog").count(), 0);
+  assert.equal(await tab1.getByText("Discard unsaved changes?").count(), 0);
+
+  // (a.2) Session expiry with Finder dialog (Control+k) open.
+  await tab1.waitForFunction(() => !document.querySelector(".live-status"));
+  await tab1.keyboard.press("Control+k");
+  await tab1.getByRole("dialog").waitFor();
+  await tab1.getByLabel("Search everywhere").waitFor();
+
+  await rotatePasswordFromOtherBrowser(contextB, core.adminUrl, pw2, pw3);
+  await assertSessionExpiredAccessible(tab1, "Search everywhere");
+
+  await tab1.keyboard.type(pw3);
+  await tab1.getByRole("button", { name: "Sign in" }).click();
+  await tab1.getByRole("heading", { name: "Session expired" }).waitFor({ state: "detached" });
+
+  assert.equal(new URL(tab1.url()).pathname, "/admin");
+  assert.equal(await tab1.getByRole("dialog").count(), 0);
+  assert.equal(await idleInput.inputValue(), "95");
+  await tab1.getByRole("button", { name: "Cancel" }).click();
+
+  // (b.1) Multi-tab session replacement: tab1 replaces the browser's session via a password change while
+  // profilesTab (same cookie jar) receives Core's real 4401 close, confirms the replacement cookie,
+  // stays signed in, refreshes /profiles, and completes subsequent protected reads.
+  const profilesTab = await contextA.newPage();
+  profilesTab.setDefaultTimeout(15_000);
+  let holdFirstClose = true;
+  let forwardServerClose = null;
+  let resolveServerClosed;
+  const serverClosed4401 = new Promise((resolve) => {
+    resolveServerClosed = resolve;
+  });
+  await profilesTab.routeWebSocket(/\/api\/ui\/v1\/events$/, (ws) => {
+    const server = ws.connectToServer();
+    if (holdFirstClose) {
+      holdFirstClose = false;
+      server.onClose((code, reason) => {
+        forwardServerClose = () => ws.close({ code, reason });
+        resolveServerClosed(code);
+      });
+    }
+  });
+  await profilesTab.goto(`${core.adminUrl}/profiles`);
+  await profilesTab.getByRole("heading", { name: "Profiles" }).waitFor();
+  await profilesTab.waitForFunction(() => !document.querySelector(".live-status"));
+
+  await tab1.getByLabel("Current password", { exact: true }).fill(pw3);
+  await tab1.getByLabel("New password", { exact: true }).fill(pw4);
+  await tab1.getByLabel("Confirm new password", { exact: true }).fill(pw4);
+  await tab1.getByRole("button", { name: "Change password" }).click();
+  await tab1.getByText("Password changed").waitFor();
+
+  // Core closed profilesTab's old-session socket with 4401 while tab1's Set-Cookie committed the replacement session.
+  assert.equal(await serverClosed4401, 4401);
+  const confirmOk = profilesTab.waitForResponse(
+    (res) =>
+      res.request().method() === "GET" &&
+      new URL(res.url()).pathname === "/api/ui/v1/session" &&
+      new URL(res.url()).searchParams.get("activity") === "false" &&
+      res.status() === 200,
+  );
+  const profilesRefetched = profilesTab.waitForResponse(
+    (res) =>
+      res.request().method() === "GET" &&
+      new URL(res.url()).pathname === "/api/ui/v1/profiles" &&
+      res.status() === 200,
+  );
+  assert.ok(forwardServerClose, "Expected Core 4401 close callback for profilesTab");
+  await forwardServerClose();
+  await confirmOk;
+  await profilesRefetched;
+  assert.equal(await profilesTab.getByRole("heading", { name: "Session expired" }).count(), 0);
+  await profilesTab.waitForFunction(() => !document.querySelector(".live-status"));
+
+  // Subsequent protected read on profilesTab succeeds under the replacement session.
+  const clientsRead = profilesTab.waitForResponse(
+    (res) =>
+      res.request().method() === "GET" &&
+      new URL(res.url()).pathname === "/api/ui/v1/clients" &&
+      res.status() === 200,
+  );
+  await profilesTab.getByRole("link", { name: /^Clients/ }).first().click();
+  await clientsRead;
+  await profilesTab.getByRole("heading", { name: "Client Devices" }).waitFor();
+  await profilesTab.close();
+
+  // (b.2) Logout failure -> safe named retry (?session=<id>) -> real Core 204 -> full root URL reset.
+  await tab1.goto(`${core.adminUrl}/?window=6h#section`);
+  await tab1.getByRole("heading", { name: "Overview" }).waitFor();
+  assert.equal(new URL(tab1.url()).search, "?window=6h");
+  assert.equal(new URL(tab1.url()).hash, "#section");
+
+  const deleteCalls = [];
+  const sessionRouteHandler = async (route) => {
+    const req = route.request();
+    if (req.method() !== "DELETE") {
+      await route.continue();
+      return;
+    }
+    const url = new URL(req.url());
+    const hadSessionParam = url.searchParams.has("session");
+    const sessionParamNonEmpty = Boolean(url.searchParams.get("session"));
+    deleteCalls.push({ hadSessionParam, sessionParamNonEmpty });
+    if (deleteCalls.length === 1) {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "unavailable", message: "store temporarily busy" } }),
+      });
+      return;
+    }
+    await route.continue();
+  };
+  await tab1.route("**/api/ui/v1/session*", sessionRouteHandler);
+
+  await tab1.getByRole("button", { name: "Account menu" }).click();
+  await tab1.getByRole("menuitem", { name: "Log out" }).click();
+  await tab1.getByText("Sign-out not confirmed").waitFor();
+  assert.deepEqual(deleteCalls, [{ hadSessionParam: false, sessionParamNonEmpty: false }]);
+  assert.equal(await tab1.getByRole("heading", { name: "Overview" }).isVisible(), true);
+
+  const retry204 = tab1.waitForResponse(
+    (res) =>
+      res.request().method() === "DELETE" &&
+      new URL(res.url()).pathname === "/api/ui/v1/session" &&
+      res.status() === 204,
+  );
+  await tab1.getByRole("button", { name: "Try again" }).click();
+  await retry204;
+  await tab1.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  assert.deepEqual(deleteCalls, [
+    { hadSessionParam: false, sessionParamNonEmpty: false },
+    { hadSessionParam: true, sessionParamNonEmpty: true },
+  ]);
+
+  const signedOutUrl = new URL(tab1.url());
+  assert.equal(signedOutUrl.pathname, "/");
+  assert.equal(signedOutUrl.search, "");
+  assert.equal(signedOutUrl.hash, "");
+  await tab1.unroute("**/api/ui/v1/session*", sessionRouteHandler);
+});
+
+test("light first paint avoids dark flash when startup JS is delayed, saved dark theme takes precedence, and offline picket-core passwd resets credentials cleanly", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-offline-theme-e2e-");
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  t.after(async () => {
+    await context.close();
+  });
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+
+  // (e) Signed-out first paint in a light-mode browser while startup JS is delayed: must render light immediately.
+  const firstLoadHold = await holdStartupScripts(page);
+  await page.goto(`${core.adminUrl}/`, { waitUntil: "domcontentloaded" });
+  await firstLoadHold.firstHeld;
+  await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim() !== "");
+
+  const preJsLightPaint = await page.evaluate(() => ({
+    dataTheme: document.documentElement.getAttribute("data-theme"),
+    colorScheme: getComputedStyle(document.documentElement).colorScheme,
+    bodyBg: getComputedStyle(document.body).backgroundColor,
+  }));
+  assert.ok(firstLoadHold.count() >= 1, "Expected startup JS bundle to be delayed during first paint");
+  assert.deepEqual(preJsLightPaint, {
+    dataTheme: null,
+    colorScheme: "light",
+    bodyBg: "rgb(255, 255, 255)",
+  });
+
+  await firstLoadHold.release();
+  await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  await page.locator('html[data-theme="light"]').waitFor();
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(255, 255, 255)");
+
+  // Sign in with initial password and skip first-run setup so initial-password stays on disk for offline passwd.
+  await page.getByLabel("Password", { exact: true }).fill(core.initialPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Set administrator password" }).waitFor();
+  await page.getByRole("button", { name: "Continue for now" }).click();
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await access(core.initPasswordPath);
+
+  // Save Dark theme preference on the account, then reload with delayed JS: saved dark must take precedence.
+  const themeSaved = page.waitForResponse(
+    (res) =>
+      res.request().method() === "PUT" &&
+      new URL(res.url()).pathname === "/api/ui/v1/account/preferences" &&
+      res.status() === 200,
+  );
+  await page.getByRole("button", { name: "Switch theme" }).click();
+  await page.getByRole("menuitemradio", { name: "Dark" }).click();
+  await themeSaved;
+  await page.locator('html[data-theme="dark"]').waitFor();
+
+  const reloadHold = await holdStartupScripts(page);
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await reloadHold.firstHeld;
+  await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim() !== "");
+  assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), null);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(255, 255, 255)");
+
+  await reloadHold.release();
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await page.locator('html[data-theme="dark"]').waitFor();
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(16, 18, 22)");
+
+  // (d) Stop Core, run offline `picket-core passwd`, verify initial-password removed, restart Core on same dataDir.
+  await core.stop();
+  const offlinePassword = "offline-reset-pass!";
+  try {
+    execFileSync(CORE_BIN, ["passwd", "--data-dir", core.dataDir], {
+      input: `${offlinePassword}\n`,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+  } catch (err) {
+    const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
+    throw new Error(`picket-core passwd failed (status ${status})`);
+  }
+  await assert.rejects(() => access(core.initPasswordPath), "picket-core passwd must remove initial-password");
+
+  await core.restart();
+
+  // Same browser context still holds the pre-restart cookie; Core must treat the old session as ended.
+  await page.goto(`${core.adminUrl}/`);
+  await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  await page.locator('html[data-theme="light"]').waitFor();
+
+  // Old initial password is refused.
+  await page.getByLabel("Password", { exact: true }).fill(core.initialPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByText("The password is wrong.").waitFor();
+
+  // Offline replacement password signs straight into Overview (no first-run setup) with saved Dark theme intact.
+  await page.getByLabel("Password", { exact: true }).fill(offlinePassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  assert.equal(await page.getByRole("heading", { name: "Set administrator password" }).count(), 0);
+  await page.locator('html[data-theme="dark"]').waitFor();
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(16, 18, 22)");
+});
+
+test("failed sign-in throttling returns 429 with Retry-After and raises ui_auth_failures alert in isolated picket-core", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-throttle-e2e-");
+  const observerContext = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const attackerContext = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  t.after(async () => {
+    await attackerContext.close();
+    await observerContext.close();
+  });
+
+  const observerPassword = "observer-pass-1!";
+
+  // Sign in Context A first so its existing session keeps observing Alerts while Context B triggers the IP block.
+  const observerPage = await observerContext.newPage();
+  observerPage.setDefaultTimeout(15_000);
+  await observerPage.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(observerPage, core, observerPassword);
+  await observerPage.waitForFunction(() => !document.querySelector(".live-status"));
+  await observerPage.goto(`${core.adminUrl}/alerts`);
+  await observerPage.getByRole("heading", { name: "Alerts" }).waitFor();
+
+  const initialAlerts = await apiJson(observerPage, "GET", `${core.adminUrl}/api/ui/v1/alerts?state=open&limit=50`);
+  assert.equal(
+    initialAlerts.items.some((a) => a.kind === "ui_auth_failures"),
+    false,
+    "Fresh Core should not start with a ui_auth_failures alert",
+  );
+
+  // Context B sends 4 failed UI sign-ins (401), then a 5th that triggers 429 + Retry-After.
+  const attackerPage = await attackerContext.newPage();
+  attackerPage.setDefaultTimeout(15_000);
+  await attackerPage.goto(`${core.adminUrl}/`);
+  await attackerPage.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const res = await submitUiWrongPassword(attackerPage, `wrong-attempt-${attempt}`);
+    assert.equal(res.status(), 401, `Attempt ${attempt} should return 401`);
+    await attackerPage.getByText("The password is wrong.").waitFor();
+  }
+
+  const fifthRes = await submitUiWrongPassword(attackerPage, "wrong-attempt-5");
+  assert.equal(fifthRes.status(), 429, "5th failed sign-in in 1 minute must return 429");
+  const retryAfterSec = Number.parseInt(fifthRes.headers()["retry-after"] ?? "", 10);
+  assert.ok(Number.isFinite(retryAfterSec) && retryAfterSec > 0, "429 response must include positive Retry-After");
+  await attackerPage.getByRole("alert").filter({ hasText: /Try again in /i }).waitFor();
+
+  // While blocked, even the correct password is refused with 429 and no Set-Cookie, while Context A still works.
+  const blockedRightRes = await attackerContext.request.post(`${core.adminUrl}/api/ui/v1/session`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
+    data: { user: "admin", password: observerPassword },
+  });
+  assert.equal(blockedRightRes.status(), 429);
+  assert.equal(blockedRightRes.headers()["set-cookie"], undefined);
+  await apiJson(observerPage, "GET", `${core.adminUrl}/api/ui/v1/alerts?state=open&limit=50`);
+
+  // Wait for Core's 1-minute IP block window to expire, then record 5 more failures (10 within 10 min -> alert).
+  await new Promise((r) => setTimeout(r, retryAfterSec * 1000 + 1_500));
+
+  let boundaryRetries = 0;
+  let postBlockFailures = 0;
+  while (postBlockFailures < 4) {
+    const attemptNum = 6 + postBlockFailures;
+    const res = await attackerContext.request.post(`${core.adminUrl}/api/ui/v1/session`, {
+      headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
+      data: { user: "admin", password: `wrong-attempt-${attemptNum}` },
+    });
+    if (res.status() === 429 && postBlockFailures === 0 && boundaryRetries < 3) {
+      const extraSec = Number.parseInt(res.headers()["retry-after"] ?? "1", 10);
+      boundaryRetries += 1;
+      await new Promise((r) => setTimeout(r, Math.max(1, extraSec) * 1000 + 500));
+      continue;
+    }
+    assert.equal(res.status(), 401, `Post-block attempt ${attemptNum} should return 401`);
+    postBlockFailures += 1;
+  }
+
+  const tenthRes = await submitUiWrongPassword(attackerPage, "wrong-attempt-10");
+  assert.equal(tenthRes.status(), 429, "10th failed sign-in must block again with 429");
+  await attackerPage.getByRole("alert").filter({ hasText: /Try again in /i }).waitFor();
+
+  // Context A observes the ui_auth_failures alert via both API and the mounted /alerts page.
+  const authAlert = await waitForAlertKind(observerPage, core.adminUrl, "ui_auth_failures", { timeout: 15_000 });
+  assert.equal(authAlert.kind, "ui_auth_failures");
+  assert.equal(authAlert.severity, "warning");
+  assert.match(authAlert.title, /Repeated failed UI sign-ins from 127\.0\.0\.1/);
+  await observerPage.getByText(authAlert.title).first().waitFor({ timeout: 15_000 });
 });

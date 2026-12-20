@@ -100,6 +100,38 @@ function tokens(selector: string): Record<string, string> {
   return out;
 }
 
+function extractMediaBody(source: string, query: string): string {
+  const headerRe = new RegExp(`@media\\s*\\(\\s*${query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\)\\s*\\{`, "g");
+  const bodies: string[] = [];
+  for (const match of source.matchAll(headerRe)) {
+    const bodyStart = match.index + match[0].length;
+    let depth = 1;
+    let i = bodyStart;
+    while (i < source.length && depth > 0) {
+      if (source[i] === "{") depth++;
+      else if (source[i] === "}") depth--;
+      i++;
+    }
+    if (depth === 0) bodies.push(source.slice(bodyStart, i - 1));
+  }
+  return bodies.join("\n");
+}
+
+function declarationsFor(source: string, selector: string): Record<string, string> {
+  const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`(?:^|[}\\n])\\s*${escaped}\\s*\\{([^{}]*)\\}`).exec(source);
+  if (!match) throw new Error(`Missing ${selector} rule in console/styles.css`);
+  const out: Record<string, string> = {};
+  for (const raw of match[1]!.split(";")) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(":");
+    if (colon < 0) continue;
+    out[trimmed.slice(0, colon).trim()] = trimmed.slice(colon + 1).trim().replace(/\s+/g, " ");
+  }
+  return out;
+}
+
 type Rgb = [number, number, number];
 
 function hexToRgb(hex: string): Rgb {
@@ -150,6 +182,19 @@ describe("console theme palettes (styles.css)", () => {
 
   it("defines the exact same colour tokens in both dark and light themes", () => {
     expect(Object.keys(light).sort()).toEqual(Object.keys(dark).sort());
+  });
+
+  it("mirrors light theme tokens in @media (prefers-color-scheme: light) for first paint before JS sets data-theme", () => {
+    const lightMedia = extractMediaBody(strippedCss, "prefers-color-scheme: light");
+    expect(lightMedia.length).toBeGreaterThan(0);
+
+    expect(declarationsFor(lightMedia, ":root:not([data-theme])")).toEqual(
+      declarationsFor(strippedCss, ':root[data-theme="light"]'),
+    );
+    expect(declarationsFor(lightMedia, ":root:not([data-theme]) .option[data-highlighted]")).toEqual(
+      declarationsFor(strippedCss, ':root[data-theme="light"] .option[data-highlighted]'),
+    );
+    expect(declarationsFor(strippedCss, "body").background).toBe("var(--canvas)");
   });
 
   describe.each([
