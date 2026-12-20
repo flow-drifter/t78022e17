@@ -2166,3 +2166,407 @@ async fn trial_only_records_stay_out_of_ordinary_pipeline_and_profile_trials_is_
         "trial_only record must not populate lookup_q or q_meta"
     );
 }
+
+/// Real trial lifecycle writes (start, stop, keep, promote, restart, and profile creation/deletion)
+/// journal update diffs under `changes.trial_bundles`; delayed gateway `trial_only` matches recover
+/// the latest ended `[start, stop)` window, retain each in-window match once, reject records before
+/// `start` or at/after `stop`, and stay isolated from ordinary queries and counts when normal
+/// logging is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_only() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let d1s = std::time::Duration::from_secs(1);
+    let d2s = std::time::Duration::from_secs(2);
+    let ms = jiff::SignedDuration::from_millis;
+
+    // Turn off normal logging on `p1` and clear its initial trial list so every trial below starts
+    // through real API writes.
+    put_entity(
+        &s.c,
+        "profiles",
+        "p1",
+        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": [], "query_log": "none"}),
+    )
+    .await;
+    time.advance(d2s);
+
+    let send_ui = |method: Method, path: String, body: Option<Value>| {
+        let c = &s.c;
+        async move {
+            let mut req = ui(c, method, &path);
+            if let Some(b) = body {
+                req = req.json(&b);
+            }
+            let r = req.send().await.unwrap();
+            let st = r.status();
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            (st, v)
+        }
+    };
+
+    let trial_only_rec = |profile: &str, boot: &str, seq: u64, at: Timestamp, bundle: &str, head: &str| {
+        let mut r = s.q(boot, seq, at, "trial.example", "allow", Value::Null);
+        r["profile"] = json!(profile);
+        r["trial_only"] = json!(true);
+        r["trials"] = json!([
+            {"bundle": bundle, "head": head, "stage": "query", "key": "trial.example"}
+        ]);
+        r
+    };
+
+    // 1. Real start -> stop (generated trial bundle is deleted on stop, yet delayed matches in
+    //    [start, stop) still recover full attribution and bounded results).
+    let t_stop_start = time.now();
+    let (st, started) = send_ui(
+        Method::POST,
+        "/profiles/p1/trials".into(),
+        Some(json!({"feed": "f-trial"})),
+    )
+    .await;
+    assert_eq!(st, 200, "{started}");
+    let stop_bid = started["bundle"].as_str().unwrap().to_owned();
+    let stop_head = build(&s.c, &stop_bid).await.expect("stop_bid head");
+
+    time.advance(d2s);
+    let t_stop_end = time.now();
+    let (st, stopped) = send_ui(Method::DELETE, format!("/profiles/p1/trials/{stop_bid}"), None).await;
+    assert_eq!(st, 200, "{stopped}");
+    assert_eq!(stopped["deleted"], true, "{stopped}");
+
+    time.advance(d1s);
+    let rec_at_start = trial_only_rec("p1", "b-end", 2, t_stop_start, &stop_bid, &stop_head);
+    let rec_in_win = trial_only_rec("p1", "b-end", 3, t_stop_start + ms(500), &stop_bid, &stop_head);
+    s.post(vec![
+        trial_only_rec("p1", "b-end", 1, t_stop_start - ms(1), &stop_bid, &stop_head),
+        rec_at_start,
+        rec_in_win.clone(),
+        trial_only_rec("p1", "b-end", 4, t_stop_end, &stop_bid, &stop_head),
+        trial_only_rec("p1", "b-end", 5, t_stop_end + ms(500), &stop_bid, &stop_head),
+    ])
+    .await;
+    // Duplicate delivery of an in-window match must be retained only once.
+    s.post(vec![rec_in_win]).await;
+    s.drain().await;
+
+    let stored_seqs: Vec<(i64, String)> = {
+        let p =
+            s.c.dir
+                .path()
+                .join("logs")
+                .join(picket_core::logs::partition::partition_file_name(&t_stop_start));
+        let conn = rusqlite::Connection::open(p).unwrap();
+        let mut st = conn
+            .prepare("SELECT seq, status FROM would_blocks WHERE bundle_id = ?1 ORDER BY seq")
+            .unwrap();
+        st.query_map([&stop_bid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    assert_eq!(
+        stored_seqs,
+        vec![(2, "complete".into()), (3, "complete".into())],
+        "only [start, stop) matches accepted, each once"
+    );
+    assert_eq!(
+        s.metric_total("trial_would_block", &format!("\"bundle\":\"{stop_bid}\""))
+            .await,
+        2.0
+    );
+
+    let (st, tr) = get(
+        &s.c,
+        &format!("/trial-results?profile=p1&bundle={stop_bid}&window=1h"),
+    )
+    .await;
+    assert_eq!(st, 200, "{tr}");
+    assert_eq!(tr["total"], 2, "{tr}");
+    assert_eq!(tr["observing_since"], json!(ts(t_stop_start)), "{tr}");
+
+    // Querying strictly at/after stop must return 0 because results are bounded to [start, stop).
+    let after_end = time.now();
+    let (st, tr_after) = get(
+        &s.c,
+        &format!(
+            "/trial-results?profile=p1&bundle={stop_bid}&from={}&to={}",
+            ts(t_stop_end),
+            ts(after_end)
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{tr_after}");
+    assert_eq!(tr_after["total"], 0, "{tr_after}");
+
+    // Explicit would_block query returns the 2 retained trial_only matches; all ordinary endpoints
+    // exclude them while query_log = "none".
+    let (st, wb_logs) = get(&s.c, &format!("/logs?would_block={stop_bid}")).await;
+    assert_eq!(st, 200, "{wb_logs}");
+    assert_eq!(wb_logs["items"].as_array().unwrap().len(), 2, "{wb_logs}");
+
+    let (st, ord_logs) = get(&s.c, "/logs").await;
+    assert_eq!(st, 200, "{ord_logs}");
+    assert_eq!(ord_logs["items"].as_array().unwrap().len(), 0, "{ord_logs}");
+    let (st, ord_totals) = get(&s.c, "/logs/totals?profile=p1").await;
+    assert_eq!(st, 200, "{ord_totals}");
+    assert_eq!(ord_totals["total"], 0, "{ord_totals}");
+    let (st, ord_top) = get(&s.c, "/top?kind=allowed&window=1h").await;
+    assert_eq!(st, 200, "{ord_top}");
+    assert_eq!(ord_top["items"].as_array().unwrap().len(), 0, "{ord_top}");
+    let (st, ord_devs) = get(&s.c, "/devices").await;
+    assert_eq!(st, 200, "{ord_devs}");
+    assert_eq!(ord_devs["items"].as_array().unwrap().len(), 0, "{ord_devs}");
+    let (st, ord_sum) = get(&s.c, "/query-summary?profile=p1&window=1h").await;
+    assert_eq!(st, 200, "{ord_sum}");
+    assert_eq!(ord_sum["queries"], 0, "{ord_sum}");
+
+    // 2. Real start -> keep.
+    time.advance(d2s);
+    let t_keep_start = time.now();
+    let (st, started) = send_ui(
+        Method::POST,
+        "/profiles/p1/trials".into(),
+        Some(json!({"feed": "f-trial"})),
+    )
+    .await;
+    assert_eq!(st, 200, "{started}");
+    let keep_bid = started["bundle"].as_str().unwrap().to_owned();
+    let keep_head = build(&s.c, &keep_bid).await.expect("keep_bid head");
+
+    time.advance(d2s);
+    let t_keep_end = time.now();
+    let (st, kept) = send_ui(Method::POST, format!("/profiles/p1/trials/{keep_bid}/keep"), None).await;
+    assert_eq!(st, 200, "{kept}");
+    assert_eq!(kept["deleted"], false, "{kept}");
+
+    time.advance(d1s);
+    s.post(vec![
+        trial_only_rec("p1", "b-keep", 1, t_keep_start - ms(1), &keep_bid, &keep_head),
+        trial_only_rec("p1", "b-keep", 2, t_keep_start + ms(500), &keep_bid, &keep_head),
+        trial_only_rec("p1", "b-keep", 3, t_keep_end, &keep_bid, &keep_head),
+    ])
+    .await;
+    s.drain().await;
+    let (st, tr_keep) = get(
+        &s.c,
+        &format!("/trial-results?profile=p1&bundle={keep_bid}&window=1h"),
+    )
+    .await;
+    assert_eq!(st, 200, "{tr_keep}");
+    assert_eq!(tr_keep["total"], 1, "{tr_keep}");
+    assert_eq!(tr_keep["observing_since"], json!(ts(t_keep_start)), "{tr_keep}");
+
+    // 3. Real start -> promote.
+    time.advance(d2s);
+    let t_promo_start = time.now();
+    let (st, started) = send_ui(
+        Method::POST,
+        "/profiles/p1/trials".into(),
+        Some(json!({"feed": "f-trial"})),
+    )
+    .await;
+    assert_eq!(st, 200, "{started}");
+    let promo_bid = started["bundle"].as_str().unwrap().to_owned();
+    let promo_head = build(&s.c, &promo_bid).await.expect("promo_bid head");
+
+    time.advance(d2s);
+    let t_promo_end = time.now();
+    let (st, promoted) = send_ui(
+        Method::POST,
+        format!("/profiles/p1/trials/{promo_bid}/promote"),
+        Some(json!({"into": "b1"})),
+    )
+    .await;
+    assert_eq!(st, 200, "{promoted}");
+    assert_eq!(promoted["deleted"], true, "{promoted}");
+
+    time.advance(d1s);
+    s.post(vec![
+        trial_only_rec("p1", "b-promo", 1, t_promo_start - ms(1), &promo_bid, &promo_head),
+        trial_only_rec(
+            "p1",
+            "b-promo",
+            2,
+            t_promo_start + ms(500),
+            &promo_bid,
+            &promo_head,
+        ),
+        trial_only_rec("p1", "b-promo", 3, t_promo_end, &promo_bid, &promo_head),
+    ])
+    .await;
+    s.drain().await;
+    let (st, tr_promo) = get(
+        &s.c,
+        &format!("/trial-results?profile=p1&bundle={promo_bid}&window=1h"),
+    )
+    .await;
+    assert_eq!(st, 200, "{tr_promo}");
+    assert_eq!(tr_promo["total"], 1, "{tr_promo}");
+    assert_eq!(
+        tr_promo["observing_since"],
+        json!(ts(t_promo_start)),
+        "{tr_promo}"
+    );
+
+    // 4. Real restart (window 1 -> stop 1 -> window 2 -> stop 2) on a reusable bundle:
+    //    delayed matches from [start1, stop1) are rejected both while window 2 is active and
+    //    after window 2 ends, while delayed matches in [start2, stop2) are accepted after stop2.
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-restart",
+        json!({"id": "b-restart", "name": "Restart", "purpose": "block", "feeds": [{"feed": "f-trial"}]}),
+    )
+    .await;
+    let re_head = build(&s.c, "b-restart").await.expect("b-restart head");
+
+    time.advance(d2s);
+    let t_r1_start = time.now();
+    put_entity(
+        &s.c,
+        "profiles",
+        "p1",
+        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["b-restart"], "query_log": "none"}),
+    )
+    .await;
+    time.advance(d2s);
+    let t_r1_end = time.now();
+    let (st, v) = send_ui(Method::DELETE, "/profiles/p1/trials/b-restart".into(), None).await;
+    assert_eq!(st, 200, "{v}");
+
+    // Delayed match in window 1 is accepted after stop 1.
+    time.advance(d1s);
+    s.post(vec![trial_only_rec(
+        "p1",
+        "b-re",
+        1,
+        t_r1_start + ms(500),
+        "b-restart",
+        &re_head,
+    )])
+    .await;
+    s.drain().await;
+    let (st, tr_r1) = get(&s.c, "/trial-results?profile=p1&bundle=b-restart&window=1h").await;
+    assert_eq!(st, 200, "{tr_r1}");
+    assert_eq!(tr_r1["total"], 1, "{tr_r1}");
+    assert_eq!(tr_r1["observing_since"], json!(ts(t_r1_start)), "{tr_r1}");
+
+    // Restart window 2: while active, window 1 matches are hidden and delayed window 1 matches are rejected.
+    time.advance(d2s);
+    let t_r2_start = time.now();
+    put_entity(
+        &s.c,
+        "profiles",
+        "p1",
+        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["b-restart"], "query_log": "none"}),
+    )
+    .await;
+    time.advance(d1s);
+    s.post(vec![trial_only_rec(
+        "p1",
+        "b-re",
+        2,
+        t_r1_start + ms(700),
+        "b-restart",
+        &re_head,
+    )])
+    .await;
+    s.drain().await;
+    let (st, tr_r2_active) = get(&s.c, "/trial-results?profile=p1&bundle=b-restart&window=1h").await;
+    assert_eq!(st, 200, "{tr_r2_active}");
+    assert_eq!(tr_r2_active["total"], 0, "{tr_r2_active}");
+    assert_eq!(
+        tr_r2_active["observing_since"],
+        json!(ts(t_r2_start)),
+        "{tr_r2_active}"
+    );
+
+    // End window 2: delayed window 1 match stays rejected; delayed window 2 matches in [start2, stop2)
+    // are accepted; record at stop2 is rejected.
+    time.advance(d2s);
+    let t_r2_end = time.now();
+    let (st, v) = send_ui(Method::DELETE, "/profiles/p1/trials/b-restart".into(), None).await;
+    assert_eq!(st, 200, "{v}");
+    time.advance(d1s);
+    s.post(vec![
+        trial_only_rec("p1", "b-re", 3, t_r1_start + ms(800), "b-restart", &re_head),
+        trial_only_rec("p1", "b-re", 4, t_r1_end - ms(1), "b-restart", &re_head),
+        trial_only_rec("p1", "b-re", 5, t_r2_start, "b-restart", &re_head),
+        trial_only_rec("p1", "b-re", 6, t_r2_start + ms(500), "b-restart", &re_head),
+        trial_only_rec("p1", "b-re", 7, t_r2_end, "b-restart", &re_head),
+    ])
+    .await;
+    s.drain().await;
+    let (st, tr_r2_ended) = get(&s.c, "/trial-results?profile=p1&bundle=b-restart&window=1h").await;
+    assert_eq!(st, 200, "{tr_r2_ended}");
+    assert_eq!(tr_r2_ended["total"], 2, "{tr_r2_ended}");
+    assert_eq!(
+        tr_r2_ended["observing_since"],
+        json!(ts(t_r2_start)),
+        "{tr_r2_ended}"
+    );
+
+    // 5. Profile created with a trial bundle and later deleted preserves create/delete semantics.
+    time.advance(d2s);
+    let t_ephem_start = time.now();
+    let (st, v) = send_ui(
+        Method::POST,
+        "/profiles".into(),
+        Some(json!({
+            "id": "p-ephem",
+            "name": "Ephemeral",
+            "trial_bundles": ["b-restart"],
+            "query_log": "none",
+        })),
+    )
+    .await;
+    assert_eq!(st, 201, "{v}");
+    time.advance(d2s);
+    let t_ephem_end = time.now();
+    let (st, v) = send_ui(Method::DELETE, "/profiles/p-ephem".into(), None).await;
+    assert_eq!(st, 200, "{v}");
+
+    time.advance(d1s);
+    s.post(vec![
+        trial_only_rec(
+            "p-ephem",
+            "b-eph",
+            1,
+            t_ephem_start - ms(1),
+            "b-restart",
+            &re_head,
+        ),
+        trial_only_rec(
+            "p-ephem",
+            "b-eph",
+            2,
+            t_ephem_start + ms(500),
+            "b-restart",
+            &re_head,
+        ),
+        trial_only_rec("p-ephem", "b-eph", 3, t_ephem_end, "b-restart", &re_head),
+    ])
+    .await;
+    s.drain().await;
+    let (st, tr_eph) = get(&s.c, "/trial-results?profile=p-ephem&bundle=b-restart&window=1h").await;
+    assert_eq!(st, 200, "{tr_eph}");
+    assert_eq!(tr_eph["total"], 1, "{tr_eph}");
+    assert_eq!(tr_eph["observing_since"], json!(ts(t_ephem_start)), "{tr_eph}");
+
+    // Confirm ordinary endpoints remain completely clean after all delayed trial_only records.
+    let (st, ord_logs) = get(&s.c, "/logs").await;
+    assert_eq!(st, 200, "{ord_logs}");
+    assert_eq!(ord_logs["items"].as_array().unwrap().len(), 0, "{ord_logs}");
+    let (st, ord_totals) = get(&s.c, "/logs/totals").await;
+    assert_eq!(st, 200, "{ord_totals}");
+    assert_eq!(ord_totals["total"], 0, "{ord_totals}");
+    let (st, ord_top) = get(&s.c, "/top?kind=allowed&window=1h").await;
+    assert_eq!(st, 200, "{ord_top}");
+    assert_eq!(ord_top["items"].as_array().unwrap().len(), 0, "{ord_top}");
+    let (st, ord_devs) = get(&s.c, "/devices").await;
+    assert_eq!(st, 200, "{ord_devs}");
+    assert_eq!(ord_devs["items"].as_array().unwrap().len(), 0, "{ord_devs}");
+    let (st, ord_sum) = get(&s.c, "/query-summary?profile=p1&window=1h").await;
+    assert_eq!(st, 200, "{ord_sum}");
+    assert_eq!(ord_sum["queries"], 0, "{ord_sum}");
+}
