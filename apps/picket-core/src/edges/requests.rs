@@ -300,7 +300,15 @@ pub async fn revoke_allow(state: &AppState, edge: &str, allow_id: &str) -> CoreR
                     |r| r.get(0),
                 )
                 .optional()?;
-            if let Some(Some(_)) = ended {
+            let grant_ended: bool = tx
+                .query_row(
+                    "SELECT ended_at IS NOT NULL FROM edge_grants WHERE edge_id = ?1 AND grant_id = ?2",
+                    params![edge_s, allow],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if matches!(ended, Some(Some(_))) || grant_ended {
                 return Err(CoreError::Conflict("that allow has already ended".into()));
             }
             let now = clock.now_ts();

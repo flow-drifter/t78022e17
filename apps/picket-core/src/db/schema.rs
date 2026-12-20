@@ -208,9 +208,11 @@ pub struct Schema {
 /// Version 77: `edge_grants.network` preserves the blocked query's recorded UniFi network id so
 /// pending grant rechecks retain network context when inventory lacks the client (#1289).
 /// Version 78: `bundles.trial_start_revision` protects edited trial bundles during profile cleanup.
+/// Version 79: `edge_grants.ended_at` and `edge_grants.end_action` preserve gateway-reported
+/// terminal ends past `temp_allows` retention and ended-row pruning (#1422).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 78,
+    version: 79,
     sql: CORE_SQL,
 };
 
@@ -1529,6 +1531,10 @@ CREATE TABLE edge_grants (
     -- When it was revoked: kept on the grant, since the revoke's temp_allows row goes with
     -- temporary-allow retention while the grant may run for days more.
     revoked_at TEXT,
+    -- When the edge logged the allow ended and its action (`'expired'` or `'revoked'`): kept on
+    -- the grant so temporary-allow retention or ended-row pruning never resurrects an ended grant.
+    ended_at TEXT,
+    end_action TEXT,
     PRIMARY KEY (edge_id, grant_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX edge_grants_record ON edge_grants(record_id);

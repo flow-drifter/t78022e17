@@ -1367,7 +1367,7 @@ fn watch_allow_expiry(state: &SharedState) {
                              SELECT g.edge_id
                              FROM edge_grants g
                              LEFT JOIN temp_allows t ON t.edge_id = g.edge_id AND t.allow_id = g.grant_id
-                             WHERE g.state IN ('requested', 'made') AND g.revoked_at IS NULL
+                             WHERE g.state IN ('requested', 'made') AND g.revoked_at IS NULL AND g.ended_at IS NULL
                                AND (t.allow_id IS NULL
                                     OR (t.expires_at IS NULL AND t.ended_at IS NULL AND t.revoke_requested_at IS NULL))
                                AND g.expires_at > ?1 AND g.expires_at <= ?2
@@ -1389,7 +1389,7 @@ fn watch_allow_expiry(state: &SharedState) {
                              SELECT min(g.expires_at) AS expires_at
                              FROM edge_grants g
                              LEFT JOIN temp_allows t ON t.edge_id = g.edge_id AND t.allow_id = g.grant_id
-                             WHERE g.state IN ('requested', 'made') AND g.revoked_at IS NULL
+                             WHERE g.state IN ('requested', 'made') AND g.revoked_at IS NULL AND g.ended_at IS NULL
                                AND (t.allow_id IS NULL
                                     OR (t.expires_at IS NULL AND t.ended_at IS NULL AND t.revoke_requested_at IS NULL))
                                AND g.expires_at > ?1
