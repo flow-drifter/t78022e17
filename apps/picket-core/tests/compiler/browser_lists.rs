@@ -2221,3 +2221,65 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
     );
     assert!(switched_st["suricata_rules_state"]["revision"].is_null());
 }
+
+/// `compiled_totals.browser_rules` drops immediately to 0 when a bundle no longer takes browser
+/// rules, even before the debounced `browser_lists` cleanup removes its old row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_rules_total_is_gated_on_current_browser_list_eligibility() {
+    let c = core().await;
+    manual_feed(
+        &c,
+        "bf",
+        json!({
+            "format": "adblock",
+            "modes": {
+                "dns": {"mode": "replace"},
+                "ip": {"mode": "replace"},
+                "browser": {"mode": "replace"}
+            }
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "bb",
+        json!({
+            "id": "bb",
+            "name": "Browser Bundle",
+            "purpose": "block",
+            "feeds": [{"feed": "bf"}]
+        }),
+    )
+    .await;
+    save(&c, "bf", "||blocked.example^\nexample.com##.ad\n").await;
+    build(&c, "bb").await.unwrap();
+    picket_core::lists::build_bundle_list(&c.state, "bb")
+        .await
+        .unwrap();
+
+    let (_, st_before) = get(&c, "/bundles/bb/status").await;
+    assert_eq!(st_before["browser_list"], "/lists/bb.txt", "{st_before}");
+    assert_eq!(st_before["compiled_totals"]["browser_rules"], 1, "{st_before}");
+
+    // Restrict the bundle member to DNS-only: browser_list becomes null and browser_rules must
+    // drop to 0 immediately without waiting for the debounced browser_lists prune.
+    put_entity(
+        &c,
+        "bundles",
+        "bb",
+        json!({
+            "id": "bb",
+            "name": "Browser Bundle",
+            "purpose": "block",
+            "feeds": [{"feed": "bf", "rule_types": ["dns"]}]
+        }),
+    )
+    .await;
+    let (_, st_after) = get(&c, "/bundles/bb/status").await;
+    assert!(st_after["browser_list"].is_null(), "{st_after}");
+    assert_eq!(
+        st_after["compiled_totals"]["browser_rules"], 0,
+        "stale browser_lists row must not report non-zero browser_rules when bundle drops browser rules: {st_after}"
+    );
+}
