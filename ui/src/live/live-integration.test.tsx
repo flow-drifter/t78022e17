@@ -505,7 +505,7 @@ describe("live in-flight Load more guard and API error isolation", () => {
     mockApi([
       { method: "GET", path: "/settings", body: makeSettings() },
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/alert-kinds", body: { kinds: [] } },
+      { method: "GET", path: "/alert-kinds", body: [] },
       { method: "GET", path: "/edges", body: [] },
     ]);
     renderLive("/admin");
