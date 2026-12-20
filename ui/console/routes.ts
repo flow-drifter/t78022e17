@@ -117,7 +117,7 @@ export type Go = Navigation<
   ]
 >;
 export type SelectTab = Navigation<[tab: string]>;
-export type SelectCopy = Navigation<[recordId: string | null]>;
+export type SelectCopy = Navigation<[recordId: string | null, replace?: boolean]>;
 
 export const groups: [string, Page[]][] = [
   ["Workspace", ["overview", "queries", "alerts"]],
@@ -256,7 +256,8 @@ export interface LiveRoute {
   filters?: LiveFilters;
   tab?: string;
   field?: string;
-  copy?: string;
+  /** Undefined opens the first copy. Null is an explicit Close copy. */
+  copy?: string | null;
   notFound?: string;
   range?: TimeSpan;
 }
@@ -382,20 +383,22 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   }
   const page = first as Page;
   const { id, tab, field, copy } = liveRouteField(page, second, third, fourth);
+  const closed = page === "alerts" && tab === "Recorded evidence" && params.get("copy") === "none";
   return {
     page,
     id,
     tab,
     ...(field ? { field } : {}),
-    ...(copy ? { copy } : {}),
+    ...(copy ? { copy } : closed ? { copy: null } : {}),
     search,
     ...routeQueryState(page, params),
   };
 }
 
-function liveQueryString(page: Page, search?: string, filters?: LiveFilters, range?: TimeSpan): string {
+function liveQueryString(page: Page, search?: string, filters?: LiveFilters, range?: TimeSpan, closed = false): string {
   const params = new URLSearchParams();
   if (search) params.set("q", search);
+  if (closed) params.set("copy", "none");
   const timeScoped = TIME_SCOPED_PAGES.has(page);
   for (const key of LIVE_FILTER_KEYS) {
     if (timeScoped && isRangeFilterKey(key)) continue;
@@ -435,14 +438,15 @@ function livePathSegments(
 }
 
 export function livePathOf({ page, id, deviceResolveId, search, filters, tab, field, copy, range }: LiveRoute): string {
-  const query = liveQueryString(page, search, filters, range);
+  const closed = page === "alerts" && tab === "Recorded evidence" && copy === null;
+  const query = liveQueryString(page, search, filters, range, closed);
   if (deviceResolveId) {
     return `/devices/${encodeURIComponent(deviceResolveId)}` + query;
   }
   if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
     return `/new/${encodeURIComponent(page)}` + query;
   }
-  const parts = livePathSegments(page, id, tab, field, copy)
+  const parts = livePathSegments(page, id, tab, field, copy ?? undefined)
     .filter((s): s is string => Boolean(s))
     .map(encodeURIComponent);
   return "/" + parts.join("/") + query;

@@ -1750,6 +1750,66 @@ test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbe
   assert.deepEqual(realErrors, []);
 });
 
+test("live alert evidence restores the implicit copy and Close copy through Back and Forward", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const fixtures = buildDefaultLiveFixtures(true);
+  const copy = (id) => ({ ...fixtures.logs[0], id, qname: id + ".example", lookups: [] });
+  const items = [copy("original"), copy("second")];
+  const live = await installLiveCoreStub(page, { startSignedIn: true, fixtures });
+  Object.assign(live.alerts[0], { kind: "category_blocked", area: "traffic", count: 2 });
+  await page.route("**/api/ui/v1/alerts/1/evidence**", (route) => {
+    const id = new URL(route.request().url()).pathname.split("/").at(-1);
+    if (id === "evidence") {
+      return route.fulfill({ json: { items, total: items.length, answers: [], examples: [], counts: {}, incomplete: false, next_cursor: null } });
+    }
+    const item = items.find((row) => row.id === id);
+    return item
+      ? route.fulfill({ json: { item, answers: [] } })
+      : route.fulfill({ status: 404, json: { error: { code: "not_found", message: "copy expired" } } });
+  });
+
+  const selected = (id) => page.getByRole("heading", { name: "Evidence copy · " + id, exact: true });
+  const closed = () => page.getByRole("button", { name: "Close copy" }).waitFor({ state: "hidden" });
+  await page.goto(liveURL + "/alerts/1/evidence");
+  await selected("original").waitFor();
+  await page.getByRole("link", { name: /second.*example/ }).click();
+  await selected("second").waitFor();
+  await page.getByRole("button", { name: "Close copy" }).click();
+  await closed();
+
+  items.unshift(copy("newest"));
+  live.sockets.at(-1).send(JSON.stringify({
+    type: "alert",
+    data: { alerts: [{ id: 1, kind: "category_blocked", state: "open", count: 3, deleted: false }], alerts_truncated: false, changes: 1 },
+  }));
+  await page.getByRole("link", { name: /newest.*example/ }).waitFor();
+  await page.goBack();
+  await selected("second").waitFor();
+  await page.goBack();
+  await selected("original").waitFor();
+  await page.goForward();
+  await selected("second").waitFor();
+  await page.goForward();
+  await closed();
+  assert.equal(new URL(page.url()).pathname, "/alerts/1/evidence");
+  await page.reload();
+  await page.getByRole("link", { name: /newest.*example/ }).waitFor();
+  await closed();
+
+  await page.goBack();
+  await selected("second").waitFor();
+  await page.reload();
+  await selected("second").waitFor();
+  items.pop();
+  await page.reload();
+  await page.getByText("Evidence copy no longer retained").waitFor();
+  await selected("second").waitFor();
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await page.waitForURL(liveURL + "/alerts/1");
+});
+
 async function assertPopulatedLiveRow(page, { rowText, statusText, requireTime = false, contextLabel, timeout }) {
   const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
   const row = page.locator("main.workspace tbody tr", { hasText: rowText }).first();
