@@ -306,6 +306,41 @@ function draftFromTrustStore(store?: TrustStoreDef): TrustStoreDraft {
   };
 }
 
+function trustStoreSavedToast(isNew: boolean, hasWarnings: boolean): string {
+  const action = isNew ? "created" : "saved";
+  return hasWarnings ? `Trust store ${action} with certificate warnings` : `Trust store ${action}`;
+}
+
+export function PemFileImportButton({
+  onImport,
+  onError,
+  onStart,
+}: Readonly<{
+  onImport: (text: string) => void;
+  onError: (err: unknown) => void;
+  onStart?: () => void;
+}>) {
+  async function handleChange(e: ChangeEvent<HTMLInputElement>) {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    onStart?.();
+    try {
+      onImport(await file.text());
+    } catch (err) {
+      onError(err);
+    } finally {
+      input.value = "";
+    }
+  }
+  return (
+    <label className="text-link upload-label">
+      <Upload size={14} /> Import PEM
+      <input type="file" accept=".pem,.crt,.cer,text/plain" hidden onChange={(e) => void handleChange(e)} />
+    </label>
+  );
+}
+
 function TrustStoreForm({
   existing,
   usedByUniFi,
@@ -356,21 +391,6 @@ function TrustStoreForm({
     }
   }
 
-  async function onUploadFile(e: ChangeEvent<HTMLInputElement>) {
-    const input = e.currentTarget;
-    const file = input.files?.[0];
-    if (!file) return;
-    setSaveError("");
-    try {
-      const text = await file.text();
-      patchDraft({ pem: appendPemText(pem, text) });
-    } catch (err) {
-      setSaveError(errorMessage(err));
-    } finally {
-      input.value = "";
-    }
-  }
-
   async function applySave(overwrite: boolean) {
     onSaveStart?.();
     setSaveError("");
@@ -402,11 +422,7 @@ function TrustStoreForm({
       const warnings = trustStoreSaveWarnings(outcome, trimmedId);
       setEdits(null);
       setEditBase(undefined);
-      if (warnings.length > 0) {
-        notify(isNew ? "Trust store created with certificate warnings" : "Trust store saved with certificate warnings");
-      } else {
-        notify(isNew ? "Trust store created" : "Trust store saved");
-      }
+      notify(trustStoreSavedToast(isNew, warnings.length > 0));
       onSaved(trimmedId, warnings);
     } catch (e) {
       const mapped = mapWriteError(e);
@@ -493,10 +509,11 @@ function TrustStoreForm({
             label="Additional CA certificates (PEM)"
             help="Paste one or more PEM certificate blocks. Core validates each certificate and computes summaries on save."
           />
-          <label className="text-link upload-label">
-            <Upload size={14} /> Import PEM
-            <input type="file" accept=".pem,.crt,.cer,text/plain" hidden onChange={(e) => void onUploadFile(e)} />
-          </label>
+          <PemFileImportButton
+            onStart={() => setSaveError("")}
+            onImport={(text) => patchDraft({ pem: appendPemText(pem, text) })}
+            onError={(err) => setSaveError(errorMessage(err))}
+          />
         </div>
         <textarea
           aria-label="Additional CA certificates (PEM)"

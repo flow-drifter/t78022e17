@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ChangeEvent, type SyntheticEvent } from "react";
+import { useEffect, useRef, useState, type SyntheticEvent } from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { Upload, X } from "lucide-react";
+import { X } from "lucide-react";
 import { useSaveSecret, useSecrets } from "@/api/queries/core";
 import { useSaveEntity } from "@/api/queries/entities";
 import type { Issue, TrustStoreDef } from "@/api/types";
@@ -12,7 +12,7 @@ import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { ProxyForm } from "./proxies";
-import { TrustStoreSaveWarningsNote, appendPemText, trustStoreSaveWarnings } from "./trust-stores";
+import { PemFileImportButton, TrustStoreSaveWarningsNote, appendPemText, trustStoreSaveWarnings } from "./trust-stores";
 import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
 
@@ -156,23 +156,6 @@ function NestedTrustStoreForm({
   const dirty = name !== "" || id !== "" || !mozillaRoots || pem !== "";
   const [createdNotice, setCreatedNotice] = useState<{ id: string; name: string; warnings: Issue[] } | null>(null);
 
-  async function onUploadFile(e: ChangeEvent<HTMLInputElement>) {
-    const input = e.currentTarget;
-    const file = input.files?.[0];
-    if (!file) return;
-    setError("");
-    try {
-      const text = await file.text();
-      if (!isActive()) return;
-      setPem((prev) => appendPemText(prev, text));
-    } catch (err) {
-      if (!isActive()) return;
-      setError(mapWriteError(err).message);
-    } finally {
-      input.value = "";
-    }
-  }
-
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     e.stopPropagation();
@@ -284,10 +267,15 @@ function NestedTrustStoreForm({
             label="Additional CA certificates (PEM)"
             help="Paste one or more -----BEGIN CERTIFICATE----- blocks."
           />
-          <label className="text-link upload-label">
-            <Upload size={14} /> Import PEM
-            <input type="file" accept=".pem,.crt,.cer,text/plain" hidden onChange={(e) => void onUploadFile(e)} />
-          </label>
+          <PemFileImportButton
+            onStart={() => setError("")}
+            onImport={(text) => {
+              if (isActive()) setPem((prev) => appendPemText(prev, text));
+            }}
+            onError={(err) => {
+              if (isActive()) setError(mapWriteError(err).message);
+            }}
+          />
         </div>
         <textarea
           aria-label="Additional CA certificates (PEM)"

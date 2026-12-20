@@ -1704,6 +1704,29 @@ async fn same_zone_rotation_replaces_root_and_renews_web_and_edge_certs() {
     edge.shutdown().await;
 }
 
+fn served_web_cert_dns_sans(c: &common::Core) -> Vec<String> {
+    let served = c
+        .state
+        .web_cert
+        .get()
+        .expect("managed web certificate")
+        .0
+        .load_full();
+    assert!(c.state.lanca.load().signed(served.cert[0].as_ref()));
+    let (_, leaf) = x509_parser::parse_x509_certificate(served.cert[0].as_ref()).unwrap();
+    leaf.subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .filter_map(|gn| match gn {
+            x509_parser::extensions::GeneralName::DNSName(n) => Some((*n).to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Explicit reordered `POST /lanca/rotate` keeps saved `settings.lanca.zones` and the root
 /// certificate's zone order consistent across rotation and restart, updates derived `web_names()`
 /// (including when `web.names` is stored as an empty list) and inherited `edge_dns.name`, while
@@ -1777,28 +1800,7 @@ async fn reordered_rotation_keeps_settings_root_and_derived_names_consistent() {
     assert_eq!(ident["lanca_zones"], json!(["corp.lan", "home.arpa"]));
 
     // Managed web certificate was re-issued for picket.corp.lan under the new root.
-    let served = c
-        .state
-        .web_cert
-        .get()
-        .expect("managed web certificate")
-        .0
-        .load_full();
-    assert!(c.state.lanca.load().signed(served.cert[0].as_ref()));
-    let (_, leaf) = x509_parser::parse_x509_certificate(served.cert[0].as_ref()).unwrap();
-    let sans: Vec<String> = leaf
-        .subject_alternative_name()
-        .unwrap()
-        .unwrap()
-        .value
-        .general_names
-        .iter()
-        .filter_map(|gn| match gn {
-            x509_parser::extensions::GeneralName::DNSName(n) => Some((*n).to_string()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sans, vec!["picket.corp.lan"]);
+    assert_eq!(served_web_cert_dns_sans(&c), vec!["picket.corp.lan"]);
 
     // Saving web.tls = off without restarting still reports the running managed TLS mode.
     let (st, off_body) = put_settings(&c, json!({"web": {"tls": "off"}})).await;

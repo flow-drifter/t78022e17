@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { rootCertificate } from "@/lib/pem";
 import { makeQueryClient } from "@/lib/query-client";
+import fixtures from "@/test/fixtures/core.json";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { HOME_CA_PEM } from "../../demo/home-ca";
 import { LiveApp } from "./app";
@@ -62,12 +63,13 @@ function installMockWebSocket() {
   };
 }
 
+type RootFixture = { fp: string; pem: string };
+
 function baseIdentity(overrides: Record<string, unknown> = {}) {
   return {
+    ...structuredClone(fixtures["/identity"]),
     instance_id: "inst-lanca-test",
-    version: "0.1.0",
     dataset: "ds-lanca",
-    fingerprint: "SHA256:corefp0123456789",
     lanca_fingerprint: ROOT_1.fp,
     lanca_zones: ["home.arpa"],
     plain_http: false,
@@ -83,48 +85,104 @@ function baseIdentity(overrides: Record<string, unknown> = {}) {
 }
 
 function baseSettingsView(overrides: Record<string, unknown> = {}) {
-  return {
-    version: "v1",
-    stored: [] as string[],
-    read_only: [] as string[],
-    release_keys: [],
+  const base = structuredClone(fixtures["/settings"]) as unknown as {
+    version: string;
+    stored: string[];
+    read_only: string[];
+    release_keys: string[];
     lanca: {
-      fingerprint: ROOT_1.fp,
-      zones: ["home.arpa"],
-      created_at: "2026-12-01T00:00:00Z",
-      download: "/lanca/ca.crt",
-      pem: ROOT_1.pem,
-      clock_synced: true,
-      web_tls: "managed" as "managed" | "file" | "off",
-      listeners: [
-        { edge_id: "e-1", edge_name: "Home gateway", listener: "doh", state: "current", root: ROOT_1.fp },
-      ],
-    },
+      fingerprint: string;
+      zones: string[];
+      created_at: string;
+      download: string;
+      pem: string;
+      clock_synced: boolean;
+      web_tls: "managed" | "file" | "off";
+      listeners: { edge_id: string; edge_name: string; listener: string; state: string; root: string | null }[];
+    };
     settings: {
       web: {
-        port: 8443,
-        tls: "managed",
-        names: [] as string[],
-        addresses: [],
-        bind: null,
-        cert_file: null,
-        key_file: null,
-        session_idle: "1h",
-        session_lifetime: "12h",
-      },
-      downloads: { port: 8444, bind: null, http_port: null, public_url: null },
-      edge_api: { port: 7443, bind: null },
-      edge_dns: { name: "dns.home.arpa", port: 5335, dot_port: 853, doh_port: 9853 },
-      lanca: { zones: ["home.arpa"] },
-      retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
-      feeds: { max_download_mib: 256, max_per_provider: 50 },
-      dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
-      crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-      resolver: "system",
-      metrics: { enabled: false, port: 9464, bind: null },
-    },
-    ...overrides,
+        port: number;
+        tls: string;
+        names: string[];
+        addresses: string[];
+        bind: string | null;
+        cert_file: string | null;
+        key_file: string | null;
+        session_idle: string;
+        session_lifetime: string;
+      };
+      edge_dns: { name: string; port: number; dot_port: number; doh_port: number };
+      lanca: { zones: string[] };
+      [key: string]: unknown;
+    };
   };
+  base.version = "v1";
+  base.stored = [];
+  base.lanca.fingerprint = ROOT_1.fp;
+  base.lanca.pem = ROOT_1.pem;
+  base.lanca.zones = ["home.arpa"];
+  base.lanca.web_tls = "managed";
+  base.lanca.listeners = [
+    { edge_id: "e-1", edge_name: "Home gateway", listener: "doh", state: "current", root: ROOT_1.fp },
+  ];
+  base.settings.web.port = 8443;
+  base.settings.web.tls = "managed";
+  base.settings.web.names = [];
+  base.settings.edge_dns.name = "dns.home.arpa";
+  base.settings.lanca.zones = ["home.arpa"];
+  return { ...base, ...overrides };
+}
+
+function captureDownloadedBlobs(prefix: string): Blob[] {
+  const savedBlobs: Blob[] = [];
+  vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
+    if (obj instanceof Blob) savedBlobs.push(obj);
+    return `blob:${prefix}-${savedBlobs.length}`;
+  });
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  return savedBlobs;
+}
+
+function mockRotationCycle(
+  opts: {
+    tls?: "managed" | "file" | "off";
+    onRotate?: (setRoot: (next: RootFixture) => void) => unknown;
+  } = {},
+) {
+  const tls = opts.tls ?? "managed";
+  let activeRoot: RootFixture = ROOT_1;
+  const buildView = (version = "v1") => {
+    const v = baseSettingsView({ version });
+    v.lanca.web_tls = tls;
+    v.settings.web.tls = tls;
+    v.lanca.fingerprint = activeRoot.fp;
+    v.lanca.pem = activeRoot.pem;
+    return v;
+  };
+  mockApi([
+    {
+      method: "GET",
+      path: "/identity",
+      pure: true,
+      body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp, plain_http: tls === "off" }),
+    },
+    { method: "GET", path: "/settings", pure: true, body: () => buildView("v1") },
+    {
+      method: "POST",
+      path: "/lanca/rotate",
+      body: () => {
+        if (opts.onRotate) {
+          return opts.onRotate((next) => {
+            activeRoot = next;
+          });
+        }
+        activeRoot = ROOT_2;
+        return buildView("v2");
+      },
+    },
+  ]);
 }
 
 function renderLive(path = "/ca") {
@@ -140,42 +198,11 @@ afterEach(() => {
 
 describe("live LAN CA root rotation guards, zone order consistency, and conflict refresh", () => {
   it("guards in-app navigation, browser Back, unload, and logout until explicit confirmation and preserves verified downloads on cancel", async () => {
-    let activeRoot = ROOT_1;
-    const savedBlobs: Blob[] = [];
-    vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
-      if (obj instanceof Blob) savedBlobs.push(obj);
-      return `blob:guard-${savedBlobs.length}`;
-    });
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const savedBlobs = captureDownloadedBlobs("guard");
     const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
     const goSpy = vi.spyOn(window.history, "go").mockImplementation(() => {});
 
-    mockApi([
-      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp }) },
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: () => {
-          const v = baseSettingsView();
-          v.lanca.fingerprint = activeRoot.fp;
-          v.lanca.pem = activeRoot.pem;
-          return v;
-        },
-      },
-      {
-        method: "POST",
-        path: "/lanca/rotate",
-        body: () => {
-          activeRoot = ROOT_2;
-          const v = baseSettingsView({ version: "v2" });
-          v.lanca.fingerprint = activeRoot.fp;
-          v.lanca.pem = activeRoot.pem;
-          return v;
-        },
-      },
-    ]);
+    mockRotationCycle();
 
     renderLive("/settings");
     await screen.findByRole("heading", { name: "Settings" });
@@ -239,37 +266,14 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
   });
 
   it("preserves the verified download after a lost rotation response when follow-up read finds the new root", async () => {
-    let activeRoot = ROOT_1;
-    const savedBlobs: Blob[] = [];
-    vi.spyOn(URL, "createObjectURL").mockImplementation((obj) => {
-      if (obj instanceof Blob) savedBlobs.push(obj);
-      return `blob:lost-${savedBlobs.length}`;
-    });
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    const savedBlobs = captureDownloadedBlobs("lost");
 
-    mockApi([
-      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp }) },
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: () => {
-          const v = baseSettingsView();
-          v.lanca.fingerprint = activeRoot.fp;
-          v.lanca.pem = activeRoot.pem;
-          return v;
-        },
+    mockRotationCycle({
+      onRotate: (setRoot) => {
+        setRoot(ROOT_2);
+        return reply(502, { error: { code: "bad_gateway", message: "proxy lost reply" } });
       },
-      {
-        method: "POST",
-        path: "/lanca/rotate",
-        body: () => {
-          activeRoot = ROOT_2;
-          return reply(502, { error: { code: "bad_gateway", message: "proxy lost reply" } });
-        },
-      },
-    ]);
+    });
 
     renderLive("/ca");
     await screen.findByText(ROOT_1.fp);
@@ -310,41 +314,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
         /runs over plain HTTP/i,
       ],
     ] as const) {
-      let activeRoot = ROOT_1;
-      mockApi([
-        {
-          method: "GET",
-          path: "/identity",
-          pure: true,
-          body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp, plain_http: tls === "off" }),
-        },
-        {
-          method: "GET",
-          path: "/settings",
-          pure: true,
-          body: () => {
-            const v = baseSettingsView();
-            v.lanca.web_tls = tls;
-            v.settings.web.tls = tls;
-            v.lanca.fingerprint = activeRoot.fp;
-            v.lanca.pem = activeRoot.pem;
-            return v;
-          },
-        },
-        {
-          method: "POST",
-          path: "/lanca/rotate",
-          body: () => {
-            activeRoot = ROOT_2;
-            const v = baseSettingsView({ version: "v2" });
-            v.lanca.web_tls = tls;
-            v.settings.web.tls = tls;
-            v.lanca.fingerprint = activeRoot.fp;
-            v.lanca.pem = activeRoot.pem;
-            return v;
-          },
-        },
-      ]);
+      mockRotationCycle({ tls });
 
       const { unmount } = renderLive("/ca");
       await screen.findByText(ROOT_1.fp);
@@ -358,33 +328,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
 
   it("explains concurrent root replacement from another tab, hides stale downloads while refreshing, and flags a superseded local rotation", async () => {
     const ws = installMockWebSocket();
-    let activeRoot: { fp: string; pem: string } = ROOT_1;
-
-    mockApi([
-      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp }) },
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: () => {
-          const v = baseSettingsView();
-          v.lanca.fingerprint = activeRoot.fp;
-          v.lanca.pem = activeRoot.pem;
-          return v;
-        },
-      },
-      {
-        method: "POST",
-        path: "/lanca/rotate",
-        body: () => {
-          activeRoot = ROOT_2;
-          const v = baseSettingsView({ version: "v2" });
-          v.lanca.fingerprint = activeRoot.fp;
-          v.lanca.pem = activeRoot.pem;
-          return v;
-        },
-      },
-    ]);
+    mockRotationCycle();
 
     renderLive("/ca");
     await screen.findByText(ROOT_1.fp);

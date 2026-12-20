@@ -276,6 +276,15 @@ function listenerRotationCopy(webTls: WebTlsMode, savedTls: string | undefined) 
   };
 }
 
+function ReplacementAddressCopy({ url }: Readonly<{ url: string }>) {
+  return (
+    <div className="subscription">
+      <small>Replacement console address</small>
+      <CopyValue key={url} label="Copy replacement console URL" value={url} />
+    </div>
+  );
+}
+
 function ZoneHostnameWarning({
   impact,
   webTls,
@@ -305,12 +314,7 @@ function ZoneHostnameWarning({
               <code>{impact.nextHost}</code> before reconnecting by hostname.
             </p>
           )}
-          {impact.nextUrl && (
-            <div className="subscription">
-              <small>Replacement console address</small>
-              <CopyValue key={impact.nextUrl} label="Copy replacement console URL" value={impact.nextUrl} />
-            </div>
-          )}
+          {impact.nextUrl && <ReplacementAddressCopy url={impact.nextUrl} />}
         </Note>
       )}
       {impact.edgeDnsWillChange && impact.nextEdgeDns && (
@@ -348,12 +352,7 @@ function PostRotationAddressNotice({
             <code>{impact.nextHost}</code>.
             {impact.locksOutBrowser ? " Reconnect at the replacement console address below." : ""}
           </p>
-          {impact.nextUrl && (
-            <div className="subscription">
-              <small>Replacement console address</small>
-              <CopyValue key={impact.nextUrl} label="Copy replacement console URL" value={impact.nextUrl} />
-            </div>
-          )}
+          {impact.nextUrl && <ReplacementAddressCopy url={impact.nextUrl} />}
         </>
       )}
       {impact.edgeDnsWillChange && impact.nextEdgeDns && (
