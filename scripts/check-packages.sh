@@ -1539,6 +1539,8 @@ edge_install() {
 	check "second install: no restart" test "$(systemctl show -P MainPID picket-edge.service)" = "$edge_pid"
 	check "second install: binaries and units untouched" test "$(edge_stamp)" = "$stamp_before"
 	if [ "${PICKET_PACKAGES_EDGE_DNS:-}" = 1 ]; then
+		# Reproduce the delayed start from #1458 on the draft branch.
+		sleep 31
 		edge_install_dns
 	fi
 	# Last: run before the DNS checks above, its 30 s of waiting made them time out on arm64.
@@ -2163,6 +2165,70 @@ except Exception:
 	return 1
 }
 
+# Diagnostic for #1458. Only report flags and counters on the synthetic link.
+dns_link_status() {
+	as_root python3 -I - "$E2_GATEWAY" "$E2_CLIENT" "$E2_UPSTREAM_LOG" <<-'EOF'
+		import json, pathlib, subprocess, sys
+		gateway, client, log = sys.argv[1:]
+		def ip(ns, *args):
+		    return json.loads(subprocess.check_output(["ip", *ns, "-j", *args], stderr=subprocess.DEVNULL))
+		lan = "picket-lan"
+		ns = ["-n", lan]
+		for net, dev, local, peer, other, remote in [([], lan, gateway, client, ns, "eth0"), (ns, "eth0", client, gateway, [], lan)]:
+		    link = ip(net, "-s", "link", "show", dev)[0]
+		    stats = link["stats64"]
+		    addrs = ip(net, "addr", "show", dev)[0]["addr_info"]
+		    entries = ip(net, "neigh", "show", "to", peer, "dev", dev)
+		    actual = ip(other, "link", "show", remote)[0]["address"]
+		    print("client" if net else "gateway", "up", "LOWER_UP" in link["flags"],
+		          "address", any(a.get("local") == local for a in addrs),
+		          "route", ip(net, "route", "get", peer)[0].get("dev") == dev,
+		          "neighbor", any(e.get("lladdr") == actual for e in entries),
+		          "rx", stats["rx"]["packets"], "tx", stats["tx"]["packets"],
+		          "drops", stats["rx"]["dropped"], stats["tx"]["dropped"])
+		path = pathlib.Path(log)
+		print("upstream saw allowed query", path.is_file() and "allowed.e2.picket.example.org" in path.read_text().splitlines())
+		sockets = subprocess.check_output(["ss", "-Huln", "sport = :5335"], text=True).splitlines()
+		print("listener count", len(sockets), "queued", sum(int(line.split()[1]) for line in sockets))
+	EOF
+}
+
+probe_install_dns() {
+	dns_link_status || true
+	as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed && return 0
+	dns_link_status || true
+	# Distinguish a broken test link from a listener that is not answering.
+	as_root python3 -I - "$E2_GATEWAY" <<-'EOF' || true
+		import os, socket, sys
+		server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+		server.bind((sys.argv[1], 0))
+		server.settimeout(2)
+		os.setns(os.open("/run/netns/picket-lan", os.O_RDONLY), os.CLONE_NEWNET)
+		client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+		client.settimeout(2)
+		client.sendto(b"check", server.getsockname())
+		try:
+		    data, peer = server.recvfrom(32)
+		    print("test datagram reached gateway", data == b"check")
+		    server.sendto(b"reply", peer)
+		    print("test reply reached client", client.recv(32) == b"reply")
+		except OSError:
+		    print("test datagram exchange failed")
+		with socket.socket() as tcp:
+		    tcp.settimeout(2)
+		    print("TCP listener reachable", tcp.connect_ex((sys.argv[1], 5335)) == 0)
+	EOF
+	for verdict in allowed blocked allowed; do
+		if as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" "$verdict.e2.picket.example.org" "$verdict" >/dev/null 2>&1; then
+			say "diagnostic $verdict succeeded"
+		else
+			say "diagnostic $verdict failed"
+		fi
+	done
+	dns_link_status || true
+	return 1
+}
+
 # Called from edge_install when PICKET_PACKAGES_EDGE_DNS=1: starts an ephemeral local core and stub
 # upstream resolver, enrolls the installed edge, pushes the test policy, checks state.json readiness
 # plus known allowed and blocked answers, then cleans up so edge-update can run afterwards.
@@ -2203,7 +2269,7 @@ EOF
 	check "edge runs core's config and bundles" \
 		e2_at "$local_core_base" wait-applied "$edge" 300
 	check "readiness: state.json reports ready_version $v" wait_edge_ready /data/picket/var/state.json "$v" 60
-	check "known allowed name is answered" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" allowed.e2.picket.example.org allowed
+	check "known allowed name is answered" probe_install_dns
 	check "known blocked name is blocked" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" blocked.e2.picket.example.org blocked
 	check "blocked name was never forwarded upstream" never_forwarded_blocked
 
