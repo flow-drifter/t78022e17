@@ -267,10 +267,9 @@ const NETWORK_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "networks", field: "IPv6 DNS", aliases: "network ipv6 policy" },
   { page: "networks", field: "Destination firewall", aliases: "network firewall monitor enforce" },
   { page: "networks", field: "Admit entries from DNS answers", aliases: "network firewall destination" },
-  { page: "networks", field: "Firewall scope", aliases: "network firewall granularity" },
+  { page: "networks", field: "Firewall scope", aliases: "network firewall granularity global all devices gateway" },
   { page: "networks", field: "When set is full", aliases: "network firewall full" },
   { page: "networks", field: "Confirm before answering (Enforce)", aliases: "network firewall confirm" },
-  { page: "networks", field: "Grace after DNS expiry (seconds)", aliases: "network firewall grace global" },
 ];
 
 const EDGE_SETTINGS: readonly ResourceSettingSpec[] = [
@@ -417,13 +416,18 @@ function addProfileSettingHits(map: Map<string, LiveSettingHit>, profiles: reado
   }
 }
 
-function networkSettingVisible(field: string, policy: PolicyRow["policy"] | undefined): boolean {
-  if (field === "IPv6 DNS" || field === "Destination firewall") return Boolean(policy);
-  const firewallOn = policy != null && policy.destination !== "off";
-  if (field === "Admit entries from DNS answers" || field === "Firewall scope" || field === "When set is full") {
-    return firewallOn;
+function networkSettingVisible(field: string, policyRow: PolicyRow | undefined): boolean {
+  const policy = policyRow?.policy;
+  if (field === "IPv6 DNS" || field === "Destination firewall") {
+    return Boolean(policyRow && policyRow.editable && !policyRow.off_only);
   }
-  if (field === "Confirm before answering (Enforce)") return firewallOn && policy.add_entries !== false;
+  const firewallOn = Boolean(policyRow && policyRow.editable && !policyRow.off_only && policy && policy.destination !== "off");
+  if (field === "Admit entries from DNS answers") return firewallOn;
+  const entriesOn = firewallOn && policy?.add_entries !== false;
+  if (field === "Firewall scope") return entriesOn;
+  const enforcingEntries = entriesOn && policy?.destination === "enforce";
+  if (field === "Confirm before answering (Enforce)") return enforcingEntries;
+  if (field === "When set is full") return enforcingEntries && !policy.confirm_before_answer;
   return true;
 }
 
@@ -433,12 +437,15 @@ function addNetworkSettingHits(
   networkPolicies: readonly PolicyRow[],
   edgeNames: ReadonlyMap<string, string>,
 ): void {
-  const policyByNet = new Map(networkPolicies.map((p) => [encodeNetworkKey(p.edge, p.network), p.policy]));
+  const policyByNet = new Map(networkPolicies.map((p) => [encodeNetworkKey(p.edge, p.network), p]));
   for (const network of networks) {
     if (!network.id) continue;
     const key = encodeNetworkKey(network.edge, network.id);
-    const policy = policyByNet.get(key);
-    const specs = NETWORK_SETTINGS.filter((spec) => networkSettingVisible(spec.field, policy));
+    const policyRow = policyByNet.get(key);
+    const assignable = network.enabled && network.purpose !== "wan";
+    const specs = NETWORK_SETTINGS.filter((spec) =>
+      spec.field === "Default profile" ? assignable : networkSettingVisible(spec.field, policyRow),
+    );
     addResourceSpecs(map, specs, {
       id: key,
       name: escapeControl(network.name || network.id),

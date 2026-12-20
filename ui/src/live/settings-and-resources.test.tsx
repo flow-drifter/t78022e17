@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import openapi from "@/api/openapi.json";
+import { qk } from "@/api/queries/keys";
 import { rootCertificate } from "@/lib/pem";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
@@ -88,6 +89,7 @@ function baseSettingsView(overrides: Record<string, unknown> = {}) {
       lanca: { zones: ["home.arpa"] },
       retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
       feeds: { max_download_mib: 256, max_per_provider: 50 },
+      firewall: { grace_s: 120 },
       dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
       crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
       resolver: "system",
@@ -110,6 +112,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(SETTING_DEFAULTS["retention.long_term"]).toBe(props.retention.default.long_term);
     expect(SETTING_DEFAULTS["feeds.max_download_mib"]).toBe(String(props.feeds.default.max_download_mib));
     expect(SETTING_DEFAULTS["feeds.max_per_provider"]).toBe(String(props.feeds.default.max_per_provider));
+    expect(SETTING_DEFAULTS["firewall.grace_s"]).toBe(String(props.firewall.default.grace_s));
     expect(SETTING_DEFAULTS["dnssec.audit.enabled"]).toBe(props.dnssec.default.audit.enabled);
     expect(SETTING_DEFAULTS["dnssec.group"]).toBe(props.dnssec.default.group);
     expect(SETTING_DEFAULTS["dnssec.max_per_minute"]).toBe(String(props.dnssec.default.max_per_minute));
@@ -945,5 +948,255 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
       password_secret: "${secret:proxy-pass}",
     });
     vi.restoreAllMocks();
+  });
+
+  it("exposes global firewall grace on Settings with empty inventory, handles read failures with Retry, and finds it via Finder", async () => {
+    let failSettings = true;
+
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        refuses: true,
+        body: () =>
+          failSettings
+            ? reply(503, { error: { code: "unavailable", message: "Core settings store unavailable" } })
+            : baseSettingsView({ stored: [] }),
+      },
+    ]);
+
+    renderLive("/settings");
+    expect(await screen.findByText("Could not load settings")).toBeInTheDocument();
+    expect(screen.getByText(/Core settings store unavailable/i)).toBeInTheDocument();
+    // Read failure must never fabricate the 120s default.
+    expect(screen.queryByLabelText("Grace after DNS expiry (seconds)")).not.toBeInTheDocument();
+
+    failSettings = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByRole("heading", { name: "Destination firewall" })).toBeInTheDocument();
+    const graceInput = screen.getByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
+    expect(graceInput.value).toBe("120");
+    const fieldGroup = screen.getByRole("group", { name: "Grace after DNS expiry (seconds) · Picket default" });
+    expect(within(fieldGroup).getByText("Picket default")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reset Grace after DNS expiry (seconds) to default" })).not.toBeInTheDocument();
+
+    // Finder discovers Settings -> Destination firewall -> Grace after DNS expiry even with zero networks.
+    fireEvent.click(screen.getByRole("button", { name: /Search/i }));
+    const searchInput = await screen.findByLabelText("Search everywhere");
+    fireEvent.change(searchInput, { target: { value: "Grace after DNS expiry" } });
+    fireEvent.click(await screen.findByRole("link", { name: /Grace after DNS expiry/i }));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Grace after DNS expiry (seconds)")).toHaveFocus();
+    });
+  });
+
+  it("validates firewall grace strictly, saves explicit 0 across reload, supports Cancel, and preserves Overrides only reset flow", async () => {
+    let version = "v1";
+    let graceS = 120;
+    let stored: string[] = [];
+
+    const api = mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => {
+          const v = baseSettingsView({ version, stored });
+          v.settings.firewall.grace_s = graceS;
+          return v;
+        },
+      },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          const b = c.body as { firewall?: { grace_s?: number | null } };
+          if (b.firewall && Object.hasOwn(b.firewall, "grace_s")) {
+            if (b.firewall.grace_s === null) {
+              graceS = 120;
+              stored = stored.filter((k) => k !== "firewall.grace_s");
+            } else if (typeof b.firewall.grace_s === "number") {
+              graceS = b.firewall.grace_s;
+              if (!stored.includes("firewall.grace_s")) stored = [...stored, "firewall.grace_s"];
+            }
+          }
+          version = `v${Number(version.slice(1)) + 1}`;
+          const v = baseSettingsView({ version, stored });
+          v.settings.firewall.grace_s = graceS;
+          return v;
+        },
+      },
+    ]);
+
+    const firstRender = renderLive("/settings");
+    const graceInput = await screen.findByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
+    const form = graceInput.closest("form")!;
+    expect(graceInput.value).toBe("120");
+    expect(screen.getByRole("button", { name: "Overrides only (0)" })).toBeInTheDocument();
+
+    // Blank, negative, out-of-range, and decimal inputs are rejected and never coerced to 0 or sent to Core.
+    for (const invalid of ["", "-1", "86401", "12.5"]) {
+      fireEvent.change(graceInput, { target: { value: invalid } });
+      expect(graceInput.checkValidity()).toBe(false);
+      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+      expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/settings")).toHaveLength(0);
+      fireEvent.submit(form);
+      const section = graceInput.closest("section")!;
+      expect(await within(section).findByRole("alert")).toHaveTextContent(/0 and 86,400 seconds/i);
+      expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/settings")).toHaveLength(0);
+    }
+
+    // Cancel discards unsaved edits without issuing PUT /settings.
+    fireEvent.change(graceInput, { target: { value: "450" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(graceInput.value).toBe("120");
+    expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/settings")).toHaveLength(0);
+
+    // Explicit 0 is accepted and sent as numeric 0.
+    fireEvent.change(graceInput, { target: { value: "0" } });
+    expect(graceInput.checkValidity()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Changes saved")).toBeInTheDocument();
+    const saveZeroCall = api.calls.find((c) => c.method === "PUT" && c.path === "/settings");
+    expect(saveZeroCall?.query.get("base_version")).toBe("v1");
+    expect(saveZeroCall?.body).toEqual({ firewall: { grace_s: 0 } });
+    expect(graceS).toBe(0);
+    firstRender.unmount();
+
+    // Reloading /settings preserves explicit 0 (does not revert to 120) and marks it Overridden once.
+    renderLive("/settings");
+    const reloadedInput = await screen.findByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
+    expect(reloadedInput.value).toBe("0");
+    const overriddenGroup = screen.getByRole("group", { name: "Grace after DNS expiry (seconds) · Overridden" });
+    expect(within(overriddenGroup).getByText("Overridden")).toBeInTheDocument();
+    const overridesBtn = screen.getByRole("button", { name: "Overrides only (1)" });
+
+    // Enable Overrides only: firewall grace stays visible while non-overridden fields hide.
+    fireEvent.click(overridesBtn);
+    expect(screen.getByRole("button", { name: "Showing overrides (1)" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByLabelText("Grace after DNS expiry (seconds)")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Short-term storage")).not.toBeInTheDocument();
+
+    // Clicking Reset keeps the pending reset visible under Overrides only.
+    fireEvent.click(screen.getByRole("button", { name: "Reset Grace after DNS expiry (seconds) to default" }));
+    const pendingResetInput = screen.getByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
+    expect(pendingResetInput.value).toBe("");
+    expect(pendingResetInput.placeholder).toBe("Picket default");
+    expect(pendingResetInput).toHaveAttribute("data-edited", "true");
+    expect(screen.queryByText("All settings are using Core defaults")).not.toBeInTheDocument();
+
+    // Saving the reset sends { firewall: { grace_s: null } } and restores inheritance.
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("All settings are using Core defaults")).toBeInTheDocument();
+    const putCalls = api.calls.filter((c) => c.method === "PUT" && c.path === "/settings");
+    expect(putCalls).toHaveLength(2);
+    expect(putCalls[1]?.query.get("base_version")).toBe("v2");
+    expect(putCalls[1]?.body).toEqual({ firewall: { grace_s: null } });
+    expect(stored).toEqual([]);
+    expect(graceS).toBe(120);
+
+    // Show all settings confirms restored default state and accepts the upper bound 86400.
+    fireEvent.click(screen.getByRole("button", { name: "Show all settings" }));
+    const restoredInput = screen.getByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
+    expect(restoredInput.value).toBe("120");
+    expect(screen.getByRole("group", { name: "Grace after DNS expiry (seconds) · Picket default" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reset Grace after DNS expiry (seconds) to default" })).not.toBeInTheDocument();
+
+    fireEvent.change(restoredInput, { target: { value: "86400" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(graceS).toBe(86400));
+    expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/settings")[2]?.body).toEqual({
+      firewall: { grace_s: 86400 },
+    });
+  });
+
+  it("protects firewall grace edits across concurrent background refresh and 409 settings_changed conflicts", async () => {
+    let version = "v1";
+    let graceS = 120;
+    let stored: string[] = [];
+
+    const api = mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => {
+          const v = baseSettingsView({ version, stored });
+          v.settings.firewall.grace_s = graceS;
+          return v;
+        },
+      },
+      {
+        method: "PUT",
+        path: "/settings",
+        refuses: true,
+        body: (c: Call) => {
+          const base = c.query.get("base_version");
+          if (base !== null && base !== version) {
+            return reply(409, { error: { code: "settings_changed", message: "settings changed elsewhere" } });
+          }
+          const b = c.body as { firewall?: { grace_s?: number | null } };
+          if (typeof b.firewall?.grace_s === "number") {
+            graceS = b.firewall.grace_s;
+            if (!stored.includes("firewall.grace_s")) stored = [...stored, "firewall.grace_s"];
+          }
+          version = `v${Number(version.slice(1)) + 1}`;
+          const v = baseSettingsView({ version, stored });
+          v.settings.firewall.grace_s = graceS;
+          return v;
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/settings");
+    const graceInput = await screen.findByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
+    expect(graceInput.value).toBe("120");
+
+    // Start editing on v1.
+    fireEvent.change(graceInput, { target: { value: "240" } });
+
+    // Concurrent edit by another admin advances Core to v2 and triggers a background refresh.
+    version = "v2";
+    graceS = 360;
+    stored = ["firewall.grace_s"];
+    await qc.refetchQueries({ queryKey: qk.settings });
+
+    // Local draft stays intact instead of being wiped by the refresh.
+    expect(graceInput.value).toBe("240");
+
+    // Applying still sends editBaseVersion (v1), receives 409, and shows conflict recovery without overwriting v2.
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    const conflictTitle = await screen.findByText("Settings changed elsewhere");
+    const alertBox = conflictTitle.closest("[role=alert]") as HTMLElement;
+    const firstPut = api.calls.find((c) => c.method === "PUT" && c.path === "/settings");
+    expect(firstPut?.query.get("base_version")).toBe("v1");
+    expect(graceS).toBe(360);
+
+    // Reloading adopts Core's newer value (360) and clears the conflict.
+    fireEvent.click(within(alertBox).getByRole("button", { name: "Reload settings" }));
+    expect(screen.queryByText("Settings changed elsewhere")).not.toBeInTheDocument();
+    expect(graceInput.value).toBe("360");
+
+    // A second conflict can be resolved explicitly with "Save mine over it".
+    fireEvent.change(graceInput, { target: { value: "180" } });
+    version = "v3";
+    graceS = 500;
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    const secondConflict = (await screen.findByText("Settings changed elsewhere")).closest("[role=alert]") as HTMLElement;
+    fireEvent.click(within(secondConflict).getByRole("button", { name: "Save mine over it" }));
+    expect(await screen.findByText("Changes saved")).toBeInTheDocument();
+    expect(graceS).toBe(180);
+
+    const putCalls = api.calls.filter((c) => c.method === "PUT" && c.path === "/settings");
+    expect(putCalls).toHaveLength(3);
+    expect(putCalls[1]?.query.get("base_version")).toBe("v2");
+    expect(putCalls[2]?.query.get("base_version")).toBeNull();
+    expect(putCalls[2]?.body).toEqual({ firewall: { grace_s: 180 } });
   });
 });

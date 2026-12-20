@@ -858,11 +858,14 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     unmount();
 
     // Conditional network settings appear only for networks whose policy enables them.
-    const hits = buildFinderResults("Confirm before answering", {
+    const networkFixtures: Parameters<typeof buildFinderResults>[1] = {
       edges: [{ id: "e1", name: "Home gateway" }],
       networks: [
         { edge: "e1", generation: "g1", id: "lan-off", name: "LAN Off", enabled: true, bindings: [] },
+        { edge: "e1", generation: "g1", id: "lan-no-entries", name: "LAN No Entries", enabled: true, bindings: [] },
+        { edge: "e1", generation: "g1", id: "lan-monitor", name: "LAN Monitor", enabled: true, bindings: [] },
         { edge: "e1", generation: "g1", id: "lan-enforce", name: "LAN Enforce", enabled: true, bindings: [] },
+        { edge: "e1", generation: "g1", id: "lan-confirm", name: "LAN Confirm", enabled: true, bindings: [] },
       ],
       networkPolicies: [
         {
@@ -886,6 +889,44 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
         },
         {
           edge: "e1",
+          network: "lan-no-entries",
+          name: "LAN No Entries",
+          generation: "g1",
+          policy: {
+            network: "lan-no-entries",
+            ipv6: "reject",
+            destination: "enforce",
+            add_entries: false,
+            granularity: "per_device",
+            on_full: "reply_anyway",
+            confirm_before_answer: false,
+          },
+          redirect: true,
+          nat: [],
+          editable: true,
+          off_only: false,
+        },
+        {
+          edge: "e1",
+          network: "lan-monitor",
+          name: "LAN Monitor",
+          generation: "g1",
+          policy: {
+            network: "lan-monitor",
+            ipv6: "reject",
+            destination: "monitor",
+            add_entries: true,
+            granularity: "global",
+            on_full: "reply_anyway",
+            confirm_before_answer: false,
+          },
+          redirect: true,
+          nat: [],
+          editable: true,
+          off_only: false,
+        },
+        {
+          edge: "e1",
           network: "lan-enforce",
           name: "LAN Enforce",
           generation: "g1",
@@ -896,6 +937,25 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
             add_entries: true,
             granularity: "per_device",
             on_full: "reply_anyway",
+            confirm_before_answer: false,
+          },
+          redirect: true,
+          nat: [],
+          editable: true,
+          off_only: false,
+        },
+        {
+          edge: "e1",
+          network: "lan-confirm",
+          name: "LAN Confirm",
+          generation: "g1",
+          policy: {
+            network: "lan-confirm",
+            ipv6: "reject",
+            destination: "enforce",
+            add_entries: true,
+            granularity: "global",
+            on_full: "reply_anyway",
             confirm_before_answer: true,
           },
           redirect: true,
@@ -904,9 +964,19 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
           off_only: false,
         },
       ],
-    });
-    const confirmHit = hits.find((h) => h.name === "Confirm before answering (Enforce)");
-    expect(confirmHit?.setting?.targets?.map((t) => t.name)).toEqual(["LAN Enforce"]);
+    };
+    const confirmHit = buildFinderResults("Confirm before answering", networkFixtures).find(
+      (h) => h.name === "Confirm before answering (Enforce)",
+    );
+    expect(confirmHit?.setting?.targets?.map((t) => t.name)).toEqual(["LAN Enforce", "LAN Confirm"]);
+    const scopeHit = buildFinderResults("Firewall scope", networkFixtures).find(
+      (h) => h.name === "Firewall scope",
+    );
+    expect(scopeHit?.setting?.targets?.map((t) => t.name)).toEqual(["LAN Monitor", "LAN Enforce", "LAN Confirm"]);
+    const fullHit = buildFinderResults("When set is full", networkFixtures).find(
+      (h) => h.name === "When set is full",
+    );
+    expect(fullHit?.setting?.targets?.map((t) => t.name)).toEqual(["LAN Enforce"]);
   });
 
   it("keeps every indexed live setting label aligned with its owning component source", () => {
