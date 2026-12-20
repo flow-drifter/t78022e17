@@ -5568,3 +5568,70 @@ test("inactive assignments block profile deletion until removed after controller
   assert.ok((await deleted).ok());
   assert.equal((await api("GET", "/profiles")).items.some((profile) => profile.id === "extra"), false);
 });
+
+test("provider archive membership survives a replaced held update during alert review", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-files-", { env: { PICKET_CLOCK_SYNCED: "1" } });
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(10_000);
+  await page.goto(core.adminUrl);
+  await completeFirstRunLogin(page, core, "files-test-only");
+  const api = (method, route, body) => apiJson(page, method, core.adminUrl + "/api/ui/v1" + route, body);
+  const { caCertPem, keyPem, certPem } = await generateLoopbackTlsCert(core.dataDir, "archive");
+  await api("POST", "/trust-stores", { id: "archive-ca", name: "Archive CA", pem: caCertPem, mozilla_roots: false });
+  const makeArchive = async (prefix) => {
+    const names = Array.from({ length: 50 }, (_, i) => prefix + i + ".example");
+    await writeFile(path.join(core.dataDir, "test.txt"), names.join("\n") + "\n");
+    return execFileSync("tar", ["-cf", "-", "-C", core.dataDir, "test.txt"]);
+  };
+  let archive = await makeArchive("initial");
+  const server = https.createServer({ key: keyPem, cert: certPem }, (_req, res) => {
+    res.writeHead(200, { "Content-Type": "application/x-tar", "Content-Length": archive.length });
+    res.end(archive);
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  await api("POST", "/feed-providers", {
+    id: "archive", name: "Local archive", module: "http", trust_store: "archive-ca",
+    config: { url: "https://127.0.0.1:" + server.address().port + "/test.tar", archive: "tar" },
+    files: [{ match: "*.txt", feed: { format: "plain", update_gates: { max_change_ratio: 0.1, min_change_allowance: 5, reject_drop_ratio: null } } }],
+  });
+  const listing = () => api("GET", "/feed-providers/archive/listing");
+  const feed = await waitUntil("provider membership", async () => (await listing()).items.find((f) => f.file === "test.txt")?.feed);
+  const status = () => api("GET", "/feeds/" + feed + "/status");
+  const original = await waitUntil("initial feed", async () => {
+    const current = await status();
+    return !current.busy && current.latest_run?.status === "accepted" ? current.last_change : null;
+  });
+  await page.goto(core.adminUrl + "/providers/archive/files");
+  await page.getByRole("checkbox", { name: "Select test.txt" }).waitFor();
+  async function replace(prefix, previous) {
+    archive = await makeArchive(prefix);
+    // A source edit checks the new URL immediately, without waiting for the previous URL's minimum interval.
+    const provider = await api("GET", "/feed-providers/archive");
+    provider.config.url = "https://127.0.0.1:" + server.address().port + "/" + prefix + ".tar";
+    await api("PUT", "/feed-providers/archive", provider);
+    return waitUntil("changed held content", async () => {
+      const pending = (await status()).pending_update;
+      return pending?.status === "held" && pending.blob && pending.blob !== previous ? pending : null;
+    });
+  }
+  const first = await replace("changed");
+  const alert = await waitUntil("held alert", async () =>
+    (await api("GET", "/alerts?kind=feed_held&state=open")).items.find((a) => a.feed === feed));
+  await page.goto(core.adminUrl + "/alerts/" + alert.id);
+  await page.getByRole("button", { name: "Accept update", exact: true }).click();
+  const newer = await replace("replacement", first.blob);
+  const stale = await page.request.post(core.adminUrl + "/api/ui/v1/feeds/" + feed + "/runs/" + first.run + "/accept", {
+    headers: { "X-Picket-UI": "1" }, data: { blob: first.blob },
+  });
+  assert.equal(stale.status(), 409);
+  assert.equal((await status()).pending_update.blob, newer.blob);
+  assert.equal((await status()).last_change, original);
+  assert.equal((await listing()).items.find((f) => f.file === "test.txt")?.feed, feed);
+});
