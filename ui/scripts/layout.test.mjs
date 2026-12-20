@@ -422,6 +422,7 @@ function buildDefaultLiveFixtures(populated) {
     feeds: ["hagezi-pro"],
     lists_files: true,
     listing_incomplete: false,
+    pending_review: 0,
     skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
     trigger: "dynamic",
   };
@@ -975,7 +976,20 @@ async function installLiveCoreStub(
       return json(200, { items: [], prefixes: [], next_cursor: null, listing: null });
     }
     if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/skipped") && req.method() === "GET") {
-      return json(200, { items: [], next_cursor: null, counts: { provider_cap: 0, install_limit: 0, pending: 0 } });
+      return json(200, { items: [], next_cursor: null, counts: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 } });
+    }
+    if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/discoveries") && req.method() === "GET") {
+      return json(200, {
+        pending: [],
+        skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
+        reviewed: 0,
+      });
+    }
+    if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/resolved") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/feed-providers/".length, -"/resolved".length));
+      const provider = data.feedProviders.find((p) => p.id === id);
+      if (!provider) return json(404, { error: { code: "not_found", message: "provider not found" } });
+      return json(200, { stored: provider, effective: provider, inherited: {}, revision: `rev-provider-${id}` });
     }
     if (apiPath === "/sqs-queues" || apiPath === "/secrets") {
       return json(200, { items: [], next_cursor: null });

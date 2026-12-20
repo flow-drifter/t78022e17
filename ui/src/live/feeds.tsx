@@ -38,7 +38,7 @@ import type {
 import { ruleReach } from "@/features/bundles/rule";
 import { bundlesOf, feedState, FEED_STATE, sum } from "@/features/feeds/state";
 import { FEED_FORMATS } from "@/lib/feed-formats";
-import { slugFromName } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import {
   DEFAULT_DOWNLOAD_MIB,
   EMPTY_SOURCE,
@@ -101,16 +101,16 @@ function stateToneForFeed(state: ReturnType<typeof feedState>): string {
 function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const saveFeed = useSaveEntity("feeds");
+  const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [format, setFormat] = useState<FeedFormat>("adblock");
   const [category, setCategory] = useState<Category>("mixed");
   const [domainsAs, setDomainsAs] = useState<"exact" | "subdomains">("exact");
   const [strictHostnames, setStrictHostnames] = useState(false);
 
-  const id = slugFromName(name);
-
   async function handleCreate() {
-    if (!name.trim() || !id) throw new Error("Enter a feed name.");
+    const trimmedName = name.trim();
+    if (!trimmedName) throw new Error("Enter a feed name.");
     const formatOptions = {
       ...(format === "plain" ? { domains_as: domainsAs } : {}),
       ...(strictHostnames ? { strict_hostnames: true } : {}),
@@ -118,16 +118,16 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
     try {
       await saveFeed.mutateAsync({
         body: {
-          id,
-          name: name.trim(),
+          id: generatedId,
+          name: trimmedName,
           format,
           category,
           enabled: true,
           ...(Object.keys(formatOptions).length > 0 ? { format_options: formatOptions } : {}),
         },
       });
-      notify(`Created manual feed ${name.trim()}`);
-      go("feeds", id);
+      notify(`Created manual feed ${trimmedName}`);
+      go("feeds", generatedId);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
@@ -139,8 +139,9 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
       icon={<Plus size={15} />}
       title="New manual feed"
       submit="Create feed"
-      submitDisabled={!name.trim() || !id}
+      submitDisabled={!name.trim()}
       onOpen={() => {
+        setGeneratedId(generateEntityId());
         setName("");
         setFormat("adblock");
         setCategory("mixed");
@@ -195,6 +196,7 @@ function buildImportQuery(
   kind: ReturnType<typeof inspectImport>["kind"],
   declared: ReturnType<typeof inspectImport>["declared"] | undefined,
   opts: {
+    generatedId: string;
     name: string;
     format: FeedFormat;
     category: Category;
@@ -209,11 +211,12 @@ function buildImportQuery(
     };
   }
   const trimmedName = opts.name.trim();
-  const slug = trimmedName ? slugFromName(trimmedName) : "";
-  const isExportOrMisp = kind === "json-export" || kind === "misp-export" || kind === "misp-list" || kind === "file-export";
+  const isExport = kind === "json-export" || kind === "misp-export" || kind === "file-export";
+  const isExportOrMisp = isExport || kind === "misp-list";
+  const hasExplicitId = isExport || Boolean(declared?.id?.trim());
   return {
     ...(trimmedName ? { name: trimmedName } : {}),
-    ...(slug ? { id: slug } : {}),
+    ...(!hasExplicitId ? { id: opts.generatedId } : {}),
     ...(!isExportOrMisp && !declared?.format ? { format: opts.format } : {}),
     ...(!declared?.category ? { category: opts.category } : {}),
   };
@@ -240,6 +243,7 @@ function ImportFeedPanel({
   const [opened, setOpened] = useState(false);
   const fileQuery = useFeedFile(feed?.id, opened && Boolean(feed && !feed.provider));
 
+  const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [format, setFormat] = useState<FeedFormat>(feed?.format ?? "adblock");
   const [category, setCategory] = useState<Category>(feed?.category ?? "mixed");
@@ -321,6 +325,7 @@ function ImportFeedPanel({
 
       const { body, kind } = await importBody(source);
       const query = buildImportQuery(feed, kind, source.info?.declared, {
+        generatedId,
         name,
         format,
         category,
@@ -351,6 +356,7 @@ function ImportFeedPanel({
         setOpened(nextOpen);
         invalidateSource();
         if (nextOpen) {
+          setGeneratedId(generateEntityId());
           setName("");
           setFormat(feed?.format ?? "adblock");
           setCategory(feed?.category ?? "mixed");

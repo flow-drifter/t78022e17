@@ -76,6 +76,7 @@ export const qk = {
   lookupProviderLogs: (id: string) => ["lookup-providers", id, "logs"] as const,
   profileLookupScopes: (id: string) => ["profiles", id, "lookup-scopes"] as const,
   presets: ["feed-presets"] as const,
+  providerResolved: (id: string) => ["config", "feed-providers", "resolved", id] as const,
   providerStatus: ["feed-providers", "status"] as const,
   provider: (id: string, part: string) => ["feed-providers", id, part] as const,
   review: ["feed-providers", "review"] as const,

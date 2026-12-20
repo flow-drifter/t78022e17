@@ -1138,6 +1138,16 @@ impl<'a> FilesView<'a> {
             .is_some_and(|m| selects(self.p, m.as_ref(), file).is_some());
         (selected, self.by_file.get(file).map(ToString::to_string))
     }
+
+    /// Every `exclude` pattern on the provider that matches `file`, using Core's glob rules.
+    pub fn excluded_by(&self, file: &str) -> Vec<String> {
+        self.p
+            .exclude
+            .iter()
+            .filter(|x| glob::matches(x, file))
+            .cloned()
+            .collect()
+    }
 }
 
 #[cfg(test)]

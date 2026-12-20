@@ -215,6 +215,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
               feeds: [],
               lists_files: true,
               listing_incomplete: false,
+              pending_review: 0,
               skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
               trigger: "dynamic",
             },
@@ -236,6 +237,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
         },
@@ -248,6 +250,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
             {
               file: "lists/ambig.txt",
               selected: false,
+              excluded: false,
+              excluded_by: [],
               feed: null,
               no_feed: null,
               confirmed_format: null,
@@ -1167,6 +1171,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
         },
@@ -1181,6 +1186,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
                   {
                     file: "lists/page2.txt",
                     selected: false,
+                    excluded: false,
+                    excluded_by: [],
                     feed: null,
                     no_feed: null,
                     confirmed_format: null,
@@ -1198,6 +1205,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
                   {
                     file: "lists/page1.txt",
                     selected: false,
+                    excluded: false,
+                    excluded_by: [],
                     feed: null,
                     no_feed: null,
                     confirmed_format: null,
@@ -1288,8 +1297,10 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
     await waitFor(() => {
       const post = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers");
+      const body = post?.body as { id?: string } | undefined;
+      expect(body?.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
       expect(post?.body).toMatchObject({
-        id: "my-gh",
+        name: "My GH",
         module: "github",
         config: { owner: "picket-org", repo: "feeds", branch: "release", token: "${secret:gh-pat}" },
       });
@@ -1341,6 +1352,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
         },
@@ -1353,6 +1365,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
             {
               file: "rules/compromised-ips.txt",
               selected: false,
+              excluded: false,
+              excluded_by: [],
               feed: null,
               no_feed: null,
               confirmed_format: null,
@@ -1392,8 +1406,10 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
     await waitFor(() => {
       const post = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers");
+      const body = post?.body as { id?: string } | undefined;
+      expect(body?.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
       expect(post?.body).toMatchObject({
-        id: "et-mirror",
+        name: "ET Mirror",
         module: "emerging_threats",
         config: { suricata_version: "8.0.7", base_url: "https://mirror.example/et" },
       });
@@ -1423,6 +1439,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       feeds: [],
       lists_files: module !== "http",
       listing_incomplete: false,
+      pending_review: 0,
       skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
       trigger: "dynamic",
     });
@@ -1432,6 +1449,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     ) => ({
       file,
       selected: false,
+      excluded: false,
+      excluded_by: [],
       feed: null,
       no_feed: null,
       confirmed_format: null,
@@ -1669,6 +1688,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       lists_files: listsFiles,
       listing,
       listing_incomplete: false,
+      pending_review: 0,
       skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
       trigger: "dynamic",
     });
@@ -1676,6 +1696,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     const row = (file: string, overrides: Record<string, unknown> = {}) => ({
       file,
       selected: false,
+      excluded: false,
+      excluded_by: [],
       feed: null,
       no_feed: null,
       confirmed_format: null,

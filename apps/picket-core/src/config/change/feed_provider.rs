@@ -33,6 +33,10 @@ impl Handler for FeedProvider {
     type Def = FeedProviderDef;
     const PRESETS: bool = true;
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.feed_providers.get(id).map(feed_live::provider_revision)
+    }
+
     fn decode(m: &Model, body: Value, _cx: &mut Decode) -> CoreResult<FeedProviderDef> {
         object(Self::KIND, &body)?;
         let (managed, stored) = feed_live::split_provider(&body);

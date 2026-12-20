@@ -40,7 +40,7 @@ export function useProfileResolved(id: string | undefined) {
 // its turn, applies its change and writes it back; a form save first checks that the entity is
 // still the one the form was edited from (`StaleEntity` otherwise). So no write starts from a
 // value read before an earlier write of this page landed. Kinds that carry a server revision
-// (profiles, edges and bundles) also pass `base_revision` on save.
+// (profiles, edges, feeds, feed providers and bundles) also pass `base_revision` on save.
 const writeQueues = new Map<string, Promise<unknown>>();
 
 /** Runs `fn` after every earlier write queued under `key`. */
@@ -126,12 +126,24 @@ export async function composedWrite<T, R>(compose: () => Promise<Composed<T>>, p
 /**
  * The kinds whose read-modify-write starts from a dedicated read: live-default kinds read their
  * stored intent (decision record 0220) so a change to one field never turns an inherited value
- * into an override, and kinds with a server revision (profiles, bundles) carry that `revision` so
- * the write is conditional (`base_revision`).
+ * into an override, and kinds with a server revision (profiles, feeds, feed providers, bundles)
+ * carry that `revision` so the write is conditional (`base_revision`).
  */
 const INTENT_READ: Partial<Record<EntityKind, (id: string) => Promise<{ stored: unknown; revision?: string | null }>>> = {
-  feeds: (id) => unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
-  "feed-providers": (id) => unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
+  feeds: (id) =>
+    unwrap(client.GET("/api/ui/v1/feeds/{id}/resolved", { params: { path: { id } } })).then((v) => {
+      if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) {
+        throw new Error("Core could not read what this feed sets here, so it was not changed.");
+      }
+      return { stored: v.stored, revision: v.revision };
+    }),
+  "feed-providers": (id) =>
+    unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id } } })).then((v) => {
+      if (v.stored === null || typeof v.stored !== "object" || Array.isArray(v.stored)) {
+        throw new Error("Core could not read what this feed provider sets here, so it was not changed.");
+      }
+      return { stored: v.stored, revision: v.revision };
+    }),
   "lookup-providers": (id) => unwrap(client.GET("/api/ui/v1/lookup-providers/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
   upstreams: (id) => unwrap(client.GET("/api/ui/v1/upstreams/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
   "upstream-groups": (id) => unwrap(client.GET("/api/ui/v1/upstream-groups/{id}/resolved", { params: { path: { id } } })).then((v) => ({ stored: v.stored })),
@@ -220,7 +232,7 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
   void qc.invalidateQueries({ queryKey: qk.changes });
   void qc.invalidateQueries({ queryKey: ["references"] });
   // Statuses derive from definitions.
-  if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies" || kind === "sqs-queues") {
+  if (!kind || kind === "feeds" || kind === "bundles" || kind === "feed-providers" || kind === "proxies" || kind === "sqs-queues") {
     void qc.invalidateQueries({ queryKey: ["feeds"] });
     void qc.invalidateQueries({ queryKey: ["sqs-queues"] });
     invalidateProviders(qc);

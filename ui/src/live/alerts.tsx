@@ -1320,6 +1320,17 @@ function AlertRelatedItems({
           icon={<FolderGit2 size={16} />}
         />
       )}
+      {alert.kind === "feed_added" && alert.feed_provider && (
+        <LinkRow
+          go={go}
+          page="providers"
+          id={alert.feed_provider}
+          tab="Files"
+          label="Review discovered feeds"
+          meta="Provider Files"
+          icon={<FolderGit2 size={16} />}
+        />
+      )}
       {alert.kind === "safety_check_incomplete" && (
         <LinkRow
           go={go}

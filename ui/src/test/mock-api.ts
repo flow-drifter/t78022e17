@@ -236,9 +236,23 @@ export function mockApi(routes: Route[] = []) {
       const route = routes.find((r) => (r.method ?? "GET") === "GET" && (typeof r.path === "string" ? r.path === at : r.path.test(at)));
       let got: unknown = fx[at];
       if (route) got = typeof route.body === "function" ? await (route.body as (c: Call) => unknown)({ ...call, path: at }) : route.body;
+      if (got === undefined && feedViewOf[1] === "feeds") got = ((lookup("/feeds") as { items?: { id?: string }[] } | undefined)?.items ?? []).find((f) => f.id === decodeURIComponent(feedViewOf[2]!));
+      if (got === undefined && feedViewOf[1] === "feed-providers") got = ((lookup("/feed-providers") as { items?: { id?: string }[] } | undefined)?.items ?? []).find((p) => p.id === decodeURIComponent(feedViewOf[2]!));
       if (isReply(got)) return respond(got.status, got.body ?? {});
       if (route && (route.status ?? 200) >= 400) return respond(route.status ?? 200, got ?? {});
       if (got && typeof got === "object") return respond(200, feedViewOf[1] === "feeds" ? feedView(got as Record<string, unknown>) : providerView(got as Record<string, unknown>));
+    }
+    const discoveriesOf = req.method === "GET" ? /^\/feed-providers\/([^/]+)\/discoveries$/.exec(path) : null;
+    if (discoveriesOf) {
+      const pid = decodeURIComponent(discoveriesOf[1]!);
+      const exists = ((lookup("/feed-providers") as { items?: { id?: string }[] } | undefined)?.items ?? []).some((p) => p.id === pid);
+      if (exists) {
+        return respond(200, {
+          pending: [],
+          skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
+          reviewed: 0,
+        });
+      }
     }
     // Profiles and edges with live defaults (#71) by a core with this release's layers
     // (test/local-core.ts): a draft's view, and the view of one a test serves.

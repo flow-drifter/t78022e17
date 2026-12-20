@@ -1,8 +1,8 @@
 // Certificate PEM validation, LAN CA root decoding/fingerprinting, entity ID derivation, IP parsing, and OpenAPI schema lookups.
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { derFingerprint, MAX_PEM_BYTES, pemProblem, rootCertificate } from "./pem";
-import { idFromName, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
+import { generateEntityId, idFromName, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
 import { isIpAddress, isIpv4Address, isIpv6Address } from "./ip";
 import { componentSchema, fieldDescription, queryEnum } from "./openapi";
 
@@ -60,6 +60,28 @@ describe("entity IDs, DNS labels, IP addresses, and OpenAPI schema lookups", () 
 
     expect(isProfileId("kids")).toBe(true);
     expect(isProfileId("kids-all")).toBe(false);
+  });
+
+  it("generates unique lowercase UUID v4 slug IDs with and without crypto.randomUUID", () => {
+    const uuidV4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const first = generateEntityId();
+    const second = generateEntityId();
+    expect(first).toMatch(uuidV4);
+    expect(second).toMatch(uuidV4);
+    expect(first).not.toBe(second);
+    expect(isSlug(first)).toBe(true);
+    expect(isSlug(second)).toBe(true);
+
+    const orig = Object.getOwnPropertyDescriptor(crypto, "randomUUID");
+    try {
+      Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+      const fallback = generateEntityId();
+      expect(fallback).toMatch(uuidV4);
+      expect(isSlug(fallback)).toBe(true);
+    } finally {
+      if (orig) Object.defineProperty(crypto, "randomUUID", orig);
+      else vi.restoreAllMocks();
+    }
   });
 
   it("validates IPv4 and IPv6 addresses strictly", () => {

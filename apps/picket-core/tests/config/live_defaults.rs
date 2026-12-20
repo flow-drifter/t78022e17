@@ -817,6 +817,189 @@ async fn a_save_composed_from_a_read_is_refused_once_the_entity_changed() {
     assert_eq!(e["name"], "e1");
 }
 
+/// Conditional saves (`base_revision`) for feeds and feed providers: resolved views expose a
+/// 32-hex revision that changes when stored intent or definition changes (including pinning a
+/// default value), stale `base_revision` returns `409 intent_changed` without mutating state,
+/// malformed `base_revision` returns `400`, and current `base_revision` succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn feed_and_provider_conditional_saves_reject_stale_base_revision() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+
+    // 1. Feed conditional save.
+    ok(
+        &c,
+        Method::POST,
+        "/feeds",
+        json!({
+            "id": "manual-rev",
+            "name": "Manual Rev",
+            "format": "plain",
+            "category": "mixed",
+            "enabled": true
+        }),
+    )
+    .await;
+    let feed_read = ok(&c, Method::GET, "/feeds/manual-rev/resolved", Value::Null).await;
+    let feed_rev = feed_read["revision"].as_str().unwrap().to_string();
+    assert_eq!(feed_rev.len(), 32);
+
+    // Another writer pins `strict_hostnames: false` (equal to the default): revision must move.
+    ok(
+        &c,
+        Method::PUT,
+        "/feeds/manual-rev",
+        json!({
+            "id": "manual-rev",
+            "name": "Manual Rev",
+            "format": "plain",
+            "category": "mixed",
+            "enabled": true,
+            "format_options": {"strict_hostnames": false}
+        }),
+    )
+    .await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/feeds/manual-rev?base_revision={feed_rev}"),
+        json!({
+            "id": "manual-rev",
+            "name": "Stale Feed",
+            "format": "plain",
+            "category": "mixed",
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    let (_, feed_after) = get(&c, "/feeds/manual-rev").await;
+    assert_eq!(
+        feed_after["name"], "Manual Rev",
+        "stale write must change nothing"
+    );
+
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        "/feeds/manual-rev?base_revision=not-a-rev",
+        json!({
+            "id": "manual-rev",
+            "name": "Manual Rev",
+            "format": "plain",
+            "category": "mixed",
+            "enabled": true
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let feed_now = ok(&c, Method::GET, "/feeds/manual-rev/resolved", Value::Null).await;
+    let feed_rev2 = feed_now["revision"].as_str().unwrap().to_string();
+    assert_ne!(feed_rev2, feed_rev);
+    ok(
+        &c,
+        Method::PUT,
+        &format!("/feeds/manual-rev?base_revision={feed_rev2}"),
+        json!({
+            "id": "manual-rev",
+            "name": "Fresh Feed",
+            "format": "plain",
+            "category": "mixed",
+            "enabled": true,
+            "format_options": {"strict_hostnames": false}
+        }),
+    )
+    .await;
+    let (_, feed_final) = get(&c, "/feeds/manual-rev").await;
+    assert_eq!(feed_final["name"], "Fresh Feed");
+
+    // 2. Feed provider conditional save.
+    ok(
+        &c,
+        Method::POST,
+        "/feed-providers",
+        json!({
+            "id": "http-rev",
+            "name": "HTTP Rev",
+            "module": "http",
+            "enabled": true,
+            "config": {"url": "https://lists.example/a.txt"}
+        }),
+    )
+    .await;
+    let prov_read = ok(&c, Method::GET, "/feed-providers/http-rev/resolved", Value::Null).await;
+    let prov_rev = prov_read["revision"].as_str().unwrap().to_string();
+    assert_eq!(prov_rev.len(), 32);
+
+    // Another writer changes the URL.
+    ok(
+        &c,
+        Method::PUT,
+        "/feed-providers/http-rev",
+        json!({
+            "id": "http-rev",
+            "name": "HTTP Rev",
+            "module": "http",
+            "enabled": true,
+            "config": {"url": "https://lists.example/b.txt"}
+        }),
+    )
+    .await;
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/feed-providers/http-rev?base_revision={prov_rev}"),
+        json!({
+            "id": "http-rev",
+            "name": "Stale Provider",
+            "module": "http",
+            "enabled": true,
+            "config": {"url": "https://lists.example/c.txt"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed");
+    let (_, prov_after) = get(&c, "/feed-providers/http-rev").await;
+    assert_eq!(prov_after["config"]["url"], "https://lists.example/b.txt");
+    assert_eq!(prov_after["name"], "HTTP Rev");
+
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        "/feed-providers/http-rev?base_revision=bad",
+        json!({
+            "id": "http-rev",
+            "name": "HTTP Rev",
+            "module": "http",
+            "enabled": true,
+            "config": {"url": "https://lists.example/b.txt"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let prov_now = ok(&c, Method::GET, "/feed-providers/http-rev/resolved", Value::Null).await;
+    let prov_rev2 = prov_now["revision"].as_str().unwrap().to_string();
+    assert_ne!(prov_rev2, prov_rev);
+    ok(
+        &c,
+        Method::PUT,
+        &format!("/feed-providers/http-rev?base_revision={prov_rev2}"),
+        json!({
+            "id": "http-rev",
+            "name": "Fresh Provider",
+            "module": "http",
+            "enabled": true,
+            "config": {"url": "https://lists.example/b.txt"}
+        }),
+    )
+    .await;
+    let (_, prov_final) = get(&c, "/feed-providers/http-rev").await;
+    assert_eq!(prov_final["name"], "Fresh Provider");
+}
+
 /// #66: a group's route is an override no preset sets, with provenance: left out it inherits
 /// direct, a stored `null` is an explicit direct route, and a proxy id names one. A release that
 /// can't build the group's preset keeps the group with its last members and its route, never

@@ -383,6 +383,15 @@ fn destination(modules: &crate::modules::Catalogues, p: &FeedProviderDef) -> Str
         .unwrap_or(location)
 }
 
+/// The revision of a feed provider's stored intent and definition, as one read gives them:
+/// what a save conditional on that read compares (`SaveOpts::base_revision`, `View.revision`).
+pub fn provider_revision(p: &FeedProviderDef) -> [u8; 16] {
+    layers::revision(
+        &stored_of_provider(p),
+        &serde_json::to_value(p).unwrap_or_default(),
+    )
+}
+
 /// [`running_provider_definition`] for a load: kept as it is when it can't be resolved.
 pub fn refreshed_provider(modules: &crate::modules::Catalogues, p: FeedProviderDef) -> FeedProviderDef {
     match running_provider_definition(modules, &p) {
@@ -657,6 +666,12 @@ pub fn running_feed_definition(f: &FeedDef) -> Result<FeedDef, String> {
         return Err(format!("its settings would be invalid: {}", i.message));
     }
     Ok(def)
+}
+
+/// The revision of a feed's stored intent and definition, as one read gives them:
+/// what a save conditional on that read compares (`SaveOpts::base_revision`, `View.revision`).
+pub fn feed_revision(f: &FeedDef) -> [u8; 16] {
+    layers::revision(&stored_of_feed(f), &serde_json::to_value(f).unwrap_or_default())
 }
 
 /// [`running_feed_definition`] for a load: kept as it is when it can't be resolved.
