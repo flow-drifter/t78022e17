@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
+import { feedRunsOf, type UiEvent } from "@/api/events";
 import { client, unwrap } from "@/api/http";
 import type {
   BundleDef,
@@ -25,8 +26,10 @@ import {
 } from "@/features/check/preview";
 import { effectiveScope } from "@/features/profiles/model";
 import { isIpAddress } from "@/lib/ip";
-import { escapeControl } from "@/lib/text";
+import { displayValue, escapeControl } from "@/lib/text";
 import { Note, Section, State } from "../../console/primitives";
+import { fmt } from "../../console/routes";
+import { keyedEntries } from "./dns-message";
 
 export interface FormattedProfileDecision {
   label: string;
@@ -441,6 +444,124 @@ export function profileCheckSnapshot(
     bundles: projectScopedBundles(bundles, scope.bundleIds),
     feeds: projectScopedFeeds(revisions.feeds ?? [], scope.feedIds),
   });
+}
+
+export function profileCheckEventAffectsScope(
+  ev: UiEvent,
+  scope: ProfileCheckScope,
+  opts: { bundlesUnavailable?: boolean } = {},
+): boolean {
+  if (ev.type === "resync") return true;
+  if (ev.type === "bundle_version") {
+    const data = ev.data && typeof ev.data === "object" ? (ev.data as Record<string, unknown>) : null;
+    const bundleId = typeof data?.bundle === "string" ? data.bundle : "";
+    return data?.published === true && Boolean(bundleId) && scope.bundleIds.has(bundleId);
+  }
+  if (ev.type === "feed_run") {
+    const { runs, truncated } = feedRunsOf(ev.data);
+    const fallbackAllFeeds = Boolean(opts.bundlesUnavailable) && scope.feedIds.size === 0 && scope.bundleIds.size > 0;
+    return (
+      truncated ||
+      runs.some(
+        (run) =>
+          (run.status === "accepted" || run.status === "entries_expired") &&
+          (scope.feedIds.has(run.feed) || fallbackAllFeeds),
+      )
+    );
+  }
+  return false;
+}
+
+export function responseCheckSkipReason(
+  profile: ProfileDef,
+  decisionKind: ProfileCurrentCheckResult["preview"]["decision"]["kind"],
+): string {
+  if (decisionKind === "unknown") {
+    return "Response checks did not run because the query-name check could not be completed against current feeds.";
+  }
+  if (decisionKind === "allow" || decisionKind === "none") {
+    return `Response checks are skipped after an allow or exception under this profile (${escapeControl(profile.response_checks ?? "skip_after_allow")}).`;
+  }
+  return "Response checks do not run because the query-name step already decided this request.";
+}
+
+function stepRoleLabel(step: PreviewStep["step"]): string {
+  if (step === "allow_bundle") return "Allow bundle";
+  if (step === "trial_bundle") return "Trial bundle";
+  return "Block bundle";
+}
+
+function stepOutcomeLabel(step: PreviewStep): string {
+  if (step.result === "skipped") return "Skipped";
+  if (step.result === "unknown") return "Unavailable";
+  if (step.result === "would_block") return "Would block";
+  if (step.result === "exception") return "Exception";
+  const kind = outcomeName(step.outcome);
+  if (kind === "allow") return "Allowed";
+  if (kind === "block") return "Blocked";
+  if (kind === "rewrite") return "Rewritten";
+  if (kind === "host_mapping") return "Host mapping";
+  return "No match";
+}
+
+function formatStepRoleValue(value: unknown): string {
+  return typeof value === "string" ? escapeControl(value) : displayValue(value);
+}
+
+export function ProfileBundleStepList({
+  steps,
+  explainErrors,
+  bundles,
+  feeds,
+  emptyMessage,
+}: Readonly<{
+  steps: readonly PreviewStep[];
+  explainErrors: Record<string, string>;
+  bundles: readonly BundleDef[];
+  feeds: readonly FeedDef[];
+  emptyMessage?: string;
+}>) {
+  const bundleSteps = steps.filter(
+    (s) => s.step === "allow_bundle" || s.step === "block_bundle" || s.step === "trial_bundle",
+  );
+  if (bundleSteps.length === 0) {
+    return emptyMessage ? <p>{emptyMessage}</p> : null;
+  }
+  const keyedSteps = keyedEntries(bundleSteps, (s) => `${s.step}:${s.id}`);
+  return (
+    <>
+      {keyedSteps.map(({ key, item: step }) => {
+        const bundleName = bundles.find((b) => b.id === step.id)?.name || step.id;
+        const matches = keyedEntries(step.matches ?? [], (m) => `${m.feed}\0${m.line ?? "none"}\0${m.rule}`);
+        const stepErr = Object.hasOwn(explainErrors, step.id) ? explainErrors[step.id] : undefined;
+        return (
+          <div className="rule-check" key={key}>
+            <div>
+              <span>
+                {escapeControl(bundleName)} <small>· {stepRoleLabel(step.step)}</small>
+              </span>
+              <small>{stepOutcomeLabel(step)}</small>
+            </div>
+            {step.note && <small>{escapeControl(step.note)}</small>}
+            {step.result === "unknown" && stepErr && <small>{escapeControl(stepErr)}</small>}
+            {matches.map(({ key: matchKey, item: m }) => {
+              const feedName = feeds.find((f) => f.id === m.feed)?.name || m.feed;
+              return (
+                <div key={matchKey}>
+                  <small>
+                    {escapeControl(feedName)}
+                    {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({formatStepRoleValue(m.role)})
+                  </small>
+                  {/* Never defang rules: keep exact rule text with control escaping only. */}
+                  <code className="rule">{escapeControl(m.rule)}</code>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+    </>
+  );
 }
 
 export function shouldRunResponseChecks(profile: ProfileDef, decision: PreviewDecision): boolean {

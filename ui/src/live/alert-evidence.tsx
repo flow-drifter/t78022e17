@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ArrowUpRight, Download, FileText, SearchCheck } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { alertsOf, feedRunsOf, invalidateFresh, useUiEvent } from "@/api/events";
+import { alertsOf, invalidateFresh, useUiEvent } from "@/api/events";
 import { client, download, isDownloadCancelled, saveBlob, unwrap } from "@/api/http";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
@@ -30,10 +30,8 @@ import type {
   WireExample,
 } from "@/api/types";
 import {
-  outcomeName,
   validateBundleCheckInput,
   validateDomainInput,
-  type PreviewStep,
 } from "@/features/check/preview";
 import { asReason, reasonWords, stageText, type Reason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
@@ -53,17 +51,20 @@ import {
 } from "../../console/primitives";
 import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
-import { DecodedDnsMessage, keyedEntries } from "./dns-message";
+import { DecodedDnsMessage } from "./dns-message";
 import {
   evaluateAnswerValueCurrentFeeds,
   evaluateProfileCurrentFeeds,
   prerequisiteError,
+  ProfileBundleStepList,
+  profileCheckEventAffectsScope,
   profileCheckScope,
   profileCheckSnapshot,
   projectScopedBundleHeads,
   projectScopedBundles,
   projectScopedFeedRevisions,
   projectScopedFeeds,
+  responseCheckSkipReason,
   shouldRunResponseChecks,
   useAsyncCheckRunner,
   type AnswerCheckResult,
@@ -384,11 +385,6 @@ function getCheckAvailability(spec: CopyCheckSpec, catalog: LiveCheckCatalog): C
   return { available: true, qname: spec.normalizedQname, profile };
 }
 
-function formatOutcomeValue(outcome: unknown): string {
-  if (typeof outcome === "string") return escapeControl(outcome);
-  return displayValue(outcome);
-}
-
 function formatProfileLabel(
   profileId: string | null | undefined,
   profiles: readonly ProfileDef[],
@@ -398,91 +394,6 @@ function formatProfileLabel(
   if (!profilesLoaded) return escapeControl(profileId);
   const found = profiles.find((p) => p.id === profileId);
   return found ? escapeControl(found.name || profileId) : `${escapeControl(profileId)} (deleted)`;
-}
-
-function stepRoleLabel(step: PreviewStep["step"]): string {
-  if (step === "allow_bundle") return "Allow bundle";
-  if (step === "trial_bundle") return "Trial bundle";
-  return "Block bundle";
-}
-
-function stepOutcomeLabel(step: PreviewStep): string {
-  if (step.result === "skipped") return "Skipped";
-  if (step.result === "unknown") return "Unavailable";
-  if (step.result === "would_block") return "Would block";
-  if (step.result === "exception") return "Exception";
-  const kind = outcomeName(step.outcome);
-  if (kind === "allow") return "Allowed";
-  if (kind === "block") return "Blocked";
-  if (kind === "rewrite") return "Rewritten";
-  if (kind === "host_mapping") return "Host mapping";
-  return "No match";
-}
-
-function answerSkipReason(profile: ProfileDef, decisionKind: ProfileCurrentCheckResult["preview"]["decision"]["kind"]): string {
-  if (decisionKind === "unknown") {
-    return "Response checks did not run because the query-name check could not be completed against current feeds.";
-  }
-  if (decisionKind === "allow" || decisionKind === "none") {
-    return `Response checks are skipped after an allow or exception under this profile (${escapeControl(profile.response_checks ?? "skip_after_allow")}).`;
-  }
-  return "Response checks do not run because the query-name step already decided this request.";
-}
-
-function CurrentBundleStepList({
-  steps,
-  explainErrors,
-  bundles,
-  feeds,
-  emptyMessage,
-}: Readonly<{
-  steps: readonly PreviewStep[];
-  explainErrors: Record<string, string>;
-  bundles: readonly BundleDef[];
-  feeds: readonly FeedDef[];
-  emptyMessage?: string;
-}>) {
-  const bundleSteps = steps.filter(
-    (s) => s.step === "allow_bundle" || s.step === "block_bundle" || s.step === "trial_bundle",
-  );
-  if (bundleSteps.length === 0) {
-    return emptyMessage ? <p>{emptyMessage}</p> : null;
-  }
-  const keyedSteps = keyedEntries(bundleSteps, (s) => `${s.step}:${s.id}`);
-  return (
-    <>
-      {keyedSteps.map(({ key, item: step }) => {
-        const bundleName = bundles.find((b) => b.id === step.id)?.name || step.id;
-        const matches = keyedEntries(step.matches ?? [], (m) => `${m.feed}\0${m.line ?? "none"}\0${m.rule}`);
-        const stepErr = Object.hasOwn(explainErrors, step.id) ? explainErrors[step.id] : undefined;
-        return (
-          <div className="rule-check" key={key}>
-            <div>
-              <span>
-                {escapeControl(bundleName)} <small>· {stepRoleLabel(step.step)}</small>
-              </span>
-              <small>{stepOutcomeLabel(step)}</small>
-            </div>
-            {step.note && <small>{escapeControl(step.note)}</small>}
-            {step.result === "unknown" && stepErr && <small>{escapeControl(stepErr)}</small>}
-            {matches.map(({ key: matchKey, item: m }) => {
-              const feedName = feeds.find((f) => f.id === m.feed)?.name || m.feed;
-              return (
-                <div key={matchKey}>
-                  <small>
-                    {escapeControl(feedName)}
-                    {m.line != null ? ` · line ${fmt(m.line)}` : ""} ({formatOutcomeValue(m.role)})
-                  </small>
-                  {/* Never defang rules: keep exact rule text with control escaping only. */}
-                  <code className="rule">{escapeControl(m.rule)}</code>
-                </div>
-              );
-            })}
-          </div>
-        );
-      })}
-    </>
-  );
 }
 
 async function runEvidenceCopyCheck(params: {
@@ -524,7 +435,7 @@ async function runEvidenceCopyCheck(params: {
       ...snapshots,
       query,
       answer: null,
-      answerSkippedReason: answerSkipReason(profile, query.preview.decision.kind),
+      answerSkippedReason: responseCheckSkipReason(profile, query.preview.decision.kind),
     };
   }
   const answer = await evaluateAnswerValueCurrentFeeds({
@@ -563,7 +474,7 @@ function EvidenceCheckOutcomeView({
           <p key={note}>{note}</p>
         ))}
       </output>
-      <CurrentBundleStepList
+      <ProfileBundleStepList
         steps={outcome.query.preview.steps}
         explainErrors={outcome.query.explainErrors}
         bundles={bundles}
@@ -593,7 +504,7 @@ function EvidenceCheckOutcomeView({
               <p key={note}>{note}</p>
             ))}
           </output>
-          <CurrentBundleStepList
+          <ProfileBundleStepList
             steps={outcome.answer.steps}
             explainErrors={outcome.answer.explainErrors}
             bundles={bundles}
@@ -637,30 +548,8 @@ function AvailableCurrentFeedCheck({
   );
 
   useUiEvent((ev) => {
-    if (ev.type === "resync") {
+    if (profileCheckEventAffectsScope(ev, scope, { bundlesUnavailable: Boolean(catalog.bundlesError) })) {
       setLiveChangeSeq((n) => n + 1);
-      return;
-    }
-    if (ev.type === "bundle_version") {
-      const data = detailsObject(ev.data);
-      const bundleId = strField(data, "bundle");
-      if (data.published === true && bundleId && scope.bundleIds.has(bundleId)) {
-        setLiveChangeSeq((n) => n + 1);
-      }
-      return;
-    }
-    if (ev.type === "feed_run") {
-      const { runs, truncated } = feedRunsOf(ev.data);
-      const affectsScope =
-        truncated ||
-        runs.some(
-          (run) =>
-            (run.status === "accepted" || run.status === "entries_expired") &&
-            (scope.feedIds.has(run.feed) || (scope.feedIds.size === 0 && scope.bundleIds.size > 0 && Boolean(catalog.bundlesError))),
-        );
-      if (affectsScope) {
-        setLiveChangeSeq((n) => n + 1);
-      }
     }
   });
 

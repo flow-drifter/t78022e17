@@ -405,8 +405,9 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
     expect(await screen.findByText("Current feeds")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Load full validation record/i }));
+    // Exact DNSSEC details (including proof error) render directly without a redundant full-record fetch button.
     expect(await screen.findByText("RRSIG expired")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Load full validation record/i })).not.toBeInTheDocument();
 
     // Switch to Timeline tab: check units, truncation notices, and exact JSON timeline export.
     fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
