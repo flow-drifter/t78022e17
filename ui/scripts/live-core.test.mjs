@@ -3,9 +3,11 @@
 //   node --test scripts/live-core.test.mjs
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
+import tls from "node:tls";
 import { chromium } from "playwright-core";
 
 const CORE_BIN = process.env.PICKET_CORE_BIN || path.resolve(import.meta.dirname, "../../target/debug/picket-core");
@@ -43,7 +45,7 @@ async function launchCore(dataDir) {
     env: { ...process.env, RUST_LOG: "info" },
   });
 
-  const adminUrl = await new Promise((resolve, reject) => {
+  const { adminUrl, edgePort } = await new Promise((resolve, reject) => {
     let startupBuf = "";
     const cleanupListeners = () => {
       clearTimeout(timer);
@@ -63,13 +65,18 @@ async function launchCore(dataDir) {
       if (startupBuf.length > MAX_STARTUP_BUFFER) {
         startupBuf = startupBuf.slice(-MAX_STARTUP_BUFFER);
       }
-      const m = /admin:\s*(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1|\[::1\]):(\d+)/.exec(startupBuf);
-      if (m && /picket-core started/.test(startupBuf)) {
+      const plain = startupBuf.replace(/\u001b\[[0-9;]*m/g, "");
+      const m = /admin:\s*(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1|\[::1\]):(\d+)/.exec(plain);
+      if (m && /picket-core started/.test(plain)) {
+        const edgeMatch = /\bedge=(?:\[[^\]]+\]|[^:\s]+):(\d+)/.exec(plain);
         cleanupListeners();
         // Drain remaining output without retaining or printing runtime logs.
         child.stdout.resume();
         child.stderr.resume();
-        resolve(`https://127.0.0.1:${m[1]}`);
+        resolve({
+          adminUrl: `https://127.0.0.1:${m[1]}`,
+          edgePort: edgeMatch ? Number.parseInt(edgeMatch[1], 10) : null,
+        });
       }
     };
     const onEarlyExit = (code, signal) => {
@@ -89,6 +96,7 @@ async function launchCore(dataDir) {
 
   return {
     adminUrl,
+    edgePort,
     stop: async () => {
       if (child.exitCode === null && child.signalCode === null) {
         await new Promise((resolve) => {
@@ -115,6 +123,9 @@ async function startCore(dataDir) {
     initPasswordPath,
     get adminUrl() {
       return instance.adminUrl;
+    },
+    get edgePort() {
+      return instance.edgePort;
     },
     stop: async () => {
       await instance.stop();
@@ -1918,4 +1929,682 @@ test("failed sign-in throttling returns 429 with Retry-After and raises ui_auth_
   assert.equal(authAlert.severity, "warning");
   assert.match(authAlert.title, /Repeated failed UI sign-ins from 127\.0\.0\.1/);
   await observerPage.getByText(authAlert.title).first().waitFor({ timeout: 15_000 });
+});
+
+async function generateEdgeIdentity(dir, commonName) {
+  const keyFile = path.join(dir, `${commonName}.key.pem`);
+  const certFile = path.join(dir, `${commonName}.cert.pem`);
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ed25519",
+      "-nodes",
+      "-keyout",
+      keyFile,
+      "-out",
+      certFile,
+      "-days",
+      "1",
+      "-subj",
+      `/CN=${commonName}`,
+    ],
+    { stdio: "ignore" },
+  );
+  const certPem = await readFile(certFile, "utf8");
+  const keyPem = await readFile(keyFile, "utf8");
+  const spki = new crypto.X509Certificate(certPem).publicKey.export({ type: "spki", format: "der" });
+  const hash = crypto.createHash("sha256").update(spki).digest();
+  return {
+    certPem,
+    keyPem,
+    commonName,
+    fingerprint: `SHA256:${hash.toString("base64").replaceAll("=", "")}`,
+    keyPath: hash.toString("base64url"),
+  };
+}
+
+function probeEdgePending(edgePort, identity) {
+  return new Promise((resolve) => {
+    const sock = tls.connect({
+      host: "127.0.0.1",
+      port: edgePort,
+      cert: identity.certPem,
+      key: identity.keyPem,
+      rejectUnauthorized: false,
+      minVersion: "TLSv1.3",
+    });
+    const finish = () => {
+      clearTimeout(timer);
+      sock.destroy();
+      resolve();
+    };
+    const timer = setTimeout(finish, 5_000);
+    sock.once("secureConnect", () => {
+      sock.write("GET /v1/no-such-path HTTP/1.1\r\nHost: core\r\nConnection: close\r\n\r\n");
+    });
+    sock.once("close", finish);
+    sock.once("error", finish);
+  });
+}
+
+function encodeWsFrame(opcode, payloadBuf) {
+  const mask = crypto.randomBytes(4);
+  const len = payloadBuf.length;
+  let header;
+  if (len < 126) {
+    header = Buffer.alloc(6);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | len;
+    mask.copy(header, 2);
+  } else if (len < 65_536) {
+    header = Buffer.alloc(8);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+    mask.copy(header, 4);
+  } else {
+    header = Buffer.alloc(14);
+    header[0] = 0x80 | opcode;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+    mask.copy(header, 10);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i++) {
+    masked[i] = payloadBuf[i] ^ mask[i & 3];
+  }
+  return Buffer.concat([header, masked]);
+}
+
+function decodeWsFrames(state, onFrame) {
+  while (state.buf.length >= 2) {
+    const b0 = state.buf[0];
+    const b1 = state.buf[1];
+    const opcode = b0 & 0x0f;
+    const masked = (b1 & 0x80) !== 0;
+    let payloadLen = b1 & 0x7f;
+    let offset = 2;
+    if (payloadLen === 126) {
+      if (state.buf.length < 4) return;
+      payloadLen = state.buf.readUInt16BE(2);
+      offset = 4;
+    } else if (payloadLen === 127) {
+      if (state.buf.length < 10) return;
+      payloadLen = Number(state.buf.readBigUInt64BE(2));
+      offset = 10;
+    }
+    const maskLen = masked ? 4 : 0;
+    if (state.buf.length < offset + maskLen + payloadLen) return;
+    const payload = Buffer.from(state.buf.subarray(offset + maskLen, offset + maskLen + payloadLen));
+    if (masked) {
+      const maskKey = state.buf.subarray(offset, offset + 4);
+      for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3];
+    }
+    state.buf = state.buf.subarray(offset + maskLen + payloadLen);
+    onFrame(opcode, payload);
+  }
+}
+
+async function connectEdgeSession(edgePort, identity, helloData) {
+  const sock = await new Promise((resolve, reject) => {
+    const s = tls.connect({
+      host: "127.0.0.1",
+      port: edgePort,
+      cert: identity.certPem,
+      key: identity.keyPem,
+      rejectUnauthorized: false,
+      minVersion: "TLSv1.3",
+    });
+    const timer = setTimeout(() => {
+      s.destroy();
+      reject(new Error("TLS connect to edge port timed out"));
+    }, 10_000);
+    s.once("secureConnect", () => {
+      clearTimeout(timer);
+      resolve(s);
+    });
+    s.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  const wsKey = crypto.randomBytes(16).toString("base64");
+  const parser = { buf: Buffer.alloc(0) };
+  const received = [];
+  const waiters = new Set();
+
+  const upgraded = await new Promise((resolve, reject) => {
+    let head = Buffer.alloc(0);
+    const timer = setTimeout(() => reject(new Error("WebSocket upgrade timed out")), 10_000);
+    const onChunk = (chunk) => {
+      head = Buffer.concat([head, chunk]);
+      const idx = head.indexOf("\r\n\r\n");
+      if (idx === -1) return;
+      clearTimeout(timer);
+      sock.off("data", onChunk);
+      const statusLine = head.subarray(0, idx).toString("utf8").split("\r\n")[0] ?? "";
+      if (!statusLine.includes("101")) {
+        reject(new Error(`Edge WS upgrade refused: ${statusLine}`));
+        return;
+      }
+      parser.buf = head.subarray(idx + 4);
+      resolve(true);
+    };
+    sock.on("data", onChunk);
+    sock.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    sock.write(
+      `GET /v1/session HTTP/1.1\r\nHost: core\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${wsKey}\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+    );
+  });
+  assert.equal(upgraded, true);
+
+  const handleFrame = (opcode, payload) => {
+    if (opcode === 0x9) {
+      sock.write(encodeWsFrame(0x0a, payload));
+      return;
+    }
+    if (opcode !== 0x1) return;
+    let msg;
+    try {
+      msg = JSON.parse(payload.toString("utf8"));
+    } catch {
+      return;
+    }
+    received.push(msg);
+    for (const w of [...waiters]) {
+      if (w.pred(msg)) {
+        waiters.delete(w);
+        clearTimeout(w.timer);
+        w.resolve(msg);
+      }
+    }
+  };
+
+  sock.on("data", (chunk) => {
+    parser.buf = Buffer.concat([parser.buf, chunk]);
+    decodeWsFrames(parser, handleFrame);
+  });
+  decodeWsFrames(parser, handleFrame);
+
+  const waitForMsg = (pred, timeout = 10_000) => {
+    const existing = received.find(pred);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const w = {
+        pred,
+        resolve,
+        timer: setTimeout(() => {
+          waiters.delete(w);
+          reject(new Error("Timed out waiting for edge session message"));
+        }, timeout),
+      };
+      waiters.add(w);
+    });
+  };
+
+  const sendMsg = (type, data) => {
+    const buf = Buffer.from(JSON.stringify({ type, data }), "utf8");
+    sock.write(encodeWsFrame(0x1, buf));
+  };
+
+  sendMsg("hello", helloData);
+  const welcome = await waitForMsg((m) => m.type === "welcome");
+
+  return {
+    welcome: welcome.data,
+    sendHeartbeat(hbData) {
+      sendMsg("heartbeat", hbData);
+    },
+    close() {
+      try {
+        sock.write(encodeWsFrame(0x8, Buffer.alloc(0)));
+      } catch {
+        // ignore close write errors
+      }
+      sock.destroy();
+    },
+  };
+}
+
+function postEdgeHttpJson(edgePort, identity, reqPath, payload) {
+  return new Promise((resolve, reject) => {
+    const body = Buffer.from(JSON.stringify(payload), "utf8");
+    const sock = tls.connect({
+      host: "127.0.0.1",
+      port: edgePort,
+      cert: identity.certPem,
+      key: identity.keyPem,
+      rejectUnauthorized: false,
+      minVersion: "TLSv1.3",
+    });
+    let raw = Buffer.alloc(0);
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(new Error(`Edge POST ${reqPath} timed out`));
+    }, 10_000);
+    sock.once("secureConnect", () => {
+      sock.write(
+        `POST ${reqPath} HTTP/1.1\r\nHost: core\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`,
+      );
+      sock.write(body);
+    });
+    sock.on("data", (chunk) => {
+      raw = Buffer.concat([raw, chunk]);
+    });
+    sock.once("end", () => {
+      clearTimeout(timer);
+      const text = raw.toString("utf8");
+      const sep = text.indexOf("\r\n\r\n");
+      const head = sep === -1 ? text : text.slice(0, sep);
+      const statusMatch = /^HTTP\/\d\.\d\s+(\d+)/.exec(head);
+      const status = statusMatch ? Number.parseInt(statusMatch[1], 10) : 0;
+      const bodyText = sep === -1 ? "" : text.slice(sep + 4);
+      resolve({ status, bodyText });
+    });
+    sock.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+}
+
+async function pollUntil(fn, { timeout = 15_000, interval = 150, desc = "condition" } = {}) {
+  const deadline = Date.now() + timeout;
+  let lastErr;
+  while (Date.now() < deadline) {
+    try {
+      const val = await fn();
+      if (val) return val;
+    } catch (e) {
+      lastErr = e;
+    }
+    await new Promise((r) => setTimeout(r, interval));
+  }
+  throw lastErr ?? new Error(`Timed out waiting for ${desc}`);
+}
+
+test("live gateway lifecycle: pending keys, manual registration, first report, activation recovery, flush ack, settings/conflicts/key replace, controller replace, failed-read recovery, and safe deletion (#1231)", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-gateway-e2e-");
+  const idDir = await mkdtemp(path.join(TMP_BASE, "live-core-edge-ids-"));
+  let edgeSession = null;
+  t.after(async () => {
+    if (edgeSession) edgeSession.close();
+    await rm(idDir, { recursive: true, force: true });
+  });
+
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+
+  await page.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(page, core, "gateway-e2e-pass!");
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+
+  const identityRes = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/identity`);
+  const edgePort =
+    core.edgePort ??
+    (identityRes.services?.edge_api ? Number.parseInt(new URL(identityRes.services.edge_api).port, 10) : null);
+  assert.ok(edgePort && edgePort > 0, "Expected live Core edge API port");
+
+  // 1. Pending key discovery -> dismissal AND approval (exercising real key_path encoding against Core).
+  const dismissId = await generateEdgeIdentity(idDir, "dismiss-gw");
+  const approveId = await generateEdgeIdentity(idDir, "approve-gw");
+  const manualId = await generateEdgeIdentity(idDir, "manual-gw");
+  const rotatedId = await generateEdgeIdentity(idDir, "rotated-gw");
+
+  await probeEdgePending(edgePort, dismissId);
+  await probeEdgePending(edgePort, approveId);
+  await pollUntil(
+    async () => {
+      const p = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/pending`);
+      return Array.isArray(p.items) && p.items.length >= 2 ? p.items : null;
+    },
+    { desc: "two pending gateway keys recorded by Core" },
+  );
+
+  await page.goto(`${core.adminUrl}/unifi`);
+  await page.getByRole("heading", { name: "UniFi Devices" }).waitFor();
+  await page.getByText(/2 pending gateway keys awaiting approval/i).waitFor();
+  await page.getByRole("button", { name: "Review keys" }).click();
+  await page.getByText(dismissId.fingerprint).waitFor();
+  await page.getByText(approveId.fingerprint).waitFor();
+
+  // Dismiss first pending key and verify Core removes it.
+  const dismissCard = page.locator(".live-card", { hasText: dismissId.fingerprint });
+  await dismissCard.getByRole("button", { name: "Dismiss" }).click();
+  await page.getByText("Pending key dismissed").waitFor();
+  const pendingAfterDismiss = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/pending`);
+  assert.equal(pendingAfterDismiss.items.length, 1, "Dismissed pending key must be removed on Core");
+
+  // Approve second pending key -> navigates to registered gateway showing Never connected + enrolment guide.
+  const approveCard = page.locator(".live-card", { hasText: approveId.fingerprint });
+  await approveCard.getByLabel(`Name for ${approveId.fingerprint}`).fill("Live Approved Gateway");
+  await approveCard.getByRole("button", { name: "Approve gateway" }).click();
+  await page.getByText("Gateway approved").waitFor();
+  await page.getByText("Connect to Core").waitFor();
+  const approvedEdgeId = new URL(page.url()).pathname.split("/")[2];
+  assert.ok(approvedEdgeId && approvedEdgeId !== "__new__", "Approve should navigate to created gateway ID");
+
+  // 2. Manual registration: invalid ack_wait rejected inline, untouched defaults omitted, persisted across reload.
+  await page.getByLabel("Close details").click();
+  await page.getByRole("button", { name: "New gateway" }).click();
+  await page.getByRole("textbox", { name: "Gateway name", exact: true }).fill("Manual Gateway");
+  await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).fill(manualId.fingerprint);
+  await page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true }).fill("5000");
+  await page.getByRole("button", { name: "Register gateway" }).click();
+  await page.locator(".field-error", { hasText: /0 to 2000/i }).waitFor();
+  await page.getByRole("button", { name: "Reset" }).click();
+  await page.getByRole("button", { name: "Register gateway" }).click();
+  await page.getByText("Gateway registered").waitFor();
+  const manualEdgeId = new URL(page.url()).pathname.split("/")[2];
+  assert.ok(manualEdgeId && manualEdgeId !== approvedEdgeId);
+  const manualResolved = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${manualEdgeId}/resolved`);
+  assert.equal(manualResolved.stored?.firewall, undefined, "Untouched defaults must not be written on manual create");
+  await page.reload();
+  await page.locator(".inspector .identity h2", { hasText: "Manual Gateway" }).waitFor();
+
+  // 3. Real mTLS edge session (first report) -> enrolment hides -> held/retrying activation & recovery -> DNS flush confirmation & ack.
+  await page.goto(`${core.adminUrl}/unifi/${approvedEdgeId}`);
+  await page.getByText("Connect to Core").waitFor();
+
+  const bootId = "e2e-boot-0001";
+  edgeSession = await connectEdgeSession(edgePort, approveId, {
+    edge_version: "0.9.0",
+    arch: "x86_64",
+    os: "linux",
+    kernel: "6.6.0",
+    boot: bootId,
+    updates_enabled: true,
+    have: {},
+  });
+  assert.equal(edgeSession.welcome.edge_id, approvedEdgeId);
+
+  await page.reload();
+  await page.locator(".inspector .identity").getByText("Online", { exact: true }).waitFor();
+  assert.equal(await page.getByText("Connect to Core").count(), 0, "Enrolment section must hide after first report");
+
+  // Report failed/retrying activation over the live edge session -> visible in browser -> report applied -> recovers.
+  const servedStatus = await pollUntil(
+    async () => {
+      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      return s.config ? s : null;
+    },
+    { desc: "Core published initial config for approved gateway" },
+  );
+  const nowIso = new Date().toISOString();
+  edgeSession.sendHeartbeat({
+    ts: nowIso,
+    boot: bootId,
+    up_ms: 5_000,
+    have: {
+      activation: {
+        target: servedStatus.config,
+        state: "retrying",
+        since: nowIso,
+        failure: { component: "bundle", id: "ads", stage: "load", reason: "memory budget exceeded", attempts: 1 },
+      },
+    },
+  });
+  await pollUntil(
+    async () => {
+      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      return s.activation?.state === "retrying" ? s : null;
+    },
+    { desc: "retrying activation state recorded by Core" },
+  );
+  await page.reload();
+  await page.getByText("memory budget exceeded").first().waitFor();
+
+  const recoveredIso = new Date().toISOString();
+  edgeSession.sendHeartbeat({
+    ts: recoveredIso,
+    boot: bootId,
+    up_ms: 10_000,
+    versions: { config: servedStatus.config },
+    have: {
+      config: [servedStatus.config],
+      activation: { target: servedStatus.config, state: "applied", since: recoveredIso },
+    },
+  });
+  await pollUntil(
+    async () => {
+      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      return s.activation?.state === "applied" ? s : null;
+    },
+    { desc: "recovered applied activation state" },
+  );
+  await page.reload();
+  assert.equal(await page.getByText("memory budget exceeded").count(), 0, "Recovered activation must clear failure note");
+
+  // DNS cache flush: cancel writes nothing, confirm queues flush (persisted across reload), edge heartbeat acknowledges it.
+  await page.getByRole("button", { name: "Flush cache" }).click();
+  const flushDialog = page.getByRole("dialog");
+  await flushDialog.getByText(/Recorded queries and lookup provider caches are unchanged/i).waitFor();
+  await flushDialog.getByRole("button", { name: "Cancel" }).click();
+  const statusAfterCancel = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+  assert.equal(
+    statusAfterCancel.requests.some((r) => r.kind === "flush_dns"),
+    false,
+    "Cancelled flush must not create a flush_dns request on Core",
+  );
+
+  await page.getByRole("button", { name: "Flush cache" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Flush cache" }).click();
+  await page.getByText("DNS cache flush pending").waitFor();
+  await page.reload();
+  await page.getByText("DNS cache flush pending").waitFor();
+  assert.equal(await page.getByRole("button", { name: /Flush cache pending/ }).isDisabled(), true);
+
+  const pendingStatus = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+  const flushReq = pendingStatus.requests.find((r) => r.kind === "flush_dns" && r.pending);
+  assert.ok(flushReq?.request_id, "Core must record pending flush_dns request_id");
+
+  edgeSession.sendHeartbeat({
+    ts: new Date().toISOString(),
+    boot: bootId,
+    up_ms: 15_000,
+    versions: { config: servedStatus.config },
+    have: {
+      config: [servedStatus.config],
+      activation: { target: servedStatus.config, state: "applied", since: recoveredIso },
+    },
+    applied: { flush_dns: flushReq.request_id },
+  });
+  await pollUntil(
+    async () => {
+      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      return s.requests.some((r) => r.request_id === flushReq.request_id && r.state === "applied");
+    },
+    { desc: "Core recorded flush_dns acknowledgement" },
+  );
+  await page.reload();
+  await page.getByText("Acknowledged", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("button", { name: "Flush cache" }).isEnabled(), true);
+
+  // 4. Settings persistence, 409 conflict handling, key replacement confirmation, and failed-read recovery.
+  await page.goto(`${core.adminUrl}/unifi/${approvedEdgeId}/settings`);
+  const ackInput = page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true });
+  await ackInput.waitFor();
+  await ackInput.fill("250");
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await page.getByText("Gateway settings saved").waitFor();
+  await page.reload();
+  assert.equal(await page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true }).inputValue(), "250");
+
+  // External concurrent edit triggers 409 conflict banner; Reload adopts Core's latest state without overwriting.
+  await page.getByRole("textbox", { name: "Gateway name", exact: true }).fill("Stale Browser Name");
+  const curResolved = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/resolved`);
+  const externalBody = { ...curResolved.stored, name: "External Updated Gateway" };
+  await apiJson(
+    page,
+    "PUT",
+    `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}?revision=${encodeURIComponent(curResolved.revision)}`,
+    externalBody,
+  );
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await page.getByText("Gateway changed elsewhere").waitFor();
+  await page.getByRole("button", { name: "Reload" }).click();
+  await page.waitForFunction(
+    () => document.querySelector('input[aria-label="Gateway name"]')?.value === "External Updated Gateway",
+  );
+
+  // Key replacement confirmation: Cancel leaves key unchanged; confirm replaces key and persists across reload.
+  await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).fill(rotatedId.fingerprint);
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  const keyDialog = page.getByRole("dialog");
+  await keyDialog.getByText("Replace gateway key fingerprint?").waitFor();
+  await keyDialog.getByRole("button", { name: "Cancel" }).click();
+  const afterKeyCancel = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/resolved`);
+  assert.equal(afterKeyCancel.effective.key, approveId.fingerprint, "Cancelling key replacement must not change key");
+
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Replace key" }).click();
+  await page.getByText("Gateway settings saved").waitFor();
+  await page.reload();
+  assert.equal(await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).inputValue(), rotatedId.fingerprint);
+
+  // Failed read recovery: 503 on resolved blocks unsafe writes and recovers cleanly on Retry.
+  let failResolved = true;
+  await page.route(`**/api/ui/v1/edges/${approvedEdgeId}/resolved`, async (route) => {
+    if (failResolved && route.request().method() === "GET") {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "unavailable", message: "Simulated read outage" } }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.goto(`${core.adminUrl}/unifi/${approvedEdgeId}/settings`);
+  await page.getByText("Could not load gateway settings").waitFor();
+  assert.equal(
+    await page.getByRole("textbox", { name: "Gateway name", exact: true }).count(),
+    0,
+    "Failed read must not render editable settings form",
+  );
+  failResolved = false;
+  await page.getByRole("button", { name: "Retry" }).first().click();
+  await page.getByRole("textbox", { name: "Gateway name", exact: true }).waitFor();
+  await page.unroute(`**/api/ui/v1/edges/${approvedEdgeId}/resolved`);
+
+  // 5. Controller configuration, replacement confirmation, live inventory seed, active redirect warning, and safe deletion.
+  await apiJson(page, "PUT", `${core.adminUrl}/api/ui/v1/secrets/e2e-unifi-key`, {
+    value: "synthetic-unifi-api-key-value",
+  });
+  await page.reload();
+  await page.getByRole("textbox", { name: "Console URL", exact: true }).waitFor();
+  const pinA = "a".repeat(64);
+  const pinB = "b".repeat(64);
+  await page.getByRole("textbox", { name: "Console URL", exact: true }).fill("https://198.51.100.20");
+  await page.getByRole("combobox", { name: "API key secret name" }).click();
+  await page.getByRole("option", { name: /e2e-unifi-key/ }).click();
+  await page.getByRole("textbox", { name: "Certificate SHA-256 pin" }).fill(pinA);
+  const ctlSection = page.locator("section", { has: page.getByRole("heading", { name: "UniFi controller" }) });
+  await ctlSection.getByRole("button", { name: "Save controller" }).click();
+  await page.getByText("UniFi controller saved").waitFor();
+  await page.reload();
+  assert.equal(await page.getByRole("textbox", { name: "Console URL", exact: true }).inputValue(), "https://198.51.100.20");
+
+  // Change controller URL -> replacement confirmation dialog -> Cancel writes nothing -> confirm replaces controller.
+  await page.getByRole("textbox", { name: "Console URL", exact: true }).fill("https://198.51.100.21");
+  await page.getByRole("textbox", { name: "Certificate SHA-256 pin" }).fill(pinB);
+  await ctlSection.getByRole("button", { name: "Save controller" }).click();
+  const ctlDialog = page.getByRole("dialog");
+  await ctlDialog.getByText(/Replace UniFi controller/i).waitFor();
+  await ctlDialog.getByRole("button", { name: "Cancel" }).click();
+  const ctlsAfterCancel = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/controllers`);
+  assert.equal(
+    ctlsAfterCancel.find((c) => c.edge === approvedEdgeId)?.url,
+    "https://198.51.100.20",
+    "Cancelling controller replacement must not write",
+  );
+  await ctlSection.getByRole("button", { name: "Save controller" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Replace controller" }).click();
+  await page.getByText("UniFi controller saved").waitFor();
+  await page.reload();
+  assert.equal(await page.getByRole("textbox", { name: "Console URL", exact: true }).inputValue(), "https://198.51.100.21");
+
+  // Post a complete inventory read using the rotated gateway key and set an active network policy so Delete warns accurately.
+  const ctlsAfterReplace = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/controllers`);
+  const activeCtl = ctlsAfterReplace.find((c) => c.edge === approvedEdgeId);
+  assert.ok(activeCtl?.generation, "Expected new controller generation");
+  const invNow = new Date().toISOString();
+  const invRes = await postEdgeHttpJson(edgePort, rotatedId, "/v1/unifi/inventory", {
+    read_id: "read-e2e-0001",
+    generation: activeCtl.generation,
+    started_at: invNow,
+    observed_at: invNow,
+    clock_synced: true,
+    complete: true,
+    version: "9.0.100",
+    capabilities: { groups: true, tags: true, adoption: true, port_history: false, nat: true },
+    site: {
+      id: "site-1",
+      name: "default",
+      desc: "Default",
+      networks: [
+        {
+          id: "net-lan-1",
+          name: "Home LAN",
+          purpose: "corporate",
+          vlan: null,
+          subnets: ["192.0.2.1/24"],
+          ipv6_pd: false,
+          enabled: true,
+        },
+      ],
+      clients: [],
+      devices: [],
+      groups: [],
+      tags: [],
+    },
+  });
+  assert.equal(invRes.status, 200, `Edge inventory upload failed: ${invRes.status} ${invRes.bodyText}`);
+
+  await apiJson(page, "PUT", `${core.adminUrl}/api/ui/v1/unifi/network-policies`, {
+    edge: approvedEdgeId,
+    generation: activeCtl.generation,
+    policy: { network: "net-lan-1", destination: "monitor", add_entries: true, ipv6: "reject" },
+  });
+  await page.reload();
+
+  // Deletion safety: unsaved edits block delete, Cancel writes nothing, Confirm deletes gateway from Core.
+  await page.getByRole("textbox", { name: "Gateway name", exact: true }).fill("Unsaved Before Delete");
+  await page.getByRole("button", { name: "Delete gateway" }).click();
+  const blockedDialog = page.getByRole("dialog");
+  await blockedDialog.getByText("Unsaved changes").waitFor();
+  assert.equal(
+    await blockedDialog.getByRole("button", { name: "Delete gateway" }).count(),
+    0,
+    "Blocked delete dialog must not offer Delete submit while unsaved changes exist",
+  );
+  await blockedDialog.getByLabel("Close dialog").click();
+  await page.getByRole("button", { name: "Cancel" }).first().click();
+
+  const settingsPanel = page.getByRole("tabpanel", { name: "Settings" });
+  await settingsPanel.getByRole("button", { name: "Delete gateway" }).click();
+  const delDialog = page.getByRole("dialog");
+  await delDialog.getByText(/Active DNS redirects & policies/i).waitFor();
+  await delDialog.getByRole("button", { name: "Cancel" }).click();
+  await delDialog.waitFor({ state: "detached" });
+  const stillExists = await page.request.get(`${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`, {
+    headers: { "X-Picket-UI": "1" },
+  });
+  assert.equal(stillExists.status(), 200, "Cancelling delete must keep gateway on Core");
+
+  await settingsPanel.getByRole("button", { name: "Delete gateway" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Delete gateway" }).click();
+  await page.getByText("Gateway deleted").waitFor();
+  const goneRes = await page.request.get(`${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`, {
+    headers: { "X-Picket-UI": "1" },
+  });
+  assert.equal(goneRes.status(), 404, "Confirmed delete must remove gateway from Core");
 });
