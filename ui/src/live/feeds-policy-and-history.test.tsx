@@ -1529,10 +1529,13 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       {
         method: "GET",
         path: "/feed-providers/prov-1/resolved",
-        body: makeResolvedView(
-          { id: "prov-1", name: "Used Provider", module: "http", enabled: true, config: { url: "https://lists.example/a.txt" }, files: [], exclude: [], trigger: { kind: "dynamic" } },
-          { id: "prov-1", name: "Used Provider", module: "http", enabled: true, config: { url: "https://lists.example/a.txt" }, files: [], exclude: [], trigger: { kind: "dynamic" } },
-        ),
+        body: {
+          stored: { id: "prov-1", name: "Used Provider", module: "http", enabled: true, config: { url: "https://lists.example/a.txt" }, files: [], exclude: [], trigger: { kind: "dynamic" } },
+          effective: { id: "prov-1", name: "Used Provider", module: "http", enabled: true, config: { url: "https://lists.example/a.txt" }, files: [], exclude: [], trigger: { kind: "dynamic" } },
+          inherited: {},
+          sources: {},
+          applies: {},
+        },
       },
       { method: "GET", path: "/feed-providers/prov-1/status", body: { provider: "prov-1", name: "Used Provider", enabled: true, checking: false, failures_24h: 0 } },
       { method: "GET", path: "/feed-providers/prov-1/discoveries", body: { pending: [] } },

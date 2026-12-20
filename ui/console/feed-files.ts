@@ -3,8 +3,17 @@ import { importMismatch } from "../src/features/feeds/state";
 import type { FeedFormat } from "../src/api/schema";
 import { slugFromName } from "../src/lib/ids";
 import { inspectImport, textWithoutBom } from "../src/lib/import-file";
+import {
+  exampleRule,
+  isFeedComment as isComment,
+  sourceRows,
+  writeSource,
+  type SourceRow,
+} from "../src/lib/feed-source-lines";
 import type { Rule } from "../demo/investigate";
 import type { Feed } from "./model";
+
+export { exampleRule, sourceRows, writeSource, type SourceRow };
 
 export const formatNames: Record<FeedFormat, string> = {
   adblock: "Adblock", hosts: "Hosts", plain: "Plain", suricata: "Suricata IDS", "misp-warninglist": "MISP warning list",
@@ -18,14 +27,6 @@ export function acceptsFeed(purpose?: string | null, format?: FeedFormat | null)
   if (purpose === "ids") return format === "suricata";
   return format !== "misp-warninglist" || purpose === "reference";
 }
-
-export const exampleRule = (format: FeedFormat) => ({
-  adblock: "||example.org^",
-  hosts: "0.0.0.0 example.org",
-  plain: "example.org",
-  suricata: 'alert dns any any -> any any (dns.query; content:"example.org"; endswith; sid:10001;)',
-  "misp-warninglist": '{"type":"hostname","list":["example.org"]}',
-})[format];
 
 const domain = /^[a-z0-9_-]+(?:\.[a-z0-9_-]+)*\.?$/i;
 function address(text: string) {
@@ -88,48 +89,6 @@ function parseRule(text: string, format: FeedFormat, mispType?: string): Importe
   if (name && domain.test(name)) return { ...base, name: name.toLowerCase() };
 }
 
-// The editor exposes one row per nonblank line. Only an edited line needs
-// rebuilding, including when the operator comments out a rule.
-export type SourceRow = {
-  text: string;
-  comment?: boolean;
-  marker?: string;
-  prefix?: string;
-  indent?: string;
-  tail?: string;
-};
-
-export function sourceRows(source: string, format: FeedFormat) {
-  const rows: SourceRow[] = [];
-  const eol = /\r?\n/.exec(source)?.[0] ?? "\n";
-  const header = source.startsWith("\ufeff") ? "\ufeff" : "";
-  let prefix = "";
-  for (const raw of source.slice(header.length).split(/(?<=\n)/)) {
-    const value = raw.trim();
-    if (!value) {
-      prefix += raw;
-      continue;
-    }
-    const indent = raw.indexOf(value);
-    const marker = isComment(value, format) ? /^.\s*/.exec(value)?.[0] : undefined;
-    rows.push({
-      text: value.slice(marker?.length ?? 0),
-      comment: !!marker,
-      marker,
-      prefix,
-      indent: raw.slice(0, indent),
-      tail: raw.slice(indent + value.length),
-    });
-    prefix = "";
-  }
-  return { rows, header, eol, footer: prefix };
-}
-
-function isComment(text: string, format: FeedFormat) {
-  if (format === "adblock" && text.startsWith("##")) return false;
-  return /^[!#]/.test(text) || (format === "plain" && text.startsWith(";"));
-}
-
 function stripInlineComment(text: string, markers: string) {
   let wsStart = -1;
   for (let i = 0; i < text.length; i++) {
@@ -148,16 +107,6 @@ export function ruleValue(text: string, format: FeedFormat) {
   if (format === "hosts") return stripInlineComment(text, "#");
   if (format === "plain") return stripInlineComment(text, "#!;");
   return text;
-}
-
-export function writeSource(rows: SourceRow[], format: FeedFormat, { header, eol, footer }: ReturnType<typeof sourceRows>) {
-  const marker = format === "adblock" ? "! " : "# ";
-  return header + rows.map((r) => {
-    // An Adblock comment beginning with another # would become a cosmetic rule.
-    const original = r.marker && isComment(r.marker + r.text, format) ? r.marker : marker;
-    const start = r.comment ? original : "";
-    return (r.prefix ?? "") + (r.indent ?? "") + start + r.text + (r.tail ?? eol);
-  }).join("") + footer;
 }
 
 export function appendSource(base: string, extra: string) {

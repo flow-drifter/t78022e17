@@ -95,8 +95,8 @@ export interface BundleStorageMetrics {
 
 export function computeBundleStorage(detail: BundleDetail | undefined): BundleStorageMetrics | null {
   if (!detail) return null;
-  const shards = detail.shards;
-  const ipShards = detail.ip_shards;
+  const shards = Array.isArray(detail.shards) ? detail.shards : [];
+  const ipShards = Array.isArray(detail.ip_shards) ? detail.ip_shards : [];
   const hasShards = shards.length > 0 || ipShards.length > 0;
   let hotMemBytes = 0;
   let totalMemBytes = 0;

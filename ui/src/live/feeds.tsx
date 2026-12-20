@@ -269,10 +269,9 @@ function ImportFeedPanel({
   const [opened, setOpened] = useState(false);
   const isManualExisting = Boolean(feed && !feed.provider);
   const fileQuery = useFeedFile(feed?.id, opened && isManualExisting);
-  const mispStatusQuery = useFeedStatus(
-    feed?.format === "misp-warninglist" ? feed.id : undefined,
-    opened && feed?.format === "misp-warninglist",
-  );
+  const mispStatusQuery = useFeedStatus(feed?.format === "misp-warninglist" ? feed.id : undefined, {
+    enabled: opened && feed?.format === "misp-warninglist",
+  });
 
   const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
@@ -677,7 +676,9 @@ export function LiveFeedsPage({
   const usedFeedIds = useMemo(() => {
     const ids = new Set<string>();
     for (const b of bundlesQuery.data ?? []) {
-      for (const m of b.feeds ?? []) ids.add(m.feed);
+      for (const m of b.feeds ?? []) {
+        if (m.feed) ids.add(m.feed);
+      }
     }
     return ids;
   }, [bundlesQuery.data]);

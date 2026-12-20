@@ -6,9 +6,9 @@ import { useSaveFeedFile } from "@/api/queries/lists";
 import type { FeedFormat } from "@/api/schema";
 import type { FeedDef, FeedStatus, SaveResult } from "@/api/types";
 import { sum } from "@/features/feeds/state";
-import { DEFAULT_DOWNLOAD_MIB, MIB } from "@/lib/import-file";
+import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
+import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
-import { exampleRule, sourceRows, writeSource, type SourceRow } from "../../console/feed-files";
 import { Note, PanelAction, State } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 import { timestamp } from "../../console/time";
@@ -21,6 +21,7 @@ import {
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
+const MIB = 1024 * 1024;
 const MAX_INLINE_FILE_BYTES = 256 * 1024;
 const MAX_INLINE_ROWS = 500;
 

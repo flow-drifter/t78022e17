@@ -602,7 +602,8 @@ function BundleCheckName({
                   return (
                     <li key={`${m.feed}:${m.rule}:${idx}`}>
                       <span>
-                        {escapeControl(feedName)} ({escapeControl(m.role)}): <code>{escapeControl(m.rule)}</code>
+                        {escapeControl(feedName)} ({escapeControl(formatExplainRole(m.role))}):{" "}
+                        <code>{escapeControl(m.rule)}</code>
                       </span>
                     </li>
                   );
@@ -615,6 +616,15 @@ function BundleCheckName({
       </output>
     </SettingsGroup>
   );
+}
+
+function formatExplainRole(role: unknown): string {
+  if (typeof role === "string") return role;
+  if (role && typeof role === "object") {
+    const first = Object.keys(role)[0];
+    if (first) return first;
+  }
+  return "matched";
 }
 
 function explainMatchSummary(
