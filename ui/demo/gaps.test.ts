@@ -5,7 +5,7 @@ import type { components } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
 import kinds from "../src/test/fixtures/alert-kinds.json";
 import wave5 from "../src/test/fixtures/w5.json";
-import { handle, uiEvents } from "./api";
+import { handle } from "./api";
 import { BUILD_MS, PUBLISH_MS, recordProviderImport, seed, startBuild } from "./seed";
 
 type Schemas = components["schemas"];
@@ -279,7 +279,7 @@ describe("a bundle's figures", () => {
 });
 
 describe("the demo's builds", () => {
-  it("each send core's bundle_version event once they end, whichever change starts them", () => {
+  it("publish the new head and stats once a build ends, whichever change starts it", () => {
     const changes: [string, (d: ReturnType<typeof demo>) => unknown][] = [
       ["a bundle save", ({ state, request }) => request("PUT", "/bundles/block-kids", state.bundles.find((b) => b.def.id === "block-kids")!.def)],
       ["a rule added to a list", ({ request }) => request("POST", "/feeds/manual-block/file/lines", { lines: ["||added.example^"] })],
@@ -288,25 +288,31 @@ describe("the demo's builds", () => {
     ];
     for (const [by, change] of changes) {
       const d = demo();
-      const events = (after: number) => uiEvents(d.state, d.state.startedAt + after);
-      expect(events(0), by).toEqual([]);
       change(d);
-      const building = d.state.bundles.filter((b) => b.next).map((b) => b.def.id ?? "");
+      const building = d.state.bundles.filter((b) => b.next);
       expect(building.length, by).toBeGreaterThan(0);
-      expect(events(2_900), by).toEqual([]);
-      // A read in between moves the build on; the event still comes, once.
-      const heads = building.map((id) => d.request<Schemas["BundleDetail"]>("GET", `/bundles/${id}/status`, undefined, 3_000).body.head);
-      expect(events(3_000), by).toEqual(building.map((bundle, i) => ({ type: "bundle_version", data: { bundle, head: heads[i], published: true, stats: expect.objectContaining({ shards: expect.any(Number) }) } })));
-      expect(events(60_000), by).toEqual([]);
+      for (const b of building) {
+        const status = (after: number) => d.request<Schemas["BundleDetail"]>("GET", `/bundles/${b.def.id}/status`, undefined, after).body;
+        const head = b.next!.head;
+        expect(status(BUILD_MS - 1).head, by).not.toBe(head);
+        expect(status(BUILD_MS), by).toMatchObject({ head, building: false, stats: { shards: expect.any(Number) } });
+        expect(status(60_000).head, by).toBe(head);
+      }
     }
   });
 
-  it("send no event for a build a later change replaces before it ends", () => {
+  it("publishes only the replacement when a change supersedes a pending build", () => {
     const { state, request } = demo();
     request("POST", "/feeds/manual-block/file/lines", { lines: ["||one.example^"] });
+    const bundle = state.bundles.find((b) => b.def.id === "block-common")!;
+    const original = bundle.head;
+    const superseded = bundle.next!.head;
     request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 2_000);
-    const head = request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, 60_000).body.head;
-    expect(uiEvents(state, state.startedAt + 60_000)).toEqual([{ type: "bundle_version", data: expect.objectContaining({ bundle: "block-common", head }) }]);
+    const replacement = bundle.next!.head;
+    expect(replacement).not.toBe(superseded);
+    const head = (after: number) => request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body.head;
+    expect(head(BUILD_MS)).toBe(original);
+    expect(head(2_000 + BUILD_MS)).toBe(replacement);
   });
 
   it("read each feed's latest accepted run, so Explain names a newer one until the bundle is built again", () => {

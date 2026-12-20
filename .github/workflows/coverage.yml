@@ -219,7 +219,7 @@ jobs:
       - name: Unit tests with coverage
         run: npm test -- --coverage
 
-      - name: Verify console coverage includes unexecuted files
+      - name: Verify UI coverage includes unexecuted files
         if: matrix.package == 'ui'
         run: node scripts/check-coverage.mjs
 

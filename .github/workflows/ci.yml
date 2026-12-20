@@ -215,6 +215,9 @@ jobs:
               - '!**/*.{md,rst,adoc}'
             ui:
               - 'ui/**'
+              # layout.test.mjs imports the extension URL helpers and reads Core's CSP.
+              - browser-extension/src/shared/settings.ts
+              - apps/picket-core/src/web/protect.rs
               - .node-version
               - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
@@ -1365,6 +1368,7 @@ jobs:
             echo "::error file=ui/src/api/schema.d.ts::not generated from src/api/openapi.json: run ui/scripts/update-openapi.sh"
             exit 1
           }
+          node --test scripts/build-guards.test.mjs
           npm run lint
           npm run build
 

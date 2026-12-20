@@ -1,5 +1,8 @@
 # Picket demo comparison
 
+This is a historical demo comparison. For live replacements, agreed retirements,
+verification evidence and remaining checks, see [Live console parity](LIVE-PARITY.md).
+
 See [remaining demo gaps](DEMO-GAPS.md) for the current split between agreed simplifications, unfinished moves and open decisions. This detailed inventory retains the original page links and walkthrough notes.
 
 ## How to read this review

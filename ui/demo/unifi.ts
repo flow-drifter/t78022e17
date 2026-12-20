@@ -47,7 +47,7 @@ export const homePolicies: NetworkPolicy[] = [
 
 type Station = (ClientView | DeviceView) & { mac: string; name: string };
 
-export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: string) {
+export function seedUniFi(devices: SeenDevice[], now: number) {
   const seen = Math.floor(now / 1000) - 30;
   const controller = (edge: string, url: string): ControllerView => ({
     generation: "demo-" + edge, edge, url, api_key_secret: "unifi_key",
@@ -82,7 +82,7 @@ export function seedUniFi(devices: SeenDevice[], now: number, consoleIcon?: stri
   const prefixes = { main: "192.0.2.", lab: "203.0.113.", guests: "198.51.100." };
   function client(n: number, name: string, network: keyof typeof prefixes, uplink: ClientView["uplink"], own: { profiles?: string[]; allowed?: string[] } = {}, device?: SeenDevice) {
     stations.push({
-      ...base, id: stationId(n), name, icon: device?.dhcp_name === "kids-console" ? consoleIcon : undefined, mac: device?.mac ?? mac(n), hostname: device?.dhcp_name ?? device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
+      ...base, id: stationId(n), name, mac: device?.mac ?? mac(n), hostname: device?.dhcp_name ?? device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
       ips: device?.addresses ?? [prefixes[network] + n],
       profiles: [], allowed: [], ...own, network_id: ids[network], active: n !== 25, wired: !!uplink?.switch_mac, uplink,
       last_seen: n === 25 ? seen - 3600 : seen, effective: [],
