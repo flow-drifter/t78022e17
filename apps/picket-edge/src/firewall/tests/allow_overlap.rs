@@ -134,7 +134,10 @@ async fn an_allow_granted_behind_an_answers_ensure_is_corrected_before_the_answe
         let out = answer.await;
         assert!(!out.servfail() && !out.late, "{secs}: {out:?}");
         h.agrees(&c, &k);
-        assert!(h.kernel[&k] >= start + secs.max(600), "{secs}: the longer of the two");
+        assert!(
+            h.kernel[&k] >= start + secs.max(600),
+            "{secs}: the longer of the two"
+        );
         assert!(c.inflight().is_empty());
         assert_eq!(c.shadow().pending_total(), 0);
     }
@@ -160,7 +163,10 @@ async fn an_answer_behind_an_allow_grant_needs_no_correction() {
         let out = answer.await;
         assert!(!out.servfail() && !out.late, "{secs}: {out:?}");
         h.agrees(&c, &k);
-        assert!(h.kernel[&k] >= start + secs.max(600), "{secs}: the longer of the two");
+        assert!(
+            h.kernel[&k] >= start + secs.max(600),
+            "{secs}: the longer of the two"
+        );
     }
 }
 
