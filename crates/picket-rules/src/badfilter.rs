@@ -445,22 +445,27 @@ fn scan<F: PartialEq>(
         Some(Some((_, f))) => *f,
         _ => rules.get(i).map_or(Flags::NONE, |r| r.flags),
     };
-    // Keyed exceptions and blocks, by reversed key.
+    // Keyed exceptions and blocks, by reversed key. Rewrites by reversed key or, for a pattern,
+    // its text: the flag keeps a pattern whose text equals a reversed key from meeting that key.
     let mut exceptions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut keyed: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut rewrites_by_key: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut rewrites_by_key: HashMap<(bool, &str), Vec<usize>> = HashMap::new();
     for (i, r) in rules.iter().enumerate() {
         if r.is_badfilter() || r.kind.is_browser() {
             continue;
         }
-        let key = match (eff_keys.get(i), r.kind) {
-            (Some(Some(k)), _) => k.as_str(),
-            (_, Kind::Name | Kind::HostMapping) => r.key.as_str(),
-            (_, Kind::Pattern | Kind::Regex) => r.key.as_str(),
+        let (pattern, key) = match (eff_keys.get(i), r.kind) {
+            (Some(Some(k)), _) => (false, k.as_str()),
+            (_, Kind::Name | Kind::HostMapping) => (false, r.key.as_str()),
+            (_, Kind::Pattern | Kind::Regex) => (true, r.key.as_str()),
             _ => continue,
         };
         if r.is_rewrite() {
-            rewrites_by_key.entry(key).or_default().push(i);
+            rewrites_by_key.entry((pattern, key)).or_default().push(i);
+            continue;
+        }
+        // Patterns meet keys and other patterns in `keyed_pattern_cancellations`.
+        if pattern {
             continue;
         }
         if r.is_exception() {
@@ -508,8 +513,6 @@ fn scan<F: PartialEq>(
         for &e in eidx {
             let Some(er) = rules.get(e) else { continue };
             let Some(elevel) = er.level() else { continue };
-            let keyed_kind =
-                matches!(er.kind, Kind::Name | Kind::IpLiteral) || eff.get(e).is_some_and(Option::is_some);
             let ef = flags_of(e);
             let mut check = |bidx: &Vec<usize>, overlap: &dyn Fn(Flags) -> bool| -> Result<(), Exhausted> {
                 budget.spend(u64::try_from(bidx.len()).unwrap_or(u64::MAX))?;
@@ -524,17 +527,13 @@ fn scan<F: PartialEq>(
                 }
                 Ok(())
             };
-            // Same key (or same pattern).
+            // Same key.
             if let Some(bidx) = keyed.get(key) {
                 let same = move |bf: Flags| {
-                    !keyed_kind
-                        || (ef.intersects(Flags::ALL_EXACT) && bf.intersects(Flags::ALL_EXACT))
+                    (ef.intersects(Flags::ALL_EXACT) && bf.intersects(Flags::ALL_EXACT))
                         || (ef.intersects(Flags::ALL_SUBS) && bf.intersects(Flags::ALL_SUBS))
                 };
                 check(bidx, &same)?;
-            }
-            if !keyed_kind {
-                continue;
             }
             // Blocks at a parent with a subdomain flag cover the exception's key.
             let mut parent = *key;
@@ -1323,6 +1322,58 @@ mod tests {
         assert_eq!(r.len(), 2);
         let c = cross_feed_cancellations(&r, &[1, 2]);
         assert!(c.cancellers.is_empty(), "{:?}", c.cancellers);
+    }
+
+    #[test]
+    fn pattern_texts_meet_no_reversed_key() {
+        use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
+        let ctx = crate::modifiers::QueryCtx {
+            qtype: 1,
+            ..Default::default()
+        };
+        let outcome = |r: &[Rule], name: &str| {
+            BundleMatcher::new(BundlePurpose::Block, r.to_vec())
+                .match_dotted(name, &ctx)
+                .outcome
+        };
+        // A pattern whose text equals another rule's reversed key matches other names: the
+        // matcher keeps the block, and the scan reports nothing.
+        for block in ["0.0.0.0 192.0.2.1", "|192.0.2.1^"] {
+            let r = rules(&[block, "@@1.2.0.192"]);
+            assert_eq!(r.len(), 2, "{block}");
+            assert_eq!(r[1].kind, Kind::Pattern, "{block}");
+            assert_eq!(outcome(&r, "192.0.2.1"), Outcome::Block, "{block}");
+            assert_eq!(ip_outcome(&r, "192.0.2.1"), Outcome::Block, "{block}");
+            let c = cross_feed_cancellations(&r, &[1, 2]);
+            assert!(c.cancellers.is_empty(), "{block}: {:?}", c.cancellers);
+            // A pattern that matches the name still cancels it.
+            let r = rules(&[block, "@@192.0.2"]);
+            assert_eq!(r.len(), 2, "{block}");
+            assert_eq!(outcome(&r, "192.0.2.1"), Outcome::Exception, "{block}");
+            let c = cross_feed_cancellations(&r, &[1, 2]);
+            assert!(c.sampled(1, 0), "{block}: {:?}", c.cancellers);
+        }
+        // Identical patterns still meet as the same pattern.
+        let r = rules(&["/ads/", "@@/ads/"]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(outcome(&r[..1], "ads.example"), Outcome::Block);
+        assert_eq!(outcome(&r, "ads.example"), Outcome::Exception);
+        let c = cross_feed_cancellations(&r, &[1, 2]);
+        assert!(c.sampled(1, 0), "{:?}", c.cancellers);
+        // Rewrites likewise: a pattern rewrite and an exception at the reversed key are disjoint.
+        let r = rules(&["1.2.0.192$dnsrewrite=10.0.0.1", "@@|192.0.2.1^$dnsrewrite"]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].kind, Kind::Pattern);
+        assert!(matches!(outcome(&r, "1.2.0.192"), Outcome::Rewrite(_)));
+        let c = cross_feed_cancellations(&r, &[1, 2]);
+        assert!(c.cancellers.is_empty(), "{:?}", c.cancellers);
+        let r = rules(&["ads*.x$dnsrewrite=10.0.0.1", "@@ads*.x$dnsrewrite"]);
+        assert_eq!(r.len(), 2);
+        assert!(matches!(outcome(&r[..1], "ads1.x"), Outcome::Rewrite(_)));
+        assert!(!matches!(outcome(&r, "ads1.x"), Outcome::Rewrite(_)));
+        let c = cross_feed_cancellations(&r, &[1, 2]);
+        assert!(c.sampled(1, 0), "{:?}", c.cancellers);
+        assert_eq!(c.get(1).map(|x| x.kind), Some(CancelKind::RewriteException));
     }
 
     /// `plain` feed lines, as a `plain` feed parses them.
