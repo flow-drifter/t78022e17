@@ -69,7 +69,9 @@ impl DownloadModule for WarmTestModule {
     ) -> Result<ProviderCheck, CheckError> {
         self.0.checks.fetch_add(1, Ordering::SeqCst);
         if self.0.route_skip.load(Ordering::SeqCst) {
-            return Err(CheckError::RouteUnavailable("no route to the test provider".into()));
+            return Err(CheckError::RouteUnavailable(
+                "no route to the test provider".into(),
+            ));
         }
         Err(CheckError::Failed(anyhow::anyhow!("simulated failure")))
     }
@@ -200,8 +202,7 @@ async fn a_warm_start_is_no_successful_check() {
     assert_eq!(failures, 1);
     assert!(failing_since.is_some());
     assert_eq!(
-        last_check,
-        failing_since,
+        last_check, failing_since,
         "the failed check is the feed's last check"
     );
 }
