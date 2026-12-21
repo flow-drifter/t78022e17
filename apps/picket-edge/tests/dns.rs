@@ -5873,6 +5873,87 @@ async fn helper_network_status_change_wakes_heartbeat_immediately() {
     env.shutdown().await;
 }
 
+/// #1528: when the listener moves, the new port's proof and the helper's coverage of it change
+/// close together, in either order. Core gets the final report (the new target, redirected)
+/// promptly, with only explicit wakeups and no periodic heartbeat to fall back on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn final_dns_report_reaches_core_promptly_after_a_port_move() {
+    use picket_api::unifi_nat::{DnsState, Family};
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let core = &env.core;
+    let reported = |port: u16, state: DnsState, after: usize| {
+        core.with(|s| {
+            s.heartbeats.iter().skip(after).any(|hb| {
+                hb.unifi_networks.iter().any(|n| {
+                    n.families.iter().any(|f| {
+                        f.family == Family::Ipv4
+                            && f.target.is_some_and(|t| t.port() == port)
+                            && f.dns == state
+                    })
+                })
+            })
+        })
+    };
+    let mut port = move_to_free_port(&env, &mut cfg).await;
+    assert!(
+        wait_until(T, || reported(port, DnsState::Missing, 0)).await,
+        "the first target is reported"
+    );
+    let iface = core
+        .with(|s| {
+            s.heartbeats
+                .iter()
+                .rev()
+                .find_map(|hb| hb.unifi_networks.iter().find_map(|n| n.interface.clone()))
+        })
+        .unwrap();
+    set_helper_redirect(&h, &iface, port);
+    assert!(
+        wait_until(T, || reported(port, DnsState::Redirect, 0)).await,
+        "the first redirect is reported"
+    );
+    for round in 0..4 {
+        let before = core.with(|s| s.heartbeats.len());
+        let sent = std::time::Instant::now();
+        if round % 2 == 0 {
+            // The helper redirects to the next port first: its coverage changes while the edge
+            // binds and proves the listener there.
+            let next = free_dualstack_port_excluding(&[port]);
+            set_helper_redirect(&h, &iface, next);
+            cfg["listeners"][0]["bind"] = json!(format!("[::]:{next}"));
+            env.set_config(&cfg).await;
+            port = next;
+        } else {
+            // The edge proves the new port first; the helper follows.
+            port = move_to_free_port(&env, &mut cfg).await;
+            set_helper_redirect(&h, &iface, port);
+        }
+        assert!(
+            wait_until(T, || reported(port, DnsState::Redirect, before)).await,
+            "round {round}: the final report reaches core; helper={:?}; last_hb={:?}",
+            h.shared.snapshot().conditions,
+            core.with(|s| s.heartbeats.last().map(|h| h.unifi_networks.clone())),
+        );
+        assert!(
+            sent.elapsed() < Duration::from_secs(6),
+            "round {round}: took {:?}",
+            sent.elapsed()
+        );
+    }
+    env.shutdown().await;
+}
+
 /// Configured DNS listeners always have TCP port priority over the optional UniFi webhook,
 /// including across restarts, wildcard overlaps (`[::]` / `0.0.0.0`), and runtime port moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
