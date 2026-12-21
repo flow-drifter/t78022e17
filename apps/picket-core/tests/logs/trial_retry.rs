@@ -209,8 +209,9 @@ async fn trial_pending_counts_follow_the_selected_gateway() {
         s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await,
         2
     );
-    // Not analysed yet: one more record of e1 (before 15 s), two more of e2 (after it).
-    s.post(vec![on_e1(2, 11)]).await;
+    // Not analysed yet: one more record of e1 (before 15 s), two more of e2 (after it), and one
+    // of e1 from before the trial started, which no count includes.
+    s.post(vec![on_e1(2, 11), on_e1(3, -5)]).await;
     let r = e2.post_logs(&[on_e2(2, 21), on_e2(3, 22)]).await;
     assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
 
