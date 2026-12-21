@@ -81,6 +81,24 @@ function baseRoutes(statusRoute: Route, bulkStatusRoute?: Route): Route[] {
   ];
 }
 
+/** Core's routes for the one saved queue `feed-q`: reads, status, and saves through `save`. */
+function savedQueueRoutes(get: () => SqsQueueDef, save: (queue: SqsQueueDef) => void): Route[] {
+  return [
+    { path: "/sqs-queues", body: () => ({ items: [get()], next_cursor: null }) },
+    { method: "GET", path: "/sqs-queues/feed-q", body: get },
+    {
+      method: "PUT",
+      path: "/sqs-queues/feed-q",
+      body: (c: Call) => {
+        save(c.body as SqsQueueDef);
+        return { entity: get(), effects: { none: true } };
+      },
+    },
+    { path: "/sqs-queues/feed-q/status", body: () => queueStatus() },
+    { path: "/sqs-queue-status", body: () => ({ items: [queueStatus()], next_cursor: null }) },
+  ];
+}
+
 function renderLiveQueue(path = "/queues/feed-q") {
   window.history.replaceState(null, "", path);
   const qc = makeQueryClient({ retry: false });
@@ -699,18 +717,12 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     ];
 
     const api = mockApi([
-      { path: "/sqs-queues", body: () => ({ items: [savedQueue], next_cursor: null }) },
-      { method: "GET", path: "/sqs-queues/feed-q", body: () => savedQueue },
-      {
-        method: "PUT",
-        path: "/sqs-queues/feed-q",
-        body: (c: Call) => {
-          savedQueue = c.body as SqsQueueDef;
-          return { entity: savedQueue, effects: { none: true } };
+      ...savedQueueRoutes(
+        () => savedQueue,
+        (q) => {
+          savedQueue = q;
         },
-      },
-      { path: "/sqs-queues/feed-q/status", body: () => queueStatus() },
-      { path: "/sqs-queue-status", body: () => ({ items: [queueStatus()], next_cursor: null }) },
+      ),
       {
         path: "/proxies",
         body: () =>
@@ -1131,18 +1143,12 @@ describe("SQS queue credentials that Core lists only as missing-secret placehold
   function mockSecretQueue(secretsBody: () => unknown) {
     let savedQueue: SqsQueueDef = { ...BASE_QUEUE, access_key_id: "${secret:aws_key_id}", proxy: undefined };
     const api = mockApi([
-      { path: "/sqs-queues", body: () => ({ items: [savedQueue], next_cursor: null }) },
-      { method: "GET", path: "/sqs-queues/feed-q", body: () => savedQueue },
-      {
-        method: "PUT",
-        path: "/sqs-queues/feed-q",
-        body: (c: Call) => {
-          savedQueue = c.body as SqsQueueDef;
-          return { entity: savedQueue, effects: { none: true } };
+      ...savedQueueRoutes(
+        () => savedQueue,
+        (q) => {
+          savedQueue = q;
         },
-      },
-      { path: "/sqs-queues/feed-q/status", body: () => queueStatus() },
-      { path: "/sqs-queue-status", body: () => ({ items: [queueStatus()], next_cursor: null }) },
+      ),
       { path: "/proxies", body: { items: [], next_cursor: null } },
       { path: "/secrets", body: secretsBody },
       {
