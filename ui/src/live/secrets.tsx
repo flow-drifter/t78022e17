@@ -555,6 +555,7 @@ function SecretDeleteControl({
         references={refsQuery.data}
         referencesPending={refsQuery.isPending}
         referencesError={refsQuery.isError}
+        onRetryReferences={() => void refsQuery.refetch()}
         onDelete={onDelete}
       />
     );

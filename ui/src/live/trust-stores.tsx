@@ -744,6 +744,7 @@ export function LiveTrustStoreInspector({
           references={refsQuery.data}
           referencesPending={refsQuery.isPending}
           referencesError={refsQuery.isError}
+          onRetryReferences={() => void refsQuery.refetch()}
           onDelete={handleDelete}
         />
       </>
