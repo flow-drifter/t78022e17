@@ -1173,3 +1173,133 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(putCalls[2]?.body).toEqual({ firewall: { grace_s: 180 } });
   });
 });
+
+describe("Metrics restart guidance clears when saved settings match the running Core again (#1505)", () => {
+  const BANNER = "Restart Core to apply metrics changes";
+
+  interface MetricsState {
+    enabled: boolean;
+    port: number;
+    bind: string | null;
+  }
+
+  function mockMetricsCore(initial: MetricsState, runningMetrics: string | null) {
+    const metrics: MetricsState = { ...initial };
+    let version = 1;
+    const puts: unknown[] = [];
+    const view = () => {
+      const v = baseSettingsView({ version: `v${version}` });
+      return { ...v, settings: { ...v.settings, metrics: { ...metrics } } };
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/identity",
+        pure: true,
+        body: () =>
+          baseIdentity({ boot_id: "boot-a", services: { ...baseIdentity().services, metrics: runningMetrics } }),
+      },
+      { method: "GET", path: "/settings", pure: true, body: view },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          puts.push(c.body);
+          const b = (c.body as { metrics?: { enabled?: boolean | null; port?: number | null; bind?: string | null } })
+            .metrics;
+          if (b?.enabled !== undefined) metrics.enabled = b.enabled ?? false;
+          if (b?.port !== undefined) metrics.port = b.port ?? corePortDefaults.metrics;
+          if (b?.bind !== undefined) metrics.bind = b.bind;
+          version += 1;
+          return view();
+        },
+      },
+    ]);
+    return puts;
+  }
+
+  async function openMetrics() {
+    renderLive("/settings");
+    const port = await screen.findByLabelText<HTMLInputElement>("Metrics port");
+    return {
+      port,
+      bind: screen.getByLabelText<HTMLInputElement>("Metrics bind address"),
+      toggle: screen.getByRole("switch", { name: "Enable metrics endpoint" }),
+      form: port.closest("form")!,
+    };
+  }
+
+  async function apply(form: HTMLFormElement, puts: readonly unknown[]) {
+    const before = puts.length;
+    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(puts).toHaveLength(before + 1));
+    await waitFor(() => expect(form).not.toHaveAttribute("data-unsaved"));
+  }
+
+  const expectBanner = () => waitFor(() => expect(screen.getByText(BANNER)).toBeInTheDocument());
+  const expectNoBanner = () => waitFor(() => expect(screen.queryByText(BANNER)).not.toBeInTheDocument());
+
+  it("clears after reverting the bind address or disabling, and re-enabling, while the listener runs", async () => {
+    const puts = mockMetricsCore({ enabled: true, port: 9464, bind: null }, "http://192.0.2.10:9464/metrics");
+    const { port, bind, toggle, form } = await openMetrics();
+    expect(screen.queryByText(BANNER)).not.toBeInTheDocument();
+
+    // Bind: none -> an address -> blank again. Core answers the blank bind as null.
+    fireEvent.change(bind, { target: { value: "192.0.2.20" } });
+    await apply(form, puts);
+    await expectBanner();
+    fireEvent.change(bind, { target: { value: "" } });
+    await apply(form, puts);
+    expect(puts.at(-1)).toEqual({ metrics: { bind: null } });
+    await expectNoBanner();
+
+    // Disabling and editing the port in one save, then re-enabling on the running port, clears.
+    fireEvent.click(toggle);
+    fireEvent.change(port, { target: { value: "9465" } });
+    await apply(form, puts);
+    expect(puts.at(-1)).toEqual({ metrics: { enabled: false, port: 9465 } });
+    await expectBanner();
+    fireEvent.click(toggle);
+    fireEvent.change(port, { target: { value: "9464" } });
+    await apply(form, puts);
+    await expectNoBanner();
+
+    // Disabling, then re-enabling on another port than the running listener's, stays pending.
+    fireEvent.click(toggle);
+    await apply(form, puts);
+    await expectBanner();
+    fireEvent.click(toggle);
+    fireEvent.change(port, { target: { value: "19464" } });
+    await apply(form, puts);
+    expect(puts.at(-1)).toEqual({ metrics: { enabled: true, port: 19464 } });
+    await expectBanner();
+  });
+
+  it("clears after disabling metrics again when no listener runs, also when the same save edits the port and bind", async () => {
+    const puts = mockMetricsCore({ enabled: false, port: 9464, bind: null }, null);
+    const { port, bind, toggle, form } = await openMetrics();
+    expect(screen.queryByText(BANNER)).not.toBeInTheDocument();
+
+    // Enable and change the port, then disable.
+    fireEvent.click(toggle);
+    fireEvent.change(port, { target: { value: "19464" } });
+    await apply(form, puts);
+    await expectBanner();
+    fireEvent.click(toggle);
+    await apply(form, puts);
+    expect(puts.at(-1)).toEqual({ metrics: { enabled: false } });
+    await expectNoBanner();
+
+    // Enable on another port, then disable while editing the port and bind in the same save.
+    fireEvent.click(toggle);
+    fireEvent.change(port, { target: { value: "19465" } });
+    await apply(form, puts);
+    await expectBanner();
+    fireEvent.click(toggle);
+    fireEvent.change(port, { target: { value: "19466" } });
+    fireEvent.change(bind, { target: { value: "192.0.2.20" } });
+    await apply(form, puts);
+    expect(puts.at(-1)).toEqual({ metrics: { enabled: false, port: 19466, bind: "192.0.2.20" } });
+    await expectNoBanner();
+  });
+});

@@ -1304,13 +1304,24 @@ function buildAccessRestartChanges(
   currentCert: string,
   currentKey: string,
 ): RestartSettingChange[] {
+  // Core reads the certificate and key files only in file mode, so a side outside it has none,
+  // whatever path is stored. Recording both files on every mode change lets a switch back clear them.
+  const filePath = (tls: string, path: string) => (tls === "file" ? path.trim() : "");
   const changes: RestartSettingChange[] = [];
   if (flags.tlsDirty) changes.push({ path: "web.tls", before: saved.tls, after: currentTls });
-  if (flags.certDirty) {
-    changes.push({ path: "web.cert_file", before: saved.cert, after: currentTls === "file" ? currentCert.trim() : "" });
+  if (flags.tlsDirty || flags.certDirty) {
+    changes.push({
+      path: "web.cert_file",
+      before: filePath(saved.tls, saved.cert),
+      after: filePath(currentTls, currentCert),
+    });
   }
-  if (flags.keyDirty) {
-    changes.push({ path: "web.key_file", before: saved.key, after: currentTls === "file" ? currentKey.trim() : "" });
+  if (flags.tlsDirty || flags.keyDirty) {
+    changes.push({
+      path: "web.key_file",
+      before: filePath(saved.tls, saved.key),
+      after: filePath(currentTls, currentKey),
+    });
   }
   return changes;
 }

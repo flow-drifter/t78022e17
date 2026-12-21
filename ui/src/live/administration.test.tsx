@@ -690,3 +690,120 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
     );
   });
 });
+
+describe("Certificate restart guidance clears when the HTTPS mode is switched back (#1505)", () => {
+  const TLS_BANNER = "Restart Core to apply certificate changes";
+  const PORT_BANNER = "Restart Core to apply administration listener changes";
+  const CERT = "/etc/picket/cert.pem";
+  const KEY = "/etc/picket/key.pem";
+
+  async function chooseOption(label: string, optionText: string) {
+    const trigger = await screen.findByRole("combobox", { name: label });
+    fireEvent.click(trigger);
+    await screen.findByRole("listbox");
+    const opt = await screen.findByRole("option", { name: new RegExp(optionText, "i") });
+    fireEvent.pointerDown(opt);
+    fireEvent.pointerUp(opt);
+    fireEvent.click(opt);
+    await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
+  }
+
+  function mockTlsCore(tls: "managed" | "file") {
+    let state = adminSettings();
+    if (tls === "file") {
+      state.settings.web.tls = "file";
+      state.settings.web.cert_file = CERT;
+      state.settings.web.key_file = KEY;
+      state.stored = ["web.tls", "web.cert_file", "web.key_file"];
+    }
+    const puts: unknown[] = [];
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => adminIdentity() },
+      { method: "GET", path: "/settings", pure: true, body: () => state },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          puts.push(c.body);
+          const b = (
+            c.body as {
+              web?: { tls?: string | null; cert_file?: string | null; key_file?: string | null; port?: number | null };
+            }
+          ).web;
+          const next = structuredClone(state);
+          next.version = `v${puts.length + 1}`;
+          if (b?.tls !== undefined) next.settings.web.tls = b.tls ?? "managed";
+          if (b?.cert_file !== undefined) next.settings.web.cert_file = b.cert_file;
+          if (b?.key_file !== undefined) next.settings.web.key_file = b.key_file;
+          if (typeof b?.port === "number") next.settings.web.port = b.port;
+          state = next;
+          return next;
+        },
+      },
+    ]);
+    return puts;
+  }
+
+  async function apply(form: HTMLFormElement, puts: readonly unknown[]) {
+    const before = puts.length;
+    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(puts).toHaveLength(before + 1));
+    await waitFor(() => expect(form).not.toHaveAttribute("data-unsaved"));
+  }
+
+  function enterFiles(cert: string, key: string) {
+    fireEvent.change(screen.getByLabelText("Certificate file"), { target: { value: cert } });
+    fireEvent.change(screen.getByLabelText("Private key file"), { target: { value: key } });
+  }
+
+  it("clears after managed -> file -> managed and keeps an unrelated pending listener change", async () => {
+    const puts = mockTlsCore("managed");
+    renderLive("/admin");
+    const portInput = await screen.findByLabelText<HTMLInputElement>("Administration port");
+    fireEvent.change(portInput, { target: { value: "9443" } });
+    await apply(portInput.closest("form")!, puts);
+    expect(await screen.findByText(PORT_BANNER)).toBeInTheDocument();
+
+    const accessForm = screen.getByRole("combobox", { name: "HTTPS certificate" }).closest("form")!;
+    await chooseOption("HTTPS certificate", "Certificate files on Core");
+    enterFiles(CERT, KEY);
+    await apply(accessForm, puts);
+    expect(puts.at(-1)).toEqual({ web: { tls: "file", cert_file: CERT, key_file: KEY } });
+    expect(await screen.findByText(TLS_BANNER)).toBeInTheDocument();
+
+    await chooseOption("HTTPS certificate", "Managed by LAN CA");
+    await apply(accessForm, puts);
+    expect(puts.at(-1)).toEqual({ web: { tls: "managed", cert_file: null, key_file: null } });
+    await waitFor(() => expect(screen.queryByText(TLS_BANNER)).not.toBeInTheDocument());
+    expect(screen.getByText(PORT_BANNER)).toBeInTheDocument();
+  });
+
+  it("clears after file -> managed -> file with the same paths and stays pending with another path", async () => {
+    const puts = mockTlsCore("file");
+    renderLive("/admin");
+    const accessForm = (await screen.findByRole("combobox", { name: "HTTPS certificate" })).closest("form")!;
+    expect(screen.queryByText(TLS_BANNER)).not.toBeInTheDocument();
+
+    await chooseOption("HTTPS certificate", "Managed by LAN CA");
+    await apply(accessForm, puts);
+    expect(puts.at(-1)).toEqual({ web: { tls: "managed", cert_file: null, key_file: null } });
+    expect(await screen.findByText(TLS_BANNER)).toBeInTheDocument();
+
+    // Leaving file mode cleared the stored paths: the same ones are entered again.
+    await chooseOption("HTTPS certificate", "Certificate files on Core");
+    enterFiles(CERT, KEY);
+    await apply(accessForm, puts);
+    expect(puts.at(-1)).toEqual({ web: { tls: "file", cert_file: CERT, key_file: KEY } });
+    await waitFor(() => expect(screen.queryByText(TLS_BANNER)).not.toBeInTheDocument());
+
+    // The same round trip with another certificate file is still a change for the running Core.
+    await chooseOption("HTTPS certificate", "Managed by LAN CA");
+    await apply(accessForm, puts);
+    expect(await screen.findByText(TLS_BANNER)).toBeInTheDocument();
+    await chooseOption("HTTPS certificate", "Certificate files on Core");
+    enterFiles("/etc/picket/new-cert.pem", KEY);
+    await apply(accessForm, puts);
+    expect(puts.at(-1)).toEqual({ web: { tls: "file", cert_file: "/etc/picket/new-cert.pem", key_file: KEY } });
+    expect(screen.getByText(TLS_BANNER)).toBeInTheDocument();
+  });
+});

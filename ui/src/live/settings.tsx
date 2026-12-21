@@ -410,6 +410,23 @@ function applySettingEdit(patch: Record<string, unknown>, errors: Record<string,
   }
 }
 
+const METRICS_RESTART_PATHS = ["metrics.enabled", "metrics.port", "metrics.bind"] as const;
+
+/**
+ * The metrics listener as restart guidance compares it: a port or bind only while metrics are
+ * enabled, a blank bind as none, and the port as a number.
+ */
+function metricsListenerValues(
+  metrics: { enabled?: boolean | null; port?: number | null; bind?: string | null } | null | undefined,
+): Record<(typeof METRICS_RESTART_PATHS)[number], unknown> {
+  const enabled = Boolean(metrics?.enabled);
+  return {
+    "metrics.enabled": enabled,
+    "metrics.port": enabled ? (metrics?.port ?? corePortDefaults.metrics) : null,
+    "metrics.bind": enabled ? metrics?.bind?.trim() || null : null,
+  };
+}
+
 type LiveDnsGroups = ReturnType<typeof classifyLiveDnsGroups>;
 
 interface DnsGroupReadiness {
@@ -1442,7 +1459,7 @@ function SettingsEditor({
       setFieldErrors(errors);
       throw new Error(Object.values(errors)[0] ?? "Check the highlighted settings.");
     }
-    const restartPaths = (["metrics.enabled", "metrics.port", "metrics.bind"] as const).filter(
+    const restartPaths = METRICS_RESTART_PATHS.filter(
       (path) => isDirty(path) && settingRequiresRestart(path, savedMetricsEnabled, metricsEnabled),
     );
     setFieldErrors({});
@@ -1454,16 +1471,19 @@ function SettingsEditor({
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
       if (restartPaths.length > 0) {
+        const before = metricsListenerValues(view.settings.metrics);
         const nextMetrics = updated?.settings.metrics;
+        const after = nextMetrics
+          ? metricsListenerValues(nextMetrics)
+          : metricsListenerValues({
+              enabled: metricsEnabled,
+              port: Number(String(effectiveValue("metrics.port")).trim()),
+              bind: String(effectiveValue("metrics.bind")),
+            });
+        // Record every metrics listener path, so turning metrics off also settles a port or bind
+        // edited earlier: they match the running Core again when it runs no metrics listener.
         recordSavedRestartGuidance(qc, identity?.boot_id, {
-          changes: restartPaths.map((path) => {
-            const key = path.slice("metrics.".length) as "enabled" | "port" | "bind";
-            return {
-              path,
-              before: view.settings.metrics?.[key] ?? null,
-              after: nextMetrics?.[key] ?? effectiveValue(path),
-            };
-          }),
+          changes: METRICS_RESTART_PATHS.map((path) => ({ path, before: before[path], after: after[path] })),
         });
       }
       clearEdits();
