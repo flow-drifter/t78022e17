@@ -57,7 +57,6 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
-use picket_api::logs::Stage;
 use picket_rules::rule::PatternSpec;
 use picket_rules::{Kind, Outcome, Rule};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -65,7 +64,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::analysis::{FailPoint, feed_category};
-use super::attribution::{Env, value_qtype};
+use super::attribution::Env;
 use super::evidence::EvidenceRule;
 use super::partition::{Partition, hour_key};
 use super::record::Rec;
@@ -617,16 +616,18 @@ impl RunMatcher {
     }
 }
 
-/// The values of an answered record: the query name, the answer's names and addresses.
-pub fn record_values(r: &Rec) -> Vec<(Stage, Value)> {
-    let mut v: Vec<(Stage, Value)> = Vec::new();
+/// The values of an answered record: the query name, the answer's names and addresses, each
+/// with the record type the edge checks it with.
+pub fn record_values(r: &Rec) -> Vec<(Value, u16)> {
+    let qtype = r.qtype_num();
+    let mut v: Vec<(Value, u16)> = Vec::new();
     if let Some(q) = r.qname_value() {
-        v.push((Stage::Query, q));
+        v.push((q, qtype));
     }
     let av = r.answer_values();
-    for (s, x) in av.staged() {
-        if !v.iter().any(|(_, y)| y == x) {
-            v.push((s, x.clone()));
+    for (_, x, t) in av.staged_with_qtype(qtype) {
+        if !v.iter().any(|(y, _)| y == x) {
+            v.push((x.clone(), t));
         }
     }
     v
@@ -713,8 +714,9 @@ impl<'a> StepMatch<'a> {
         c
     }
 
-    /// Does `entry` count for record `r` at value `value`? (see the module docs).
-    fn counts(&mut self, r: &Rec, entry: &Added, stage: Stage, value: &Value) -> anyhow::Result<bool> {
+    /// Does `entry` count for record `r` at value `value`, checked with record type `vt`? (see
+    /// the module docs).
+    fn counts(&mut self, r: &Rec, entry: &Added, vt: u16, value: &Value) -> anyhow::Result<bool> {
         let env = self.env;
         let Some(versions) = super::replay::parse_versions(&r.versions_json) else {
             return Ok(false);
@@ -752,7 +754,7 @@ impl<'a> StepMatch<'a> {
         if client.undetermined(&cands) {
             return Ok(false);
         }
-        let res = client.eval(&cands, value, value_qtype(stage, value, r.qtype_num()));
+        let res = client.eval(&cands, value, vt);
         Ok(matches!(res.outcome, Outcome::Block))
     }
 
@@ -765,7 +767,7 @@ impl<'a> StepMatch<'a> {
             return Ok(());
         }
         let mut found: Vec<(SeenRun, Arc<Added>, String)> = Vec::new();
-        for (stage, v) in record_values(r) {
+        for (v, vt) in record_values(r) {
             if !want(&v) {
                 continue;
             }
@@ -777,7 +779,7 @@ impl<'a> StepMatch<'a> {
                     continue;
                 }
                 self.work = self.work.saturating_add(1);
-                if self.counts(r, a, stage, &v)? {
+                if self.counts(r, a, vt, &v)? {
                     found.push((run.clone(), a.clone(), v.text()));
                 }
             }
@@ -845,7 +847,7 @@ pub fn answered_rows(recs: &[Rec]) -> (Answered, Answered) {
             continue;
         }
         let p = r.profile.clone().unwrap_or_default();
-        for (_, v) in record_values(r) {
+        for (v, _) in record_values(r) {
             match v {
                 Value::Name(_) => {
                     names.insert((value_key(&v), p.clone()));

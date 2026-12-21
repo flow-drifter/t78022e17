@@ -361,6 +361,241 @@ async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
     assert_eq!(key, "7.100.51.198", "recorded under the reversed key");
 }
 
+/// Replay checks each answer value with the type of the record that carried it, as the edge's
+/// response checks do: an AAAA record holding the IPv4-mapped `::ffff:198.51.100.7` is checked as
+/// `AAAA` (the edge logs it as `198.51.100.7`), an A record as `A`, and an HTTPS hint with the
+/// query's type, whether the answer comes from the logged wire or the preview. Attribution, trial
+/// results and the cold check all agree with the edge (#1594).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answer_values_take_the_type_of_their_record() {
+    use base64::Engine as _;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::rdata::{A, AAAA, NULL};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    manual_feed(&s.c, "f-type", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-type",
+        "||198.51.100.7^$dnstype=AAAA\n||198.51.100.8^$dnstype=A\n||198.51.100.9^$dnstype=HTTPS\n\
+         ||2001:db8::5^$dnstype=AAAA\n",
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-type",
+        json!({"id": "b-type", "name": "b-type", "feeds": [{"feed": "f-type"}]}),
+    )
+    .await;
+    let type_head = build(&s.c, "b-type").await.expect("b-type head");
+    manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
+    save(&s.c, "f-allow", "||198.51.100.7^$dnstype=AAAA\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "allow-b",
+        json!({"id": "allow-b", "name": "allow-b", "purpose": "allow", "feeds": [{"feed": "f-allow"}]}),
+    )
+    .await;
+    let allow_head = build(&s.c, "allow-b").await.expect("allow head");
+    manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
+    save(&s.c, "f-cold", "0.0.0.0 198.51.100.7\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-cold",
+        json!({"id": "b-cold", "name": "b-cold", "feeds": [{"feed": "f-cold", "tier": "cold"}]}),
+    )
+    .await;
+    let cold_head = build(&s.c, "b-cold").await.expect("cold head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-type",
+        json!({"id": "p-type", "name": "p-type", "block": ["b-type"]}),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-trial",
+        json!({"id": "p-trial", "name": "p-trial", "block": [], "trial_bundles": ["b-type"]}),
+    )
+    .await;
+    put_entity(
+        &s.c,
+        "profiles",
+        "p-cold",
+        json!({"id": "p-cold", "name": "p-cold", "allow": ["allow-b"], "block": ["b-cold"]}),
+    )
+    .await;
+    publish(&s, "p-type").await;
+    publish(&s, "p-trial").await;
+    let config = publish(&s, "p-cold").await;
+    let versions = json!({"config": short(&config), "bundles": {
+        "b-type": short(&type_head), "allow-b": short(&allow_head), "b-cold": short(&cold_head)}});
+    // After the trial started: a record from before it is never checked.
+    time.advance(std::time::Duration::from_secs(1));
+    let now = time.now();
+
+    // A logged answer for `qname` of type `qtype`, holding `rdata`.
+    let wire = |qname: &str, qtype: RecordType, rdata: RData| {
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        let qn = Name::from_ascii(format!("{qname}.")).unwrap();
+        msg.add_query(Query::query(qn.clone(), qtype));
+        msg.add_answer(Record::from_rdata(qn, 60, rdata));
+        base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap())
+    };
+    let mapped = |last: u8| RData::AAAA(AAAA(Ipv4Addr::new(198, 51, 100, last).to_ipv6_mapped()));
+    let a = |last: u8| RData::A(A(Ipv4Addr::new(198, 51, 100, last)));
+    let hint = |last: u8| {
+        let params = [("ipv4hint".to_string(), format!("198.51.100.{last}"))];
+        RData::Unknown {
+            code: RecordType::HTTPS,
+            rdata: NULL::with(picket_wire::svcb::rewrite_rdata(1, ".", &params).unwrap()),
+        }
+    };
+    let step5 = |value: &str| {
+        json!({"step": 5, "bundle": "b-type", "key": value, "kind": "ip", "stage": "answer_ip",
+               "value": value})
+    };
+
+    // Attribution: step-5 blocks by `b-type`.
+    // 1. A mapped AAAA answer from the logged wire.
+    let mut r1 = rec(
+        &s,
+        1,
+        now,
+        "m1.example",
+        "block",
+        step5("198.51.100.7"),
+        ("p-type", &versions),
+    );
+    r1["qtype"] = json!("AAAA");
+    r1["response"] = json!(wire("m1.example", RecordType::AAAA, mapped(7)));
+    // 2. The same answer from the preview only: the edge logs the mapped address as IPv4.
+    let mut r2 = rec(
+        &s,
+        2,
+        now,
+        "m2.example",
+        "block",
+        step5("198.51.100.7"),
+        ("p-type", &versions),
+    );
+    r2["qtype"] = json!("AAAA");
+    r2["answers"] = json!(["198.51.100.7"]);
+    // 3. Control: an ordinary A answer against `$dnstype=A`.
+    let mut r3 = rec(
+        &s,
+        3,
+        now,
+        "a3.example",
+        "block",
+        step5("198.51.100.8"),
+        ("p-type", &versions),
+    );
+    r3["response"] = json!(wire("a3.example", RecordType::A, a(8)));
+
+    // Trial results: allowed answers checked against trial bundle `b-type`.
+    let trial = |seq: u64, qname: &str, qtype: &str| {
+        let mut r = rec(&s, seq, now, qname, "allow", Value::Null, ("p-trial", &versions));
+        r["qtype"] = json!(qtype);
+        r
+    };
+    // 11. Mapped AAAA against `$dnstype=AAAA`: would block.
+    let mut r11 = trial(11, "t11.example", "AAAA");
+    r11["response"] = json!(wire("t11.example", RecordType::AAAA, mapped(7)));
+    // 12. Mapped AAAA against `$dnstype=A`: no.
+    let mut r12 = trial(12, "t12.example", "AAAA");
+    r12["response"] = json!(wire("t12.example", RecordType::AAAA, mapped(8)));
+    // 13. Mapped AAAA from the preview against `$dnstype=AAAA`: would block.
+    let mut r13 = trial(13, "t13.example", "AAAA");
+    r13["answers"] = json!(["198.51.100.7"]);
+    // 14. Control: an A answer against `$dnstype=A` would block; 15. against `$dnstype=AAAA`, no.
+    let mut r14 = trial(14, "t14.example", "A");
+    r14["response"] = json!(wire("t14.example", RecordType::A, a(8)));
+    let mut r15 = trial(15, "t15.example", "A");
+    r15["response"] = json!(wire("t15.example", RecordType::A, a(7)));
+    // 16. Control: an ordinary AAAA answer against `$dnstype=AAAA`: would block.
+    let mut r16 = trial(16, "t16.example", "AAAA");
+    r16["response"] = json!(wire(
+        "t16.example",
+        RecordType::AAAA,
+        RData::AAAA(AAAA("2001:db8::5".parse::<Ipv6Addr>().unwrap()))
+    ));
+    // 17. An HTTPS `ipv4hint` against `$dnstype=HTTPS`, from the wire and (18) from the preview:
+    //     would block, at the svcb stage.
+    let mut r17 = trial(17, "t17.example", "HTTPS");
+    r17["response"] = json!(wire("t17.example", RecordType::HTTPS, hint(9)));
+    let mut r18 = trial(18, "t18.example", "HTTPS");
+    r18["answers"] = json!(["198.51.100.9"]);
+
+    // Cold check: `allow-b` allows 198.51.100.7 only as AAAA; `b-cold` holds it as a cold key.
+    let cold = |seq: u64, qname: &str, qtype: &str| {
+        let mut r = rec(&s, seq, now, qname, "allow", Value::Null, ("p-cold", &versions));
+        r["qtype"] = json!(qtype);
+        r["cold_unchecked"] = json!(["b-cold"]);
+        r
+    };
+    // 21. A mapped AAAA answer: allowed, so the edge never reached the cold stage for it.
+    let mut r21 = cold(21, "c21.example", "AAAA");
+    r21["response"] = json!(wire("c21.example", RecordType::AAAA, mapped(7)));
+    // 22. Control: an A answer reaches `b-cold`, whose cold key blocks it.
+    let mut r22 = cold(22, "c22.example", "A");
+    r22["response"] = json!(wire("c22.example", RecordType::A, a(7)));
+
+    s.post(vec![r1, r2, r3, r11, r12, r13, r14, r15, r16, r17, r18, r21, r22])
+        .await;
+    s.drain().await;
+
+    for seq in [1, 2, 3] {
+        let (status, m) = attribution(&s, now, seq);
+        assert_eq!(status, "complete", "record {seq}: {m}");
+        assert_eq!(m["self_check"], "ok", "record {seq}: {m}");
+        assert_eq!(m["decisive"], json!([5, "b-type"]), "record {seq}: {m}");
+    }
+    let would_block = |seq: u64| -> Option<String> {
+        let n: i64 = s.part(
+            now,
+            &format!("SELECT count(*) FROM would_blocks WHERE seq = {seq}"),
+        );
+        (n > 0).then(|| s.part(now, &format!("SELECT stage FROM would_blocks WHERE seq = {seq}")))
+    };
+    assert_eq!(
+        would_block(11).as_deref(),
+        Some("answer_ip"),
+        "mapped AAAA is AAAA"
+    );
+    assert_eq!(would_block(12), None, "mapped AAAA is not A");
+    assert_eq!(
+        would_block(13).as_deref(),
+        Some("answer_ip"),
+        "a preview's mapped AAAA is AAAA"
+    );
+    assert_eq!(would_block(14).as_deref(), Some("answer_ip"), "A is A");
+    assert_eq!(would_block(15), None, "A is not AAAA");
+    assert_eq!(would_block(16).as_deref(), Some("answer_ip"), "AAAA is AAAA");
+    assert_eq!(
+        would_block(17).as_deref(),
+        Some("svcb"),
+        "a hint takes the query's type"
+    );
+    assert_eq!(
+        would_block(18).as_deref(),
+        Some("svcb"),
+        "a preview's hint takes the query's type"
+    );
+    let cold_check =
+        |seq: u64| s.part::<String>(now, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
+    assert_eq!(cold_check(21), "ok", "the allow bundle allows the mapped AAAA");
+    assert_eq!(cold_check(22), "missed", "the A answer reaches the cold key");
+}
+
 /// N19 (core.md §6 step 4; README §2 Bounded): a value with more candidate rules than replay
 /// reads ([`picket_core::logs::replay::MAX_CANDIDATES`]) is replayed partially: its attribution
 /// is `incomplete` and skips the self-check, so no `attribution_mismatch` only a person could
