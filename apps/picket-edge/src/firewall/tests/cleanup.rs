@@ -7,6 +7,8 @@
 
 use super::*;
 
+use futures_util::FutureExt as _;
+
 /// How far apart reconciles asked for on account of failed or refused ops run here.
 const EVERY: Duration = Duration::from_millis(200);
 const T: Duration = Duration::from_secs(20);
@@ -159,7 +161,19 @@ async fn a_shortening_the_helper_fails_is_sent_again_until_it_lands() {
     assert!(c.shadow().get(&k).is_some_and(|e| !e.unconfirmed && e.ext == 0));
 }
 
-/// The same cleanup refused by the full queue: a reconcile follows once it drains.
+/// Fills the fast queue while the helper takes a moment over one request: the queue drains
+/// right after.
+async fn saturate_briefly(c: &FwClient, f: &Fake) {
+    f.st().delay = Duration::from_millis(300);
+    let filler = pkey("10.255.0.1", "13.0.0.0");
+    let first = FwClient::op(OpKind::Delete, filler, 1, None);
+    assert!(c.fast_tx.try_send(first).is_ok());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    fill(c);
+}
+
+/// The same cleanup refused by the full queue, which drains at once (usually within the second
+/// the map changed the key): a reconcile follows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cleanup_the_full_queue_refused_lands_once_it_drains() {
     for shorten in [false, true] {
@@ -167,7 +181,7 @@ async fn cleanup_the_full_queue_refused_lands_once_it_drains() {
         let k = pkey("192.168.1.50", "100.64.1.4");
         let c = granted(&f, k).await;
         let sent = ops_on(&f, &k).len();
-        saturate(&c, &f).await;
+        saturate_briefly(&c, &f).await;
         if shorten {
             c.retime_allow(&device(), &[k], 60);
             assert!(c.shadow().get(&k).is_some_and(|e| e.unconfirmed));
@@ -241,4 +255,46 @@ async fn a_shortening_that_missed_the_kernel_is_compared_by_a_reconcile_at_once(
         let shortened: Vec<FwKey> = d.shortenings.iter().map(|(k, _)| *k).collect();
         assert_eq!(shortened, [k], "{res:?}");
     }
+}
+
+/// A correction that lowers the kernel's entry is cleanup too: after a removal and then the
+/// correction for the answer whose `ensure` was out both fail, a reconcile compares the key
+/// even within the second the answer's ack recorded it.
+#[tokio::test]
+async fn a_correction_failing_after_a_failed_removal_is_compared_by_a_reconcile_at_once() {
+    let (c, mut rx, _d) = super::confirm::manual();
+    let k = pkey("192.168.1.10", "100.64.1.6");
+    let start = c.now_s();
+    {
+        let mut sh = c.shadow();
+        sh.upsert(k, 0, Some(start + 600), 1, start);
+        sh.unconfirm(&k);
+    }
+    let fw = ProfileFirewall::default();
+    let mut answer = Box::pin(ensure(&c, &fw, "100.64.1.6", 60));
+    assert!((&mut answer).now_or_never().is_none());
+    // The allow ends: its delete goes out behind the answer's `ensure`, which carries the
+    // allow's 600 s.
+    c.set_allow(&[k], None);
+    let (sent, delete) = (rx.recv().await.unwrap(), rx.recv().await.unwrap());
+    assert!(sent.record.is_some() && sent.timeout_s >= 590);
+    assert_eq!(delete.kind, OpKind::Delete);
+    c.complete(sent, &OpResult::Ok);
+    let fix = rx.recv().await.unwrap();
+    assert!(
+        fix.record.is_some() && fix.shortening,
+        "the correction lowers the entry"
+    );
+    let failed = OpResult::Failed("permission".into());
+    c.complete(delete, &failed);
+    c.complete(fix, &failed);
+    assert!(
+        c.cleanup_failed.load(Relaxed),
+        "a reconcile is due once the queue drains"
+    );
+    let sh = c.shadow();
+    let kernel = [(SetId::P4, vec![(k, 600)])];
+    let d = reconcile_diff(&sh, &kernel, c.now_s(), start, &Default::default());
+    let shortened: Vec<FwKey> = d.shortenings.iter().map(|(k, _)| *k).collect();
+    assert_eq!(shortened, [k]);
 }

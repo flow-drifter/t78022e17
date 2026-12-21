@@ -342,9 +342,10 @@ struct Op {
     /// timeout was computed from. Rebased to remaining whole seconds at dispatch
     /// ([`FwClient::run_fast`]).
     until: u64,
-    /// True when this recordless `ensure` shortens an existing kernel entry: if its deadline
-    /// passes while queued, [`FwClient::prepare_ensure_batch`] converts it to `Delete` in place
-    /// (preserving FIFO order) rather than dropping the correction.
+    /// True when this `ensure` shortens an existing kernel entry, and so is cleanup should the
+    /// helper fail it. A recordless one whose deadline passes while queued is converted to
+    /// `Delete` in place by [`FwClient::prepare_ensure_batch`] (preserving FIFO order) rather
+    /// than dropped.
     shortening: bool,
 }
 
@@ -979,6 +980,8 @@ impl Drop for Outbox<'_> {
         for op in std::mem::take(&mut self.failed) {
             self.c.complete(op, &OpResult::Unreachable);
         }
+        // The fast task may have drained the queue since it refused them, and be waiting.
+        self.c.dropped_now.notify_one();
     }
 }
 
@@ -1127,6 +1130,9 @@ pub struct FwClient {
     fast_up: AtomicBool,
     /// The fast queue refused ops since a reconcile was last asked for on their account.
     dropped: AtomicBool,
+    /// Woken when `dropped` is set: a fast task waiting on the drained queue asks for the
+    /// reconcile.
+    dropped_now: Notify,
     /// The helper failed a cleanup (a `delete`, or an `ensure` that shortens) since a reconcile
     /// was last asked for on its account: the kernel may hold an entry for longer than the map.
     cleanup_failed: AtomicBool,
@@ -1382,6 +1388,7 @@ impl FwClient {
             fast_hello: AtomicBool::new(false),
             fast_up: AtomicBool::new(false),
             dropped: AtomicBool::new(false),
+            dropped_now: Notify::new(),
             cleanup_failed: AtomicBool::new(false),
             seed_done: Notify::new(),
             status_changed: Notify::new(),
@@ -2284,6 +2291,8 @@ impl FwClient {
                         f.want = want;
                         f.dns_owner = dns_owner;
                         let mut fix = Self::op(OpKind::Ensure, op.key, timeout_s(secs), None);
+                        // It lowers the kernel's entry when the answer's op carried more.
+                        fix.shortening = exp < r.sent_exp;
                         fix.record = Some(Record {
                             dns_exp: want,
                             dns_owner,
@@ -5690,6 +5699,7 @@ impl FwClient {
                         tokio::select! {
                             o = rx.recv() => match o { Some(o) => o, None => return Ok(()) },
                             _ = &mut wake => continue,
+                            () = self.dropped_now.notified() => continue,
                             () = later => continue,
                         }
                     }
