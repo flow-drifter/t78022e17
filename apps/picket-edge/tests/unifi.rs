@@ -2104,6 +2104,35 @@ async fn a_grant_core_cant_confirm_writes_nothing() {
 /// good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_write_core_cant_confirm_at_its_request_waits() {
+    a_write_core_cant_confirm_at_its_request(Unconfirmed::Unmarked).await;
+}
+
+/// As above, while `state.json` can't be written: the write stays marked started, and runs once,
+/// as soon as its marker's removal is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_core_cant_confirm_runs_once_its_unmarking_is_saved() {
+    a_write_core_cant_confirm_at_its_request(Unconfirmed::Unsaved).await;
+}
+
+/// As above, with the write gone from the manifest before `state.json` can be written again: its
+/// marker still goes, with no controller write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_write_core_couldnt_confirm_is_unmarked_once_that_is_saved() {
+    a_write_core_cant_confirm_at_its_request(Unconfirmed::UnsavedThenDropped).await;
+}
+
+/// What follows a write core can't confirm at its request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unconfirmed {
+    /// Its started marker is removed at once.
+    Unmarked,
+    /// `state.json` can't be written as the write turns unconfirmed, then can again.
+    Unsaved,
+    /// As `Unsaved`, and the manifest drops the write before `state.json` can be written.
+    UnsavedThenDropped,
+}
+
+async fn a_write_core_cant_confirm_at_its_request(case: Unconfirmed) {
     let core = MockCore::start().await;
     let d = dirs();
     let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
@@ -2117,11 +2146,21 @@ async fn a_write_core_cant_confirm_at_its_request_waits() {
     })));
     core.changed(&m);
     let mut confirmations = 0;
+    let mut blocked = None;
+    let mut reads = 0;
     while let Ok(Some((inm, permit))) = tokio::time::timeout(T, steps.recv()).await {
         if inm.is_none() {
             confirmations += 1;
             if confirmations == 2 {
                 core.with(|s| s.forbid_config = true);
+                // The write is marked started by now: only the marker's removal can't be saved.
+                if case != Unconfirmed::Unmarked {
+                    blocked = Some(crate::support::block_state_writes(&edge));
+                }
+                // Later fetches go straight through, and the worker reads the controller only once
+                // the pass that couldn't confirm is over.
+                core.resume_config_fetches();
+                reads = f.reads_of("/stat/sta");
             }
         }
         #[expect(clippy::let_underscore_must_use, reason = "the fetch may have given up")]
@@ -2130,13 +2169,50 @@ async fn a_write_core_cant_confirm_at_its_request_waits() {
             break;
         }
     }
+    drop(steps);
     assert_eq!(confirmations, 2, "the write asked core twice");
-    core.resume_config_fetches();
-    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(
+        wait_until(T, || f.reads_of("/stat/sta") > reads).await,
+        "the pass that couldn't confirm ends"
+    );
     assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
     assert!(!edge.state.get().applied.controller_writes.contains_key("w1"));
-    assert!(edge.state.get().unifi_writes_started.is_empty());
+    let started = edge.state.get().unifi_writes_started.clone();
+    if blocked.is_some() {
+        assert_eq!(started, ["w1"], "the marker stays until its removal is saved");
+    } else {
+        assert!(started.is_empty(), "{started:?}");
+    }
     core.with(|s| s.forbid_config = false);
+    if case == Unconfirmed::UnsavedThenDropped {
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env}, "unifi": {"controller": controller},
+            "controller_authority": grant("gen1"),
+        })));
+        core.changed(&m);
+        edge.fetch_now.notify_one();
+        let asked = || edge.controller.requests().writes.iter().any(|w| w.id == "w1");
+        assert!(wait_until(T, || !asked()).await, "the manifest drops w1");
+        assert_eq!(edge.state.get().unifi_writes_started, ["w1"]);
+    }
+    if let Some(path) = blocked {
+        std::fs::remove_dir(&path).unwrap();
+    }
+    if case == Unconfirmed::UnsavedThenDropped {
+        assert!(
+            wait_until(T, || edge.state.get().unifi_writes_started.is_empty()).await,
+            "the marker goes once its removal can be saved"
+        );
+        // The manifest no longer asks for w1, so no pass can write it.
+        assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+        assert!(
+            !edge.state.get().applied.controller_writes.contains_key("w1"),
+            "{:?}",
+            edge.state.get().applied.controller_writes
+        );
+        r.shutdown().await;
+        return;
+    }
     assert!(
         wait_until(T, || edge
             .state
@@ -2150,6 +2226,7 @@ async fn a_write_core_cant_confirm_at_its_request_waits() {
         edge.state.get().applied.controller_writes
     );
     assert_eq!(f.writes_seen().len(), 1);
+    assert!(edge.state.get().unifi_writes_started.is_empty());
     r.shutdown().await;
 }
 
