@@ -1,0 +1,162 @@
+// SQS queue, trust store and secret inspectors refresh their references after a refused delete,
+// and offer Retry in the Delete section when a references refetch fails over cached data (#1512).
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { SecretView, SqsQueueDef, TrustStoreDef } from "@/api/types";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi, reply, type Route } from "@/test/mock-api";
+import { LiveApp } from "./app";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+const QUEUE: SqsQueueDef = {
+  id: "feed-q",
+  name: "Partner events",
+  queue_url: "https://sqs.eu-west-1.amazonaws.com/123456789012/lists",
+  access_key_id: "AKIAIOSFODNN7EXAMPLE",
+  secret_access_key: "${secret:aws_secret}",
+};
+
+const STORE: TrustStoreDef = { id: "internal-ca", name: "Internal CA", mozilla_roots: true, pem: "", certificates: [] };
+
+const SECRET: SecretView = {
+  name: "shared_tok",
+  display_name: "Shared token",
+  source: "local",
+  source_unavailable: false,
+  writable: true,
+  has_value: true,
+  reference: "${secret:shared_tok}",
+  revision: "rev-1",
+  updated_at: "2026-12-10T00:00:00Z",
+  edges: [],
+};
+
+interface Case {
+  noun: string;
+  kind: string;
+  id: string;
+  path: string;
+  deletePath: string;
+  user: { kind: string; id: string; name: string; field: string };
+  routes: Route[];
+}
+
+const CASES: Case[] = [
+  {
+    noun: "SQS queue",
+    kind: "sqs_queue",
+    id: QUEUE.id,
+    path: "/queues/feed-q",
+    deletePath: "/sqs-queues/feed-q",
+    user: { kind: "feed_provider", id: "partner-feed", name: "Partner Feed", field: "trigger.queue" },
+    routes: [
+      { method: "GET", path: "/sqs-queues", pure: true, body: { items: [QUEUE], next_cursor: null } },
+      { method: "GET", path: "/sqs-queues/feed-q", pure: true, body: QUEUE },
+      { method: "GET", path: "/sqs-queue-status", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+    ],
+  },
+  {
+    noun: "trust store",
+    kind: "trust_store",
+    id: STORE.id,
+    path: "/stores/internal-ca",
+    deletePath: "/trust-stores/internal-ca",
+    user: { kind: "upstream", id: "secure-dns", name: "Secure DNS", field: "trust_store" },
+    routes: [
+      { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [STORE], next_cursor: null } },
+      { method: "GET", path: "/trust-stores/internal-ca", pure: true, body: STORE },
+    ],
+  },
+  {
+    noun: "secret",
+    kind: "secret",
+    id: SECRET.name,
+    path: "/secrets/shared_tok",
+    deletePath: "/secrets/shared_tok",
+    user: { kind: "feed_provider", id: "partner-feed", name: "Partner Feed", field: "config.token" },
+    routes: [
+      { method: "GET", path: "/secrets", pure: true, body: { items: [SECRET], next_cursor: null } },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+    ],
+  },
+];
+
+/** The Delete section's own controls: the (unavailable) Delete button and, beside it, Retry. */
+function deleteRow(noun: string): HTMLElement {
+  const button = screen.getByRole("button", { name: `Delete ${noun}` });
+  const row = button.closest(".live-conflict-actions") ?? button.parentElement;
+  if (!(row instanceof HTMLElement)) throw new Error("Expected the Delete section's controls");
+  return row;
+}
+
+describe("Delete sections keep references current (#1512)", () => {
+  for (const c of CASES) {
+    it(`refetches ${c.noun} references after a refused delete and retries a failed refetch from the Delete section`, async () => {
+      let refs: "free" | "fail" | "used" = "free";
+      const api = mockApi([
+        ...c.routes,
+        {
+          method: "GET",
+          path: "/references",
+          refuses: true,
+          body: () => {
+            if (refs === "fail") return reply(503, { error: { code: "unavailable", message: "references unavailable" } });
+            return {
+              kind: c.kind,
+              id: c.id,
+              complete: true,
+              used_by: refs === "used" ? [{ ...c.user, role: "reference", exists: true }] : [],
+              uses: [],
+            };
+          },
+        },
+        {
+          method: "DELETE",
+          path: c.deletePath,
+          refuses: true,
+          body: () => {
+            // Something started using it between the read and the delete; the next read fails.
+            refs = "fail";
+            return reply(409, { error: { code: "in_use", message: `${c.noun} is now in use` } });
+          },
+        },
+      ]);
+      const refReads = () => api.calls.filter((call) => call.method === "GET" && call.path === "/references").length;
+
+      renderLive(c.path);
+      await waitFor(() => {
+        expect(screen.getByRole("button", { name: `Delete ${c.noun}` })).not.toHaveAttribute("aria-disabled");
+      });
+      const readsBeforeDelete = refReads();
+
+      fireEvent.click(screen.getByRole("button", { name: `Delete ${c.noun}` }));
+      fireEvent.click(await screen.findByRole("button", { name: "Confirm delete" }));
+      expect(await screen.findByText(new RegExp(`${c.noun} is now in use`, "i"))).toBeInTheDocument();
+
+      // The refused delete refetches references; that read fails over the cached "not referenced"
+      // answer, so Delete stays unavailable and its own Retry is offered.
+      await waitFor(() => {
+        expect(refReads()).toBeGreaterThan(readsBeforeDelete);
+        expect(screen.getByRole("button", { name: `Delete ${c.noun}` })).toHaveAttribute("aria-disabled", "true");
+      });
+      const retry = await within(deleteRow(c.noun)).findByRole("button", { name: "Retry" });
+
+      refs = "used";
+      fireEvent.click(retry);
+      expect((await screen.findAllByText(c.user.name)).length).toBeGreaterThan(0);
+      await waitFor(() => {
+        expect(within(deleteRow(c.noun)).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      });
+      expect(screen.getByRole("button", { name: `Delete ${c.noun}` })).toHaveAttribute("aria-disabled", "true");
+      expect(api.calls.filter((call) => call.method === "DELETE" && call.path === c.deletePath)).toHaveLength(1);
+    });
+  }
+});

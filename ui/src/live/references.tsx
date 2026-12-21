@@ -554,7 +554,7 @@ export function LiveDeleteSection({
   references: References | undefined;
   referencesPending?: boolean;
   referencesError?: boolean;
-  onRetryReferences?: () => void;
+  onRetryReferences: () => void;
   disabledReason?: string;
   onDelete: () => Promise<void>;
 }>) {
@@ -573,7 +573,7 @@ export function LiveDeleteSection({
     } catch (e) {
       setError(mapWriteError(e).message);
       setConfirming(false);
-      onRetryReferences?.();
+      onRetryReferences();
     } finally {
       setPending(false);
     }
