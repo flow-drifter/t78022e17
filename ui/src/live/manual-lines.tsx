@@ -653,7 +653,9 @@ export function ManualLinesEditor({
                   )
                 }
                 onRemove={() => {
+                  // The open editor follows its row: removing a row above it shifts its index.
                   if (editingIndex === index) setEditingIndex(null);
+                  else if (editingIndex !== null && index < editingIndex) setEditingIndex(editingIndex - 1);
                   mutateRows((list) => list.filter((_, idx) => idx !== index));
                 }}
               />

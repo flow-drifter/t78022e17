@@ -1060,6 +1060,103 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
   });
 
+  describe("removing a line while another line is open in the editor (#1507)", () => {
+    async function openLines(id: string, content: string) {
+      const core = manualCore(id, { content });
+      const api = mockApi([
+        {
+          method: "GET",
+          path: "/feeds",
+          body: { items: [{ id, name: "Manual lines", format: "adblock", category: "mixed", enabled: true }], next_cursor: null },
+        },
+        { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+        { method: "GET", path: `/feeds/${id}/entries`, body: { items: [], next_cursor: null } },
+        { method: "GET", path: `/feeds/${id}/summaries`, body: [] },
+        { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+        { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+        ...core.routes,
+      ]);
+      renderLive(`/feeds/${id}/records`);
+      fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+      await screen.findByRole("table", { name: "Manual source lines" });
+      return api;
+    }
+
+    async function savedBody(api: ReturnType<typeof mockApi>, id: string) {
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+      let body: unknown;
+      await waitFor(() => {
+        const put = api.calls.find((c) => c.method === "PUT" && c.path === `/feeds/${id}/file`);
+        expect(put).toBeDefined();
+        body = put?.body;
+      });
+      return body;
+    }
+
+    it("applies the edit to its own row after a row above it is removed", async () => {
+      const api = await openLines("manual-shift", "||a.example^\n||b.example^\n||c.example^\n||d.example^\n");
+      expect(await screen.findByText("||c.example^")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
+      fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||c-edited.example^" } });
+      fireEvent.click(screen.getByRole("button", { name: "Remove line 1" }));
+
+      // The editor stays on line 3 with the typed text; its neighbour is untouched.
+      expect(screen.getByLabelText<HTMLInputElement>("Line 3 text").value).toBe("||c-edited.example^");
+      expect(screen.getByText("||d.example^")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
+
+      expect(screen.getByText("||c-edited.example^")).toBeInTheDocument();
+      expect(screen.getByText("||d.example^")).toBeInTheDocument();
+      expect(await savedBody(api, "manual-shift")).toBe("||b.example^\n||c-edited.example^\n||d.example^\n");
+    });
+
+    it("keeps the edit on its row with a search filter and repeated lines", async () => {
+      const api = await openLines("manual-filter", "||dup.example^\n||other.example^\n||dup.example^\n||last.example^\n");
+      expect(await screen.findByText("||other.example^")).toBeInTheDocument();
+
+      fireEvent.change(screen.getByLabelText(/Search records/i), { target: { value: "dup" } });
+      await waitFor(() => {
+        expect(screen.queryByText("||other.example^")).not.toBeInTheDocument();
+      });
+      expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
+
+      fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
+      fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||dup-edited.example^" } });
+      fireEvent.click(screen.getByRole("button", { name: "Remove line 1" }));
+
+      expect(screen.getByLabelText<HTMLInputElement>("Line 3 text").value).toBe("||dup-edited.example^");
+      fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
+      expect(screen.getByText("||dup-edited.example^")).toBeInTheDocument();
+      expect(screen.queryByText("||dup.example^")).not.toBeInTheDocument();
+
+      expect(await savedBody(api, "manual-filter")).toBe("||other.example^\n||dup-edited.example^\n||last.example^\n");
+    });
+
+    it("keeps editing the last row after an earlier row is removed and a line is appended", async () => {
+      const api = await openLines("manual-last", "||a.example^\n||b.example^\n||c.example^\n");
+      expect(await screen.findByText("||c.example^")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
+      fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||c-edited.example^" } });
+      fireEvent.click(screen.getByRole("button", { name: "Remove line 1" }));
+      expect(screen.getByLabelText<HTMLInputElement>("Line 3 text").value).toBe("||c-edited.example^");
+
+      // Append a line repeating the edited row's original text.
+      fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||c.example^" } });
+      fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+      expect(screen.getByText("||c.example^")).toBeInTheDocument();
+      expect(screen.getAllByRole("button", { name: "Apply line" })).toHaveLength(1);
+
+      fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
+      // The visible draft matches what is saved.
+      const table = screen.getByRole("table", { name: "Manual source lines" });
+      const cells = Array.from(table.querySelectorAll("code"), (el) => el.textContent);
+      expect(cells).toEqual(["||b.example^", "||c-edited.example^", "||c.example^"]);
+      expect(await savedBody(api, "manual-last")).toBe("||b.example^\n||c-edited.example^\n||c.example^\n");
+    });
+  });
+
   it("sends bare-list rule policy options (redirects, client_rules, browser_changes) on adblock import (#1297)", async () => {
     const { api, textarea } = await openNewFeedImport("bare-policy");
 
