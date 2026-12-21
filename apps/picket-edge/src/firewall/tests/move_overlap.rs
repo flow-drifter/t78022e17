@@ -20,13 +20,17 @@ enum Trigger {
     Answer,
 }
 
-/// The key's entry lapses in a second, and the kernel may lack it (its set is being refilled,
-/// say), so an answer for it sends its own `ensure` and waits for that one.
+/// How long the key's entry has left ([`lapsing`]): far more than a test step takes, so it
+/// lapses only when the test moves the clock on.
+const LEFT: u64 = 30;
+
+/// The key's entry lapses in [`LEFT`] seconds, and the kernel may lack it (its set is being
+/// refilled, say), so an answer for it sends its own `ensure` and waits for that one.
 fn lapsing(c: &FwClient, k: &FwKey) {
     let now = c.now_s();
     let mut sh = c.shadow();
     let e = *sh.get(k).expect("the map holds the key");
-    sh.set_exps(k, now + 1, e.dns_owner, 0, None, now);
+    sh.set_exps(k, now + LEFT, e.dns_owner, 0, None, now);
     sh.unconfirm(k);
 }
 
@@ -59,7 +63,7 @@ async fn a_delete_queued_behind_an_answers_ensure_by_its_own_device_is_corrected
         lapsing(&c, &k);
         let mut answer = Box::pin(ensure_mac(&c, ip, a, k.dst, 600));
         assert!((&mut answer).now_or_never().is_none());
-        c.skew_s.fetch_add(2, Relaxed);
+        c.skew_s.fetch_add(LEFT + 1, Relaxed);
         let mut second = None;
         match trigger {
             Trigger::Neighbour => c.neighbour_event(NeighbourEvent::Gained { mac: a, ip }),
@@ -116,7 +120,7 @@ async fn a_delete_queued_behind_an_adopted_answers_ensure_is_corrected() {
     lapsing(&c, &k);
     let mut answer = Box::pin(ensure(&c, &fw, &dst, 600));
     assert!((&mut answer).now_or_never().is_none());
-    c.skew_s.fetch_add(2, Relaxed);
+    c.skew_s.fetch_add(LEFT + 1, Relaxed);
     c.neighbours.replace(&[(ip, a)]);
     c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
     let ops = h.take();
