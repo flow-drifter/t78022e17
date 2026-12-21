@@ -3261,14 +3261,18 @@ impl BundleManager {
         let mut replaced: Vec<Held> = Vec::new();
         let mut restaged: Vec<(Arc<str>, picket_api::logs::BundleVersion)> = Vec::new();
         // A replaced or dropped union bundle's retained version is waited on too: a query may
-        // hold it through an earlier publication of that union, not the one replaced.
-        let held_of = |old: &Arc<Bundle>| {
-            std::iter::once(Held::of(Arc::downgrade(old)))
-                .chain(old.previous().map(|p| Held::of(Arc::downgrade(p))))
+        // hold it through an earlier publication of that union, not the one replaced. A version
+        // the new one still retains is left to the retained versions' accounting below.
+        let held_of = |old: &Arc<Bundle>, kept: Option<&Arc<Bundle>>| -> Vec<Held> {
+            std::iter::once(old)
+                .chain(old.previous())
+                .filter(|v| !kept.is_some_and(|k| Arc::ptr_eq(v, k)))
+                .map(|v| Held::of(Arc::downgrade(v)))
+                .collect()
         };
         for (k, b) in staged {
             if let Some(old) = ab.bundles.get(k.as_str()) {
-                replaced.extend(held_of(old));
+                replaced.extend(held_of(old, b.previous()));
             }
             let k: Arc<str> = k.into();
             restaged.push((Arc::clone(&k), b.versions()));
@@ -3282,7 +3286,7 @@ impl BundleManager {
         ab.bundles.retain(|k, old| {
             let named = cfg.bundles.contains_key(&**k);
             if !named {
-                replaced.extend(held_of(&*old));
+                replaced.extend(held_of(&*old, None));
             }
             named
         });
