@@ -418,22 +418,31 @@ impl Loader<'_> {
     /// (streamed, verified) from a copy under any bundle, else downloaded straight to disk: nothing
     /// is read into memory, so a cache hit charges nothing to the step. Nothing is kept on an edge
     /// that keeps no files; a copy that can't be made now is reported and left, as a failed write
-    /// of a fetched file is.
+    /// of a fetched file is, and nothing is written during an update trial, which must leave the
+    /// store as it found it.
     async fn keep_rich(&self, id: &str) {
+        if self.mgr.in_trial() {
+            return;
+        }
         let Ok(Some(write)) = hot_write_root(self.edge).await else {
             return;
         };
         let dest = store::blob_path(&write, Tree::Hot, self.bundle, id);
         let (roots, id2, dest2) = (store::hot_read_roots(self.edge), id.to_owned(), dest.clone());
         // Every bundle directory, not only the recorded ones: the copy may be under a bundle
-        // activated earlier in this same attempt.
+        // activated earlier in this same attempt. Real directories and files only: no link is
+        // followed out of the store.
         let sources = blocking(move || {
+            let is_dir = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
             roots
                 .iter()
                 .filter_map(|root| std::fs::read_dir(root).ok())
                 .flat_map(|rd| rd.flatten())
-                .map(|e| e.path().join("blobs").join(&id2))
-                .filter(|p| *p != dest2)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path().join("blobs"))
+                .filter(|blobs| is_dir(blobs))
+                .map(|blobs| blobs.join(&id2))
+                .filter(|p| *p != dest2 && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
                 .collect::<Vec<_>>()
         })
         .await

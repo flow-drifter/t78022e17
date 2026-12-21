@@ -2864,6 +2864,17 @@ async fn shared_rich_json_outlives_the_other_bundle(together: bool, budget_mib: 
     assert!(wait_until(T, || !copy("a").exists()).await, "a's files collected");
     assert!(copy("b").exists(), "b keeps its own copy");
     assert!(blocked(&r, "two.example").await);
+    assert!(
+        wait_until(T, || r
+            .edge
+            .state
+            .get()
+            .configs
+            .first()
+            .is_some_and(|c| c.hash == core.config_id()))
+        .await,
+        "the config is stored"
+    );
     r.shutdown().await;
 
     // Core down: b starts from its own copy.
@@ -2891,7 +2902,8 @@ async fn a_shared_rich_json_activated_together_outlives_the_other_bundle() {
     shared_rich_json_outlives_the_other_bundle(true, None).await;
 }
 
-/// The copy a cache hit keeps is streamed from disk, never read into the step's allowance.
+/// The same under a 1 MiB bundle budget: the copy a cache hit keeps is streamed disk to disk, so
+/// the step needs no allowance for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shared_rich_json_outlives_the_other_bundle_under_a_tight_budget() {
     shared_rich_json_outlives_the_other_bundle(false, Some(1)).await;
