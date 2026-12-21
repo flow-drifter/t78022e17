@@ -222,17 +222,25 @@ def sonar_get_json(
 
     request = urllib.request.Request(url, headers=headers, method="GET")
     opener = _build_https_opener()
-    try:
-        with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")[:300]
-        raise SonarApiError(
-            f"SonarQube Cloud API HTTP {exc.code} for {path}: {body}",
-            status=exc.code,
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise SonarApiError(f"SonarQube Cloud API request failed for {path}: {exc}") from exc
+    retries = 0
+    while True:
+        try:
+            with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            with exc:
+                body = exc.read().decode("utf-8", errors="replace")[:300]
+            raise SonarApiError(
+                f"SonarQube Cloud API HTTP {exc.code} for {path}: {body}",
+                status=exc.code,
+            ) from exc
+        except (urllib.error.URLError, ConnectionResetError) as exc:
+            # urllib wraps resets during open, but a response read can raise one directly.
+            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+            if not isinstance(reason, ConnectionResetError) or retries >= 2:
+                raise SonarApiError(f"SonarQube Cloud API request failed for {path}: {exc}") from exc
+            retries += 1
+            time.sleep(retries)
 
 
 def lookup_analyzed_sha(

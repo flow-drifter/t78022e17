@@ -107,6 +107,9 @@ async fn queue_status(c: &Core) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_nudges_exactly_the_subscribers_it_matches() {
     let (srv, q, _) = servers().await;
+    // A receive can straddle the subscriber edit below. Core leaves that batch
+    // undeleted for SQS to deliver again under the new configuration.
+    q.lock().unwrap().redeliver = true;
     let c = three_subscribers(&srv, &q).await;
 
     deliver(&c, &q, "m1", r#"{"list": "a", "version": 9}"#).await;

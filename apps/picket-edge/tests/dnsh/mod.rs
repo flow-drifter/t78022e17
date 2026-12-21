@@ -29,6 +29,36 @@ use picket_rules::matcher::BundlePurpose;
 
 pub const T: Duration = Duration::from_secs(10);
 
+/// Hold a port on both protocols. Stay outside the ephemeral range so an outgoing
+/// socket cannot take it between release and restart. Vary the search across parallel tests.
+pub fn reserve_dns_port(ip: IpAddr, exclude: &[u16]) -> (std::net::TcpListener, std::net::UdpSocket) {
+    use rand::seq::SliceRandom;
+
+    let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| {
+            let mut bounds = range.split_whitespace();
+            let low = bounds.next()?.parse::<u16>().ok()?;
+            let high = bounds.next()?.parse::<u16>().ok()?;
+            (low <= high).then_some(low..=high)
+        })
+        // Without procfs, avoid the usual Linux ephemeral range and all higher ports.
+        .unwrap_or(32768..=u16::MAX);
+    let mut ports: Vec<_> = (1024..=u16::MAX)
+        .filter(|p| !ephemeral.contains(p) && !exclude.contains(p))
+        .collect();
+    ports.shuffle(&mut rand::rng());
+    for port in ports {
+        let at = SocketAddr::new(ip, port);
+        if let Ok(tcp) = std::net::TcpListener::bind(at)
+            && let Ok(udp) = std::net::UdpSocket::bind(at)
+        {
+            return (tcp, udp);
+        }
+    }
+    panic!("no free TCP and UDP port outside the ephemeral range");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Raw messages
 

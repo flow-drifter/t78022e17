@@ -1116,10 +1116,10 @@ async fn drain_101_headers(
 async fn finish_ws_upgrade(
     client_end: tokio::io::DuplexStream,
     conn: tokio::task::JoinHandle<hyper::Result<()>>,
-) -> tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream> {
+) -> tokio_tungstenite::WebSocketStream<tokio::io::BufReader<tokio::io::DuplexStream>> {
     let client_end = drain_101_headers(client_end, conn).await;
     tokio_tungstenite::WebSocketStream::from_raw_socket(
-        client_end,
+        tokio::io::BufReader::with_capacity(1, client_end),
         tokio_tungstenite::tungstenite::protocol::Role::Client,
         None,
     )
@@ -1264,7 +1264,7 @@ async fn an_alert_emitted_during_the_upgrade_reaches_the_websocket() {
 /// - a lagged receiver whose session was revoked.
 #[tokio::test(flavor = "multi_thread")]
 async fn revoked_or_expired_websocket_stops_before_buffered_events() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
     let time = picket_core::clock::ManualTime::new();
     let c = start_core_at(Some(json!({"web": {"tls": "off", "session_idle": "5m"}})), &time).await;
     settled(&c).await;
@@ -1403,23 +1403,8 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     let s3 = cookie_for(&new_session(&c.state));
     let (client_end, conn) = start_held_ws_upgrade(&c, &s3).await;
     let mut ws = finish_ws_upgrade(client_end, conn).await;
-    raise_and_flush_alert(&c, "feed_held:warmup-before-idle").await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match ws.next().await {
-                Some(Ok(tokio_tungstenite::tungstenite::Message::Text(t))) => {
-                    let v: Value = serde_json::from_str(&t).unwrap();
-                    if v["type"] == "alert" {
-                        return;
-                    }
-                }
-                Some(Ok(_)) => continue,
-                other => panic!("expected warmup alert before advancing clock, got {other:?}"),
-            }
-        }
-    })
-    .await
-    .expect("warmup alert should prove pump initialized next_ping at t0");
+    let warmup = raise_and_flush_alert(&c, "feed_held:warmup-before-idle").await;
+    wait_for_alert(&mut ws, warmup, Duration::from_secs(5)).await;
     time.advance(Duration::from_secs(290));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -1432,8 +1417,27 @@ async fn revoked_or_expired_websocket_stops_before_buffered_events() {
     })
     .await
     .expect("ping at +290s should arrive");
+
+    // The clock jump also wakes jobs. Queue a heartbeat in case no job frame
+    // follows the ping, then peek one byte to prove a frame is in flight.
+    // Both frames exceed 32 bytes. Even with read-ahead from the ping and
+    // the one-byte peek, the 16-byte pipe keeps the writer on that frame.
+    c.state
+        .events
+        .send("edge_status", json!({"edge": "e", "event": "heartbeat"}));
+    let pending = tokio::time::timeout(Duration::from_secs(5), ws.get_mut().fill_buf())
+        .await
+        .expect("expected a frame in flight before idle expiry")
+        .unwrap();
+    assert!(!pending.is_empty());
     time.advance(Duration::from_secs(15));
     raise_and_flush_alert(&c, "feed_held:after-idle-expiry").await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("the pre-expiry frame should drain"),
+        Some(Ok(tokio_tungstenite::tungstenite::Message::Text(_)))
+    ));
     match tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
         .expect("idle-expired socket should close on alert enqueue")
