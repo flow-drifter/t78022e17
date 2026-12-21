@@ -1378,6 +1378,116 @@ fn a_step_over_the_budget_besides_the_staged_one_drops_a_layer_listed_or_is_refu
     assert!(p.batches.is_empty());
 }
 
+/// The highest peak of `bundle`'s steps in `steps` from `start`, as [`first_over`] counts it.
+fn bundle_peak(start: u64, steps: &[ObjectStep], bundle: &str) -> u64 {
+    let mut r = start;
+    let mut peak = 0;
+    for st in steps {
+        let p = r
+            .saturating_add(st.builds)
+            .saturating_add(st.scratch)
+            .saturating_add(st.margin);
+        if st.bundle.as_deref() == Some(bundle) {
+            peak = peak.max(p);
+        }
+        r = r.saturating_add(st.builds).saturating_sub(st.frees);
+    }
+    peak
+}
+
+/// #1483: a step before the staged one over the budget drops a layer, and the staged step, over
+/// it too, then splits the staged group as when it is the first. (The re-plan only dropped
+/// layers, and refused the attempt at the staged step.) A step over the budget even without the
+/// layer is still refused.
+#[test]
+fn an_earlier_step_and_the_staged_one_over_the_budget_split_the_staged_group() {
+    let mut w = World::default();
+    w.run(&block("ads", &["||a.test^", "@@||b.a.test^", "||anchor.test^"]));
+    w.run(&hinted(block("big", &["||big.test^"]), 0, 0));
+    w.run(&block("st1", &["||s1.test^"]));
+    w.run(&block("st2", &["||s2.test^"]));
+    let old = policy(
+        &[
+            ("home", profile(&[], &["ads", "big"])),
+            ("work", profile(&[], &["st1", "st2"])),
+        ],
+        64,
+    );
+    w.config(&old);
+    // `ads` loses its exception: a layer, held until phase 3.
+    let t = block("ads", &["||a.test^", "||anchor.test^"]);
+    w.know(&t, "t");
+    // `big`'s step: 1 MiB with 40 of scratch.
+    let big = hinted(block("big", &["||big.test^", "||big2.test^"]), 1, 40);
+    w.know(&big, "big2");
+    // `work`'s block response changes: `st1` and `st2` stage, 20 MiB of parts and 25 of scratch
+    // in the staged step, more than `big`'s 41. Split, each of their steps is under it.
+    let st1 = hinted(block("st1", &["||s1.test^", "||s1b.test^"]), 10, 25);
+    w.know(&st1, "st1-t");
+    let st2 = hinted(block("st2", &["||s2.test^", "||s2b.test^"]), 10, 0);
+    w.know(&st2, "st2-t");
+    let mut next = old.clone();
+    next.profiles.get_mut("work").unwrap().block_response = BlockResponse {
+        kind: BlockResponseType::Nxdomain,
+        ..Default::default()
+    };
+    let tg = target(
+        &next,
+        &[("ads", "t"), ("big", "big2"), ("st1", "st1-t"), ("st2", "st2-t")],
+    );
+    // Step by step, so the layer is in the sequence (at once attaches none).
+    w.step_by_step = true;
+    let p = w.plan(&tg);
+    assert_eq!(p.outcome, Outcome::Normal, "{p:?}");
+    assert!(matches!(p.modes["ads"], Mode::Layer(Layer::Attach(_))));
+    assert!(matches!(p.modes["st1"], Mode::Staged(_)), "{:?}", p.modes["st1"]);
+    // A byte short beside the layer: `big`'s step doesn't fit, and does without it; the staged
+    // step doesn't fit either way.
+    w.outside = p.budget - bundle_peak(p.start, &p.steps, "big") + 1;
+    let p = w.plan(&tg);
+    let Outcome::Degraded(d) = &p.outcome else {
+        panic!("{:?} {:?}", p.outcome, p.modes)
+    };
+    assert_eq!(
+        d.split,
+        vec!["st1".to_owned(), "st2".to_owned(), "ads".to_owned()],
+        "{d:?}"
+    );
+    assert_eq!(d.taint["st1"], vec![StageReason::Profile("work".into())], "{d:?}");
+    assert!(
+        matches!(&d.taint["ads"][..], [StageReason::LayerBudget(_)]),
+        "{d:?}"
+    );
+    assert!(d.dropped.iter().any(|x| x.starts_with("ads:")), "{d:?}");
+    // The normal plan's staged step, as when it is the first over the budget.
+    assert!(d.peak > p.budget && d.headroom < d.peak, "{d:?}");
+    assert!(
+        matches!(p.modes["ads"], Mode::Unprotected(..)),
+        "{:?}",
+        p.modes["ads"]
+    );
+    assert_eq!(p.modes["st1"], Mode::FastPath);
+    assert_eq!(p.modes["st2"], Mode::FastPath);
+    assert!(p.detach.is_empty());
+    assert!(p.steps.last().unwrap().built.is_empty(), "{:?}", p.steps.last());
+    assert!(peak_of(w.resident(), &p.steps) <= p.budget);
+    assert!(p.batches.iter().all(|b| b.peak <= p.budget), "{:?}", p.batches);
+    let f = crate::bundles::unstaged::headroom("t", &p).unwrap();
+    assert_eq!(f["bundles"], serde_json::json!(["st1", "st2", "ads"]));
+    assert_eq!(f["peak_bytes"].as_u64(), Some(d.peak));
+    // A byte short without the layer too: refused at `big`'s step, the staged group not split.
+    w.outside += p.budget - bundle_peak(p.start, &p.steps, "big") + 1;
+    let p = w.plan(&tg);
+    let Outcome::Refused(r) = &p.outcome else {
+        panic!("{:?} {:?}", p.outcome, p.modes)
+    };
+    assert!(
+        r.step.as_deref().is_some_and(|s| s.starts_with("bundle big")),
+        "{r:?}"
+    );
+    assert!(p.batches.is_empty());
+}
+
 /// #261 items 4 and 14: a whole step of a running bundle (a degraded split's `WholeStep`) is
 /// costed as the whole head the executor loads beside it (`admit_whole`, at `whole_cost`): every
 /// part counts, an unchanged one included, it frees what the bundle runs, and its undo loads the

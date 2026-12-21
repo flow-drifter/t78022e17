@@ -83,6 +83,10 @@ a layer:
      it, and the staged step starts a batch of its own;
   3. the degraded split;
   4. refused, naming the step. A whole step that doesn't fit is refused this way.
+
+  Another step over the budget drops layers only. When the staged step is then the first over
+  it, the staged group splits too, re-planned from the normal modes, the normal plan's staged
+  step reported (#1483).
 - **The degraded split** gives each staged bundle a mode:
   - a seed, action, not-loaded or placement reason makes it a whole step;
   - an allow bundle goes into union mode (tier 1);
