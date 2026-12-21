@@ -1410,7 +1410,11 @@ async fn exceptions_meet_ip_ranges_of_other_feeds() {
     for rule in ["@@||192.0.2.1^", "@@||192.0.2.1^|"] {
         let w = &found[rule];
         assert_eq!(
-            (w["proven"].clone(), w["exhaustive"].clone(), w["cancelled"].clone()),
+            (
+                w["proven"].clone(),
+                w["exhaustive"].clone(),
+                w["cancelled"].clone()
+            ),
             (json!(true), json!(true), json!(1)),
             "{w}"
         );
