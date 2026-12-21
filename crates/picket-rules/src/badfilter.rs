@@ -705,42 +705,8 @@ fn ip_range_cancellations<F: PartialEq>(
             },
         }
     }
+    suffix_cancellations(rules, &ranges, &suffixed, feeds, c, budget)?;
     let wins = |exc: &Rule, blk: &Rule| exc.level().zip(blk.level()).is_some_and(|(el, bl)| bl > el);
-    if !suffixed.is_empty() {
-        // The last octets of a range's addresses: every value when it spans as many addresses,
-        // else the values from its first address's to its last's, wrapping around.
-        for &(b, range) in ranges.iter().filter(|(_, range)| range.v4) {
-            budget.spend(3)?;
-            let Some(br) = rules.get(b) else { continue };
-            let (Ok(first), Ok(last)) = (u64::try_from(range.first), u64::try_from(range.last)) else {
-                continue;
-            };
-            for bits in [8u32, 16, 24] {
-                let all = (1u64 << bits).saturating_sub(1);
-                let (from, to) = (first & all, last & all);
-                let (span, wrapped) = if last.saturating_sub(first) >= all {
-                    ((0, all), None)
-                } else if from <= to {
-                    ((from, to), None)
-                } else {
-                    ((from, all), Some((0, to)))
-                };
-                for (from, to) in std::iter::once(span).chain(wrapped) {
-                    let (Ok(from), Ok(to)) = (u32::try_from(from), u32::try_from(to)) else {
-                        continue;
-                    };
-                    for (_, idx) in suffixed.range((bits, from)..=(bits, to)) {
-                        budget.spend(u64::try_from(idx.len()).unwrap_or(u64::MAX))?;
-                        for &e in idx {
-                            if feeds.get(e) != feeds.get(b) && rules.get(e).is_some_and(|er| wins(er, br)) {
-                                c.add(CancelKind::Exception, e, b);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     if !addressed.is_empty() {
         // The exceptions' addresses held by each range: one search per range.
         let index = IpIndex::of(addressed);
@@ -759,6 +725,59 @@ fn ip_range_cancellations<F: PartialEq>(
         return Ok(());
     }
     unproven_patterns(rules, &ranges, &patterns, feeds, c, budget)
+}
+
+/// The exceptions of `suffixed` (by the last octets of the addresses they meet,
+/// [`exception_suffix`]) against the IPv4 `ranges` holding an address ending in them
+/// ([`ip_range_cancellations`]).
+fn suffix_cancellations<F: PartialEq>(
+    rules: &[Rule],
+    ranges: &[(usize, IpRange)],
+    suffixed: &BTreeMap<(u32, u32), Vec<usize>>,
+    feeds: &[F],
+    c: &mut Collector,
+    budget: &mut Budget,
+) -> Result<(), Exhausted> {
+    if suffixed.is_empty() {
+        return Ok(());
+    }
+    let wins = |exc: &Rule, blk: &Rule| exc.level().zip(blk.level()).is_some_and(|(el, bl)| bl > el);
+    for &(b, range) in ranges.iter().filter(|(_, range)| range.v4) {
+        budget.spend(3)?;
+        let Some(br) = rules.get(b) else { continue };
+        for bits in [8u32, 16, 24] {
+            for (from, to) in suffix_spans(&range, bits) {
+                for (_, idx) in suffixed.range((bits, from)..=(bits, to)) {
+                    budget.spend(u64::try_from(idx.len()).unwrap_or(u64::MAX))?;
+                    for &e in idx {
+                        if feeds.get(e) != feeds.get(b) && rules.get(e).is_some_and(|er| wins(er, br)) {
+                            c.add(CancelKind::Exception, e, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The values the last `bits` bits of the addresses of IPv4 `range` take, as inclusive spans: every
+/// value when the range spans as many addresses, else those from its first address's to its
+/// last's, wrapping around.
+fn suffix_spans(range: &IpRange, bits: u32) -> Vec<(u32, u32)> {
+    let all = (1u128 << bits).saturating_sub(1);
+    let (from, to) = (range.first & all, range.last & all);
+    let spans = if range.last.saturating_sub(range.first) >= all {
+        vec![(0, all)]
+    } else if from <= to {
+        vec![(from, to)]
+    } else {
+        vec![(from, all), (0, to)]
+    };
+    spans
+        .into_iter()
+        .filter_map(|(from, to)| Some((u32::try_from(from).ok()?, u32::try_from(to).ok()?)))
+        .collect()
 }
 
 /// The exception `patterns` that may match an address's text of a family with a lower-level range
