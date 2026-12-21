@@ -36,9 +36,12 @@ use crate::files::{
 };
 use crate::install::{run_install, run_uninstall};
 use crate::iptables::{
-    apply_rules, detect_local_gateway_ipv4s, nat_exemption_active, print_status, remove_rules,
+    apply_rules, detect_local_gateway_ipv4s, format_ip_set, live_active_snat_targets, nat_exemption_active,
+    print_status, remove_rules,
 };
-use crate::state::{acquire_controller_lock, load_ledger, state_path_for};
+use crate::state::{
+    acquire_controller_lock, forget_snat_targets, load_ledger, retained_snat_targets, state_path_for,
+};
 use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, cleanup_untracked_unifi_resources, provision_unifi, read_api_key,
     unprovision_unifi,
@@ -255,7 +258,7 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             return Err(err);
         }
     };
-    if let Err(err) = apply_rules(&cfg, &uids, dry_run) {
+    if let Err(err) = apply_rules(&cfg, &uids, &state_path_for(config_path), dry_run) {
         if !dry_run {
             record_failure_if_enabled(
                 cfg.check.status_file.as_deref(),
@@ -643,28 +646,47 @@ fn cmd_provision_unifi(
             );
             return Ok(false);
         }
+        if let Err(err) = forget_replaced_snat_targets(&state_path, cfg.backstop.blackhole_ipv4) {
+            eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
+        }
     }
     if !dry_run && !prep_only && !cfg.backstop.enabled {
         return backstop_snat_left_kernel(
             cfg.backstop.blackhole_ipv4,
+            &state_path,
             "provisioning with the backstop disabled",
         );
     }
     Ok(true)
 }
 
-/// Waits for UniFi to remove deleted Layer 2 SNAT rules from the kernel, so a `remove` or
-/// `uninstall` run straight afterwards isn't refused. `Ok(false)` (after a message) when they stay.
-fn backstop_snat_left_kernel(blackhole_ipv4: Ipv4Addr, after: &str) -> Result<bool> {
-    if wait_backstop_snat_gone(blackhole_ipv4)
+/// After the UniFi SNAT rules were reconciled to `in_use`, forgets the earlier recorded targets
+/// that kernel iptables no longer SNATs to. The rest stay recorded until a later check sees them
+/// gone.
+fn forget_replaced_snat_targets(state_path: &Path, in_use: Ipv4Addr) -> Result<()> {
+    let targets = retained_snat_targets(state_path, in_use)?;
+    let active = live_active_snat_targets(&targets)?;
+    let gone: BTreeSet<Ipv4Addr> = targets.difference(&active).copied().collect();
+    forget_snat_targets(state_path, &gone, Some(in_use))
+}
+
+/// Waits for UniFi to remove deleted Layer 2 SNAT rules, to the configured target and to every
+/// earlier one recorded in the state ledger, from the kernel, so a `remove` or `uninstall` run
+/// straight afterwards isn't refused. Once they are gone the recorded targets are forgotten.
+/// `Ok(false)` (after a message) when they stay, keeping the targets recorded.
+fn backstop_snat_left_kernel(blackhole_ipv4: Ipv4Addr, state_path: &Path, after: &str) -> Result<bool> {
+    let targets = retained_snat_targets(state_path, blackhole_ipv4)?;
+    if wait_backstop_snat_gone(&targets)
         .context("cannot read kernel iptables (*nat) to confirm the Layer 2 SNAT rules are gone")?
     {
+        forget_snat_targets(state_path, &targets, None)?;
         return Ok(true);
     }
     eprintln!(
-        "FAIL: Layer 2 SNAT backstop rules to {blackhole_ipv4} are still in kernel iptables (*nat) \
+        "FAIL: Layer 2 SNAT backstop rules to {} are still in kernel iptables (*nat) \
          {BACKSTOP_SNAT_WAIT_ATTEMPTS}s after {after}; 'remove' and 'uninstall' refuse while they \
-         are there. Check the UniFi NAT rules, then run this command again."
+         are there. Check the UniFi NAT rules, then run this command again.",
+        format_ip_set(&targets)
     );
     Ok(false)
 }
@@ -685,7 +707,7 @@ fn cmd_unprovision_unifi(
     let lock = acquire_controller_lock(&state_path)?;
     unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&state_path))?;
     drop(lock);
-    backstop_snat_left_kernel(cfg.backstop.blackhole_ipv4, "unprovisioning")
+    backstop_snat_left_kernel(cfg.backstop.blackhole_ipv4, &state_path, "unprovisioning")
 }
 
 fn cleanup_unifi_orphans(
@@ -803,7 +825,7 @@ fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
     };
     let state_path = state_path_for(config_path);
     if role == Role::Gateway {
-        remove_rules(blackhole_v4, force)?;
+        remove_rules(blackhole_v4, &state_path, force)?;
     }
     let removed = remove_managed_files(&state_path)?;
     remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;

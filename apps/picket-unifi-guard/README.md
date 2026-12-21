@@ -50,7 +50,10 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        target count.
      - All managed UniFi objects (by exact `_id`), prior singleton values (WAN SLA / NTP), and
        managed local host files (with path, content SHA-256, and `persistent`/`runtime` lifecycle)
-       are tracked in `/data/picket-unifi-guard/unifi-state.json`. Reconciles and uninstalls delete
+       are tracked in `/data/picket-unifi-guard/unifi-state.json`. So is every SNAT target
+       (`backstop.blackhole_ipv4`) provisioned, until kernel iptables no longer SNATs to it:
+       `apply`, `check`, `remove` and `uninstall` keep `PICKET-EGRESS-NAT` while rules to an
+       earlier target are still loaded after the target changes. Reconciles and uninstalls delete
        only tracked IDs and unmodified tracked files; externally modified retired files are never
        blindly deleted, and any untracked `PicketGuard:` controller objects or prefixed host files
        are surfaced as alert-only warnings in `check` / `status` (removable via

@@ -1457,6 +1457,12 @@ fn reconcile_nat_backstop(
         );
     }
 
+    // Record the target before any UniFi rule can SNAT to it, so removal checks still see it after
+    // the configured target changes or the backstop is disabled.
+    if !opts.dry_run && ledger.backstop_snat_targets.insert(cfg.backstop.blackhole_ipv4) {
+        save_unifi_ledger(state_path, ledger)?;
+    }
+
     let existing_groups = list_firewall_groups(site, client)?;
     let (groups, groups_changed) = reconcile_managed_groups(
         cfg,
@@ -2324,7 +2330,13 @@ mod tests {
         assert_eq!(fake.networks[0]["wan_sla"], "prior-sla");
         assert_eq!(fake.ntp()["setting_preference"], "manual");
         assert_eq!(fake.ntp()["ntp_server_1"], "203.0.113.123");
-        // Ledger file is removed cleanly when empty.
+        // Only the SNAT target stays recorded until the kernel is seen without it; then the ledger
+        // file is removed cleanly.
+        let ledger = load_ledger(&state_path).unwrap();
+        assert!(ledger.resources.is_empty() && ledger.prior.is_empty());
+        let recorded = BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]);
+        assert_eq!(ledger.backstop_snat_targets, recorded);
+        crate::state::forget_snat_targets(&state_path, &recorded, None).unwrap();
         assert!(!state_path.try_exists().unwrap());
 
         // Second unprovision --restore-ntp with no remaining snapshot must NOT overwrite NTP
@@ -3040,13 +3052,72 @@ mod tests {
                 .is_none()
         );
 
-        // Full unprovision restores WAN1 to `isp-original-sla` and removes the now-empty ledger file.
+        // Full unprovision restores WAN1 to `isp-original-sla`, and the ledger file goes once the
+        // kernel no longer SNATs to the recorded target.
         unprovision_unifi(&cfg, &mut client, true, Some(&state_path)).unwrap();
         assert_eq!(
             client.0.sites[0].networks[0]["wan_sla"],
             json!("isp-original-sla")
         );
+        let recorded = BTreeSet::from([cfg.backstop.blackhole_ipv4]);
+        crate::state::forget_snat_targets(&state_path, &recorded, None).unwrap();
         assert!(!state_path.try_exists().unwrap_or(false));
+    }
+
+    #[test]
+    fn changed_or_disabled_snat_target_stays_recorded_through_unprovision() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("unifi-state.json");
+        let earlier = Ipv4Addr::new(192, 0, 2, 1);
+        let changed = Ipv4Addr::new(192, 0, 2, 2);
+        let mut client = FakeUnifi::new(
+            vec![json!({
+                "_id": "wan1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""
+            })],
+            vec![],
+        );
+        let ips = vec!["198.51.100.10".parse().unwrap()];
+        let recorded = |state_path: &Path| load_ledger(state_path).unwrap().backstop_snat_targets;
+
+        let cfg = parse_config_str("{}").unwrap();
+        assert_eq!(cfg.backstop.blackhole_ipv4, earlier);
+
+        // Prep-only provisioning creates no SNAT rules, so it records no target.
+        let prep = ProvisionOptions {
+            prep_only: true,
+            ..ready_opts()
+        };
+        provision_unifi(&cfg, &mut client, prep, &ips, Some(&state_path)).unwrap();
+        assert!(recorded(&state_path).is_empty());
+
+        provision_unifi(&cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+        assert_eq!(recorded(&state_path), BTreeSet::from([earlier]));
+
+        // Changing the target replaces the UniFi rules; the earlier target stays recorded because
+        // the kernel may still SNAT to it.
+        let changed_cfg = parse_config_str(r#"{"backstop":{"blackhole_ipv4":"192.0.2.2"}}"#).unwrap();
+        provision_unifi(&changed_cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+        let snat_targets: BTreeSet<&str> = client
+            .nat_rules()
+            .iter()
+            .filter(|r| r["type"] == "SNAT")
+            .filter_map(|r| r["ip_address"].as_str())
+            .collect();
+        assert_eq!(snat_targets, BTreeSet::from(["192.0.2.2"]));
+        assert_eq!(recorded(&state_path), BTreeSet::from([earlier, changed]));
+
+        // Disabling the backstop deletes the UniFi rules and keeps both targets recorded.
+        let disabled_cfg =
+            parse_config_str(r#"{"backstop":{"enabled":false,"blackhole_ipv4":"192.0.2.2"}}"#).unwrap();
+        provision_unifi(&disabled_cfg, &mut client, ready_opts(), &ips, Some(&state_path)).unwrap();
+        assert!(client.nat_rules().is_empty());
+        assert_eq!(recorded(&state_path), BTreeSet::from([earlier, changed]));
+
+        // Unprovisioning removes every tracked resource but not the recorded targets.
+        unprovision_unifi(&disabled_cfg, &mut client, true, Some(&state_path)).unwrap();
+        let ledger = load_ledger(&state_path).unwrap();
+        assert!(ledger.resources.is_empty());
+        assert_eq!(ledger.backstop_snat_targets, BTreeSet::from([earlier, changed]));
     }
 
     #[test]

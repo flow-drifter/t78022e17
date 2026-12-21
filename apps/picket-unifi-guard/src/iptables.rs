@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net};
 
 use crate::config::{GuardConfig, Mode, Proto, ResolvedUids};
+use crate::state::{forget_snat_targets, retained_snat_targets};
 
 pub const USERSPACE_UID_RANGE: &str = "0-4294967294";
 pub const RAW_CHAINS: [&str; 4] = [
@@ -629,7 +631,11 @@ pub struct VerifiedRules {
 /// Verifies IPv4 `*raw`, IPv6 `*raw`, and IPv4 `*nat` via three lock-free `*-save` snapshots.
 /// Returns the parsed IPv4 `*nat` snapshot when available so `check` can reuse it for Layer 2
 /// SNAT coverage inspection within the same verification pass.
-pub fn verify_applied_rules_with_nat(cfg: &GuardConfig, uids: &ResolvedUids) -> VerifiedRules {
+pub fn verify_applied_rules_with_nat(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    state_path: &Path,
+) -> VerifiedRules {
     let mut failures = Vec::new();
     for family in [Family::V4, Family::V6] {
         let rendered = render_raw_rules(cfg, uids, family);
@@ -650,8 +656,19 @@ pub fn verify_applied_rules_with_nat(cfg: &GuardConfig, uids: &ResolvedUids) -> 
 
     let nat_dump = match dump_live_table(Family::V4, "nat", Some("POSTROUTING")) {
         Ok(dump) => {
-            let need_nat =
-                cfg.backstop.enabled || table_has_active_backstop_snat(&dump, cfg.backstop.blackhole_ipv4);
+            // A disabled backstop still needs the exemption while kernel *nat SNATs to the
+            // configured target or to an earlier recorded one.
+            let need_nat = if cfg.backstop.enabled {
+                true
+            } else {
+                match retained_active_snat_targets(cfg.backstop.blackhole_ipv4, state_path, &dump) {
+                    Ok(active) => !active.is_empty(),
+                    Err(err) => {
+                        failures.push(format!("IPv4 *nat: {err:#}"));
+                        true
+                    }
+                }
+            };
             if need_nat {
                 let rendered_nat = render_nat_exemption(cfg, uids);
                 failures.extend(verify_table_snapshot(
@@ -714,9 +731,36 @@ pub fn line_targets_snat_blackhole(line: &str, blackhole_ipv4: Ipv4Addr) -> bool
     })
 }
 
-pub fn has_active_backstop_snat(blackhole_ipv4: Ipv4Addr) -> Result<bool> {
+/// Returns the members of `targets` that a parsed IPv4 `*nat` snapshot still SNATs to.
+pub fn active_snat_targets(nat_dump: &TableDump, targets: &BTreeSet<Ipv4Addr>) -> BTreeSet<Ipv4Addr> {
+    targets
+        .iter()
+        .copied()
+        .filter(|target| table_has_active_backstop_snat(nat_dump, *target))
+        .collect()
+}
+
+/// Reads kernel IPv4 `*nat` and returns the members of `targets` it still SNATs to.
+pub fn live_active_snat_targets(targets: &BTreeSet<Ipv4Addr>) -> Result<BTreeSet<Ipv4Addr>> {
     let dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))?;
-    Ok(table_has_active_backstop_snat(&dump, blackhole_ipv4))
+    Ok(active_snat_targets(&dump, targets))
+}
+
+/// Returns the SNAT backstop targets a parsed IPv4 `*nat` snapshot still SNATs to, among the
+/// configured `blackhole_ipv4` and the earlier targets recorded in the state ledger. While any
+/// remain, removing `PICKET-EGRESS-NAT` would blackhole Picket. Fails when the ledger cannot be
+/// read, so callers keep the exemption.
+pub fn retained_active_snat_targets(
+    blackhole_ipv4: Ipv4Addr,
+    state_path: &Path,
+    nat_dump: &TableDump,
+) -> Result<BTreeSet<Ipv4Addr>> {
+    let targets = retained_snat_targets(state_path, blackhole_ipv4)?;
+    Ok(active_snat_targets(nat_dump, &targets))
+}
+
+pub fn format_ip_set(ips: &BTreeSet<Ipv4Addr>) -> String {
+    ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
 }
 
 /// Parses `ip -4 -o addr show scope global` output into the sorted, deduplicated set of
@@ -1023,7 +1067,7 @@ fn remove_hooks_and_chains(family: Family, table: &str, parent_chain: &str, chai
     errors
 }
 
-pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, dry_run: bool) -> Result<()> {
+pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dry_run: bool) -> Result<()> {
     let raw_v4 = render_raw_rules(cfg, uids, Family::V4);
     let raw_v6 = render_raw_rules(cfg, uids, Family::V6);
     let nat_rules = render_nat_exemption(cfg, uids);
@@ -1054,23 +1098,26 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, dry_run: bool) -> Res
             errors.push(format!("IPv4 *nat: {err:#}"));
         }
     } else {
-        match has_active_backstop_snat(cfg.backstop.blackhole_ipv4) {
-            Ok(true) => {
+        let snat_check = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))
+            .and_then(|dump| retained_active_snat_targets(cfg.backstop.blackhole_ipv4, state_path, &dump));
+        match snat_check {
+            Ok(active) if !active.is_empty() => {
                 // Keep PICKET-EGRESS-NAT active until UniFi SNAT backstop rules are deleted so
-                // Picket is never accidentally blackholed when flipping backstop.enabled to false.
+                // Picket is never accidentally blackholed when flipping backstop.enabled to false,
+                // including rules to an earlier target the configuration no longer names.
                 nat_kept_for_snat = true;
                 eprintln!(
                     "WARNING: backstop.enabled is false, but IPv4 *nat still contains SNAT rules to {}. \
                      Keeping {NAT_CHAIN} active so Picket is not blackholed; run 'provision-unifi' or \
                      'unprovision-unifi' first, then re-run 'apply'.",
-                    cfg.backstop.blackhole_ipv4
+                    format_ip_set(&active)
                 );
                 if let Err(err) = apply_table_atomic(Family::V4, "nat", "POSTROUTING", NAT_CHAIN, &nat_rules)
                 {
                     errors.push(format!("IPv4 *nat: {err:#}"));
                 }
             }
-            Ok(false) => {
+            Ok(_) => {
                 errors.extend(remove_hooks_and_chains(
                     Family::V4,
                     "nat",
@@ -1080,7 +1127,7 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, dry_run: bool) -> Res
             }
             Err(err) => {
                 // Fail safe: do not remove PICKET-EGRESS-NAT if we cannot verify whether UniFi
-                // SNAT backstop rules are still present.
+                // SNAT backstop rules are still present, or which targets they may use.
                 errors.push(format!(
                     "IPv4 *nat: could not inspect existing SNAT rules before removing {NAT_CHAIN}: {err:#}"
                 ));
@@ -1103,25 +1150,27 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, dry_run: bool) -> Res
 }
 
 /// Decides whether removing `PICKET-EGRESS-NAT` must be refused because Layer 2 UniFi SNAT
-/// backstop rules are still loaded (or could not be inspected).
+/// backstop rules are still loaded (or could not be inspected). `snat_check` holds the targets
+/// kernel `*nat` still SNATs to.
 pub fn evaluate_nat_removal_guard(
-    blackhole_ipv4: Ipv4Addr,
-    snat_check: Result<bool>,
+    snat_check: Result<BTreeSet<Ipv4Addr>>,
     force: bool,
 ) -> (bool, Option<String>) {
     match snat_check {
-        Ok(true) if !force => (
+        Ok(active) if !active.is_empty() && !force => (
             true,
             Some(format!(
-                "IPv4 *nat still contains SNAT rules to {blackhole_ipv4}; keeping {NAT_CHAIN} active \
+                "IPv4 *nat still contains SNAT rules to {}; keeping {NAT_CHAIN} active \
                  so Picket is not blackholed. Run 'picket-unifi-guard unprovision-unifi' first \
-                 (or re-run with --force to override)."
+                 (or re-run with --force to override).",
+                format_ip_set(&active)
             )),
         ),
-        Ok(true) => {
+        Ok(active) if !active.is_empty() => {
             eprintln!(
-                "WARNING: --force specified while IPv4 *nat still contains SNAT rules to {blackhole_ipv4}; \
-                 removing {NAT_CHAIN} anyway. Run 'picket-unifi-guard unprovision-unifi' promptly."
+                "WARNING: --force specified while IPv4 *nat still contains SNAT rules to {}; \
+                 removing {NAT_CHAIN} anyway. Run 'picket-unifi-guard unprovision-unifi' promptly.",
+                format_ip_set(&active)
             );
             (false, None)
         }
@@ -1138,24 +1187,36 @@ pub fn evaluate_nat_removal_guard(
             );
             (false, None)
         }
-        Ok(false) => (false, None),
+        Ok(_) => (false, None),
     }
 }
 
-/// Checks whether active UniFi Layer 2 SNAT rules block uninstalling the guard unless `--force`
-/// is passed.
-pub fn ensure_safe_to_remove_nat(blackhole_ipv4: Ipv4Addr, force: bool) -> Result<()> {
-    let (keep_nat, err_msg) =
-        evaluate_nat_removal_guard(blackhole_ipv4, has_active_backstop_snat(blackhole_ipv4), force);
+/// Checks whether active UniFi Layer 2 SNAT rules, to the configured target or to an earlier one
+/// recorded in the state ledger, block uninstalling the guard unless `--force` is passed. An
+/// unreadable ledger blocks it too. Returns the targets kernel `*nat` was seen not to SNAT to.
+pub fn ensure_safe_to_remove_nat(
+    blackhole_ipv4: Ipv4Addr,
+    state_path: &Path,
+    force: bool,
+) -> Result<BTreeSet<Ipv4Addr>> {
+    let check = retained_snat_targets(state_path, blackhole_ipv4).and_then(|targets| {
+        let active = live_active_snat_targets(&targets)?;
+        Ok((targets, active))
+    });
+    let gone: BTreeSet<Ipv4Addr> = match &check {
+        Ok((targets, active)) => targets.difference(active).copied().collect(),
+        Err(_) => BTreeSet::new(),
+    };
+    let (keep_nat, err_msg) = evaluate_nat_removal_guard(check.map(|(_, active)| active), force);
     if keep_nat && let Some(msg) = err_msg {
         bail!("{msg}");
     }
-    Ok(())
+    Ok(gone)
 }
 
-pub fn remove_rules(blackhole_ipv4: Ipv4Addr, force: bool) -> Result<()> {
+pub fn remove_rules(blackhole_ipv4: Ipv4Addr, state_path: &Path, force: bool) -> Result<()> {
     // Preflight before touching either *raw or *nat so a refused remove leaves Layer 1 intact.
-    ensure_safe_to_remove_nat(blackhole_ipv4, force)?;
+    let gone = ensure_safe_to_remove_nat(blackhole_ipv4, state_path, force)?;
 
     let mut errors = Vec::new();
     for family in [Family::V4, Family::V6] {
@@ -1173,6 +1234,10 @@ pub fn remove_rules(blackhole_ipv4: Ipv4Addr, force: bool) -> Result<()> {
     }
 
     println!("Removed PICKET-EGRESS* (*raw) and PICKET-EGRESS-NAT (*nat) chains.");
+    // Kernel *nat no longer SNATs to these targets, so their recorded evidence can go.
+    if let Err(err) = forget_snat_targets(state_path, &gone, None) {
+        eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
+    }
     Ok(())
 }
 
@@ -1815,22 +1880,101 @@ Members:
 
     #[test]
     fn nat_removal_guard_protects_picket_unless_forced() {
-        let bh = Ipv4Addr::new(192, 0, 2, 1);
+        let active = BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]);
 
-        let (keep, err) = evaluate_nat_removal_guard(bh, Ok(true), false);
+        let (keep, err) = evaluate_nat_removal_guard(Ok(active.clone()), false);
         assert!(keep);
         assert!(err.unwrap().contains("unprovision-unifi"));
 
-        let (keep, err) = evaluate_nat_removal_guard(bh, Err(anyhow::anyhow!("iptables failed")), false);
+        let (keep, err) = evaluate_nat_removal_guard(Err(anyhow::anyhow!("iptables failed")), false);
         assert!(keep);
         assert!(err.unwrap().contains("could not inspect"));
 
-        let (keep, err) = evaluate_nat_removal_guard(bh, Ok(false), false);
+        let (keep, err) = evaluate_nat_removal_guard(Ok(BTreeSet::new()), false);
         assert!(!keep);
         assert!(err.is_none());
 
-        let (keep, err) = evaluate_nat_removal_guard(bh, Ok(true), true);
+        let (keep, err) = evaluate_nat_removal_guard(Ok(active), true);
         assert!(!keep);
         assert!(err.is_none());
+    }
+
+    #[test]
+    fn recorded_earlier_snat_target_keeps_nat_exemption_until_kernel_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join(crate::state::STATE_FILENAME);
+        let earlier = Ipv4Addr::new(192, 0, 2, 1);
+        let cfg_json = r#"{"backstop":{"enabled":false,"blackhole_ipv4":"192.0.2.2"}}"#;
+        let cfg = parse_config_str(cfg_json).unwrap();
+        let changed = cfg.backstop.blackhole_ipv4;
+        assert_eq!(changed, Ipv4Addr::new(192, 0, 2, 2));
+
+        // UniFi still loads its SNAT rule to the earlier target. The operator's own SNAT rule to an
+        // unrelated address never counts as a backstop rule.
+        let loaded_save = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+:PICKET-EGRESS-NAT - [0:0]
+:UBIOS_POSTROUTING_USER_HOOK - [0:0]
+-A POSTROUTING -j PICKET-EGRESS-NAT
+-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m set --match-set UBIOS_fw_group_1 src -j SNAT --to-source 192.0.2.1 --persistent
+-A UBIOS_POSTROUTING_USER_HOOK -o ppp0 -j SNAT --to-source 198.51.100.7
+COMMIT
+";
+        let converged_save = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+:UBIOS_POSTROUTING_USER_HOOK - [0:0]
+-A UBIOS_POSTROUTING_USER_HOOK -o ppp0 -j SNAT --to-source 198.51.100.7
+COMMIT
+";
+        let loaded = parse_table_save(loaded_save, "nat", Some("POSTROUTING")).unwrap();
+        let converged = parse_table_save(converged_save, "nat", Some("POSTROUTING")).unwrap();
+
+        // Checking only the configured target would let 'apply', 'check', 'remove' and
+        // 'uninstall' drop PICKET-EGRESS-NAT while the earlier rule still SNATs Picket.
+        assert!(
+            retained_active_snat_targets(changed, &state_path, &loaded)
+                .unwrap()
+                .is_empty()
+        );
+
+        crate::state::update_ledger(&state_path, |ledger| {
+            ledger.backstop_snat_targets.insert(earlier);
+            Ok(())
+        })
+        .unwrap();
+        let active = retained_active_snat_targets(changed, &state_path, &loaded).unwrap();
+        assert_eq!(active, BTreeSet::from([earlier]));
+        let (keep, err) = evaluate_nat_removal_guard(Ok(active.clone()), false);
+        assert!(keep);
+        assert!(err.unwrap().contains("SNAT rules to 192.0.2.1;"));
+        // An explicit --force still overrides.
+        let (keep, err) = evaluate_nat_removal_guard(Ok(active), true);
+        assert!(!keep);
+        assert!(err.is_none());
+
+        // Disabling without changing the target: the configured target alone keeps the exemption.
+        let other_dir = tempfile::tempdir().unwrap();
+        let unrecorded_state = other_dir.path().join(crate::state::STATE_FILENAME);
+        assert_eq!(
+            retained_active_snat_targets(earlier, &unrecorded_state, &loaded).unwrap(),
+            BTreeSet::from([earlier])
+        );
+
+        // Once the kernel has converged, removal proceeds and unrelated rules stay out of it.
+        assert!(
+            retained_active_snat_targets(changed, &state_path, &converged)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Unreadable state keeps the exemption unless forced.
+        std::fs::write(&state_path, b"{not json").unwrap();
+        let unreadable = retained_active_snat_targets(changed, &state_path, &converged);
+        assert!(unreadable.is_err());
+        let (keep, err) = evaluate_nat_removal_guard(unreadable, false);
+        assert!(keep);
+        assert!(err.unwrap().contains("could not inspect"));
     }
 }
