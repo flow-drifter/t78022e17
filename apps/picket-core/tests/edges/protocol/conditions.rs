@@ -1576,7 +1576,11 @@ async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
     let (mut ws, _) = a.session(h).await;
     assert!(eventually(|| async { c.state.edges.hub.live(&a.id).conditions.len() == 1 }).await);
     let at = |t: Timestamp, s: i64| Some(ts(t + jiff::SignedDuration::from_secs(s)));
-    assert_eq!(alert_at(&c, &key).await, at(t0, 180), "before the first heartbeat");
+    assert_eq!(
+        alert_at(&c, &key).await,
+        at(t0, 180),
+        "before the first heartbeat"
+    );
     time.advance(secs(30));
     beat(&c, &mut ws, &a.id, "b1", 35, Some(35)).await;
     watch().await.unwrap();
@@ -1635,7 +1639,11 @@ async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
         })
         .await
     );
-    assert_eq!(alert_at(&c, &key).await, at(t1, 180), "before the first heartbeat");
+    assert_eq!(
+        alert_at(&c, &key).await,
+        at(t1, 180),
+        "before the first heartbeat"
+    );
     time.advance(secs(70));
     beat(&c, &mut ws, &a.id, "b2", 75, Some(75)).await;
     watch().await.unwrap();
