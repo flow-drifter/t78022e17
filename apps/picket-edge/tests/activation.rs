@@ -2799,6 +2799,153 @@ async fn moving_to_the_ssd_keeps_the_running_configs_heads() {
     r.shutdown().await;
 }
 
+/// Bundles `a` and `b` of plain domain rules, which name one and the same rich.json, and that
+/// file's id.
+fn shared_rich_bundles(core: &MockCore) -> (String, String, String) {
+    let ba = build_bundle("a", &["||one.example^"], None);
+    let bb = build_bundle("b", &["||two.example^"], None);
+    let rich = ba.head.segment(picket_bundle::head::RICH).unwrap().to_owned();
+    assert_eq!(bb.head.segment(picket_bundle::head::RICH), Some(rich.as_str()));
+    (
+        publish(core, &ba.head, &ba.blobs),
+        publish(core, &bb.head, &bb.blobs),
+        rich,
+    )
+}
+
+/// A config blocking with every bundle in `bundles`, within `budget_mib` when given.
+fn blocking_with(up: &FakeUpstream, bundles: Value, budget_mib: Option<u64>) -> Value {
+    let names: Vec<String> = bundles.as_object().unwrap().keys().cloned().collect();
+    let mut c = config(up, bundles);
+    c["profiles"]["default"]["block"] = json!(names);
+    if let Some(mib) = budget_mib {
+        c["memory"] = json!({"bundle_budget_mib": mib, "overlay_budget_mib": 4});
+    }
+    c
+}
+
+/// Two bundles naming the same rich.json: the one that loads it second may take it from the
+/// shared in-memory cache, and still keeps a copy under its own directory. Garbage collection
+/// keeps a bundle's files only for that bundle's own heads, so once the other bundle is removed
+/// and collected, that copy is the only one a start with core down can load.
+async fn shared_rich_json_outlives_the_other_bundle(together: bool, budget_mib: Option<u64>) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (ida, idb, rich) = shared_rich_bundles(&core);
+    let first = if together {
+        json!({"a": ida, "b": idb})
+    } else {
+        json!({"a": ida})
+    };
+    let cfg1 = core.set_config(&blocking_with(&up, first, budget_mib));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg1).await;
+    if !together {
+        // b activates on its own, after a loaded the shared file: a cache hit.
+        let cfg2 = core.set_config(&blocking_with(&up, json!({"a": ida, "b": idb}), budget_mib));
+        core.changed(&cfg2);
+        wait_live(&r, &cfg2).await;
+    }
+    wait_head(&r, "a", &ida).await;
+    wait_head(&r, "b", &idb).await;
+    let root = d.data.join("bundles");
+    let copy = |bundle: &str| root.join(bundle).join("blobs").join(&rich);
+    assert!(
+        copy("a").exists() && copy("b").exists(),
+        "a copy under each bundle"
+    );
+
+    // a goes: its files are collected, b's copy stays.
+    let cfg3 = core.set_config(&blocking_with(&up, json!({"b": idb}), budget_mib));
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    assert!(wait_until(T, || !copy("a").exists()).await, "a's files collected");
+    assert!(copy("b").exists(), "b keeps its own copy");
+    assert!(blocked(&r, "two.example").await);
+    r.shutdown().await;
+
+    // Core down: b starts from its own copy.
+    drop(core);
+    let r = start(&d, tuning(&d, true)).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || edge.active().config.is_some()
+            && !edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await,
+        "serves from disk without core"
+    );
+    wait_head(&r, "b", &idb).await;
+    assert!(blocked(&r, "two.example").await, "b from disk");
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_rich_json_activated_separately_outlives_the_other_bundle() {
+    shared_rich_json_outlives_the_other_bundle(false, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_rich_json_activated_together_outlives_the_other_bundle() {
+    shared_rich_json_outlives_the_other_bundle(true, None).await;
+}
+
+/// The copy a cache hit keeps is streamed from disk, never read into the step's allowance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_rich_json_outlives_the_other_bundle_under_a_tight_budget() {
+    shared_rich_json_outlives_the_other_bundle(false, Some(1)).await;
+    shared_rich_json_outlives_the_other_bundle(true, Some(1)).await;
+}
+
+/// A move to the SSD with core down finds the shared rich.json under the bundle it moves, after
+/// the bundle that first loaded it has been removed and collected.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_to_the_ssd_with_core_down_finds_a_shared_rich_json_of_a_removed_bundle() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let (ida, idb, rich) = shared_rich_bundles(&core);
+    let cfg1 = core.set_config(&blocking_with(&up, json!({"a": ida}), None));
+    // The SSD fails from the start, past the start window: the hot files go to an eMMC copy.
+    s.set(false);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.storage.start_window = Duration::ZERO;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "a", &ida).await;
+    let cfg2 = core.set_config(&blocking_with(&up, json!({"a": ida, "b": idb}), None));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &idb).await;
+    let cfg3 = core.set_config(&blocking_with(&up, json!({"b": idb}), None));
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    let emmc = d.data.join("bundles");
+    assert!(
+        wait_until(T, || emmc.join("active.json").exists()
+            && !emmc.join("a/blobs").join(&rich).exists())
+        .await,
+        "the eMMC copy, a's files collected"
+    );
+    assert!(emmc.join("b/blobs").join(&rich).exists());
+
+    drop(core);
+    s.set(true);
+    assert!(
+        wait_until(T, || !emmc.join("active.json").exists()
+            && s.root.join("bundles/active.json").exists())
+        .await,
+        "moved to the SSD with core down"
+    );
+    assert!(s.root.join("bundles/b/blobs").join(&rich).exists());
+    assert!(blocked(&r, "two.example").await);
+    r.shutdown().await;
+}
+
 /// Once the hot files are on the SSD, a follower round with nothing to move rewrites nothing
 /// (here every round runs: a verdict set waits for a blob core lacks).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
