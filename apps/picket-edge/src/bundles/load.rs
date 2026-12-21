@@ -429,24 +429,9 @@ impl Loader<'_> {
         };
         let dest = store::blob_path(&write, Tree::Hot, self.bundle, id);
         let (roots, id2, dest2) = (store::hot_read_roots(self.edge), id.to_owned(), dest.clone());
-        // Every bundle directory, not only the recorded ones: the copy may be under a bundle
-        // activated earlier in this same attempt. Real directories and files only: no link is
-        // followed out of the store.
-        let sources = blocking(move || {
-            let is_dir = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-            roots
-                .iter()
-                .filter_map(|root| std::fs::read_dir(root).ok())
-                .flat_map(|rd| rd.flatten())
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.path().join("blobs"))
-                .filter(|blobs| is_dir(blobs))
-                .map(|blobs| blobs.join(&id2))
-                .filter(|p| *p != dest2 && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
-                .collect::<Vec<_>>()
-        })
-        .await
-        .unwrap_or_default();
+        let sources = blocking(move || copies_elsewhere(&roots, &id2, &dest2))
+            .await
+            .unwrap_or_default();
         if let Err(e) = store::place_from(
             self.edge,
             &sources,
@@ -1136,4 +1121,25 @@ pub async fn fetch_head(edge: &Edge, bundle: &str, id: &str) -> Result<HeadInfo,
         head,
         bytes: bytes.len(),
     })
+}
+
+/// The copies of blob `id` under every bundle directory of `roots` but `dest`, not only the
+/// recorded ones: a copy may be under a bundle activated earlier in the same attempt. Real
+/// directories and regular files only: no link is followed out of the store.
+fn copies_elsewhere(
+    roots: &[std::path::PathBuf],
+    id: &str,
+    dest: &std::path::Path,
+) -> Vec<std::path::PathBuf> {
+    let is_dir = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    roots
+        .iter()
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flat_map(|rd| rd.flatten())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path().join("blobs"))
+        .filter(|blobs| is_dir(blobs))
+        .map(|blobs| blobs.join(id))
+        .filter(|p| p != dest && std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+        .collect()
 }
