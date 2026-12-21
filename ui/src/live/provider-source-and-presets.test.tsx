@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import type { FeedProviderDef, PresetView, ResolvedView } from "@/api/types";
+import { qk } from "@/api/queries/keys";
+import type { FeedProviderDef, PresetView, ResolvedView, SecretView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
@@ -627,5 +628,135 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     expect(stored.preset).toBeNull();
     expect(stored.config).toEqual({ url: "https://preset.misp.example" });
     expect(stored.trigger).toBeUndefined();
+  });
+});
+
+/** What Core lists for a referenced secret name that no source provides now. */
+function placeholderSecret(name: string, sourceUnavailable = false): SecretView {
+  return makeSecret({
+    name,
+    display_name: null,
+    source: "",
+    has_value: false,
+    writable: false,
+    updated_at: null,
+    source_unavailable: sourceUnavailable,
+  });
+}
+
+describe("detach warnings for Core's missing-secret placeholders (#1511)", () => {
+  function mockPresetProvider(secretsBody: () => unknown) {
+    const inheritedConfig = { owner: "hagezi", repo: "dns-blocklists", branch: "main" };
+    let stored: FeedProviderDef = {
+      id: "hagezi",
+      name: "HaGeZi",
+      module: "github",
+      enabled: true,
+      preset: { id: "hagezi-pro" },
+      config: { token: "${secret:moved-token}" },
+    };
+    const resolvedView = (): ResolvedView => {
+      const hasPreset = Boolean(stored.preset);
+      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
+      return {
+        stored,
+        effective: {
+          ...stored,
+          config: hasPreset ? { ...inheritedConfig, ...storedCfg } : { ...storedCfg },
+          trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
+        },
+        inherited: hasPreset ? { config: inheritedConfig, trigger: { kind: "dynamic", min_interval: "15m" } } : {},
+        provenance: hasPreset
+          ? {
+              "config.owner": { source: "preset" },
+              "config.repo": { source: "preset" },
+              "config.branch": { source: "preset" },
+              "config.token": { source: "override", inherited: "${secret:preset-gh}", inherited_from: "preset" },
+              trigger: { source: "preset" },
+            }
+          : {},
+        chain: [],
+        preset_problem: null,
+        revision: "rev-p1",
+      };
+    };
+    const api = mockApi([
+      { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
+      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "hagezi", name: "HaGeZi" })] }) },
+      { path: "/feed-providers/hagezi/status", body: () => makeProviderStatus({ provider: "hagezi", name: "HaGeZi" }) },
+      { path: "/feed-providers/hagezi/resolved", body: () => resolvedView() },
+      {
+        method: "PUT",
+        path: "/feed-providers/hagezi",
+        body: (c: Call) => {
+          stored = c.body as FeedProviderDef;
+          return stored;
+        },
+      },
+      { path: "/secrets", body: secretsBody },
+      { path: "/proxies", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+    return { api, stored: () => stored };
+  }
+
+  async function detachAndSaveKeepsReference(mock: ReturnType<typeof mockPresetProvider>) {
+    expect(mock.api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(mock.api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
+    expect(screen.getByText("Using preset hagezi-pro")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+    expect(mock.stored().preset).toBeNull();
+    expect((mock.stored().config as Record<string, unknown>).token).toBe("${secret:moved-token}");
+  }
+
+  it("warns about a secret Core lists only as an empty-source placeholder, and still saves the reference", async () => {
+    const mock = mockPresetProvider(() => ({
+      items: [placeholderSecret("moved-token"), makeSecret({ name: "other-secret" })],
+    }));
+    renderLive("/providers/hagezi/settings");
+    expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText(/Secret "moved-token" is missing or was moved/)).toBeInTheDocument();
+    expect(screen.getByText("Unresolved dependencies")).toBeInTheDocument();
+    expect(screen.queryByText(/source is unavailable/)).toBeNull();
+    expect(document.body.innerHTML).not.toContain("${secret:");
+
+    await detachAndSaveKeepsReference(mock);
+  });
+
+  it("says a placeholder's source is unavailable instead of calling the secret missing", async () => {
+    const mock = mockPresetProvider(() => ({ items: [placeholderSecret("moved-token", true)] }));
+    renderLive("/providers/hagezi/settings");
+    expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(
+      await screen.findByText(/Secret "moved-token" could not be checked: its source is unavailable/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/missing or was moved/)).toBeNull();
+
+    await detachAndSaveKeepsReference(mock);
+  });
+
+  it("gives no missing-secret warning when the secrets read fails", async () => {
+    const mock = mockPresetProvider(() => reply(503, { error: { code: "unavailable", message: "secrets list unavailable" } }));
+    const { qc } = renderLive("/providers/hagezi/settings");
+    expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
+    await waitFor(() => expect(qc.getQueryState(qk.secrets)?.status).toBe("error"));
+
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(screen.queryByText(/Secret "moved-token"/)).toBeNull();
+    expect(screen.queryByText("Unresolved dependencies")).toBeNull();
+
+    await detachAndSaveKeepsReference(mock);
   });
 });

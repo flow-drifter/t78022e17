@@ -5,7 +5,7 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets, useSqsQueueStatus, useSqsQueueStatuses } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { useProviderStatuses } from "@/api/queries/lists";
-import type { Alert, FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SqsQueueDef } from "@/api/types";
+import type { Alert, FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SecretView, SqsQueueDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
@@ -41,6 +41,7 @@ import {
   coreProxyProblem,
   coreProxyUnavailableReason,
   liveCountText,
+  secretPresence,
   shouldSelectLiveRow,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
@@ -257,7 +258,23 @@ interface QueueDependencyContext {
   proxiesConfirmed: boolean;
   proxies: readonly ProxyDef[];
   secretsConfirmed: boolean;
-  secretNames: ReadonlySet<string>;
+  secrets: readonly SecretView[];
+}
+
+/** What to show under a credential field whose secret is not confirmed present, if anything. */
+function credentialSecretIssue(
+  name: string,
+  deps: Pick<QueueDependencyContext, "secretsConfirmed" | "secrets">,
+): string | null {
+  if (!deps.secretsConfirmed || !name) return null;
+  switch (secretPresence(deps.secrets, name)) {
+    case "missing":
+      return "Referenced secret was deleted. Select or create a secret.";
+    case "source_unavailable":
+      return "This secret's source is unavailable, so it could not be checked. The reference is kept.";
+    default:
+      return null;
+  }
 }
 
 function resolveAccessKeyId(
@@ -266,7 +283,7 @@ function resolveAccessKeyId(
 ): { value?: string; fieldError?: Record<string, string>; error?: string } {
   if (draft.accessMode === "secret") {
     if (!draft.accessKeySecret) return { error: "Select a secret for the AWS access key ID." };
-    if (deps.secretsConfirmed && !deps.secretNames.has(draft.accessKeySecret)) {
+    if (deps.secretsConfirmed && secretPresence(deps.secrets, draft.accessKeySecret) === "missing") {
       const msg = "Referenced access key ID secret was deleted. Select or create a secret.";
       return { fieldError: { access_key_id: msg }, error: msg };
     }
@@ -308,7 +325,7 @@ function buildQueueDef(
   const access = resolveAccessKeyId(draft, deps);
   if (!access.value) return { fieldErrors: access.fieldError, error: access.error };
   if (!draft.secretKeySecret) return { error: "Select a secret for the AWS secret access key." };
-  if (deps.secretsConfirmed && !deps.secretNames.has(draft.secretKeySecret)) {
+  if (deps.secretsConfirmed && secretPresence(deps.secrets, draft.secretKeySecret) === "missing") {
     const msg = "Referenced secret access key was deleted. Select or create a secret.";
     return { fieldErrors: { secret_access_key: msg }, error: msg };
   }
@@ -353,8 +370,8 @@ function QueueAccessKeyFields({
   initial,
   isNew,
   secretOptions,
-  accessSecretMissing,
-  secretKeyMissing,
+  accessSecretIssue,
+  secretKeyIssue,
   fieldErrors,
   onPatch,
   onOpenNested,
@@ -363,8 +380,8 @@ function QueueAccessKeyFields({
   initial: QueueDraft;
   isNew: boolean;
   secretOptions: readonly { value: string; label: string }[];
-  accessSecretMissing: boolean;
-  secretKeyMissing: boolean;
+  accessSecretIssue: string | null;
+  secretKeyIssue: string | null;
   fieldErrors: Record<string, string>;
   onPatch: (patch: Partial<QueueDraft>) => void;
   onOpenNested: (request: Dependency) => void;
@@ -419,9 +436,9 @@ function QueueAccessKeyFields({
             create={{ page: "secrets", open: onOpenNested }}
             onChange={(accessKeySecret) => onPatch({ accessKeySecret })}
           />
-          {(fieldErrors.access_key_id || accessSecretMissing) && (
+          {(fieldErrors.access_key_id || accessSecretIssue) && (
             <span className="field-error" role="alert">
-              {fieldErrors.access_key_id ?? "Referenced secret was deleted. Select or create a secret."}
+              {fieldErrors.access_key_id ?? accessSecretIssue}
             </span>
           )}
         </div>
@@ -436,9 +453,9 @@ function QueueAccessKeyFields({
           create={{ page: "secrets", open: onOpenNested }}
           onChange={(secretKeySecret) => onPatch({ secretKeySecret })}
         />
-        {(fieldErrors.secret_access_key || secretKeyMissing) && (
+        {(fieldErrors.secret_access_key || secretKeyIssue) && (
           <span className="field-error" role="alert">
-            {fieldErrors.secret_access_key ?? "Referenced secret was deleted. Select or create a secret."}
+            {fieldErrors.secret_access_key ?? secretKeyIssue}
           </span>
         )}
       </div>
@@ -505,10 +522,7 @@ export function QueueForm({
   const secretsConfirmed = secretsState === "ready";
 
   const proxies = useMemo(() => proxiesQuery.data ?? [], [proxiesQuery.data]);
-  const secretNames = useMemo(
-    () => new Set((secretsQuery.data ?? []).map((s) => s.name)),
-    [secretsQuery.data],
-  );
+  const secrets = useMemo(() => secretsQuery.data ?? [], [secretsQuery.data]);
   const secretOptions = buildSecretOptions(
     secretsQuery.data,
     [draft.accessKeySecret, draft.secretKeySecret],
@@ -517,10 +531,9 @@ export function QueueForm({
   );
   const proxyOptions = buildCoreProxyOptions(proxies, draft.proxy, proxiesConfirmed);
   const proxyIssue = coreProxyProblem(draft.proxy, proxies, proxiesConfirmed);
-  const accessSecretMissing =
-    secretsConfirmed && draft.accessMode === "secret" && Boolean(draft.accessKeySecret) && !secretNames.has(draft.accessKeySecret);
-  const secretKeyMissing =
-    secretsConfirmed && Boolean(draft.secretKeySecret) && !secretNames.has(draft.secretKeySecret);
+  const accessSecretIssue =
+    draft.accessMode === "secret" ? credentialSecretIssue(draft.accessKeySecret, { secretsConfirmed, secrets }) : null;
+  const secretKeyIssue = credentialSecretIssue(draft.secretKeySecret, { secretsConfirmed, secrets });
 
   function patchDraft(nextPatch: Partial<QueueDraft>) {
     setSaveError("");
@@ -548,7 +561,7 @@ export function QueueForm({
       proxiesConfirmed,
       proxies,
       secretsConfirmed,
-      secretNames,
+      secrets,
     });
     if (!built.body) {
       if (built.fieldErrors) setFieldErrors(built.fieldErrors);
@@ -665,8 +678,8 @@ export function QueueForm({
         initial={initial}
         isNew={isNew}
         secretOptions={secretOptions}
-        accessSecretMissing={accessSecretMissing}
-        secretKeyMissing={secretKeyMissing}
+        accessSecretIssue={accessSecretIssue}
+        secretKeyIssue={secretKeyIssue}
         fieldErrors={fieldErrors}
         onPatch={patchDraft}
         onOpenNested={setNestedReq}

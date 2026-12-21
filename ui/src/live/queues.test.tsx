@@ -1113,3 +1113,120 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     expect(await screen.findByRole("heading", { name: "Ordinary Queue" })).toBeInTheDocument();
   });
 });
+
+/** What Core lists for a referenced secret name that no source provides now. */
+function placeholderSecret(name: string, sourceUnavailable = false): SecretView {
+  return makeSecret({
+    name,
+    display_name: null,
+    source: "",
+    has_value: false,
+    writable: false,
+    updated_at: null,
+    source_unavailable: sourceUnavailable,
+  });
+}
+
+describe("SQS queue credentials that Core lists only as missing-secret placeholders (#1511)", () => {
+  function mockSecretQueue(secretsBody: () => unknown) {
+    let savedQueue: SqsQueueDef = { ...BASE_QUEUE, access_key_id: "${secret:aws_key_id}", proxy: undefined };
+    const api = mockApi([
+      { path: "/sqs-queues", body: () => ({ items: [savedQueue], next_cursor: null }) },
+      { method: "GET", path: "/sqs-queues/feed-q", body: () => savedQueue },
+      {
+        method: "PUT",
+        path: "/sqs-queues/feed-q",
+        body: (c: Call) => {
+          savedQueue = c.body as SqsQueueDef;
+          return { entity: savedQueue, effects: { none: true } };
+        },
+      },
+      { path: "/sqs-queues/feed-q/status", body: () => queueStatus() },
+      { path: "/sqs-queue-status", body: () => ({ items: [queueStatus()], next_cursor: null }) },
+      { path: "/proxies", body: { items: [], next_cursor: null } },
+      { path: "/secrets", body: secretsBody },
+      {
+        path: "/references",
+        body: () => ({ kind: "sqs_queue", id: "feed-q", complete: true, used_by: [], uses: [] }),
+      },
+    ]);
+    const puts = () =>
+      api.calls.filter((c) => c.method === "PUT" && c.path === "/sqs-queues/feed-q").map((c) => c.body as SqsQueueDef);
+    return { puts };
+  }
+
+  async function renameKeepsCredentials(puts: () => SqsQueueDef[]) {
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed Partner Queue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("SQS queue saved")).toBeInTheDocument();
+    expect(puts()).toHaveLength(1);
+    expect(puts()[0]).toMatchObject({
+      name: "Renamed Partner Queue",
+      access_key_id: "${secret:aws_key_id}",
+      secret_access_key: "${secret:aws_secret}",
+    });
+  }
+
+  it("reports both placeholder credentials as deleted and blocks saving until each is replaced", async () => {
+    const { puts } = mockSecretQueue(() => ({
+      items: [
+        placeholderSecret("aws_key_id"),
+        placeholderSecret("aws_secret"),
+        makeSecret({ name: "other_secret", display_name: "Other Secret" }),
+      ],
+      next_cursor: null,
+    }));
+    renderLiveQueue("/queues/feed-q");
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+    expect(await screen.findAllByText("Referenced secret was deleted. Select or create a secret.")).toHaveLength(2);
+    expect(screen.queryByText(/source is unavailable/)).toBeNull();
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed Partner Queue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect((await screen.findAllByText(/Referenced access key ID secret was deleted/)).length).toBeGreaterThan(0);
+    expect(puts()).toHaveLength(0);
+
+    await chooseComboboxOption("Access key ID secret", "Other Secret");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect((await screen.findAllByText(/Referenced secret access key was deleted/)).length).toBeGreaterThan(0);
+    expect(puts()).toHaveLength(0);
+
+    await chooseComboboxOption("Secret access key", "Other Secret");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("SQS queue saved")).toBeInTheDocument();
+    expect(puts()).toHaveLength(1);
+    expect(puts()[0]).toMatchObject({
+      name: "Renamed Partner Queue",
+      access_key_id: "${secret:other_secret}",
+      secret_access_key: "${secret:other_secret}",
+    });
+  });
+
+  it("says the source is unavailable instead of deleted, and still saves a rename", async () => {
+    const { puts } = mockSecretQueue(() => ({
+      items: [placeholderSecret("aws_key_id", true), placeholderSecret("aws_secret", true)],
+      next_cursor: null,
+    }));
+    renderLiveQueue("/queues/feed-q");
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+    expect(await screen.findAllByText(/source is unavailable, so it could not be checked/)).toHaveLength(2);
+    expect(screen.queryByText(/was deleted/)).toBeNull();
+    expect(screen.queryByText(/\(missing\)/)).toBeNull();
+
+    await renameKeepsCredentials(puts);
+  });
+
+  it("gives no missing-secret warning when the secrets read fails, and still saves a rename", async () => {
+    const { puts } = mockSecretQueue(() =>
+      reply(503, { error: { code: "unavailable", message: "secrets list unavailable" } }),
+    );
+    renderLiveQueue("/queues/feed-q");
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText("Could not load secrets")).toBeInTheDocument();
+    expect(screen.queryByText(/was deleted/)).toBeNull();
+    expect(screen.queryByText(/source is unavailable/)).toBeNull();
+    expect(screen.queryByText(/\(missing\)/)).toBeNull();
+
+    await renameKeepsCredentials(puts);
+  });
+});
