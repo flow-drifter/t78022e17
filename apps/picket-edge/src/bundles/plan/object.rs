@@ -31,8 +31,9 @@
 //! **Over the headroom** (§3.9): a staged step that doesn't fit, once replaced verdict directories
 //! are detached, makes the activation a degraded transition: the staged group swaps part by part
 //! with the protections that fit (layers, unions, exclude-role bundles in union mode, the
-//! transitional runtime). A step that doesn't fit even then is refused at stage `budget`, or
-//! retried when what readers hold is all that is in the way.
+//! transitional runtime). An earlier step that doesn't fit drops layers; when the staged step is
+//! then over the budget, the staged group splits as well. A step that doesn't fit even then is
+//! refused at stage `budget`, or retried when what readers hold is all that is in the way.
 //!
 //! **Exclude roles** (§3.2, §3.3): a bundle a lookup scope excludes, in either config, stages
 //! (`Exclude`, or `TwoRoles` beside a block, allow or include role), and the degraded split puts
@@ -1741,61 +1742,16 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
             plan.steps = steps;
             return plan;
         }
-        let staged = steps.get(i).is_some_and(|st| st.phase == Phase::Staged);
-        let mut fixed = false;
-        if staged {
-            let mut detach: Vec<(String, String, u64)> = set_changes(s)
-                .into_iter()
-                .filter(|c| c.3 > 0)
-                .map(|(p, h, _, replaced)| (p, h, replaced))
-                .collect();
-            detach.sort_by_key(|d| std::cmp::Reverse(d.2));
-            let mut need = peak.saturating_sub(budget);
-            let mut chosen = Vec::new();
-            for d in detach {
-                if need == 0 {
-                    break;
-                }
-                need = need.saturating_sub(d.2);
-                chosen.push(d);
-            }
-            if need == 0 && !chosen.is_empty() {
-                // Detached before the staged step builds: what they held is gone by then, so the
-                // swap no longer frees it.
-                let freed = chosen.iter().fold(0u64, |n, d| n.saturating_add(d.2));
-                let mut trial = steps.clone();
-                if let Some(st) = trial.get_mut(i) {
-                    st.frees = st.frees.saturating_sub(freed);
-                }
-                if first_over_detached(start, &trial, budget, i, freed).is_none() {
-                    steps = trial;
-                    // Lookups go to the providers until the new sets swap in: degraded (§3.9).
-                    detached = Some(Degraded {
-                        reason: DegradedReason::Headroom,
-                        split: Vec::new(),
-                        taint: BTreeMap::new(),
-                        dropped: chosen
-                            .iter()
-                            .map(|(p, _, _)| format!("verdict set {p}: detached until the config swap"))
-                            .collect(),
-                        peak,
-                        headroom: budget.saturating_sub(before),
-                    });
-                    plan.detach = chosen;
-                    fixed = true;
-                }
-            }
-        }
-        if !fixed {
-            split_staged = staged;
-            degraded = Some(Degraded {
-                reason: DegradedReason::Headroom,
-                split: Vec::new(),
-                taint: BTreeMap::new(),
-                dropped: Vec::new(),
-                peak,
-                headroom: budget.saturating_sub(before),
-            });
+        if let Some((trial, chosen)) = detach_for(s, start, &steps, budget) {
+            steps = trial;
+            // Lookups go to the providers until the new sets swap in: degraded.
+            let mut d = headroom(peak, before, budget);
+            d.dropped = detached_sets(&chosen);
+            detached = Some(d);
+            plan.detach = chosen;
+        } else {
+            split_staged = steps.get(i).is_some_and(|st| st.phase == Phase::Staged);
+            degraded = Some(headroom(peak, before, budget));
         }
     }
     // The testkit's degraded tuning: a staged group that fits splits all the same.
@@ -1803,24 +1759,25 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         && degraded.is_none()
         && detached.is_none()
         && plan.modes.values().any(|m| matches!(m, Mode::Staged(_)))
-        && let Some((last, rest)) = steps.split_last()
+        && let Some(d) = staged_headroom(start, &steps, budget)
     {
         split_staged = true;
-        let before = end_of(start, rest);
-        degraded = Some(Degraded {
-            reason: DegradedReason::Headroom,
-            split: Vec::new(),
-            taint: BTreeMap::new(),
-            dropped: Vec::new(),
-            peak: before
-                .saturating_add(last.builds)
-                .saturating_add(last.scratch)
-                .saturating_add(last.margin),
-            headroom: budget.saturating_sub(before),
-        });
+        degraded = Some(d);
     }
     if let Some(mut d) = degraded {
-        let (modes, seq) = degrade(&ctx, &plan.modes, start, budget, &mut d, split_staged);
+        let (mut modes, mut seq) = degrade(&ctx, &plan.modes, start, budget, &mut d, split_staged);
+        // Dropping layers for an earlier step can leave the staged step the first over the
+        // budget: split the staged group then, as when it was the first, from the normal modes,
+        // reporting the normal plan's staged step.
+        if !split_staged
+            && first_over(start, &seq, budget)
+                .is_some_and(|(i, _, _)| seq.get(i).is_some_and(|st| st.phase == Phase::Staged))
+            && plan.modes.values().any(|m| matches!(m, Mode::Staged(_)))
+            && let Some(fresh) = staged_headroom(start, &steps, budget)
+        {
+            d = fresh;
+            (modes, seq) = degrade(&ctx, &plan.modes, start, budget, &mut d, true);
+        }
         plan.modes = modes;
         steps = seq;
         if let Some((i, peak, before)) = first_over(start, &steps, budget) {
@@ -2047,6 +2004,82 @@ fn steady_at(ctx: &Ctx<'_>, modes: &BTreeMap<String, Mode>, budget: u64, share: 
         }
     }
     At::Config
+}
+
+/// A degraded transition for headroom: a step peaking at `peak` with `before` resident.
+fn headroom(peak: u64, before: u64, budget: u64) -> Degraded {
+    Degraded {
+        reason: DegradedReason::Headroom,
+        split: Vec::new(),
+        taint: BTreeMap::new(),
+        dropped: Vec::new(),
+        peak,
+        headroom: budget.saturating_sub(before),
+    }
+}
+
+/// [`headroom`] for the last of `steps` (the staged step) from `start`.
+fn staged_headroom(start: u64, steps: &[ObjectStep], budget: u64) -> Option<Degraded> {
+    let (last, rest) = steps.split_last()?;
+    let before = end_of(start, rest);
+    let peak = before
+        .saturating_add(last.builds)
+        .saturating_add(last.scratch)
+        .saturating_add(last.margin);
+    Some(headroom(peak, before, budget))
+}
+
+/// The protections a detach drops, as [`Degraded::dropped`] lists them.
+fn detached_sets(detach: &[(String, String, u64)]) -> Vec<String> {
+    detach
+        .iter()
+        .map(|(p, _, _)| format!("verdict set {p}: detached until the config swap"))
+        .collect()
+}
+
+/// The running verdict directories to detach before the staged step so that `steps` fit, the
+/// largest first and only as many as it needs, with the steps once they are: the staged step no
+/// longer frees them. `None` when another step is the first over the budget (detaching
+/// frees nothing before the staged step), when nothing is, or when detaching every replaced
+/// directory isn't enough.
+fn detach_for(
+    s: &Start<'_>,
+    start: u64,
+    steps: &[ObjectStep],
+    budget: u64,
+) -> Option<(Vec<ObjectStep>, Vec<(String, String, u64)>)> {
+    let (i, peak, _) = first_over(start, steps, budget)?;
+    if steps.get(i)?.phase != Phase::Staged {
+        return None;
+    }
+    let mut detach: Vec<(String, String, u64)> = set_changes(s)
+        .into_iter()
+        .filter(|c| c.3 > 0)
+        .map(|(p, h, _, replaced)| (p, h, replaced))
+        .collect();
+    detach.sort_by_key(|d| std::cmp::Reverse(d.2));
+    let mut need = peak.saturating_sub(budget);
+    let mut chosen = Vec::new();
+    for d in detach {
+        if need == 0 {
+            break;
+        }
+        need = need.saturating_sub(d.2);
+        chosen.push(d);
+    }
+    if need > 0 || chosen.is_empty() {
+        return None;
+    }
+    // Detached before the staged step builds: what they held is gone by then, so the swap no
+    // longer frees it.
+    let freed = chosen.iter().fold(0u64, |n, d| n.saturating_add(d.2));
+    let mut trial = steps.to_vec();
+    if let Some(st) = trial.get_mut(i) {
+        st.frees = st.frees.saturating_sub(freed);
+    }
+    first_over_detached(start, &trial, budget, i, freed)
+        .is_none()
+        .then_some((trial, chosen))
 }
 
 /// [`first_over`] once `freed` bytes of detached directories are gone before step `at`.
