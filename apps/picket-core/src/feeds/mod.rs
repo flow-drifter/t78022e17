@@ -1844,7 +1844,7 @@ impl Feeds {
     }
 
     /// Takes the feed busy for an admin's action on its runs (#126); false while busy. The
-    /// caller frees it with a [`JobGuard`].
+    /// caller frees it with [`Self::release`].
     pub(crate) fn try_take(&self, feed: &str) -> bool {
         self.try_acquire(feed)
     }

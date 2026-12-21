@@ -799,6 +799,89 @@ async fn a_retried_discard_answers_while_a_run_holds_the_feed() {
     release_check(&c, &h, release, "rd").await;
 }
 
+/// #1529: a discard that took the feed frees it before it returns, whether it answers or fails,
+/// so the next request finds the feed free. A dropped discard holds the feed until its write has
+/// ended, so nothing judges the run before the discard commits. A retried discard answering while
+/// a run holds the feed took nothing and frees nothing. Runs on one thread, so no other task can
+/// free the feed between the discard's return and the check.
+#[tokio::test]
+async fn a_discard_frees_the_feed_it_took_before_it_returns() {
+    use picket_core::feeds::pending::discard;
+    let (srv, h) = held_list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let id = held_update(&c, &h, "rd").await;
+    let other = held_update(&c, &h, "re").await;
+
+    // The first discard, with nothing else at work, then at once a request for no such run.
+    feed_free(&c, "rd").await;
+    let first = discard(&c.state, "rd", id).await.unwrap();
+    assert_eq!(
+        first.resolution.as_ref().map(|r| r.how.as_str()),
+        Some("discarded"),
+        "{first:?}"
+    );
+    assert!(!c.state.feeds.is_busy("rd"), "freed before the discard returns");
+    let e = discard(&c.state, "rd", id + 1000).await.unwrap_err();
+    assert_eq!(e.code, "not_found", "the feed was free for it: {e:?}");
+    assert!(!c.state.feeds.is_busy("rd"), "a failed discard frees the feed");
+
+    // A first discard dropped while its write waits for the writer (held) keeps the feed until
+    // the write has committed.
+    feed_free(&c, "re").await;
+    let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (started_tx, started) = tokio::sync::oneshot::channel::<()>();
+    let db = c.state.db.clone();
+    let writer = tokio::spawn(async move {
+        db.write(move |_| {
+            started_tx.send(()).unwrap();
+            gate.recv().unwrap();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    });
+    started.await.unwrap();
+    let queued = c.state.db.pending_writes();
+    let mut dropped = Box::pin(discard(&c.state, "re", other));
+    let polled = futures_util::poll!(&mut dropped);
+    assert!(polled.is_pending(), "the discard waits for the writer");
+    wait_until("the discard's write to be queued", || async {
+        c.state.db.pending_writes() > queued
+    })
+    .await;
+    assert!(c.state.feeds.is_busy("re"), "the discard took the feed");
+    drop(dropped);
+    // A release left to a task would run now.
+    tokio::task::yield_now().await;
+    assert!(
+        c.state.feeds.is_busy("re"),
+        "a dropped discard keeps the feed while its write waits"
+    );
+    release.send(()).unwrap();
+    writer.await.unwrap().unwrap();
+    feed_free(&c, "re").await;
+    let run = get_json(&c, &format!("/feeds/re/runs/{other}")).await["run"].clone();
+    assert_eq!(
+        (
+            run["status"].as_str(),
+            run["gate"].as_str(),
+            run["resolution"]["how"].as_str()
+        ),
+        (Some("rejected"), Some("discarded"), Some("discarded")),
+        "the dropped discard committed before the feed was free: {run}"
+    );
+
+    // A retry while a check holds the feed answers the saved row and leaves the check's hold.
+    let release = hold_check(&c, &h, "rd").await;
+    let again = discard(&c.state, "rd", id).await.unwrap();
+    assert_eq!(
+        (again.id, again.resolution.as_ref().map(|r| r.how.as_str())),
+        (id, Some("discarded")),
+        "{again:?}"
+    );
+    assert!(c.state.feeds.is_busy("rd"), "the held check still holds the feed");
+    release_check(&c, &h, release, "rd").await;
+}
+
 /// #115: while the feed is busy, a discard answers a saved row only for a run of this feed that
 /// a discard resolved. It reads that row alone and decodes only its resolution first, so a run of
 /// another feed, or one of this feed no discard resolved (an unreadable parse summary, an
