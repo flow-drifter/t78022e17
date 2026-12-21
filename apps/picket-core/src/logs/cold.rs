@@ -4,20 +4,21 @@
 //! such bundle, both heads while a cold shard is mid-move (`[previous, new]`). Core reads the
 //! shards from its blob store with picket-bundle's reader, exactly as the edge would have.
 //!
-//! The names checked: the query name, and, where the profile's response checks ran, the CNAME and
-//! HTTPS/SVCB target names (from the referenced answer, else `response`, else the preview), each
-//! only against the bundles whose cold stage the edge reached for it. Core finds those by
-//! replaying the record's ladder for each name, at its published config and `versions`, as the
-//! edge's filter ran it (rules.md §5; bundles.md §6 "Cold lookup"): an allow bundle that allows
-//! the name ends it with no cold stage; in each block bundle in order, an exception (hot: only
-//! plain block keys go cold, bundles.md §1) passes the name to the next bundle without its cold
-//! stage, a rewrite ends the ladder, and otherwise the bundle's cold stage was reached (a block
-//! the edge didn't make, or a host-IP mapping, then ends it). The response checks ran on an
-//! allowed answer unless the profile skips them after an allow at steps 1–2 or an exception
-//! (`skip_after_allow`, the record's `reason` or the replay saying so) or the query was
-//! temporarily allowed (`all`), and on a step-5 block up to its deciding value. The record's
-//! deciding bundle and everything after a decision weren't reached. Not replayed: a temporary
-//! allow of a response-check name (core keeps no `subdomains` for them); such a name is checked.
+//! The values checked: the query name, and, where the profile's response checks ran, the CNAME
+//! and HTTPS/SVCB target names and the answer and hint addresses (from the referenced answer, else
+//! `response`, else the preview; an address as the edge's cold stage reads it, its text as a
+//! name), each only against the bundles whose cold stage the edge reached for it. Core finds those
+//! by replaying the record's ladder for each value, at its published config and `versions`, as the
+//! edge's filter ran it: an allow bundle that allows the name ends it with no cold stage; in each
+//! block bundle in order, an exception (hot: only plain block keys go cold) passes the name to the
+//! next bundle without its cold stage, a rewrite ends the ladder, and otherwise the bundle's cold
+//! stage was reached (a block the edge didn't make, or a host-IP mapping, then ends it). The
+//! response checks ran on an allowed answer unless the profile skips them after an allow at steps
+//! 1–2 or an exception (`skip_after_allow`, the record's `reason` or the replay saying so) or the
+//! query was temporarily allowed (`all`), and on a step-5 block up to its deciding value. The
+//! record's deciding bundle and everything after a decision weren't reached. Not replayed: a
+//! temporary allow of a response-check name (core keeps no `subdomains` for them); such a name is
+//! checked.
 //!
 //! A hit is a missed block: core counts it (`cold_missed_blocks{edge, bundle}`), sets the key's
 //! `last_hit_at`, which promotes an auto key at the bundle's next build
@@ -564,11 +565,10 @@ pub fn check(
             if stop_index.is_some_and(|s| i > s) {
                 break;
             }
-            let Value::Name(labels) = v else { continue };
             let stop = (stop_index == Some(i)).then_some(deciding_bundle).flatten();
             let mut reached = Vec::new();
             let l = walk.walk(*stage, v, stop, &mut reached)?;
-            push(labels.clone(), reached, matches!(l, Ladder::Passed { .. }));
+            push(value_labels(v), reached, matches!(l, Ladder::Passed { .. }));
         }
     }
     let mut out = ColdOutcome {

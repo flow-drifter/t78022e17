@@ -254,6 +254,84 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
     assert_eq!(hits, 1, "only the real miss promotes its key");
 }
 
+/// An address in an answer reaches the cold stage as its text, read as a name (IPv4: four octet
+/// labels), so a cold key from the hosts line `0.0.0.0 198.51.100.7` blocks it. Core checks an
+/// unchecked cold lookup of an `A` answer and of an HTTPS `ipv4hint` against that key: a hit is a
+/// missed block, recorded under the key's reversed form; another address is not (#1490).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
+    use base64::Engine as _;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::rdata::NULL;
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
+    save(&s.c, "f-cold", "0.0.0.0 198.51.100.7\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-cold",
+        json!({"id": "b-cold", "name": "b-cold", "feeds": [{"feed": "f-cold", "tier": "cold"}]}),
+    )
+    .await;
+    let cold_head = build(&s.c, "b-cold").await.expect("cold head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pc",
+        json!({"id": "pc", "name": "pc", "block": ["b-cold"]}),
+    )
+    .await;
+    let config = publish(&s, "pc").await;
+    let versions = json!({"config": short(&config), "bundles": {"b-cold": short(&cold_head)}});
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    // An HTTPS answer for `svc.example` whose only address is an `ipv4hint`.
+    let https = {
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        let qn = Name::from_ascii("svc.example.").unwrap();
+        msg.add_query(Query::query(qn.clone(), RecordType::HTTPS));
+        let params = [("ipv4hint".to_string(), "198.51.100.7".to_string())];
+        let raw = picket_wire::svcb::rewrite_rdata(1, ".", &params).unwrap();
+        msg.add_answer(Record::from_rdata(
+            qn,
+            60,
+            RData::Unknown {
+                code: RecordType::HTTPS,
+                rdata: NULL::with(raw),
+            },
+        ));
+        base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap())
+    };
+    let unchecked = |seq: u64, qname: &str| {
+        let mut r = rec(&s, seq, now, qname, "allow", Value::Null, ("pc", &versions));
+        r["cold_unchecked"] = json!(["b-cold"]);
+        r
+    };
+    let mut answer = unchecked(1, "cdn.example");
+    answer["answers"] = json!(["198.51.100.7"]);
+    let mut other = unchecked(2, "cdn2.example");
+    other["answers"] = json!(["198.51.100.8"]);
+    let mut hint = unchecked(3, "svc.example");
+    hint["qtype"] = json!("HTTPS");
+    hint["response"] = json!(https);
+    s.post(vec![answer, other, hint]).await;
+    s.drain().await;
+    let cold = |seq: u64| s.part::<String>(now, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
+    assert_eq!(cold(1), "missed", "the A answer hits the cold key");
+    assert_eq!(cold(2), "ok", "another address is no cold key");
+    assert_eq!(cold(3), "missed", "the HTTPS ipv4hint hits the cold key");
+    assert_eq!(
+        s.metric_total("cold_missed_blocks", "\"bundle\":\"b-cold\"")
+            .await,
+        2.0
+    );
+    let key: String = s
+        .scalar_core("SELECT key FROM bundle_key_hits WHERE bundle_id = 'b-cold'")
+        .await;
+    assert_eq!(key, "7.100.51.198", "recorded under the reversed key");
+}
+
 /// N19 (core.md §6 step 4; README §2 Bounded): a value with more candidate rules than replay
 /// reads ([`picket_core::logs::replay::MAX_CANDIDATES`]) is replayed partially: its attribution
 /// is `incomplete` and skips the self-check, so no `attribution_mismatch` only a person could
