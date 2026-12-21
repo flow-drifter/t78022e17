@@ -1,6 +1,7 @@
 //! Alerts a bundle's builds raised resolve once the bundle no longer produces them (#1487): its
-//! deletion, a failed first build of a bundle created again with its id, and an edit after which
-//! it no longer compiles or assembles anything.
+//! deletion, a failed first build of a bundle created again with its id, an edit after which it
+//! no longer compiles or assembles anything, and a definition under which a broad rule no longer
+//! raises its kind.
 
 use crate::common;
 
@@ -11,8 +12,11 @@ use picket_core::alerts::{Alert, AlertFilter, AlertState, RaiseSpec, Severity};
 use picket_core::compiler::BuildEvent;
 use picket_core::compiler::commit::{hot_over_budget_key, large_overrides_key};
 use picket_core::compiler::guard::{PATTERN_AGGREGATES, aggregate_key, incomplete_key};
+use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use reqwest::Method;
-use serde_json::json;
+use serde_json::{Value, json};
+
+const HOST: &str = "lists.example";
 
 async fn core() -> Core {
     start_core(Some(json!({"web": {"tls": "off"}}))).await
@@ -231,4 +235,88 @@ async fn aggregates_resolve_when_a_bundle_stops_compiling_or_assembling() {
             assert_cleared(&c, key).await;
         }
     }
+}
+
+/// A core whose download providers reach a test server serving `body`, with a downloaded
+/// (`http`) adblock feed `dl` from it, its first run stored. The server serves while it is held.
+async fn with_downloaded_feed(body: &'static str) -> (TestServer, Core) {
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| Reply::ok(body)).await;
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: picket_download::testkit::http_options(&srv),
+            ..Default::default()
+        },
+    )
+    .await;
+    common::feeds::create_feed(
+        &c,
+        json!({"id": "dl", "name": "dl", "provider": "http", "format": "adblock",
+               "provider_config": {"url": format!("https://{HOST}/dl.txt")}}),
+    )
+    .await;
+    wait("the downloaded feed's first run", || async {
+        runs(&c, "dl").await >= 1 && !c.state.feeds.is_busy("dl")
+    })
+    .await;
+    (srv, c)
+}
+
+/// A broad block resolves when the bundle stops taking its rule type from the feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn narrowed_rule_types_resolve_a_broad_block() {
+    let c = core().await;
+    manual_feed(&c, "nf", json!({})).await;
+    save(&c, "nf", "||com^\n||ads.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "nr1",
+        json!({"id": "nr1", "name": "nr1", "feeds": [{"feed": "nf"}]}),
+    )
+    .await;
+    build(&c, "nr1").await.unwrap();
+    let broad = open_keys(&c, "broad_block", "nr1").await;
+    assert_eq!(broad.len(), 1, "{broad:?}");
+    put_entity(
+        &c,
+        "bundles",
+        "nr1",
+        json!({"id": "nr1", "name": "nr1", "feeds": [{"feed": "nf", "rule_types": ["ip"]}]}),
+    )
+    .await;
+    build(&c, "nr1").await.unwrap();
+    assert!(open_keys(&c, "broad_block", "nr1").await.is_empty());
+    assert_cleared(&c, &broad[0]).await;
+}
+
+/// A downloaded feed's broad block and broad exception in a block bundle raise `broad_block` and
+/// `broad_allow`; the exception's stays open through a build that doesn't read it again. Switched
+/// to an allow bundle, the broad block's `broad_block` resolves and both rules are broad allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_purpose_switch_leaves_only_the_broad_kind_the_bundle_raises() {
+    let (_srv, c) = with_downloaded_feed("||com^\n@@||net^\n||ads.example^\n").await;
+    manual_feed(&c, "mf", json!({})).await;
+    save(&c, "mf", "||one.example^\n").await;
+    let def = |purpose: &str| -> Value {
+        json!({"id": "pb1", "name": "pb1", "purpose": purpose, "feeds": [{"feed": "dl"}, {"feed": "mf"}]})
+    };
+    put_entity(&c, "bundles", "pb1", def("block")).await;
+    build(&c, "pb1").await.unwrap();
+    let blocks = open_keys(&c, "broad_block", "pb1").await;
+    let allows = open_keys(&c, "broad_allow", "pb1").await;
+    assert_eq!((blocks.len(), allows.len()), (1, 1), "{blocks:?} {allows:?}");
+    // An incremental build reads only the manual feed's change: both stay open.
+    save(&c, "mf", "||two.example^\n").await;
+    build(&c, "pb1").await.unwrap();
+    assert_eq!(open_keys(&c, "broad_block", "pb1").await, blocks);
+    assert_eq!(open_keys(&c, "broad_allow", "pb1").await, allows);
+    put_entity(&c, "bundles", "pb1", def("allow")).await;
+    build(&c, "pb1").await.unwrap();
+    assert!(open_keys(&c, "broad_block", "pb1").await.is_empty());
+    assert_cleared(&c, &blocks[0]).await;
+    let now = open_keys(&c, "broad_allow", "pb1").await;
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(now.contains(&allows[0]), "{now:?}");
 }
