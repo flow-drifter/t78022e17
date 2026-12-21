@@ -1873,15 +1873,15 @@ function EdgeSettingsForm({
     };
   }
 
-  function handleSaveError(e: unknown, forceOverwrite: boolean, newKey: string, mayAsk: boolean) {
+  function handleSaveError(e: unknown, forceOverwrite: boolean, newKey: string) {
     if (e instanceof KeyReplacementRequired) {
       setConflictLatestKey(e.currentKey);
-      // A save sent before the session ended asks nothing after it: the confirmation would reopen over sign-in.
-      setKeyConfirm(
-        mayAsk
-          ? { forceOverwrite, oldKey: e.currentKey, newKey, gatewayLabel: escapeControl(initName || edgeId) }
-          : null,
-      );
+      setKeyConfirm({
+        forceOverwrite,
+        oldKey: e.currentKey,
+        newKey,
+        gatewayLabel: escapeControl(initName || edgeId),
+      });
       return;
     }
     setKeyConfirm(null);
@@ -1942,7 +1942,8 @@ function EdgeSettingsForm({
       setKeyConfirm(null);
       onSaved();
     } catch (e) {
-      handleSaveError(e, forceOverwrite, validated.key, session.stillSignedIn(mark));
+      // A save begun before the session ended asks nothing after it: a confirmation would reopen over sign-in.
+      handleSaveError(session.stillSignedIn(mark) ? e : new SessionEndedBeforeSave(), forceOverwrite, validated.key);
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -2563,11 +2564,10 @@ function ControllerSettingsForm({
     return { ok: true, body };
   }
 
-  function handleControllerSaveError(e: unknown, forceOverwrite: boolean, body: ControllerBody, mayAsk: boolean) {
+  function handleControllerSaveError(e: unknown, forceOverwrite: boolean, body: ControllerBody) {
     if (e instanceof ControllerReplacementRequired) {
       setConflictLatest(e.currentController);
-      // A save sent before the session ended asks nothing after it: the confirmation would reopen over sign-in.
-      setReplaceConfirm(mayAsk ? { forceOverwrite, baseline: e.currentController, body } : null);
+      setReplaceConfirm({ forceOverwrite, baseline: e.currentController, body });
       return;
     }
     setReplaceConfirm(null);
@@ -2616,7 +2616,8 @@ function ControllerSettingsForm({
       resetDraft();
       onSaved();
     } catch (e) {
-      handleControllerSaveError(e, forceOverwrite, body, session.stillSignedIn(mark));
+      // A save begun before the session ended asks nothing after it: a confirmation would reopen over sign-in.
+      handleControllerSaveError(session.stillSignedIn(mark) ? e : new SessionEndedBeforeSave(), forceOverwrite, body);
     } finally {
       savingRef.current = false;
       setSaving(false);
