@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::Core;
-use common::feeds::{check_now, check_provider, checks, create_feed, ui, wait_until};
+use common::feeds::{check_provider, checks, create_feed, ui, wait_until};
 use picket_core::alerts::{Alert, AlertState, delayed};
 use picket_core::clock::ManualTime;
 use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
@@ -21,9 +21,9 @@ const HOST: &str = "lists.example";
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// A core on `time` whose feeds download from `srv`, with `kind`'s delay set to `delay` (the
-/// default when `None`).
+/// default when `None`). Sessions last while the clock moves an hour between requests.
 async fn core_at(srv: &TestServer, time: &ManualTime, kind: &str, delay: Option<&str>) -> Core {
-    let mut patch = json!({"web": {"tls": "off"}});
+    let mut patch = json!({"web": {"tls": "off", "session_idle": "12h"}});
     if let Some(d) = delay {
         let mut delays = serde_json::Map::new();
         delays.insert(kind.to_string(), json!(d));
@@ -45,6 +45,26 @@ async fn alert(c: &Core, key: &str) -> Option<Alert> {
     c.state.alerts.get_by_key(key).await.unwrap()
 }
 
+/// Checks `feed` through its provider now and waits until the check is recorded and the
+/// provider and feed are free. Once the clock has moved, the provider's own retry may be due
+/// too: the scheduler can start that check first, and "Check now" then answers `queued` or
+/// `scheduled` behind it. Either way a check runs at the current time.
+async fn check(c: &Core, feed: &str) {
+    let provider = c.state.feeds.def(feed).and_then(|d| d.provider).unwrap();
+    let free = || async { !c.state.feeds.is_checking(&provider) && !c.state.feeds.is_busy(feed) };
+    wait_until("the provider and feed to be free", free).await;
+    let before = checks(c, feed).await;
+    let body = check_provider(c, &provider).await;
+    assert!(
+        ["started", "queued", "scheduled"].contains(&body["result"].as_str().unwrap()),
+        "{body}"
+    );
+    wait_until("the check", || async {
+        checks(c, feed).await > before && free().await
+    })
+    .await;
+}
+
 fn ts(s: &str) -> jiff::Timestamp {
     picket_api::time::parse(s).unwrap()
 }
@@ -61,11 +81,11 @@ async fn raised_after(
     title: &str,
 ) -> Alert {
     time.advance(wait - MINUTE);
-    check_now(c, feed).await;
+    check(c, feed).await;
     assert!(alert(c, key).await.is_none(), "{key} raised before its delay");
 
     time.advance(MINUTE);
-    check_now(c, feed).await;
+    check(c, feed).await;
     let a = alert(c, key).await.expect("raised once its delay has passed");
     assert_eq!(a.state, AlertState::Open);
     assert_eq!(a.title, title);
@@ -77,7 +97,7 @@ async fn raised_after(
         a.details
     );
 
-    check_now(c, feed).await;
+    check(c, feed).await;
     let again = alert(c, key).await.unwrap();
     assert_eq!(again.state, AlertState::Open);
     assert_eq!((again.id, again.count, &again.title), (a.id, 1, &a.title));
@@ -122,7 +142,7 @@ async fn provider_down(delay: Option<&str>, wait: Duration) {
     assert!(alert(&c, "feed_down:down").await.is_none());
 
     ok.store(true, Ordering::SeqCst);
-    check_now(&c, "down").await;
+    check(&c, "down").await;
     let a = alert(&c, "feed_provider_down:down").await.unwrap();
     assert_eq!(a.state, AlertState::Resolved);
 }
@@ -156,12 +176,7 @@ async fn feed_down(delay: Option<&str>, wait: Duration) {
         .await
         .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED);
-    // The first check lists and adds the feeds; the next one runs them.
-    wait_until("the listing's feeds", || async {
-        c.state.feeds.provider_feeds("two").len() == 2 && !c.state.feeds.is_checking("two")
-    })
-    .await;
-    check_provider(&c, "two").await;
+    // The first check lists and adds the feeds; the first check it queues runs them.
     wait_until("both feeds' first checks", || async {
         checks(&c, "two-good").await >= 1
             && checks(&c, "two-gone").await >= 1
@@ -173,7 +188,7 @@ async fn feed_down(delay: Option<&str>, wait: Duration) {
 
     // The streak begins with the first check that misses the file.
     repo.lock().unwrap().set(2, &[("good.txt", "a.example\n")]);
-    check_now(&c, "two-gone").await;
+    check(&c, "two-gone").await;
     assert!(alert(&c, "feed_down:two-gone").await.is_none());
 
     let name = c.state.feeds.def("two-gone").unwrap().name;
@@ -193,7 +208,7 @@ async fn feed_down(delay: Option<&str>, wait: Duration) {
     repo.lock()
         .unwrap()
         .set(3, &[("good.txt", "a.example\n"), ("gone.txt", "b.example\n")]);
-    check_now(&c, "two-gone").await;
+    check(&c, "two-gone").await;
     let a = alert(&c, "feed_down:two-gone").await.unwrap();
     assert_eq!(a.state, AlertState::Resolved);
 }
