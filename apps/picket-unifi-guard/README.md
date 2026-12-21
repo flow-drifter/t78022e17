@@ -85,7 +85,7 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      when it is set); the local state ledger gives the number of provisioned WANs. Only
      `wan_interfaces` identifies the WANs: on a gateway with more than one WAN, list each WAN's
      kernel interface there (a stale rule's interface could otherwise stand in for a WAN without
-     a rule). Until then `check` reports the coverage as unknown and `provision-unifi` warns;
+     a rule). Until then `check` and `provision-unifi` fail, reporting the coverage as unknown;
      `--repair` refreshes only gateway IPs found missing.
    - All `picket-unifi-guard` systemd service units enforce cgroup memory (`MemoryHigh`/`MemoryMax`,
      `MemorySwapMax=0`) and `TasksMax` caps sized for UniFi OS gateways (with `CPUQuota` on `watch`
