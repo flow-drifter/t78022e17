@@ -7318,6 +7318,147 @@ async fn a_dropped_bundle_leaves_no_cold_phase_base() {
     r.shutdown().await;
 }
 
+/// The page files bundle `b`'s cold part reads, its previous halves included.
+fn cold_pages(b: &picket_bundle::matcher::Bundle) -> std::collections::BTreeSet<String> {
+    use picket_bundle::matcher::Cold;
+    match b.cold() {
+        Cold::Loaded(c) => std::iter::successors(Some(c), |p| p.previous())
+            .flat_map(|p| p.shards())
+            .map(|s| s.pages_file().to_owned())
+            .collect(),
+        _ => std::collections::BTreeSet::new(),
+    }
+}
+
+/// Holds, as a query in flight would, the first publication where bundle `b` is in union mode
+/// and its retained version's cold part reads page files the version serving doesn't; with
+/// whether the retained version's cold stage found `cold1.example` then.
+#[derive(Debug, Default)]
+struct HoldUnionCold {
+    held: std::sync::Mutex<Option<(Arc<picket_edge::edge::ActiveState>, bool)>>,
+}
+
+impl picket_edge::bundles::PublicationObserver for HoldUnionCold {
+    fn published(&self, edge: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+        let Some(b) = state.bundles.get("b") else {
+            return;
+        };
+        let Some(p) = b.previous() else { return };
+        if cold_pages(p).is_subset(&cold_pages(b)) {
+            return;
+        }
+        let mut g = self.held.lock().unwrap();
+        if g.is_none() {
+            *g = Some((edge.active(), cold_read(state, p).matched.is_some()));
+        }
+    }
+}
+
+/// A query holding a union's retained version keeps reading the page files only that version's
+/// cold part reads: cold block bundle `b`, which a lookup provider's scope also excludes, swaps
+/// part by part in union mode (the degraded split), its new version reading other page files.
+/// The config swap waits for the query before the garbage unregisters them, and counts the
+/// retained version as lingering meanwhile. (It unregistered them at once, so the query's cold
+/// reads failed as "page file not held".)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_union_cold_blocks_retained_version_stays_readable_while_a_query_holds_it() {
+    use picket_bundle::matcher::Cold;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    // `cold1.example` in the old version's cold part only, `cold2.example` in the new one's.
+    let b1 = build_bundle(
+        "b",
+        &["||hot.example^", "||cold1.example^"],
+        Some(&cold_if(&["cold"])),
+    );
+    let b2 = build_bundle(
+        "b",
+        &["||hot.example^", "||cold2.example^"],
+        Some(&cold_if(&["cold"])),
+    );
+    assert!(!b1.cold_keys.is_empty() && !b2.cold_keys.is_empty(), "cold parts");
+    let watch = Arc::new(HoldUnionCold::default());
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(scripted().1);
+    // The exclusion beside the block role stages `b` (`TwoRoles`); split, it swaps part by part
+    // in union mode.
+    t.bundles.split_staged = true;
+    // Longer than the test: only the reader letting go ends the wait.
+    t.bundles.wait_freed = Duration::from_secs(600);
+    t.bundles.observe = Some(Arc::clone(&watch) as Arc<dyn picket_edge::bundles::PublicationObserver>);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&excluding_config(&up, "b", &id1));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    assert!(watch.held.lock().unwrap().is_none(), "no union yet");
+
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let cfg2 = core.set_config(&excluding_config(&up, "b", &id2));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    let x = r.edge.bundles.executed();
+    assert_eq!(x.modes.get("b").map(String::as_str), Some("Union"), "{x:#?}");
+    assert!(
+        r.edge
+            .active()
+            .bundles
+            .get("b")
+            .is_some_and(|b| b.previous().is_none()),
+        "out of union mode once the config is live"
+    );
+
+    // The query's snapshot: `b` in union mode, its cold part swapped and settled.
+    let (held, read_before) = watch
+        .held
+        .lock()
+        .unwrap()
+        .take()
+        .expect("a publication with b's retained version reading other page files");
+    assert!(read_before, "the retained version's cold read before the swap");
+    let hb = held.bundles.get("b").cloned().unwrap();
+    let prev = hb.previous().cloned().expect("the retained version");
+    assert!(matches!(prev.cold(), Cold::Loaded(_)), "its cold part loaded");
+    let (old, new) = (cold_pages(&prev), cold_pages(&hb));
+    assert!(
+        !old.is_empty() && !new.is_empty() && old.is_disjoint(&new),
+        "only the retained version reads {old:?}, the version serving {new:?}"
+    );
+    let lost = || {
+        let x = cold_read(&held, &prev);
+        x.failed || x.matched.is_none()
+    };
+    assert!(
+        !wait_until(Duration::from_millis(500), lost).await,
+        "the retained version's cold reads go on: {:?}",
+        cold_read(&held, &prev)
+    );
+    assert!(
+        old.iter().all(|f| r.edge.bundles.pages.get(f).is_some()),
+        "its page files still registered"
+    );
+    let lingering = |r: &Running| r.edge.bundles.accounted(&r.edge).1;
+    assert!(
+        wait_until(T, || lingering(&r) > 0).await,
+        "the retained version counts as lingering while held"
+    );
+
+    // Let go: the swap's wait ends and its garbage goes.
+    drop(prev);
+    drop(hb);
+    drop(held);
+    assert!(
+        wait_until(T, || old.iter().all(|f| r.edge.bundles.pages.get(f).is_none())).await,
+        "unregistered once freed"
+    );
+    assert!(wait_until(T, || lingering(&r) == 0).await, "no longer lingering");
+    assert!(blocked(&r, "cold2.example").await);
+    r.shutdown().await;
+}
+
 /// Boundary events (`activation_started`, `activation_completed`, `activation_failed` with window
 /// fields), per-query snapshot ids (`attempt_id`, `publication_id`), fast-path config swaps,
 /// failed-before-publish vs failed-after-publish retries, and `start_from_disk` emitting no
