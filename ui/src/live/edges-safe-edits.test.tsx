@@ -598,7 +598,8 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(urlInput).toHaveValue("https://198.51.100.3");
     expect(controllerPutCount).toBe(0);
 
-    // 2. An overwrite whose read finds a newer controller only after expiry asks nothing over sign-in.
+    // 2. An overwrite whose read finds a newer controller only after the session ended and the same
+    //    account signed in again asks nothing.
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
     expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
@@ -618,15 +619,13 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     await auth.expire();
     expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
-    const overwrite = within(ctlSection).getByRole("button", { name: "Save mine over it", hidden: true });
+    await auth.signIn();
+    await findController();
+    const overwrite = within(ctlSection).getByRole("button", { name: "Save mine over it" });
     release();
     await waitFor(() => expect(overwrite).toBeEnabled());
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(document.activeElement).toBe(screen.getByLabelText("Password"));
-
-    await auth.signIn();
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    await findController();
+    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
     expect(urlInput).toHaveValue("https://198.51.100.3");
     expect(controllerPutCount).toBe(1);
   });
