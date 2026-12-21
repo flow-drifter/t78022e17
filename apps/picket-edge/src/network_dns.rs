@@ -584,7 +584,9 @@ pub async fn step(edge: &Arc<Edge>) {
 
 /// One pass of [`run`]; returns whether `heartbeat_now` was already notified.
 async fn step_inner(edge: &Arc<Edge>) -> bool {
-    let mut updates = edge.dns.interfaces.subscribe_changes();
+    // Not every refresh: one that only confirms the table would starve a pass slower than the
+    // refresh period.
+    let mut updates = edge.dns.interfaces.subscribe_table_changes();
     refresh_ingress(edge);
     let active = edge.active();
     let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {

@@ -5556,6 +5556,125 @@ async fn assert_port_closed(addr: std::net::SocketAddr) {
     );
 }
 
+/// Takes the listeners' self-test lock for `hold` again and again, so each probe of a redirect
+/// target waits for it: a probe pass then takes at least `hold`. Two tasks take turns, so one is
+/// always queued for the lock when the other lets it go and a probe never finds it free.
+fn slow_probes(edge: &Arc<picket_edge::edge::Edge>, hold: Duration) -> [tokio::task::JoinHandle<()>; 2] {
+    std::array::from_fn(|_| {
+        let edge = Arc::clone(edge);
+        tokio::spawn(async move {
+            loop {
+                let _held = edge.dns.listeners.self_test_lock.lock().await;
+                tokio::time::sleep(hold).await;
+            }
+        })
+    })
+}
+
+/// Runs `refresh` on the edge's interface table every `every`.
+fn refreshing(
+    edge: &Arc<picket_edge::edge::Edge>,
+    every: Duration,
+    refresh: impl Fn(&picket_edge::dns::interfaces::Interfaces) + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let edge = Arc::clone(edge);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tick.tick().await;
+            refresh(&edge.dns.interfaces);
+        }
+    })
+}
+
+/// A redirect probe pass slower than the interface refresh period still proves its target when
+/// every refresh reads the same table. It is thrown away when a refresh fails, even if the next
+/// one restores the table before the pass ends, and when the table changes (#1516).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_probe_pass_outlasts_only_refreshes_that_confirm_the_table() {
+    use picket_edge::dns::interfaces::Interfaces;
+    use picket_edge::testkit::link_table;
+    type Refresh = Box<dyn Fn(&Interfaces) + Send>;
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg, |t| {
+        t.firewall.socket = h.path.clone();
+        t.session.heartbeat = Duration::from_secs(60);
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let edge = Arc::clone(env.edge());
+    let proven = || edge.dns.listeners.proven_targets();
+    assert!(
+        wait_until(T, || !proven().is_empty()).await,
+        "no redirect target proven"
+    );
+    let target = proven();
+
+    // Each probe waits out a 300 ms hold while the table is read every 30 ms: a pass outlasts
+    // about ten refreshes. Passes begun before a phase end within two holds.
+    let hold = Duration::from_millis(300);
+    let every = Duration::from_millis(30);
+    let slow = slow_probes(&edge, hold);
+
+    // The same table every time: the pass ends and proves the target again.
+    let same = refreshing(&edge, every, |ifs: &Interfaces| ifs.set(link_table("lo")));
+    tokio::time::sleep(2 * hold).await;
+    edge.dns
+        .listeners
+        .set_proven_targets(std::collections::BTreeSet::new());
+    assert!(
+        wait_until(T, || proven() == target).await,
+        "refreshes reading the same table kept the probe pass from ending"
+    );
+    same.abort();
+
+    // A failed read, restored at once with the same table, and then a table that changes each
+    // time: no pass ends, though one may start and end on the same table.
+    let flips = std::sync::atomic::AtomicBool::new(false);
+    let other = || {
+        let mut t = link_table("lo");
+        t.names.insert(2, "eth0".into());
+        t
+    };
+    let phases: [(&str, Refresh); 2] = [
+        (
+            "a failed read",
+            Box::new(|ifs: &Interfaces| {
+                ifs.mark_unavailable();
+                ifs.set(link_table("lo"));
+            }),
+        ),
+        (
+            "a changed table",
+            Box::new(move |ifs: &Interfaces| {
+                let flipped = flips.fetch_xor(true, Ordering::Relaxed);
+                ifs.set(if flipped { link_table("lo") } else { other() });
+            }),
+        ),
+    ];
+    for (label, refresh) in phases {
+        let refresher = refreshing(&edge, every, refresh);
+        tokio::time::sleep(2 * hold).await;
+        edge.dns
+            .listeners
+            .set_proven_targets(std::collections::BTreeSet::new());
+        for _ in 0..20 {
+            tokio::time::sleep(2 * every).await;
+            assert!(proven().is_empty(), "a pass across {label} proved {:?}", proven());
+        }
+        refresher.abort();
+    }
+    for s in slow {
+        s.abort();
+    }
+    env.shutdown().await;
+}
+
 /// Moving the plain DNS port keeps the previous UDP and TCP listener answering until the helper
 /// confirms the managed redirect moved and flushed port-53 conntrack, while probing and reporting
 /// the replacement immediately.
