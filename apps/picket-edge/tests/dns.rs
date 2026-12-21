@@ -3448,6 +3448,11 @@ async fn doh_and_tcp_listener_edges() {
     assert_eq!(st, 200);
     let rec = env.q_record("www.example.com").await;
     assert_eq!(env.delivery(&rec).await["outcome"], "http_handoff");
+    // Each doh() opens a new HTTP/2 connection. Reading its response can precede
+    // the server releasing its slot. Free both slots before the next pair.
+    let me = loopback_source();
+    let connections = || edge.dns.listeners.shares.connections(&me);
+    assert!(wait_until(T, || connections() == 0).await);
     // Other paths 404; a query with QR set gets no reply (400).
     let (st, _, _) = doh(doh_addr, "dns.home.arpa", &c, "/other", &q, true, &[]).await;
     assert_eq!(st, 404);
@@ -3455,11 +3460,13 @@ async fn doh_and_tcp_listener_edges() {
     qr[2] |= 0x80;
     let (st, _, _) = doh(doh_addr, "dns.home.arpa", &c, "/dns-query", &qr, false, &[]).await;
     assert_eq!(st, 400);
+    // The source count covers both listeners. Drain DoH before counting TCP.
+    assert!(wait_until(T, || connections() == 0).await);
     // TCP: at most max_connections; an idle connection is closed.
     let addr = env.dns();
     let c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
     let c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(wait_until(T, || connections() == 2).await);
     let mut c3 = tokio::net::TcpStream::connect(addr).await.unwrap();
     use tokio::io::AsyncReadExt;
     let mut b = [0u8; 1];
