@@ -1556,8 +1556,9 @@ fn unreachable_since(now: Timestamp, held_s: i64) -> Value {
 /// minutes after core first heard from the edge's new start, so that start raises nothing. A
 /// failure later in the same start waits only its minute, and one that lasts past a start is
 /// raised three minutes after it, reopening the same alert. Each clears when the condition does,
-/// and `GET /attention` says when each will be raised. A reconnect in the same start, as after
-/// a restart of core, has no allowance.
+/// and `GET /attention` says when each will be raised: before the first heartbeat, while the
+/// edge is offline and after it reconnects. A reconnect in the same start, as after a restart
+/// of core, gets no new allowance.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
     let t0 = Timestamp::now();
@@ -1574,11 +1575,12 @@ async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
     h["conditions"] = unreachable_since(t0, 5);
     let (mut ws, _) = a.session(h).await;
     assert!(eventually(|| async { c.state.edges.hub.live(&a.id).conditions.len() == 1 }).await);
+    let at = |t: Timestamp, s: i64| Some(ts(t + jiff::SignedDuration::from_secs(s)));
+    assert_eq!(alert_at(&c, &key).await, at(t0, 180), "before the first heartbeat");
     time.advance(secs(30));
     beat(&c, &mut ws, &a.id, "b1", 35, Some(35)).await;
     watch().await.unwrap();
     assert!(!alert_open(&c, &key).await, "held 35 s");
-    let at = |t: Timestamp, s: i64| Some(ts(t + jiff::SignedDuration::from_secs(s)));
     assert_eq!(alert_at(&c, &key).await, at(t0, 180));
     time.advance(secs(40));
     beat(&c, &mut ws, &a.id, "b1", 75, Some(75)).await;
@@ -1633,12 +1635,29 @@ async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
         })
         .await
     );
+    assert_eq!(alert_at(&c, &key).await, at(t1, 180), "before the first heartbeat");
     time.advance(secs(70));
     beat(&c, &mut ws, &a.id, "b2", 75, Some(75)).await;
     watch().await.unwrap();
     assert!(!alert_open(&c, &key).await, "70 s into the start");
     assert_eq!(alert_at(&c, &key).await, at(t1, 180));
+    // The edge goes offline: its held condition keeps counting.
+    drop(ws);
+    let hub = &c.state.edges.hub;
+    assert!(eventually(|| async { hub.session(&a.id).is_none() }).await);
+    hub.update_live(&a.id, |l| {
+        l.last_seen = Some(time.now() - jiff::SignedDuration::from_mins(2));
+        l.last_seen_mono = None;
+    });
+    assert_eq!(alert_at(&c, &key).await, at(t1, 180), "while offline");
+    // It reconnects in the same start, the controller still down.
     time.advance(secs(109));
+    let t2 = time.now();
+    let mut h = hello("b2");
+    h["ts"] = json!(ts(t2));
+    h["conditions"] = unreachable_since(t2, 184);
+    let (mut ws, _) = a.session(h).await;
+    assert_eq!(alert_at(&c, &key).await, at(t1, 180), "after the reconnect");
     beat(&c, &mut ws, &a.id, "b2", 184, Some(184)).await;
     watch().await.unwrap();
     assert!(!alert_open(&c, &key).await, "179 s into the start");
