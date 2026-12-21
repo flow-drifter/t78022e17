@@ -317,26 +317,18 @@ impl StreamTransport {
                 p99.map_or(SUSPECT_MAX, |p| (p * 3).min(SUSPECT_MAX))
                     .max(Duration::from_millis(20))
             });
-            let mut rrx = rrx;
-            if let Some(s) = suspect {
-                let first = Instant::now() + s;
-                if first < deadline {
-                    match tokio::time::timeout_at(first.into(), &mut rrx).await {
-                        Ok(r) => {
-                            return r.unwrap_or_else(|_| Err(TxError::Transport("connection closed".into())));
-                        }
-                        Err(_) => {
-                            // Suspect: retry on a fresh connection (edge.md §6).
-                            self.drop_conn(&conn);
-                            retried = true;
-                            continue;
-                        }
-                    }
-                }
-            }
-            let r = match tokio::time::timeout_at(deadline.into(), rrx).await {
+            // A suspect connection gets a short first wait; one that answers nothing within it is
+            // retried on a fresh connection. A result within it takes the shared check below, so
+            // a stale connection that closes under the query is retried too.
+            let wait = suspect.map(|s| Instant::now() + s).filter(|&t| t < deadline);
+            let r = match tokio::time::timeout_at(wait.unwrap_or(deadline).into(), rrx).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => Err(TxError::Transport("connection closed".into())),
+                Err(_) if wait.is_some() => {
+                    self.drop_conn(&conn);
+                    retried = true;
+                    continue;
+                }
                 Err(_) => return Err(TxError::Timeout),
             };
             // The connection died under the query (the stall watchdog, a read error, the
@@ -694,6 +686,85 @@ mod tests {
         }
         assert!(!conn.closed.load(Relaxed));
         assert!(conn.rx_idle_for() < Duration::from_secs(1));
+    }
+
+    /// Answers every query on `sock`, echoing it with QR set.
+    async fn answer_all(sock: TcpStream) {
+        let (mut rd, mut wr) = tokio::io::split(sock);
+        let mut buf = BytesMut::new();
+        loop {
+            match rd.read_buf(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            while let Some(mut a) = crate::dns::listeners::stream::take_frame(&mut buf) {
+                let mut out = u16::try_from(a.len()).unwrap().to_be_bytes().to_vec();
+                a[2] |= 0x80;
+                out.extend_from_slice(&a);
+                if wr.write_all(&out).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// #1473: a connection quiet for longer than SUSPECT_IDLE whose server closes it as soon as it
+    /// reads the query (its idle close racing the send) fails the query inside the suspect
+    /// window. The query is retried once on a fresh connection, as a close after the window is.
+    #[tokio::test]
+    async fn a_suspect_connection_closed_under_the_query_is_retried_on_a_fresh_one() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicU64::new(0));
+        let n = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                n.fetch_add(1, Relaxed);
+                tokio::spawn(answer_all(sock));
+            }
+        });
+        let t = StreamTransport::new(addr, None);
+        // The stale connection: nothing received for longer than SUSPECT_IDLE, a send just now (so
+        // the edge's own idle close isn't due), and a server that reads one query and closes.
+        let (client, mut server) = tokio::io::duplex(1 << 10);
+        let (tx, rx) = mpsc::channel(MAX_INFLIGHT);
+        let base = Instant::now()
+            .checked_sub(SUSPECT_IDLE + Duration::from_millis(500))
+            .expect("the clock has run past SUSPECT_IDLE");
+        let stale = Arc::new(Conn {
+            base,
+            ..Conn::new(tx)
+        });
+        stale.touch();
+        assert!(stale.rx_idle_for() > SUSPECT_IDLE);
+        assert!(stale.idle_for() < IDLE_CLOSE);
+        tokio::spawn(run_conn(client, rx, Arc::clone(&stale), addr));
+        let closer = tokio::spawn(async move {
+            let mut buf = BytesMut::new();
+            while crate::dns::listeners::stream::take_frame(&mut buf).is_none() {
+                match server.read_buf(&mut buf).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(_) => {}
+                }
+            }
+            drop(server);
+            true
+        });
+        *t.conn.lock().unwrap() = Some(Arc::clone(&stale));
+        let mut msg = query_msg();
+        msg[..2].copy_from_slice(&[0x12, 0x34]);
+        let r = t.query(&msg, Duration::from_secs(5), None).await;
+        assert!(
+            closer.await.unwrap(),
+            "the stale connection's server read the query"
+        );
+        let answer = r.expect("retried on a fresh connection");
+        assert_eq!(answer[..2], [0x12, 0x34], "the caller's ID");
+        assert_ne!(answer[2] & 0x80, 0, "an answer");
+        assert!(stale.closed.load(Relaxed));
+        assert_eq!(accepted.load(Relaxed), 1, "one fresh connection");
     }
 
     /// A connection the edge closes itself doesn't warn; one the server closes does.
