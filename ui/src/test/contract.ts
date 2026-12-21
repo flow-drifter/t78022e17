@@ -389,17 +389,10 @@ function givenTwice(b: Record<string, unknown> | null): string | undefined {
  * under the new zones. What the listeners serve never holds a rotation up (#160: no previous
  * root is kept, so core's `409 conflict` for one in use is gone). A 409's code comes after its
  * status (`409 lanca_root_changed: …`): a mock answering another code fails (`refusalViolations`).
- * Before all of these, `lanca.zones` or `lanca.rotate_from` sent both nested and dotted is `422`,
- * whatever the zones (#1569).
  */
-function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: number, why: string) => void) {
+function rotationRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: number, why: string) => void) {
   const b = body as Record<string, unknown> | null;
   const lanca = b?.lanca as { zones?: unknown; rotate_from?: unknown } | undefined;
-  const twice = givenTwice(b);
-  if (twice !== undefined) {
-    bad(422, `lanca.${twice} is given twice, nested in lanca and as "lanca.${twice}": send it once`);
-    return;
-  }
   const wanted = askedZones(b);
   if (wanted === undefined) return;
   if (!Array.isArray(wanted) || wanted.some((z) => typeof z !== "string")) {
@@ -448,6 +441,16 @@ function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: 
     ...webNames.filter((n) => !nameUnderZones(n, zones)).map((n) => `${n} (web.names)`),
   ];
   if (lost.length) bad(422, `lanca.zones ${zones.join(", ")} would orphan names in use: ${lost.join(", ")}`);
+}
+
+/**
+ * PUT settings' `lanca.zones` refusals: `lanca.zones` or `lanca.rotate_from` sent both nested and
+ * dotted is `422` whatever the zones (#1569), before `rotationRefusals`.
+ */
+function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: number, why: string) => void) {
+  const twice = givenTwice(body as Record<string, unknown> | null);
+  if (twice !== undefined) bad(422, `lanca.${twice} is given twice, nested in lanca and as "lanca.${twice}": send it once`);
+  else rotationRefusals(body, lookup, bad);
 }
 
 /**
