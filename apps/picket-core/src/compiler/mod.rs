@@ -665,6 +665,7 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
                     if previous == store::Previous::None {
                         guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
                         guard::retire_cancellations(tx, &alerts, &b, &mut ch)?;
+                        guard::retire_build_warnings(tx, &alerts, &b, &mut ch)?;
                         for t in ["bundle_shards", "bundle_ip_shards"] {
                             tx.execute(&format!("DELETE FROM {t} WHERE bundle_id = ?1"), [&b])?;
                         }
@@ -750,6 +751,7 @@ async fn retire_as(
                 let mut ch = Changes::default();
                 guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
                 guard::retire_cancellations(tx, &alerts, &b, &mut ch)?;
+                guard::retire_build_warnings(tx, &alerts, &b, &mut ch)?;
                 alerts.resolve_in(
                     tx,
                     &format!("bundle_build_failed:{b}"),

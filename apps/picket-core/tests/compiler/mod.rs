@@ -6,5 +6,6 @@ mod builds;
 mod bundles;
 mod lifecycle;
 mod publication;
+mod stale_alerts;
 mod tier_hold;
 mod warnings;

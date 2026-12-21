@@ -520,7 +520,7 @@ const SWEEP_TYPES: [RuleType; 2] = [RuleType::Dns, RuleType::Ip];
 /// resolves once a scan covering the whole bundle is complete. `Ok(true)` when done.
 pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let bundle = ctx.spec.id.clone();
-    let skip_key = format!("bundle_guardrail:{bundle}:cancel_scan");
+    let skip_key = aggregate_key(&bundle, "cancel_scan");
     let Some(mut scan) = ctx.cancel.take() else {
         // The first step: what to scan.
         if ctx.spec.members.len() < 2 || !ctx.spec.compiles() {
@@ -2029,6 +2029,54 @@ fn open_severity(tx: &rusqlite::Transaction<'_>, dedupe_key: &str) -> rusqlite::
     Ok(s.map(|s| serde_json::from_value(Value::String(s)).unwrap_or(Severity::Info)))
 }
 
+/// The dedupe key of `bundle`'s aggregate `bundle_guardrail` warning `what`.
+pub fn aggregate_key(bundle: &str, what: &str) -> String {
+    format!("bundle_guardrail:{bundle}:{what}")
+}
+
+/// The aggregate warnings of the patterns pass ([`super::assemble::patterns_step`]).
+pub const PATTERN_AGGREGATES: [&str; 5] = [
+    "too_many_patterns",
+    "too_many_mappings",
+    "patterns_over_budget",
+    "patterns_too_large",
+    "entities",
+];
+
+/// A deleted bundle's broad-rule alerts (those resolved by hand too, so they can't be reopened),
+/// aggregate `bundle_guardrail` warnings and hot-tier over-budget warning resolve. The aggregate
+/// keys are listed, not matched by prefix: the browser lists' `bundle_guardrail:list:` keys would
+/// match a bundle named `list`.
+pub fn retire_build_warnings(
+    tx: &rusqlite::Transaction<'_>,
+    alerts: &crate::alerts::Alerts,
+    bundle: &str,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    let broad: Vec<String> = {
+        let mut st = tx.prepare(
+            "SELECT dedupe_key FROM alerts WHERE bundle_id = ?1 AND kind IN ('broad_block', 'broad_allow')
+               AND (state = 'open' OR resolved_by_hand = 1)",
+        )?;
+        st.query_map([bundle], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let aggregates = ["cancel_scan", "cant_split"]
+        .into_iter()
+        .chain(PATTERN_AGGREGATES)
+        .map(|what| aggregate_key(bundle, what));
+    let others = [
+        incomplete_key(bundle),
+        super::commit::large_overrides_key(bundle),
+        super::commit::hot_over_budget_key(bundle),
+    ];
+    let detail = json!({"bundle_deleted": true});
+    for key in broad.into_iter().chain(aggregates).chain(others) {
+        alerts.resolve_in(tx, &key, Some(&detail), ch)?;
+    }
+    Ok(())
+}
+
 /// An aggregate `bundle_guardrail` condition for `bundle` (raised with `detail` when `on`).
 pub fn aggregate(
     bundle: &str,
@@ -2037,7 +2085,7 @@ pub fn aggregate(
     title: String,
     detail: Value,
 ) -> (String, Option<RaiseSpec>) {
-    let key = format!("bundle_guardrail:{bundle}:{what}");
+    let key = aggregate_key(bundle, what);
     let spec = on.then(|| {
         RaiseSpec::new("bundle_guardrail", Severity::Warning, key.clone(), title, {
             let mut d = detail;

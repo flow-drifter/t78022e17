@@ -49,6 +49,11 @@ pub fn large_overrides_key(bundle: &str) -> String {
     format!("bundle_guardrail:{bundle}:large_overrides")
 }
 
+/// The dedupe key of `bundle`'s hot-tier over-budget warning.
+pub fn hot_over_budget_key(bundle: &str) -> String {
+    format!("bundle_over_budget:hot:{bundle}")
+}
+
 /// Commits a finished build.
 pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::Instant) -> Result<()> {
     let edge = ctx.spec.has_edge_bundle();
@@ -393,8 +398,9 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 Some(&json!({"built": now})),
                 &mut ch,
             )?;
-            let hot_key = format!("bundle_over_budget:hot:{b}");
-            if cold_capable && hot_over {
+            let hot_key = hot_over_budget_key(&b);
+            // A build that assembles nothing has no hot tier to pass.
+            if edge && cold_capable && hot_over {
                 if !crate::alerts::Alerts::is_open_in(tx, &hot_key)? {
                     let spec = RaiseSpec::new(
                         "bundle_over_budget",
