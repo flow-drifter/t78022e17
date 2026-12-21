@@ -400,6 +400,9 @@ pub struct Worker {
     nat_absent: BTreeMap<String, i64>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
+    /// Started markers of writes that didn't run, left in `state.json` by a failed save: removed
+    /// before any other write, even once the manifest has dropped the write.
+    unstarted: BTreeSet<String>,
     /// Startup interrupted-write recovery succeeded (or found nothing left from an earlier run).
     interrupted_recovered: bool,
 }
@@ -461,6 +464,7 @@ impl Worker {
             nat_gaps: BTreeMap::new(),
             nat_absent: BTreeMap::new(),
             unsaved: BTreeMap::new(),
+            unstarted: BTreeSet::new(),
             interrupted_recovered: false,
         }
     }
@@ -683,6 +687,8 @@ impl Worker {
     /// One pass: config, triggers, writes, then a read when one is due.
     pub async fn step(&mut self) {
         let _ = self.recover_interrupted().await;
+        // Before any return below: a pass that makes no writes still clears a marker left over.
+        let _ = self.save_unstarted().await;
         let cfg = self.config();
         let connected = cfg.is_some();
         if let Err(e) = self.sync_client(cfg) {
@@ -1650,6 +1656,22 @@ impl Worker {
         true
     }
 
+    /// Removes the started markers a failed save left over. True when none is left.
+    async fn save_unstarted(&mut self) -> bool {
+        if self.unstarted.is_empty() {
+            return true;
+        }
+        let ids = self.unstarted.clone();
+        if !self
+            .save_state(move |s| s.unifi_writes_started.retain(|x| !ids.contains(x)))
+            .await
+        {
+            return false;
+        }
+        self.unstarted.clear();
+        true
+    }
+
     /// Checks whether a write can run now, must wait for a fresh complete read, or fails locally
     /// without contacting the controller.
     fn write_gate(
@@ -1691,8 +1713,9 @@ impl Worker {
             edge: Arc::clone(&self.edge),
             armed: false,
         };
-        // A result the controller gave is kept until it is saved, and is never made again.
-        if !self.save_results(&mut wake.armed).await {
+        // A result the controller gave is kept until it is saved, and is never made again; a marker
+        // left by a write that didn't run goes before any other write.
+        if !self.save_results(&mut wake.armed).await || !self.save_unstarted().await {
             return;
         }
         let Some(client) = self.client.clone() else { return };
@@ -1765,9 +1788,10 @@ impl Worker {
                         // its requests goes on from there).
                         Err(e) if e.code == code::UNCONFIRMED => {
                             tracing::debug!("a controller write waits: {}", e.detail);
-                            let id = w.id.clone();
-                            self.save_state(move |s| s.unifi_writes_started.retain(|x| *x != id))
-                                .await;
+                            // A failed save leaves the marker, which skips the write: a later pass
+                            // removes it.
+                            self.unstarted.insert(w.id.clone());
+                            self.save_unstarted().await;
                             break;
                         }
                         Err(e) => failed(e),
