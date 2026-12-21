@@ -9,8 +9,9 @@
 //!   warnings, edge keys to approve, secrets without a value, and core's clock when it is not
 //!   synchronised.
 //! - **Watched:** conditions on their way to an alert: an offline edge, or a condition an edge
-//!   reports, whose alert has a delay that has not passed and is not open. Core counts an edge's
-//!   time offline as its status says (`offline_since`, never from before core's start).
+//!   holds (offline or not), whose alert has a delay that has not passed and is not open. Core
+//!   counts an edge's time offline as its status says (`offline_since`, never from before core's
+//!   start).
 //! - **Counts:** the open alerts by area, severity and kind, exact.
 //!
 //! The words (what an alert means, what to do) stay the UI's: core says what there is.
@@ -210,10 +211,11 @@ pub async fn watched(
         let (offline_since, after) = crate::edges::status::offline_accounting(s, id, created, now);
         if let Some(since) = offline_since {
             push("edge_offline", id, None, since, after);
-            continue;
         }
+        // The live set, as the watcher counts it: a hello's conditions before the first
+        // heartbeat, and the last report's while the edge is offline.
         let live = s.edges.hub.live(id);
-        for c in live.heartbeat.iter().flat_map(|h| h.conditions.iter()) {
+        for c in &live.conditions {
             let Some((kind, _)) = crate::edges::status::condition_alert(&c.kind) else {
                 continue;
             };
