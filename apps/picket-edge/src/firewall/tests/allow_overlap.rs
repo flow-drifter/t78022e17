@@ -14,24 +14,12 @@ use futures_util::FutureExt as _;
 
 /// A client whose fast queue the test holds, and `ip` seen with `mac`.
 fn setup(ip: IpAddr, mac: Mac) -> (Arc<FwClient>, Helper, tempfile::TempDir) {
-    let d = tempfile::tempdir().unwrap();
-    let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
-    let c = FwClient::new(
-        FwTuning::default(),
-        Neighbours::new(),
-        Interfaces::new(),
-        Conditions::new(logs.clone()),
-        logs.clone(),
-        Clock::fixed(true),
-        AllowsStore::load(&d.path().join("allows.json"), logs),
-    );
-    c.set_needed(true);
+    let (c, rx, d) = super::confirm::manual();
     c.view.store(Arc::new(View {
         ack_wait_ms: 3000,
         modes: [("br0".to_string(), FwMode::Enforce)].into_iter().collect(),
         ..View::default()
     }));
-    let rx = c.fast_rx.lock().unwrap().take().unwrap();
     c.neighbours.replace(&[(ip, mac)]);
     c.neighbour_event(NeighbourEvent::Gained { mac, ip });
     let helper = Helper {
