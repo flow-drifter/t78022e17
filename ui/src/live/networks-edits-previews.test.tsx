@@ -1024,6 +1024,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       baseNetworkRoutes({
         bindings: () => [
           makeBinding({ id: "b-orphan", profile: "kids", additional: true, state: "needs_network_profile" }),
+          makeBinding({ id: "b-work", profile: "work", additional: true, state: "needs_network_profile" }),
         ],
         profiles: () => reply(503, { error: { code: "unavailable", message: "Unavailable" } }),
         extra: [{
@@ -1039,7 +1040,11 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     const orphanCheckbox = screen.getByRole("checkbox", { name: /kids/i });
     expect(orphanCheckbox).toBeChecked();
 
+    expect(screen.getByRole("checkbox", { name: /work/i })).toBeChecked();
+
+    // Unchecking one orphaned profile removes only that one.
     fireEvent.click(orphanCheckbox);
+    expect(screen.getByRole("checkbox", { name: /work/i })).toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/Preview ready/);
     expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
