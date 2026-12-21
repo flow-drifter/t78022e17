@@ -974,6 +974,8 @@ fn a_replaced_directory_is_detached_before_the_staged_step() {
     let last = p.batches.last().unwrap();
     assert_eq!(last.steps.start, p.steps.len() - 1);
     assert!(last.peak <= p.budget);
+    // Nothing split: `detach_set`'s event reports it, not `headroom`'s.
+    assert!(crate::bundles::unstaged::headroom("t", &p).is_none());
 }
 
 /// A refusal or a wait names what passes the budget (`activation_failed`'s component): a step's
@@ -1486,6 +1488,109 @@ fn an_earlier_step_and_the_staged_one_over_the_budget_split_the_staged_group() {
         "{r:?}"
     );
     assert!(p.batches.is_empty());
+}
+
+/// #1483: a staged step that fits neither once the replaced verdict directory is detached nor
+/// once the staged group is split fits with both: the split detaches the directory before its
+/// staged step. (The detach was dropped for the split, which was refused.) The `headroom` event
+/// reports the split, the detached set among the protections dropped. Over the budget even so,
+/// it is refused, or retried while readers hold what is in the way.
+#[test]
+fn a_split_detaches_a_replaced_directory_its_staged_step_needs_detached() {
+    let mut w = World::default();
+    w.run(&block("st1", &["||s1.test^"]));
+    w.run(&block("st2", &["||s2.test^"]));
+    w.sets.insert(
+        "vp".into(),
+        RunningSet {
+            head: "set1".into(),
+            index_bytes: 24 * MIB,
+            index_id: "idx1".into(),
+            overlay_bytes: 0,
+        },
+    );
+    w.outside = 24 * MIB;
+    let mut old = policy(&[("work", profile(&[], &["st1", "st2"]))], 64);
+    old.lookup_providers
+        .insert("vp".into(), LookupProviderConfig::default());
+    w.config(&old);
+    w.old
+        .as_mut()
+        .unwrap()
+        .verdict_sets
+        .insert("vp".into(), "set1".into());
+    w.set_heads.insert(
+        "vp".into(),
+        SetHead {
+            size: 20 * MIB,
+            index_id: "idx2".into(),
+        },
+    );
+    // The staged step: 25 MiB of parts, 25 of scratch and the 20 MiB directory beside the
+    // running 24 (94 MiB); 70 once that is detached. Split, `st1`'s step peaks at 54 and `st2`'s
+    // at 49, but the staged step's directory at 69 beside the running one, and 45 without it.
+    let st1 = hinted(block("st1", &["||s1.test^", "||s1b.test^"]), 5, 25);
+    w.know(&st1, "st1-t");
+    let st2 = hinted(block("st2", &["||s2.test^", "||s2b.test^"]), 20, 0);
+    w.know(&st2, "st2-t");
+    let mut next = old.clone();
+    next.profiles.get_mut("work").unwrap().block_response = BlockResponse {
+        kind: BlockResponseType::Nxdomain,
+        ..Default::default()
+    };
+    let mut t = target(&next, &[("st1", "st1-t"), ("st2", "st2-t")]);
+    Arc::make_mut(&mut t.config)
+        .verdict_sets
+        .insert("vp".into(), "set2".into());
+    let p = w.plan(&t);
+    let Outcome::Degraded(d) = &p.outcome else {
+        panic!("{:?} {:?}", p.outcome, p.modes)
+    };
+    assert_eq!(d.reason, DegradedReason::Headroom);
+    assert_eq!(d.split, vec!["st1".to_owned(), "st2".to_owned()], "{d:?}");
+    assert_eq!(p.modes["st1"], Mode::FastPath);
+    assert_eq!(p.modes["st2"], Mode::FastPath);
+    assert_eq!(p.detach, vec![("vp".to_owned(), "set2".to_owned(), 24 * MIB)]);
+    assert!(
+        d.dropped
+            .iter()
+            .any(|x| x == "verdict set vp: detached until the config swap"),
+        "{d:?}"
+    );
+    assert!(d.peak > p.budget, "{d:?}");
+    // The staged step, its batch of its own, fits only with the directory gone; every batch
+    // fits.
+    let staged = p.steps.last().unwrap();
+    assert_eq!(staged.phase, Phase::Staged);
+    assert!(staged.built.is_empty(), "{staged:?}");
+    let last = p.batches.last().unwrap();
+    assert_eq!(last.steps.start, p.steps.len() - 1);
+    assert!(p.batches.iter().all(|b| b.peak <= p.budget), "{:?}", p.batches);
+    assert!(peak_of(p.start, &p.steps) > p.budget, "it needs the detach");
+    // Its event: the split, with the detached set dropped.
+    let f = crate::bundles::unstaged::headroom("t", &p).unwrap();
+    assert_eq!(f["bundles"], serde_json::json!(["st1", "st2"]));
+    assert_eq!(f["dropped"], serde_json::json!(d.dropped));
+    // 15 MiB more resident: `st1`'s step peaks at 69 MiB, refused.
+    w.outside = 39 * MIB;
+    let p = w.plan(&t);
+    let Outcome::Refused(r) = &p.outcome else {
+        panic!("{:?} {:?}", p.outcome, p.modes)
+    };
+    assert!(
+        r.step.as_deref().is_some_and(|s| s.starts_with("bundle st1")),
+        "{r:?}"
+    );
+    assert!(p.detach.is_empty() && p.batches.is_empty());
+    // The same 15 MiB held by readers: the split, detaching, fits once they let go, so it is
+    // retried, not refused.
+    w.waitable = 15 * MIB;
+    let p = w.plan(&t);
+    assert!(
+        matches!(&p.outcome, Outcome::Wait { reason, .. } if reason.contains("readers")),
+        "{:?}",
+        p.outcome
+    );
 }
 
 /// #261 items 4 and 14: a whole step of a running bundle (a degraded split's `WholeStep`) is

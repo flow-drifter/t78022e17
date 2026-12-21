@@ -17,13 +17,14 @@ use crate::logs::fields;
 
 /// The `headroom` event of a degraded bundle plan (§3.9): the bundles split, their parts and why
 /// each staged, the staged step's peak in the normal plan and the headroom it had, and the
-/// protections dropped. `None` when `plan` isn't degraded for headroom, or when its verdict-set
-/// detach is what made the staged step fit.
+/// protections dropped (a verdict set detached beside the split among them). `None` when `plan`
+/// isn't degraded for headroom, or when its verdict-set detach alone made the staged step fit:
+/// `detach_set` reports each set then.
 pub fn headroom(target: &str, plan: &ObjectPlan) -> Option<Map<String, Value>> {
     let Outcome::Degraded(d) = &plan.outcome else {
         return None;
     };
-    if d.reason != DegradedReason::Headroom || !plan.detach.is_empty() {
+    if d.reason != DegradedReason::Headroom || (d.split.is_empty() && !plan.detach.is_empty()) {
         return None;
     }
     let parts: Map<String, Value> = d

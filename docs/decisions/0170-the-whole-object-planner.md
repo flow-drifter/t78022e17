@@ -86,7 +86,10 @@ a layer:
 
   Another step over the budget drops layers only. When the staged step is then the first over
   it, the staged group splits too, re-planned from the normal modes, the normal plan's staged
-  step reported (#1483).
+  step reported. In the re-plan a sequence fits when it does with replaced directories detached
+  before the staged step, so a split also detaches them when its staged step needs it (#1483).
+  Detaching frees nothing before the staged step. The re-plan's refusal waits instead when it
+  would fit, detaching so, once readers let go.
 - **The degraded split** gives each staged bundle a mode:
   - a seed, action, not-loaded or placement reason makes it a whole step;
   - an allow bundle goes into union mode (tier 1);
