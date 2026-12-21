@@ -1761,38 +1761,24 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
                                 }
                             }
                             receiver = Some(active);
+                            report_receiver_failure(&edge, None);
                         }
                         Err(e) => {
                             receiver_failed = true;
                             let err_text = crate::diag::cap_chain(&e);
                             tracing::warn!(error = %err_text, "AP guard receiver bind failed");
-                            edge.conditions.sync_kinds(
-                                Source::ApGuard,
-                                &[AP_GUARD_DEPLOY_FAILED],
-                                &[(
-                                    AP_GUARD_DEPLOY_FAILED.to_owned(),
-                                    Some("receiver".to_owned()),
-                                    Some(serde_json::json!({ "error": err_text })),
-                                )],
-                            );
+                            report_receiver_failure(&edge, Some(err_text));
                         }
                     }
                 }
             }
-            Ok(None) => {}
+            // No listener to bind, so no receiver has failed.
+            Ok(None) => report_receiver_failure(&edge, None),
             Err(e) => {
                 receiver_failed = true;
                 let err_text = crate::diag::cap_chain(&e);
                 tracing::warn!(error = %err_text, "resolving AP guard listener failed");
-                edge.conditions.sync_kinds(
-                    Source::ApGuard,
-                    &[AP_GUARD_DEPLOY_FAILED],
-                    &[(
-                        AP_GUARD_DEPLOY_FAILED.to_owned(),
-                        Some("receiver".to_owned()),
-                        Some(serde_json::json!({ "error": err_text })),
-                    )],
-                );
+                report_receiver_failure(&edge, Some(err_text));
             }
         }
 
@@ -1822,6 +1808,22 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
             edge.ap_guard.wake.notified().await;
         }
     }
+}
+
+/// Sets the receiver's `ap_guard_deploy_failed` (keyed `receiver`) to `error`, or clears it. It has
+/// a source of its own: [`reconcile_once`] runs only with a receiver and with a target list, and its
+/// per-AP findings must outlive a receiver failure and recovery.
+fn report_receiver_failure(edge: &Edge, error: Option<String>) {
+    let current = match error {
+        Some(e) => vec![(
+            AP_GUARD_DEPLOY_FAILED.to_owned(),
+            Some("receiver".to_owned()),
+            Some(serde_json::json!({ "error": e })),
+        )],
+        None => Vec::new(),
+    };
+    edge.conditions
+        .sync_kinds(Source::ApGuardReceiver, &[AP_GUARD_DEPLOY_FAILED], &current);
 }
 
 fn prune_removed_reports(rep_dir: &Path, active_reports: &BTreeSet<String>) {
@@ -3316,6 +3318,97 @@ mod tests {
         assert_eq!(h.deploy_failures(), vec![Some("release".to_owned())]);
         assert_eq!(h.failure_detail("release")["version"], "0.1.2");
 
+        h.running.shutdown().await;
+    }
+
+    /// Waits until `edge` holds `ap_guard_deploy_failed` keyed `key`, or no longer does.
+    async fn wait_deploy_failure(edge: &Edge, key: &str, held: bool) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while edge.conditions.is_set(AP_GUARD_DEPLOY_FAILED, Some(key)) != held {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("ap_guard_deploy_failed[{key}] never became held={held}"));
+    }
+
+    /// Seeds a per-AP failure as [`reconcile_once`] reports it.
+    fn seed_ap_failure(edge: &Edge, mac: &str) {
+        edge.conditions.sync_kinds(
+            Source::ApGuard,
+            &[AP_GUARD_DEPLOY_FAILED],
+            &[(
+                AP_GUARD_DEPLOY_FAILED.to_owned(),
+                Some(mac.to_owned()),
+                Some(serde_json::json!({ "error": "deploy failed" })),
+            )],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_receiver_bound_again_without_targets_clears_its_failure_and_keeps_ap_failures() {
+        let h = Harness::start().await;
+        let edge = Arc::clone(&h.running.edge);
+        let mac = ap_target().mac;
+        seed_ap_failure(&edge, &mac);
+
+        // Core sends no target list, and the configured listen address is taken.
+        assert!(edge.ap_guard.desired().targets.is_none());
+        let blocker = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let listen = blocker.local_addr().unwrap();
+        let cfg = ApGuardConfig {
+            listen: Some(listen),
+            ..ApGuardConfig::default()
+        };
+        let worker = tokio::spawn(run(Arc::clone(&edge), cfg));
+        wait_deploy_failure(&edge, "receiver", true).await;
+        assert!(edge.conditions.is_set(AP_GUARD_DEPLOY_FAILED, Some(mac.as_str())));
+
+        // The address is free again: the receiver binds it and its failure clears.
+        drop(blocker);
+        edge.ap_guard.wake();
+        wait_deploy_failure(&edge, "receiver", false).await;
+        tokio::net::TcpStream::connect(listen)
+            .await
+            .expect("the receiver listens");
+        assert!(edge.conditions.is_set(AP_GUARD_DEPLOY_FAILED, Some(mac.as_str())));
+
+        worker.abort();
+        h.running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_receiver_failure_clears_when_withdrawn_targets_leave_no_listener() {
+        let h = Harness::start().await;
+        let edge = Arc::clone(&h.running.edge);
+        let mac = ap_target().mac;
+        seed_ap_failure(&edge, &mac);
+
+        // The receiver fails before it binds anything: its reports directory is a file.
+        let rep_dir = reports_dir(&edge.layout.root);
+        std::fs::create_dir_all(rep_dir.parent().unwrap()).unwrap();
+        std::fs::write(&rep_dir, b"").unwrap();
+
+        // No configured or remembered listener: a target on loopback routes to 127.0.0.1.
+        let target = ApGuardTarget {
+            ip: Ipv4Addr::LOCALHOST,
+            ..ap_target()
+        };
+        assert!(TESTED_AP_GUARD_MODELS.contains(&target.model.as_str()));
+        edge.ap_guard.set_desired(ApGuardDesired {
+            guard_release: None,
+            targets: Some(vec![target]),
+        });
+        let worker = tokio::spawn(run(Arc::clone(&edge), ApGuardConfig::default()));
+        wait_deploy_failure(&edge, "receiver", true).await;
+        assert!(edge.conditions.is_set(AP_GUARD_DEPLOY_FAILED, Some(mac.as_str())));
+
+        // Withdrawn, no receiver is wanted: its failure clears.
+        edge.ap_guard.withdraw();
+        wait_deploy_failure(&edge, "receiver", false).await;
+        assert!(edge.conditions.is_set(AP_GUARD_DEPLOY_FAILED, Some(mac.as_str())));
+
+        worker.abort();
         h.running.shutdown().await;
     }
 }
