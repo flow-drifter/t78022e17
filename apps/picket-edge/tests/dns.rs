@@ -5957,6 +5957,370 @@ async fn failed_replacement_bind_keeps_previous_listener_and_watchdog_working() 
     env.shutdown().await;
 }
 
+/// A previous plain DNS listener that serves a held redirect target and also stands in for a
+/// replacement that fails to bind is never the one evicted at the retained-listener cap, and stays
+/// open once the redirect target is no longer held: closing it would leave its port without DNS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_fallback_listener_survives_eviction_and_release_while_replacement_fails() {
+    use picket_edge::dns::listeners::{ListenerState, MAX_RETAINED_LISTENERS};
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    let port_a = free_dualstack_port();
+    let mut side = free_dualstack_port_excluding(&[port_a]);
+    let mut used = vec![port_a, side];
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_a}")},
+        {"id": "side-dns", "proto": "dns", "bind": format!("[::]:{side}")},
+    ]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        t.session.heartbeat = Duration::from_secs(60);
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let listeners = &env.edge().dns.listeners;
+    let target = |port: u16| std::net::SocketAddr::from(([127, 255, 255, 254], port));
+    let hold = |port: u16| listeners.add_held_targets(&std::collections::BTreeSet::from([target(port)]));
+    let retained_ports = || {
+        listeners
+            .retained_addrs()
+            .iter()
+            .map(|a| a.port())
+            .collect::<Vec<_>>()
+    };
+    let has_state = |bind: &str, state: ListenerState| {
+        listeners
+            .status()
+            .iter()
+            .any(|s| s.bind == bind && s.state == state)
+    };
+    let side_bind = format!("[::]:{side}");
+    assert!(wait_until(T, || has_state(&side_bind, ListenerState::Bound)).await);
+
+    // Port A holds a redirect target, and lan-dns's replacement on port B fails to bind.
+    hold(port_a);
+    let port_b = free_dualstack_port_excluding(&used);
+    used.push(port_b);
+    let bind_b = format!("[::]:{port_b}");
+    let blocker = std::net::TcpListener::bind(bind_b.as_str()).unwrap();
+    cfg["listeners"][0]["bind"] = json!(bind_b);
+    env.set_config(&cfg).await;
+    assert!(
+        wait_until(T, || has_state(&bind_b, ListenerState::Failed)
+            && retained_ports() == [port_a])
+        .await,
+        "port A must stay open while port B fails: {:?} retained {:?}",
+        listeners.status(),
+        retained_ports()
+    );
+
+    // Move side-dns through held, unconfirmed ports until the retained listeners pass the cap.
+    let first_side = side;
+    for _ in 0..MAX_RETAINED_LISTENERS {
+        hold(side);
+        side = free_dualstack_port_excluding(&used);
+        used.push(side);
+        let bind = format!("[::]:{side}");
+        cfg["listeners"][1]["bind"] = json!(bind);
+        env.set_config(&cfg).await;
+        assert!(
+            wait_until(T, || has_state(&bind, ListenerState::Bound)).await,
+            "side-dns binds {bind}: {:?}",
+            listeners.status()
+        );
+    }
+    let kept = retained_ports();
+    assert_eq!(kept.len(), MAX_RETAINED_LISTENERS, "retained {kept:?}");
+    assert!(
+        kept.contains(&port_a),
+        "the fallback must not be evicted: {kept:?}"
+    );
+    assert!(
+        !kept.contains(&first_side),
+        "the oldest unconfirmed port is evicted: {kept:?}"
+    );
+    assert_port_closed(target(first_side)).await;
+    assert_dns_answers_udp_and_tcp(target(port_a), "fallback-at-cap.example").await;
+
+    // No target is held any more: only the fallback stays, also across a later reconcile pass.
+    listeners.clear_held_targets();
+    listeners.release_unheld(env.edge()).await;
+    assert!(
+        wait_until(T, || retained_ports() == [port_a]).await,
+        "retained {:?}",
+        retained_ports()
+    );
+    let before = listeners.status();
+    listeners.wake.notify_one();
+    assert!(wait_until(T, || !Arc::ptr_eq(&before, &listeners.status())).await);
+    assert_eq!(retained_ports(), [port_a]);
+    assert_dns_answers_udp_and_tcp(target(port_a), "fallback-released.example").await;
+
+    // Once port B binds, the fallback closes.
+    drop(blocker);
+    assert!(
+        wait_until(T, || listeners.all_bound()
+            && listeners.retained_addrs().is_empty())
+        .await,
+        "{:?} retained {:?}",
+        listeners.status(),
+        retained_ports()
+    );
+    assert_dns_answers_udp_and_tcp(target(port_b), "bound-b.example").await;
+    assert_port_closed(target(port_a)).await;
+    env.shutdown().await;
+}
+
+/// After a restart, the socket that stood in for a replacement that still fails to bind stays open
+/// once the holds end, whichever held port sorts first. Port 1 (lower) is held only; port 2
+/// (higher) was the listener's socket when its move to port 3 failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_keeps_the_socket_that_stood_in_for_the_failed_replacement() {
+    use picket_edge::dns::listeners::ListenerState;
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let mut cfg = one_upstream(&up, "udp");
+    let a = free_dualstack_port();
+    let b = free_dualstack_port_excluding(&[a]);
+    let (port_1, port_2) = (a.min(b), a.max(b));
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_1}")}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let id_1 = core.set_config(&cfg);
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let make_tuning = || {
+        let mut t = tuning(&d);
+        t.firewall.socket = h.path.clone();
+        t.session.heartbeat = Duration::from_secs(60);
+        t.dns.watchdog_every = Duration::from_secs(60);
+        t
+    };
+    let options = || Options {
+        config: Some(d.config.clone()),
+        data_dir: Some(d.data.clone()),
+        runtime_dir: d.run.clone(),
+    };
+    let target = |port: u16| std::net::SocketAddr::from(([127, 255, 255, 254], port));
+    let held = |edge: &Arc<picket_edge::edge::Edge>, port: u16| {
+        edge.dns
+            .listeners
+            .add_held_targets(&std::collections::BTreeSet::from([target(port)]));
+    };
+
+    let r1 = service::start(options(), make_tuning(), |_| {}).await.unwrap();
+    assert!(
+        wait_until(T, || crate::support::live(&r1.edge, &id_1)
+            && !r1.edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await
+    );
+    held(&r1.edge, port_1);
+    cfg["listeners"][0]["bind"] = json!(format!("[::]:{port_2}"));
+    let id_2 = core.set_config(&cfg);
+    core.changed(&id_2);
+    assert!(
+        wait_until(T, || crate::support::live(&r1.edge, &id_2)
+            && r1
+                .edge
+                .dns
+                .listeners
+                .local_addrs("lan-dns")
+                .iter()
+                .any(|l| l.port() == port_2))
+        .await
+    );
+    held(&r1.edge, port_2);
+
+    // The move to port 3 fails: port 2 stands in for it, and both ports stay held.
+    let port_3 = free_dualstack_port_excluding(&[port_1, port_2]);
+    let bind_3 = format!("[::]:{port_3}");
+    let blocker = std::net::TcpListener::bind(bind_3.as_str()).unwrap();
+    cfg["listeners"][0]["bind"] = json!(bind_3);
+    let id_3 = core.set_config(&cfg);
+    let cfg_3_hash = core.config_id();
+    core.changed(&id_3);
+    let recorded = |edge: &Arc<picket_edge::edge::Edge>| {
+        let st = edge.state.get();
+        let mut ports: Vec<u16> = st.dns_retained.iter().map(|r| r.local.port()).collect();
+        ports.sort_unstable();
+        st.configs.first().map(|c| c.hash.as_str()) == Some(cfg_3_hash.as_str()) && ports == [port_1, port_2]
+    };
+    // Port 3's config and both retained ports reach state.json before the restart.
+    assert!(
+        wait_until(T, || crate::support::live(&r1.edge, &id_3) && recorded(&r1.edge)).await,
+        "state.json must record the config for port 3 and retained ports 1 and 2: {:?}",
+        r1.edge.state.get().dns_retained
+    );
+    r1.shutdown().await;
+
+    // Restart with port 3 still taken: both come back as fallbacks.
+    let r2 = service::start(options(), make_tuning(), |_| {}).await.unwrap();
+    let listeners = &r2.edge.dns.listeners;
+    let retained_ports = || {
+        let mut p: Vec<u16> = listeners.retained_addrs().iter().map(|a| a.port()).collect();
+        p.sort_unstable();
+        p
+    };
+    assert!(
+        wait_until(T, || {
+            listeners
+                .status()
+                .iter()
+                .any(|s| s.bind == bind_3 && s.state == ListenerState::Failed)
+                && retained_ports() == [port_1, port_2]
+        })
+        .await,
+        "restart must restore ports 1 and 2 while port 3 fails: {:?} retained {:?}",
+        listeners.status(),
+        retained_ports()
+    );
+    listeners.clear_held_targets();
+    listeners.release_unheld(&r2.edge).await;
+    let before = listeners.status();
+    listeners.wake.notify_one();
+    assert!(wait_until(T, || !Arc::ptr_eq(&before, &listeners.status())).await);
+    assert!(
+        retained_ports().contains(&port_2),
+        "the socket that stood in stays: retained {:?}",
+        retained_ports()
+    );
+    assert_dns_answers_udp_and_tcp(target(port_2), "stood-in.example").await;
+
+    drop(blocker);
+    assert!(
+        wait_until(T, || listeners.all_bound()
+            && listeners.retained_addrs().is_empty())
+        .await,
+        "{:?} retained {:?}",
+        listeners.status(),
+        retained_ports()
+    );
+    r2.shutdown().await;
+}
+
+/// A previous plain DNS listener restored from `state.json` while its replacement still fails to
+/// bind stays open as the fallback once its redirect target is no longer held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restored_retained_listener_stays_as_fallback_while_replacement_fails() {
+    use picket_edge::dns::listeners::ListenerState;
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let mut cfg = one_upstream(&up, "udp");
+    let port_a = free_dualstack_port();
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": format!("[::]:{port_a}")}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let id_a = core.set_config(&cfg);
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let make_tuning = || {
+        let mut t = tuning(&d);
+        t.firewall.socket = h.path.clone();
+        t.session.heartbeat = Duration::from_secs(60);
+        t.dns.watchdog_every = Duration::from_secs(60);
+        t
+    };
+    let options = || Options {
+        config: Some(d.config.clone()),
+        data_dir: Some(d.data.clone()),
+        runtime_dir: d.run.clone(),
+    };
+    let target = |port: u16| std::net::SocketAddr::from(([127, 255, 255, 254], port));
+
+    let r1 = service::start(options(), make_tuning(), |_| {}).await.unwrap();
+    assert!(
+        wait_until(T, || crate::support::live(&r1.edge, &id_a)
+            && !r1.edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await
+    );
+    r1.edge
+        .dns
+        .listeners
+        .add_held_targets(&std::collections::BTreeSet::from([target(port_a)]));
+
+    // Move to port B: port A stays open for its held target and is recorded for a restart.
+    let port_b = free_dualstack_port_excluding(&[port_a]);
+    cfg["listeners"][0]["bind"] = json!(format!("[::]:{port_b}"));
+    let id_b = core.set_config(&cfg);
+    let cfg_b_hash = core.config_id();
+    core.changed(&id_b);
+    assert!(
+        wait_until(T, || {
+            crate::support::live(&r1.edge, &id_b)
+                && r1.edge.state.get().configs.first().map(|c| c.hash.as_str()) == Some(cfg_b_hash.as_str())
+                && r1
+                    .edge
+                    .state
+                    .get()
+                    .dns_retained
+                    .iter()
+                    .any(|r| r.local.port() == port_a)
+        })
+        .await,
+        "state.json must record retained port A before restart"
+    );
+    r1.shutdown().await;
+
+    // Restart with port B taken: port A comes back from state.json while port B fails.
+    let bind_b = format!("[::]:{port_b}");
+    let mut blocker = None;
+    assert!(
+        wait_until(T, || {
+            blocker = std::net::TcpListener::bind(bind_b.as_str()).ok();
+            blocker.is_some()
+        })
+        .await,
+        "port B must be free after shutdown"
+    );
+    let r2 = service::start(options(), make_tuning(), |_| {}).await.unwrap();
+    let listeners = &r2.edge.dns.listeners;
+    assert!(
+        wait_until(T, || {
+            listeners
+                .status()
+                .iter()
+                .any(|s| s.bind == bind_b && s.state == ListenerState::Failed)
+                && listeners.retained_addrs().iter().any(|a| a.port() == port_a)
+        })
+        .await,
+        "restart must restore port A while port B fails: {:?}",
+        listeners.status()
+    );
+    assert_dns_answers_udp_and_tcp(target(port_a), "restored.example").await;
+
+    // No target is held any more: port A stays as the fallback, also across a later reconcile pass.
+    listeners.clear_held_targets();
+    listeners.release_unheld(&r2.edge).await;
+    let before = listeners.status();
+    listeners.wake.notify_one();
+    assert!(wait_until(T, || !Arc::ptr_eq(&before, &listeners.status())).await);
+    assert!(
+        listeners.retained_addrs().iter().any(|a| a.port() == port_a),
+        "retained {:?}",
+        listeners.retained_addrs()
+    );
+    assert_dns_answers_udp_and_tcp(target(port_a), "restored-fallback.example").await;
+
+    // Once port B binds, the fallback closes.
+    drop(blocker);
+    assert!(
+        wait_until(T, || listeners.all_bound()
+            && listeners.retained_addrs().is_empty())
+        .await,
+        "{:?} retained {:?}",
+        listeners.status(),
+        listeners.retained_addrs()
+    );
+    assert_dns_answers_udp_and_tcp(target(port_b), "restored-bound-b.example").await;
+    assert_port_closed(target(port_a)).await;
+    r2.shutdown().await;
+}
+
 /// Rapid moves A -> B -> C before confirmation keep every reported target answering, and
 /// exceeding the retained cap evicts only unconfirmed intermediate ports, never the confirmed
 /// redirect port.
