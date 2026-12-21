@@ -203,6 +203,17 @@ pub fn wanted(r: &Rec) -> bool {
     }
 }
 
+/// Whether answer value `v` is the logged value `logged`: the edge logs an IPv4-mapped address
+/// as IPv4.
+fn same_value(v: &Value, logged: &Value) -> bool {
+    match (v, logged) {
+        (Value::Ip(a), Value::Ip(b)) => {
+            picket_rules::ip::canonical_ip(*a) == picket_rules::ip::canonical_ip(*b)
+        }
+        _ => v == logged,
+    }
+}
+
 pub fn stage_str(s: Stage) -> &'static str {
     match s {
         Stage::Query => "query",
@@ -383,11 +394,10 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             }
         }
     }
-    // The deciding value of a response-phase block, canonical: the edge logs an IPv4-mapped
-    // address as IPv4.
+    // The deciding value of a response-phase block.
     let deciding: Option<Value> = reason.value.as_deref().and_then(|v| match v.parse() {
-        Ok(ip) => Some(Value::Ip(ip).canonical()),
-        Err(_) => Value::name_from_log(v).map(|n| n.canonical()),
+        Ok(ip) => Some(Value::Ip(ip)),
+        Err(_) => Value::name_from_log(v),
     });
     let mut partial = false;
     // The candidate LRU's version key: the record's version set (its BLAKE3; the text itself for
@@ -441,7 +451,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let deciding_vi = if response_phase {
         deciding
             .as_ref()
-            .and_then(|d| values.iter().position(|(_, v, _)| v.canonical() == *d))
+            .and_then(|d| values.iter().position(|(_, v, _)| same_value(v, d)))
     } else {
         query_vi
     };
@@ -482,7 +492,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let ladder_vi = if response_phase {
         deciding
             .as_ref()
-            .and_then(|d| values.iter().position(|(_, v, _)| v.canonical() == *d))
+            .and_then(|d| values.iter().position(|(_, v, _)| same_value(v, d)))
             .or_else(|| {
                 values.iter().enumerate().position(|(vi, (s, _, _))| {
                     *s != Stage::Query
@@ -867,11 +877,12 @@ impl View<'_> {
     }
 }
 
-/// Applies attribution's `cold_unchecked` edge view to one bundle's replay result (`View::edge_view`,
-/// #187), returning `Ok(None)` when determined or `Ok(Some(why))` when cold placement can't be told.
+/// Applies attribution's `cold_unchecked` edge view to one bundle's replay result
+/// (`View::edge_view_with_qtype`, #187), returning `Ok(None)` when determined or `Ok(Some(why))`
+/// when cold placement can't be told.
 #[expect(
     clippy::too_many_arguments,
-    reason = "mirrors View::edge_view inputs across modules"
+    reason = "mirrors View::edge_view_with_qtype inputs across modules"
 )]
 pub(crate) fn edge_view_for_bundle(
     env: &Env<'_>,
@@ -990,7 +1001,7 @@ impl Checks<'_> {
         // The stage (any the value appears at), and at step 5 the deciding value.
         let staged =
             *stage == reason.stage || self.also_staged.iter().any(|(s, x)| x == v && *s == reason.stage);
-        if !staged || (step == 5 && self.deciding.is_some_and(|d| *d != v.canonical())) {
+        if !staged || (step == 5 && self.deciding.is_some_and(|d| !same_value(v, d))) {
             return Ok(Verdict::Mismatch("stage"));
         }
         // The responsible rule.
