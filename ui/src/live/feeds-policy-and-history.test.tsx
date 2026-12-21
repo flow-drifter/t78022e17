@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { qk } from "@/api/queries/keys";
 import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api/types";
 import { parseCoreDuration } from "@/lib/duration";
@@ -2086,5 +2086,46 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     await waitFor(() => {
       expect(api.calls.some((c) => c.method === "POST" && c.path === "/feed-providers/prov-a/check")).toBe(true);
     });
+  });
+});
+
+describe("daily change summary range (#1473)", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function choose(label: string, optionLabel: string) {
+    fireEvent.click(await screen.findByRole("combobox", { name: label }));
+    const opt = await screen.findByRole("option", { name: optionLabel });
+    fireEvent.pointerDown(opt);
+    fireEvent.mouseUp(opt);
+    fireEvent.click(opt);
+  }
+
+  it("asks Core for exactly the named number of UTC days, ending today", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-20T12:00:00Z"));
+    const api = mockApi([{ method: "GET", path: "/feeds/manual-block/summaries", body: [] }]);
+    const reads = () => api.calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-block/summaries");
+    const lastFrom = () => reads().at(-1)?.query.get("from");
+
+    renderLive("/feeds/manual-block");
+    // The default, 30 days: 2026-11-21 through 2026-12-20.
+    await waitFor(() => {
+      expect(lastFrom()).toBe("2026-11-21");
+    });
+
+    await choose("Summary range", "7 days");
+    await waitFor(() => {
+      expect(lastFrom()).toBe("2026-12-14");
+    });
+
+    await choose("Summary range", "90 days");
+    await waitFor(() => {
+      expect(lastFrom()).toBe("2026-09-22");
+    });
+
+    // No upper bound: the window ends with today's (UTC) summary.
+    expect(reads().every((c) => !c.query.has("to"))).toBe(true);
   });
 });
