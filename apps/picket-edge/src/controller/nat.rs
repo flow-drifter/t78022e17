@@ -523,6 +523,8 @@ fn candidates(
                 if k.rule_id.is_none() {
                     k.rule_id.clone_from(&l.rule_id);
                 }
+                // A target that disagrees with core's is settled by the live rule
+                // ([`follow_live_targets`]).
                 if k.target.is_none() {
                     k.target = l.target;
                 }
@@ -542,6 +544,42 @@ fn candidates(
         }
     }
     out
+}
+
+/// Takes a target this edge recorded since core's acknowledgement (`local`) over core's when the
+/// live rule under the same id and generation is Picket's rule at that target. When the two
+/// stored targets disagree, neither is fresher by where it is stored: core's may lag a write this
+/// edge made, and a local one may be left over by a save that failed after core moved on. Picket
+/// wrote both to this rule, so the one the rule carries now is its latest write. A rule carrying
+/// neither keeps core's: it was changed outside Picket, and its removal is declined. Only rules of
+/// the controller this pass reads (`generation`) are settled.
+fn follow_live_targets(
+    generation: &str,
+    local: &BTreeMap<String, NatRule>,
+    rules: &[Rule],
+    recorded: &mut BTreeMap<String, NatRule>,
+) {
+    for (m, r) in recorded.iter_mut() {
+        let (Some(l), Some(id)) = (local.get(m), r.rule_id.as_deref()) else {
+            continue;
+        };
+        let Some(target) = l.target else {
+            continue;
+        };
+        if r.target == Some(target)
+            || r.generation != generation
+            || l.rule_id.as_deref() != Some(id)
+            || l.generation != r.generation
+        {
+            continue;
+        }
+        if rules
+            .iter()
+            .any(|x| x.id == id && x.matches_cleanup(&r.network, r.family, target))
+        {
+            r.target = Some(target);
+        }
+    }
 }
 
 /// One pass over `intents` and every rule Picket created (`known`: core's list; `local`: what
@@ -619,6 +657,7 @@ pub async fn reconcile(
                 break 'site;
             }
         };
+        follow_live_targets(&ctx.generation, local, &rules, &mut out.rules);
         prove(ctx, &intents, &rules, &mut out.rules, &mut out.absent);
         let pass = PassCtx {
             client,
@@ -686,37 +725,42 @@ pub async fn reconcile(
             .collect();
     }
     // What core hasn't acknowledged stays on disk; a rule read back as gone or released goes.
+    // A pass that read no rules learnt nothing: a target only `local` holds waits there for a
+    // read ([`follow_live_targets`]).
     let acked: BTreeMap<&str, &NatRule> = known.iter().map(|k| (k.marker.as_str(), k)).collect();
-    let local_after: BTreeMap<String, NatRule> = out
-        .rules
-        .iter()
-        .filter(|(_, r)| {
-            matches!(
-                r.state,
-                RuleState::Owned | RuleState::Creating | RuleState::Unknown
-            )
-        })
-        .filter(|(m, r)| {
-            acked.get(m.as_str()).is_none_or(|k| {
-                k.rule_id != r.rule_id || k.generation != r.generation || k.target != r.target
+    let local_after: BTreeMap<String, NatRule> = if out.read_ok {
+        out.rules
+            .iter()
+            .filter(|(_, r)| {
+                matches!(
+                    r.state,
+                    RuleState::Owned | RuleState::Creating | RuleState::Unknown
+                )
             })
-        })
-        .map(|(m, r)| {
-            (
-                m.clone(),
-                NatRule {
-                    remove: false,
-                    error: None,
-                    ..r.clone()
-                },
-            )
-        })
-        .collect();
+            .filter(|(m, r)| {
+                acked.get(m.as_str()).is_none_or(|k| {
+                    k.rule_id != r.rule_id || k.generation != r.generation || k.target != r.target
+                })
+            })
+            .map(|(m, r)| {
+                (
+                    m.clone(),
+                    NatRule {
+                        remove: false,
+                        error: None,
+                        ..r.clone()
+                    },
+                )
+            })
+            .collect()
+    } else {
+        local.clone()
+    };
     if local_after != out.local {
-        if let Err(e) = store.save(&local_after).await {
-            tracing::warn!("saving the NAT rules core hasn't acknowledged: {e}");
+        match store.save(&local_after).await {
+            Ok(()) => out.local = local_after,
+            Err(e) => tracing::warn!("saving the NAT rules core hasn't acknowledged: {e}"),
         }
-        out.local = local_after;
     }
     out
 }
@@ -1135,20 +1179,26 @@ async fn write_nat_rule(
             return None;
         }
     };
+    // An accepted write is Picket's latest to the rule, an update's as much as a create's: its
+    // target is recorded and saved at once, whatever core acknowledged, so that a read-back that
+    // fails or lags leaves no older target recorded for the rule.
     if let Some(i) = &id
         && let Some(rec) = out.rules.get_mut(&marker)
-        && rec.rule_id.is_none()
     {
         rec.rule_id = Some(i.clone());
         rec.target = Some(target);
         let mut local = out.local.clone();
-        if let Some(l) = local.get_mut(&marker) {
-            l.rule_id = Some(i.clone());
-            l.target = Some(target);
-            match pass.store.save(&local).await {
-                Ok(()) => out.local = local,
-                Err(e) => tracing::warn!("saving a NAT rule's id: {e}"),
-            }
+        local.insert(
+            marker.clone(),
+            NatRule {
+                remove: false,
+                error: None,
+                ..rec.clone()
+            },
+        );
+        match pass.store.save(&local).await {
+            Ok(()) => out.local = local,
+            Err(e) => tracing::warn!("saving a NAT rule's id and target: {e}"),
         }
     }
     Some(WrittenRule { marker, id, target })
@@ -1320,9 +1370,14 @@ async fn one(pass: &PassCtx<'_>, intent: &NatIntent, rules: &mut Vec<Rule>, out:
         res.state = NatState::NoTarget;
         return res;
     };
-    if let Some((_, r)) = &own
+    if let Some((m, r)) = &own
         && r.is_wanted(intent, target)
     {
+        // Picket's rule is at this target, whatever an update whose reply or save was lost left
+        // recorded.
+        if let Some(rec) = out.rules.get_mut(m) {
+            rec.target = Some(target);
+        }
         res.state = NatState::Verified;
         return res;
     }
@@ -1335,6 +1390,13 @@ async fn one(pass: &PassCtx<'_>, intent: &NatIntent, rules: &mut Vec<Rule>, out:
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use picket_unifi::Trust;
+    use picket_unifi::testkit::{KEY, Server, Site, State};
+
     use super::*;
 
     fn intent(target: Option<&str>) -> NatIntent {
@@ -1750,5 +1812,277 @@ mod tests {
             ambiguous_rec["m2"].error.as_ref().map(|e| e.code.as_str()),
             Some("ambiguous")
         );
+    }
+
+    const M: &str = "0123456789abcdef";
+    const R1: &str = "000000000000000000000001";
+    const T1: &str = "192.168.1.1:53";
+    const T2: &str = "192.168.1.1:5353";
+
+    fn at(t: &str) -> Option<SocketAddr> {
+        Some(t.parse().unwrap())
+    }
+
+    fn pass_ctx() -> Context {
+        Context {
+            site: Some("default".into()),
+            generation: "g1".into(),
+            now: 1_700_000_000,
+            boot: 100,
+            absent: BTreeMap::new(),
+        }
+    }
+
+    /// The rule `M` for [`intent`], as core or `state.json` holds it.
+    fn mine(rule_id: Option<&str>, target: &str) -> NatRule {
+        let i = intent(None);
+        NatRule {
+            marker: M.into(),
+            key: i.key,
+            generation: i.generation,
+            edge: i.edge,
+            network: i.network,
+            family: i.family,
+            rule_id: rule_id.map(str::to_owned),
+            target: at(target),
+            remove: false,
+            state: RuleState::Owned,
+            error: None,
+            at: 100,
+        }
+    }
+
+    fn removal(rule: NatRule) -> NatRule {
+        NatRule { remove: true, ..rule }
+    }
+
+    /// `state.json` for one test's passes, on a fake controller that can take a fault right
+    /// before the next write goes out.
+    struct Disk {
+        controller: Server,
+        local: Mutex<BTreeMap<String, NatRule>>,
+        /// Whether each next save fails, in turn (then they succeed).
+        failing_saves: Mutex<VecDeque<bool>>,
+        before_write: Mutex<Option<fn(&mut State)>>,
+    }
+
+    impl Disk {
+        /// A controller listing Picket's rule `R1` for [`intent`] at `live`.
+        async fn with_rule_at(live: &str, local: BTreeMap<String, NatRule>) -> Self {
+            let mut rule = desired_body(&intent(Some(live)), live.parse().unwrap(), M);
+            rule["_id"] = json!(R1);
+            rule["rule_index"] = json!(1);
+            Self::with_rules(vec![rule], local).await
+        }
+
+        async fn with_rules(nat: Vec<Value>, local: BTreeMap<String, NatRule>) -> Self {
+            let site = Site {
+                id: "s1".into(),
+                name: "default".into(),
+                role: "admin".into(),
+                nat: Some(nat),
+                ..Site::default()
+            };
+            Self {
+                controller: Server::start(vec![site], Duration::ZERO).await,
+                local: Mutex::new(local),
+                failing_saves: Mutex::default(),
+                before_write: Mutex::new(None),
+            }
+        }
+
+        /// One pass with core's acknowledged `known` and what `state.json` holds.
+        async fn pass(&self, intents: &[NatIntent], known: &[NatRule]) -> Outcome {
+            let url = self.controller.url();
+            let client = ControllerClient::with_trust(&url, KEY, Trust::Loopback).unwrap();
+            let local = self.saved();
+            reconcile(&client, &pass_ctx(), intents, known, &local, self).await
+        }
+
+        fn saved(&self) -> BTreeMap<String, NatRule> {
+            self.local.lock().unwrap().clone()
+        }
+
+        fn live(&self) -> Vec<Value> {
+            self.controller.with(|s| s.sites[0].nat.clone().unwrap())
+        }
+
+        fn sent(&self, m: Method) -> usize {
+            let requests = self.controller.with(|s| s.requests.clone());
+            requests.iter().filter(|(x, _)| *x == m).count()
+        }
+    }
+
+    #[async_trait]
+    impl Store for Disk {
+        fn reserved(&self, _rule: &NatRule) -> bool {
+            true
+        }
+
+        async fn save(&self, local: &BTreeMap<String, NatRule>) -> Result<(), String> {
+            if self.failing_saves.lock().unwrap().pop_front() == Some(true) {
+                return Err("disk full".into());
+            }
+            *self.local.lock().unwrap() = local.clone();
+            Ok(())
+        }
+
+        async fn may_write(&self) -> Result<(), ControllerError> {
+            let fault = self.before_write.lock().unwrap().take();
+            if let Some(fault) = fault {
+                self.controller.with(fault);
+            }
+            Ok(())
+        }
+    }
+
+    /// Core still acknowledges the rule at its old target while `state.json` holds the new one,
+    /// which the live rule carries: the new one stays recorded, through a pass that can't read
+    /// the rules too, and the rule is deleted when core asks for its removal.
+    #[tokio::test]
+    async fn a_target_core_hasnt_acknowledged_follows_the_live_rule() {
+        let local = BTreeMap::from([(M.to_owned(), mine(Some(R1), T2))]);
+        let disk = Disk::with_rule_at(T2, local).await;
+        let known = [mine(Some(R1), T1)];
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.saved()[M].target, at(T2));
+
+        disk.controller.with(|s| s.fail.insert("/nat".into(), 500));
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.rules[M].state, RuleState::Unknown);
+        assert_eq!(disk.saved()[M].target, at(T2), "kept without a read");
+        disk.controller.with(|s| s.fail.clear());
+
+        let out = disk.pass(&[], &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert_eq!(disk.sent(Method::DELETE), 1);
+        assert!(disk.live().is_empty());
+        assert_eq!(disk.sent(Method::PUT) + disk.sent(Method::POST), 0);
+    }
+
+    /// An update whose read-back fails, and whose own save fails, still leaves its target
+    /// recorded and saved: a retry while core still acknowledges the old one verifies the rule,
+    /// and the rule is deleted when core asks for its removal.
+    #[tokio::test]
+    async fn an_update_whose_read_back_fails_keeps_its_target() {
+        let disk = Disk::with_rule_at(T1, BTreeMap::new()).await;
+        *disk.before_write.lock().unwrap() = Some(|s| {
+            s.fail.insert("/nat".into(), 500);
+        });
+        disk.failing_saves.lock().unwrap().push_back(true);
+        let known = [mine(Some(R1), T1)];
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Accepted);
+        assert_eq!(disk.live()[0]["port"], "5353");
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.saved()[M].target, at(T2), "saved at the end of the pass");
+
+        disk.controller.with(|s| s.fail.clear());
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.sent(Method::PUT), 1);
+
+        let out = disk.pass(&[], &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert!(disk.live().is_empty());
+    }
+
+    /// An update applied whose reply was lost, so nothing recorded its target: the next pass,
+    /// while core still acknowledges the old one, finds the rule at the new target and records
+    /// that, and the rule is deleted when core asks for its removal.
+    #[tokio::test]
+    async fn an_update_whose_reply_was_lost_records_the_live_target() {
+        let disk = Disk::with_rule_at(T2, BTreeMap::new()).await;
+        let known = [mine(Some(R1), T1)];
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.saved()[M].target, at(T2));
+
+        let out = disk.pass(&[], &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert!(disk.live().is_empty());
+        assert_eq!(disk.sent(Method::PUT) + disk.sent(Method::POST), 0);
+    }
+
+    /// An update read back stale, still at the old target, keeps the new target recorded: the
+    /// next pass verifies the rule without writing it again.
+    #[tokio::test]
+    async fn an_update_read_back_stale_keeps_its_target() {
+        let disk = Disk::with_rule_at(T1, BTreeMap::new()).await;
+        *disk.before_write.lock().unwrap() = Some(|s| {
+            let listed = s.sites[0].nat.clone().unwrap();
+            s.nat_list_reply = Some(json!(listed));
+        });
+        let known = [mine(Some(R1), T1)];
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Accepted);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.saved()[M].target, at(T2));
+
+        disk.controller.with(|s| s.nat_list_reply = None);
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.sent(Method::PUT), 1);
+    }
+
+    /// A reservation core acknowledged at the old target, resumed for a new one, records the new
+    /// one: a pass before core acknowledges it verifies the rule and creates no other, and the
+    /// rule is deleted when core asks for its removal.
+    #[tokio::test]
+    async fn a_reservation_resumed_for_a_new_target_records_it() {
+        let disk = Disk::with_rules(Vec::new(), BTreeMap::new()).await;
+        let reserved = NatRule {
+            state: RuleState::Creating,
+            ..mine(None, T1)
+        };
+        let known = [reserved.clone()];
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.results["k"].marker.as_deref(), Some(M));
+        assert!(out.rules[M].rule_id.is_some());
+        assert_eq!(out.rules[M].target, at(T2));
+
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.sent(Method::POST), 1);
+
+        let out = disk.pass(&[], &[removal(reserved)]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert!(disk.live().is_empty());
+    }
+
+    /// `state.json` still holds an older target a failed save left behind, after core
+    /// acknowledged the newer one the live rule carries: core's stands, and the rule is deleted
+    /// when core asks for its removal.
+    #[tokio::test]
+    async fn an_older_target_left_by_a_failed_save_yields_to_the_live_rule() {
+        let local = BTreeMap::from([(M.to_owned(), mine(Some(R1), T1))]);
+        let disk = Disk::with_rule_at(T2, local).await;
+        let out = disk.pass(&[intent(Some(T2))], &[mine(Some(R1), T2)]).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert!(disk.saved().is_empty(), "core acknowledged the live target");
+
+        let out = disk.pass(&[], &[removal(mine(Some(R1), T2))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert!(disk.live().is_empty());
+    }
+
+    /// An administrator moved the rule to a target Picket never wrote: neither stored target
+    /// matches it, so core's request for its removal releases it and deletes nothing.
+    #[tokio::test]
+    async fn a_rule_moved_outside_picket_is_released_not_deleted() {
+        let local = BTreeMap::from([(M.to_owned(), mine(Some(R1), T2))]);
+        let disk = Disk::with_rule_at("192.168.1.1:5300", local).await;
+        let out = disk.pass(&[], &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Released);
+        assert_eq!(disk.sent(Method::DELETE), 0);
+        assert_eq!(disk.live().len(), 1);
     }
 }
