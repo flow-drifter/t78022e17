@@ -1164,7 +1164,8 @@ pub struct SettingsSaveQuery {
 /// `lanca_root_changed` (`lanca::rotation::ROOT_CHANGED`: reload and decide again); `503` while
 /// the clock isn't synchronised, `422` for names the new zones wouldn't cover or any other
 /// problem, and nothing changes on a refusal. The same zones (a UI saving the whole object, an old
-/// tab's merged form) pass, and `rotate_from` is ignored then.
+/// tab's merged form) pass, and `rotate_from` is ignored then. `lanca.zones` or `lanca.rotate_from`
+/// sent both nested and dotted is `422` (#1569).
 async fn put_settings(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
@@ -1172,19 +1173,26 @@ async fn put_settings(
     ApiJson(mut patch): ApiJson<Value>,
 ) -> ApiResult<Json<SettingsView>> {
     let base = q.base_version.filter(|b| !b.is_empty());
+    // Both spellings of one key would leave one to be dropped or refused later, depending on the
+    // zones: refuse the patch before anything is read from it.
     let mut take = |key: &str| {
-        patch
+        let nested = patch
             .get_mut("lanca")
             .and_then(|l| l.as_object_mut())
-            .and_then(|l| l.remove(key))
-            .or_else(|| {
-                patch
-                    .as_object_mut()
-                    .and_then(|p| p.remove(&format!("lanca.{key}")))
-            })
+            .and_then(|l| l.remove(key));
+        let dotted = patch
+            .as_object_mut()
+            .and_then(|p| p.remove(&format!("lanca.{key}")));
+        match (nested, dotted) {
+            (Some(_), Some(_)) => Err(ApiError::unprocessable(format!(
+                "lanca.{key} is given twice, nested in lanca and as \"lanca.{key}\": send it once. \
+                 Nothing changed"
+            ))),
+            (nested, dotted) => Ok(nested.or(dotted)),
+        }
     };
-    let zones = take("zones");
-    let rotate_from = take("rotate_from");
+    let zones = take("zones")?;
+    let rotate_from = take("rotate_from")?;
     if patch
         .get("lanca")
         .and_then(Value::as_object)

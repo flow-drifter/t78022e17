@@ -2010,6 +2010,57 @@ async fn a_null_zones_reset_takes_the_rotation_path() {
     stop.cancel();
 }
 
+/// `lanca.zones` or `lanca.rotate_from` sent both nested and dotted is refused with `422`, whatever
+/// the zones (the current ones, other ones or `null`) and whichever form names which: the root,
+/// the zones and the rest of the patch stay as they were. Nested `lanca.zones` with a dotted
+/// `lanca.rotate_from` (each key once) still rotates (#1569).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_sent_nested_and_dotted_is_refused() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off", "names": ["core.home.arpa"]}}))).await;
+    c.state.clock.pin(true);
+    let fp = c.state.lanca.load().fingerprint();
+    let current = json!(["home.arpa"]);
+    let other = json!(["home.arpa", "lan.example"]);
+    let refused = [
+        // The nested zones are the current ones: the dotted ones would have been refused as read-only.
+        json!({"lanca": {"zones": current}, "lanca.zones": other, "lanca.rotate_from": fp}),
+        // The nested zones are other ones: the dotted ones would have been dropped.
+        json!({"lanca": {"zones": other, "rotate_from": fp}, "lanca.zones": ["not a name"]}),
+        json!({"lanca": {"zones": other, "rotate_from": fp}, "lanca.zones": current}),
+        json!({"lanca": {"zones": null, "rotate_from": fp}, "lanca.zones": other}),
+        json!({"lanca": {"zones": other}, "lanca.zones": null, "lanca.rotate_from": fp}),
+        // Both forms of rotate_from, with other zones and with the current ones.
+        json!({"lanca": {"zones": other, "rotate_from": fp}, "lanca.rotate_from": fp}),
+        json!({"lanca": {"zones": current, "rotate_from": fp}, "lanca.rotate_from": fp}),
+        json!({"lanca": {"rotate_from": fp}, "lanca.rotate_from": fp}),
+    ];
+    let journal = db_i64(&c.state, "SELECT count(*) FROM config_changes").await;
+    for mut patch in refused {
+        // The rest of the patch is not written either.
+        patch["dnssec"] = json!({"max_per_minute": 70});
+        let (status, body) = put_settings(&c, patch.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{patch}: {body}");
+        assert!(body.to_string().contains("is given twice"), "{patch}: {body}");
+        assert_eq!(c.state.lanca.load().fingerprint(), fp, "{patch}");
+        assert_eq!(file_fingerprint(c.dir.path()), fp, "{patch}");
+        assert!(staging_dirs(c.dir.path()).is_empty(), "{patch}");
+        let (_, s) = get(&c, "/settings").await;
+        assert_eq!(s["settings"]["lanca"]["zones"], current, "{patch}");
+        assert_ne!(s["settings"]["dnssec"]["max_per_minute"], json!(70), "{patch}");
+        assert_eq!(
+            db_i64(&c.state, "SELECT count(*) FROM config_changes").await,
+            journal,
+            "{patch}"
+        );
+    }
+
+    // Each key once, in either form, is a rotation as before.
+    let (status, body) = put_settings(&c, json!({"lanca": {"zones": other}, "lanca.rotate_from": fp})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["settings"]["lanca"]["zones"], other);
+    assert_ne!(body["lanca"]["fingerprint"], json!(fp));
+}
+
 /// `patch` (a nested or dotted `lanca.zones`) with `lanca.rotate_from` set to `from`, in its form.
 fn with_rotate_from(patch: &Value, from: Value) -> Value {
     let mut patch = patch.clone();
