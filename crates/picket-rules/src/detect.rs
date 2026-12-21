@@ -159,6 +159,34 @@ fn has_adblock_only_syntax(line: &str) -> bool {
         || (line.contains('*') && !is_plain_entry_line(line))
 }
 
+/// The value of a Plain line, as the Plain parser reads it: its first token, when any later token
+/// is a comment (starts with `#`, `;` or `!`) and the value is a Plain entry.
+fn plain_value(line: &str) -> Option<&str> {
+    let mut tokens = line.split_whitespace();
+    let value = tokens.next()?;
+    let rest_is_comment = tokens.next().is_none_or(|t| t.starts_with(['#', ';', '!']));
+    (rest_is_comment && is_plain_entry_line(value)).then_some(value)
+}
+
+/// [`has_adblock_only_syntax`] on a Hosts or Plain line without the inline comment its parser
+/// drops: a Hosts line ends at its first `#`, a Plain line is its [`plain_value`]. Other lines,
+/// Adblock regex rules among them, are checked whole.
+fn has_adblock_only_syntax_outside_comments(line: &str) -> bool {
+    let body = if is_hosts_mapping_line(line) {
+        line.split('#').next().unwrap_or("")
+    } else {
+        plain_value(line).unwrap_or(line)
+    };
+    has_adblock_only_syntax(body)
+}
+
+/// A `####` banner or `## heading` line: a comment in Hosts, Plain and Suricata lists, but a
+/// cosmetic rule (`## .ad`) in an Adblock list. `##.ad` and `###ad` are always cosmetic rules.
+fn is_hash_heading(line: &str) -> bool {
+    let rest = line.trim_start_matches('#');
+    line.starts_with("##") && rest.chars().next().is_none_or(char::is_whitespace)
+}
+
 fn has_adblock_header(line: &str) -> bool {
     let trimmed = line.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -228,7 +256,8 @@ fn parse_export_format_header(trimmed: &str) -> Option<Format> {
     }
 }
 
-fn scan_line_stats(text: &str) -> LineStats {
+/// Counts the sample's lines; `headings_are_comments` skips [`is_hash_heading`] lines.
+fn scan_line_stats(text: &str, headings_are_comments: bool) -> LineStats {
     let mut s = LineStats::default();
     for raw in text.lines() {
         let trimmed = raw.trim();
@@ -238,7 +267,7 @@ fn scan_line_stats(text: &str) -> LineStats {
         if has_adblock_header(trimmed) {
             s.adblock_header = true;
         }
-        if is_comment_or_blank(trimmed) {
+        if is_comment_or_blank(trimmed) || (headings_are_comments && is_hash_heading(trimmed)) {
             continue;
         }
         s.rule_lines = s.rule_lines.saturating_add(1);
@@ -254,7 +283,7 @@ fn scan_line_stats(text: &str) -> LineStats {
                 s.plain_cidr = s.plain_cidr.saturating_add(1);
             }
         }
-        if has_adblock_only_syntax(trimmed) {
+        if has_adblock_only_syntax_outside_comments(trimmed) {
             s.adblock_distinct = s.adblock_distinct.saturating_add(1);
         }
         if let Line::Items(items) = classify::classify_adblock_line(trimmed, false)
@@ -379,7 +408,14 @@ pub fn detect_format(bytes: &[u8]) -> Detection {
     if looks_html_or_xml(text) {
         return unrecognized();
     }
-    classify_line_stats(&scan_line_stats(text))
+    // `####` banners and `## heading` lines are comments when the other lines read as Hosts, Plain
+    // or Suricata (or stay ambiguous); otherwise they are Adblock cosmetic rules.
+    let other_lines = classify_line_stats(&scan_line_stats(text, true));
+    match other_lines.outcome {
+        DetectOutcome::Detected(Format::Hosts | Format::Plain | Format::Suricata)
+        | DetectOutcome::Ambiguous => other_lines,
+        _ => classify_line_stats(&scan_line_stats(text, false)),
+    }
 }
 
 /// Detects the feed format from a reopenable stream without truncating large MISP JSON files.
@@ -651,6 +687,71 @@ mod tests {
         assert_eq!(det.candidates, vec![Format::Plain, Format::Adblock]);
         assert!(check_compatible(Format::Plain, plain_with_header).is_ok());
         assert!(check_compatible(Format::Adblock, plain_with_header).is_ok());
+    }
+
+    #[test]
+    fn hash_banners_headings_and_inline_comments_keep_hosts_and_plain_lists() {
+        let hosts: [&[u8]; 5] = [
+            b"####################\n0.0.0.0 foo.example\n",
+            b"## Malware domains\n0.0.0.0 foo.example\n0.0.0.0 bar.example\n",
+            b"0.0.0.0 foo.example ## phishing\n0.0.0.0 bar.example\n",
+            b"0.0.0.0 foo.example # *note*\n",
+            b"# picket-feed-export: 1\n# format: hosts\n#####\n0.0.0.0 foo.example # *note*\n",
+        ];
+        for sample in hosts {
+            let text = String::from_utf8_lossy(sample);
+            assert_eq!(detect_format(sample), detected(Format::Hosts), "{text}");
+            assert!(check_compatible(Format::Hosts, sample).is_ok(), "{text}");
+            assert!(check_compatible(Format::Adblock, sample).is_ok(), "{text}");
+            let discovered = detect_format(sample).constrain(&[Format::Hosts, Format::Plain]);
+            assert_eq!(discovered, detected(Format::Hosts), "{text}");
+        }
+
+        let plain: [&[u8]; 4] = [
+            b"192.0.2.0/24 ; $tag\n198.51.100.0/24\n",
+            b"192.0.2.0/24 # $actor\n",
+            b"####################\n## Bad networks\n192.0.2.0/24\n198.51.100.7\n",
+            b"! format: plain\n## Bad hosts\nbad.example ; $tag\n192.0.2.0/24 # $actor\n",
+        ];
+        for sample in plain {
+            let text = String::from_utf8_lossy(sample);
+            assert_eq!(detect_format(sample), detected(Format::Plain), "{text}");
+            assert!(check_compatible(Format::Plain, sample).is_ok(), "{text}");
+            let discovered = detect_format(sample).constrain(&[Format::Hosts, Format::Plain]);
+            assert_eq!(discovered, detected(Format::Plain), "{text}");
+            let lists = [Format::Adblock, Format::Hosts, Format::Plain];
+            let constrained = detect_format(sample).constrain(&lists);
+            assert_eq!(constrained, detected(Format::Plain), "{text}");
+        }
+
+        // A `## heading` among bare domains may be a heading or a cosmetic rule: ambiguous.
+        let domains: &[u8] = b"## Malware domains\nbad.example\nevil.example ; $tag\n";
+        let det = detect_format(domains);
+        assert_eq!(det.outcome, DetectOutcome::Ambiguous);
+        assert_eq!(det.candidates, vec![Format::Plain, Format::Adblock]);
+        assert!(check_compatible(Format::Plain, domains).is_ok());
+        assert!(check_compatible(Format::Adblock, domains).is_ok());
+        assert_eq!(det.constrain(&[Format::Plain]), detected(Format::Plain));
+    }
+
+    #[test]
+    fn adblock_cosmetic_and_regex_rules_with_comment_characters_stay_adblock() {
+        let adblock: [&[u8]; 7] = [
+            b"##.ad\n",
+            b"## .ad\n",
+            b"###ad\n",
+            b"||ads.example^\n## .ad\n##.banner\n",
+            b"example.com##div #ad\n",
+            b"bad.example\n##.ad\n",
+            b"/^[ #a-z]+\\.example$/\n/^ad[0-9]+\\./ # note\n",
+        ];
+        for sample in adblock {
+            let text = String::from_utf8_lossy(sample);
+            assert_eq!(detect_format(sample), detected(Format::Adblock), "{text}");
+            assert!(check_compatible(Format::Adblock, sample).is_ok(), "{text}");
+            assert!(check_compatible(Format::Hosts, sample).is_err(), "{text}");
+            assert!(check_compatible(Format::Plain, sample).is_err(), "{text}");
+        }
     }
 
     #[test]
