@@ -255,6 +255,8 @@ export function expirableSession() {
       fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
       fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
       await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
+      // The shell stays hidden until Core has answered for the new session.
+      await waitFor(() => expect(document.querySelector("div[hidden][inert]")).toBeNull());
     },
   };
 }

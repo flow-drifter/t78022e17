@@ -39,6 +39,7 @@ import {
   useUnifiNetworkPolicies,
   useUnifiWrites,
 } from "@/api/queries/unifi";
+import { session } from "@/api/session";
 import type {
   ControllerBody,
   ControllerView,
@@ -1862,15 +1863,15 @@ function EdgeSettingsForm({
     };
   }
 
-  function handleSaveError(e: unknown, forceOverwrite: boolean, newKey: string) {
+  function handleSaveError(e: unknown, forceOverwrite: boolean, newKey: string, mayAsk: boolean) {
     if (e instanceof KeyReplacementRequired) {
       setConflictLatestKey(e.currentKey);
-      setKeyConfirm({
-        forceOverwrite,
-        oldKey: e.currentKey,
-        newKey,
-        gatewayLabel: escapeControl(initName || edgeId),
-      });
+      // A save sent before the session ended asks nothing after it: the confirmation would reopen over sign-in.
+      setKeyConfirm(
+        mayAsk
+          ? { forceOverwrite, oldKey: e.currentKey, newKey, gatewayLabel: escapeControl(initName || edgeId) }
+          : null,
+      );
       return;
     }
     setKeyConfirm(null);
@@ -1910,6 +1911,7 @@ function EdgeSettingsForm({
     }
     savingRef.current = true;
     setSaving(true);
+    const mark = session.mark();
     try {
       await saveMutation.mutateAsync({
         trimmedName: validated.name,
@@ -1929,7 +1931,7 @@ function EdgeSettingsForm({
       setKeyConfirm(null);
       onSaved();
     } catch (e) {
-      handleSaveError(e, forceOverwrite, validated.key);
+      handleSaveError(e, forceOverwrite, validated.key, session.stillSignedIn(mark));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -2550,10 +2552,11 @@ function ControllerSettingsForm({
     return { ok: true, body };
   }
 
-  function handleControllerSaveError(e: unknown, forceOverwrite: boolean, body: ControllerBody) {
+  function handleControllerSaveError(e: unknown, forceOverwrite: boolean, body: ControllerBody, mayAsk: boolean) {
     if (e instanceof ControllerReplacementRequired) {
       setConflictLatest(e.currentController);
-      setReplaceConfirm({ forceOverwrite, baseline: e.currentController, body });
+      // A save sent before the session ended asks nothing after it: the confirmation would reopen over sign-in.
+      setReplaceConfirm(mayAsk ? { forceOverwrite, baseline: e.currentController, body } : null);
       return;
     }
     setReplaceConfirm(null);
@@ -2575,6 +2578,7 @@ function ControllerSettingsForm({
     prevalidatedBody?: ControllerBody,
   ) {
     if (savingRef.current || reloading) return;
+    const mark = session.mark();
     setFieldErrors({});
     setSaveError("");
     if (!forceOverwrite) setConflict(null);
@@ -2600,7 +2604,7 @@ function ControllerSettingsForm({
       resetDraft();
       onSaved();
     } catch (e) {
-      handleControllerSaveError(e, forceOverwrite, body);
+      handleControllerSaveError(e, forceOverwrite, body, session.stillSignedIn(mark));
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -2609,9 +2613,12 @@ function ControllerSettingsForm({
 
   async function requestSave(forceOverwrite: boolean) {
     if (savingRef.current || reloading) return;
+    const mark = session.mark();
     setFieldErrors({});
     setSaveError("");
     const validated = await validateControllerDraft();
+    // A request sent before the session ended asks nothing after it.
+    if (!session.stillSignedIn(mark)) return;
     if (!validated.ok) {
       setFieldErrors(validated.errs);
       setSaveError("Fix the highlighted controller fields.");
