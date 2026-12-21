@@ -602,7 +602,7 @@ fn exception_suffix(r: &Rule, eff: Option<&(crate::name::RuleName, Flags)>) -> O
         if bits == 24 {
             return None;
         }
-        bits += 8;
+        bits = bits.saturating_add(8);
         value = (value << 8) | u32::from(octet);
     }
     Some((bits, value))
@@ -716,7 +716,7 @@ fn ip_range_cancellations<F: PartialEq>(
                 continue;
             };
             for bits in [8u32, 16, 24] {
-                let all = (1u64 << bits) - 1;
+                let all = (1u64 << bits).saturating_sub(1);
                 let (from, to) = (first & all, last & all);
                 let (span, wrapped) = if last.saturating_sub(first) >= all {
                     ((0, all), None)
@@ -1540,9 +1540,10 @@ mod tests {
             let e = c
                 .get(2)
                 .unwrap_or_else(|| panic!("{exception}: {:?}", c.cancellers));
+            let count = cancelled.len() as u64;
             assert_eq!(
                 (e.kind, e.count, e.sample.clone(), e.proven),
-                (CancelKind::Exception, cancelled.len() as u64, cancelled.to_vec(), true),
+                (CancelKind::Exception, count, cancelled.to_vec(), true),
                 "{exception}"
             );
             let same = cross_feed_cancellations(&r, &[1, 1, 1]);
