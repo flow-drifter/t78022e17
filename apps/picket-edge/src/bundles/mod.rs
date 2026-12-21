@@ -3260,9 +3260,15 @@ impl BundleManager {
         ));
         let mut replaced: Vec<Held> = Vec::new();
         let mut restaged: Vec<(Arc<str>, picket_api::logs::BundleVersion)> = Vec::new();
+        // A replaced or dropped union bundle's retained version is waited on too: a query may
+        // hold it through an earlier publication of that union, not the one replaced.
+        let held_of = |old: &Arc<Bundle>| {
+            std::iter::once(Held::of(Arc::downgrade(old)))
+                .chain(old.previous().map(|p| Held::of(Arc::downgrade(p))))
+        };
         for (k, b) in staged {
             if let Some(old) = ab.bundles.get(k.as_str()) {
-                replaced.push(Held::of(Arc::downgrade(old)));
+                replaced.extend(held_of(old));
             }
             let k: Arc<str> = k.into();
             restaged.push((Arc::clone(&k), b.versions()));
@@ -3276,7 +3282,7 @@ impl BundleManager {
         ab.bundles.retain(|k, old| {
             let named = cfg.bundles.contains_key(&**k);
             if !named {
-                replaced.push(Held::of(Arc::downgrade(old)));
+                replaced.extend(held_of(&*old));
             }
             named
         });
@@ -3284,11 +3290,11 @@ impl BundleManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .retain(|k, _| cfg.bundles.contains_key(k));
-        // The config swap drops every activation layer (§3.2) and every union's retained version
-        // (§3.5). Either stays resident while queries still hold the bundle it was part of, so it
-        // counts as a lingering part until freed (§5.2), as a replaced part past its deadline does.
-        // A retained version whose cold part reads page files the new one doesn't is waited on
-        // too, before the garbage unregisters them; it already counts as lingering.
+        // The config swap drops every activation layer and every union's retained version. Either
+        // stays resident while queries still hold the bundle it was part of, so it counts as a
+        // lingering part until freed, as a replaced part past its deadline does. A retained
+        // version whose cold part reads page files the new one doesn't is waited on too, before
+        // the garbage unregisters them; it already counts as lingering.
         let mut dropped_layers: Vec<Dropped> = Vec::new();
         let mut retained_cold: Vec<(Weak<Bundle>, usize)> = Vec::new();
         let mut unlayered: Vec<(Arc<str>, picket_api::logs::BundleVersion)> = ab

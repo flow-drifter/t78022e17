@@ -7349,8 +7349,7 @@ async fn a_dropped_cold_bundle_stays_readable_while_a_query_holds_it() {
 }
 
 /// A query holding a dropped bundle past `wait_freed` keeps it counted as lingering, beside what
-/// serves (each allocation once), until it lets go; its files are collected then. (A dropped
-/// bundle never counted.)
+/// serves (each allocation once), until it lets go. (A dropped bundle never counted.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dropped_bundle_held_past_its_deadline_counts_until_freed() {
     use picket_bundle::matcher::Bundle;
