@@ -673,6 +673,86 @@ async fn attention_groups_waits_watches_and_counts() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+/// The keys `GET /attention` watches for `edge`.
+async fn watched_keys(c: &Core, edge: &str) -> Vec<String> {
+    let (st, a) = get(c, "/attention").await;
+    assert_eq!(st, StatusCode::OK, "{a}");
+    a["watched"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["edge"] == edge)
+        .map(|w| w["key"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Whether `edge`'s live conditions carry one keyed `key`.
+fn holds(c: &Core, edge: &str, key: &str) -> bool {
+    let live = c.state.edges.hub.live(edge);
+    live.conditions.iter().any(|x| x.key.as_deref() == Some(key))
+}
+
+/// Watched conditions are the edge's live set: a hello's conditions replace the last heartbeat's
+/// before the next heartbeat arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_watches_the_conditions_of_the_latest_hello() {
+    use common::edge::{heartbeat, hello, send};
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "garage").await;
+    let now = ts(jiff::Timestamp::now());
+    let (mut ws, _) = edge.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", jiff::Timestamp::now(), 1000, 0);
+    hb["conditions"] = json!([{"kind": "upstream_down", "key": "old", "since": now}]);
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("the heartbeat's condition", || async {
+        holds(&c, &edge.id, "old")
+    })
+    .await;
+    drop(ws);
+    let mut h = hello("b2");
+    h["conditions"] = json!([{"kind": "upstream_down", "key": "new", "since": now}]);
+    let (_ws, _) = edge.session(h).await;
+    until("the hello's condition", || async { holds(&c, &edge.id, "new") }).await;
+    assert_eq!(
+        watched_keys(&c, &edge.id).await,
+        vec![format!("edge_upstream_down:{}:new", edge.id)],
+        "the hello's conditions, not the last heartbeat's"
+    );
+}
+
+/// An offline edge's held conditions keep counting towards their alerts, as the watcher counts
+/// them: both they and `edge_offline` are watched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attention_watches_held_conditions_of_an_offline_edge() {
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "garage").await;
+    let now = ts(jiff::Timestamp::now());
+    let mut h = common::edge::hello("b1");
+    h["conditions"] = json!([{"kind": "upstream_down", "key": "cloudflare", "since": now}]);
+    let (ws, _) = edge.session(h).await;
+    until("the hello's condition", || async {
+        holds(&c, &edge.id, "cloudflare")
+    })
+    .await;
+    drop(ws);
+    let hub = &c.state.edges.hub;
+    until("the session's end", || async { hub.session(&edge.id).is_none() }).await;
+    // Last seen 2 min ago: offline (after 90 s), with `edge_offline` still on its way (5 min).
+    hub.update_live(&edge.id, |l| {
+        l.last_seen = Some(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(2));
+        l.last_seen_mono = None;
+    });
+    let mut keys = watched_keys(&c, &edge.id).await;
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            format!("edge_offline:{}", edge.id),
+            format!("edge_upstream_down:{}:cloudflare", edge.id),
+        ]
+    );
+}
+
 /// A-11, A-12, A-29: settings say which keys have a stored value, the schema marks what applies
 /// only at a restart, and a chart says how old an edge series' latest value may be.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
