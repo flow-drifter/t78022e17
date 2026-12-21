@@ -401,25 +401,17 @@ function clampReplayWindow(
   if (floorMs !== null && rawEndMs < floorMs) {
     return { status: "expired", retainedFrom };
   }
+  // Core reads `[from, to)` against microsecond times, and Date.parse drops the sub-millisecond
+  // part: end at least one millisecond past the last occurrence's millisecond so it is replayed.
+  const endMs = Math.max(rawEndMs + padMs, rawEndMs + 1);
   let startMs = rawStartMs - padMs;
-  let endMs = rawEndMs + padMs;
-  if (endMs <= startMs) {
-    endMs = startMs + 120_000;
-  }
-  const clipped =
-    (floorMs !== null && rawStartMs < floorMs) ||
-    (retentionMs !== null && rawEndMs - rawStartMs > retentionMs);
-  if (retentionMs !== null && endMs - startMs > retentionMs) {
-    startMs = endMs - retentionMs;
-  }
-  if (floorMs !== null && startMs < floorMs) {
-    startMs = floorMs;
-  }
-  if (endMs <= startMs) {
-    endMs = startMs + 120_000;
-  }
+  // The Queries console reports a window longer than retention as partial coverage.
+  if (retentionMs !== null) startMs = Math.max(startMs, endMs - retentionMs);
+  if (floorMs !== null) startMs = Math.max(startMs, floorMs);
   return {
-    status: clipped ? "partial" : "retained",
+    // A start past the first occurrence's millisecond may omit it, whether the retained floor or the
+    // length limit moved it.
+    status: startMs > rawStartMs ? "partial" : "retained",
     from: formatReplayInstant(startMs),
     to: formatReplayInstant(endMs),
     retainedFrom,
