@@ -293,6 +293,8 @@ FireHOL level 1 2,465 queries).
   another address (`192.0.2.1 2001:db8::1`) is that pattern with the address: the text name answers
   with it, and an answer address it matches is blocked (review round 2).
 - The shortcut is a hard requirement: `/ads|tracker/` needs `tracker`, `/\bads\b/` needs `bads`.
+  Suricata `pcre` and MISP `regex` rules aren't AdGuard's: unless the shortcut is a literal
+  every match holds, their `/re/` starts `(?:)`, which leaves it none (`suricata::regex_pattern`).
 - A bare `^` pattern matches nothing, whatever its modifiers; `/*` (normalised to `^`) matches all.
 - `$badfilter` and `@@…$dnsrewrite` compare text as written: `||Example.org^$badfilter` doesn't
   remove `||example.org^`, and a rewrite's CNAME keeps its case (`Self.EXAMPLE` isn't the name).
