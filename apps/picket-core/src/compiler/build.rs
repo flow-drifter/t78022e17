@@ -469,11 +469,14 @@ impl BuildJob {
                 Ok::<_, anyhow::Error>(())
             })
             .await?;
-        Ok(if self.ctx()?.spec.has_edge_bundle() {
-            Phase::Assemble(super::assemble::Stage::Plan)
-        } else {
-            Phase::Commit
-        })
+        let ctx = self.ctx()?;
+        if ctx.spec.has_edge_bundle() {
+            return Ok(Phase::Assemble(super::assemble::Stage::Plan));
+        }
+        // Nothing is assembled: no shard is left that can't split.
+        let key = super::guard::aggregate_key(&ctx.spec.id, "cant_split");
+        ctx.findings.condition(key, None);
+        Ok(Phase::Commit)
     }
 
     /// True while the bundle is defined (also when the model can't be read: a failure is then

@@ -1,0 +1,234 @@
+//! Alerts a bundle's builds raised resolve once the bundle no longer produces them (#1487): its
+//! deletion, a failed first build of a bundle created again with its id, and an edit after which
+//! it no longer compiles or assembles anything.
+
+use crate::common;
+
+use common::bundles::*;
+use common::wait::next_build;
+use common::{Core, start_core};
+use picket_core::alerts::{Alert, AlertFilter, AlertState, RaiseSpec, Severity};
+use picket_core::compiler::BuildEvent;
+use picket_core::compiler::commit::{hot_over_budget_key, large_overrides_key};
+use picket_core::compiler::guard::{PATTERN_AGGREGATES, aggregate_key, incomplete_key};
+use reqwest::Method;
+use serde_json::json;
+
+async fn core() -> Core {
+    start_core(Some(json!({"web": {"tls": "off"}}))).await
+}
+
+/// The alert under `key`.
+async fn alert_of(c: &Core, key: &str) -> Alert {
+    c.state
+        .alerts
+        .get_by_key(key)
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("no alert {key}"))
+}
+
+/// Asserts the alert under `key` is resolved, and not by hand (so it can't be reopened).
+async fn assert_cleared(c: &Core, key: &str) {
+    let a = alert_of(c, key).await;
+    assert!(
+        a.state == AlertState::Resolved && !a.resolved_by_hand,
+        "{key}: {a:?}"
+    );
+}
+
+/// The dedupe keys of `bundle`'s open alerts of `kind`, sorted.
+async fn open_keys(c: &Core, kind: &str, bundle: &str) -> Vec<String> {
+    let mut keys: Vec<String> = c
+        .state
+        .alerts
+        .list(
+            AlertFilter {
+                kind: Some(kind.into()),
+                bundle: Some(bundle.into()),
+                state: Some(AlertState::Open),
+                ..Default::default()
+            },
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|a| a.dedupe_key)
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Resolves the alert under `key` by hand, through the UI API.
+async fn resolve_by_hand(c: &Core, key: &str) {
+    let id = alert_of(c, key).await.id;
+    let r = ui(c, Method::POST, &format!("/alerts/{id}/resolve"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+}
+
+/// Raises the warning `kind` under `key` for `bundle`, as one of its builds would.
+async fn raise(c: &Core, kind: &str, key: &str, bundle: &str) {
+    let detail = json!({"bundle": bundle});
+    let spec = RaiseSpec::new(kind, Severity::Warning, key, key, detail).bundle(bundle);
+    c.state.alerts.raise(spec).await.unwrap();
+}
+
+/// Every aggregate `bundle_guardrail` warning of `bundle`, and its hot-tier over-budget warning:
+/// (kind, key).
+fn build_warnings(bundle: &str) -> Vec<(&'static str, String)> {
+    let mut v: Vec<(&'static str, String)> = ["cancel_scan", "cant_split"]
+        .into_iter()
+        .chain(PATTERN_AGGREGATES)
+        .map(|what| ("bundle_guardrail", aggregate_key(bundle, what)))
+        .collect();
+    v.push(("bundle_guardrail", incomplete_key(bundle)));
+    v.push(("bundle_guardrail", large_overrides_key(bundle)));
+    v.push(("bundle_over_budget", hot_over_budget_key(bundle)));
+    v
+}
+
+/// Deleting a bundle resolves its broad blocks (one resolved by hand included, which can then no
+/// longer be reopened), its aggregate warnings and its hot-tier over-budget warning.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_bundles_build_and_broad_alerts_resolve() {
+    let c = core().await;
+    manual_feed(&c, "df", json!({})).await;
+    save(&c, "df", "||com^\n||net^\n||ads.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "db1",
+        json!({"id": "db1", "name": "db1", "feeds": [{"feed": "df"}]}),
+    )
+    .await;
+    build(&c, "db1").await.unwrap();
+    let broad = open_keys(&c, "broad_block", "db1").await;
+    assert_eq!(broad.len(), 2, "{broad:?}");
+    resolve_by_hand(&c, &broad[0]).await;
+    let warnings = build_warnings("db1");
+    for (kind, key) in &warnings {
+        raise(&c, kind, key, "db1").await;
+    }
+    // Idle first: a build the definition's config change asked for may still be on its way.
+    common::wait::idle(&c).await;
+    let mut events = c.state.compiler.events();
+    let r = ui(&c, Method::DELETE, "/bundles/db1")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    assert_eq!(
+        next_build(&c, &mut events, "db1").await,
+        BuildEvent::Retired { bundle: "db1".into() }
+    );
+    for key in broad.iter().chain(warnings.iter().map(|(_, k)| k)) {
+        assert_cleared(&c, key).await;
+    }
+}
+
+/// A bundle deleted and created again with its id in one change, whose first build fails: the
+/// deleted bundle's broad blocks and build warnings resolve, while the failure stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_first_build_after_id_reuse_resolves_the_old_bundles_alerts() {
+    use picket_core::config::model::EntityKind;
+    use picket_core::config::store::{self as cfg_store, Actor, Op, SaveOpts};
+
+    let c = core().await;
+    manual_feed(&c, "rf", json!({})).await;
+    save(&c, "rf", "||com^\n||ads.example^\n").await;
+    let body = json!({"id": "rb1", "name": "rb1", "feeds": [{"feed": "rf"}]});
+    put_entity(&c, "bundles", "rb1", body.clone()).await;
+    build(&c, "rb1").await.unwrap();
+    let broad = open_keys(&c, "broad_block", "rb1").await;
+    assert_eq!(broad.len(), 1, "{broad:?}");
+    let warnings = build_warnings("rb1");
+    for (kind, key) in &warnings {
+        raise(&c, kind, key, "rb1").await;
+    }
+    // Idle first: a build the first definition's config change asked for would take the injected
+    // failure.
+    common::wait::idle(&c).await;
+    let mut events = c.state.compiler.events();
+    c.state.compiler.fail_next_build("rb1", "first failure");
+    let modules = c.state.config.modules.clone();
+    let clock = c.state.clock.clone();
+    c.state
+        .config
+        .change(move |tx| {
+            let now = clock.now();
+            for op in [Op::Delete("rb1".into()), Op::Create(body)] {
+                cfg_store::apply_selected(
+                    tx,
+                    now,
+                    EntityKind::Bundle,
+                    op,
+                    &Actor::cli(),
+                    SaveOpts::default(),
+                    &modules,
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_build(&c, &mut events, "rb1").await,
+        BuildEvent::Failed { .. }
+    ));
+    for key in broad.iter().chain(warnings.iter().map(|(_, k)| k)) {
+        assert_cleared(&c, key).await;
+    }
+    assert_eq!(
+        alert_of(&c, "bundle_build_failed:rb1").await.state,
+        AlertState::Open
+    );
+}
+
+/// The pattern and entity warnings and `cant_split` resolve when an edit leaves the bundle
+/// compiling nothing (only `browser` rules), and when it leaves it with nothing to assemble (a
+/// `reference` bundle).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aggregates_resolve_when_a_bundle_stops_compiling_or_assembling() {
+    let c = core().await;
+    manual_feed(&c, "cf", json!({})).await;
+    save(&c, "cf", "||ads.example^\n").await;
+    for (id, edit) in [
+        (
+            "nc1",
+            json!({"id": "nc1", "name": "nc1", "feeds": [{"feed": "cf", "rule_types": ["browser"]}]}),
+        ),
+        (
+            "rf1",
+            json!({"id": "rf1", "name": "rf1", "purpose": "reference", "feeds": [{"feed": "cf"}]}),
+        ),
+    ] {
+        put_entity(
+            &c,
+            "bundles",
+            id,
+            json!({"id": id, "name": id, "feeds": [{"feed": "cf"}]}),
+        )
+        .await;
+        build(&c, id).await.unwrap();
+        let keys: Vec<String> = PATTERN_AGGREGATES
+            .into_iter()
+            .chain(["cant_split"])
+            .map(|what| aggregate_key(id, what))
+            .collect();
+        for key in &keys {
+            raise(&c, "bundle_guardrail", key, id).await;
+        }
+        put_entity(&c, "bundles", id, edit).await;
+        assert_eq!(build(&c, id).await, None, "{id}: no edge bundle");
+        for key in &keys {
+            assert_cleared(&c, key).await;
+        }
+    }
+}

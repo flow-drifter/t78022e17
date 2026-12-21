@@ -338,6 +338,11 @@ impl Admitting {
 /// compiles them with the pattern guardrails and the IP-text classes.
 pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     if !ctx.spec.compiles() {
+        // No patterns pass: the warnings an earlier definition's pass raised clear.
+        for what in super::guard::PATTERN_AGGREGATES {
+            let key = super::guard::aggregate_key(&ctx.spec.id, what);
+            ctx.findings.condition(key, None);
+        }
         return Ok(true);
     }
     let budget = picket_bundle::patterns::DEFAULT_BUDGET;
@@ -751,13 +756,9 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
             Part::Cold => a.cold = Some(pp),
         }
     }
-    if !ctx
-        .findings
-        .conditions
-        .contains_key(&format!("bundle_guardrail:{bundle}:cant_split"))
-    {
-        ctx.findings
-            .condition(format!("bundle_guardrail:{bundle}:cant_split"), None);
+    let cant_split = super::guard::aggregate_key(&bundle, "cant_split");
+    if !ctx.findings.conditions.contains_key(&cant_split) {
+        ctx.findings.condition(cant_split, None);
     }
     let prev_ip_rows = {
         let b = bundle.clone();
