@@ -449,6 +449,20 @@ export function isSelectableSecret(secret: { source?: string }): boolean {
   return secret.source !== "";
 }
 
+/**
+ * Where a referenced secret stands in a successfully read secrets list. Core lists a referenced
+ * name that no source provides as an empty-source row, so only a selectable row counts as present;
+ * when an external source could not be read (`source_unavailable`), absence is not confirmed.
+ */
+export function secretPresence(
+  secrets: readonly Pick<SecretView, "name" | "source" | "source_unavailable">[],
+  name: string,
+): "present" | "missing" | "source_unavailable" {
+  const row = secrets.find((s) => s.name === name);
+  if (row && isSelectableSecret(row)) return "present";
+  return row?.source_unavailable ? "source_unavailable" : "missing";
+}
+
 export function buildSecretOptions(
   secrets: readonly SecretView[] | undefined,
   referencedNames: readonly string[],

@@ -15,6 +15,7 @@ import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import { Choice, Note, PanelAction, State } from "../../console/primitives";
 import { type Go } from "../../console/routes";
+import { secretPresence } from "./references";
 import { mapWriteError } from "./write-feedback";
 
 export interface PresetInstallOutcome {
@@ -245,10 +246,14 @@ interface DetachDependencyContext {
 
 function missingSecretIssues(provider: FeedProviderDef, deps: DetachDependencyContext): string[] {
   if (!deps.secretsConfirmed) return [];
-  const knownSecrets = new Set(deps.secrets.map((s) => s.name));
-  return [...secretRefs(provider.config)]
-    .filter((ref) => !knownSecrets.has(ref))
-    .map((ref) => `Secret "${escapeControl(ref)}" is missing or was moved.`);
+  return [...secretRefs(provider.config)].flatMap((ref) => {
+    const presence = secretPresence(deps.secrets, ref);
+    if (presence === "missing") return [`Secret "${escapeControl(ref)}" is missing or was moved.`];
+    if (presence === "source_unavailable") {
+      return [`Secret "${escapeControl(ref)}" could not be checked: its source is unavailable.`];
+    }
+    return [];
+  });
 }
 
 function unresolvedProxyIssue(proxyId: string | null | undefined, deps: DetachDependencyContext): string | null {
