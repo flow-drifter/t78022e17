@@ -9,8 +9,8 @@
 //! `response`, else the preview; an address as the edge's cold stage reads it, its text as a
 //! name), each only against the bundles whose cold stage the edge reached for it. Core finds those
 //! by replaying the record's ladder for each value, at its published config and `versions`, as the
-//! edge's filter ran it: an allow bundle that allows the name ends it with no cold stage; in each
-//! block bundle in order, an exception (hot: only plain block keys go cold) passes the name to the
+//! edge's filter ran it: an allow bundle that allows the value ends it with no cold stage; in each
+//! block bundle in order, an exception (hot: only plain block keys go cold) passes the value to the
 //! next bundle without its cold stage, a rewrite ends the ladder, and otherwise the bundle's cold
 //! stage was reached (a block the edge didn't make, or a host-IP mapping, then ends it). The
 //! response checks ran on an allowed answer unless the profile skips them after an allow at steps
@@ -549,7 +549,7 @@ pub fn check(
     };
     if checks {
         let av = r.answer_values();
-        // A step-5 block stopped at its deciding value: names after it weren't checked.
+        // A step-5 block stopped at its deciding value: values after it weren't checked.
         let deciding = (step == 5)
             .then(|| reason.and_then(|x| x.value.as_deref()))
             .flatten()
@@ -558,9 +558,10 @@ pub fn check(
                 Err(_) => Value::name_from_log(v),
             });
         let order: Vec<(Stage, &Value)> = av.staged();
+        // The edge logs an IPv4-mapped address as IPv4: compare canonical forms.
         let stop_index = deciding
-            .as_ref()
-            .and_then(|d| order.iter().position(|(_, v)| *v == d));
+            .map(|d| d.canonical())
+            .and_then(|d| order.iter().position(|(_, v)| v.canonical() == d));
         for (i, (stage, v)) in order.iter().enumerate() {
             if stop_index.is_some_and(|s| i > s) {
                 break;

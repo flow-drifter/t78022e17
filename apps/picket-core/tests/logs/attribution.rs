@@ -267,7 +267,7 @@ async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
 
     let s = Setup::new(None).await;
     manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
-    save(&s.c, "f-cold", "0.0.0.0 198.51.100.7\n").await;
+    save(&s.c, "f-cold", "0.0.0.0 198.51.100.7\n0.0.0.0 203.0.113.9\n").await;
     put_entity(
         &s.c,
         "bundles",
@@ -283,8 +283,21 @@ async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
         json!({"id": "pc", "name": "pc", "block": ["b-cold"]}),
     )
     .await;
-    let config = publish(&s, "pc").await;
+    // b1 blocks 198.51.100.9 hot, ahead of b-cold, whose cold part also holds 203.0.113.9.
+    save(&s.c, "f-sec", "||198.51.100.9^\n").await;
+    let b1 = build(&s.c, "b1").await.expect("b1 head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pd",
+        json!({"id": "pd", "name": "pd", "block": ["b1", "b-cold"]}),
+    )
+    .await;
+    publish(&s, "pc").await;
+    let config = publish(&s, "pd").await;
     let versions = json!({"config": short(&config), "bundles": {"b-cold": short(&cold_head)}});
+    let both = json!({"config": short(&config), "bundles": {
+        "b1": short(&b1), "b-cold": short(&cold_head)}});
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     // An HTTPS answer for `svc.example` whose only address is an `ipv4hint`.
     let https = {
@@ -315,12 +328,28 @@ async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
     let mut hint = unchecked(3, "svc.example");
     hint["qtype"] = json!("HTTPS");
     hint["response"] = json!(https);
-    s.post(vec![answer, other, hint]).await;
+    // A step-5 block at an IPv4-mapped answer, logged as IPv4, stopped there: the address after
+    // it was never checked, so its cold key is no missed block.
+    let mut mapped = rec(
+        &s,
+        4,
+        now,
+        "mapped.example",
+        "block",
+        json!({"step": 5, "bundle": "b1", "key": "198.51.100.9", "kind": "ip", "stage": "answer_ip",
+               "value": "198.51.100.9"}),
+        ("pd", &both),
+    );
+    mapped["cold_unchecked"] = json!(["b-cold"]);
+    mapped["qtype"] = json!("AAAA");
+    mapped["answers"] = json!(["::ffff:198.51.100.9", "203.0.113.9"]);
+    s.post(vec![answer, other, hint, mapped]).await;
     s.drain().await;
     let cold = |seq: u64| s.part::<String>(now, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
     assert_eq!(cold(1), "missed", "the A answer hits the cold key");
     assert_eq!(cold(2), "ok", "another address is no cold key");
     assert_eq!(cold(3), "missed", "the HTTPS ipv4hint hits the cold key");
+    assert_eq!(cold(4), "ok", "nothing after the deciding address was checked");
     assert_eq!(
         s.metric_total("cold_missed_blocks", "\"bundle\":\"b-cold\"")
             .await,
