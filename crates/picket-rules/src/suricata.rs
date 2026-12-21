@@ -733,10 +733,10 @@ fn literal_in_every_match(pattern: &str, sc: &[u8]) -> bool {
         return true;
     };
     // The translation ignores case with a leading `(?i)`; without it literals stay literals.
-    let Some(Ok(hir)) = rust
-        .strip_prefix("(?i)")
-        .map(|body| regex_syntax::ParserBuilder::new().utf8(false).build().parse(body))
-    else {
+    let Some(body) = rust.strip_prefix("(?i)") else {
+        return false;
+    };
+    let Ok(hir) = regex_syntax::ParserBuilder::new().utf8(false).build().parse(body) else {
         return false;
     };
     top_level(&hir).iter().any(|p| match p {
