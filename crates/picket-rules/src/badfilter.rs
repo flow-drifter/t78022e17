@@ -411,9 +411,16 @@ fn scan<F: PartialEq>(
     done.badfilter = true;
     // Patterns that stand for a key on ordinary names.
     let eff: Vec<Option<(crate::name::RuleName, Flags)>> = rules.iter().map(keyed_equivalent).collect();
-    let eff_keys: Vec<Option<String>> = eff
+    // An IP literal's key is its address in forward order; it meets names under the reversed
+    // key, as the matcher indexes it.
+    let eff_keys: Vec<Option<String>> = rules
         .iter()
-        .map(|e| e.as_ref().map(|(n, _)| n.reversed()))
+        .zip(&eff)
+        .map(|(r, e)| match e {
+            Some((n, _)) => Some(n.reversed()),
+            None if r.kind == Kind::IpLiteral => Some(crate::name::reverse_dotted(&r.key)),
+            None => None,
+        })
         .collect();
     let flags_of = |i: usize| match eff.get(i) {
         Some(Some((_, f))) => *f,
@@ -430,7 +437,7 @@ fn scan<F: PartialEq>(
         let key = match (eff_keys.get(i), r.kind) {
             (Some(Some(k)), _) => k.as_str(),
             (_, Kind::Name | Kind::HostMapping) => r.key.as_str(),
-            (_, Kind::Pattern | Kind::Regex | Kind::IpLiteral) => r.key.as_str(),
+            (_, Kind::Pattern | Kind::Regex) => r.key.as_str(),
             _ => continue,
         };
         if r.is_rewrite() {
@@ -1109,6 +1116,28 @@ mod tests {
         let c = cross_feed_cancellations(&r, &[1, 1, 2, 1]);
         let e = c.get(2).unwrap();
         assert_eq!((e.count, e.sample.clone()), (2, vec![0, 1]));
+    }
+
+    #[test]
+    fn ip_literals_meet_names_under_reversed_keys() {
+        // An IP literal's key is its address; the scan meets it with names and keyed patterns
+        // under the reversed key, as the matcher does.
+        for (exception, block) in [
+            ("@@||192.0.2.1^|", "||192.0.2.1^"),
+            ("@@||192.0.2.1^", "||192.0.2.1^|"),
+            ("@@||192.0.2.1^", "0.0.0.0 192.0.2.1"),
+        ] {
+            let r = rules(&[block, exception]);
+            assert_eq!(r.len(), 2, "{block} {exception}");
+            let c = cross_feed_cancellations(&r, &[1, 2]);
+            assert!(c.sampled(1, 0), "{exception} cancels {block}: {:?}", c.cancellers);
+            assert_eq!(c.get(1).map(|x| x.kind), Some(CancelKind::Exception));
+        }
+        // The forward address's labels are not a name's key.
+        let r = rules(&["||2.0.192^", "@@||192.0.2.1^"]);
+        assert_eq!(r.len(), 2);
+        let c = cross_feed_cancellations(&r, &[1, 2]);
+        assert!(c.cancellers.is_empty(), "{:?}", c.cancellers);
     }
 
     #[test]
