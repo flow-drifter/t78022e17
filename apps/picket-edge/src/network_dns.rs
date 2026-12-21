@@ -401,6 +401,19 @@ pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
 /// [`report`] evaluated against a specific [`crate::edge::ActiveState`] so the reported controller
 /// generation always belongs to the same active state as the policy being reported.
 pub fn report_in(edge: &Edge, active: &crate::edge::ActiveState) -> Vec<NetworkStatus> {
+    report_with(edge, active, true)
+}
+
+/// [`report`] as proof of the redirects alone: the coverage the connected helper last read,
+/// even while a firewall policy of Picket's own is still being applied, or failed to apply. The
+/// helper only reads the nat table, so no policy of Picket's changes a redirect; each one is
+/// still checked against the listener and target in force. An unreachable or disabled helper
+/// proves nothing.
+pub(crate) fn redirects(edge: &Edge) -> Vec<NetworkStatus> {
+    report_with(edge, &edge.active(), false)
+}
+
+fn report_with(edge: &Edge, active: &crate::edge::ActiveState, policy: bool) -> Vec<NetworkStatus> {
     let Some(cfg) = active.config.as_ref() else {
         return Vec::new();
     };
@@ -415,7 +428,7 @@ pub fn report_in(edge: &Edge, active: &crate::edge::ActiveState) -> Vec<NetworkS
         &edge.fw.ingress(),
         &st.conditions,
         if st.connected && edge.fw.needed() {
-            st.apply_error.as_deref()
+            st.apply_error.as_deref().filter(|_| policy)
         } else {
             Some("the firewall helper is unreachable")
         },
