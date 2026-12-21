@@ -541,12 +541,12 @@ impl Shadow {
     /// Drops entries and grants that expired at or before `now` (userspace prunes only its own
     /// map; expiry is the kernel's job). The firewall client passes a time a few seconds back, so
     /// an entry the kernel may still hold for its whole-second rounding stays known to the
-    /// reconcile (edge-firewall.md §3).
-    pub fn prune(&mut self, now: u64) {
+    /// reconcile. Entries for which `keep` holds stay, expired or not, until a later prune.
+    pub fn prune(&mut self, now: u64, keep: impl Fn(&FwKey) -> bool) {
         let dead: Vec<FwKey> = self
             .map
             .iter()
-            .filter(|(_, e)| e.exp() <= now)
+            .filter(|(k, e)| e.exp() <= now && !keep(k))
             .map(|(k, _)| *k)
             .collect();
         for k in dead {
@@ -670,10 +670,10 @@ mod tests {
         assert_eq!(keys, [a, b]);
         s.remove(&a);
         assert_eq!(s.keys_from(&src).collect::<Vec<_>>(), [b]);
-        s.prune(25);
+        s.prune(25, |_| false);
         assert_eq!(s.keys_from(&src).count(), 0);
         assert_eq!(s.by_src.len(), 1, "only the other source's key is left");
-        s.prune(35);
+        s.prune(35, |_| false);
         assert!(s.by_src.is_empty());
     }
 
@@ -765,7 +765,7 @@ mod tests {
         assert!(s.upsert(k("2.2.2.2"), 10, None, 7, 1));
         assert_eq!(s.share_of(7, SetId::P4), 2);
         assert_eq!(s.fill(SetId::P4), 2);
-        s.prune(20);
+        s.prune(20, |_| false);
         assert_eq!(s.share_of(7, SetId::P4), 1);
         assert_eq!(s.fill(SetId::P4), 1);
         assert!(s.live(&k("2.2.2.2"), 20).is_none());
@@ -790,7 +790,7 @@ mod tests {
         assert!(s.grant(m, SetId::P4, "10.0.0.0".parse().unwrap(), 200));
         // Another device still gets its own.
         assert!(s.grant([9; 6], SetId::P4, "1.1.1.1".parse().unwrap(), 100));
-        s.prune(150);
+        s.prune(150, |_| false);
         assert_eq!(s.grant_count(), 1, "only the extended grant is left");
     }
 
@@ -804,7 +804,25 @@ mod tests {
             s.grants_of(&m, 0),
             vec![(SetId::P4, "1.1.1.1".parse().unwrap(), 100)]
         );
-        s.prune(100);
+        s.prune(100, |_| false);
         assert!(s.grants_of(&m, 0).is_empty());
+    }
+
+    #[test]
+    fn prune_keeps_the_entries_it_is_told_to_keep_until_a_later_prune() {
+        let mut s = Shadow::default();
+        let k = |dst: &str| FwKey {
+            set: SetId::P4,
+            ingress: IfName::new("br0"),
+            src: Some("192.168.1.10".parse().unwrap()),
+            dst: dst.parse().unwrap(),
+        };
+        let (kept, dropped) = (k("1.1.1.1"), k("2.2.2.2"));
+        s.upsert(kept, 10, None, 1, 0);
+        s.upsert(dropped, 10, None, 1, 0);
+        s.prune(20, |x| *x == kept);
+        assert!(s.get(&kept).is_some() && s.get(&dropped).is_none());
+        s.prune(20, |_| false);
+        assert!(s.get(&kept).is_none());
     }
 }

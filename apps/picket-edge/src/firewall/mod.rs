@@ -5272,7 +5272,7 @@ impl FwClient {
             for k in &d.short {
                 sh.unconfirm(k);
             }
-            sh.prune(now.saturating_sub(RECONCILE_SLACK));
+            self.prune_locked(&mut sh, now);
             d
         };
         // The ops carry no expiry: each takes the key's when its chunk goes out, preserving
@@ -5914,8 +5914,16 @@ impl FwClient {
     /// reconcile right after must still know the entry or it would delete it as unknown.
     fn prune(&self) {
         let now = self.now_s();
-        self.shadow().prune(now.saturating_sub(RECONCILE_SLACK));
+        self.prune_locked(&mut self.shadow(), now);
         self.check_share_recovery();
+    }
+
+    /// [`Self::prune`] under the shadow lock. An entry whose key has an answer's `ensure` out
+    /// stays until its ack: an op queued behind that `ensure` (an IP allow's, a re-send) left its
+    /// tag on the entry, and the ack must still find it to follow with a correction.
+    fn prune_locked(&self, sh: &mut Shadow, now: u64) {
+        let inf = self.inflight();
+        sh.prune(now.saturating_sub(RECONCILE_SLACK), |k| inf.contains_key(k));
     }
 
     /// The heartbeat's helper fields: `status` (rejects growth, set fill, conditions), applied
