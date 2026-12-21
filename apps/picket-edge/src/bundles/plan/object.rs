@@ -2087,12 +2087,7 @@ fn detached_sets(detach: &[(String, String, u64)]) -> Vec<String> {
 /// longer frees them. `None` when another step is the first over the budget (detaching
 /// frees nothing before the staged step), when nothing is, or when detaching every replaced
 /// directory isn't enough.
-fn detach_for(
-    s: &Start<'_>,
-    start: u64,
-    steps: &[ObjectStep],
-    budget: u64,
-) -> Option<(Vec<ObjectStep>, Vec<(String, String, u64)>)> {
+fn detach_for(s: &Start<'_>, start: u64, steps: &[ObjectStep], budget: u64) -> Option<Detaching> {
     let (i, peak, _) = first_over(start, steps, budget)?;
     if steps.get(i)?.phase != Phase::Staged {
         return None;
@@ -2126,6 +2121,10 @@ fn detach_for(
         .is_none()
         .then_some((trial, chosen))
 }
+
+/// [`detach_for`]'s plan: the steps once the directories are detached, and the directories (as
+/// [`ObjectPlan::detach`] lists them).
+type Detaching = (Vec<ObjectStep>, Vec<(String, String, u64)>);
 
 /// `steps` fit from `start`, as they are or once [`detach_for`] detaches directories.
 fn fits(s: &Start<'_>, start: u64, steps: &[ObjectStep], budget: u64) -> bool {
