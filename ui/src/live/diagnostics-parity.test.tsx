@@ -725,6 +725,102 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     }
   });
 
+  it("reads the loaded pages again before Load more reads the next page while a failed refresh stands (#1519)", async () => {
+    focusManager.setFocused(true);
+    const cursorsRequested: Array<string | null> = [];
+    let failing = false;
+    const allRows = [
+      diagRow("r6", "2026-12-19T12:06:00Z", "entry six"),
+      diagRow("r5", "2026-12-19T12:05:00Z", "entry five"),
+      diagRow("r45", "2026-12-19T12:04:30Z", "inserted entry"),
+      diagRow("r4", "2026-12-19T12:04:00Z", "entry four"),
+      diagRow("r3", "2026-12-19T12:03:00Z", "entry three"),
+      diagRow("r2", "2026-12-19T12:02:00Z", "entry two"),
+      diagRow("r1", "2026-12-19T12:01:00Z", "entry one"),
+    ];
+    let stored = allRows.filter((r) => r.id !== "r45");
+
+    try {
+      setupDiagApi([
+        { method: "GET", path: "/diagnostics/sources", body: [coreSource(), edgeSource("e-home", "Home gateway")] },
+        {
+          method: "GET",
+          path: "/diagnostics/edges/e-home",
+          refuses: true,
+          body: (c: Call) => {
+            const cur = c.query.get("cursor");
+            cursorsRequested.push(cur);
+            if (failing) return reply(500, { error: { code: "internal", message: "core unreachable" } });
+            // Two rows a page, starting after the row the cursor names.
+            const start = cur === null ? 0 : stored.findIndex((r) => r.id === cur) + 1;
+            const items = stored.slice(start, start + 2);
+            const next = start + 2 < stored.length ? (items.at(-1)?.id ?? null) : null;
+            return { items, next_cursor: next, gaps: [] };
+          },
+        },
+      ]);
+
+      const view = renderLive("/diagnostics/edges/e-home");
+      const listState = () =>
+        view.qc
+          .getQueryCache()
+          .findAll({ queryKey: ["diagnostics"] })
+          .find((q) => q.meta?.pagedList === true)?.state;
+      const rowTexts = () =>
+        Array.from(document.querySelectorAll(".log-lines tbody td:last-child")).map((el) => el.textContent);
+
+      // Two pages loaded.
+      expect(await screen.findByText("entry six")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      expect(await screen.findByText("entry three")).toBeInTheDocument();
+      expect(rowTexts()).toEqual(["entry six", "entry five", "entry four", "entry three"]);
+
+      // A row lands inside the loaded range, and the read of the newest rows on focus fails.
+      stored = allRows;
+      failing = true;
+      cursorsRequested.length = 0;
+      void view.qc.invalidateQueries({ queryKey: ["diagnostics"], refetchType: "none" });
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      expect(await screen.findByText("Could not load diagnostics")).toBeInTheDocument();
+      expect(cursorsRequested).toEqual([null]);
+      expect(rowTexts()).toEqual(["entry six", "entry five", "entry four", "entry three"]);
+
+      // While Core still fails, Load more reads the loaded pages again, not the next page on its own:
+      // the error and the loaded rows stay.
+      const errorsBefore = listState()?.errorUpdateCount ?? 0;
+      cursorsRequested.length = 0;
+      fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+      await waitFor(() => {
+        expect(listState()?.errorUpdateCount).toBe(errorsBefore + 1);
+        expect(listState()?.fetchStatus).toBe("idle");
+      });
+      expect(cursorsRequested).toEqual([null]);
+      expect(screen.getByText("Could not load diagnostics")).toBeInTheDocument();
+      expect(rowTexts()).toEqual(["entry six", "entry five", "entry four", "entry three"]);
+
+      // Once Core answers, Load more shows the inserted row; the next Load more reads the page after
+      // the reloaded ones.
+      failing = false;
+      cursorsRequested.length = 0;
+      fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+      expect(await screen.findByText("inserted entry")).toBeInTheDocument();
+      expect(cursorsRequested).toEqual([null, "r5"]);
+      expect(rowTexts()).toEqual(["entry six", "entry five", "inserted entry", "entry four"]);
+      expect(screen.queryByText("Could not load diagnostics")).not.toBeInTheDocument();
+      await waitFor(() => expect(listState()?.fetchStatus).toBe("idle"));
+      cursorsRequested.length = 0;
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      expect(await screen.findByText("entry two")).toBeInTheDocument();
+      expect(cursorsRequested).toEqual(["r4"]);
+      expect(rowTexts()).toEqual(["entry six", "entry five", "inserted entry", "entry four", "entry three", "entry two"]);
+    } finally {
+      focusManager.setFocused(undefined);
+    }
+  });
+
   it("cancels obsolete diagnostic exports, restores download feedback and sharing guidance, and recovers from busy export errors (#1179)", async () => {
     const signals: AbortSignal[] = [];
     let mode: "ok" | "hang" | "busy" = "ok";
