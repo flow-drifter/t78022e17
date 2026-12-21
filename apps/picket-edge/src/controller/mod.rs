@@ -396,6 +396,9 @@ pub struct Worker {
     nat_verified: BTreeMap<String, (std::net::SocketAddr, Option<String>, Instant)>,
     /// Active unexpected NAT redirect gaps awaiting full controller + helper + firewall verification.
     nat_gaps: BTreeMap<String, ActiveNatGap>,
+    /// When a NAT pass first failed to read the controller since each intent key was last
+    /// verified: where an exposure window starts if the rule turns out changed once it is read.
+    nat_unread_since: BTreeMap<String, String>,
     /// Creates without an id that no rule answers to yet ([`nat::Context::absent`]).
     nat_absent: BTreeMap<String, i64>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
@@ -462,6 +465,7 @@ impl Worker {
             dns_fw_last_gap_at: None,
             nat_verified: BTreeMap::new(),
             nat_gaps: BTreeMap::new(),
+            nat_unread_since: BTreeMap::new(),
             nat_absent: BTreeMap::new(),
             unsaved: BTreeMap::new(),
             unstarted: BTreeSet::new(),
@@ -663,6 +667,7 @@ impl Worker {
         self.dns_fw_verified_at = None;
         self.nat_verified.clear();
         self.nat_gaps.clear();
+        self.nat_unread_since.clear();
         self.edge.fw.set_unifi_dot_managed(false);
         Ok(())
     }
@@ -713,6 +718,7 @@ impl Worker {
             self.dns_fw_gateway_armed = false;
             self.nat_verified.clear();
             self.nat_gaps.clear();
+            self.nat_unread_since.clear();
             self.edge.fw.set_unifi_dot_managed(false);
             self.set_dns_fw_condition(None, false, None);
             self.dns_fw_due = None;
@@ -1252,11 +1258,17 @@ impl Worker {
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "correlates one NAT pass result with helper and firewall state"
+    )]
     fn record_unexpected_nat_gap(
         &mut self,
         intent: &NatIntent,
         res: &NatResult,
+        read_ok: bool,
         controller_ok: bool,
+        redirect_proven: bool,
         gateway_armed: bool,
         now_mono: Instant,
         now_ts: &str,
@@ -1265,24 +1277,26 @@ impl Worker {
             return;
         }
         let prev = self.nat_verified.get(&intent.key);
-        let same_planned_target = matches!((prev, intent.target), (Some((pt, _, _)), Some(t)) if *pt == t);
-        let unexpected_gap = same_planned_target
-            && (!controller_ok || res.drift || prev.is_some_and(|(_, pid, _)| *pid != res.rule_id));
-        if !unexpected_gap {
+        if !unexpected_nat_gap(prev, intent.target, read_ok, controller_ok, redirect_proven, res) {
             return;
         }
         // Force a fresh gateway DNS firewall pass after gap detection so a stale flag or
         // pre-NAT firewall repair can never certify uninterrupted protection.
         self.dns_fw_due = Some(now_mono);
         let prev_verified_mono = prev.map(|(_, _, t)| *t);
-        let fw_clean_since_last_verified = gateway_armed
+        // A change found once the controller is readable again may date from any time it wasn't,
+        // and nothing shows the firewall covered that time.
+        let unread_since = self.nat_unread_since.get(&intent.key);
+        let fw_clean_since_last_verified = unread_since.is_none()
+            && gateway_armed
             && prev_verified_mono.is_some_and(|t| self.dns_fw_last_gap_at.is_none_or(|gap_at| gap_at < t));
+        let unprotected_from = unread_since.map_or(now_ts, String::as_str);
         self.nat_gaps.insert(
             intent.key.clone(),
             ActiveNatGap {
                 detected_at: now_ts.to_owned(),
                 detected_mono: now_mono,
-                unprotected_from: (!fw_clean_since_last_verified).then(|| now_ts.to_owned()),
+                unprotected_from: (!fw_clean_since_last_verified).then(|| unprotected_from.to_owned()),
                 uninterrupted_protection: fw_clean_since_last_verified,
             },
         );
@@ -1370,10 +1384,22 @@ impl Worker {
             .collect();
         self.nat_verified.retain(|k, _| active_keys.contains(k.as_str()));
         self.nat_gaps.retain(|k, _| active_keys.contains(k.as_str()));
+        self.nat_unread_since
+            .retain(|k, _| active_keys.contains(k.as_str()));
 
         let now_mono = Instant::now();
         let now_ts = picket_api::time::format_micros(&jiff::Timestamp::now());
         let net_statuses = crate::network_dns::report(&self.edge);
+        let redirects = crate::network_dns::redirects(&self.edge);
+        let proves = |statuses: &[picket_api::unifi_nat::NetworkStatus], intent: &NatIntent| {
+            statuses
+                .iter()
+                .find(|n| n.network == intent.network)
+                .and_then(|n| n.families.iter().find(|f| f.family == intent.family))
+                .is_some_and(|f| {
+                    f.dns == DnsState::Redirect && intent.target.is_some() && f.target == intent.target
+                })
+        };
         let gateway_armed = self.dns_fw_gateway_armed;
         let mut next_persisted = persisted_repairs.clone();
         // Drop stale unverified gaps whose intent or controller generation is no longer active;
@@ -1388,17 +1414,30 @@ impl Worker {
             let Some(res) = out.results.get_mut(&intent.key) else {
                 continue;
             };
-            let helper_ok = net_statuses
-                .iter()
-                .find(|n| n.network == intent.network)
-                .and_then(|n| n.families.iter().find(|f| f.family == intent.family))
-                .is_some_and(|f| {
-                    f.dns == DnsState::Redirect && intent.target.is_some() && f.target == intent.target
-                });
+            // Verifying a repair takes the helper's whole status; only a redirect the helper
+            // no longer proves can start a gap while the controller can't be read.
+            let helper_ok = proves(&net_statuses, intent);
+            let redirect_proven = proves(&redirects, intent);
             let controller_ok = out.read_ok && res.state == NatState::Verified;
 
             self.restore_persisted_nat_gap(&intent.key, &cfg.generation, persisted_repairs, now_mono);
-            self.record_unexpected_nat_gap(intent, res, controller_ok, gateway_armed, now_mono, &now_ts);
+            self.record_unexpected_nat_gap(
+                intent,
+                res,
+                out.read_ok,
+                controller_ok,
+                redirect_proven,
+                gateway_armed,
+                now_mono,
+                &now_ts,
+            );
+            if controller_ok {
+                self.nat_unread_since.remove(&intent.key);
+            } else if !out.read_ok && self.nat_verified.contains_key(&intent.key) {
+                self.nat_unread_since
+                    .entry(intent.key.clone())
+                    .or_insert_with(|| now_ts.clone());
+            }
 
             if self.nat_gaps.contains_key(&intent.key) {
                 if self.evaluate_active_nat_gap(
@@ -2306,4 +2345,130 @@ impl dns_firewall::Gate for DnsFirewallGate {
 /// DNS listeners ([`webhook::serve_until`]).
 pub async fn run(edge: Arc<Edge>, t: Timing) -> anyhow::Result<()> {
     Worker::new(edge, t).run().await
+}
+
+/// Whether a NAT pass shows an unexpected gap in a redirect the controller last verified (`prev`)
+/// at the target the intent still names: the rule is missing, changed or replaced. While the
+/// controller can't be read, nothing shows the rule changed: only the helper's proof of the
+/// redirect in the gateway's kernel keeps it counted as in place, and without that proof (the
+/// redirect missing, the helper unreachable) it counts as lost.
+fn unexpected_nat_gap(
+    prev: Option<&(std::net::SocketAddr, Option<String>, Instant)>,
+    target: Option<std::net::SocketAddr>,
+    read_ok: bool,
+    controller_ok: bool,
+    redirect_proven: bool,
+    res: &NatResult,
+) -> bool {
+    let Some((prev_target, prev_id, _)) = prev else {
+        return false;
+    };
+    if target != Some(*prev_target) {
+        return false;
+    }
+    if !read_ok {
+        return !redirect_proven;
+    }
+    !controller_ok || res.drift || *prev_id != res.rule_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TARGET: &str = "192.0.2.1:5353";
+
+    fn verified(id: &str) -> (std::net::SocketAddr, Option<String>, Instant) {
+        (TARGET.parse().unwrap(), Some(id.into()), Instant::now())
+    }
+
+    fn read(state: NatState, id: Option<&str>) -> NatResult {
+        NatResult {
+            state,
+            rule_id: id.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    /// What a pass that couldn't read the controller reports for every intent.
+    fn unread() -> NatResult {
+        read(NatState::Failed, None)
+    }
+
+    fn gap(
+        prev: Option<&(std::net::SocketAddr, Option<String>, Instant)>,
+        read_ok: bool,
+        redirect_proven: bool,
+        res: &NatResult,
+    ) -> bool {
+        let controller_ok = read_ok && res.state == NatState::Verified;
+        unexpected_nat_gap(
+            prev,
+            Some(TARGET.parse().unwrap()),
+            read_ok,
+            controller_ok,
+            redirect_proven,
+            res,
+        )
+    }
+
+    #[test]
+    fn an_unreadable_controller_is_no_gap_while_the_helper_proves_the_redirect() {
+        let prev = verified("r1");
+        assert!(!gap(Some(&prev), false, true, &unread()));
+        // Read again with the same rule: nothing was missing, nothing is recreated.
+        assert!(!gap(
+            Some(&prev),
+            true,
+            true,
+            &read(NatState::Verified, Some("r1"))
+        ));
+    }
+
+    #[test]
+    fn an_unreadable_controller_without_helper_proof_is_a_gap() {
+        // The helper reports the redirect missing, or can't be reached: protection is unknown.
+        assert!(gap(Some(&verified("r1")), false, false, &unread()));
+    }
+
+    #[test]
+    fn nothing_verified_before_is_no_gap() {
+        // An edge whose first reads fail has nothing a gap could interrupt.
+        assert!(!gap(None, false, false, &unread()));
+        assert!(!gap(None, true, false, &read(NatState::Accepted, Some("r2"))));
+    }
+
+    #[test]
+    fn a_rule_read_back_missing_changed_or_replaced_is_a_gap() {
+        let prev = verified("r1");
+        // Recreated under another id.
+        assert!(gap(
+            Some(&prev),
+            true,
+            true,
+            &read(NatState::Verified, Some("r2"))
+        ));
+        // Gone, a create awaiting its read-back.
+        assert!(gap(Some(&prev), true, true, &read(NatState::Accepted, None)));
+        // Changed in UniFi and put back.
+        let mut drift = read(NatState::Verified, Some("r1"));
+        drift.drift = true;
+        assert!(gap(Some(&prev), true, true, &drift));
+    }
+
+    #[test]
+    fn a_planned_target_change_is_no_gap() {
+        let prev = verified("r1");
+        let res = read(NatState::Accepted, None);
+        let other = Some("192.0.2.1:5454".parse().unwrap());
+        assert!(!unexpected_nat_gap(Some(&prev), other, true, false, false, &res));
+        assert!(!unexpected_nat_gap(
+            Some(&prev),
+            None,
+            false,
+            false,
+            false,
+            &unread()
+        ));
+    }
 }

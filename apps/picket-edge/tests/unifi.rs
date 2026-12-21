@@ -2642,6 +2642,56 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// A controller that can't be read leaves a verified redirect unproven. Without the helper's
+    /// proof of the kernel redirect (none runs here), protection counts as lost: the gap is
+    /// reported at once and stays unverified after the same rule is read back, since only the
+    /// helper can show coverage again (#1551).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unreadable_controller_without_helper_proof_is_a_redirect_gap() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        reserve_and_own_nat(&core, &r, &env, &f, &intent).await;
+        let result = || r.edge.state.get().applied.controller_nat.get("k4").cloned();
+        assert!(wait_until(T, || result().is_some_and(|x| x.state == NatState::Verified)).await);
+        let rule_id = result().unwrap().rule_id;
+        assert!(rule_id.is_some());
+        assert!(result().unwrap().repaired.is_none());
+
+        f.with(|s| s.fail.insert("/nat".into(), 502));
+        r.edge.controller.hint();
+        let unverified_gap = || {
+            result().is_some_and(|x| {
+                x.repaired
+                    .as_ref()
+                    .is_some_and(|g| !g.fully_verified && g.unprotected_from.is_some())
+            })
+        };
+        assert!(wait_until(T, unverified_gap).await, "{:?}", result());
+
+        f.with(|s| s.fail.clear());
+        r.edge.controller.hint();
+        assert!(
+            wait_until(T, || result().is_some_and(|x| x.state == NatState::Verified)).await,
+            "{:?}",
+            result()
+        );
+        assert_eq!(result().unwrap().rule_id, rule_id);
+        assert!(unverified_gap(), "{:?}", result());
+        assert!(
+            r.edge
+                .state
+                .get()
+                .unifi_nat_repairs
+                .get("k4")
+                .is_some_and(|g| !g.fully_verified)
+        );
+        r.shutdown().await;
+    }
+
     #[tokio::test]
     async fn nat_transitions_wake_heartbeat_immediately() {
         let core = MockCore::start().await;
