@@ -697,7 +697,7 @@ fn exact(name: &str, domains_as: DomainsAs, strict: bool) -> Line {
 /// A `/regex/` DNS rule, read as an `adblock` line reads it; a regex Go's syntax refuses (it
 /// would match nothing), or one that isn't a DNS rule, isn't converted.
 fn regex_items(re: &str, strict: bool) -> Line {
-    let text = format!("/{re}/");
+    let text = regex_pattern(re);
     match classify::classify_adblock_with(&text, false, strict) {
         Line::Items(items)
             if items.iter().any(|i| {
@@ -709,6 +709,40 @@ fn regex_items(re: &str, strict: bool) -> Line {
         }
         _ => unconverted(),
     }
+}
+
+/// The `/re/` pattern for a regex from a format other than `adblock` (a `pcre`, a MISP `regex`).
+/// urlfilter's shortcut ([`crate::adguard::shortcut`]) is a guess from the regex's text that
+/// `adblock` rules keep for parity: `\bmalware\b` needs `bmalware` and `a\.example|b\.test`
+/// needs `example`, so they would match nothing, or only one branch. When the shortcut isn't a
+/// literal every match holds, the pattern starts with `(?:)`: it matches the empty string, and
+/// its `?` leaves the rule without a shortcut.
+pub(crate) fn regex_pattern(re: &str) -> String {
+    let text = format!("/{re}/");
+    match crate::adguard::shortcut(&text) {
+        Some(sc) if !literal_in_every_match(&text, sc.as_bytes()) => format!("/(?:){re}/"),
+        _ => text,
+    }
+}
+
+/// True when `sc` (lowercase) is part of a literal in the top-level sequence of the `/re/`
+/// pattern's regex, so every match holds it, or when Go refuses the regex (the rule matches
+/// nothing either way). DNS regexes ignore case, and names are lowercase.
+fn literal_in_every_match(pattern: &str, sc: &[u8]) -> bool {
+    let Ok(rust) = crate::adguard::pattern_rust_regex(pattern) else {
+        return true;
+    };
+    // The translation ignores case with a leading `(?i)`; without it literals stay literals.
+    let Some(Ok(hir)) = rust
+        .strip_prefix("(?i)")
+        .map(|body| regex_syntax::ParserBuilder::new().utf8(false).build().parse(body))
+    else {
+        return false;
+    };
+    top_level(&hir).iter().any(|p| match p {
+        Part::Lit(run) => run.to_ascii_lowercase().windows(sc.len()).any(|w| w == sc),
+        _ => false,
+    })
 }
 
 /// Name text as a regex literal.
@@ -1172,6 +1206,69 @@ mod tests {
             ),
             "/iuqerfsodp9ifjaposdfjhgosurijfaewrwergwea/"
         );
+    }
+
+    #[test]
+    fn pcre_shortcuts_are_literals_every_match_holds() {
+        // urlfilter's shortcut, which `adblock` rules keep, would need `bmalware`, `example` or
+        // `x2eevil` here and miss each hit: these start `(?:)`, which leaves them none. `top` is
+        // in every match of the last, so it stays.
+        use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
+        let ctx = crate::QueryCtx {
+            qtype: crate::rrtype::types::A,
+            client_ip: None,
+            client_names: &[],
+            client_tags: &[],
+        };
+        for (pcre, key, shortcut, hit, miss) in [
+            (
+                r"/\bmalware\b/",
+                r"/(?:)\bmalware\b/",
+                None,
+                "malware.example",
+                "antimalware.example",
+            ),
+            (
+                r"/evil\.example$|bad\.test$/",
+                r"/(?:)evil\.example$|bad\.test$/",
+                None,
+                "bad.test",
+                "bad.test.example",
+            ),
+            (
+                r"/\x2eevil\.example$/",
+                r"/(?:)\x2eevil\.example$/",
+                None,
+                "a.evil.example",
+                "aevil.example",
+            ),
+            (
+                r"/^[a-z]{8}\.top$/",
+                r"/^[a-z]{8}\.top$/",
+                Some("top"),
+                "abcdefgh.top",
+                "abcdefg.top",
+            ),
+        ] {
+            let text = rule(DNS, &format!("dns.query; pcre:\"{pcre}\";"));
+            let Line::Items(items) = suricata_line(&text, false) else {
+                panic!("{pcre}: skipped");
+            };
+            let rules: Vec<crate::Rule> = items
+                .into_iter()
+                .filter_map(|i| if let Item::Rule(r) = i { Some(r) } else { None })
+                .collect();
+            assert_eq!(
+                rules.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+                [key],
+                "{pcre}"
+            );
+            let spec = rules[0].pattern_spec().unwrap();
+            assert_eq!(spec.shortcut.as_deref(), shortcut, "{pcre}");
+            let m = BundleMatcher::new(BundlePurpose::Block, rules);
+            assert_eq!(m.match_dotted(hit, &ctx).outcome, Outcome::Block, "{pcre} {hit}");
+            assert_eq!(m.match_dotted(miss, &ctx).outcome, Outcome::None, "{pcre} {miss}");
+        }
     }
 
     #[test]

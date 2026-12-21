@@ -7,7 +7,8 @@
 //! malformed document emits nothing and is one parse error ([`parse_misp`]).
 //!
 //! Types: `hostname` → name and subdomains (`||value^`); `string` → exact name; `substring` →
-//! `*value*`; `regex` → `/value/`; `cidr` → IP range. A value that doesn't fit its type is a
+//! `*value*`; `regex` → `/value/` (`/(?:)value/` when urlfilter's shortcut isn't sure,
+//! `suricata::regex_pattern`); `cidr` → IP range. A value that doesn't fit its type is a
 //! parse error; a missing or unknown type makes the document unreadable (every value an error,
 //! error ratio 1).
 
@@ -260,7 +261,7 @@ pub fn map_item_with(list_type: &str, v: &str, strict: bool) -> Item {
         "regex" => Item::Rule(Rule {
             rule_type: RuleType::Dns,
             kind: Kind::Regex,
-            key: format!("/{v}/"),
+            key: crate::suricata::regex_pattern(v),
             flags: Flags::B_EXACT,
             spec: RuleSpec::default(),
         }),
@@ -668,6 +669,39 @@ mod tests {
         let (e, s, _) = run(r#"{"type":"weird","list":["a"]}"#);
         assert!(e.is_empty());
         assert_eq!(s.errors, 1);
+    }
+
+    #[test]
+    fn regex_shortcuts_are_literals_every_match_holds() {
+        // urlfilter's shortcut, which `adblock` rules keep, would need `bmalware` and `dtrack`
+        // and miss every hit: these start `(?:)`, which leaves them none. `ads` is in every match
+        // of the last, so it stays.
+        use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
+        let (e, _, _) = run(r#"{"type":"regex","list":["\\bmalware\\b","ads\\dtrack","^ads\\d+\\."]}"#);
+        assert_eq!(
+            e.iter().map(|e| e.rule.key.as_str()).collect::<Vec<_>>(),
+            [r"/(?:)\bmalware\b/", r"/(?:)ads\dtrack/", r"/^ads\d+\./"]
+        );
+        assert_eq!(
+            e.iter()
+                .map(|e| e.rule.pattern_spec().unwrap().shortcut)
+                .collect::<Vec<_>>(),
+            [None, None, Some("ads".to_string())]
+        );
+        let m = BundleMatcher::new(BundlePurpose::Block, e.into_iter().map(|e| e.rule).collect());
+        let ctx = crate::QueryCtx {
+            qtype: crate::rrtype::types::A,
+            client_ip: None,
+            client_names: &[],
+            client_tags: &[],
+        };
+        let out = |name: &str| m.match_dotted(name, &ctx).outcome;
+        for hit in ["malware.example", "ads1track.example", "ads12.example"] {
+            assert_eq!(out(hit), Outcome::Block, "{hit}");
+        }
+        for miss in ["antimalware.example", "adsxtrack.example", "ads.example"] {
+            assert_eq!(out(miss), Outcome::None, "{miss}");
+        }
     }
 
     #[test]

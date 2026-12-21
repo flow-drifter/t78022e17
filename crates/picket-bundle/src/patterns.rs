@@ -988,6 +988,57 @@ mod tests {
     }
 
     #[test]
+    fn suricata_and_misp_regexes_match_what_their_regex_matches() {
+        // urlfilter's shortcut, which `adblock` rules keep, would need `bmalware`, `example`,
+        // `x2eevil` or `dtrack` here and miss every hit: these go without one. `top` is in every
+        // match of its regex, so it stays.
+        use picket_rules::formats::{DomainsAs, Format, parse_line};
+        let rule = |item: Option<Item>| match item {
+            Some(Item::Rule(r)) => r,
+            o => panic!("{o:?}"),
+        };
+        let mut specs: Vec<PatternSpec> = [
+            r"/\bmalware\b/",
+            r"/evil\.example$|bad\.test$/",
+            r"/\x2eevil\.example$/",
+            r"/^[a-z]{8}\.top$/",
+        ]
+        .iter()
+        .map(|pcre| {
+            let text = format!("alert dns $HOME_NET any -> any any (dns.query; pcre:\"{pcre}\"; sid:1;)");
+            match parse_line(Format::Suricata, DomainsAs::Exact, &text, false) {
+                Line::Items(v) => rule(v.into_iter().next()).pattern_spec().unwrap(),
+                o => panic!("{o:?}"),
+            }
+        })
+        .collect();
+        for v in [r"\bmalware\b", r"ads\dtrack"] {
+            let item = picket_rules::misp::map_item_with("regex", v, false);
+            specs.push(rule(Some(item)).pattern_spec().unwrap());
+        }
+        assert_eq!(
+            specs.iter().map(|s| s.shortcut.as_deref()).collect::<Vec<_>>(),
+            [None, None, None, Some("top"), None, None]
+        );
+        let inputs: Vec<PatternInput> = specs
+            .into_iter()
+            .map(|spec| PatternInput {
+                spec,
+                rich_set: None,
+                admit: PatternAdmit::Free,
+            })
+            .collect();
+        let built = build(&inputs, DEFAULT_BUDGET).unwrap();
+        let seg = PatternSegment::from_bytes(&built.bytes, DEFAULT_BUDGET).unwrap();
+        assert_eq!(matches(&seg, "malware.example"), vec![0, 4]);
+        assert_eq!(matches(&seg, "bad.test"), vec![1]);
+        assert_eq!(matches(&seg, "a.evil.example"), vec![1, 2]);
+        assert_eq!(matches(&seg, "abcdefgh.top"), vec![3]);
+        assert_eq!(matches(&seg, "ads1track.example"), vec![5]);
+        assert!(matches(&seg, "antimalware.example").is_empty());
+    }
+
+    #[test]
     fn shortcut_is_enforced() {
         // A pattern matches only when its shortcut occurs, whatever its regex says.
         let mut s = spec("||ads*^$dnstype=A");

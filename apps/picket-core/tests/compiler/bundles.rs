@@ -2047,6 +2047,38 @@ async fn explain_matches_an_address_by_its_text_too() {
     }
 }
 
+/// MISP `regex` entries match what their regex matches (#1478): urlfilter's shortcut, which
+/// `adblock` rules keep, would need `bmalware` and `dtrack` here, in the reference matcher, the
+/// published bundle and explain alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn misp_regexes_match_without_a_guessed_shortcut() {
+    let c = core().await;
+    manual_feed(&c, "mf", json!({"format": "misp-warninglist"})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "mb",
+        json!({"id": "mb", "name": "mb", "feeds": [{"feed": "mf"}]}),
+    )
+    .await;
+    let list = json!({"name": "t", "type": "regex", "list": [r"\bmalware\b", r"ads\dtrack"]});
+    save(&c, "mf", &list.to_string()).await;
+    let head = build(&c, "mb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    let reference = reference(&c, "mb").await;
+    for (name, want) in [
+        ("malware.example", "block"),
+        ("ads1track.example", "block"),
+        ("antimalware.example", "none"),
+    ] {
+        let q = Q::name(name);
+        assert_eq!(decide_ref(&reference, &q), want, "{name}: the reference");
+        assert_eq!(decide(&b, &pages, &q), want, "{name}: the edge");
+        let (_, e) = get(&c, &format!("/bundles/mb/explain?name={name}")).await;
+        assert_eq!(e["outcome"], want, "{name}: {e}");
+    }
+}
+
 /// Short-pattern rewrites (#143, item 75): rewrites under patterns whose shortcut urlfilter
 /// doesn't index, one of them a second rule with the same pattern (filed once), decide on the
 /// published bundle as the reference matcher does, and the head's answer fields equal the
