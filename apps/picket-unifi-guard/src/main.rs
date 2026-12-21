@@ -44,8 +44,8 @@ use crate::state::{
     state_path_for,
 };
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, backstop_wan_count, cleanup_untracked_unifi_resources, provision_unifi,
-    read_api_key, unprovision_unifi,
+    HttpUnifiClient, ProvisionOptions, backstop_wan_count, cleanup_untracked_unifi_resources,
+    provision_unifi, read_api_key, unprovision_unifi,
 };
 use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 
