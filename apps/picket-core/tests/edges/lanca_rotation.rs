@@ -1889,3 +1889,135 @@ async fn file_tls_rotation_preserves_external_cert_and_supports_single_label_and
     assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert.pem());
     assert!(c.state.web_cert.get().is_none());
 }
+
+/// `lanca.zones: null` asks for the default zones (`home.arpa`), nested or dotted, as `null`
+/// resets any other key, and takes the rotation path: on the default zones it is no change and
+/// keeps the root; on other zones it needs `lanca.rotate_from` naming the current root and names
+/// the default zones cover, and a refusal changes nothing; a confirmed reset rotates to a new
+/// root with the default zones, both kept across a restart. Leaving `lanca.zones` out keeps the
+/// zones (#1494).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_null_zones_reset_takes_the_rotation_path() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off", "names": ["core.home.arpa"]}}))).await;
+    c.state.clock.pin(true);
+    let fp = c.state.lanca.load().fingerprint();
+    for patch in [json!({"lanca": {"zones": null}}), json!({"lanca.zones": null})] {
+        let (status, body) = put_settings(&c, patch.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{patch}: {body}");
+        assert_eq!(body["lanca"]["fingerprint"], json!(fp), "{patch}");
+        assert_eq!(
+            body["settings"]["lanca"]["zones"],
+            json!(["home.arpa"]),
+            "{patch}"
+        );
+    }
+    assert_eq!(db_i64(&c.state, "SELECT count(*) FROM lanca_roots").await, 1);
+
+    let wide = json!(["home.arpa", "lan.example"]);
+    for reset in [json!({"lanca": {"zones": null}}), json!({"lanca.zones": null})] {
+        let (status, body) = rotate(&c, json!({"lanca": {"zones": wide}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let wide_fp = c.state.lanca.load().fingerprint();
+        assert_ne!(wide_fp, fp);
+        // Left out, the zones stay.
+        let (status, body) = put_settings(&c, json!({"dnssec": {"max_per_minute": 90}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["settings"]["lanca"]["zones"], wide);
+        assert_eq!(body["lanca"]["fingerprint"], json!(wide_fp));
+
+        let stale = picket_api::ids::cert_fingerprint(b"an older root");
+        let mut refused = vec![
+            (
+                reset.clone(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "lanca.rotate_from",
+            ),
+            (
+                with_rotate_from(&reset, json!(null)),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "lanca.rotate_from",
+            ),
+            (
+                with_rotate_from(&reset, json!(stale)),
+                StatusCode::CONFLICT,
+                "another change replaced it",
+            ),
+        ];
+        // Confirmed, but a name in use is outside the default zones.
+        let mut orphan = with_rotate_from(&reset, json!(wide_fp));
+        orphan["web"] = json!({"names": ["core.lan.example"]});
+        refused.push((orphan, StatusCode::UNPROCESSABLE_ENTITY, "core.lan.example"));
+        // Confirmed, but from settings that changed since they were read.
+        let old_version = s_version(&c).await;
+        let (status, body) = put_settings(&c, json!({"dnssec": {"max_per_minute": 80}})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let journal = db_i64(&c.state, "SELECT count(*) FROM config_changes").await;
+        let r = ui(&c, Method::PUT, &format!("/settings?base_version={old_version}"))
+            .json(&with_rotate_from(&reset, json!(wide_fp)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{reset}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "settings_changed", "{reset}: {body}");
+        for (mut patch, want, needle) in refused {
+            // The rest of the patch is not written either.
+            patch["dnssec"] = json!({"max_per_minute": 70});
+            let (status, body) = put_settings(&c, patch.clone()).await;
+            assert_eq!(status, want, "{patch}: {body}");
+            assert!(body.to_string().contains(needle), "{patch}: {body}");
+            if want == StatusCode::CONFLICT {
+                assert_eq!(body["error"]["code"], "lanca_root_changed", "{patch}: {body}");
+            }
+            assert_eq!(c.state.lanca.load().fingerprint(), wide_fp, "{patch}");
+            assert_eq!(file_fingerprint(c.dir.path()), wide_fp, "{patch}");
+            assert!(staging_dirs(c.dir.path()).is_empty(), "{patch}");
+            let (_, s) = get(&c, "/settings").await;
+            assert_eq!(s["settings"]["lanca"]["zones"], wide, "{patch}");
+            assert_eq!(
+                s["settings"]["web"]["names"],
+                json!(["core.home.arpa"]),
+                "{patch}"
+            );
+            assert_eq!(s["settings"]["dnssec"]["max_per_minute"], json!(80), "{patch}");
+            assert_eq!(
+                db_i64(&c.state, "SELECT count(*) FROM config_changes").await,
+                journal,
+                "{patch}"
+            );
+        }
+
+        // Confirmed, with names the default zones cover: a new root with the default zones.
+        let (status, body) = rotate(&c, reset.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{reset}: {body}");
+        assert_eq!(
+            body["settings"]["lanca"]["zones"],
+            json!(["home.arpa"]),
+            "{reset}"
+        );
+        assert_eq!(body["lanca"]["zones"], json!(["home.arpa"]), "{reset}");
+        assert_ne!(body["lanca"]["fingerprint"], json!(wide_fp), "{reset}");
+        assert_eq!(c.state.lanca.load().zones(), ["home.arpa"]);
+    }
+    let reset_fp = c.state.lanca.load().fingerprint();
+    assert_eq!(file_fingerprint(c.dir.path()), reset_fp);
+
+    let (dir, state, stop) = restart(c).await;
+    assert_eq!(state.lanca.load().fingerprint(), reset_fp);
+    assert_eq!(file_fingerprint(dir.path()), reset_fp);
+    assert_eq!(state.lanca.load().zones(), ["home.arpa"]);
+    assert_eq!(state.settings().lanca.zones, ["home.arpa"]);
+    stop.cancel();
+}
+
+/// `patch` (a nested or dotted `lanca.zones`) with `lanca.rotate_from` set to `from`, in its form.
+fn with_rotate_from(patch: &Value, from: Value) -> Value {
+    let mut patch = patch.clone();
+    match patch.get_mut("lanca").and_then(Value::as_object_mut) {
+        Some(l) => {
+            l.insert("rotate_from".into(), from);
+        }
+        None => patch["lanca.rotate_from"] = from,
+    }
+    patch
+}
