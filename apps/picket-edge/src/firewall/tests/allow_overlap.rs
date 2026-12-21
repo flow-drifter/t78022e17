@@ -117,7 +117,8 @@ async fn an_allow_granted_behind_an_answers_ensure_is_corrected_before_the_answe
         let ops = h.take();
         assert_eq!(ops.len(), 2, "the answer's ensure, then the allow's");
         assert!(ops[0].record.is_some() && ops[1].record.is_none());
-        let allow = c.now_s() + secs;
+        let start = c.now_s();
+        let allow = start + secs;
         h.apply(&c, ops);
         assert!(
             h.kernel[&k].abs_diff(allow) <= 1,
@@ -133,6 +134,7 @@ async fn an_allow_granted_behind_an_answers_ensure_is_corrected_before_the_answe
         let out = answer.await;
         assert!(!out.servfail() && !out.late, "{secs}: {out:?}");
         h.agrees(&c, &k);
+        assert!(h.kernel[&k] >= start + secs.max(600), "{secs}: the longer of the two");
         assert!(c.inflight().is_empty());
         assert_eq!(c.shadow().pending_total(), 0);
     }
@@ -148,6 +150,7 @@ async fn an_answer_behind_an_allow_grant_needs_no_correction() {
         let ip = k.src.unwrap();
         let (a_text, addrs) = (text(&a), [ip]);
         let (c, mut h, _d) = setup(ip, a);
+        let start = c.now_s();
         let mut grant = Box::pin(c.grant_allow(&a_text, &addrs, k.dst, secs));
         assert!((&mut grant).now_or_never().is_none());
         let mut answer = Box::pin(ensure_mac(&c, ip, a, k.dst, 600));
@@ -157,6 +160,7 @@ async fn an_answer_behind_an_allow_grant_needs_no_correction() {
         let out = answer.await;
         assert!(!out.servfail() && !out.late, "{secs}: {out:?}");
         h.agrees(&c, &k);
+        assert!(h.kernel[&k] >= start + secs.max(600), "{secs}: the longer of the two");
     }
 }
 

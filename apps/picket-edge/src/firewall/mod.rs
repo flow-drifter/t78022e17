@@ -4138,7 +4138,7 @@ impl FwClient {
                 });
                 let allow = restore.map_or(0, |e| e.allow_exp);
                 let exp = cur.dns_exp.max(allow);
-                if exp < cur.exp() {
+                if exp < cur.exp() || exp <= now {
                     self.undercut(k);
                 }
                 if exp <= now {
@@ -4289,7 +4289,7 @@ impl FwClient {
             if new == old {
                 continue;
             }
-            if send && new < old {
+            if send && (new < old || new <= now) {
                 self.undercut(k);
             }
             if new <= now {

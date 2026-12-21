@@ -22,7 +22,8 @@
 //! the ops out at once bound how far they run): its entry is marked [`REFUSED`], which no op
 //! carries and so no ack clears, again until a later `ensure` for the key is acked.
 //! Answers that must be confirmed before they leave (#133) trust an expiry only while the tag is
-//! clear ([`Entry::held`]); nothing else reads it.
+//! clear ([`Entry::held`]), and an answer's ack that finds another op's tag follows up with a
+//! correction (that op reaches the kernel last).
 //!
 //! One mutex guards it: every operation is a handful of hash lookups, never held across an
 //! await, and a poisoned lock is recovered (the map stays usable).
