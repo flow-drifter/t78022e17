@@ -1353,13 +1353,21 @@ mod tests {
             let c = cross_feed_cancellations(&r, &[1, 2]);
             assert!(c.sampled(1, 0), "{block}: {:?}", c.cancellers);
         }
+        // Nor the other way round: a block pattern and an exception at its text reversed.
+        let r = rules(&["1.2.0.192", "@@|192.0.2.1^"]);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].kind, Kind::Pattern);
+        assert_eq!(outcome(&r, "1.2.0.192"), Outcome::Block);
+        let c = cross_feed_cancellations(&r, &[1, 2]);
+        assert!(c.cancellers.is_empty(), "{:?}", c.cancellers);
         // Identical patterns still meet as the same pattern.
         let r = rules(&["/ads/", "@@/ads/"]);
         assert_eq!(r.len(), 2);
         assert_eq!(outcome(&r[..1], "ads.example"), Outcome::Block);
         assert_eq!(outcome(&r, "ads.example"), Outcome::Exception);
         let c = cross_feed_cancellations(&r, &[1, 2]);
-        assert!(c.sampled(1, 0), "{:?}", c.cancellers);
+        let e = c.get(1).map(|x| (x.count, x.sample.clone()));
+        assert_eq!(e, Some((1, vec![0])), "{:?}", c.cancellers);
         // Rewrites likewise: a pattern rewrite and an exception at the reversed key are disjoint.
         let r = rules(&["1.2.0.192$dnsrewrite=10.0.0.1", "@@|192.0.2.1^$dnsrewrite"]);
         assert_eq!(r.len(), 2);
