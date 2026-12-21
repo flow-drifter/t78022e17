@@ -1628,9 +1628,10 @@ impl BundleManager {
         0
     }
 
-    /// [`Self::wait_all_freed`] for verdict directories: one still held past the deadline is
-    /// already counted as retired until its readers release it ([`Self::retired_directory_bytes`]),
-    /// so it isn't counted again as a lingering part.
+    /// [`Self::wait_all_freed`] for parts already counted while held: verdict directories (as
+    /// retired until their readers release them, [`Self::retired_directory_bytes`]) and union
+    /// bundles' retained versions (as lingering, [`Self::track_dropped_layers`]). One still held
+    /// past the deadline isn't counted again as a lingering part.
     async fn wait_directories_freed<T: Send + Sync + 'static>(&self, parts: &[(Weak<T>, usize)], what: &str) {
         let start = tokio::time::Instant::now();
         let mut pause = Duration::from_millis(5);
@@ -3268,17 +3269,41 @@ impl BundleManager {
             ab.bundles.insert(k, b);
         }
         // What the object no longer names leaves with the config swap: the publication that
-        // makes the target live serves its bundles alone.
-        ab.bundles.retain(|k, _| cfg.bundles.contains_key(&**k));
+        // makes the target live serves its bundles alone. A query may still hold one, reading
+        // its cold page files: it is waited on as a replaced version is, before the garbage
+        // goes, and counts as lingering past the deadline. A cold phase's base left for it (by
+        // a phase that stopped part-way) goes too.
+        ab.bundles.retain(|k, old| {
+            let named = cfg.bundles.contains_key(&**k);
+            if !named {
+                replaced.push(Held::of(Arc::downgrade(old)));
+            }
+            named
+        });
+        self.cold_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| cfg.bundles.contains_key(k));
         // The config swap drops every activation layer (§3.2) and every union's retained version
         // (§3.5). Either stays resident while queries still hold the bundle it was part of, so it
         // counts as a lingering part until freed (§5.2), as a replaced part past its deadline does.
+        // A retained version whose cold part reads page files the new one doesn't is waited on
+        // too, before the garbage unregisters them; it already counts as lingering.
         let mut dropped_layers: Vec<Dropped> = Vec::new();
+        let mut retained_cold: Vec<(Weak<Bundle>, usize)> = Vec::new();
         let mut unlayered: Vec<(Arc<str>, picket_api::logs::BundleVersion)> = ab
             .bundles
             .iter_mut()
             .filter(|(_, b)| !b.layer().is_empty() || b.previous().is_some())
             .map(|(k, b)| {
+                if let Some(p) = b.previous() {
+                    let (mut reads, mut kept) = (HashSet::new(), HashSet::new());
+                    cold_files(p, &mut reads);
+                    cold_files(b, &mut kept);
+                    if !reads.is_subset(&kept) {
+                        retained_cold.push((Arc::downgrade(p), b.previous_bytes()));
+                    }
+                }
                 dropped_layers.push((
                     b.layer().iter().map(OverridesPart::weak).collect(),
                     b.previous().map(Arc::downgrade),
@@ -3448,7 +3473,13 @@ impl BundleManager {
             },
             async {
                 if !replaced.is_empty() {
-                    self.wait_all_freed(edge, replaced, "the versions the staged group replaced")
+                    self.wait_all_freed(edge, replaced, "the versions the config swap replaced or removed")
+                        .await;
+                }
+            },
+            async {
+                if !retained_cold.is_empty() {
+                    self.wait_directories_freed(&retained_cold, "the retained versions of union bundles")
                         .await;
                 }
             }

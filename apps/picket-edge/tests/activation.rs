@@ -7247,6 +7247,236 @@ async fn a_part_held_past_its_deadline_is_counted_and_the_next_step_planned_with
     r.shutdown().await;
 }
 
+/// Block bundle `a`, and `b` too when given (a cold block bundle the next config drops).
+fn kept_and_dropped(up: &FakeUpstream, a: &str, b: Option<&str>) -> Value {
+    let mut bundles = json!({"a": a});
+    let mut block = vec!["a"];
+    if let Some(b) = b {
+        bundles["b"] = json!(b);
+        block.push("b");
+    }
+    let mut c = config(up, bundles);
+    c["profiles"]["default"]["block"] = json!(block);
+    c
+}
+
+/// A hot block bundle `a` and a block bundle `b` holding `cold1.example` in its cold part.
+fn hot_and_cold() -> (
+    picket_bundle::compile::BuiltBundle,
+    picket_bundle::compile::BuiltBundle,
+) {
+    let a = build_bundle("a", &["||kept.example^"], None);
+    let b = build_bundle(
+        "b",
+        &["||hot.example^", "||cold1.example^"],
+        Some(&cold_if(&["cold1"])),
+    );
+    assert!(!b.cold_keys.is_empty(), "a cold part");
+    (a, b)
+}
+
+/// The cold stage of `b` for `cold1.example`, through the page reader of the snapshot `held`.
+fn cold_read(
+    held: &picket_edge::edge::ActiveState,
+    b: &picket_bundle::matcher::Bundle,
+) -> picket_bundle::matcher::ColdResult {
+    let pages = held.bundles.pages.as_deref().expect("a page reader");
+    b.lookup_cold_labels(&[b"cold1".as_slice(), b"example".as_slice()], pages)
+}
+
+/// A query holding a cold block bundle the next config drops keeps reading its page files: the
+/// config swap waits for it, as it waits for a version it replaces, before the garbage goes.
+/// (The dropped bundle's files were unregistered and deleted at once, so the query's cold reads
+/// failed as "page file not held".)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_cold_bundle_stays_readable_while_a_query_holds_it() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (a, b) = hot_and_cold();
+    let (ia, ib) = (
+        publish(&core, &a.head, &a.blobs),
+        publish(&core, &b.head, &b.blobs),
+    );
+    let mut t = tuning(&d, true);
+    // Longer than the test: only the reader letting go ends the wait.
+    t.bundles.wait_freed = Duration::from_secs(600);
+    let cfg1 = core.set_config(&kept_and_dropped(&up, &ia, Some(&ib)));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &ib).await;
+    let files: Vec<PathBuf> = page_files(&b.head, &b.blobs)
+        .iter()
+        .map(|f| d.data.join(format!("bundles/b/cold/{f}")))
+        .collect();
+    assert!(
+        !files.is_empty() && files.iter().all(|f| f.exists()),
+        "page files on disk"
+    );
+
+    // A query's snapshot, holding `b`.
+    let held = r.edge.active();
+    let hb = held.bundles.get("b").cloned().unwrap();
+    assert!(matches!(hb.cold(), picket_bundle::matcher::Cold::Loaded(_)));
+    assert!(cold_read(&held, &hb).matched.is_some(), "read before the swap");
+    let cfg2 = core.set_config(&kept_and_dropped(&up, &ia, None));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    assert!(r.edge.active().bundles.get("b").is_none(), "b left");
+    let lost = || {
+        let x = cold_read(&held, &hb);
+        x.failed || x.matched.is_none() || files.iter().any(|f| !f.exists())
+    };
+    assert!(
+        !wait_until(Duration::from_millis(500), lost).await,
+        "the held bundle's cold reads go on: {:?}",
+        cold_read(&held, &hb)
+    );
+    assert!(cold_read(&held, &hb).matched.is_some());
+
+    // Let go: the swap's wait ends and its garbage goes.
+    drop(hb);
+    drop(held);
+    assert!(
+        wait_until(T, || files.iter().all(|f| !f.exists())).await,
+        "collected once freed"
+    );
+    assert_eq!(r.edge.bundles.accounted(&r.edge).1, 0);
+    assert!(blocked(&r, "kept.example").await);
+    assert!(!blocked(&r, "cold1.example").await);
+    r.shutdown().await;
+}
+
+/// A query holding a dropped bundle past `wait_freed` keeps it counted as lingering, beside what
+/// serves (each allocation once), until it lets go; its files are collected then. (A dropped
+/// bundle never counted.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_bundle_held_past_its_deadline_counts_until_freed() {
+    use picket_bundle::matcher::Bundle;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (a, b) = hot_and_cold();
+    let (ia, ib) = (
+        publish(&core, &a.head, &a.blobs),
+        publish(&core, &b.head, &b.blobs),
+    );
+    let mut t = tuning(&d, true);
+    t.bundles.wait_freed = Duration::from_millis(300);
+    let cfg1 = core.set_config(&kept_and_dropped(&up, &ia, Some(&ib)));
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &ib).await;
+    let lingering = |r: &Running| r.edge.bundles.accounted(&r.edge).1;
+    assert_eq!(lingering(&r), 0);
+
+    let held = r.edge.active().bundles.get("b").cloned().unwrap();
+    let cfg2 = core.set_config(&kept_and_dropped(&up, &ia, None));
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    assert!(
+        wait_until(T, || lingering(&r) > 0).await,
+        "the dropped bundle is held past the deadline"
+    );
+    let live = r.edge.active().bundles.get("a").cloned().unwrap();
+    assert!(r.edge.active().bundles.get("b").is_none());
+    assert_eq!(
+        r.edge.bundles.accounted(&r.edge).0,
+        Bundle::memory_of([&*live, &*held]),
+        "counted once beside what serves"
+    );
+    drop(held);
+    assert!(wait_until(T, || lingering(&r) == 0).await, "freed once let go");
+    assert_eq!(r.edge.bundles.accounted(&r.edge).0, live.memory_usage());
+    r.shutdown().await;
+}
+
+/// A cold phase that stopped part-way leaves its base (the union's older half) for its bundle's
+/// retry. A config that drops the bundle drops that base too: nothing keeps it once the bundle
+/// is gone. (The base stayed until restart, pinning its cold part and head.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_bundle_leaves_no_cold_phase_base() {
+    use picket_bundle::matcher::Cold;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let a = build_bundle("a", &["||kept.example^"], None);
+    let p = cold_if(&["cold"]);
+    let b1 = build_sharded("b", &str_refs(&cold_lines(0..48)), Some(&p), 8);
+    let (h2, s2, _, _) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &str_refs(&cold_lines(0..64)),
+        Some(&p),
+        1,
+    );
+    let changed: Vec<u32> = h2
+        .cold_shards
+        .iter()
+        .filter(|r| r.seq == 1)
+        .map(|r| r.shard)
+        .collect();
+    assert!(changed.len() >= 2, "{changed:?}");
+    // The last shard the phase changes stays withheld: the phase stops part-way.
+    let last = *changed.last().unwrap();
+    let withheld = format!(
+        "blobs/{}",
+        h2.cold_shard(last).unwrap().deltas.last().unwrap().blake3
+    );
+    let ia = publish(&core, &a.head, &a.blobs);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&kept_and_dropped(&up, &ia, Some(&id1)));
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves (a leftover) to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+
+    let id2 = publish(&core, &h2, &s2);
+    core.with(|s| s.unavailable.insert(withheld.clone()));
+    let cfg2 = core.set_config(&kept_and_dropped(&up, &ia, Some(&id2)));
+    core.changed(&cfg2);
+    let short2 = picket_api::ids::short_id(&id2).to_owned();
+    let part = format!("cold_shards/{last}");
+    assert!(
+        wait_until(T, || events(&core, "activation_failed").iter().any(
+            |e| e["bundle"] == "b" && e["head"] == short2.as_str() && e["part"] == part.as_str()
+        ))
+        .await,
+        "the cold phase stops part-way: {:#?}",
+        events(&core, "activation_failed")
+    );
+    assert_eq!(
+        cold_depth(&r, "b"),
+        1,
+        "the phase keeps the version it started from"
+    );
+    let base = {
+        let b = r.edge.active().bundles.get("b").cloned().unwrap();
+        let Cold::Loaded(c) = b.cold() else {
+            panic!("the cold part is loaded")
+        };
+        Arc::downgrade(c.previous().expect("the phase's base"))
+    };
+
+    let cfg3 = core.set_config(&kept_and_dropped(&up, &ia, None));
+    core.changed(&cfg3);
+    wait_live(&r, &cfg3).await;
+    assert!(r.edge.active().bundles.get("b").is_none(), "b left");
+    assert!(
+        wait_until(T, || base.strong_count() == 0).await,
+        "nothing keeps the dropped bundle's cold phase base"
+    );
+    assert!(blocked(&r, "kept.example").await);
+    r.shutdown().await;
+}
+
 /// Boundary events (`activation_started`, `activation_completed`, `activation_failed` with window
 /// fields), per-query snapshot ids (`attempt_id`, `publication_id`), fast-path config swaps,
 /// failed-before-publish vs failed-after-publish retries, and `start_from_disk` emitting no
