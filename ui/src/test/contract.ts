@@ -381,10 +381,19 @@ function askedZones(b: Record<string, unknown> | null): unknown {
  * under the new zones. What the listeners serve never holds a rotation up (#160: no previous
  * root is kept, so core's `409 conflict` for one in use is gone). A 409's code comes after its
  * status (`409 lanca_root_changed: …`): a mock answering another code fails (`refusalViolations`).
+ * Before all of these, `lanca.zones` or `lanca.rotate_from` sent both nested and dotted is `422`,
+ * whatever the zones (#1569).
  */
 function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: number, why: string) => void) {
   const b = body as Record<string, unknown> | null;
   const lanca = b?.lanca as { zones?: unknown; rotate_from?: unknown } | undefined;
+  const raw = b?.lanca;
+  const nested = typeof raw === "object" && raw !== null ? raw : {};
+  const twice = b === null ? undefined : ["zones", "rotate_from"].find((k) => Object.hasOwn(nested, k) && Object.hasOwn(b, `lanca.${k}`));
+  if (twice !== undefined) {
+    bad(422, `lanca.${twice} is given twice, nested in lanca and as "lanca.${twice}": send it once`);
+    return;
+  }
   const wanted = askedZones(b);
   if (wanted === undefined) return;
   if (!Array.isArray(wanted) || wanted.some((z) => typeof z !== "string")) {

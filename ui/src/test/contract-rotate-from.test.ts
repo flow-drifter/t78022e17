@@ -77,6 +77,20 @@ describe("the contract models rotate_from (unit)", () => {
     }
   });
 
+  it("refuses lanca.zones or lanca.rotate_from sent both nested and dotted, whatever the zones (#1569)", () => {
+    const fp = FRESH.lanca.fingerprint;
+    const twice = (k: string) => [expect.stringMatching(new RegExp(`^PUT /settings: 422 lanca\\.${k} is given twice`))];
+    // The nested zones are the current ones (core refused the dotted key as read-only), or other ones (core dropped it).
+    expect(put({ lanca: { zones: ["home.arpa"] }, "lanca.zones": ["home.arpa", "lan.example"], "lanca.rotate_from": fp }, FRESH)).toEqual(twice("zones"));
+    expect(put({ lanca: { zones: ["home.arpa", "lan.example"], rotate_from: fp }, "lanca.zones": ["not a name"] }, FRESH)).toEqual(twice("zones"));
+    expect(put({ lanca: { zones: null, rotate_from: ROTATED.lanca.fingerprint }, "lanca.zones": ["home.arpa"] }, ROTATED)).toEqual(twice("zones"));
+    expect(put({ lanca: { zones: ["home.arpa", "lan.example"], rotate_from: fp }, "lanca.rotate_from": fp }, FRESH)).toEqual(twice("rotate_from"));
+    expect(put({ lanca: { rotate_from: fp }, "lanca.rotate_from": fp }, FRESH)).toEqual(twice("rotate_from"));
+    // Each key once, in either form, is read as before.
+    expect(put({ lanca: { zones: ["home.arpa", "lan.example"] }, "lanca.rotate_from": fp }, FRESH)).toEqual([]);
+    expect(put({ lanca: { rotate_from: fp }, "lanca.zones": ["home.arpa", "lan.example"] }, FRESH)).toEqual([]);
+  });
+
   it("the mock core flags an error core can't give, and reads a pure route's state for the rules", async () => {
     let state: SettingsView = ROTATING;
     mockApi([
