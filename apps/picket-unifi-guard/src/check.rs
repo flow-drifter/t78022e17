@@ -27,7 +27,9 @@ use crate::iptables::{
     detect_local_gateway_ipv4s, forget_live_converged_snat_targets, live_active_snat_targets,
     verify_applied_rules_with_nat,
 };
-use crate::state::{acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock};
+use crate::state::{
+    acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
+};
 use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, UnifiTransport, provision_unifi, read_api_key,
     scan_untracked_unifi_resources,
