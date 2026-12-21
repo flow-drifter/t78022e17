@@ -782,6 +782,9 @@ pub fn forget_live_converged_snat_targets(
     candidates: &BTreeSet<Ipv4Addr>,
     in_use: Option<Ipv4Addr>,
 ) -> Result<BTreeSet<Ipv4Addr>> {
+    if candidates.is_empty() {
+        return Ok(BTreeSet::new());
+    }
     let dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))?;
     forget_converged_snat_targets(state_path, candidates, &dump, in_use)
 }
@@ -2141,8 +2144,7 @@ COMMIT
 COMMIT
 ";
         let draining = nat_dump(draining_save);
-        let still = forget_converged_snat_targets(&state_path, &replaced, &draining, Some(in_use))
-            .unwrap();
+        let still = forget_converged_snat_targets(&state_path, &replaced, &draining, Some(in_use)).unwrap();
         assert_eq!(still, BTreeSet::from([earlier]));
         assert_eq!(recorded(), BTreeSet::from([earlier, in_use, newer]));
 
@@ -2155,8 +2157,7 @@ COMMIT
 COMMIT
 ";
         let drained = nat_dump(drained_save);
-        let still = forget_converged_snat_targets(&state_path, &replaced, &drained, Some(in_use))
-            .unwrap();
+        let still = forget_converged_snat_targets(&state_path, &replaced, &drained, Some(in_use)).unwrap();
         assert!(still.is_empty());
         assert_eq!(recorded(), BTreeSet::from([in_use, newer]));
     }

@@ -629,11 +629,17 @@ fn cmd_provision_unifi(
         Some(acquire_controller_lock(&state_path)?)
     };
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&state_path))?;
-    // Read, still under the controller lock, the earlier targets this run replaced.
+    // Read, still under the controller lock, the earlier targets this run replaced, or with the
+    // backstop disabled every target whose rules it waits to leave the kernel.
     let replaced = if !dry_run && !prep_only && cfg.backstop.enabled {
         replaced_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)
     } else {
         Ok(BTreeSet::new())
+    };
+    let retired = if !dry_run && !prep_only && !cfg.backstop.enabled {
+        Some(retained_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)?)
+    } else {
+        None
     };
     drop(lock);
 
@@ -662,22 +668,18 @@ fn cmd_provision_unifi(
             eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
         }
     }
-    if !dry_run && !prep_only && !cfg.backstop.enabled {
-        return backstop_snat_left_kernel(
-            cfg.backstop.blackhole_ipv4,
-            &state_path,
-            "provisioning with the backstop disabled",
-        );
+    if let Some(targets) = retired {
+        return backstop_snat_left_kernel(targets, &state_path, "provisioning with the backstop disabled");
     }
     Ok(true)
 }
 
-/// Waits for UniFi to remove deleted Layer 2 SNAT rules, to the configured target and to every
-/// earlier one recorded in the state ledger, from the kernel, so a `remove` or `uninstall` run
-/// straight afterwards isn't refused. The recorded targets that are gone are forgotten.
-/// `Ok(false)` (after a message) when some stay, keeping those recorded.
-fn backstop_snat_left_kernel(blackhole_ipv4: Ipv4Addr, state_path: &Path, after: &str) -> Result<bool> {
-    let targets = retained_snat_targets(state_path, blackhole_ipv4)?;
+/// Waits for UniFi to remove deleted Layer 2 SNAT rules to `targets` (the configured target and
+/// every earlier one recorded in the state ledger, read under the controller lock) from the
+/// kernel, so a `remove` or `uninstall` run straight afterwards isn't refused. The recorded
+/// targets that are gone are forgotten. `Ok(false)` (after a message) when some stay, keeping
+/// those recorded.
+fn backstop_snat_left_kernel(targets: BTreeSet<Ipv4Addr>, state_path: &Path, after: &str) -> Result<bool> {
     if wait_backstop_snat_gone(&targets)
         .context("cannot read kernel iptables (*nat) to confirm the Layer 2 SNAT rules are gone")?
     {
@@ -685,8 +687,13 @@ fn backstop_snat_left_kernel(blackhole_ipv4: Ipv4Addr, state_path: &Path, after:
         return Ok(true);
     }
     // Forget the targets that did converge, and name only those still loaded.
-    let still_active = forget_live_converged_snat_targets(state_path, &targets, None)
-        .unwrap_or(targets);
+    let still_active = match forget_live_converged_snat_targets(state_path, &targets, None) {
+        Ok(still_active) => still_active,
+        Err(err) => {
+            eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
+            targets
+        }
+    };
     if still_active.is_empty() {
         return Ok(true);
     }
@@ -714,8 +721,9 @@ fn cmd_unprovision_unifi(
     let state_path = state_path_for(config_path);
     let lock = acquire_controller_lock(&state_path)?;
     unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&state_path))?;
+    let targets = retained_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)?;
     drop(lock);
-    backstop_snat_left_kernel(cfg.backstop.blackhole_ipv4, &state_path, "unprovisioning")
+    backstop_snat_left_kernel(targets, &state_path, "unprovisioning")
 }
 
 fn cleanup_unifi_orphans(
