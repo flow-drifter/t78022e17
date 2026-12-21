@@ -295,13 +295,17 @@ async fn an_answers_own_tag_on_a_lapsed_entry_needs_no_correction_after_a_prune(
     let ops = h.take();
     assert_eq!(ops.len(), 1, "the answer's ensure alone");
     assert!(ops[0].tag != 0 && c.shadow().get(&k).is_some_and(|e| e.ext == ops[0].tag));
+    // The helper applies the `ensure` at once; its reply comes after the prune.
+    h.kernel.insert(k, c.now_s() + u64::from(ops[0].timeout_s));
     c.skew_s.fetch_add(RECONCILE_SLACK + 1, Relaxed);
     c.prune();
     assert!(
         c.shadow().get(&k).is_some(),
         "kept while the answer's ensure is out"
     );
-    h.apply(&c, ops);
+    for op in ops {
+        c.complete(op, &OpResult::Ok);
+    }
     let out = (&mut answer)
         .now_or_never()
         .expect("the answer leaves with its own ack");

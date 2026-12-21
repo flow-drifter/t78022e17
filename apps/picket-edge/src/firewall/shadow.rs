@@ -811,12 +811,6 @@ mod tests {
     #[test]
     fn prune_keeps_the_entries_it_is_told_to_keep_until_a_later_prune() {
         let mut s = Shadow::default();
-        let k = |dst: &str| FwKey {
-            set: SetId::P4,
-            ingress: IfName::new("br0"),
-            src: Some("192.168.1.10".parse().unwrap()),
-            dst: dst.parse().unwrap(),
-        };
         let (kept, dropped) = (k("1.1.1.1"), k("2.2.2.2"));
         s.upsert(kept, 10, None, 1, 0);
         s.upsert(dropped, 10, None, 1, 0);
