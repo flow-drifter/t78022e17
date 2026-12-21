@@ -1540,3 +1540,146 @@ describe("verified device destination for retained evidence and alerts (#1332 ch
     expect(within(copy2Section).queryByRole("link", { name: /02:ff:ee:dd:cc:bb|dev-gone/i })).not.toBeInTheDocument();
   });
 });
+
+describe("Load more after a failed evidence refresh (#1519)", () => {
+  it("reads the loaded copies again before the next page while a reconnect's refresh stands failed", async () => {
+    const alert = {
+      id: 703,
+      kind: "category_blocked",
+      dedupe_key: "category_blocked:e-home:paged.example",
+      title: "Blocked paged.example",
+      type: "security",
+      area: "traffic",
+      severity: "critical",
+      edge: "e-home",
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-12-18T13:00:00Z",
+      last_seen: "2026-12-18T13:45:00Z",
+      count: 7,
+      state: "open",
+      resolved_by_hand: false,
+      details: { name: "paged.example", edge: "e-home" },
+    };
+    const copies: Record<string, EvidenceRecord> = {};
+    for (const seq of [60, 50, 45, 40, 30, 20, 10]) {
+      copies[`rec-${seq}`] = makeEvidenceCopy({ id: `rec-${seq}`, seq, qname: `copy${seq}.paged.example` });
+    }
+    // Core's evidence cursor: URL-safe base64 of the row id of the page's last copy.
+    const cursorAfter: Record<string, string> = {
+      "rec-60": "NjA",
+      "rec-50": "NTA",
+      "rec-45": "NDU",
+      "rec-40": "NDA",
+      "rec-30": "MzA",
+      "rec-20": "MjA",
+      "rec-10": "MTA",
+    };
+    let store = ["rec-60", "rec-50", "rec-40", "rec-30", "rec-20", "rec-10"];
+    let failing = false;
+    const cursors: Array<string | null> = [];
+
+    // Two copies a page, starting after the copy the cursor names.
+    function evidencePage(cursor: string | null): EvidenceView {
+      const start = cursor === null ? 0 : store.findIndex((id) => cursorAfter[id] === cursor) + 1;
+      const ids = store.slice(start, start + 2);
+      const last = ids.at(-1);
+      const next = start + 2 < store.length && last !== undefined ? (cursorAfter[last] ?? null) : null;
+      return makeEvidencePage({ items: ids.map((id) => copies[id]!), total: store.length, next_cursor: next });
+    }
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/703",
+        body: { alert, device_id: null, device_context: null, history: [], history_dropped: 0 },
+      },
+      {
+        method: "GET",
+        path: "/alerts/703/evidence",
+        body: (c: Call) => {
+          const cursor = c.query.get("cursor");
+          cursors.push(cursor);
+          if (failing) return reply(503, { error: { code: "unavailable", message: "evidence store unavailable" } });
+          return evidencePage(cursor);
+        },
+      },
+      {
+        method: "GET",
+        path: /^\/alerts\/703\/evidence\/([^/]+)$/,
+        refuses: true,
+        body: (c: Call) => {
+          const item = copies[c.path.split("/").pop() ?? ""];
+          return item ? { item, answers: [] } : reply(404, { error: { code: "not_found", message: "evicted" } });
+        },
+      },
+      {
+        method: "GET",
+        path: /^\/logs\/rec-/,
+        refuses: true,
+        body: () => reply(404, { error: { code: "not_found", message: "expired" } }),
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    const view = renderLive("/alerts/703/evidence");
+    openSocket();
+    const evidenceState = () =>
+      view.qc.getQueryCache().find({ queryKey: qk.alertEvidence(703), exact: true })?.state;
+
+    // Two pages loaded: 4 of 6.
+    expect(await screen.findByText("2 of 6")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more copies" }));
+    expect(await screen.findByText("4 of 6")).toBeInTheDocument();
+
+    // A copy lands inside the loaded range, and the read of every loaded page after the reconnect fails.
+    store = ["rec-60", "rec-50", "rec-45", "rec-40", "rec-30", "rec-20", "rec-10"];
+    failing = true;
+    act(() => {
+      socket().emit({ type: "resync", data: {} });
+    });
+    expect(await screen.findByText("Could not refresh or load more evidence")).toBeInTheDocument();
+    expect(screen.getByText("4 of 6")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /copy45/ })).not.toBeInTheDocument();
+
+    // While Core still fails, Load more reads the loaded pages again, not the next page on its own:
+    // the error and the loaded copies stay.
+    const errorsBefore = evidenceState()?.errorUpdateCount ?? 0;
+    cursors.length = 0;
+    fireEvent.click(await screen.findByRole("button", { name: "Load more copies" }));
+    await waitFor(() => {
+      expect(evidenceState()?.errorUpdateCount).toBe(errorsBefore + 1);
+      expect(evidenceState()?.fetchStatus).toBe("idle");
+    });
+    expect(cursors).toEqual([null]);
+    expect(screen.getByText("Could not refresh or load more evidence")).toBeInTheDocument();
+    expect(screen.getByText("4 of 6")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /copy45/ })).not.toBeInTheDocument();
+
+    // Once Core answers, Load more shows the inserted copy; the next Load more reads the page after
+    // the reloaded ones.
+    failing = false;
+    cursors.length = 0;
+    fireEvent.click(await screen.findByRole("button", { name: "Load more copies" }));
+    expect(await screen.findByText("4 of 7")).toBeInTheDocument();
+    expect(cursors).toEqual([null, "NTA"]);
+    expect(screen.queryByText("Could not refresh or load more evidence")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /copy45/ })).toBeInTheDocument();
+    await waitFor(() => expect(evidenceState()?.fetchStatus).toBe("idle"));
+    cursors.length = 0;
+    fireEvent.click(await screen.findByRole("button", { name: "Load more copies" }));
+    expect(await screen.findByText("6 of 7")).toBeInTheDocument();
+    expect(cursors).toEqual(["NDA"]);
+    const list = screen.getByRole("link", { name: /copy45/ }).closest("ol")!;
+    expect(within(list).getAllByRole("link").map((a) => /copy(\d+)/.exec(a.textContent)?.[1])).toEqual([
+      "60",
+      "50",
+      "45",
+      "40",
+      "30",
+      "20",
+    ]);
+  });
+});

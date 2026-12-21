@@ -255,8 +255,8 @@ async function readRemainingPages<P extends ListPage>(
  * focus while stale, with `interval` by polling, and on events that add rows (`refreshPagedLists`).
  * With one page loaded that is TanStack's refetch (`readOnlyPage`). With more, only the newest rows
  * are read and joined to the loaded ones (`withNewest`), since a refetch reads every loaded page,
- * one request each; a reconnect, a return to the page once stale, and Retry do refetch them all, so
- * changes missed anywhere in the list show. The newest rows read join only the data they were read
+ * one request each; a reconnect, a return to the page once stale, Retry, and Load more after a
+ * failed refresh refetch them all, so changes missed anywhere in the list show. The newest rows read join only the data they were read
  * for: if the list changed or another read started meanwhile, they are dropped.
  */
 export function usePagedList<P extends ListPage>({
@@ -383,13 +383,19 @@ export function usePagedList<P extends ListPage>({
   }, [qc, hash, interval, prunes]);
 
   const refreshError = failed && failed.data === q.data && failed.at === q.dataUpdatedAt ? failed.error : null;
+  // A failed refresh of the loaded pages stands until they are read again: a next page read alone
+  // would clear its error while rows missed above it stay missing. Load more then reads them again
+  // instead; the next Load more goes on from them. A failed next page retries its own cursor.
+  const loadedPagesFailed = (q.error != null && !q.isFetchNextPageError) || refreshError != null;
+  const { refetch, fetchNextPage: readNextPage } = q;
+  const fetchNextPage = () => (loadedPagesFailed ? refetch() : readNextPage());
   return {
     data: q.data,
     error: q.error ?? refreshError,
     isFetchNextPageError: q.isFetchNextPageError,
     hasNextPage: q.hasNextPage,
     isFetching: q.isFetching,
-    refetch: q.refetch,
-    fetchNextPage: q.fetchNextPage,
+    refetch,
+    fetchNextPage,
   };
 }

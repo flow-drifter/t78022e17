@@ -382,6 +382,54 @@ describe("failed or overtaken refreshes (usePagedList)", () => {
     expect(rows(list.result.current.data)).toEqual(["6", "5", "4", "3"]);
   });
 
+  it.each([
+    [
+      "a failed read of every loaded page",
+      (core: ReturnType<typeof coreList>) => {
+        act(() => resync(core.qc));
+      },
+    ],
+    [
+      "a failed newest-page read",
+      (core: ReturnType<typeof coreList>) => {
+        core.stale();
+        refocus();
+      },
+    ],
+  ])("after %s, Load more reads the loaded pages again before any next page", async (_, failRefresh) => {
+    const core = coreList([10, 8, 6, 4, 2, 1]);
+    const list = await core.mountPages(2);
+    // A row lands inside the loaded range; the refresh that would show it fails.
+    core.s.rows = [10, 8, 7, 6, 4, 2, 1];
+    core.s.failing = true;
+    failRefresh(core);
+    await waitFor(() => expect(list.result.current.error?.message).toBe("core unreachable"), T);
+    expect(list.result.current.isFetchNextPageError).toBe(false);
+
+    // While Core still fails, Load more retries the loaded pages: the error and the cached rows stay,
+    // and the next page is not read on its own.
+    core.s.reads = [];
+    await act(() => list.result.current.fetchNextPage());
+    await waitFor(() => expect(list.result.current.isFetching).toBe(false), T);
+    expect(core.s.reads).toEqual([undefined]);
+    expect(list.result.current.error?.message).toBe("core unreachable");
+    expect(list.result.current.isFetchNextPageError).toBe(false);
+    expect(rows(list.result.current.data)).toEqual(["10", "8", "6", "4"]);
+    expect(list.result.current.hasNextPage).toBe(true);
+
+    // Once Core answers, the loaded pages show the new row, and the next Load more goes on from them.
+    core.s.failing = false;
+    core.s.reads = [];
+    await act(() => list.result.current.fetchNextPage());
+    await waitFor(() => expect(rows(list.result.current.data)).toEqual(["10", "8", "7", "6"]), T);
+    expect(core.s.reads).toEqual([undefined, "8"]);
+    expect(list.result.current.error).toBeNull();
+    core.s.reads = [];
+    await act(() => list.result.current.fetchNextPage());
+    await waitFor(() => expect(rows(list.result.current.data)).toEqual(["10", "8", "7", "6", "4", "2"]), T);
+    expect(core.s.reads).toEqual(["6"]);
+  });
+
   it("re-runs an event refresh overtaken by Load more", async () => {
     const core = coreList(down(6, 1));
     const list = await core.mountPages(2);
