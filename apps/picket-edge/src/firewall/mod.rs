@@ -4647,7 +4647,10 @@ impl FwClient {
                     Some(on) => {
                         self.reconcile_key(&mut sh, &mut inflight, &mut out, k, on, adopt && on == mac, force)
                     }
-                    None if sh.remove(&k).is_some() || force => out.delete(k),
+                    None if sh.remove(&k).is_some() || force => {
+                        inflight.undercut(&k);
+                        out.delete(k);
+                    }
                     None => {}
                 }
             }
