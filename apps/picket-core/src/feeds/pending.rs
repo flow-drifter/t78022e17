@@ -36,6 +36,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::Instrument;
 
 use super::store::{self, Resolution, RunRow};
 use super::types::{RunKind, RunStatus, TypeCounts};
@@ -546,6 +547,29 @@ async fn discarded(s: &SharedState, feed: &str, run: i64) -> anyhow::Result<Opti
     Ok(row)
 }
 
+/// The feed a discard took. The discard's write runs in a task that owns it, so the feed is freed
+/// when the write has ended: before the discard returns when the request waits for it, and only
+/// after the write when the request is dropped (as [`super::Feeds::reload`] keeps its lock), so
+/// no run of the feed judges the update while a discard of it may still commit. A discard opens
+/// no run, so nothing else is left to clean up. A [`super::JobGuard`] frees its feed later, in a
+/// task, because heavy jobs can be dropped while the scheduler holds its queue lock; a discard's
+/// task never runs under that lock. At shutdown nothing is freed, as by a `JobGuard`.
+struct TakenFeed {
+    s: SharedState,
+    feed: String,
+}
+
+impl Drop for TakenFeed {
+    fn drop(&mut self) {
+        // Freeing the feed can start what waited for it, in tasks: without a runtime the process
+        // is shutting down.
+        if self.s.scheduler.heavy.is_closed() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        self.s.feeds.release(&self.s, &self.feed);
+    }
+}
+
 /// `POST /feeds/{id}/runs/{run}/discard`: the run's row as it is now.
 pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow> {
     // The feed is taken for the write, so no run of it (an accept, a confirmation) judges the
@@ -572,7 +596,29 @@ pub async fn discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow>
             "the feed has a run in progress or queued; try again when it ends",
         ));
     }
-    let _guard = super::JobGuard::new(s.clone(), feed);
+    let taken = TakenFeed {
+        s: s.clone(),
+        feed: feed.to_string(),
+    };
+    // The write runs in a task that holds the feed, so a dropped request doesn't free it while
+    // the write may still commit.
+    let task = tokio::spawn(
+        async move {
+            let r = write_discard(&taken.s, &taken.feed, run).await;
+            drop(taken);
+            r
+        }
+        .in_current_span(),
+    );
+    match task.await {
+        Ok(r) => r,
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(_) => Err(anyhow::anyhow!("the discard's task was cancelled").into()),
+    }
+}
+
+/// A discard's write, with the feed taken ([`TakenFeed`]).
+async fn write_discard(s: &SharedState, feed: &str, run: i64) -> ApiResult<RunRow> {
     let f = feed.to_string();
     let alerts = s.alerts.clone();
     let clock = s.clock.clone();
