@@ -5954,6 +5954,296 @@ async fn final_dns_report_reaches_core_promptly_after_a_port_move() {
     env.shutdown().await;
 }
 
+/// The UniFi Network application stops (#1551): the NAT pass can't read the controller while the
+/// helper still proves the gateway's IPv4 DNS redirect reaches the listener. That is no redirect
+/// gap: no heartbeat reports a repair, and once the controller answers again the same rule reads
+/// back verified, with nothing recreated and no incident kept. A rule deleted during a later outage
+/// is a gap once the controller reads, dated from that outage's first unreadable pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_controller_is_no_redirect_gap_while_the_helper_proves_it() {
+    use picket_api::unifi_nat::{DnsState, Family, NatIntent, NatRule, NatState, NetworkStatus, RuleState};
+    use picket_edge::testkit::{GENERATION, NETWORK};
+    use picket_unifi::testkit as fixture;
+
+    /// The IPv4 target the helper proves the network's redirect reaches, in a heartbeat's report.
+    fn proven_v4(nets: &[NetworkStatus]) -> Option<std::net::SocketAddr> {
+        nets.iter()
+            .filter(|n| n.network == NETWORK)
+            .flat_map(|n| &n.families)
+            .find(|f| f.family == Family::Ipv4 && f.dns == DnsState::Redirect)
+            .and_then(|f| f.target)
+    }
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        t.controller.tick = Duration::from_millis(50);
+        t.controller.coalesce = Duration::from_millis(50);
+        t.controller.min_gap = Duration::from_millis(300);
+        t.controller.retry = Duration::from_millis(300);
+    })
+    .await;
+    let port = move_to_free_port(&env, &mut cfg).await;
+    let core = &env.core;
+    let edge = Arc::clone(env.edge());
+
+    // The helper proves the redirect to the listener at the network's gateway address.
+    let mut iface = None;
+    assert!(
+        wait_until(T, || {
+            iface = core.with(|s| {
+                s.heartbeats.iter().rev().find_map(|hb| {
+                    hb.unifi_networks
+                        .iter()
+                        .filter(|n| n.network == NETWORK)
+                        .find_map(|n| n.interface.clone())
+                })
+            });
+            iface.is_some()
+        })
+        .await,
+        "the network's ingress is reported"
+    );
+    set_helper_redirect(&h, &iface.unwrap(), port);
+    let mut target = None;
+    assert!(
+        wait_until(T, || {
+            target = core.with(|s| {
+                s.heartbeats
+                    .iter()
+                    .rev()
+                    .find_map(|hb| proven_v4(&hb.unifi_networks))
+                    .filter(|t| t.port() == port)
+            });
+            target.is_some()
+        })
+        .await,
+        "the helper proves the IPv4 redirect: {:?}",
+        core.with(|s| s.heartbeats.last().map(|hb| hb.unifi_networks.clone()))
+    );
+    let target = target.unwrap();
+
+    // The edge's own controller, whose site has a NAT endpoint, under the generation of the
+    // simulated LAN's assignment, with writes granted.
+    let lan = json!({"_id": NETWORK, "name": "LAN", "purpose": "corporate", "enabled": true,
+        "ip_subnet": picket_edge::testkit::SUBNETS[0]});
+    let f = fixture::Server::start(
+        vec![fixture::Site {
+            id: "s1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            networks: vec![lan],
+            nat: Some(vec![]),
+            ..Default::default()
+        }],
+        Duration::ZERO,
+    )
+    .await;
+    assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+    let secrets = core.seal_secrets(
+        &core.edge_secrets_key().unwrap(),
+        &[("unifi_key", "r1", fixture::KEY)],
+    );
+    let mut base = cfg.clone();
+    // The same lease on the same assignment, beside a controller the edge can reach.
+    let (assignment, bytes) = crate::support::lan_assignment(&mut base).unwrap();
+    core.with(|s| s.by_id.insert(assignment, bytes));
+    base["unifi"]["controller"] = json!({
+        "generation": GENERATION,
+        "url": f.url(),
+        "api_key": "${secret:unifi_key}",
+        "api_key_revision": "r1",
+        "pin_sha256": f.leaf_sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        "refresh_s": 300,
+    });
+    base["secrets"] = json!({"id": secrets});
+    base["controller_authority"] = json!({"generation": GENERATION});
+    env.set_config(&base).await;
+    assert!(
+        wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await,
+        "a complete read reaches core: {:?}",
+        core.with(|s| s.inventories.last().map(|i| i.error.clone()))
+    );
+
+    // Core asks for the redirect to the target the edge reported, and records its marker.
+    let key = picket_api::unifi_nat::nat_key("e-01", NETWORK, Family::Ipv4);
+    let intent = NatIntent {
+        key: key.clone(),
+        generation: GENERATION.into(),
+        edge: "e-01".into(),
+        network: NETWORK.into(),
+        network_name: Some("LAN".into()),
+        family: Family::Ipv4,
+        target: Some(target),
+    };
+    let serve = |known: Vec<NatRule>| {
+        let mut v = base.clone();
+        v["controller_nat"] = json!([intent]);
+        v["controller_nat_rules"] = json!(known);
+        let m = core.set_config(&v);
+        core.changed(&m);
+    };
+    let rule_in = |state: RuleState| {
+        edge.state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .find(|r| r.state == state)
+            .cloned()
+    };
+    serve(vec![]);
+    assert!(
+        wait_until(T, || rule_in(RuleState::Creating).is_some()).await,
+        "{:?}",
+        edge.state.get().applied.controller_nat
+    );
+    serve(vec![rule_in(RuleState::Creating).unwrap()]);
+
+    // Verified by the controller's read-back while the helper proves the kernel redirect.
+    let mut rule_id = None;
+    assert!(
+        wait_until(T, || {
+            rule_id = core.with(|s| {
+                s.heartbeats.iter().rev().find_map(|hb| {
+                    hb.applied
+                        .controller_nat
+                        .get(&key)
+                        .filter(|r| {
+                            r.state == NatState::Verified && proven_v4(&hb.unifi_networks) == Some(target)
+                        })
+                        .and_then(|r| r.rule_id.clone())
+                })
+            });
+            rule_id.is_some()
+        })
+        .await,
+        "{:?}",
+        edge.state.get().applied.controller_nat.get(&key)
+    );
+    let rule_id = rule_id.unwrap();
+
+    // The Network application stops: the NAT rule list can't be read.
+    let nat_lists = || {
+        f.with(|s| {
+            s.requests
+                .iter()
+                .filter(|(m, p)| *m == http::Method::GET && p.ends_with("/nat"))
+                .count()
+        })
+    };
+    let before = core.with(|s| s.heartbeats.len());
+    f.with(|s| s.fail.insert("/nat".into(), 502));
+    edge.controller.hint();
+    assert!(
+        wait_until(T, || core.with(|s| s.heartbeats.iter().skip(before).any(|hb| {
+            hb.applied
+                .controller_nat
+                .get(&key)
+                .is_some_and(|r| r.state == NatState::Failed)
+                && proven_v4(&hb.unifi_networks) == Some(target)
+        })))
+        .await,
+        "a pass that can't read the controller, with the helper's proof: {:?}",
+        edge.state.get().applied.controller_nat.get(&key)
+    );
+    // Its retries fail too.
+    let failed = nat_lists();
+    assert!(wait_until(T, || nat_lists() >= failed + 2).await);
+    {
+        let state = edge.state.get();
+        assert!(
+            state.unifi_nat_repairs.is_empty(),
+            "{:?}",
+            state.unifi_nat_repairs
+        );
+        assert!(
+            state.applied.controller_nat[&key].repaired.is_none(),
+            "{:?}",
+            state.applied.controller_nat[&key]
+        );
+    }
+
+    // The application is back: the same rule reads back verified.
+    f.with(|s| s.fail.clear());
+    let before = core.with(|s| s.heartbeats.len());
+    edge.controller.hint();
+    assert!(
+        wait_until(T, || core.with(|s| s.heartbeats.iter().skip(before).any(|hb| {
+            hb.applied.controller_nat.get(&key).is_some_and(|r| {
+                r.state == NatState::Verified && r.rule_id.as_deref() == Some(rule_id.as_str())
+            })
+        })))
+        .await,
+        "{:?}",
+        edge.state.get().applied.controller_nat.get(&key)
+    );
+    // No heartbeat ever reported a gap or its repair, and none is kept to report.
+    let reported: Vec<_> = core.with(|s| {
+        s.heartbeats
+            .iter()
+            .filter_map(|hb| hb.applied.controller_nat.get(&key)?.repaired.clone())
+            .collect()
+    });
+    assert!(reported.is_empty(), "{reported:?}");
+    let state = edge.state.get();
+    assert!(
+        state.unifi_nat_repairs.is_empty(),
+        "{:?}",
+        state.unifi_nat_repairs
+    );
+    assert!(state.applied.controller_nat[&key].repaired.is_none());
+    // Nothing was recreated.
+    let posts = f.with(|s| {
+        s.requests
+            .iter()
+            .filter(|(m, p)| *m == http::Method::POST && p.ends_with("/nat"))
+            .count()
+    });
+    assert_eq!(posts, 1);
+    assert_eq!(f.with(|s| s.sites[0].nat.as_ref().map(Vec::len)), Some(1));
+
+    // The application stops again, and the rule is deleted meanwhile. Once the controller reads,
+    // that is a gap, dated from the first pass that couldn't read it, and nothing claims the
+    // gateway's DNS firewall covered that time.
+    f.with(|s| s.fail.insert("/nat".into(), 502));
+    edge.controller.hint();
+    let failed = nat_lists();
+    assert!(wait_until(T, || nat_lists() >= failed + 2).await);
+    assert!(edge.state.get().applied.controller_nat[&key].repaired.is_none());
+    f.with(|s| {
+        s.sites[0].nat.as_mut().unwrap().clear();
+        s.fail.clear();
+    });
+    edge.controller.hint();
+    let gap = || {
+        edge.state
+            .get()
+            .applied
+            .controller_nat
+            .get(&key)
+            .and_then(|r| r.repaired.clone())
+    };
+    assert!(
+        wait_until(T, || gap().is_some()).await,
+        "{:?}",
+        edge.state.get().applied.controller_nat.get(&key)
+    );
+    let gap = gap().unwrap();
+    assert!(!gap.fully_verified && !gap.uninterrupted_protection, "{gap:?}");
+    assert!(
+        gap.unprotected_from
+            .as_deref()
+            .is_some_and(|from| from < gap.detected_at.as_str()),
+        "{gap:?}"
+    );
+    env.shutdown().await;
+}
+
 /// Configured DNS listeners always have TCP port priority over the optional UniFi webhook,
 /// including across restarts, wildcard overlaps (`[::]` / `0.0.0.0`), and runtime port moves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
