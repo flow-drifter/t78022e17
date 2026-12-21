@@ -489,6 +489,32 @@ pub async fn place(
     max: u64,
     is_head: bool,
 ) -> Result<(), StepError> {
+    let rel = |root: &Path| -> Option<PathBuf> {
+        // The same file in another root: the destination's path below its own root.
+        let name = dest.file_name()?;
+        let parent = dest.parent()?;
+        let sub = parent.file_name()?; // blobs | heads | cold
+        let scope = parent.parent()?.file_name()?;
+        Some(root.join(scope).join(sub).join(name))
+    };
+    let sources: Vec<PathBuf> = read_roots
+        .iter()
+        .filter_map(|root| rel(root))
+        .filter(|p| p != dest)
+        .collect();
+    place_from(edge, &sources, dest, id, key, max, is_head).await
+}
+
+/// [`place`], copying from the first of `sources` that verifies.
+pub async fn place_from(
+    edge: &Edge,
+    sources: &[PathBuf],
+    dest: &Path,
+    id: &str,
+    key: &str,
+    max: u64,
+    is_head: bool,
+) -> Result<(), StepError> {
     // Hashes and copies stream (64 KiB at a time): a move never holds a file in RAM.
     let verifies = |p: PathBuf, id: String| async move {
         tokio::task::spawn_blocking(move || {
@@ -501,23 +527,12 @@ pub async fn place(
     if verifies(dest.to_path_buf(), id.to_owned()).await {
         return Ok(());
     }
-    let rel = |root: &Path| -> Option<PathBuf> {
-        // The same file in another root: the destination's path below its own root.
-        let name = dest.file_name()?;
-        let parent = dest.parent()?;
-        let sub = parent.file_name()?; // blobs | heads | cold
-        let scope = parent.parent()?.file_name()?;
-        Some(root.join(scope).join(sub).join(name))
-    };
-    for root in read_roots {
-        let Some(src) = rel(root).filter(|p| p != dest) else {
-            continue;
-        };
+    for src in sources {
         if !verifies(src.clone(), id.to_owned()).await {
             continue;
         }
         let charge = charge(edge, dest, None);
-        let dst = dest.to_owned();
+        let (src, dst) = (src.clone(), dest.to_owned());
         let copied = tokio::task::spawn_blocking(move || {
             fsutil::accounted_write(&dst, || copy_file(&src, &dst), charge)
         })

@@ -585,6 +585,78 @@ async fn offline_load_finds_shared_rich_data_in_a_later_bundle() {
     previous.shutdown().await;
 }
 
+/// The handoff's check that the filters are stored, and the trial's start with core down, find
+/// the rich.json the remaining bundle shares with a removed one: the bundle that loaded it from
+/// the shared cache keeps its own copy, which outlives the other bundle's collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offline_handoff_finds_shared_rich_data_after_the_first_bundle_is_collected() {
+    use picket_bundle::head::RICH;
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    let core = MockCore::start().await;
+    let (rel, sig) = release("9.9.9");
+    serve(&core, "9.9.9", &rel, &sig);
+    let allow = build(
+        &compile_rules(
+            &parse_rules(&["||allowed.example^"]),
+            &CompileOptions::new(BundlePurpose::Allow, None),
+        ),
+        &BuildOptions::new("a", BundlePurpose::Allow),
+    )
+    .unwrap();
+    let block = build_bundle("b", &["||blocked.example^"], None);
+    let rich = allow.head.segment(RICH).unwrap().to_owned();
+    assert_eq!(block.head.segment(RICH), Some(rich.as_str()));
+    let a_id = publish(&core, &allow.head, &allow.blobs);
+    let b_id = publish(&core, &block.head, &block.blobs);
+    let policy = |bundles: Value, allow: &[&str], block: &[&str]| {
+        json!({
+            "edge":{"id":"e-01","name":"test-edge"},
+            "listeners":[{"id":"lan","proto":"dns","bind":"127.0.0.1:0"}],
+            "lan":"default",
+            "profiles":{"default":{"upstream_group":"g","allow":allow,"block":block,
+                "block_response":{"type":"nxdomain","ttl":10},
+                "temporary_allows":{"self_service":true,"max_duration":"1d"}}},
+            "upstreams":{"up":plain_upstream(&up,"udp")},
+            "upstream_groups":{"g":{"upstreams":["up"],"strategy":"failover"}},
+            "bundles":bundles,
+            "release":{"auto_update":false,"version":"9.9.9","blake3":rel.blake3}
+        })
+    };
+    let id = core.set_config(&policy(json!({"a": a_id}), &["a"], &[]));
+    let source = start(&d, &core, &rel.pk).await;
+    assert!(wait_until(T, || crate::support::live(&source.edge, &id)).await);
+    // b activates after a loaded the shared file: a cache hit.
+    let id = core.set_config(&policy(json!({"a": a_id, "b": b_id}), &["a"], &["b"]));
+    core.changed(&id);
+    assert!(wait_until(T, || crate::support::live(&source.edge, &id)).await);
+    let id = core.set_config(&policy(json!({"b": b_id}), &[], &["b"]));
+    core.changed(&id);
+    assert!(wait_until(T, || crate::support::live(&source.edge, &id)).await);
+    let root = d.data.join("bundles");
+    assert!(
+        wait_until(T, || !root.join("a/blobs").join(&rich).exists()).await,
+        "a's files collected"
+    );
+    assert!(root.join("b/blobs").join(&rich).exists());
+    answers(&source).await;
+
+    let handoff = picket_edge::release::update_command(&source.edge, true)
+        .await
+        .unwrap();
+    assert_eq!(handoff["handed_off"], true);
+    let policy = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+    drop(core);
+    source.shutdown().await;
+    trial(&d, policy);
+    let candidate = restart(&d, None).await;
+    assert_eq!(candidate.edge.active().bundles.bundles.len(), 1);
+    answers(&candidate).await;
+    assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+    candidate.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn offline_switch_preserves_allow_and_block_filters_through_rollback() {
     let up =

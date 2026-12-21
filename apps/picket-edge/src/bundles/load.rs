@@ -376,6 +376,7 @@ impl Loader<'_> {
             .ok_or_else(|| StepError::retry("verify", "head names no rich.json"))?
             .to_owned();
         if let Some(r) = self.mgr.cached_rich(&id) {
+            self.keep_rich(&id).await;
             return Ok(r);
         }
         let max = self.cap(self.caps.file);
@@ -385,13 +386,15 @@ impl Loader<'_> {
                 let bundles = Arc::clone(&self.edge.bundles);
                 let roots = store::hot_read_roots(self.edge);
                 let digest = id.clone();
-                blocking(move || {
+                let bytes = blocking(move || {
                     bundles
                         .rich_paths(&roots, &digest)
                         .find_map(|path| store::read_verified(store::Local::Path(path), &digest, max).ok())
                 })
                 .await?
-                .ok_or(e)?
+                .ok_or(e)?;
+                self.keep_rich(&id).await;
+                bytes
             }
         };
         let held = self.hold(u64::try_from(bytes.len()).unwrap_or(u64::MAX), "rich.json")?;
@@ -407,6 +410,54 @@ impl Loader<'_> {
         )?;
         self.mgr.cache_rich(&id, &r);
         Ok(r)
+    }
+
+    /// Keeps rich.json `id` under this bundle when it came from the cache or another bundle's
+    /// copy: garbage collection keeps each bundle's files only for that bundle's own heads, so a
+    /// copy left only under another bundle goes once that bundle is removed or moves on. Copied
+    /// (streamed, verified) from a copy under any bundle, else downloaded straight to disk: nothing
+    /// is read into memory, so a cache hit charges nothing to the step. Nothing is kept on an edge
+    /// that keeps no files; a copy that can't be made now is reported and left, as a failed write
+    /// of a fetched file is.
+    async fn keep_rich(&self, id: &str) {
+        let Ok(Some(write)) = hot_write_root(self.edge).await else {
+            return;
+        };
+        let dest = store::blob_path(&write, Tree::Hot, self.bundle, id);
+        let (roots, id2, dest2) = (store::hot_read_roots(self.edge), id.to_owned(), dest.clone());
+        // Every bundle directory, not only the recorded ones: the copy may be under a bundle
+        // activated earlier in this same attempt.
+        let sources = blocking(move || {
+            roots
+                .iter()
+                .filter_map(|root| std::fs::read_dir(root).ok())
+                .flat_map(|rd| rd.flatten())
+                .map(|e| e.path().join("blobs").join(&id2))
+                .filter(|p| *p != dest2)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if let Err(e) = store::place_from(
+            self.edge,
+            &sources,
+            &dest,
+            id,
+            &store::blob_key(id),
+            self.caps.file,
+            false,
+        )
+        .await
+        {
+            if e.stage == "store" {
+                self.edge.storage.recheck();
+            }
+            tracing::warn!(
+                "bundle {} head {}: {RICH} not kept: {e}",
+                self.bundle,
+                picket_api::ids::short_id(&self.head.id)
+            );
+        }
     }
 
     /// Keeps this head's `overrides.bin` on disk (#153 §3.8): a later activation may need it for
