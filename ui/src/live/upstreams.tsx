@@ -1101,6 +1101,12 @@ function UpstreamSettingsForm({
       setFieldErrors({ name: "Enter a name for the upstream." });
       return;
     }
+    // An invalid port also stops the preset preview, so check it before a preset problem that may be stale.
+    const portError = validatePort(draft.overrides.port);
+    if (portError) {
+      setFieldErrors({ port: portError });
+      return;
+    }
     if (draft.preset === null) {
       const opError = validateCustomOperator(draft.overrides.operator);
       if (opError) {
@@ -1109,11 +1115,6 @@ function UpstreamSettingsForm({
       }
     } else if (presetProblem) {
       setFieldErrors({ preset: presetProblem });
-      return;
-    }
-    const portError = validatePort(draft.overrides.port);
-    if (portError) {
-      setFieldErrors({ port: portError });
       return;
     }
     const body = buildUpstreamPayload(upstreamId, draft) as unknown as UpstreamDef;
@@ -1336,6 +1337,12 @@ function NewUpstreamDialog({
       setFieldErrors({ id: 'Upstream ID must be a lowercase slug without "--".' });
       return;
     }
+    // An invalid port also stops the preset preview, so check it before a preset problem that may be stale.
+    const portError = validatePort(overrides.port);
+    if (portError) {
+      setFieldErrors({ port: portError });
+      return;
+    }
     if (preset === null) {
       const opError = validateCustomOperator(overrides.operator);
       if (opError) {
@@ -1344,11 +1351,6 @@ function NewUpstreamDialog({
       }
     } else if (presetProblem) {
       setFieldErrors({ preset: presetProblem });
-      return;
-    }
-    const portError = validatePort(overrides.port);
-    if (portError) {
-      setFieldErrors({ port: portError });
       return;
     }
     const body = buildUpstreamPayload(computedId, { name, preset, overrides }) as unknown as UpstreamDef;
