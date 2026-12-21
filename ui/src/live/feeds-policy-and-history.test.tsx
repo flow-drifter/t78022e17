@@ -2105,7 +2105,14 @@ describe("daily change summary range (#1473)", () => {
   it("asks Core for exactly the named number of UTC days, ending today", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date("2026-12-20T12:00:00Z"));
-    const api = mockApi([{ method: "GET", path: "/feeds/manual-block/summaries", body: [] }]);
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds/manual-block/status",
+        body: baseFeedStatus({ feed: "manual-block", name: "Manual block", manual: true, provider: null, file: null }),
+      },
+      { method: "GET", path: "/feeds/manual-block/summaries", body: [] },
+    ]);
     const reads = () => api.calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-block/summaries");
     const lastFrom = () => reads().at(-1)?.query.get("from");
 
