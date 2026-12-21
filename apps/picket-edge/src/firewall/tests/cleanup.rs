@@ -22,8 +22,8 @@ async fn granted(f: &Fake, k: FwKey) -> Arc<FwClient> {
     ready(&c).await;
     // The start-up reconciles (after seeding, and once the clock counts as synchronised) are
     // done: none compares the test's entry halfway.
-    let started = || c.reconcile_asked.load(Relaxed) >= 2 && !c.reconcile_due();
-    assert!(until(T, started).await, "the start-up reconciles ran");
+    let started = || c.fast_up.load(Relaxed) && c.reconcile_asked.load(Relaxed) >= 2 && !c.reconcile_due();
+    assert!(until(T, started).await, "connected, start-up reconciles done");
     let ip = k.src.unwrap();
     c.neighbours.replace(&[(ip, MAC)]);
     c.neighbour_event(NeighbourEvent::Gained { mac: MAC, ip });
@@ -34,7 +34,8 @@ async fn granted(f: &Fake, k: FwKey) -> Arc<FwClient> {
 
 /// The helper fails every op for `k` (`None`: none).
 fn failing(f: &Fake, k: Option<&FwKey>) {
-    f.st().fail_dst = k.map(|k| (k.dst, "permission".to_owned())).into_iter().collect();
+    let fail = k.map(|k| (k.dst, "permission".to_owned()));
+    f.st().fail_dst = fail.into_iter().collect();
 }
 
 /// The ensures (`true`) or deletes the helper got for `k`.
@@ -60,8 +61,15 @@ async fn retried_within_bounds(f: &Fake, k: &FwKey, ensure: bool) {
 
 /// The helper takes the next op for `k`; returns once it has got one.
 async fn recovers(f: &Fake, k: &FwKey, ensure: bool) {
-    failing(f, None);
-    let before = count(f, k, ensure);
+    // Under one lock: an op the helper gets after this succeeds, and counts as the next.
+    let before = {
+        let mut g = f.st();
+        g.fail_dst.clear();
+        g.log
+            .iter()
+            .filter(|(e, x)| *e == ensure && x.src == k.src && x.dst == k.dst)
+            .count()
+    };
     assert!(
         until(T, || count(f, k, ensure) > before).await,
         "{:?}",

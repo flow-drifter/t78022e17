@@ -2334,14 +2334,10 @@ impl FwClient {
             }
             // A shortening that didn't land (failed, or lost with the connection) leaves the
             // kernel's longer entry for the reconcile that follows, which skips keys changed
-            // since its dump began, in whole seconds: one at once would skip this key. With no
-            // later `ensure` queued for it, the kernel's entry is what the dump shows: let the
-            // reconcile compare it.
-            if op.shortening
-                && *res != OpResult::Ok
-                && op.tag != 0
-                && sh.get(&op.key).is_some_and(|e| e.ext == op.tag)
-            {
+            // since its dump began, in whole seconds: one at once would skip this key, so let it
+            // compare the key. A later change stamps the key again; an op still out for it at
+            // most makes the reconcile send what the map holds once more.
+            if op.shortening && *res != OpResult::Ok {
                 sh.mark_seeded(&op.key);
             }
             let shorten_seq = sh.key_shorten_seq(&op.key);
@@ -5592,7 +5588,8 @@ impl FwClient {
         let mut backoff = self.tuning.reconnect.0;
         // Ops failed since the last connection: the reconcile after a reconnect fixes them.
         let mut lost = false;
-        // When a reconcile was last asked for on account of ops the full queue refused.
+        // When a reconcile was last asked for on account of ops the full queue refused, or of
+        // cleanup the helper failed.
         let mut drop_reconcile: Option<tokio::time::Instant> = None;
         loop {
             if !self.needed() {
