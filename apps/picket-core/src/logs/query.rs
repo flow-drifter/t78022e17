@@ -2709,8 +2709,10 @@ pub fn summary(
     let top_tmp = agg_table()?;
     let blocked_tmp = agg_table()?;
     let blocked_cond = format!("{cond} AND decision = 'block'");
+    // An hour starting at `to` holds no record of the range: it takes no partition's place.
     for hour in partitions_between(store, scope.from, scope.to)?
         .into_iter()
+        .filter(|h| *h < scope.to)
         .take(SUMMARY_MAX_PARTITIONS)
     {
         let Some(p) = store.open(&hour, false)? else {
@@ -3872,6 +3874,22 @@ mod summary_tests {
         let s = run(&scope(0, 60_500));
         assert_eq!((s.queries, s.blocked), (4, 1));
         assert_eq!(line(&s, "allow"), [(b, 2.0), (b + 30, 0.0), (b + 60, 1.0)]);
+        assert_eq!(sum(&s), 4.0);
+
+        // The end is read at the microseconds records store: one past a boundary reaches into
+        // the next bucket.
+        let s = run(&Scope {
+            to: at(60_000) + SignedDuration::from_micros(1),
+            ..scope(0, 0)
+        });
+        assert_eq!((s.queries, s.blocked), (4, 1));
+        assert_eq!(line(&s, "allow"), [(b, 2.0), (b + 30, 0.0), (b + 60, 1.0)]);
+
+        // A device's summary counts the same records.
+        let s = summary(&store, &Subject::Device("d1".into()), &sc, Vec::new())
+            .unwrap()
+            .0;
+        assert_eq!((s.queries, s.blocked), (4, 1));
         assert_eq!(sum(&s), 4.0);
 
         // The next range starts at the record the first one left out.
