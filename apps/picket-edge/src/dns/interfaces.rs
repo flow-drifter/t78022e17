@@ -360,6 +360,28 @@ pub struct Table {
 }
 
 impl Table {
+    /// Whether `other` holds what this table does, apart from what only the kernel's dump order
+    /// decides: the order of `nets`, and which interface `addrs` names for a shared address.
+    fn same_as(&self, other: &Self) -> bool {
+        let sorted = |t: &Self| {
+            let mut nets = t.nets.clone();
+            nets.sort_unstable();
+            nets
+        };
+        self.names == other.names
+            && self.shared == other.shared
+            && self.addrs.len() == other.addrs.len()
+            && self.addrs.iter().all(|(ip, link)| {
+                other
+                    .addrs
+                    .get(ip)
+                    .is_some_and(|o| o == link || self.shared.contains(ip))
+            })
+            && self.link_local_links == other.link_local_links
+            && self.broadcasts == other.broadcasts
+            && sorted(self) == sorted(other)
+    }
+
     /// The table with `broadcasts` derived from `nets` and `link_local_links` backfilled from
     /// `addrs` (at most [`MAX_ENTRIES`] of each).
     fn with_broadcasts(mut self) -> Self {
@@ -532,13 +554,22 @@ impl State {
         self.generation = self.generation.wrapping_add(1);
     }
 
-    /// Stores a table read at `now_ms`, giving back the one it replaces.
-    fn store_table(&mut self, table: Arc<Table>, local_addrs_truncated: bool, now_ms: u64) -> Arc<Table> {
+    /// Stores a table read at `now_ms`, giving back the one it replaces and whether this changes
+    /// what the last one held: it differs, or the last one had failed or run out.
+    fn store_table(
+        &mut self,
+        table: Arc<Table>,
+        local_addrs_truncated: bool,
+        now_ms: u64,
+    ) -> (Arc<Table>, bool) {
+        let changed = !self.is_fresh(now_ms)
+            || self.local_addrs_truncated != local_addrs_truncated
+            || !self.table.same_as(&table);
         self.fresh_until_ms =
             Some(now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE)));
         self.last_attempt_ms = Some(now_ms);
         self.local_addrs_truncated = local_addrs_truncated;
-        std::mem::replace(&mut self.table, table)
+        (std::mem::replace(&mut self.table, table), changed)
     }
 }
 
@@ -554,6 +585,10 @@ pub struct Interfaces {
     /// Incremented on every refresh outcome (success, truncated, or failure), strictly after
     /// releasing `state.write()`.
     changes: watch::Sender<u64>,
+    /// Incremented with `changes` when a refresh fails, or stores a table that differs from the
+    /// last one or follows a failed or expired one. A refresh that only confirms the table leaves
+    /// it alone, so work begun on the table isn't restarted by every periodic refresh.
+    table_changes: watch::Sender<u64>,
     /// A fixed table stands in for the kernel's ([`crate::testkit`]).
     simulated: bool,
 }
@@ -575,12 +610,14 @@ impl Interfaces {
     fn with_clock(clock: Monotonic, simulated: bool) -> Arc<Self> {
         let (complete_inventory, _) = watch::channel(0);
         let (changes, _) = watch::channel(0);
+        let (table_changes, _) = watch::channel(0);
         Arc::new(Self {
             state: RwLock::new(State::default()),
             clock,
             refresh_now: Notify::new(),
             complete_inventory,
             changes,
+            table_changes,
             simulated,
         })
     }
@@ -674,15 +711,23 @@ impl Interfaces {
         let table = Arc::new(t.with_broadcasts());
         let mut st = self.write();
         let now = self.clock.elapsed_ms();
-        let old = st.store_table(table, local_addrs_truncated, now);
+        let (old, changed) = st.store_table(table, local_addrs_truncated, now);
         drop(st);
         drop(old);
-        self.notify_complete(local_addrs_truncated);
+        self.notify_complete(local_addrs_truncated, changed);
     }
 
-    fn notify_complete(&self, local_addrs_truncated: bool) {
+    fn notify_complete(&self, local_addrs_truncated: bool, changed: bool) {
         if !local_addrs_truncated {
             self.complete_inventory.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        self.notify(changed);
+    }
+
+    /// Announces a refresh outcome, and a table change when `changed`.
+    fn notify(&self, changed: bool) {
+        if changed {
+            self.table_changes.send_modify(|n| *n = n.wrapping_add(1));
         }
         self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -705,7 +750,7 @@ impl Interfaces {
             let now = self.clock.elapsed_ms();
             st.fail(now);
         }
-        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+        self.notify(true);
     }
 
     /// Publishes what a refresh read, or fails the refresh when `deadline_ms` has passed.
@@ -718,17 +763,17 @@ impl Interfaces {
         if now > deadline_ms {
             st.fail(now);
             drop(st);
-            self.changes.send_modify(|n| *n = n.wrapping_add(1));
+            self.notify(true);
             anyhow::bail!(
                 "interface dump finished {} ms past its deadline",
                 now - deadline_ms
             );
         }
         st.store_report(items, truncated);
-        let old = st.store_table(table, dump.local_addrs_truncated, now);
+        let (old, changed) = st.store_table(table, dump.local_addrs_truncated, now);
         drop(st);
         drop(old);
-        self.notify_complete(dump.local_addrs_truncated);
+        self.notify_complete(dump.local_addrs_truncated, changed);
         Ok(())
     }
 
@@ -816,6 +861,12 @@ impl Interfaces {
     /// strictly after releasing `state.write()`.
     pub fn subscribe_changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+
+    /// Subscribes to notifications emitted when a refresh fails or changes the table, not when
+    /// it confirms the same fresh table, strictly after releasing `state.write()`.
+    pub fn subscribe_table_changes(&self) -> watch::Receiver<u64> {
+        self.table_changes.subscribe()
     }
 
     /// Classifies whether `ip` is known to be one of the edge's own addresses, verified not to be
@@ -2239,6 +2290,58 @@ mod tests {
         ifs.apply_refresh(dump_for(&[(1, "lo", "127.0.0.1/8"), (2, "eth0", "10.0.0.1/24")]));
         assert_eq!(generation(), 4);
         assert!(ifs.report().unwrap().available);
+    }
+
+    /// Every refresh is announced to `subscribe_changes`, but only a failed one, or one that
+    /// changes the table, its completeness or its freshness, to `subscribe_table_changes`: a
+    /// probe pass slower than the refresh period still ends (#1516).
+    #[test]
+    fn only_a_failed_or_changed_refresh_is_a_table_change() {
+        let ifs = Interfaces::with_manual_clock();
+        let mut every = ifs.subscribe_changes();
+        let mut table_changes = ifs.subscribe_table_changes();
+        let mut announced = |table_changed: bool| {
+            assert!(every.has_changed().unwrap());
+            every.mark_unchanged();
+            assert_eq!(table_changes.has_changed().unwrap(), table_changed);
+            table_changes.mark_unchanged();
+        };
+        let lo = || dump_for(&[(1, "lo", "127.0.0.1/8")]);
+        let two = || dump_for(&[(1, "lo", "127.0.0.1/8"), (2, "eth0", "10.0.0.1/24")]);
+        // The first table is a change; the same one read again is not.
+        ifs.apply_refresh(lo());
+        announced(true);
+        for _ in 0..3 {
+            ifs.apply_refresh(lo());
+            announced(false);
+        }
+        // A failure is, and so is the same table read once it ends.
+        ifs.mark_unavailable();
+        announced(true);
+        ifs.apply_refresh(lo());
+        announced(true);
+        // A refresh that ends past its deadline fails, also with the same table.
+        ifs.advance_clock(MS);
+        assert!(ifs.publish(lo(), 0).is_err());
+        announced(true);
+        ifs.apply_refresh(lo());
+        announced(true);
+        // The same table after the last one ran out.
+        ifs.advance_clock(MAX_MAPPING_AGE + MS);
+        ifs.apply_refresh(lo());
+        announced(true);
+        // A different table, and the same one omitting a local address.
+        ifs.apply_refresh(two());
+        announced(true);
+        ifs.apply_refresh(two());
+        announced(false);
+        // The same table in another dump order is no change either.
+        ifs.apply_refresh(dump_for(&[(2, "eth0", "10.0.0.1/24"), (1, "lo", "127.0.0.1/8")]));
+        announced(false);
+        let mut truncated = two();
+        truncated.local_addrs_truncated = true;
+        ifs.apply_refresh(truncated);
+        announced(true);
     }
 
     // ---- The netlink reader, against a scripted socket ----
