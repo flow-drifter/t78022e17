@@ -1014,6 +1014,27 @@ pub fn is_complete(b: &Bundle, head: &Head, id: &str, cold_ok: bool) -> bool {
     hot_ok && ip_ok && pat_ok && cold_ok
 }
 
+/// What the config swap waits on for `old`, a version it replaces or drops: `old` and a union's
+/// retained version, which a query may hold through an earlier publication of that union. A
+/// version the new one still retains (`kept`) is left to the retained versions' own accounting.
+fn held_versions(old: &Arc<Bundle>, kept: Option<&Arc<Bundle>>) -> Vec<Held> {
+    std::iter::once(old)
+        .chain(old.previous())
+        .filter(|v| !kept.is_some_and(|k| Arc::ptr_eq(v, k)))
+        .map(|v| Held::of(Arc::downgrade(v)))
+        .collect()
+}
+
+/// `b`'s retained version (a union's), when its cold part reads page files `b`'s doesn't: the
+/// config swap waits for it before the garbage unregisters them. With the bytes only it holds.
+fn retained_cold_of(b: &Bundle) -> Option<(Weak<Bundle>, usize)> {
+    let p = b.previous()?;
+    let (mut reads, mut kept) = (HashSet::new(), HashSet::new());
+    cold_files(p, &mut reads);
+    cold_files(b, &mut kept);
+    (!reads.is_subset(&kept)).then(|| (Arc::downgrade(p), b.previous_bytes()))
+}
+
 /// Every page file the active cold parts read (the previous halves included).
 fn cold_files(b: &Bundle, out: &mut HashSet<String>) {
     fn walk(c: &ColdPart, out: &mut HashSet<String>) {
@@ -3260,19 +3281,9 @@ impl BundleManager {
         ));
         let mut replaced: Vec<Held> = Vec::new();
         let mut restaged: Vec<(Arc<str>, picket_api::logs::BundleVersion)> = Vec::new();
-        // A replaced or dropped union bundle's retained version is waited on too: a query may
-        // hold it through an earlier publication of that union, not the one replaced. A version
-        // the new one still retains is left to the retained versions' accounting below.
-        let held_of = |old: &Arc<Bundle>, kept: Option<&Arc<Bundle>>| -> Vec<Held> {
-            std::iter::once(old)
-                .chain(old.previous())
-                .filter(|v| !kept.is_some_and(|k| Arc::ptr_eq(v, k)))
-                .map(|v| Held::of(Arc::downgrade(v)))
-                .collect()
-        };
         for (k, b) in staged {
             if let Some(old) = ab.bundles.get(k.as_str()) {
-                replaced.extend(held_of(old, b.previous()));
+                replaced.extend(held_versions(old, b.previous()));
             }
             let k: Arc<str> = k.into();
             restaged.push((Arc::clone(&k), b.versions()));
@@ -3285,9 +3296,7 @@ impl BundleManager {
         // a phase that stopped part-way) goes too.
         ab.bundles.retain(|k, old| {
             let named = cfg.bundles.contains_key(&**k);
-            if !named {
-                replaced.extend(held_of(&*old, None));
-            }
+            replaced.extend(held_versions(old, None).into_iter().filter(|_| !named));
             named
         });
         self.cold_base
@@ -3306,14 +3315,7 @@ impl BundleManager {
             .iter_mut()
             .filter(|(_, b)| !b.layer().is_empty() || b.previous().is_some())
             .map(|(k, b)| {
-                if let Some(p) = b.previous() {
-                    let (mut reads, mut kept) = (HashSet::new(), HashSet::new());
-                    cold_files(p, &mut reads);
-                    cold_files(b, &mut kept);
-                    if !reads.is_subset(&kept) {
-                        retained_cold.push((Arc::downgrade(p), b.previous_bytes()));
-                    }
-                }
+                retained_cold.extend(retained_cold_of(b));
                 dropped_layers.push((
                     b.layer().iter().map(OverridesPart::weak).collect(),
                     b.previous().map(Arc::downgrade),
@@ -3487,12 +3489,7 @@ impl BundleManager {
                         .await;
                 }
             },
-            async {
-                if !retained_cold.is_empty() {
-                    self.wait_directories_freed(&retained_cold, "the retained versions of union bundles")
-                        .await;
-                }
-            }
+            self.wait_directories_freed(&retained_cold, "the retained versions of union bundles")
         );
         self.prune_heads(edge);
         self.gc(edge).await;
