@@ -3080,7 +3080,9 @@ function buildDetachedProviderBase(opts: {
     // A field reset before detaching still falls back to Core's default, as the form shows it.
     for (const key of resetSet) Reflect.deleteProperty(config, key);
     const next: FeedProviderDef = { ...stored, preset: null, config };
-    if (effective.trigger !== undefined) next.trigger = structuredClone(effective.trigger);
+    // A schedule reset pending before detaching drops the trigger to Core's default, as the form says.
+    if (resetTrigger) delete next.trigger;
+    else if (effective.trigger !== undefined) next.trigger = structuredClone(effective.trigger);
     return next;
   }
 
