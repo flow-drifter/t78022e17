@@ -11,7 +11,8 @@
 //! - **Watched:** conditions on their way to an alert: an offline edge, or a condition an edge
 //!   holds (offline or not), whose alert has a delay that has not passed and is not open. Core
 //!   counts an edge's time offline as its status says (`offline_since`, never from before core's
-//!   start).
+//!   start), and `edge_unifi_controller` from no earlier than the end of the edge's start
+//!   allowance, as the alert does (`edges::status::start_allowance_end`).
 //! - **Counts:** the open alerts by area, severity and kind, exact.
 //!
 //! The words (what an alert means, what to do) stay the UI's: core says what there is.
@@ -26,6 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use super::error::{ApiQuery, ApiResult};
 use crate::alerts::{Alert, AlertCounts, AlertFilter, AlertState, Severity};
+use crate::edges::status;
+use crate::error::CoreError;
 use crate::state::SharedState;
 
 /// The most open alerts one attention read groups; past it the answer says it is partial.
@@ -215,21 +218,40 @@ pub async fn watched(
         // The live set, as the watcher counts it: a hello's conditions before the first
         // heartbeat, and the last report's while the edge is offline.
         let live = s.edges.hub.live(id);
+        // The end of the edge's start allowance, read once, when a condition waits for it.
+        let mut start_end = None;
         for c in &live.conditions {
             let Some((kind, _)) = crate::edges::status::condition_alert(&c.kind) else {
                 continue;
             };
-            push(
-                kind.kind(),
-                id,
-                c.key.clone(),
-                c.since,
-                settings.alerts.threshold(kind).as_secs(),
-            );
+            let mut since = c.since;
+            if status::counts_after_start(&settings.alerts, kind) {
+                if start_end.is_none() {
+                    start_end = Some(start_allowance_end(s, id, now).await?);
+                }
+                if let Some(Some(end)) = start_end {
+                    since = since.max(end);
+                }
+            }
+            let after = settings.alerts.threshold(kind).as_secs();
+            push(kind.kind(), id, c.key.clone(), since, after);
         }
     }
     out.sort_by(|a, b| a.alert_at.cmp(&b.alert_at).then(a.key.cmp(&b.key)));
     Ok(out)
+}
+
+/// The end of `edge`'s start allowance ([`status::start_allowance_end`]).
+async fn start_allowance_end(s: &SharedState, edge: &str, now: Timestamp) -> ApiResult<Option<Timestamp>> {
+    let edge = edge.to_owned();
+    let end = s
+        .db
+        .read(move |c| {
+            let end = status::start_allowance_end(c, &edge, now)?;
+            Ok::<_, CoreError>(end)
+        })
+        .await?;
+    Ok(end)
 }
 
 pub async fn attention(State(s): State<SharedState>) -> ApiResult<Json<Attention>> {

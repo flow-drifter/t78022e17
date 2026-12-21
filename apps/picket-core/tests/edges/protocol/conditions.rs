@@ -1530,6 +1530,19 @@ async fn beat(
     );
 }
 
+/// When `GET /attention` says the condition alert `key` will be raised, while it is watched.
+async fn alert_at(c: &common::Core, key: &str) -> Option<String> {
+    let a: Value = common::feeds::ui(c, reqwest::Method::GET, "/attention")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let w = a["watched"].as_array()?.iter().find(|w| w["key"] == key)?;
+    w["alert_at"].as_str().map(str::to_owned)
+}
+
 /// An edge's `unifi_controller` condition (`unreachable`), held `held_s` at `now`.
 fn unreachable_since(now: Timestamp, held_s: i64) -> Value {
     json!([{"kind": "unifi_controller", "key": "unreachable",
@@ -1542,7 +1555,9 @@ fn unreachable_since(now: Timestamp, held_s: i64) -> Value {
 /// about 70 s. At the default delay `edge_unifi_controller` counts from no earlier than two
 /// minutes after core first heard from the edge's new start, so that start raises nothing. A
 /// failure later in the same start waits only its minute, and one that lasts past a start is
-/// raised three minutes after it, reopening the same alert. Each clears when the condition does.
+/// raised three minutes after it, reopening the same alert. Each clears when the condition does,
+/// and `GET /attention` says when each will be raised. A reconnect in the same start, as after
+/// a restart of core, has no allowance.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
     let t0 = Timestamp::now();
@@ -1563,6 +1578,8 @@ async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
     beat(&c, &mut ws, &a.id, "b1", 35, Some(35)).await;
     watch().await.unwrap();
     assert!(!alert_open(&c, &key).await, "held 35 s");
+    let at = |t: Timestamp, s: i64| Some(ts(t + jiff::SignedDuration::from_secs(s)));
+    assert_eq!(alert_at(&c, &key).await, at(t0, 180));
     time.advance(secs(40));
     beat(&c, &mut ws, &a.id, "b1", 75, Some(75)).await;
     watch().await.unwrap();
@@ -1573,12 +1590,19 @@ async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
     watch().await.unwrap();
     assert!(c.state.alerts.get_by_key(&key).await.unwrap().is_none());
 
-    // Later in the same start (135 s into it) the controller stops answering: the delay counts
-    // from when that began.
+    // Later in the same start (135 s into it), on a new session, the controller stops
+    // answering: the delay counts from when that began.
+    drop(ws);
     time.advance(secs(60));
+    let t = time.now();
+    let mut h = hello("b1");
+    h["ts"] = json!(ts(t));
+    h["conditions"] = unreachable_since(t, 5);
+    let (mut ws, _) = a.session(h).await;
     beat(&c, &mut ws, &a.id, "b1", 140, Some(5)).await;
     watch().await.unwrap();
     assert!(!alert_open(&c, &key).await, "held 5 s");
+    assert_eq!(alert_at(&c, &key).await, at(t, 55));
     time.advance(secs(54));
     watch().await.unwrap();
     assert!(!alert_open(&c, &key).await, "held 59 s");
@@ -1613,6 +1637,7 @@ async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
     beat(&c, &mut ws, &a.id, "b2", 75, Some(75)).await;
     watch().await.unwrap();
     assert!(!alert_open(&c, &key).await, "70 s into the start");
+    assert_eq!(alert_at(&c, &key).await, at(t1, 180));
     time.advance(secs(109));
     beat(&c, &mut ws, &a.id, "b2", 184, Some(184)).await;
     watch().await.unwrap();

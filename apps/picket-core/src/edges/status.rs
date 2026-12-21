@@ -32,7 +32,7 @@
 //! - **Conditions → alerts:** a condition raises its alert once it has held for the
 //!   kind's threshold, counted on core's clock from how long the edge says it has held
 //!   ([`rebase_conditions`]), and `edge_unifi_controller` at its default delay from no earlier
-//!   than two minutes into the edge's start (`counted_from_in`); every hello and stored
+//!   than two minutes into the edge's start ([`start_allowance_end`]); every hello and stored
 //!   heartbeat resolves each of the edge's open condition alerts its list doesn't carry
 //!   (whatever the previous report said); while the edge
 //!   is offline its conditions stay as last stored (and keep counting towards their thresholds);
@@ -490,10 +490,9 @@ pub struct ConditionAlert {
     pub key: Option<String>,
     pub since: Timestamp,
     pub threshold: Duration,
-    /// `threshold` counts from no earlier than
-    /// [`crate::alerts::kinds::UNIFI_CONTROLLER_START_S`] after core first heard from the edge's
-    /// current start (`counted_from_in`): `edge_unifi_controller` at its default delay, so a
-    /// gateway reboot's slow controller start raises nothing (#1552).
+    /// `threshold` counts from no earlier than the end of the edge's start allowance
+    /// ([`counts_after_start`], [`start_allowance_end`]), so a gateway reboot's slow controller
+    /// start raises nothing (#1552).
     pub after_start: bool,
 }
 
@@ -544,8 +543,7 @@ impl ConditionContext {
                 key: c.key.clone(),
                 since: c.since,
                 threshold: self.settings.alerts.threshold(delayed),
-                after_start: kind == crate::alerts::delayed::EDGE_UNIFI_CONTROLLER.kind()
-                    && !self.settings.alerts.overridden(kind),
+                after_start: counts_after_start(&self.settings.alerts, delayed),
             });
         }
         out
@@ -557,31 +555,39 @@ pub fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) -> Vec
     condition_context(state, edge).alerts(list)
 }
 
-/// When a held condition's threshold starts counting: `since`, or for one
-/// [`ConditionAlert::after_start`] no earlier than the start allowance after core first heard
-/// from the edge's current start (its hello's boot, `edge_boots.first_seen`). A restart of core
-/// keeps that time, so only a new start of the edge, such as a gateway reboot, delays the alert.
-fn counted_from_in(
-    tx: &Transaction<'_>,
+/// Whether `kind`'s delay counts from no earlier than [`start_allowance_end`]:
+/// `edge_unifi_controller` at its default delay. A delay set in `alerts.delays` counts from when
+/// the condition began.
+pub fn counts_after_start(
+    alerts: &crate::settings::AlertsSettings,
+    kind: crate::alerts::Delayed,
+) -> bool {
+    kind == crate::alerts::delayed::EDGE_UNIFI_CONTROLLER && !alerts.overridden(kind.kind())
+}
+
+/// When the start allowance ([`crate::alerts::kinds::UNIFI_CONTROLLER_START_S`]) of `edge`'s
+/// current start ends: counted from when core first heard from that start (its hello's boot,
+/// `edge_boots.first_seen`), which a restart of core keeps, so only a new start of the edge,
+/// such as a gateway reboot, has one. `None` without a current start, or when core's clock has
+/// since stepped back from a `first_seen` more than a minute ahead of it.
+pub fn start_allowance_end(
+    c: &rusqlite::Connection,
     edge: &str,
-    a: &ConditionAlert,
-    since: Timestamp,
-) -> rusqlite::Result<Timestamp> {
-    if !a.after_start {
-        return Ok(since);
-    }
-    let first_seen: Option<String> = tx.query_row(
+    now: Timestamp,
+) -> rusqlite::Result<Option<Timestamp>> {
+    let first_seen: Option<String> = c.query_row(
         "SELECT max(first_seen) FROM edge_boots
           WHERE edge_id = ?1 AND edge_version IS NOT NULL AND superseded_at IS NULL",
         [edge],
         |r| r.get(0),
     )?;
+    let ahead = now.as_second().saturating_add(crate::unifi::MAX_SKEW_S);
     let start = jiff::SignedDuration::from_secs(crate::alerts::kinds::UNIFI_CONTROLLER_START_S);
     Ok(first_seen
         .as_deref()
         .and_then(crate::util::parse_ts)
-        .and_then(|t| t.checked_add(start).ok())
-        .map_or(since, |t| since.max(t)))
+        .filter(|t| t.as_second() <= ahead)
+        .and_then(|t| t.checked_add(start).ok()))
 }
 
 /// A held condition's alert in `tx`: raised once past its threshold, and while open its title
@@ -595,7 +601,11 @@ fn condition_alert_in(
     now: Timestamp,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
-    let since = counted_from_in(tx, edge, a, since)?;
+    let since = if a.after_start {
+        start_allowance_end(tx, edge, now)?.map_or(since, |end| since.max(end))
+    } else {
+        since
+    };
     if alerts.condition_in(tx, &a.spec, Some(since), a.threshold, now, ch)? {
         alerts.refresh_open_in(tx, &a.spec, ch)?;
     }
