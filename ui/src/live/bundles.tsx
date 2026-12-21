@@ -1218,7 +1218,7 @@ function BundleSettingsPanel({
         name={bundle.name || bundle.id}
         references={refsQuery.data}
         referencesPending={refsQuery.isPending}
-        referencesError={refsQuery.isError && !refsQuery.data}
+        referencesError={refsQuery.isError}
         onRetryReferences={() => void refsQuery.refetch()}
         disabledReason={bundle.system ? "Built-in system bundles cannot be deleted." : undefined}
         onDelete={handleDelete}

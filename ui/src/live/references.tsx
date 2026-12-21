@@ -521,14 +521,14 @@ function UnavailableDeleteAction({
   noun: string;
   reason: string;
   showRetry: boolean;
-  onRetry?: () => void;
+  onRetry: () => void;
 }>) {
   const unavailable = (
     <UnavailableAction reason={reason}>
       <Trash2 size={14} /> Delete {noun}
     </UnavailableAction>
   );
-  if (!showRetry || !onRetry) return unavailable;
+  if (!showRetry) return unavailable;
   return (
     <div className="live-conflict-actions">
       {unavailable}

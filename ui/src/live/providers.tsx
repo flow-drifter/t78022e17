@@ -3429,7 +3429,7 @@ function ProviderSettingsTab({
         name={provider.name || provider.id}
         references={refsQuery.data}
         referencesPending={refsQuery.isPending}
-        referencesError={refsQuery.isError && !refsQuery.data}
+        referencesError={refsQuery.isError}
         onRetryReferences={() => void refsQuery.refetch()}
         disabledReason={provider.system ? "Built-in system providers cannot be deleted." : undefined}
         onDelete={handleDelete}
