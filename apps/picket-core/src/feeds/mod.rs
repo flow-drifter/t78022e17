@@ -349,6 +349,10 @@ struct ProviderRt {
     route_retry_at: Option<Timestamp>,
     /// Loaded from the stored state at start, before the first reload gave it its definition.
     restored: bool,
+    /// Its place in the start's spread of overdue checks ([`START_SPREAD_S`]): while its schedule
+    /// is overdue, its check waits for this. It ends when this time passes, a check starts, the
+    /// schedule falls due later or a cause wants a check at once.
+    start_spread: Option<Timestamp>,
     generations: ProviderGenerations,
     /// Monotonic incarnation ID minted when a provider runtime is created or recreated, so a
     /// `trigger_edited` commit distinguishes delete/recreate from non-trigger reload edits.
@@ -439,7 +443,8 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
         }
         (_, t) => t,
     };
-    let due = schedule::provider_due(&schedule::ProviderDue {
+    let now_wanted = p.force || p.cause.is_some_and(Cause::now_wanted);
+    let mut due = schedule::provider_due(&schedule::ProviderDue {
         now,
         trigger: &def.trigger,
         // A first check (a new provider, or a feed created again once its purge is done)
@@ -448,8 +453,17 @@ fn recompute_due_in(i: &mut Inner, provider: &str, now: Timestamp) {
         asks,
         trigger_next,
         globs: def.has_globs(),
-        now_wanted: p.force || p.cause.is_some_and(Cause::now_wanted),
+        now_wanted,
     });
+    // Checks overdue after a start keep their places in its spread, however often the schedule
+    // is recomputed meanwhile.
+    if let Some(spread) = p.start_spread {
+        if now_wanted || due > now || spread <= now {
+            p.start_spread = None;
+        } else {
+            due = spread;
+        }
+    }
     // An explicit retry holds whatever the schedule says.
     let mut next_due = match p.retry_at {
         Some(r) if r > now => due.max(r),
@@ -1976,6 +1990,7 @@ impl Feeds {
                     p.checking = true;
                     p.force = false;
                     p.retry_at = None;
+                    p.start_spread = None;
                     p.route_retry_at = None;
                     p.edited_during = false;
                     let first = std::mem::take(&mut p.first);
@@ -2255,6 +2270,7 @@ impl Feeds {
                         // A retry or back-off is the old provider's: the end of its check, if it
                         // still runs, drops the one it leaves too ([`Feeds::complete`]).
                         p.retry_at = None;
+                        p.start_spread = None;
                         p.incarnation = next_nonzero_u64(&mut i.next_schedule_gen);
                         p.schedule_gen = next_nonzero_u64(&mut i.next_schedule_gen);
                         p.schedule_retry = None;
@@ -2701,6 +2717,8 @@ impl Feeds {
                                     }
                                     if let Some(pr) = i.providers.get_mut(&p) {
                                         pr.trigger_next = trigger_next;
+                                        // The new schedule decides, without the start's spread.
+                                        pr.start_spread = None;
                                         pr.schedule_gen = new_gen;
                                         pr.trigger_commit_gen = pr.trigger_commit_gen.wrapping_add(1);
                                         if let Some(g) = snap_retry_gen
@@ -2916,6 +2934,8 @@ fn start_decision(
         p.queued = Some(Cause::merge(p.queued, cause));
         return Err(Triggered::Queued);
     }
+    // An explicit check ends the provider's place in the start's spread.
+    p.start_spread = None;
     let min = jiff::SignedDuration::from_secs(crate::util::sat_i64(def.trigger.min_interval().as_secs()));
     if let Some(lc) = p.last_check
         && picket_api::time::saturating_add(lc, min) > now
@@ -3074,6 +3094,33 @@ impl Drop for FollowUpGuard {
     }
 }
 
+/// Loads the `n`th provider's stored state at start, before the first reload gives it its
+/// definition.
+fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderState, now: Timestamp) {
+    let incarnation = next_nonzero_u64(&mut i.next_schedule_gen);
+    let p = i.providers.entry(id).or_default();
+    p.incarnation = incarnation;
+    p.restored = true;
+    p.last_check = st.last_check_at;
+    // A due time in the past (core was down) spreads over the first minute.
+    let spread = jiff::SignedDuration::from_secs(crate::util::sat_i64(n).saturating_mul(7) % START_SPREAD_S);
+    p.start_spread = Some(now + spread);
+    p.trigger_next = st.next_check_at;
+    p.cause = match (st.nudged_at, st.due_cause.as_deref()) {
+        // A nudge recorded before a restart: due at once (subject to any persisted SQS
+        // failure retry backoff).
+        (Some(_), _) => Some(Cause::Sqs),
+        (None, Some(c)) if Cause::parse(c).now_wanted() => Some(Cause::parse(c)),
+        _ => None,
+    };
+    p.retry_at = st.sqs_retry_at.filter(|r| *r > now);
+    let mut due = st.next_check_at.unwrap_or(now).max(now + spread);
+    if let Some(r) = p.retry_at {
+        due = due.max(r);
+    }
+    p.due = Some(due);
+}
+
 /// Starts the feeds runtime (after the database is open, before serving): forgets runs a stop
 /// interrupted, loads the providers and feeds and their schedules, rebuilds the learners, and
 /// starts the loop, the config watcher, the SQS polls and the timers.
@@ -3136,28 +3183,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
             f.floor = schedule::expires_floor(st.last_download_at, st.expires_s);
         }
         for (n, (id, st)) in pstates.into_iter().enumerate() {
-            let incarnation = next_nonzero_u64(&mut i.next_schedule_gen);
-            let p = i.providers.entry(id).or_default();
-            p.incarnation = incarnation;
-            p.restored = true;
-            p.last_check = st.last_check_at;
-            // A due time in the past (core was down) spreads over the first minute.
-            let spread =
-                jiff::SignedDuration::from_secs(crate::util::sat_i64(n).saturating_mul(7) % START_SPREAD_S);
-            p.trigger_next = st.next_check_at;
-            p.cause = match (st.nudged_at, st.due_cause.as_deref()) {
-                // A nudge recorded before a restart: due at once (subject to any persisted SQS
-                // failure retry backoff).
-                (Some(_), _) => Some(Cause::Sqs),
-                (None, Some(c)) if Cause::parse(c).now_wanted() => Some(Cause::parse(c)),
-                _ => None,
-            };
-            p.retry_at = st.sqs_retry_at.filter(|r| *r > now);
-            let mut due = st.next_check_at.unwrap_or(now).max(now + spread);
-            if let Some(r) = p.retry_at {
-                due = due.max(r);
-            }
-            p.due = Some(due);
+            restore_provider(i, n, id, &st, now);
         }
     });
     state.feeds.reload(state).await;
@@ -3566,6 +3592,145 @@ mod lifecycle_tests {
         );
         assert_eq!(f.paused_until("github"), None);
         assert_eq!(f.paused_until("http:https://b.example"), Some(now + max));
+    }
+
+    /// A start spreads restored providers' overdue checks over `START_SPREAD_S`, and its reload
+    /// and later recomputations keep that spread (#1497). A schedule or ask due later, a cause due
+    /// at once, a disabled provider and a recovered schedule edit aren't held to it.
+    #[test]
+    fn a_start_spreads_overdue_checks_through_its_reload() {
+        let t0: Timestamp = "2026-06-15T12:00:00Z".parse().unwrap();
+        let time = crate::clock::ManualTime::starting_at(t0);
+        let f = Feeds {
+            clock: Arc::new(crate::clock::Clock::with_time(Some(time.clone()))),
+            ..Feeds::default()
+        };
+        let dynamic = Trigger::Dynamic {
+            min_interval: DurationStr::secs(0),
+        };
+        let cron = Trigger::Cron {
+            cron: "0 0 1 1 *".into(),
+            jitter: DurationStr::secs(0),
+            min_interval: DurationStr::secs(0),
+        };
+        // Last checked two hours ago: a dynamic provider without feeds lists hourly, overdue.
+        let overdue = store::ProviderState {
+            last_check_at: Some(t0 - secs(2 * 3600)),
+            ..Default::default()
+        };
+        let mut later = overdue.clone();
+        later.next_check_at = Some(t0 + secs(10));
+        let mut check_now = overdue.clone();
+        check_now.due_cause = Some("check_now".into());
+        let mut dirty = overdue.clone();
+        dirty.next_check_at = Some(t0 - secs(3600));
+        dirty.schedule_dirty = true;
+        // In load order: the `n`th one's place in the spread is `7n mod 60` s.
+        let stored = vec![
+            ("a", &dynamic, true, overdue.clone()),
+            ("b", &dynamic, true, overdue.clone()),
+            ("c", &cron, true, later),
+            ("d", &dynamic, true, overdue.clone()),
+            ("e", &dynamic, false, overdue.clone()),
+            ("f", &dynamic, true, check_now),
+            ("g", &dynamic, true, overdue.clone()),
+            ("h", &dynamic, true, overdue.clone()),
+            ("i", &dynamic, true, overdue),
+            ("j", &cron, true, dirty),
+        ];
+        f.with(|i| {
+            for (n, (id, _, _, st)) in stored.iter().enumerate() {
+                restore_provider(i, n, id.to_string(), st, t0);
+            }
+            // g's feed asks for a check before g's place in the spread.
+            i.feeds.insert(
+                "g1".into(),
+                FeedRt {
+                    def: Some(FeedDef {
+                        id: "g1".into(),
+                        provider: Some("g".into()),
+                        ..Default::default()
+                    }),
+                    ask: Some(t0 + secs(20)),
+                    ..Default::default()
+                },
+            );
+        });
+        // A reload, as `apply_reload` does it: every provider gets its definition, then its due
+        // time is recomputed.
+        let reload = || {
+            for &(id, trigger, enabled, _) in &stored {
+                f.with(|i| {
+                    let p = i.providers.get_mut(id).unwrap();
+                    p.restored = false;
+                    p.def = Some(FeedProviderDef {
+                        id: id.into(),
+                        module: "http".into(),
+                        trigger: trigger.clone(),
+                        enabled,
+                        ..Default::default()
+                    });
+                });
+                f.recompute_due(id);
+            }
+        };
+        let due = |id: &str| f.next_due(id);
+        let started = |now: Timestamp| -> Vec<String> {
+            let work = f.take_due(now);
+            work.providers.into_iter().map(|(id, _)| id).collect()
+        };
+
+        // The start's own reload.
+        reload();
+        assert!(due("a").unwrap() <= t0, "the first one is due at once");
+        assert_eq!(due("b"), Some(t0 + secs(7)));
+        assert_eq!(due("d"), Some(t0 + secs(21)));
+        assert_eq!(due("h"), Some(t0 + secs(49)));
+        assert_eq!(due("i"), Some(t0 + secs(56)));
+        assert!(due("i").unwrap() < t0 + secs(START_SPREAD_S));
+        assert_eq!(due("j"), Some(t0 + secs(3)));
+        assert_eq!(due("c"), Some(t0 + secs(10)), "a later schedule keeps its time");
+        assert_eq!(due("e"), None, "a disabled provider isn't scheduled");
+        assert_eq!(due("f"), Some(t0), "a stored Check now is due at once");
+        assert_eq!(due("g"), Some(t0 + secs(20)), "a later ask keeps its time");
+        // The start then recovers j's pending schedule edit (`trigger_edited`): the new schedule
+        // decides.
+        f.with(|i| {
+            i.providers.get_mut("j").unwrap().trigger_next = Some(t0 + secs(1800));
+            recompute_due_in(i, "j", t0);
+        });
+        assert_eq!(due("j"), Some(t0 + secs(1800)));
+
+        // "Check now" during the spread is due at once.
+        time.advance(Duration::from_secs(1));
+        f.want_now("i", Cause::CheckNow);
+        assert_eq!(due("i"), Some(t0 + secs(1)));
+
+        // An unrelated reload during the spread keeps the places still to come.
+        time.advance(Duration::from_secs(7));
+        reload();
+        assert!(due("b").unwrap() <= t0 + secs(8), "b's place has come");
+        assert_eq!(due("d"), Some(t0 + secs(21)));
+        assert_eq!(due("h"), Some(t0 + secs(49)));
+        assert_eq!(due("c"), Some(t0 + secs(10)));
+        assert_eq!(due("g"), Some(t0 + secs(20)));
+        assert_eq!(due("j"), Some(t0 + secs(1800)));
+        assert_eq!(due("e"), None);
+
+        // A "Check now" that starts at once ends h's place: a check that leaves the provider due
+        // (a voided one) isn't held back to that place again.
+        f.with(|i| {
+            let r = start_decision(f.registry(), i, "h", Cause::CheckNow, t0 + secs(8));
+            assert!(r.is_ok(), "{r:?}");
+            i.providers.get_mut("h").unwrap().checking = false;
+            recompute_due_in(i, "h", t0 + secs(8));
+        });
+        assert!(due("h").unwrap() <= t0 + secs(8), "h is due again at once");
+
+        // The checks start across the spread.
+        assert_eq!(started(t0 + secs(8)), ["a", "b", "f", "h", "i"]);
+        assert_eq!(started(t0 + secs(21)), ["c", "d", "g"]);
+        assert!(started(t0 + secs(49)).is_empty());
     }
 
     #[test]
