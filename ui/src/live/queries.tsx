@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { useInfiniteQuery, useQuery, type QueryClient } from "@tanstack/react-query";
+import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Funnel, Globe, X } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { ApiError, errorMessage } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -54,6 +54,12 @@ const MAX_EXPORT_PAGES = 10;
 const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export const FOLLOW_TICK_MS = 3_000;
+/**
+ * How long a Follow read may take, body included, before it fails. Follow waits for its reads
+ * before it advances, so one that never finishes would freeze the view; a slow read may still
+ * span several ticks.
+ */
+const FOLLOW_READ_LIMIT_MS = 30_000;
 
 interface ResolvedLiveQueryWindow {
   from: string;
@@ -1312,6 +1318,34 @@ function nextFollowSnapshot(params: {
   };
 }
 
+/**
+ * A read issued while Follow is on: its signal also aborts once the read, body included, outlasts
+ * FOLLOW_READ_LIMIT_MS, so it fails like any other refresh (the stale notice) and the next tick
+ * can try again. The time counts from the request, never while a read waits to be sent.
+ */
+async function followRead<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  const stalled = new ApiError(0, "stalled", `Core did not finish answering within ${FOLLOW_READ_LIMIT_MS / 1000} seconds.`);
+  const cancel = () => {
+    controller.abort(signal.reason);
+  };
+  const timer = window.setTimeout(() => {
+    controller.abort(stalled);
+  }, FOLLOW_READ_LIMIT_MS);
+  if (signal.aborted) cancel();
+  else signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return await read(controller.signal);
+  } catch (e) {
+    // However the read ended once stopped (a cancelled fetch, an error status whose body stalled),
+    // the stall is what to report.
+    throw controller.signal.reason === stalled ? stalled : e;
+  } finally {
+    window.clearTimeout(timer);
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
 /** Whether a Follow read is fetching, or paused before sending while the browser is offline. */
 export function isFollowRefreshInFlight(qc: QueryClient): boolean {
   const pending = (queryKey: readonly unknown[]) =>
@@ -2207,15 +2241,20 @@ export function LiveQueriesPage({
   // Disable per-tick retries while Follow advances every 3s so transient failures surface immediately
   // instead of being cancelled by the next tick before exponential retry backoff settles.
   const followRetryOption = following ? { retry: false as const } : {};
+  // Only reads issued while Follow is on are bounded; ordinary reads may take as long as they need.
+  const bounded = <T,>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>) =>
+    following ? followRead(signal, read) : read(signal);
 
   const logsQuery = useInfiniteQuery({
     queryKey: qk.logs(listFilter),
     queryFn: ({ pageParam, signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/logs", {
-          params: { query: { ...buildLogApiQuery(listFilter, pageParam), limit: 100 } },
-          signal,
-        }),
+      bounded(signal, (readSignal) =>
+        unwrap(
+          client.GET("/api/ui/v1/logs", {
+            params: { query: { ...buildLogApiQuery(listFilter, pageParam), limit: 100 } },
+            signal: readSignal,
+          }),
+        ),
       ),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (last) => last.next_cursor ?? undefined,
@@ -2228,15 +2267,38 @@ export function LiveQueriesPage({
   const totalsQuery = useQuery({
     queryKey: qk.logTotals(scopeFilter),
     queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/logs/totals", {
-          params: { query: buildLogApiQuery(scopeFilter) },
-          signal,
-        }),
+      bounded(signal, (readSignal) =>
+        unwrap(
+          client.GET("/api/ui/v1/logs/totals", {
+            params: { query: buildLogApiQuery(scopeFilter) },
+            signal: readSignal,
+          }),
+        ),
       ),
     placeholderData: (prev, prevQuery) => followPlaceholderValue(followPlaceholder, totalsScopeKey, prev, prevQuery),
     enabled: queryEnabled,
     ...followRetryOption,
+  });
+
+  // Follow switched on for the window already being read (within the same second) joins the read
+  // already out or waiting offline, which was set up unbounded and would hold Follow's ticks for as
+  // long as it stalls: cancel it and read that window again, bounded.
+  const qc = useQueryClient();
+  const logsKey = hashKey(qk.logs(listFilter));
+  const totalsKey = hashKey(qk.logTotals(scopeFilter));
+  const beforeFollow = useRef({ following, logsKey, totalsKey });
+  useEffect(() => {
+    const before = beforeFollow.current;
+    beforeFollow.current = { following, logsKey, totalsKey };
+    if (!following || before.following) return;
+    const readAgain = (queryKey: readonly unknown[]) => {
+      if ((qc.getQueryCache().find({ queryKey, exact: true })?.state.fetchStatus ?? "idle") === "idle") return;
+      void qc
+        .cancelQueries({ queryKey, exact: true })
+        .then(() => qc.refetchQueries({ queryKey, exact: true, type: "active" }));
+    };
+    if (before.logsKey === logsKey) readAgain(qk.logs(listFilter));
+    if (before.totalsKey === totalsKey) readAgain(qk.logTotals(scopeFilter));
   });
 
   const flagged = useMemo(() => flaggedDomainsOf(openAlertsQuery.data), [openAlertsQuery.data]);
