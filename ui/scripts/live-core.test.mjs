@@ -83,7 +83,11 @@ async function launchCore(dataDir, { anyPort = true, env = {} } = {}) {
   const args = ["run", ...(anyPort ? ["--any-port"] : []), "--data-dir", dataDir];
   const child = spawn(CORE_BIN, args, {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, RUST_LOG: "info", NO_COLOR: "1", ...env },
+    // Core refuses time-dated work (inventory uploads, LAN CA rotation) until it trusts the
+    // host's clock, and a CI runner can report its clock unsynchronised for over a minute, longer
+    // than any bounded wait here. These tests don't exercise clock sync, so state that the host
+    // keeps time, as the container image does. Core's Rust tests cover the unsynchronised refusals.
+    env: { ...process.env, RUST_LOG: "info", NO_COLOR: "1", PICKET_CLOCK_SYNCED: "1", ...env },
   });
 
   const { adminUrl, edgeHost, edgePort } = await new Promise((resolve, reject) => {
@@ -5400,9 +5404,7 @@ function buildClientsE2eInventory({ readId, generation, observedAt, laptopName, 
 }
 
 test("populated Client Devices exercises inventory, Activity, related links, write reload/readback/activation, named access, and temporary access against real picket-core", async (t) => {
-  const { core, browser } = await startTestEnvironment(t, "live-core-clients-e2e-", {
-    env: { PICKET_CLOCK_SYNCED: "1" },
-  });
+  const { core, browser } = await startTestEnvironment(t, "live-core-clients-e2e-");
   const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
   const page = await context.newPage();
   page.setDefaultTimeout(20_000);
@@ -5782,7 +5784,7 @@ test("LAN CA rotation keeps the verified replacement available until acknowledge
 });
 
 test("inactive assignments block profile deletion until removed after controller replacement", async (t) => {
-  const { core, browser } = await startTestEnvironment(t, "live-core-bindings-", { env: { PICKET_CLOCK_SYNCED: "1" } });
+  const { core, browser } = await startTestEnvironment(t, "live-core-bindings-");
   const page = await browser.newPage({ ignoreHTTPSErrors: true });
   page.setDefaultTimeout(10_000);
   await page.goto(core.adminUrl);
@@ -5826,7 +5828,7 @@ test("inactive assignments block profile deletion until removed after controller
 });
 
 test("provider archive membership survives a replaced held update during alert review", async (t) => {
-  const { core, browser } = await startTestEnvironment(t, "live-core-files-", { env: { PICKET_CLOCK_SYNCED: "1" } });
+  const { core, browser } = await startTestEnvironment(t, "live-core-files-");
   const page = await browser.newPage({ ignoreHTTPSErrors: true });
   page.setDefaultTimeout(10_000);
   await page.goto(core.adminUrl);
@@ -5956,9 +5958,7 @@ test("dataset recovery takes precedence over stale gateway, controller, lookup a
 });
 
 test("provider files reject stale source writes across concurrent sessions and recover vanished files without losing formats", async (t) => {
-  const { core, browser } = await startTestEnvironment(t, "live-core-source-bind-", {
-    env: { PICKET_CLOCK_SYNCED: "1" },
-  });
+  const { core, browser } = await startTestEnvironment(t, "live-core-source-bind-");
   const ctxA = await browser.newContext({ ignoreHTTPSErrors: true });
   const ctxB = await browser.newContext({ ignoreHTTPSErrors: true });
   t.after(async () => {
