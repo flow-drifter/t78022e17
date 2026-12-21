@@ -325,15 +325,23 @@ fn spawn_probe_as_uid(uid: u32, gid: u32, target: &ProbeTarget, timeout_secs: f6
 
 /// Parses `ip -4 route show table all` or `ip -6 route show table all` output to collect every
 /// default-route output interface across main and policy routing tables (e.g. UniFi tables 201+).
+///
+/// A multipath default route prints a header line (`default ...`, or a bare `default`) followed
+/// by one indented `nexthop ... dev <iface>` line per path; those lines belong to the route above
+/// them.
 pub fn parse_ip_route_default_ifaces(ip_route_stdout: &str) -> Vec<String> {
     let mut ifaces = BTreeSet::new();
+    let mut in_default_route = false;
     for line in ip_route_stdout.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("default ") {
+        if !line.starts_with(char::is_whitespace) {
+            let header = line.trim_end();
+            in_default_route = header == "default" || header.starts_with("default ");
+        }
+        if !in_default_route {
             continue;
         }
         // Skip unreachable / blackhole / prohibit default routes that carry no output device.
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+        let tokens: Vec<&str> = line.split_whitespace().collect();
         for pair in tokens.windows(2) {
             if pair[0] == "dev" && pair[1] != "lo" {
                 ifaces.insert(pair[1].to_string());
@@ -2045,6 +2053,50 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         let fails = check_default_routes_against_lan(&["br+".to_string()], &v4_ifaces, &v6_ifaces);
         assert_eq!(fails.len(), 1);
         assert!(fails[0].contains("br0"));
+    }
+
+    #[test]
+    fn ip_route_table_all_parsing_reads_every_multipath_nexthop() {
+        // `ip route` prints a multipath route as a header line (here with and without trailing
+        // spaces) and indented nexthop lines. An unrelated multipath route and a loopback nexthop
+        // must not count.
+        let v4 = "\
+default table 201 proto static metric 100 \n\
+\tnexthop via 192.0.2.1 dev br0 weight 1 \n\
+\tnexthop via 198.51.100.1 dev eth8 weight 1 \n\
+192.0.2.0/24 proto static metric 50 \n\
+\tnexthop via 192.0.2.254 dev br7 weight 1 \n\
+\tnexthop via 192.0.2.253 dev br8 weight 1 \n\
+default\n\
+\tnexthop via 203.0.113.1 dev eth9 weight 1 \n\
+\tnexthop dev lo weight 1 \n\
+198.51.100.0/24 dev eth8 proto kernel scope link src 198.51.100.2 \n\
+";
+        let v6 = "\
+2001:db8:1::/64 dev br0 proto kernel metric 256 pref medium\n\
+default proto static metric 1024 pref medium\n\
+\tnexthop via fe80::1 dev eth8 weight 1 \n\
+\tnexthop via fe80::2 dev br3 weight 1 \n\
+2001:db8:2::/64 proto static metric 1024 pref medium\n\
+\tnexthop via fe80::3 dev br9 weight 1 \n\
+";
+        let v4_ifaces = parse_ip_route_default_ifaces(v4);
+        // The only IPv6 default route is multipath: it still counts (and enables the IPv6 probe).
+        let v6_ifaces = parse_ip_route_default_ifaces(v6);
+        assert_eq!(v4_ifaces, ["br0", "eth8", "eth9"]);
+        assert_eq!(v6_ifaces, ["br3", "eth8"]);
+
+        let fails = check_default_routes_against_lan(&["br+".to_string()], &v4_ifaces, &v6_ifaces);
+        assert_eq!(fails.len(), 2, "{fails:?}");
+        assert!(fails.iter().any(|f| f.contains("br0")), "{fails:?}");
+        assert!(fails.iter().any(|f| f.contains("br3")), "{fails:?}");
+
+        // Single-nexthop and unreachable defaults keep their old results.
+        let single = "\
+default via 198.51.100.1 dev eth8 proto dhcp metric 100
+unreachable default table 202 metric 4278198272
+";
+        assert_eq!(parse_ip_route_default_ifaces(single), ["eth8"]);
     }
 
     #[test]
