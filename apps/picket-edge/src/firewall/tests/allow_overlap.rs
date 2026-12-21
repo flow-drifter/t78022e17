@@ -228,3 +228,82 @@ async fn an_answer_without_an_overlapping_allow_leaves_with_its_own_ack() {
         }
     }
 }
+
+/// A short allow granted behind an answer's `ensure` lapses before the answer's ack comes (the
+/// ack can take up to the request timeout, longer than the prune's tolerance). A prune meanwhile
+/// keeps the entry, with the grant's tag, while the answer's `ensure` is out: the ack finds the
+/// tag and is followed by a correction, and the answer leaves with the correction's ack.
+#[tokio::test]
+async fn a_later_ops_lapsed_entry_outlives_a_prune_until_the_answers_ack_is_corrected() {
+    let a = [0x02, 0, 0, 0, 0, 1];
+    let k = pkey("192.168.1.50", "100.100.100.100");
+    let ip = k.src.unwrap();
+    let (a_text, addrs) = (text(&a), [ip]);
+    let (c, mut h, _d) = setup(ip, a);
+    let mut answer = Box::pin(ensure_mac(&c, ip, a, k.dst, 600));
+    assert!((&mut answer).now_or_never().is_none());
+    let mut grant = Box::pin(c.grant_allow(&a_text, &addrs, k.dst, 1));
+    assert!((&mut grant).now_or_never().is_none());
+    let ops = h.take();
+    assert_eq!(ops.len(), 2, "the answer's ensure, then the allow's");
+    assert!(ops[0].record.is_some() && ops[1].record.is_none());
+    let tag = ops[1].tag;
+    assert_ne!(tag, 0);
+    // The allow lapsed more than the prune's tolerance ago, before the batch's reply.
+    c.skew_s.fetch_add(1 + RECONCILE_SLACK + 1, Relaxed);
+    c.prune();
+    assert_eq!(
+        c.shadow().get(&k).map(|e| e.ext),
+        Some(tag),
+        "the entry and its tag stay while the answer's ensure is out"
+    );
+    h.apply(&c, ops);
+    assert!(
+        (&mut answer).now_or_never().is_none(),
+        "the answer left before the kernel held what the map records"
+    );
+    assert_eq!(h.ack(&c), 1, "one correction");
+    let out = answer.await;
+    assert!(!out.servfail() && !out.late, "{out:?}");
+    drop(grant);
+    h.agrees(&c, &k);
+    assert!(h.kernel[&k] >= c.now_s() + 600, "the answer's expiry");
+    assert!(c.inflight().is_empty());
+    assert_eq!(c.shadow().pending_total(), 0);
+}
+
+/// Control: an answer's `ensure` for a key whose lapsed entry wasn't pruned yet tags that entry
+/// itself. A prune before its ack keeps the entry, and the answer leaves with its own ack.
+#[tokio::test]
+async fn an_answers_own_tag_on_a_lapsed_entry_needs_no_correction_after_a_prune() {
+    let a = [0x02, 0, 0, 0, 0, 1];
+    let k = pkey("192.168.1.50", "100.100.100.100");
+    let ip = k.src.unwrap();
+    let (c, mut h, _d) = setup(ip, a);
+    {
+        let now = c.now_s();
+        let owner = owner_of_mac(&a);
+        c.shadow().upsert_dns(k, now + 1, owner, Some(owner), now);
+    }
+    c.skew_s.fetch_add(2, Relaxed);
+    let mut answer = Box::pin(ensure_mac(&c, ip, a, k.dst, 600));
+    assert!((&mut answer).now_or_never().is_none());
+    let ops = h.take();
+    assert_eq!(ops.len(), 1, "the answer's ensure alone");
+    assert!(ops[0].tag != 0 && c.shadow().get(&k).is_some_and(|e| e.ext == ops[0].tag));
+    c.skew_s.fetch_add(RECONCILE_SLACK + 1, Relaxed);
+    c.prune();
+    assert!(
+        c.shadow().get(&k).is_some(),
+        "kept while the answer's ensure is out"
+    );
+    h.apply(&c, ops);
+    let out = (&mut answer)
+        .now_or_never()
+        .expect("the answer leaves with its own ack");
+    assert!(!out.servfail() && !out.late, "{out:?}");
+    assert_eq!(h.ack(&c), 0, "nothing follows");
+    h.agrees(&c, &k);
+    assert!(c.inflight().is_empty());
+    assert_eq!(c.shadow().pending_total(), 0);
+}
