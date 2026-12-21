@@ -39,7 +39,7 @@ import {
   useUnifiNetworkPolicies,
   useUnifiWrites,
 } from "@/api/queries/unifi";
-import { session } from "@/api/session";
+import { session, type SessionMark } from "@/api/session";
 import type {
   ControllerBody,
   ControllerView,
@@ -172,6 +172,13 @@ function resolvedKeyOf(view: unknown): string | null {
     return view.effective.key;
   }
   return null;
+}
+
+/** A save started before the session ended: it writes nothing after sign-in, so its confirmation is asked again. */
+class SessionEndedBeforeSave extends Error {
+  constructor() {
+    super("Your session ended before this was saved. Your changes are kept: save again to confirm them.");
+  }
 }
 
 class KeyReplacementRequired extends Error {
@@ -1763,6 +1770,7 @@ function EdgeSettingsForm({
       draftOverrides,
       forceOverwrite,
       confirmedFromKey,
+      mark,
     }: {
       trimmedName: string;
       trimmedKey: string;
@@ -1773,9 +1781,11 @@ function EdgeSettingsForm({
       draftOverrides: EdgeOverrideMap;
       forceOverwrite: boolean;
       confirmedFromKey: string | null;
+      mark: SessionMark;
     }) =>
       saveEdgeComposed(edgeId, async () => {
         const current = await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id: edgeId } } }));
+        if (!session.stillSignedIn(mark)) throw new SessionEndedBeforeSave();
         if (!isPlainObject(current.stored)) {
           throw new Error("Core could not read what this gateway sets here, so it was not changed.");
         }
@@ -1923,6 +1933,7 @@ function EdgeSettingsForm({
         draftOverrides: draft?.overrides ?? initOverrides,
         forceOverwrite,
         confirmedFromKey,
+        mark,
       });
       setDraft(null);
       setConflict(null);
@@ -2600,6 +2611,7 @@ function ControllerSettingsForm({
       const prepared = forceOverwrite
         ? await prepareControllerOverwrite(edgeId, body, confirmedBaseline)
         : { submitBody: body, revision: baseRevision };
+      if (!session.stillSignedIn(mark)) throw new SessionEndedBeforeSave();
       await saveController.mutateAsync({ edge: edgeId, body: prepared.submitBody, revision: prepared.revision });
       resetDraft();
       onSaved();
