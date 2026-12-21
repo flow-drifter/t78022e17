@@ -124,6 +124,8 @@ pub(super) struct ProviderRoute {
     snapshot: RouteSnapshot,
     proxy: Option<HttpRoute>,
     resolver: Option<ResolverGroup>,
+    /// The proxy's endpoint epoch its requests report (`ProxyDialer::epoch_of`).
+    epoch: u64,
 }
 
 /// Core's resolver as a direct route uses it now: the `resolver` setting's group resolved to
@@ -150,10 +152,16 @@ impl ProviderRoute {
             }
             None => (None, direct_resolver(config)),
         };
+        let trust = stored.proxy_trust_store.as_ref();
+        let epoch = match &stored.definition {
+            Some(def) => config.proxy_dialer().epoch_of(def, trust),
+            None => 0,
+        };
         Ok(Self {
             snapshot: stored,
             proxy,
             resolver,
+            epoch,
         })
     }
 
@@ -250,6 +258,7 @@ impl Feeds {
             // Its requests tell core whether they reached the proxy (#303).
             proxy_watch: route.snapshot.definition.as_ref().map(|p| ProxyWatch {
                 proxy: p.id.clone(),
+                epoch: route.epoch,
                 dialer: state.config.dialer(),
             }),
             ..self.http_opts.clone()
@@ -301,6 +310,7 @@ impl Feeds {
             // Its requests tell core whether they reached the proxy (#303).
             proxy_watch: route.definition.as_ref().map(|p| ProxyWatch {
                 proxy: p.id.clone(),
+                epoch: route.epoch,
                 dialer: state.config.dialer(),
             }),
             ..self.http_opts.clone()
@@ -330,6 +340,8 @@ pub(super) struct QueueRoute {
     proxy_trust_store: Option<ProxyTrust>,
     proxy: Option<HttpRoute>,
     resolver: Option<ResolverGroup>,
+    /// The proxy's endpoint epoch its requests report (`ProxyDialer::epoch_of`).
+    epoch: u64,
 }
 
 impl QueueRoute {
@@ -377,12 +389,18 @@ impl QueueRoute {
             }
             None => (None, direct_resolver(config)),
         };
+        let trust = proxy_trust_store.as_ref();
+        let epoch = match &definition {
+            Some(def) => config.proxy_dialer().epoch_of(def, trust),
+            None => 0,
+        };
         Ok(Self {
             owner,
             definition,
             proxy_trust_store,
             proxy,
             resolver,
+            epoch,
         })
     }
 }

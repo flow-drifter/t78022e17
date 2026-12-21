@@ -531,8 +531,8 @@ async fn provider_routes(state: &AppState, model: &Model) -> BTreeMap<String, cl
     let mut out = BTreeMap::new();
     for (id, p) in &model.lookup_providers {
         if let Some(pid) = shared::provider_proxy(p) {
-            let route = match model.proxies.get(pid) {
-                None => Err(format!("proxy {pid} doesn't exist")),
+            let (epoch, route) = match model.proxies.get(pid) {
+                None => (0, Err(format!("proxy {pid} doesn't exist"))),
                 Some(def) => {
                     let trust = def.trust_store.as_ref().map(|_| {
                         let r = crate::config::trust::roots_of(model, def.trust_store.as_deref());
@@ -541,21 +541,31 @@ async fn provider_routes(state: &AppState, model: &Model) -> BTreeMap<String, cl
                             mozilla_roots: r.mozilla_roots,
                         }
                     });
-                    let route = crate::feeds::proxy::resolve_proxy(&state.config, def, trust)
+                    // The endpoint epoch its requests report (`ProxyDialer::epoch_of`).
+                    let dialer = state.config.proxy_dialer();
+                    let epoch = dialer.epoch_of(def, trust.as_ref());
+                    let route = crate::feeds::proxy::resolve_proxy(&state.config, def, trust.clone())
                         .await
                         .map_err(|e| format!("proxy {pid}: {e:#}"));
                     // Credentials only with the definition they were read for: a proxy edited
-                    // meanwhile never gets them on its old endpoint.
-                    if state.config.refs().proxies.get(pid).map(|p| &p.def) == Some(def) {
+                    // meanwhile never gets them on its old endpoint, nor its requests that
+                    // endpoint's epoch.
+                    let same = state.config.refs().proxies.get(pid).map(|p| &p.def) == Some(def)
+                        && dialer.epoch_of(def, trust.as_ref()) == epoch;
+                    let route = if same {
                         route
                     } else {
                         Err(format!(
                             "proxy {pid}: its definition changed while its credentials were read"
                         ))
-                    }
+                    };
+                    (epoch, route)
                 }
             };
-            out.insert(id.clone(), clients::ProviderRoute::Proxy(pid.to_owned(), route));
+            out.insert(
+                id.clone(),
+                clients::ProviderRoute::Proxy(pid.to_owned(), epoch, route),
+            );
         } else if let Some(g) = shared::provider_dns_group(p) {
             let mut group = shared::resolver_group(model, g);
             if let Some(r) = &mut group.route {

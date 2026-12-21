@@ -9,7 +9,7 @@
 //! - A `dns` lookup provider and the cross-check ask a routed group's DoT member through the
 //!   group's proxy.
 //! - A feed or HTTP lookup provider whose own proxy can't be reached raises `proxy_unreachable`
-//!   (#303).
+//!   (#303). It ends when core may no longer use the proxy or the proxy moves (#1491).
 //! - An HTTP lookup provider whose host names resolve through a routed `dns_group` fails with that
 //!   group's proxy offline.
 
@@ -900,6 +900,74 @@ async fn a_failed_proxy_unreachable_raise_is_retried_by_the_next_connection() {
         }
     }
     assert!(raised, "a later connection raises proxy_unreachable");
+}
+
+/// #1491: a proxy left out of core's reach, or given another endpoint, ends its
+/// `proxy_unreachable` with the commit, and core forgets what it found through it. Reachable
+/// from core again, or at its new endpoint, its next failure raises the alert again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_proxy_left_out_of_cores_reach_or_moved_ends_its_alert_and_starts_afresh() {
+    const KEY: &str = "proxy_unreachable:relay";
+    let lists = TestServer::start(&["lists.example"], |_| Reply::ok("a.example\n")).await;
+    let relay = Proxy::start(Kind::Http).await;
+    let elsewhere = Proxy::start(Kind::Http).await;
+    relay.offline().await;
+    elsewhere.offline().await;
+    let mut feed_http = picket_download::testkit::http_options(&lists);
+    feed_http.resolve.clear();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            feed_http,
+            ..options()
+        },
+    )
+    .await;
+    let proxy = |address: std::net::SocketAddr, core: bool| {
+        json!({"id": "relay", "name": "Relay", "protocol": "http", "address": address.to_string(),
+        "reachable_from": {"core": core}})
+    };
+    send(&c, Method::POST, "/proxies", proxy(relay.addr, true)).await;
+    let port = lists.addr.port();
+    proxied_provider(&c, "p1", port).await;
+    assert!(
+        eventually(|| async { alert_open(&c, KEY).await }).await,
+        "core raises proxy_unreachable"
+    );
+    assert!(eventually(|| async { checks(&c, "p1").await >= 1 && !c.state.feeds.is_checking("p1") }).await);
+
+    // Its provider goes first (its feed before it); then core may no longer use it.
+    send(&c, Method::DELETE, "/feeds/p1", json!({})).await;
+    send(&c, Method::DELETE, "/feed-providers/p1", json!({})).await;
+    send(&c, Method::PUT, "/proxies/relay", proxy(relay.addr, false)).await;
+    assert!(
+        eventually(|| async { !alert_open(&c, KEY).await }).await,
+        "left out of core's reach, its alert ends"
+    );
+
+    // Reachable from core again: a failure raises it at once.
+    send(&c, Method::PUT, "/proxies/relay", proxy(relay.addr, true)).await;
+    proxied_provider(&c, "p2", port).await;
+    assert!(
+        eventually(|| async { alert_open(&c, KEY).await }).await,
+        "a failure after core may use it again raises it"
+    );
+    assert!(eventually(|| async { checks(&c, "p2").await >= 1 && !c.state.feeds.is_checking("p2") }).await);
+
+    // Another endpoint, with nothing using the proxy meanwhile: the replaced one's alert ends,
+    // and the new one's first failure raises it.
+    send(&c, Method::DELETE, "/feeds/p2", json!({})).await;
+    send(&c, Method::DELETE, "/feed-providers/p2", json!({})).await;
+    send(&c, Method::PUT, "/proxies/relay", proxy(elsewhere.addr, true)).await;
+    assert!(
+        eventually(|| async { !alert_open(&c, KEY).await }).await,
+        "the replaced endpoint's alert ends"
+    );
+    proxied_provider(&c, "p3", port).await;
+    assert!(
+        eventually(|| async { alert_open(&c, KEY).await }).await,
+        "the new endpoint's first failure raises it"
+    );
 }
 
 /// #66: a direct HTTP provider with its own DNS group resolves the API's host through that
