@@ -2048,8 +2048,9 @@ async fn explain_matches_an_address_by_its_text_too() {
 }
 
 /// MISP `regex` entries match what their regex matches (#1478): urlfilter's shortcut, which
-/// `adblock` rules keep, would need `bmalware` and `dtrack` here, in the reference matcher, the
-/// published bundle and explain alike.
+/// `adblock` rules keep, would need `bmalware` and `dtrack` here, in the reference matcher and
+/// explain alike. A MISP feed joins only reference bundles, which publish no version; the
+/// compiled matcher is checked in picket-bundle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn misp_regexes_match_without_a_guessed_shortcut() {
     let c = core().await;
@@ -2058,13 +2059,12 @@ async fn misp_regexes_match_without_a_guessed_shortcut() {
         &c,
         "bundles",
         "mb",
-        json!({"id": "mb", "name": "mb", "feeds": [{"feed": "mf"}]}),
+        json!({"id": "mb", "name": "mb", "purpose": "reference", "feeds": [{"feed": "mf"}]}),
     )
     .await;
     let list = json!({"name": "t", "type": "regex", "list": [r"\bmalware\b", r"ads\dtrack"]});
     save(&c, "mf", &list.to_string()).await;
-    let head = build(&c, "mb").await.unwrap();
-    let (b, pages, _) = load(&c, &head);
+    build(&c, "mb").await;
     let reference = reference(&c, "mb").await;
     for (name, want) in [
         ("malware.example", "block"),
@@ -2073,7 +2073,6 @@ async fn misp_regexes_match_without_a_guessed_shortcut() {
     ] {
         let q = Q::name(name);
         assert_eq!(decide_ref(&reference, &q), want, "{name}: the reference");
-        assert_eq!(decide(&b, &pages, &q), want, "{name}: the edge");
         let (_, e) = get(&c, &format!("/bundles/mb/explain?name={name}")).await;
         assert_eq!(e["outcome"], want, "{name}: {e}");
     }
