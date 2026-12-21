@@ -107,6 +107,14 @@ function validateCustomOperator(raw: unknown): string | null {
   return null;
 }
 
+// Core reads the port as a 16-bit integer: a blank, fractional or oversized value fails to parse before Core can
+// name the field. An omitted port inherits the preset or protocol default.
+function validatePort(raw: unknown): string | null {
+  if (raw === undefined) return null;
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 65535) return null;
+  return "Enter a port from 1 to 65535.";
+}
+
 interface PresetRef {
   id: string;
   params: Record<string, unknown>;
@@ -1004,6 +1012,12 @@ function UpstreamSettingsForm({
       setPresetProblemOverride(null);
       return;
     }
+    const portError = validatePort(next.overrides.port);
+    if (portError) {
+      previewTask.cancel();
+      setFieldErrors((prev) => ({ ...prev, port: portError }));
+      return;
+    }
     void previewTask.run(
       (signal) => resolveUpstreamDraft(buildUpstreamPayload(upstreamId, next), signal),
       (view) => {
@@ -1095,6 +1109,11 @@ function UpstreamSettingsForm({
       }
     } else if (presetProblem) {
       setFieldErrors({ preset: presetProblem });
+      return;
+    }
+    const portError = validatePort(draft.overrides.port);
+    if (portError) {
+      setFieldErrors({ port: portError });
       return;
     }
     const body = buildUpstreamPayload(upstreamId, draft) as unknown as UpstreamDef;
@@ -1254,6 +1273,12 @@ function NewUpstreamDialog({
       setPresetProblem(null);
       return;
     }
+    const portError = validatePort(nextOverrides.port);
+    if (portError) {
+      previewTask.cancel();
+      setFieldErrors((prev) => ({ ...prev, port: portError }));
+      return;
+    }
     void previewTask.run(
       (signal) =>
         resolveUpstreamDraft(
@@ -1319,6 +1344,11 @@ function NewUpstreamDialog({
       }
     } else if (presetProblem) {
       setFieldErrors({ preset: presetProblem });
+      return;
+    }
+    const portError = validatePort(overrides.port);
+    if (portError) {
+      setFieldErrors({ port: portError });
       return;
     }
     const body = buildUpstreamPayload(computedId, { name, preset, overrides }) as unknown as UpstreamDef;

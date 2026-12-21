@@ -110,7 +110,7 @@ function mockUpstreamIdentityEnv(initialUpstreams: Record<string, unknown>[]) {
   const store = new NetStore(initialUpstreams, []);
   const createdBodies: Record<string, unknown>[] = [];
   const updatedBodies: Record<string, unknown>[] = [];
-  mockApi([
+  const api = mockApi([
     { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
     {
       method: "POST",
@@ -137,7 +137,7 @@ function mockUpstreamIdentityEnv(initialUpstreams: Record<string, unknown>[]) {
     { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
     { method: "GET", path: "/upstreams/q9-preset/health", pure: true, body: { upstream_id: "q9-preset", sender: "core", paths: [] } },
   ]);
-  return { createdBodies, updatedBodies };
+  return { createdBodies, updatedBodies, api };
 }
 
 function makeCrosscheckScenario(initial?: {
@@ -1056,6 +1056,95 @@ describe("live #1067 upstream provider identity", () => {
     expect(reuseInput).toHaveValue("office-dns");
     expect(await screen.findByRole("option", { name: "office-dns" })).toBeInTheDocument();
     expect(screen.queryByRole("option", { name: /as a new name/i })).not.toBeInTheDocument();
+  });
+});
+
+describe("live upstream port validation (#1510)", () => {
+  const PORT_ERROR = "Enter a port from 1 to 65535.";
+  const previewCount = (calls: Call[]) =>
+    calls.filter((c) => c.method === "POST" && c.path === "/upstream-drafts/resolve").length;
+
+  it("rejects blank, fractional, zero and oversized ports in UpstreamSettingsForm without calling Core", async () => {
+    const { updatedBodies, api } = mockUpstreamIdentityEnv([
+      {
+        id: "q9-preset",
+        name: "Quad9 Preset",
+        preset: { id: "quad9", params: { transport: "dot", address: "v4a" } },
+      },
+    ]);
+
+    renderLive("/upstreams/q9-preset");
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+    const portInput = await screen.findByLabelText<HTMLInputElement>("Port");
+    await waitFor(() => expect(portInput.value).toBe("853"));
+
+    for (const value of ["", "1.5", "0", "70000"]) {
+      const before = previewCount(api.calls);
+      fireEvent.change(portInput, { target: { value } });
+      // The preset preview is not asked to resolve an invalid port.
+      expect(await screen.findAllByText(PORT_ERROR)).toHaveLength(1);
+      expect(previewCount(api.calls)).toBe(before);
+      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+      expect(await screen.findAllByText(PORT_ERROR)).toHaveLength(1);
+      expect(updatedBodies).toHaveLength(0);
+    }
+
+    // Resetting the port inherits the preset default and previews again.
+    const before = previewCount(api.calls);
+    fireEvent.click(screen.getByRole("button", { name: "Reset Port to default" }));
+    await waitFor(() => expect(previewCount(api.calls)).toBe(before + 1));
+    expect(screen.queryByText(PORT_ERROR)).not.toBeInTheDocument();
+
+    // The upper bound is valid.
+    fireEvent.change(screen.getByLabelText("Port"), { target: { value: "65535" } });
+    await waitFor(() => expect(previewCount(api.calls)).toBe(before + 2));
+    expect(screen.queryByText(PORT_ERROR)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(updatedBodies).toHaveLength(1));
+    expect(updatedBodies[0]).toMatchObject({ id: "q9-preset", preset: { id: "quad9" }, port: 65535 });
+  });
+
+  it("rejects invalid ports in the New upstream dialog and keeps a valid or omitted port", async () => {
+    const { createdBodies, api } = mockUpstreamIdentityEnv([]);
+
+    renderLive("/upstreams");
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    const dialog = await screen.findByRole("dialog", { name: "New upstream" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Quad9 Secondary" } });
+
+    // A custom upstream with a blank or oversized port is refused locally.
+    fireEvent.change(within(dialog).getByLabelText("DNS provider"), { target: { value: "office-dns" } });
+    fireEvent.change(within(dialog).getByLabelText("IP address"), { target: { value: "192.168.1.53" } });
+    for (const value of ["", "70000"]) {
+      fireEvent.change(within(dialog).getByLabelText("Port"), { target: { value } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
+      expect(await within(dialog).findAllByText(PORT_ERROR)).toHaveLength(1);
+      expect(createdBodies).toHaveLength(0);
+    }
+
+    // A preset starts from its own default port.
+    await chooseOption("Preset", "Quad9", dialog);
+    await waitFor(() => expect(within(dialog).getByLabelText<HTMLInputElement>("Port").value).toBe("853"));
+    expect(within(dialog).queryByText(PORT_ERROR)).not.toBeInTheDocument();
+
+    for (const value of ["", "1.5", "0", "70000"]) {
+      const before = previewCount(api.calls);
+      fireEvent.change(within(dialog).getByLabelText("Port"), { target: { value } });
+      expect(await within(dialog).findAllByText(PORT_ERROR)).toHaveLength(1);
+      expect(previewCount(api.calls)).toBe(before);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
+      expect(await within(dialog).findAllByText(PORT_ERROR)).toHaveLength(1);
+      expect(createdBodies).toHaveLength(0);
+    }
+
+    // The lower bound is valid.
+    const before = previewCount(api.calls);
+    fireEvent.change(within(dialog).getByLabelText("Port"), { target: { value: "1" } });
+    await waitFor(() => expect(previewCount(api.calls)).toBe(before + 1));
+    expect(within(dialog).queryByText(PORT_ERROR)).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
+    await waitFor(() => expect(createdBodies).toHaveLength(1));
+    expect(createdBodies[0]).toMatchObject({ preset: { id: "quad9" }, port: 1 });
   });
 });
 
