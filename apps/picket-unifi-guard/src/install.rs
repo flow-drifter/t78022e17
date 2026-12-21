@@ -592,7 +592,9 @@ fn refuse_unfinishable_install(
     if state_path.try_exists()? {
         let ledger = load_ledger(state_path)?;
         gateway_units_tracked = ledger.host_files.iter().any(|file| {
-            let name = Path::new(&file.path).file_name().and_then(std::ffi::OsStr::to_str);
+            let name = Path::new(&file.path)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str);
             file.logical_key.starts_with("systemd_unit:") && name.is_some_and(|n| !current_units.contains(&n))
         });
         if role == Role::Ap
