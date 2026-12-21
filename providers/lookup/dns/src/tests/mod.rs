@@ -1008,6 +1008,12 @@ fn config_checks() {
             json!({"rules": [{"id": uid(1), "when": {"soa": true}, "verdict": "block", "score": 1.0}]}),
             "unknown field `score`",
         ),
+        // A misspelt condition is refused, not dropped: without `answers_in` this rule would block
+        // every NOERROR answer.
+        (
+            json!({"rules": [{"id": uid(1), "when": {"rcode": ["NOERROR"], "answer_in": ["0.0.0.0"]}, "verdict": "block"}]}),
+            "unknown field `answer_in`",
+        ),
         (
             json!({"rules": [{"id": uid(1), "when": {"soa": true}, "verdict": "block"},
                           {"id": uid(1), "when": {"soa": false}, "verdict": "block"}]}),
@@ -1024,6 +1030,10 @@ fn config_checks() {
         (
             json!({"self_test": {"name": "isitblocked.org", "expect": "block", "cron": "every hour"}}),
             "self_test.cron",
+        ),
+        (
+            json!({"self_test": {"name": "isitblocked.org", "expect": "block", "cron": "0 * * * *", "every": "1h"}}),
+            "unknown field `every`",
         ),
     ] {
         let e = check(base(bad.clone())).expect_err(&bad.to_string());

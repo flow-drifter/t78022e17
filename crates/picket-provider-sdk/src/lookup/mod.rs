@@ -97,8 +97,9 @@ pub enum Verdict {
     Unknown,
 }
 
-/// A self-test: `cron` is UTC and parsed with `croner`.
+/// A self-test: `cron` is UTC and parsed with `croner`. Unknown keys are refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SelfTest {
     pub name: String,
     pub expect: Expect,

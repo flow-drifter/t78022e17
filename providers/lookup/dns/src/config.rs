@@ -179,8 +179,10 @@ pub enum RuleVerdict {
     Unknown,
 }
 
-/// The conditions; all set ones must hold.
+/// The conditions; all set ones must hold. Unknown keys are refused: a misspelt condition would
+/// be dropped and widen the rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct RawWhen {
     /// The rcode is one of these.
     #[serde(default, skip_serializing_if = "Option::is_none")]

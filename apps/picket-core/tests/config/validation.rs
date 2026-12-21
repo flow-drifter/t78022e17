@@ -2310,6 +2310,18 @@ fn lookup_provider_configs_follow_their_module_schema() {
     d["module"] = json!("dns");
     d["config"] = json!({"servers": {"group": "cloudflare"}, "rules": "nope"});
     refused(c.create(EntityKind::LookupProvider, d.clone()), "bad_config");
+    // A misspelt rule condition (`answer_in` for `answers_in`) is refused, not dropped: the rule
+    // would otherwise block every NOERROR answer.
+    d["config"] = json!({"servers": {"group": "cloudflare"}, "rules": [{"id": "0".repeat(32),
+                         "when": {"rcode": ["NOERROR"], "answer_in": ["0.0.0.0"]}, "verdict": "block"}]});
+    refused(c.create(EntityKind::LookupProvider, d.clone()), "bad_config");
+    // So is an unknown key in a self-test, for both modules.
+    d["config"] = json!({"servers": {"group": "cloudflare"},
+                         "self_test": {"name": "isitblocked.org", "expect": "block", "cron": "0 * * * *", "every": "1h"}});
+    refused(c.create(EntityKind::LookupProvider, d.clone()), "bad_config");
+    p["config"] = json!({"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"},
+                         "self_test": {"name": "bad.example.org", "expect": "block", "cron": "0 * * * *", "every": "1h"}});
+    refused(c.create(EntityKind::LookupProvider, p.clone()), "bad_config");
     // Its servers are a group, never a list of its own (#11).
     d["config"] = json!({"servers": [{"ip": "192.0.2.53", "tls_host": "dns.example"}]});
     refused(c.create(EntityKind::LookupProvider, d), "servers_group_only");
