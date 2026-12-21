@@ -1234,7 +1234,7 @@ async fn finish_feeds(
                     "feed_provider_down",
                     Severity::Warning,
                     format!("feed_provider_down:{p}"),
-                    format!("Feed provider {pname}: every check has failed for an hour"),
+                    format!("Feed provider {pname}: every check is failing"),
                     json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text}),
                 )
                 .feed_provider(p.clone());
@@ -2390,7 +2390,7 @@ fn feed_down_spec(
         "feed_down",
         Severity::Warning,
         format!("feed_down:{feed}"),
-        format!("Feed {}: every check has failed for an hour", def.name),
+        format!("Feed {}: every check is failing", def.name),
         json!({"since": crate::util::ts(&since), "last_error": error, "file_gone": missing, "provider": provider}),
     )
     .feed(feed.to_string())

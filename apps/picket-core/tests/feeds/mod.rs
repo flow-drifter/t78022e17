@@ -1,6 +1,7 @@
 //! Feeds and feed providers: the ingest and its gates, providers, runs, the `sqs` trigger, stale
 //! feeds, export and import, and live defaults.
 
+mod down_alerts;
 mod ingest;
 mod live_defaults;
 mod maintenance;
