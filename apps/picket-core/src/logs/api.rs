@@ -744,10 +744,15 @@ async fn trial_results(
             };
             let mut res =
                 query::trial_results(&store, &q.profile, &q.bundle, &obs_scope, device.as_deref(), log)?;
-            let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, obs_from, obs_to)?;
+            // Pending counts take the same gateway as the matches, so another gateway's backlog
+            // never changes this one's coverage.
+            let edge_filter = obs_scope.edge.as_deref();
+            let behind =
+                super::trial::unanalysed(&store, &q.profile, edge_filter, &rows.progress, obs_from, obs_to)?;
             let waiting = super::trial::waiting_for_build_in_window(
                 &store,
                 &q.profile,
+                edge_filter,
                 &rows.pending_rows,
                 obs_from,
                 obs_to,

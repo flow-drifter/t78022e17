@@ -1,5 +1,6 @@
-//! The trial retry isolates failures per hour and per record (README §2 "a bad item never stalls
-//! the receiver"; core.md §6 Trial would-block).
+//! Trial records waiting for a head: the retry isolates failures per hour and per record (a bad
+//! item never stalls the receiver), and the trial view counts them, with the records not yet
+//! analysed, as pending on their own gateway.
 
 use crate::common;
 use common::logs::Setup;
@@ -154,4 +155,107 @@ async fn a_trial_retry_isolates_a_record_whose_check_keeps_failing() {
             .await,
         1.0
     );
+}
+
+/// The trial view's pending counts (records the analysis hasn't reached, and records waiting for
+/// the bundle's first build) take the selected gateway, as its matches do: another gateway's
+/// backlog never changes this gateway's `records_pending` or `coverage.state`. Without a gateway
+/// (omitted or `all`) they are combined, within the same trial and time bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trial_pending_counts_follow_the_selected_gateway() {
+    use common::bundles::{get, wait};
+    use common::logs::{short, ts};
+    use serde_json::json;
+    // Anchor inside the current UTC hour so every record shares one hourly partition.
+    let hour = picket_core::logs::partition::hour_start(&Timestamp::now());
+    let time = picket_core::clock::ManualTime::starting_at(hour + jiff::SignedDuration::from_mins(10));
+    let s = trial_new_setup(&time).await;
+    // No build at all, not even of the empty feed: the trial has nothing to check against yet.
+    s.c.state
+        .db
+        .write(|c| {
+            c.execute("DELETE FROM bundle_versions WHERE bundle_id = 'trial-new'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let e2 = common::edge::FakeEdge::registered(&s.c, "e2").await;
+    s.c.state.edges.publisher.render(&s.c.state, None).await.unwrap();
+    let mut config2 = String::new();
+    wait("the second edge's config", || {
+        let cur = s.c.state.edges.publisher.current(&e2.id);
+        if let Some(p) = &cur {
+            config2 = p.config_id.clone();
+        }
+        let ok = cur.is_some();
+        async move { ok }
+    })
+    .await;
+    let t0 = time.now();
+    let at = |secs: i64| t0 + jiff::SignedDuration::from_secs(secs);
+    let on_e2 = |seq: u64, secs: i64| {
+        let mut r = s.q("b-e2", seq, at(secs), "e2.new.example", "allow", Value::Null);
+        r["versions"]["config"] = json!(short(&config2));
+        r
+    };
+    let on_e1 = |seq: u64, secs: i64| s.q("b-e1", seq, at(secs), "e1.new.example", "allow", Value::Null);
+    time.advance(std::time::Duration::from_secs(60));
+    // Checked while the bundle has no head: one record of each gateway waits for its first build.
+    s.post(vec![on_e1(1, 10)]).await;
+    let r = e2.post_logs(&[on_e2(1, 20)]).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    s.drain().await;
+    assert_eq!(
+        s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await,
+        2
+    );
+    // Not analysed yet: one more record of e1 (before 15 s), two more of e2 (after it).
+    s.post(vec![on_e1(2, 11)]).await;
+    let r = e2.post_logs(&[on_e2(2, 21), on_e2(3, 22)]).await;
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+
+    let (e1_id, e2_id) = (s.edge.id.clone(), e2.id.clone());
+    let view = |query: String| {
+        let c = &s.c;
+        async move {
+            let (st, v) = get(c, &format!("/trial-results?profile=p1&bundle=trial-new&{query}")).await;
+            assert_eq!(st, 200, "{query}: {v}");
+            (
+                v["coverage"]["records_pending"].clone(),
+                v["coverage"]["state"].clone(),
+            )
+        }
+    };
+    // No build: the active trial is pending on both gateways, each counting only its own records.
+    for (query, pending) in [
+        (format!("window=1h&edge={e1_id}"), 2),
+        (format!("window=1h&edge={e2_id}"), 3),
+        ("window=1h".to_string(), 5),
+        ("window=1h&edge=all".to_string(), 5),
+    ] {
+        assert_eq!(
+            view(query.clone()).await,
+            (json!(pending), json!("pending")),
+            "no build, {query}"
+        );
+    }
+
+    // A built trial: from 15 s on only e2 has records pending (both kinds), and they no longer
+    // make e1's coverage pending.
+    give_trial_new_a_head(&s).await;
+    let range = format!("from={}&to={}", ts(at(15)), ts(time.now()));
+    for (query, pending, state) in [
+        (format!("{range}&edge={e1_id}"), 0, "complete"),
+        (format!("{range}&edge={e2_id}"), 3, "pending"),
+        (range.clone(), 3, "pending"),
+        (format!("{range}&edge=all"), 3, "pending"),
+        // The whole window still counts e1's own records.
+        (format!("window=1h&edge={e1_id}"), 2, "pending"),
+    ] {
+        assert_eq!(
+            view(query.clone()).await,
+            (json!(pending), json!(state)),
+            "built, {query}"
+        );
+    }
 }

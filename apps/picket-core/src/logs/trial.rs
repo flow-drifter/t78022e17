@@ -217,12 +217,13 @@ pub fn coverage_rows(
     })
 }
 
-/// Counts pending `trial_pending` rows belonging to `profile` inside `[from, to)` by checking
-/// their partition `events` rows, avoiding cross-profile or cross-restart inflation in the same
-/// hour.
+/// Counts pending `trial_pending` rows belonging to `profile` inside `[from, to)`, and to `edge`
+/// when given, by checking their partition `events` rows, avoiding cross-profile, cross-gateway or
+/// cross-restart inflation in the same hour.
 pub fn waiting_for_build_in_window(
     store: &super::LogStore,
     profile: &str,
+    edge: Option<&str>,
     pending_rows: &BTreeMap<String, Vec<i64>>,
     from: jiff::Timestamp,
     to: jiff::Timestamp,
@@ -248,8 +249,8 @@ pub fn waiting_for_build_in_window(
             n += p.conn.query_row(
                 "SELECT count(*) FROM events
                  WHERE rowid IN (SELECT value FROM json_each(?1))
-                   AND profile = ?2 AND ts >= ?3 AND ts < ?4",
-                params![ids_json, profile, f, t],
+                   AND profile = ?2 AND ts >= ?3 AND ts < ?4 AND (?5 IS NULL OR edge_id = ?5)",
+                params![ids_json, profile, f, t, edge],
                 |r| r.get::<_, i64>(0),
             )?;
         }
@@ -286,11 +287,13 @@ fn joined_trial(diff: &serde_json::Value, bundle: &str) -> bool {
     matches!(trial_bundles_transition(diff, bundle), Some((false, true)))
 }
 
-/// Records of `profile` in `[from, to)` that the analysis hasn't reached yet, per the hours'
-/// progress (`progress`): rowids above it, in each partition the range covers.
+/// Records of `profile` in `[from, to)`, and of `edge` when given, that the analysis hasn't
+/// reached yet, per the hours' progress (`progress`): rowids above it, in each partition the range
+/// covers.
 pub fn unanalysed(
     store: &super::LogStore,
     profile: &str,
+    edge: Option<&str>,
     progress: &[(String, i64)],
     from: jiff::Timestamp,
     to: jiff::Timestamp,
@@ -310,8 +313,9 @@ pub fn unanalysed(
             .copied()
             .unwrap_or(0);
         n += p.conn.query_row(
-            "SELECT count(*) FROM events WHERE rowid > ?1 AND profile = ?2 AND ts >= ?3 AND ts < ?4",
-            params![after, profile, f, t],
+            "SELECT count(*) FROM events
+             WHERE rowid > ?1 AND profile = ?2 AND ts >= ?3 AND ts < ?4 AND (?5 IS NULL OR edge_id = ?5)",
+            params![after, profile, f, t, edge],
             |r| r.get::<_, i64>(0),
         )?;
     }
