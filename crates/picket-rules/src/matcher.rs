@@ -1392,7 +1392,7 @@ impl BundleMatcher {
 /// The bundle's IP rules sorted by family and first address, with the running maximum of their
 /// last addresses, so the rules covering an address (or overlapping a range) are found by a binary
 /// search and a walk back over the ones that can still reach it, not a scan of every rule.
-struct IpIndex {
+pub(crate) struct IpIndex {
     /// (range, rule index), IPv4 first, then by first address.
     entries: Vec<(crate::ip::IpRange, usize)>,
     /// `max_last[i]`: the greatest `last` among `entries[family start..=i]`.
@@ -1403,10 +1403,15 @@ struct IpIndex {
 
 impl IpIndex {
     fn new(rules: &[Rule], ids: Vec<usize>) -> IpIndex {
-        let mut entries: Vec<(crate::ip::IpRange, usize)> = ids
+        let entries: Vec<(crate::ip::IpRange, usize)> = ids
             .into_iter()
             .filter_map(|i| rules.get(i).and_then(Rule::ip_range).map(|r| (r, i)))
             .collect();
+        IpIndex::of(entries)
+    }
+
+    /// An index of these (range, rule index) entries.
+    pub(crate) fn of(mut entries: Vec<(crate::ip::IpRange, usize)>) -> IpIndex {
         entries.sort_unstable_by_key(|(r, i)| (!r.v4, r.first, r.last, *i));
         let v6_start = entries.partition_point(|(r, _)| r.v4);
         let mut max_last = Vec::with_capacity(entries.len());
@@ -1446,7 +1451,10 @@ impl IpIndex {
     }
 
     /// The rule indices whose range overlaps `range`.
-    fn overlapping<'a>(&'a self, range: &'a crate::ip::IpRange) -> impl Iterator<Item = usize> + 'a {
+    pub(crate) fn overlapping<'a>(
+        &'a self,
+        range: &'a crate::ip::IpRange,
+    ) -> impl Iterator<Item = usize> + 'a {
         self.overlapping_entries(range).map(|(i, _)| i)
     }
 }
