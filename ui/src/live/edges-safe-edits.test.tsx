@@ -585,8 +585,8 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
         refuses: true,
         body: (c: Call) => {
           controllerPutCount += 1;
-          // The first write is refused; later ones save what they send.
-          if (controllerPutCount === 1) {
+          // The first and third writes are refused; the others save what they send.
+          if (controllerPutCount === 1 || controllerPutCount === 3) {
             return reply(409, { error: { code: "controller_changed", message: "The controller settings changed." } });
           }
           lastPutBody = c.body as Record<string, unknown>;
@@ -663,6 +663,37 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
     await waitFor(() => expect(controllerPutCount).toBe(2));
     expect(lastPutBody).toMatchObject({ url: "https://198.51.100.3" });
+
+    // 4. An overwrite whose read finds a newer controller only after the same account signed in again
+    //    reports the ended session instead of asking to replace it.
+    await findController();
+    fireEvent.change(urlInput, { target: { value: "https://198.51.100.4" } });
+    fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    await waitFor(() => expect(controllerPutCount).toBe(3));
+    expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
+
+    fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+    const replaceAgain = await screen.findByRole("button", { name: "Replace controller" });
+    held = new Promise<void>((resolve) => {
+      release = () => {
+        held = null;
+        resolve();
+      };
+    });
+    fireEvent.click(replaceAgain);
+    await waitFor(() => expect(replaceAgain).toBeDisabled());
+    controller = makeController({ url: "https://198.51.100.7", generation: "gen-3", updated_at: "2026-12-19T10:20:00Z" });
+    await auth.expire();
+    await auth.signIn();
+    await findController();
+    const overwriteAgain = within(ctlSection).getByRole("button", { name: "Save mine over it" });
+    release();
+    await waitFor(() => expect(overwriteAgain).toBeEnabled());
+    expect((await within(ctlSection).findAllByText(/session ended before this was saved/)).length).toBeGreaterThan(0);
+    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
+    expect(urlInput).toHaveValue("https://198.51.100.4");
+    expect(controllerPutCount).toBe(3);
   });
 
   it("handles gateway and controller conflict retries, validation errors, failed reloads, and prevents unhandled rejections or duplicate writes (#1220)", async () => {
