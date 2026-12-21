@@ -687,10 +687,23 @@ fn ip_range_cancellations<F: PartialEq>(
     if patterns.is_empty() {
         return Ok(());
     }
+    unproven_patterns(rules, &ranges, &patterns, feeds, c, budget)
+}
+
+/// The exception `patterns` that may match an address's text of a family with a lower-level range
+/// in another feed, reported unproven ([`ip_range_cancellations`]).
+fn unproven_patterns<F: PartialEq>(
+    rules: &[Rule],
+    ranges: &[(usize, IpRange)],
+    patterns: &[usize],
+    feeds: &[F],
+    c: &mut Collector,
+    budget: &mut Budget,
+) -> Result<(), Exhausted> {
     // Per address family and level, the feed of its ranges (one range's index), or `None` when
     // they are of several feeds: a pattern above them may cancel those of another feed.
     let mut feeds_at: BTreeMap<(bool, Level), Option<usize>> = BTreeMap::new();
-    for &(b, range) in &ranges {
+    for &(b, range) in ranges {
         let Some(bl) = rules.get(b).and_then(Rule::level) else {
             continue;
         };
@@ -699,7 +712,7 @@ fn ip_range_cancellations<F: PartialEq>(
             *one = None;
         }
     }
-    for e in patterns {
+    for &e in patterns {
         let Some(er) = rules.get(e) else { continue };
         let Some(el) = er.level() else { continue };
         let (mut v4, mut v6) = (false, false);
