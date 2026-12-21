@@ -322,3 +322,64 @@ async fn a_refusal_after_the_queue_drained_asks_for_a_reconcile_at_once() {
         "no reconcile was asked for"
     );
 }
+
+/// A forced re-send after an address move brings the key back to its new owner's expiry, which
+/// can match what the map held while the kernel holds the previous owner's longer one (its
+/// answer's `ensure` was out). Such a re-send is cleanup: when the helper fails it, and the one
+/// the previous owner's stale ack queues, a reconcile follows and compares the key even within
+/// the second the map changed it.
+#[tokio::test]
+async fn a_forced_re_send_after_an_address_move_that_fails_is_compared_by_a_reconcile_at_once() {
+    let (c, mut rx, _d) = super::confirm::manual();
+    c.view.store(Arc::new(View {
+        ack_wait_ms: 3000,
+        modes: [("br0".to_string(), FwMode::Enforce)].into_iter().collect(),
+        ..View::default()
+    }));
+    let (a, b) = (MAC, [0x02, 0, 0, 0, 0, 2]);
+    let k = pkey("192.168.1.50", "100.64.1.8");
+    let ip = k.src.unwrap();
+    c.neighbours.replace(&[(ip, a)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: a, ip });
+    let start = c.now_s();
+    let mut first = Box::pin(ensure_mac(&c, ip, a, k.dst, 60));
+    assert!((&mut first).now_or_never().is_none());
+    let op = rx.try_recv().unwrap();
+    c.complete(op, &OpResult::Ok);
+    assert!(!first.await.servfail());
+    // The kernel may lack the entry (its set is being refilled, say): a's next answer sends its
+    // own, longer `ensure`, which the helper applies.
+    c.shadow().unconfirm(&k);
+    let mut answer = Box::pin(ensure_mac(&c, ip, a, k.dst, 600));
+    assert!((&mut answer).now_or_never().is_none());
+    let sent = rx.try_recv().unwrap();
+    assert!(sent.record.is_some() && sent.timeout_s >= 700);
+    // b answered for the same destination elsewhere: its grant ends with the map's entry.
+    let exp = c.live_exp(&k).unwrap();
+    assert!(c.shadow().grant(b, SetId::P4, k.dst, exp));
+    // The address moves to b: a's flight is revoked, and the key is re-sent with b's expiry.
+    c.neighbours.replace(&[(ip, b)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: b, ip });
+    let resend = rx.try_recv().unwrap();
+    assert!(resend.kind == OpKind::Ensure && resend.key == k && resend.record.is_none());
+    assert_eq!(c.live_exp(&k), Some(exp), "the map's expiry is unchanged");
+    assert!(resend.shortening, "the kernel may hold a's longer expiry");
+    assert!(rx.try_recv().is_err());
+    // a's ack is stale: the key is re-sent once more.
+    c.complete(sent, &OpResult::Ok);
+    let again = rx.try_recv().unwrap();
+    assert!(again.key == k && again.record.is_none() && again.shortening);
+    drop(answer);
+    let failed = OpResult::Failed("permission".into());
+    c.complete(resend, &failed);
+    c.complete(again, &failed);
+    assert!(
+        c.cleanup_failed.load(Relaxed),
+        "a reconcile is due once the queue drains"
+    );
+    let sh = c.shadow();
+    let kernel = [(SetId::P4, vec![(k, 720)])];
+    let d = reconcile_diff(&sh, &kernel, c.now_s(), start, &Default::default());
+    let shortened: Vec<FwKey> = d.shortenings.iter().map(|(k, _)| *k).collect();
+    assert_eq!(shortened, [k]);
+}

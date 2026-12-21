@@ -4524,7 +4524,10 @@ impl FwClient {
             }
             if force || exp != e.exp() {
                 sh.unconfirm(&k);
-                if exp < e.exp() {
+                // A forced re-send follows an address move or a stale ack: the kernel may hold
+                // the previous owner's longer expiry even when the map's is unchanged, so it is
+                // cleanup too, and a failure of it is reconciled at once.
+                if force || exp < e.exp() {
                     out.ensure_shortening(sh, k, exp, now);
                 } else {
                     out.ensure(sh, k, exp, now);
