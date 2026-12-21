@@ -1700,6 +1700,8 @@ function LiveAuthenticatedShell({
   const panel = useRef<HTMLElement>(null);
   const pendingRootRef = useRef(false);
   const [pendingRootAction, setPendingRootAction] = useState<() => void>();
+  // A leave prompt asked before the session ended must not come back, nor its action run, after sign-in.
+  if (!active && pendingRootAction) setPendingRootAction(undefined);
   const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
   const onPendingRootChange = useCallback((pending: boolean) => {
@@ -1889,12 +1891,12 @@ function LiveAuthenticatedShell({
         <>
           {dialog}
           <Dialog.Root
-            open={Boolean(pendingRootAction)}
+            open={active && Boolean(pendingRootAction)}
             onOpenChange={(open) => !open && setPendingRootAction(undefined)}
           >
             <Dialog.Portal>
               <Dialog.Backdrop className="scrim" />
-              <Dialog.Popup className="popup editor">
+              <Dialog.Popup className="popup editor" finalFocus={active ? undefined : false}>
                 <Dialog.Title>Leave without confirming the replacement root?</Dialog.Title>
                 <Dialog.Description>
                   Save the replacement LAN CA root and choose “I have the root file” before leaving. Under managed

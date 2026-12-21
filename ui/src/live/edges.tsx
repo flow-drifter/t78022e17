@@ -94,6 +94,7 @@ import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
 import { CopyValue } from "../../console/copy";
 import { hasDraft } from "../../console/drafts";
+import { useShellOverlay } from "../../console/overlay-context";
 import {
   Action,
   Choice,
@@ -1695,6 +1696,9 @@ function EdgeSettingsForm({
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [keyConfirm, setKeyConfirm] = useState<KeyReplaceConfirmState | null>(null);
+  // While the sign-in screen shows, drop the confirmation, including one a save still in flight asks for.
+  const active = useShellOverlay();
+  if (!active && keyConfirm !== null) setKeyConfirm(null);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
     const initial: Record<string, boolean> = {};
     for (const group of EDGE_SETTING_GROUPS) {
@@ -2129,14 +2133,14 @@ function EdgeSettingsForm({
         })}
       </InlineEdit>
       <Dialog.Root
-        open={keyConfirm !== null}
+        open={active && keyConfirm !== null}
         onOpenChange={(open) => {
           if (!open && !saving) setKeyConfirm(null);
         }}
       >
         <Dialog.Portal>
           <Dialog.Backdrop className="scrim" />
-          <Dialog.Popup className="popup editor">
+          <Dialog.Popup className="popup editor" finalFocus={active ? undefined : false}>
             <div className="editor-head">
               <Dialog.Title>Replace gateway key fingerprint?</Dialog.Title>
               <Dialog.Close className="icon" aria-label="Close dialog" disabled={saving}>
@@ -2317,16 +2321,17 @@ function ControllerReplaceDialog({
   onClose: () => void;
   onConfirm: (state: ControllerReplaceConfirmState) => void;
 }>) {
+  const active = useShellOverlay();
   return (
     <Dialog.Root
-      open={replaceConfirm !== null}
+      open={active && replaceConfirm !== null}
       onOpenChange={(open) => {
         if (!open && !saving) onClose();
       }}
     >
       <Dialog.Portal>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
+        <Dialog.Popup className="popup editor" finalFocus={active ? undefined : false}>
           <div className="editor-head">
             <Dialog.Title>Replace UniFi controller?</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog" disabled={saving}>
@@ -2414,6 +2419,9 @@ function ControllerSettingsForm({
   const [reloading, setReloading] = useState(false);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const [replaceConfirm, setReplaceConfirm] = useState<ControllerReplaceConfirmState | null>(null);
+  // While the sign-in screen shows, drop the confirmation, including one a save still in flight asks for.
+  const active = useShellOverlay();
+  if (!active && replaceConfirm !== null) setReplaceConfirm(null);
   const [pemPreview, setPemPreview] = useState<
     { raw: string; pin: string | null; error: string | null } | null
   >(null);

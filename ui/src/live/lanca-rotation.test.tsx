@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { rootCertificate } from "@/lib/pem";
 import { makeQueryClient } from "@/lib/query-client";
 import fixtures from "@/test/fixtures/core.json";
-import { mockApi, reply, type Call } from "@/test/mock-api";
+import { expirableSession } from "@/test/helpers";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { HOME_CA_PEM } from "../../demo/home-ca";
 import { LiveApp } from "./app";
 
@@ -149,6 +150,7 @@ function mockRotationCycle(
   opts: {
     tls?: "managed" | "file" | "off";
     onRotate?: (setRoot: (next: RootFixture) => void) => unknown;
+    routes?: Route[];
   } = {},
 ) {
   const tls = opts.tls ?? "managed";
@@ -162,6 +164,7 @@ function mockRotationCycle(
     return v;
   };
   mockApi([
+    ...(opts.routes ?? []),
     {
       method: "GET",
       path: "/identity",
@@ -263,6 +266,38 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
 
     fireEvent.click(screen.getByRole("link", { name: "Settings" }));
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeInTheDocument();
+  });
+
+  it("closes the leave prompt while the session is expired, never runs it after sign-in, and keeps guarding the unconfirmed root (#1504)", async () => {
+    const auth = expirableSession();
+    mockRotationCycle({ routes: auth.routes });
+
+    renderLive("/ca");
+    await screen.findByText(ROOT_1.fp);
+    fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace root" }));
+    expect(await screen.findByText("Download the replacement root")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+    expect(await screen.findByText("Leave without confirming the replacement root?")).toBeInTheDocument();
+
+    // Expiry closes the prompt and leaves no backdrop or focus trap over sign-in.
+    await auth.expire();
+    expect(screen.queryByText("Leave without confirming the replacement root?")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Signing back in neither reopens the prompt nor leaves LAN CA on its behalf.
+    await auth.signIn();
+    expect(screen.queryByText("Leave without confirming the replacement root?")).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "LAN CA" })).toBeInTheDocument();
+    expect(screen.getByText("Download the replacement root")).toBeInTheDocument();
+
+    // The root is still unconfirmed, so leaving still asks first.
+    fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+    expect(await screen.findByText("Leave without confirming the replacement root?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Stay on LAN CA" }));
+    expect(screen.getByRole("heading", { name: "LAN CA" })).toBeInTheDocument();
   });
 
   it("preserves the verified download after a lost rotation response when follow-up read finds the new root", async () => {
