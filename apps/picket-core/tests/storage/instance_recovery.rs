@@ -534,9 +534,12 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
         );
     }
     assert_eq!(
-        q_text(&b, "SELECT trace_key FROM lookup_queue WHERE name = 'traced.example'")
-            .await
-            .as_deref(),
+        q_text(
+            &b,
+            "SELECT trace_key FROM lookup_queue WHERE name = 'traced.example'",
+        )
+        .await
+        .as_deref(),
         Some("w1"),
         "the pending lookup is kept"
     );
