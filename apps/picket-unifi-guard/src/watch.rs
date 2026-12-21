@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::config::{GuardConfig, load_config, resolve_uids};
-use crate::iptables::{active_backstop_snat_sources, detect_local_gateway_ipv4s, nat_exemption_active};
+use crate::iptables::{backstop_snat_coverage, detect_local_gateway_ipv4s, nat_exemption_active};
 use crate::state::acquire_controller_lock;
 use crate::unifi::{GroupSyncOutcome, HttpUnifiClient, read_api_key, sync_gateway_ip_group};
 
@@ -365,8 +365,10 @@ impl WatchBackend for LiveWatchBackend {
             }
         };
         let local_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
-        let active_sources = match active_backstop_snat_sources(cfg.backstop.blackhole_ipv4) {
-            Ok(s) => s,
+        // The gateway-IP group is shared by every WAN's rule, so any source missing from all of
+        // them needs a group sync; a gap on one uplink only is left to `check --repair`.
+        let active_sources = match backstop_snat_coverage(cfg.backstop.blackhole_ipv4) {
+            Ok(coverage) => coverage.all_sources(),
             Err(err) => {
                 eprintln!("WARNING: watch failed inspecting active Layer 2 SNAT sources: {err:#}");
                 return ReconcileStatus::RetryableError;

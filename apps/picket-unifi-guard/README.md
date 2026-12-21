@@ -78,6 +78,14 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      stopped, or restarting states through the health status drop-in (if a crash loop hits the
      start limit, clear and restart it with
      `systemctl reset-failed picket-unifi-guard-watch.service && systemctl start picket-unifi-guard-watch.service`).
+   - `check` (and `provision-unifi` after provisioning) verifies the SNAT coverage per uplink:
+     every gateway IP must be covered by the rules that apply to each WAN's kernel interface (by
+     exact `-o`, `+` wildcard, `! -o`, or no `-o`). The uplinks are the exact names in
+     `wan_interfaces` plus the interfaces the rules name exactly (those `wan_interfaces` matches,
+     when it is set); the local state ledger gives the number of provisioned WANs. When fewer
+     uplinks are found than WANs are provisioned, `check` reports the coverage as unknown, and
+     `--repair` refreshes only gateway IPs found missing; re-run `provision-unifi` if a WAN's rule
+     is missing, or list each WAN's kernel interface in `wan_interfaces`.
    - All `picket-unifi-guard` systemd service units enforce cgroup memory (`MemoryHigh`/`MemoryMax`,
      `MemorySwapMax=0`) and `TasksMax` caps sized for UniFi OS gateways (with `CPUQuota` on `watch`
      and `check`, plus start-limit crash-loop bounds on `watch.service`).

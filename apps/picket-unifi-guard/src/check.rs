@@ -23,15 +23,15 @@ use crate::files::{
 };
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
-    TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
-    detect_local_gateway_ipv4s, forget_live_converged_snat_targets, live_active_snat_targets,
-    verify_applied_rules_with_nat,
+    BackstopSnatGaps, TableDump, apply_rules, backstop_snat_coverage, backstop_snat_coverage_from_dump,
+    backstop_snat_gaps, detect_local_gateway_ipv4s, forget_live_converged_snat_targets,
+    live_active_snat_targets, verify_applied_rules_with_nat,
 };
 use crate::state::{
     acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
 };
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, UnifiTransport, provision_unifi, read_api_key,
+    HttpUnifiClient, ProvisionOptions, UnifiTransport, backstop_wan_count, provision_unifi, read_api_key,
     scan_untracked_unifi_resources,
 };
 
@@ -1347,17 +1347,26 @@ fn check_and_repair_chains(
 /// ipsets in the kernel after controller provisioning.
 pub const BACKSTOP_SNAT_WAIT_ATTEMPTS: usize = 15;
 
-pub fn format_ip_list(ips: &[Ipv4Addr]) -> String {
-    ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
-}
-
 /// Polls local kernel iptables/ipsets until every IP in `desired_set` is covered by an active
-/// Layer 2 SNAT backstop rule, returning any IPs still missing after the wait.
-pub fn wait_backstop_snat(blackhole_v4: Ipv4Addr, desired_set: &BTreeSet<Ipv4Addr>) -> Vec<Ipv4Addr> {
+/// Layer 2 SNAT backstop rule on each provisioned WAN uplink, returning the gaps left after the
+/// wait.
+pub fn wait_backstop_snat(
+    cfg: &GuardConfig,
+    desired_set: &BTreeSet<Ipv4Addr>,
+    provisioned_wans: usize,
+) -> BackstopSnatGaps {
     wait_backstop_snat_with(
         desired_set,
         BACKSTOP_SNAT_WAIT_ATTEMPTS,
-        || active_backstop_snat_sources(blackhole_v4),
+        || {
+            let coverage = backstop_snat_coverage(cfg.backstop.blackhole_ipv4)?;
+            Ok(backstop_snat_gaps(
+                &coverage,
+                desired_set,
+                &cfg.wan_interfaces,
+                provisioned_wans,
+            ))
+        },
         || std::thread::sleep(Duration::from_secs(1)),
     )
 }
@@ -1367,31 +1376,33 @@ fn wait_backstop_snat_with<F, S>(
     attempts: usize,
     mut query: F,
     mut sleep: S,
-) -> Vec<Ipv4Addr>
+) -> BackstopSnatGaps
 where
-    F: FnMut() -> Result<BTreeSet<Ipv4Addr>>,
+    F: FnMut() -> Result<BackstopSnatGaps>,
     S: FnMut(),
 {
     if desired_set.is_empty() {
-        return Vec::new();
+        return BackstopSnatGaps::default();
     }
-    let mut still_missing: Vec<Ipv4Addr> = match query() {
-        Ok(active) => desired_set.difference(&active).copied().collect(),
-        Err(_) => desired_set.iter().copied().collect(),
-    };
-    if still_missing.is_empty() {
-        return still_missing;
+    let mut gaps = query().unwrap_or_else(|err| BackstopSnatGaps {
+        unknown: Some(format!(
+            "cannot inspect active Layer 2 SNAT backstop rules: {err:#}"
+        )),
+        ..BackstopSnatGaps::default()
+    });
+    if gaps.is_complete() {
+        return gaps;
     }
     for _ in 0..attempts {
         sleep();
         if let Ok(updated) = query() {
-            still_missing = desired_set.difference(&updated).copied().collect();
-            if still_missing.is_empty() {
+            gaps = updated;
+            if gaps.is_complete() {
                 break;
             }
         }
     }
-    still_missing
+    gaps
 }
 
 /// Polls local kernel iptables until no Layer 2 SNAT backstop rule targets any of `targets`, for at
@@ -1428,7 +1439,7 @@ fn refresh_backstop_snat(
     desired_set: &BTreeSet<Ipv4Addr>,
     nat_exemption_ready: bool,
     state_path: &Path,
-) -> Result<Vec<Ipv4Addr>> {
+) -> Result<BackstopSnatGaps> {
     let key = read_api_key(Path::new(&cfg.backstop.api_key_file))?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, key, cfg.backstop.insecure_tls)?;
     let opts = ProvisionOptions {
@@ -1440,11 +1451,13 @@ fn refresh_backstop_snat(
     };
     let lock = acquire_controller_lock(state_path)?;
     provision_unifi(cfg, &mut client, opts, local_ips, Some(state_path))?;
-    // Read, still under the controller lock, the earlier targets provisioning replaced.
+    // Read, still under the controller lock, the earlier targets provisioning replaced and the
+    // WANs it provisioned.
     let replaced = replaced_snat_targets(state_path, cfg.backstop.blackhole_ipv4);
+    let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
     drop(lock);
 
-    let still_missing = wait_backstop_snat(cfg.backstop.blackhole_ipv4, desired_set);
+    let gaps = wait_backstop_snat(cfg, desired_set, provisioned_wans);
     // Also forget targets an earlier provision replaced whose rules drained after its wait.
     let forgotten = replaced.and_then(|replaced| {
         forget_live_converged_snat_targets(state_path, &replaced, Some(cfg.backstop.blackhole_ipv4))
@@ -1452,12 +1465,17 @@ fn refresh_backstop_snat(
     if let Err(err) = forgotten {
         eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
     }
-    Ok(still_missing)
+    Ok(gaps)
 }
 
-/// Layer 2 SNAT gateway-IP coverage check: on steady state this inspects only local kernel
-/// state (zero UniFi API calls). If a DHCP WAN IP rotates or a new VLAN gateway IP appears,
-/// `check --repair` automatically re-runs `provision-unifi` to keep Layer 2 current.
+pub fn unknown_backstop_coverage_message(reason: &str) -> String {
+    format!("cannot confirm Layer 2 SNAT backstop coverage on every WAN: {reason}")
+}
+
+/// Layer 2 SNAT gateway-IP coverage check, per WAN uplink: on steady state this inspects only
+/// local kernel state and the local state ledger (zero UniFi API calls). If a DHCP WAN IP rotates
+/// or a new VLAN gateway IP appears, `check --repair` automatically re-runs `provision-unifi` to
+/// keep Layer 2 current.
 fn check_and_repair_backstop_snat(
     cfg: &GuardConfig,
     repair: bool,
@@ -1481,12 +1499,12 @@ fn check_and_repair_backstop_snat(
             }
         }
     };
-    let active_sources_res = match nat_dump {
-        Some(dump) => active_backstop_snat_sources_from_dump(dump, cfg.backstop.blackhole_ipv4),
-        None => active_backstop_snat_sources(cfg.backstop.blackhole_ipv4),
+    let coverage_res = match nat_dump {
+        Some(dump) => backstop_snat_coverage_from_dump(dump, cfg.backstop.blackhole_ipv4),
+        None => backstop_snat_coverage(cfg.backstop.blackhole_ipv4),
     };
-    let active_sources = match active_sources_res {
-        Ok(sources) => sources,
+    let coverage = match coverage_res {
+        Ok(coverage) => coverage,
         Err(err) => {
             rule_failures.push(format!(
                 "cannot inspect active Layer 2 SNAT backstop rules: {err:#}"
@@ -1494,44 +1512,59 @@ fn check_and_repair_backstop_snat(
             return;
         }
     };
+    let provisioned_wans = match load_ledger(state_path) {
+        Ok(ledger) => backstop_wan_count(&ledger),
+        Err(err) => {
+            rule_failures.push(format!(
+                "cannot count the WANs the Layer 2 SNAT backstop is provisioned for: {err:#}"
+            ));
+            return;
+        }
+    };
 
     let desired_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
-    let missing: Vec<Ipv4Addr> = desired_set.difference(&active_sources).copied().collect();
-    if missing.is_empty() {
-        return;
-    }
-    let missing_s = format_ip_list(&missing);
-    if !repair {
+    let gaps = backstop_snat_gaps(&coverage, &desired_set, &cfg.wan_interfaces, provisioned_wans);
+    let nat_exemption_ready = rule_failures.is_empty();
+    let missing_s = gaps.describe_missing();
+    if !repair && !gaps.missing.is_empty() {
         rule_failures.push(format!(
             "Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}] (run 'provision-unifi' or 'check --repair')"
         ));
+    }
+    // A repair runs only for definitely missing sources; its result replaces this one.
+    if !repair || gaps.missing.is_empty() {
+        if let Some(reason) = &gaps.unknown {
+            rule_failures.push(unknown_backstop_coverage_message(reason));
+        }
         return;
     }
 
     eprintln!(
         "WARNING: Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}]; refreshing via UniFi API..."
     );
-    match refresh_backstop_snat(
-        cfg,
-        &local_ips,
-        &desired_set,
-        rule_failures.is_empty(),
-        state_path,
-    ) {
-        Ok(still_missing) if still_missing.is_empty() => {
+    match refresh_backstop_snat(cfg, &local_ips, &desired_set, nat_exemption_ready, state_path) {
+        Ok(still) if still.is_complete() => {
             *repaired = true;
             repaired_issues.push(format!("Layer 2 SNAT refreshed for gateway IP(s): {missing_s}"));
         }
-        Ok(still_missing) => {
-            rule_failures.push(format!(
-                "Layer 2 SNAT backstop still missing gateway IP(s) after refresh: {}",
-                format_ip_list(&still_missing)
-            ));
+        Ok(still) => {
+            if !still.missing.is_empty() {
+                rule_failures.push(format!(
+                    "Layer 2 SNAT backstop still missing gateway IP(s) after refresh: {}",
+                    still.describe_missing()
+                ));
+            }
+            if let Some(reason) = &still.unknown {
+                rule_failures.push(unknown_backstop_coverage_message(reason));
+            }
         }
         Err(err) => {
             rule_failures.push(format!(
                 "Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}] and auto-refresh failed: {err:#}"
             ));
+            if let Some(reason) = &gaps.unknown {
+                rule_failures.push(unknown_backstop_coverage_message(reason));
+            }
         }
     }
 }
@@ -2945,50 +2978,59 @@ unreachable default table 202 metric 4278198272
         let ip1: Ipv4Addr = "192.0.2.1".parse().unwrap();
         let ip2: Ipv4Addr = "198.51.100.1".parse().unwrap();
         let desired: BTreeSet<Ipv4Addr> = [ip1, ip2].into_iter().collect();
+        let missing_on_eth9 = |ips: Vec<Ipv4Addr>| BackstopSnatGaps {
+            missing: [(Some("eth9".to_string()), ips)].into_iter().collect(),
+            unknown: None,
+        };
 
         // Empty desired set returns immediately without polling or sleeping.
         let mut sleeps = 0usize;
-        let missing = wait_backstop_snat_with(
+        let gaps = wait_backstop_snat_with(
             &BTreeSet::new(),
             5,
             || panic!("must not query for empty desired set"),
             || sleeps += 1,
         );
-        assert!(missing.is_empty());
+        assert!(gaps.is_complete());
         assert_eq!(sleeps, 0);
 
-        // Already present on initial check -> 0 sleeps.
+        // Already complete on initial check -> 0 sleeps.
         let mut sleeps = 0usize;
-        let missing = wait_backstop_snat_with(&desired, 5, || Ok(desired.clone()), || sleeps += 1);
-        assert!(missing.is_empty());
+        let gaps = wait_backstop_snat_with(&desired, 5, || Ok(BackstopSnatGaps::default()), || sleeps += 1);
+        assert!(gaps.is_complete());
         assert_eq!(sleeps, 0);
 
-        // Transient error + partial set + full set -> converges on 2nd sleep.
+        // Transient error + one uplink incomplete + complete -> converges on 2nd sleep.
         let mut polls = 0usize;
         let mut sleeps = 0usize;
-        let missing = wait_backstop_snat_with(
+        let gaps = wait_backstop_snat_with(
             &desired,
             5,
             || {
                 polls += 1;
                 match polls {
                     1 => Err(anyhow::anyhow!("transient iptables error")),
-                    2 => Ok([ip1].into_iter().collect()),
-                    _ => Ok(desired.clone()),
+                    2 => Ok(missing_on_eth9(vec![ip2])),
+                    _ => Ok(BackstopSnatGaps::default()),
                 }
             },
             || sleeps += 1,
         );
-        assert!(missing.is_empty());
+        assert!(gaps.is_complete());
         assert_eq!(polls, 3);
         assert_eq!(sleeps, 2);
 
-        // Never converges -> sleeps `attempts` times and reports remaining missing IPs.
+        // Never converges -> sleeps `attempts` times and reports the remaining per-WAN gap.
         let mut sleeps = 0usize;
-        let missing =
-            wait_backstop_snat_with(&desired, 3, || Ok([ip1].into_iter().collect()), || sleeps += 1);
-        assert_eq!(missing, vec![ip2]);
+        let gaps = wait_backstop_snat_with(&desired, 3, || Ok(missing_on_eth9(vec![ip2])), || sleeps += 1);
+        assert_eq!(gaps, missing_on_eth9(vec![ip2]));
+        assert_eq!(gaps.describe_missing(), "198.51.100.1 on eth9");
         assert_eq!(sleeps, 3);
+
+        // Inspection never succeeds -> reported as unknown, never as complete.
+        let gaps = wait_backstop_snat_with(&desired, 2, || Err(anyhow::anyhow!("no iptables")), || {});
+        assert!(gaps.missing.is_empty());
+        assert!(gaps.unknown.unwrap().contains("no iptables"));
     }
 
     #[test]
