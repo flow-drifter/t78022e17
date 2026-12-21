@@ -13,7 +13,7 @@ use super::*;
 use futures_util::FutureExt as _;
 
 /// A client whose fast queue the test holds, and `ip` seen with `mac`.
-fn setup(ip: IpAddr, mac: Mac) -> (Arc<FwClient>, Helper, tempfile::TempDir) {
+pub(super) fn setup(ip: IpAddr, mac: Mac) -> (Arc<FwClient>, Helper, tempfile::TempDir) {
     let (c, rx, d) = super::confirm::manual();
     c.view.store(Arc::new(View {
         ack_wait_ms: 3000,
@@ -30,19 +30,19 @@ fn setup(ip: IpAddr, mac: Mac) -> (Arc<FwClient>, Helper, tempfile::TempDir) {
 }
 
 /// The helper and the kernel's entries (absolute expiry, the client's seconds).
-struct Helper {
-    rx: mpsc::Receiver<Op>,
-    kernel: HashMap<FwKey, u64>,
+pub(super) struct Helper {
+    pub(super) rx: mpsc::Receiver<Op>,
+    pub(super) kernel: HashMap<FwKey, u64>,
 }
 
 impl Helper {
     /// The ops queued so far, not yet applied.
-    fn take(&mut self) -> Vec<Op> {
+    pub(super) fn take(&mut self) -> Vec<Op> {
         std::iter::from_fn(|| self.rx.try_recv().ok()).collect()
     }
 
     /// Applies `ops` in order and acks each.
-    fn apply(&mut self, c: &FwClient, ops: Vec<Op>) {
+    pub(super) fn apply(&mut self, c: &FwClient, ops: Vec<Op>) {
         for op in ops {
             match op.kind {
                 OpKind::Ensure => {
@@ -57,7 +57,7 @@ impl Helper {
     }
 
     /// Applies and acks every op queued, those its acks queue included; returns how many.
-    fn ack(&mut self, c: &FwClient) -> usize {
+    pub(super) fn ack(&mut self, c: &FwClient) -> usize {
         let mut n = 0;
         loop {
             let ops = self.take();
@@ -71,7 +71,7 @@ impl Helper {
 
     /// The map records what the kernel holds for `k`, and knows it is held (within the second
     /// the two count in).
-    fn agrees(&self, c: &FwClient, k: &FwKey) {
+    pub(super) fn agrees(&self, c: &FwClient, k: &FwKey) {
         let e = c.shadow().get(k).copied().expect("the map holds the key");
         let held = *self.kernel.get(k).expect("the kernel holds the key");
         assert!(
