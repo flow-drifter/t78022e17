@@ -1582,10 +1582,12 @@ impl Bundle {
                 cold: ColdCheck::NotApplicable,
             };
         }
-        // 1. Rewrites in urlfilter's matched-rule order, after `@@…$dnsrewrite` cancellations.
+        // 1. Rewrites in urlfilter's matched-rule order, after `@@…$dnsrewrite` cancellations;
+        // each source rule once, as the reference holds it (an IP-literal rule matches an address
+        // both by its name key and by its IP run).
         let mut rws: SmallVec<[&RichCand<'_>; 4]> = SmallVec::new();
         for c in &g.rich {
-            if c.rule.has_dnsrewrite() && !rws.iter().any(|x| x.rule == c.rule) {
+            if c.rule.has_dnsrewrite() && !rws.iter().any(|x| x.rule.same_source(c.rule)) {
                 rws.push(c);
             }
         }

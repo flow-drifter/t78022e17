@@ -69,7 +69,7 @@ use self::codec::{
     BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
     BIT_HOSTS_V6, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, EntitySlot, conditions_match, decode_rich_rule,
     decoded_rich_rule_heap_bytes, for_each_entity_prefix, read_dnsrewrite, read_dnsrewrite_ref, read_header,
-    read_hosts_ip, read_order, rules_eq,
+    read_hosts_ip, read_order, rules_eq, rules_eq_but_flags,
 };
 pub use self::parse::EntityCache;
 use crate::charge::LIMITS;
@@ -572,6 +572,18 @@ impl<'a> RichRuleRef<'a> {
     /// A host mapping's address, if present.
     pub fn hosts_ip(self) -> Option<IpAddr> {
         read_hosts_ip(self.bytes, self.present())
+    }
+
+    /// True when `self` and `other` may be copies of one source rule: equal but for flags that
+    /// agree once each `_SUBS` bit is moved to its `_EXACT` twin. An IP-literal rule is stored
+    /// under its name key with its own flags and in the IP shard with those moved flags, and an
+    /// address lookup gathers both. A `$dnsrewrite` rule's order holds its own rank among the
+    /// bundle's rewrites, so two source rewrites never compare the same here, however alike
+    /// their text and flags.
+    pub fn same_source(self, other: Self) -> bool {
+        let at_address = |f: Flags| f.exact().union(f.subs_as_exact());
+        at_address(self.flags()) == at_address(other.flags())
+            && rules_eq_but_flags(self.bytes, self.entities, other.bytes, other.entities)
     }
 
     /// urlfilter's filing order of a `$dnsrewrite` rule, if present.
