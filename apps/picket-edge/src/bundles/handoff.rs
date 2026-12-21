@@ -33,29 +33,38 @@ impl BundleManager {
         // fetching or staging a replacement. Drop the activation lock while waiting
         // so an in-flight pre-staged activation can finish and persist its pair.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        let (guard, digest) = loop {
+        let (guard, digest, listeners) = loop {
             let guard = Arc::clone(&self.lock).lock_owned().await;
             // Sampled before the check too: persisting can finish while `policy` reads
             // `state.json`, and the copy in memory then says there was nothing to wait for.
             let before = edge.state.get();
+            let active = edge.active();
             let waiting = should_wait_for_disk(edge, &before);
             let source = Arc::clone(edge);
             let res = tokio::task::spawn_blocking(move || policy(&source, true)).await?;
-            match res {
-                Ok(digest) => break (guard, digest),
+            let (err, retry) = match res {
+                // Activation wakes listener reconciliation asynchronously, so the binds can
+                // trail the policy for a moment. The digest and the mask must both describe
+                // the snapshot sampled above.
+                Ok(digest) => match crate::dns::listeners::bound_mask(edge).await {
+                    Some(mask) if Arc::ptr_eq(&active, &edge.active()) => break (guard, digest, mask),
+                    _ => (
+                        anyhow::anyhow!("listeners have not reconciled the active policy"),
+                        true,
+                    ),
+                },
                 Err(err) => {
                     let waiting = waiting || should_wait_for_disk(edge, &before);
-                    drop(guard);
-                    if !waiting || tokio::time::Instant::now() >= deadline {
-                        return Err(err);
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    (err, waiting)
                 }
+            };
+            // Release the lock and the snapshot, so an activation waiting on either can finish.
+            drop((guard, active));
+            if !retry || tokio::time::Instant::now() >= deadline {
+                return Err(err);
             }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
-        let listeners = crate::dns::listeners::bound_mask(edge)
-            .await
-            .context("listeners have not reconciled the active policy")?;
         stream.write_all(&digest).await?;
         stream.write_u64_le(listeners).await?;
         ensure!(
@@ -450,6 +459,108 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    /// Publishes the running state with DNS listeners at `binds`, without waking reconciliation.
+    fn publish_listeners(edge: &Edge, binds: &[&str]) {
+        let mut pol = EdgeConfig::default();
+        for (i, bind) in binds.iter().enumerate() {
+            pol.listeners.push(Listener {
+                id: format!("l{i}"),
+                proto: ListenerProto::Dns,
+                bind: (*bind).to_owned(),
+                ..Default::default()
+            });
+        }
+        let mut active = (*edge.active()).clone();
+        active.dns = Some(Arc::new(DnsRuntime::build(Arc::new(pol)).unwrap()));
+        edge.publish_active(Arc::new(active));
+    }
+
+    /// Plays the updater: reads the frozen policy and listener mask, then accepts them.
+    async fn accept(peer: &mut UnixStream) -> ([u8; 32], u64) {
+        let mut digest = [0; 32];
+        peer.read_exact(&mut digest).await.unwrap();
+        let mask = peer.read_u64_le().await.unwrap();
+        peer.write_u8(u8::MAX).await.unwrap();
+        (digest, mask)
+    }
+
+    #[tokio::test]
+    async fn handoff_waits_for_listeners_to_reconcile_a_changed_list() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = tempfile::tempdir().unwrap();
+        let r = running(&dir, Interfaces::simulated(Table::default())).await;
+        let edge = &r.edge;
+
+        // An empty configuration binds nothing: a zero mask is a valid result.
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let (bundles, e) = (Arc::clone(&edge.bundles), Arc::clone(edge));
+        let task = tokio::spawn(async move { bundles.handoff(&e, ours).await });
+        assert_eq!(accept(&mut peer).await, (EMPTY, 0));
+        task.await.unwrap().unwrap();
+        drop(peer);
+
+        // A stopping edge skips reconcile passes, leaving the status of the previous list.
+        edge.stopping.store(true, SeqCst);
+        publish_listeners(edge, &["127.0.0.1:0"]);
+        assert_eq!(crate::dns::listeners::bound_mask(edge).await, None);
+
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let (bundles, e) = (Arc::clone(&edge.bundles), Arc::clone(edge));
+        let task = tokio::spawn(async move { bundles.handoff(&e, ours).await });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !task.is_finished(),
+            "handoff must wait for reconciliation until its deadline"
+        );
+        edge.stopping.store(false, SeqCst);
+        edge.dns.listeners.wake.notify_one();
+        let sampled = tokio::time::timeout(std::time::Duration::from_secs(5), accept(&mut peer))
+            .await
+            .expect("handoff reports once the listeners reconcile");
+        assert_eq!(sampled, (EMPTY, 1));
+        task.await.unwrap().unwrap();
+        assert_eq!(crate::dns::listeners::bound_mask(edge).await, Some(1));
+        drop(peer);
+
+        // A listener whose bind fails reconciles to a zero mask, which is valid too.
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = busy.local_addr().unwrap().to_string();
+        publish_listeners(edge, &[at.as_str()]);
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let (bundles, e) = (Arc::clone(&edge.bundles), Arc::clone(edge));
+        let task = tokio::spawn(async move { bundles.handoff(&e, ours).await });
+        edge.dns.listeners.wake.notify_one();
+        let sampled = tokio::time::timeout(std::time::Duration::from_secs(5), accept(&mut peer))
+            .await
+            .expect("handoff reports once the failed bind reconciles");
+        assert_eq!(sampled, (EMPTY, 0));
+        task.await.unwrap().unwrap();
+        drop((peer, busy));
+        r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn handoff_fails_when_listeners_stay_unreconciled_until_the_deadline() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let dir = tempfile::tempdir().unwrap();
+        let r = running(&dir, Interfaces::simulated(Table::default())).await;
+        let edge = &r.edge;
+
+        edge.stopping.store(true, SeqCst);
+        publish_listeners(edge, &["127.0.0.1:0"]);
+        let (ours, _peer) = UnixStream::pair().unwrap();
+        let started = tokio::time::Instant::now();
+        let err = edge.bundles.handoff(edge, ours).await.unwrap_err();
+        assert!(
+            err.to_string().contains("listeners have not reconciled"),
+            "{err:#}"
+        );
+        assert!(started.elapsed() >= std::time::Duration::from_secs(5));
+        r.shutdown().await;
     }
 
     #[tokio::test]
