@@ -24,9 +24,10 @@ use crate::files::{
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
     TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
-    detect_local_gateway_ipv4s, live_active_snat_targets, verify_applied_rules_with_nat,
+    detect_local_gateway_ipv4s, forget_live_converged_snat_targets, live_active_snat_targets,
+    verify_applied_rules_with_nat,
 };
-use crate::state::{acquire_controller_lock, load_ledger, try_acquire_controller_lock};
+use crate::state::{acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock};
 use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, UnifiTransport, provision_unifi, read_api_key,
     scan_untracked_unifi_resources,
@@ -1437,9 +1438,19 @@ fn refresh_backstop_snat(
     };
     let lock = acquire_controller_lock(state_path)?;
     provision_unifi(cfg, &mut client, opts, local_ips, Some(state_path))?;
+    // Read, still under the controller lock, the earlier targets provisioning replaced.
+    let replaced = replaced_snat_targets(state_path, cfg.backstop.blackhole_ipv4);
     drop(lock);
 
-    Ok(wait_backstop_snat(cfg.backstop.blackhole_ipv4, desired_set))
+    let still_missing = wait_backstop_snat(cfg.backstop.blackhole_ipv4, desired_set);
+    // Also forget targets an earlier provision replaced whose rules drained after its wait.
+    let forgotten = replaced.and_then(|replaced| {
+        forget_live_converged_snat_targets(state_path, &replaced, Some(cfg.backstop.blackhole_ipv4))
+    });
+    if let Err(err) = forgotten {
+        eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
+    }
+    Ok(still_missing)
 }
 
 /// Layer 2 SNAT gateway-IP coverage check: on steady state this inspects only local kernel

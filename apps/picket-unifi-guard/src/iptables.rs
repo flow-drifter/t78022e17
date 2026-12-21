@@ -759,6 +759,63 @@ pub fn retained_active_snat_targets(
     Ok(active_snat_targets(nat_dump, &targets))
 }
 
+/// Forgets the recorded SNAT backstop targets among `candidates` that a parsed IPv4 `*nat`
+/// snapshot no longer SNATs to (see [`forget_snat_targets`] for `in_use`), and returns the
+/// candidates it still SNATs to.
+pub fn forget_converged_snat_targets(
+    state_path: &Path,
+    candidates: &BTreeSet<Ipv4Addr>,
+    nat_dump: &TableDump,
+    in_use: Option<Ipv4Addr>,
+) -> Result<BTreeSet<Ipv4Addr>> {
+    let active = active_snat_targets(nat_dump, candidates);
+    let gone: BTreeSet<Ipv4Addr> = candidates.difference(&active).copied().collect();
+    if !gone.is_empty() {
+        forget_snat_targets(state_path, &gone, in_use)?;
+    }
+    Ok(active)
+}
+
+/// [`forget_converged_snat_targets`] against kernel IPv4 `*nat`.
+pub fn forget_live_converged_snat_targets(
+    state_path: &Path,
+    candidates: &BTreeSet<Ipv4Addr>,
+    in_use: Option<Ipv4Addr>,
+) -> Result<BTreeSet<Ipv4Addr>> {
+    let dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))?;
+    forget_converged_snat_targets(state_path, candidates, &dump, in_use)
+}
+
+/// What `apply` does with `PICKET-EGRESS-NAT` while the backstop is disabled.
+#[derive(Debug, PartialEq, Eq)]
+enum DisabledBackstopNat {
+    /// Kernel `*nat` still SNATs to these retained targets: keep the exemption.
+    Keep(BTreeSet<Ipv4Addr>),
+    /// Which targets kernel `*nat` SNATs to is unknown (this error): keep the exemption, since at
+    /// boot UniFi may load a rule to a recorded target at any moment.
+    KeepUnverified(String),
+    /// Kernel `*nat` SNATs to none of these retained targets: remove the exemption, then forget
+    /// them.
+    Remove(BTreeSet<Ipv4Addr>),
+}
+
+fn plan_disabled_backstop_nat(
+    blackhole_ipv4: Ipv4Addr,
+    state_path: &Path,
+    nat_dump: Result<TableDump>,
+) -> DisabledBackstopNat {
+    let checked = nat_dump.and_then(|dump| {
+        let targets = retained_snat_targets(state_path, blackhole_ipv4)?;
+        let active = active_snat_targets(&dump, &targets);
+        Ok((targets, active))
+    });
+    match checked {
+        Ok((_, active)) if !active.is_empty() => DisabledBackstopNat::Keep(active),
+        Ok((targets, _)) => DisabledBackstopNat::Remove(targets),
+        Err(err) => DisabledBackstopNat::KeepUnverified(format!("{err:#}")),
+    }
+}
+
 pub fn format_ip_set(ips: &BTreeSet<Ipv4Addr>) -> String {
     ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
 }
@@ -1098,10 +1155,9 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
             errors.push(format!("IPv4 *nat: {err:#}"));
         }
     } else {
-        let snat_check = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))
-            .and_then(|dump| retained_active_snat_targets(cfg.backstop.blackhole_ipv4, state_path, &dump));
-        match snat_check {
-            Ok(active) if !active.is_empty() => {
+        let nat_dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"));
+        match plan_disabled_backstop_nat(cfg.backstop.blackhole_ipv4, state_path, nat_dump) {
+            DisabledBackstopNat::Keep(active) => {
                 // Keep PICKET-EGRESS-NAT active until UniFi SNAT backstop rules are deleted so
                 // Picket is never accidentally blackholed when flipping backstop.enabled to false,
                 // including rules to an earlier target the configuration no longer names.
@@ -1117,20 +1173,27 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
                     errors.push(format!("IPv4 *nat: {err:#}"));
                 }
             }
-            Ok(_) => {
-                errors.extend(remove_hooks_and_chains(
-                    Family::V4,
-                    "nat",
-                    "POSTROUTING",
-                    &[NAT_CHAIN],
-                ));
+            DisabledBackstopNat::Remove(targets) => {
+                let removal_errors = remove_hooks_and_chains(Family::V4, "nat", "POSTROUTING", &[NAT_CHAIN]);
+                // Kernel *nat no longer SNATs to these targets, so their recorded evidence can go
+                // (kept while the ledger still tracks a UniFi SNAT rule).
+                if removal_errors.is_empty()
+                    && let Err(err) = forget_snat_targets(state_path, &targets, None)
+                {
+                    eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
+                }
+                errors.extend(removal_errors);
             }
-            Err(err) => {
-                // Fail safe: do not remove PICKET-EGRESS-NAT if we cannot verify whether UniFi
-                // SNAT backstop rules are still present, or which targets they may use.
+            DisabledBackstopNat::KeepUnverified(err) => {
+                // Fail closed: install or refresh PICKET-EGRESS-NAT if we cannot verify whether
+                // UniFi SNAT backstop rules are present, or which targets they may use.
                 errors.push(format!(
-                    "IPv4 *nat: could not inspect existing SNAT rules before removing {NAT_CHAIN}: {err:#}"
+                    "IPv4 *nat: could not inspect existing SNAT rules, so keeping {NAT_CHAIN} active: {err}"
                 ));
+                if let Err(err) = apply_table_atomic(Family::V4, "nat", "POSTROUTING", NAT_CHAIN, &nat_rules)
+                {
+                    errors.push(format!("IPv4 *nat: {err:#}"));
+                }
             }
         }
     }
@@ -1235,7 +1298,9 @@ pub fn remove_rules(blackhole_ipv4: Ipv4Addr, state_path: &Path, force: bool) ->
 
     println!("Removed PICKET-EGRESS* (*raw) and PICKET-EGRESS-NAT (*nat) chains.");
     // Kernel *nat no longer SNATs to these targets, so their recorded evidence can go.
-    if let Err(err) = forget_snat_targets(state_path, &gone, None) {
+    if !gone.is_empty()
+        && let Err(err) = forget_snat_targets(state_path, &gone, None)
+    {
         eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
     }
     Ok(())
@@ -1976,5 +2041,123 @@ COMMIT
         let (keep, err) = evaluate_nat_removal_guard(unreadable, false);
         assert!(keep);
         assert!(err.unwrap().contains("could not inspect"));
+    }
+
+    fn nat_dump(save: &str) -> TableDump {
+        parse_table_save(save, "nat", Some("POSTROUTING")).unwrap()
+    }
+
+    #[test]
+    fn disabled_backstop_keeps_nat_while_targets_are_unknown_and_forgets_converged_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join(crate::state::STATE_FILENAME);
+        let earlier = Ipv4Addr::new(192, 0, 2, 1);
+        let configured = Ipv4Addr::new(192, 0, 2, 2);
+        let record_earlier = || {
+            crate::state::update_ledger(&state_path, |ledger| {
+                ledger.backstop_snat_targets.insert(earlier);
+                Ok(())
+            })
+            .unwrap();
+        };
+        let loaded_save = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+:UBIOS_POSTROUTING_USER_HOOK - [0:0]
+-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m set --match-set UBIOS_fw_group_1 src -j SNAT --to-source 192.0.2.1 --persistent
+COMMIT
+";
+        let loaded = nat_dump(loaded_save);
+        // At boot *nat is empty until UniFi loads its rules, which may still SNAT to `earlier`.
+        let boot = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+COMMIT
+";
+
+        record_earlier();
+        assert_eq!(
+            plan_disabled_backstop_nat(configured, &state_path, Ok(loaded)),
+            DisabledBackstopNat::Keep(BTreeSet::from([earlier]))
+        );
+
+        // An unreadable ledger, or an unreadable *nat, installs the exemption rather than
+        // leaving Picket unprotected.
+        std::fs::write(&state_path, b"{not json").unwrap();
+        assert!(matches!(
+            plan_disabled_backstop_nat(configured, &state_path, Ok(nat_dump(boot))),
+            DisabledBackstopNat::KeepUnverified(_)
+        ));
+        std::fs::remove_file(&state_path).unwrap();
+        record_earlier();
+        let unreadable_nat = Err(anyhow::anyhow!("iptables-save failed"));
+        assert!(matches!(
+            plan_disabled_backstop_nat(configured, &state_path, unreadable_nat),
+            DisabledBackstopNat::KeepUnverified(_)
+        ));
+
+        // Converged: the exemption goes, and so do the recorded targets 'apply' then forgets.
+        let plan = plan_disabled_backstop_nat(configured, &state_path, Ok(nat_dump(boot)));
+        let both = BTreeSet::from([earlier, configured]);
+        assert_eq!(plan, DisabledBackstopNat::Remove(both.clone()));
+        crate::state::forget_snat_targets(&state_path, &both, None).unwrap();
+        assert!(!state_path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn replaced_snat_targets_are_forgotten_once_drained_but_newer_records_are_kept() {
+        use crate::state::{load_ledger, replaced_snat_targets, update_ledger};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join(crate::state::STATE_FILENAME);
+        let earlier = Ipv4Addr::new(192, 0, 2, 1);
+        let in_use = Ipv4Addr::new(192, 0, 2, 2);
+        let newer = Ipv4Addr::new(192, 0, 2, 3);
+        let recorded = || load_ledger(&state_path).unwrap().backstop_snat_targets;
+        update_ledger(&state_path, |ledger| {
+            ledger.backstop_snat_targets.extend([earlier, in_use]);
+            Ok(())
+        })
+        .unwrap();
+
+        // Provisioning reconciled the rules to `in_use` and read the replaced targets under the
+        // controller lock. A concurrent provision then records a newer target whose rules the kernel
+        // has not loaded yet; it is not a candidate.
+        let replaced = replaced_snat_targets(&state_path, in_use).unwrap();
+        assert_eq!(replaced, BTreeSet::from([earlier]));
+        update_ledger(&state_path, |ledger| {
+            ledger.backstop_snat_targets.insert(newer);
+            Ok(())
+        })
+        .unwrap();
+
+        // The earlier rule is still draining: it stays recorded and is reported as still loaded.
+        let draining_save = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+:UBIOS_POSTROUTING_USER_HOOK - [0:0]
+-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m set --match-set UBIOS_fw_group_1 src -j SNAT --to-source 192.0.2.1 --persistent
+-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m set --match-set UBIOS_fw_group_2 src -j SNAT --to-source 192.0.2.2 --persistent
+COMMIT
+";
+        let draining = nat_dump(draining_save);
+        let still = forget_converged_snat_targets(&state_path, &replaced, &draining, Some(in_use))
+            .unwrap();
+        assert_eq!(still, BTreeSet::from([earlier]));
+        assert_eq!(recorded(), BTreeSet::from([earlier, in_use, newer]));
+
+        // A later run (provision-unifi, or check --repair re-provisioning) sees it gone.
+        let drained_save = "\
+*nat
+:POSTROUTING ACCEPT [0:0]
+:UBIOS_POSTROUTING_USER_HOOK - [0:0]
+-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m set --match-set UBIOS_fw_group_2 src -j SNAT --to-source 192.0.2.2 --persistent
+COMMIT
+";
+        let drained = nat_dump(drained_save);
+        let still = forget_converged_snat_targets(&state_path, &replaced, &drained, Some(in_use))
+            .unwrap();
+        assert!(still.is_empty());
+        assert_eq!(recorded(), BTreeSet::from([in_use, newer]));
     }
 }
