@@ -37,9 +37,6 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '5'
   RUST_BACKTRACE: '1'
-  # The edge side of the workspace. Its tests run natively on arm64 (edge-arm64), where the edge
-  # ships. The x86_64 test shards run the rest.
-  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api picket-helper-api
   # nextest's ci profile stops at the first failure. Every run but a PR's sets this, and the test
   # steps pass `--no-fail-fast`, so main reports every failing test.
   NEXTEST_NO_FAIL_FAST: ${{ github.event_name != 'pull_request' && 'true' || '' }}
@@ -141,6 +138,8 @@ jobs:
               - 'packaging/**'
               - .config/nextest.toml
               - scripts/check-edge-aarch64.sh
+              # It lists the edge packages.
+              - scripts/ci-rust-tests.sh
               - scripts/helper-kernel-tests.sh
               - scripts/ci-versions.env
               - scripts/install-ci-tool.sh
@@ -361,6 +360,11 @@ jobs:
           python3 -m unittest scripts/test_check_python_deps.py
           python3 scripts/check-python-deps.py
           python3 -m unittest scripts/test_ci_test_report.py
+
+      # Runs the selection script and its workflow callers against a cargo that records its
+      # arguments: both architectures together cover the workspace once.
+      - name: Rust test package selection
+        run: python3 -m unittest scripts/test_ci_rust_tests.py -v
 
       - name: Install uv (pinned prebuilt)
         if: &test-python-icons github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.python_icons == 'true'
@@ -727,11 +731,8 @@ jobs:
 
       - name: Compile and archive the native Edge tests
         if: needs.changes.outputs.edge == 'true'
-        run: |
-          packages=()
-          for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
-          cargo nextest archive --profile ci --cargo-profile ci --locked "${packages[@]}" \
-            --archive-file "$RUNNER_TEMP/edge-tests.tar.zst"
+        # scripts/ci-rust-tests.sh lists the edge packages; the x86_64 build leaves them out.
+        run: scripts/ci-rust-tests.sh edge archive --archive-file "$RUNNER_TEMP/edge-tests.tar.zst"
 
       - name: Upload the Edge test archive
         id: archive

@@ -16,8 +16,6 @@ env:
   CARGO_INCREMENTAL: '0'
   CARGO_NET_RETRY: '5'
   RUST_BACKTRACE: '1'
-  # As in ci.yml: these packages run on arm64, the rest of the workspace on x86_64.
-  EDGE_PACKAGES: picket-edge picket-edge-helper picket-edge-update picket-wire picket-rules picket-bundle picket-lookup picket-api
 jobs:
   rust-build:
     name: Build instrumented tests (${{ matrix.arch }})
@@ -57,13 +55,11 @@ jobs:
           coverage_env=$(cargo llvm-cov show-env --sh --continuous-mode)
           eval "$coverage_env"
           archive="$RUNNER_TEMP/rust-tests.tar.zst"
+          # As in ci.yml: the edge packages on arm64, the rest of the workspace on x86_64.
           if [ "$ARCH" = x86_64 ]; then
             scripts/ci-rust-tests.sh archive --archive-file "$archive"
           else
-            packages=()
-            for package in $EDGE_PACKAGES; do packages+=(--package "$package"); done
-            cargo nextest archive --profile ci --cargo-profile ci --locked "${packages[@]}" \
-              --archive-file "$archive"
+            scripts/ci-rust-tests.sh edge archive --archive-file "$archive"
           fi
 
       - name: Upload the test archive
