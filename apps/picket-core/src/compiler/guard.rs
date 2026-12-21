@@ -276,15 +276,11 @@ pub fn check_entry(
     flags: u16,
     value_json: &str,
 ) {
-    let purpose = ctx.spec.purpose;
-    if !matches!(purpose, BundlePurpose::Block | BundlePurpose::Allow) {
-        return;
-    }
     let f = Flags(flags);
-    let is_allow = purpose == BundlePurpose::Allow || f.intersects(Flags::ALL_ALLOW);
-    if is_allow && !m.downloaded {
+    let Some(broad) = broad_kind(ctx.spec.purpose, m, f) else {
         return;
-    }
+    };
+    let is_allow = broad == "broad_allow";
     let k = Kind::parse(kind);
     // Cheap filters before building the rule.
     let worth = match k {
@@ -334,6 +330,20 @@ pub fn check_entry(
             icann,
             identity: ident,
         });
+    }
+}
+
+/// The broad finding a rule with `flags` from member `m` raises, when it is broad, in a bundle
+/// of `purpose`: `broad_allow` for an exception in a block bundle or any rule of an allow bundle,
+/// from a downloaded feed only; `broad_block` for a block bundle's other rules. `None`: neither.
+fn broad_kind(purpose: BundlePurpose, m: &Member, flags: Flags) -> Option<&'static str> {
+    if !matches!(purpose, BundlePurpose::Block | BundlePurpose::Allow) {
+        return None;
+    }
+    if purpose == BundlePurpose::Allow || flags.intersects(Flags::ALL_ALLOW) {
+        m.downloaded.then_some("broad_allow")
+    } else {
+        Some("broad_block")
     }
 }
 
@@ -1413,6 +1423,7 @@ pub fn apply(
     entries: &Entries,
     alerts: &crate::alerts::Alerts,
     bundle: &str,
+    purpose: BundlePurpose,
     members: &[Member],
     compiled: &[(String, Vec<String>)],
     psl_members: &[(String, Vec<String>)],
@@ -1468,8 +1479,10 @@ pub fn apply(
     }
     apply_public_suffix(tx, &src, alerts, bundle, psl_members, runs, &findings.psl, ch)?;
     apply_cancellations(tx, &src, alerts, bundle, compiled, runs, findings, ch)?;
-    // Per-rule alerts whose rule left the bundle; open broad blocks of rules still in it take
-    // the severity the policy gives them now (an older release's critical scoped block).
+    // Per-rule alerts whose rule left the bundle, or that the bundle as defined now doesn't raise
+    // for it (its rule type no longer taken from the feed, or a purpose that gives it the other
+    // kind or none); open broad blocks of rules still in it take the severity the policy gives
+    // them now (an older release's critical scoped block).
     let open: Vec<(String, String, String, String)> = {
         let mut st = tx.prepare(
             "SELECT dedupe_key, details_json, kind, severity FROM alerts WHERE bundle_id = ?1 AND state = 'open'
@@ -1490,22 +1503,26 @@ pub fn apply(
         };
         let member = members.iter().find(|m| m.feed == ident.feed);
         let present = member.is_some() && entry_present(&src, runs, &ident)?;
-        if !present {
+        let Some(m) = member.filter(|_| present) else {
             alerts.resolve_in(tx, &key, Some(&json!({"rule_left_bundle": true})), ch)?;
+            continue;
+        };
+        let takes = compiled
+            .iter()
+            .any(|(feed, types)| *feed == m.feed && types.contains(&ident.rule_type));
+        if !takes || broad_kind(purpose, m, Flags(ident.flags)) != Some(kind.as_str()) {
+            alerts.resolve_in(tx, &key, Some(&json!({"no_longer_raised": true})), ch)?;
             continue;
         }
         if kind != "broad_block" || findings.items.iter().any(|f| f.dedupe_key == key) {
             continue;
         }
-        let (Some(m), Ok(rule)) = (
-            member,
-            Rule::from_stored(
-                &ident.rule_type,
-                &ident.kind,
-                &ident.key,
-                ident.flags,
-                &ident.value_json,
-            ),
+        let Ok(rule) = Rule::from_stored(
+            &ident.rule_type,
+            &ident.kind,
+            &ident.key,
+            ident.flags,
+            &ident.value_json,
         ) else {
             continue;
         };

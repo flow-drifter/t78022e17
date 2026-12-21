@@ -78,6 +78,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             (m.feed.clone(), types)
         })
         .collect();
+    let purpose = ctx.spec.purpose;
     // The feeds and rule types whose rules this bundle compiles as blocks: the only ones a
     // public-suffix hit can come from (#49).
     let psl_members: super::guard::PslMembers =
@@ -384,6 +385,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 &entries,
                 &alerts,
                 &b,
+                purpose,
                 &members,
                 &compiled,
                 &psl_members,
