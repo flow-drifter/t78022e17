@@ -3695,17 +3695,27 @@ async function verifyQueriesTrialAndLateEvents(page, { core, edgeUrl, events, ce
 
   const lateBatch = buildLateInspectorBatch(nowMs, boot);
   const { lateRecId, lateTsMs, unrelatedTsMs } = lateBatch;
+  // Admission and completion both emit lookup_trace. Observe admission while the
+  // responder is held so its frame cannot be mistaken for completion after navigation.
+  const tracesLateRecord = (f) => f.type === "lookup_trace" && (f.data?.truncated || f.data?.records?.includes(lateRecId));
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+  const admissionCursor = events.cursor();
   await postEdgeLogsBatch(edgeUrl, cert, key, lateBatch.records);
   await lookupResponder.waitForDomain("late-trace.example");
+  await events.waitForEvent(tracesLateRecord, {
+    after: admissionCursor,
+    description: "lookup_trace admission for the held lookup",
+  });
 
   const lateRecordPath = `/api/ui/v1/logs/${encodeURIComponent(lateRecId)}`;
-  let lateRecordResponses = 0;
-  const onLateResponse = (res) => {
-    if (res.request().method() === "GET" && new URL(res.url()).pathname === lateRecordPath) {
-      lateRecordResponses += 1;
+  // A response to an earlier read can arrive during the unrelated delivery.
+  let lateRecordRequests = 0;
+  const onLateRequest = (request) => {
+    if (request.method() === "GET" && pathnameOf(request.url()) === lateRecordPath) {
+      lateRecordRequests += 1;
     }
   };
-  page.on("response", onLateResponse);
+  page.on("request", onLateRequest);
   try {
     await page.goto(`${core.adminUrl}/queries/${encodeURIComponent(lateRecId)}`);
     await page.locator(".inspector").getByRole("heading", { name: "late-trace.example", exact: true }).waitFor();
@@ -3715,16 +3725,17 @@ async function verifyQueriesTrialAndLateEvents(page, { core, edgeUrl, events, ce
     assert.equal(await page.locator(".inspector").getByText("Answer sent").count(), 0);
 
     // 1. Release held HTTP lookup -> real Core emits lookup_trace and settles the pending span.
+    await page.waitForFunction(() => !document.querySelector(".live-status"));
     const lookupCursor = events.cursor();
     lookupResponder.release();
-    await events.waitForEvent(
-      (f) => f.type === "lookup_trace" && (f.data?.truncated || f.data?.records?.includes(lateRecId)),
-      { after: lookupCursor, description: "late lookup_trace event for open record" },
-    );
+    await events.waitForEvent(tracesLateRecord, {
+      after: lookupCursor,
+      description: "lookup_trace completion for open record",
+    });
     await lookupGroup.getByText(/\bclean\b/i).waitFor();
 
     // 2. With no pending lookup spans left (polling off), an unrelated record's log_delivery must NOT refetch lateRecId.
-    const readsBeforeUnrelated = lateRecordResponses;
+    const readsBeforeUnrelated = lateRecordRequests;
     const unrelatedCursor = events.cursor();
     await postEdgeLogsBatch(edgeUrl, cert, key, [
       {
@@ -3742,14 +3753,14 @@ async function verifyQueriesTrialAndLateEvents(page, { core, edgeUrl, events, ce
     });
     await new Promise((r) => setTimeout(r, 250));
     assert.equal(
-      lateRecordResponses,
+      lateRecordRequests,
       readsBeforeUnrelated,
       "Unrelated log_delivery event must not refetch the open query record",
     );
     assert.equal(await page.locator(".inspector").getByText("Answer sent").count(), 0);
 
     // 3. Delayed delivery for late-trace.example -> real Core emits log_delivery and refreshes the open inspector live.
-    const readsBeforeOwnDelivery = lateRecordResponses;
+    const readsBeforeOwnDelivery = lateRecordRequests;
     const deliveryCursor = events.cursor();
     await postEdgeLogsBatch(edgeUrl, cert, key, [
       {
@@ -3767,11 +3778,11 @@ async function verifyQueriesTrialAndLateEvents(page, { core, edgeUrl, events, ce
     );
     await page.locator(".inspector").getByText("Answer sent").waitFor();
     assert.ok(
-      lateRecordResponses > readsBeforeOwnDelivery,
+      lateRecordRequests > readsBeforeOwnDelivery,
       "Open query record should refresh via log_delivery for its own record ID",
     );
   } finally {
-    page.off("response", onLateResponse);
+    page.off("request", onLateRequest);
   }
 }
 
