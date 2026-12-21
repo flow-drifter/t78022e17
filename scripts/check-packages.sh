@@ -1958,6 +1958,9 @@ core_offline() {
 	check "policy: local resolver group, blocked.e2.picket.example.org in manual block, automatic updates off" \
 		e2 policy "$edge" "$E2_UPSTREAM_PORT" "$E2_CONTROLLER"
 	check "the edge runs core's config and bundles" e2 wait-applied "$edge" 300
+	# Core reports the rollout applied before the edge has necessarily bound a DNS listener;
+	# ready_version is written only once one is bound.
+	check "readiness: state.json reports ready_version $v" wait_edge_ready /data/picket/var/state.json "$v" 60
 	e2_answers "core $v, edge $v"
 	check "core $v, edge $v: the same release" e2 versions "$edge" "$v" "$v" same none
 
