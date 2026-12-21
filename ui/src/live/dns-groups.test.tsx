@@ -1094,6 +1094,9 @@ describe("live upstream port validation (#1510)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Reset Port to default" }));
     await waitFor(() => expect(previewCount(api.calls)).toBe(before + 1));
     expect(screen.queryByText(PORT_ERROR)).not.toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Port").value).toBe("853");
+    const resetPreview = api.calls.filter((c) => c.method === "POST" && c.path === "/upstream-drafts/resolve").at(-1);
+    expect(resetPreview?.body).not.toHaveProperty("port");
 
     // The upper bound is valid.
     fireEvent.change(screen.getByLabelText("Port"), { target: { value: "65535" } });
