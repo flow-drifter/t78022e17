@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { qk } from "@/api/queries/keys";
 import type { FeedProviderDef, PresetView, ResolvedView, SecretView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, reply, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { chooseComboboxOption, makeProviderStatus, makeProxy, makeSecret } from "./provider-test-helpers";
 
@@ -19,7 +19,7 @@ function renderLive(path: string) {
  * the stored provider.
  */
 function mockPresetProvider(opts: {
-  stored: FeedProviderDef & { id: string; name: string };
+  stored: FeedProviderDef & { id: string; name: string; module: string };
   inheritedConfig: Record<string, unknown>;
   provenance: (storedCfg: Record<string, unknown>) => ResolvedView["provenance"];
   presetProblem?: string;
@@ -45,8 +45,29 @@ function mockPresetProvider(opts: {
       revision: "rev-p1",
     };
   };
+  const api = mockApi(
+    providerRoutes(
+      { id, name, module },
+      resolvedView,
+      (body) => {
+        stored = body;
+      },
+      opts.secrets,
+    ),
+  );
+  return { api, stored: () => stored };
+}
+
+/** The routes a provider's settings page reads, answering from `resolvedView`; a save goes to `onPut`. */
+function providerRoutes(
+  provider: { id: string; name: string; module: string },
+  resolvedView: () => ResolvedView,
+  onPut: (body: FeedProviderDef) => void,
+  secrets: unknown = { items: [] },
+): Route[] {
+  const { id, name, module } = provider;
   const status = () => makeProviderStatus({ provider: id, name, module });
-  const api = mockApi([
+  return [
     { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
     { path: "/feed-provider-status", body: () => ({ items: [status()] }) },
     { path: `/feed-providers/${id}/status`, body: status },
@@ -55,18 +76,17 @@ function mockPresetProvider(opts: {
       method: "PUT",
       path: `/feed-providers/${id}`,
       body: (c: Call) => {
-        stored = c.body as FeedProviderDef;
-        return stored;
+        onPut(c.body as FeedProviderDef);
+        return c.body;
       },
     },
-    { path: "/secrets", body: opts.secrets ?? { items: [] } },
+    { path: "/secrets", body: secrets },
     { path: "/proxies", body: { items: [] } },
     { path: "/trust-stores", body: { items: [] } },
     { path: "/sqs-queues", body: { items: [] } },
     { path: "/feeds", body: { items: [] } },
     { path: "/bundles", body: { items: [] } },
-  ]);
-  return { api, stored: () => stored };
+  ];
 }
 
 describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fields (#1283, Checklists D & F)", () => {
@@ -700,5 +720,221 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
     expect(screen.queryByText("Unresolved dependencies")).toBeNull();
 
     await detachAndSaveKeepsReference(mock);
+  });
+});
+
+describe("detaching after a reset to the preset shows what it saves (#1506)", () => {
+  it("keeps showing a repository reset to the preset after detaching, saves it, and cancels cleanly", async () => {
+    const mock = mockPresetProvider({
+      stored: {
+        id: "hagezi",
+        name: "HaGeZi",
+        module: "github",
+        enabled: true,
+        preset: { id: "hagezi-pro" },
+        config: { repo: "custom-fork" },
+      },
+      inheritedConfig: { owner: "hagezi", repo: "dns-blocklists", branch: "main" },
+      provenance: (storedCfg) => ({
+        "config.owner": { source: "preset" },
+        "config.repo": Object.hasOwn(storedCfg, "repo")
+          ? { source: "override", inherited: "dns-blocklists", inherited_from: "preset" }
+          : { source: "preset" },
+        "config.branch": { source: "preset" },
+        trigger: { source: "preset" },
+      }),
+    });
+    const { api } = mock;
+    const puts = () => api.calls.filter((c) => c.method === "PUT");
+
+    const { unmount } = renderLive("/providers/hagezi/settings");
+    const repoFieldset = await screen.findByRole("group", { name: "Repository name · Overridden" });
+    expect(within(repoFieldset).getByLabelText<HTMLInputElement>("Repository name").value).toBe("custom-fork");
+
+    // Reset, then detach: the preset controls go away but the field still shows the preset value.
+    fireEvent.click(within(repoFieldset).getByRole("button", { name: "Reset Repository name to preset" }));
+    expect(screen.getByLabelText<HTMLInputElement>("Repository name").value).toBe("dns-blocklists");
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Repository name").value).toBe("dns-blocklists");
+    expect(screen.queryByRole("group", { name: "Repository name · Overridden" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reset Repository name to preset" })).toBeNull();
+
+    // Cancel drops both the reset and the detach.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Using preset hagezi-pro")).toBeInTheDocument();
+    const restored = screen.getByRole("group", { name: "Repository name · Overridden" });
+    expect(within(restored).getByLabelText<HTMLInputElement>("Repository name").value).toBe("custom-fork");
+    expect(puts()).toHaveLength(0);
+
+    // Reset, detach and save: the PUT carries the value the form showed.
+    fireEvent.click(within(restored).getByRole("button", { name: "Reset Repository name to preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset hagezi-pro")).toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Repository name").value).toBe("dns-blocklists");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(puts()).toHaveLength(1);
+    expect(mock.stored().preset).toBeNull();
+    expect(mock.stored().config).toEqual({ owner: "hagezi", repo: "dns-blocklists", branch: "main" });
+
+    unmount();
+    renderLive("/providers/hagezi/settings");
+    expect(await screen.findByLabelText<HTMLInputElement>("Repository name")).toHaveValue("dns-blocklists");
+    expect(screen.queryByText(/Using preset/)).toBeNull();
+  });
+
+  it("keeps header overrides removed by a reset out of the PUT when a header is edited after detaching", async () => {
+    const inheritedHeaders = { Accept: "text/plain", "User-Agent": "picket-preset" };
+    const inheritedConfig = { url: "https://preset.example/list.txt", headers: inheritedHeaders };
+    let stored: FeedProviderDef = {
+      id: "preset-lists",
+      name: "Preset Lists",
+      module: "http",
+      enabled: true,
+      preset: { id: "lists-preset" },
+      config: { headers: { "User-Agent": "custom-agent", "Cache-Control": "no-cache" } },
+    };
+    const resolvedView = (): ResolvedView => {
+      const hasPreset = Boolean(stored.preset);
+      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
+      const storedHeaders = (storedCfg.headers ?? {}) as Record<string, unknown>;
+      return {
+        stored,
+        effective: {
+          ...stored,
+          config: hasPreset
+            ? { ...inheritedConfig, ...storedCfg, headers: { ...inheritedHeaders, ...storedHeaders } }
+            : { ...storedCfg },
+          trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
+        },
+        inherited: hasPreset ? { config: inheritedConfig, trigger: { kind: "dynamic", min_interval: "15m" } } : {},
+        provenance: hasPreset
+          ? {
+              "config.url": { source: "preset" },
+              "config.headers.Accept": { source: "preset" },
+              "config.headers.User-Agent": { source: "override", inherited: "picket-preset", inherited_from: "preset" },
+              "config.headers.Cache-Control": { source: "override" },
+              trigger: { source: "preset" },
+            }
+          : {},
+        chain: [],
+        preset_problem: null,
+        revision: "rev-h1",
+      };
+    };
+    const api = mockApi(
+      providerRoutes({ id: "preset-lists", name: "Preset Lists", module: "http" }, resolvedView, (body) => {
+        stored = body;
+      }),
+    );
+    const puts = () => api.calls.filter((c) => c.method === "PUT");
+    const headerValue = (n: number) => screen.getByLabelText<HTMLInputElement>(`Header ${n} value`).value;
+
+    const { unmount } = renderLive("/providers/preset-lists/settings");
+    expect(await screen.findByText("Headers · Overridden")).toBeInTheDocument();
+    expect(headerValue(2)).toBe("custom-agent");
+    expect(headerValue(3)).toBe("no-cache");
+
+    // Reset the headers, then detach: the form keeps showing the preset headers only.
+    fireEvent.click(screen.getByRole("button", { name: "Reset headers to preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset lists-preset")).toBeInTheDocument();
+    expect(headerValue(1)).toBe("text/plain");
+    expect(headerValue(2)).toBe("picket-preset");
+    expect(screen.queryByLabelText("Header 3 value")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reset headers to preset" })).toBeNull();
+    expect(screen.queryByText("Headers · Overridden")).toBeNull();
+
+    // Cancel restores the saved overrides without a PUT.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByText("Using preset lists-preset")).toBeInTheDocument();
+    expect(headerValue(2)).toBe("custom-agent");
+    expect(headerValue(3)).toBe("no-cache");
+    expect(puts()).toHaveLength(0);
+
+    // Reset, detach, edit a header and save: the removed overrides stay removed.
+    fireEvent.click(screen.getByRole("button", { name: "Reset headers to preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset lists-preset")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Header 1 value"), { target: { value: "text/csv" } });
+    expect(headerValue(1)).toBe("text/csv");
+    expect(headerValue(2)).toBe("picket-preset");
+    expect(screen.queryByLabelText("Header 3 value")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(puts()).toHaveLength(1);
+    expect(stored.preset).toBeNull();
+    expect(stored.config).toEqual({
+      url: "https://preset.example/list.txt",
+      headers: { Accept: "text/csv", "User-Agent": "picket-preset" },
+    });
+
+    unmount();
+    renderLive("/providers/preset-lists/settings");
+    expect(await screen.findByLabelText<HTMLInputElement>("Header 1 value")).toHaveValue("text/csv");
+    expect(headerValue(2)).toBe("picket-preset");
+    expect(screen.queryByLabelText("Header 3 value")).toBeNull();
+  });
+
+  it("shows and saves the same value for a reset field when preset provenance is unavailable", async () => {
+    let stored: FeedProviderDef = {
+      id: "am",
+      name: "alphaMountain",
+      module: "alphamountain_threat_1000",
+      enabled: true,
+      preset: { id: "am-preset" },
+      config: { min_risk_score: 9 },
+    };
+    const resolvedView = (): ResolvedView => {
+      const hasPreset = Boolean(stored.preset);
+      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
+      return {
+        stored,
+        effective: {
+          ...stored,
+          config: { min_risk_score: 7, ...storedCfg },
+          trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
+        },
+        inherited: {},
+        provenance: hasPreset
+          ? {
+              "config.min_risk_score": Object.hasOwn(storedCfg, "min_risk_score")
+                ? { source: "override", inherited: 7, inherited_from: "default" }
+                : { source: "default" },
+              trigger: { source: "default" },
+            }
+          : {},
+        chain: [],
+        preset_problem: hasPreset ? 'preset "am-preset" not found' : null,
+        revision: "rev-a1",
+      };
+    };
+    const api = mockApi(
+      providerRoutes({ id: "am", name: "alphaMountain", module: "alphamountain_threat_1000" }, resolvedView, (body) => {
+        stored = body;
+      }),
+    );
+    const puts = () => api.calls.filter((c) => c.method === "PUT");
+    const score = () => screen.getByRole<HTMLInputElement>("spinbutton", { name: /^Minimum risk score/ }).value;
+
+    renderLive("/providers/am/settings");
+    expect(await screen.findByText("Preset problem")).toBeInTheDocument();
+    const scoreGroup = screen.getByRole("group", { name: /^Minimum risk score .* · Overridden$/ });
+    expect(score()).toBe("9");
+
+    fireEvent.click(within(scoreGroup).getByRole("button", { name: /^Reset Minimum risk score/ }));
+    expect(score()).toBe("7");
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset am-preset")).toBeInTheDocument();
+    expect(score()).toBe("7");
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+    expect(puts()).toHaveLength(1);
+    expect(stored.preset).toBeNull();
+    expect(stored.config).toEqual({});
   });
 });
