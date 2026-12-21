@@ -580,6 +580,34 @@ fn exception_addresses(r: &Rule, eff: Option<&(crate::name::RuleName, Flags)>) -
     }
 }
 
+/// The last octets of the IPv4 addresses a name exception or keyed-equivalent pattern with a
+/// `_SUBS` form meets: the matcher takes an address's text as labels and meets each suffix of them
+/// as a key ([`crate::matcher::BundleMatcher::match_ip`]), so `@@||0.2.1^` applies to every address
+/// ending in `.0.2.1`. One to three octets as Go writes them, as (bits, value): `(24, 0x000201)`.
+fn exception_suffix(r: &Rule, eff: Option<&(crate::name::RuleName, Flags)>) -> Option<(u32, u32)> {
+    let (name, flags) = match (r.kind, eff) {
+        (_, Some((name, flags))) => (name.clone(), *flags),
+        (Kind::Name, None) => (r.name()?, r.flags),
+        _ => return None,
+    };
+    if !flags.intersects(Flags::ALL_SUBS) {
+        return None;
+    }
+    let (mut bits, mut value) = (0u32, 0u32);
+    for label in name.labels() {
+        // Decimal digits without a leading zero.
+        let canonical =
+            label.bytes().all(|b| b.is_ascii_digit()) && (label == "0" || !label.starts_with('0'));
+        let octet: u8 = label.parse().ok().filter(|_| canonical)?;
+        if bits == 24 {
+            return None;
+        }
+        bits += 8;
+        value = (value << 8) | u32::from(octet);
+    }
+    Some((bits, value))
+}
+
 /// The bytes of an address's text as the matcher meets it: dotted IPv4, and IPv6 as Go writes it.
 const IPV4_TEXT: &[u8] = b"0123456789.";
 const IPV6_TEXT: &[u8] = b"0123456789abcdef:";
@@ -614,16 +642,18 @@ fn ip_exception(r: &Rule) -> bool {
 
 /// True when the cross-feed scan meets exception `r` with the IP ranges (`Kind::IpRange` blocks)
 /// of other feeds: it may apply to an address ([`ip_exception`]) and has one (an IP literal or
-/// range, or a name or keyed-equivalent pattern naming an IPv4 address exactly), or it is an
-/// exception pattern ([`is_pattern_exception`]) that may match an address's text (an automaton
-/// proof within [`ADDRESS_CHECK_WORK`]; a pattern it can't decide within that may). It meets a
+/// range, or a name or keyed-equivalent pattern naming an IPv4 address exactly or the last octets
+/// of IPv4 addresses, [`exception_suffix`]), or it is an exception pattern
+/// ([`is_pattern_exception`]) that may match an address's text (an automaton proof within
+/// [`ADDRESS_CHECK_WORK`]; a pattern it can't decide within that may). It meets a
 /// range only when the range is among the rules scanned, so a caller scanning part of a bundle must
 /// give it every IP range (or say that it couldn't).
 pub fn meets_ip_ranges(r: &Rule) -> bool {
     if !ip_exception(r) {
         return false;
     }
-    if exception_addresses(r, keyed_equivalent(r).as_ref()).is_some() {
+    let eff = keyed_equivalent(r);
+    if exception_addresses(r, eff.as_ref()).is_some() || exception_suffix(r, eff.as_ref()).is_some() {
         return true;
     }
     let mut budget = Budget::new(ADDRESS_CHECK_WORK);
@@ -635,11 +665,13 @@ pub const ADDRESS_CHECK_WORK: u64 = 50_000;
 
 /// Exceptions against the IP ranges (`Kind::IpRange` blocks: `plain`, MISP and Suricata addresses
 /// and CIDR blocks) of other feeds, which the matcher meets on an answer's address. An exception
-/// with an address ([`exception_addresses`]) cancels the lower-level ranges that hold it. An
-/// exception pattern that may match an address's text cancels a range for addresses the scan
+/// with an address ([`exception_addresses`]) cancels the lower-level ranges that hold it, and one
+/// with the last octets of addresses ([`exception_suffix`]) those holding an address ending in
+/// them. An exception pattern that may match an address's text cancels a range for addresses the scan
 /// doesn't enumerate: it is reported unproven when a lower-level range of that address family in
 /// another feed exists. Work: one pass over the rules, one index search per range and one unit
-/// per address found, and one automaton per exception pattern with such a range.
+/// per address found, three searches per IPv4 range for octets and one unit per exception found,
+/// and one automaton per exception pattern with such a range.
 fn ip_range_cancellations<F: PartialEq>(
     rules: &[Rule],
     eff: &[Option<(crate::name::RuleName, Flags)>],
@@ -659,16 +691,56 @@ fn ip_range_cancellations<F: PartialEq>(
     }
     budget.spend(u64::try_from(rules.len()).unwrap_or(u64::MAX))?;
     let mut addressed = Vec::new();
+    // Exceptions by the last octets of the addresses they meet ([`exception_suffix`]).
+    let mut suffixed: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
     let mut patterns = Vec::new();
     for (i, r) in rules.iter().enumerate().filter(|(_, r)| ip_exception(r)) {
         let e = eff.get(i).and_then(Option::as_ref);
         match exception_addresses(r, e) {
             Some(range) => addressed.push((range, i)),
-            None if e.is_none() && matches!(r.kind, Kind::Pattern | Kind::Regex) => patterns.push(i),
-            None => {}
+            None => match exception_suffix(r, e) {
+                Some(suffix) => suffixed.entry(suffix).or_default().push(i),
+                None if e.is_none() && matches!(r.kind, Kind::Pattern | Kind::Regex) => patterns.push(i),
+                None => {}
+            },
         }
     }
     let wins = |exc: &Rule, blk: &Rule| exc.level().zip(blk.level()).is_some_and(|(el, bl)| bl > el);
+    if !suffixed.is_empty() {
+        // The last octets of a range's addresses: every value when it spans as many addresses,
+        // else the values from its first address's to its last's, wrapping around.
+        for &(b, range) in ranges.iter().filter(|(_, range)| range.v4) {
+            budget.spend(3)?;
+            let Some(br) = rules.get(b) else { continue };
+            let (Ok(first), Ok(last)) = (u64::try_from(range.first), u64::try_from(range.last)) else {
+                continue;
+            };
+            for bits in [8u32, 16, 24] {
+                let all = (1u64 << bits) - 1;
+                let (from, to) = (first & all, last & all);
+                let (span, wrapped) = if last.saturating_sub(first) >= all {
+                    ((0, all), None)
+                } else if from <= to {
+                    ((from, to), None)
+                } else {
+                    ((from, all), Some((0, to)))
+                };
+                for (from, to) in std::iter::once(span).chain(wrapped) {
+                    let (Ok(from), Ok(to)) = (u32::try_from(from), u32::try_from(to)) else {
+                        continue;
+                    };
+                    for (_, idx) in suffixed.range((bits, from)..=(bits, to)) {
+                        budget.spend(u64::try_from(idx.len()).unwrap_or(u64::MAX))?;
+                        for &e in idx {
+                            if feeds.get(e) != feeds.get(b) && rules.get(e).is_some_and(|er| wins(er, br)) {
+                                c.add(CancelKind::Exception, e, b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !addressed.is_empty() {
         // The exceptions' addresses held by each range: one search per range.
         let index = IpIndex::of(addressed);
@@ -1437,6 +1509,59 @@ mod tests {
             let c = cross_feed_cancellations(&other, &[1, 2]);
             assert!(c.cancellers.is_empty(), "{exception}: {:?}", c.cancellers);
         }
+    }
+
+    #[test]
+    fn partial_octet_exceptions_cancel_ip_ranges_of_other_feeds() {
+        use crate::matcher::Outcome;
+        // The matcher meets an address's text as labels, and each suffix of them as a key: a name
+        // exception of one to three octets with a subdomain form allows every address ending in
+        // them.
+        for (exception, cancelled) in [
+            ("@@||0.2.1^", &[0][..]),
+            ("@@*.0.2.1^", &[0]),
+            ("@@||0.2.1^|", &[0]),
+            ("@@||2.1^", &[0]),
+            ("@@||1^", &[0, 1]),
+        ] {
+            let mut r = plain(&["192.0.2.0/24", "198.51.100.0/24"]);
+            r.extend(rules(&[exception]));
+            assert_eq!(r.len(), 3, "{exception}");
+            assert!(meets_ip_ranges(&r[2]), "{exception}");
+            assert_eq!(ip_outcome(&r, "192.0.2.1"), Outcome::Exception, "{exception}");
+            assert_eq!(ip_outcome(&r, "192.0.2.2"), Outcome::Block, "{exception}");
+            let other = if cancelled.len() == 2 {
+                Outcome::Exception
+            } else {
+                Outcome::Block
+            };
+            assert_eq!(ip_outcome(&r, "198.51.100.1"), other, "{exception}");
+            let c = cross_feed_cancellations(&r, &[1, 1, 2]);
+            let e = c
+                .get(2)
+                .unwrap_or_else(|| panic!("{exception}: {:?}", c.cancellers));
+            assert_eq!(
+                (e.kind, e.count, e.sample.clone(), e.proven),
+                (CancelKind::Exception, cancelled.len() as u64, cancelled.to_vec(), true),
+                "{exception}"
+            );
+            let same = cross_feed_cancellations(&r, &[1, 1, 1]);
+            assert!(same.cancellers.is_empty(), "{exception}: {:?}", same.cancellers);
+        }
+        // Not the exact form alone (no address's text is three octets), a subdomain of a whole
+        // address, or octets no address in the range ends with: the matcher keeps the range.
+        for exception in ["@@|0.2.1^", "@@*.192.0.2.1^", "@@||0.3.1^", "@@||5^"] {
+            let mut r = plain(&["192.0.2.0/30"]);
+            r.extend(rules(&[exception]));
+            assert_eq!(r.len(), 2, "{exception}");
+            for ip in ["192.0.2.0", "192.0.2.1", "192.0.2.2", "192.0.2.3"] {
+                assert_eq!(ip_outcome(&r, ip), Outcome::Block, "{exception} {ip}");
+            }
+            let c = cross_feed_cancellations(&r, &[1, 2]);
+            assert!(c.cancellers.is_empty(), "{exception}: {:?}", c.cancellers);
+        }
+        assert!(!meets_ip_ranges(&rules(&["@@|0.2.1^"])[0]));
+        assert!(!meets_ip_ranges(&rules(&["@@*.192.0.2.1^"])[0]));
     }
 
     #[test]
