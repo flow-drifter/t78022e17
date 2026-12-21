@@ -142,7 +142,7 @@ pub fn try_has_text(data_dir: &Path, b3: &str) -> Result<bool> {
 /// True when the store holds feed file `b3` and its text, at most `max` bytes, hashes to `b3`.
 /// A file that is missing, unreadable, damaged or longer is not a match: the caller replaces it
 /// with its verified copy, so a damaged file never outlives a new copy of the same bytes (#278).
-fn text_matches(data_dir: &Path, b3: &str, max: u64) -> bool {
+pub(crate) fn text_matches(data_dir: &Path, b3: &str, max: u64) -> bool {
     use std::io::Read;
     // `Text` reports its end only once the bytes read hash to `b3`.
     open_text(data_dir, b3)

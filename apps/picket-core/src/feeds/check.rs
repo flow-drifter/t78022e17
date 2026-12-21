@@ -2052,16 +2052,40 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
             version: Some(c.version.clone()),
             full: true,
         };
-        drop(c.file);
+        // The verified bytes restore the stored copy when it is missing or damaged; a healthy
+        // one is left as it is. A repair that fails is only logged: the check stays unchanged.
+        let intact = {
+            let (d, b, size) = (state.data_dir.clone(), b3.clone(), c.file.size());
+            tokio::task::spawn_blocking(move || crate::blobs::text_matches(&d, &b, size)).await?
+        };
+        let repair = if intact {
+            drop(c.file);
+            None
+        } else {
+            Some(c.file.compressed().await)
+        };
         let f = feed.clone();
         let b = b3.clone();
         let sgen = fc.source_gen;
+        let data_dir = state.data_dir.clone();
         state
             .db
             .write(move |db| {
                 let tx = db.transaction()?;
                 if store::source_current(&tx, &f, sgen)? {
                     store::set_seen_blake3(&tx, &f, &b)?;
+                    let restored = match repair {
+                        Some(Ok(mut file)) => crate::blobs::store_staged(&data_dir, &mut file),
+                        Some(Err(e)) => Err(anyhow::Error::from(e)),
+                        None => Ok(()),
+                    };
+                    if let Err(e) = restored {
+                        tracing::warn!(
+                            feed = %f,
+                            error = %format!("{e:#}"),
+                            "restoring a feed's stored download failed"
+                        );
+                    }
                 }
                 tx.commit()?;
                 Ok::<_, anyhow::Error>(())
