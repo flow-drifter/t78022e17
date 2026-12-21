@@ -324,6 +324,9 @@ pub struct BundleManager {
     lock: Arc<tokio::sync::Mutex<()>>,
     /// An update candidate may read the old store, but must leave it usable for rollback.
     trial: AtomicBool,
+    /// The updater may have accepted this run's handoff ([`Self::handoff`]): a trial of the update
+    /// may run next.
+    handed_off: AtomicBool,
     record: Mutex<Record>,
     heads: Mutex<HeadCache>,
     rich: Mutex<HashMap<String, Weak<RichSegment>>>,
@@ -1137,6 +1140,7 @@ impl BundleManager {
             pages: FilePages::new(metrics),
             lock: Arc::new(tokio::sync::Mutex::new(())),
             trial: AtomicBool::new(false),
+            handed_off: AtomicBool::new(false),
             record: Mutex::new(Record::default()),
             heads: Mutex::new(HeadCache::default()),
             rich: Mutex::new(HashMap::new()),
