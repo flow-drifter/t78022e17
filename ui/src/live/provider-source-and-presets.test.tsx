@@ -938,3 +938,119 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     expect(stored.config).toEqual({});
   });
 });
+
+describe("detaching a provider whose preset is missing keeps a pending schedule reset (#1584)", () => {
+  const coreDefaultTrigger: FeedProviderDef["trigger"] = { kind: "dynamic", min_interval: "15m" };
+  const overrideTrigger: FeedProviderDef["trigger"] = { kind: "dynamic", min_interval: "1h" };
+
+  /** A provider whose preset Core cannot find: no preset provenance, an overridden schedule and score. */
+  function mockMissingPresetProvider() {
+    let stored: FeedProviderDef = {
+      id: "am",
+      name: "alphaMountain",
+      module: "alphamountain_threat_1000",
+      enabled: true,
+      preset: { id: "am-preset" },
+      config: { min_risk_score: 9 },
+      trigger: overrideTrigger,
+    };
+    const resolvedView = (): ResolvedView => {
+      const hasPreset = Boolean(stored.preset);
+      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
+      return {
+        stored,
+        effective: {
+          ...stored,
+          config: { min_risk_score: 7, ...storedCfg },
+          trigger: stored.trigger ?? coreDefaultTrigger,
+        },
+        inherited: {},
+        provenance: hasPreset
+          ? {
+              "config.min_risk_score": { source: "override", inherited: 7, inherited_from: "default" },
+              trigger: stored.trigger
+                ? { source: "override", inherited: coreDefaultTrigger, inherited_from: "default" }
+                : { source: "default" },
+            }
+          : {},
+        chain: [],
+        preset_problem: hasPreset ? 'preset "am-preset" not found' : null,
+        revision: "rev-a1",
+      };
+    };
+    const api = mockApi(
+      providerRoutes({ id: "am", name: "alphaMountain", module: "alphamountain_threat_1000" }, resolvedView, (body) => {
+        stored = body;
+      }),
+    );
+    return { api, stored: () => stored, puts: () => api.calls.filter((c) => c.method === "PUT") };
+  }
+
+  const interval = () => screen.getByLabelText<HTMLInputElement>("Minimum interval").value;
+  const score = () => screen.getByRole<HTMLInputElement>("spinbutton", { name: /^Minimum risk score/ }).value;
+
+  it("drops the schedule to Core's default on save after reset then detach, and cancels cleanly", async () => {
+    const mock = mockMissingPresetProvider();
+
+    const { unmount } = renderLive("/providers/am/settings");
+    expect(await screen.findByText("Preset problem")).toBeInTheDocument();
+    expect(interval()).toBe("1h");
+
+    // Reset the schedule, then detach: the pending reset is still announced.
+    fireEvent.click(screen.getByRole("button", { name: "Reset schedule to preset" }));
+    expect(screen.getByText("Schedule reset pending")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset am-preset")).toBeInTheDocument();
+    expect(screen.getByText("Schedule reset pending")).toBeInTheDocument();
+
+    // Cancel drops both the reset and the detach without a PUT.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Detaching from preset am-preset")).toBeNull();
+    expect(screen.queryByText("Schedule reset pending")).toBeNull();
+    expect(interval()).toBe("1h");
+    expect(mock.puts()).toHaveLength(0);
+
+    // Reset, detach and save: the PUT has no trigger, and the untouched score override stays.
+    fireEvent.click(screen.getByRole("button", { name: "Reset schedule to preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset am-preset")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(mock.puts()).toHaveLength(1);
+    const body = mock.puts()[0]?.body as FeedProviderDef;
+    expect(body).not.toHaveProperty("trigger");
+    expect(body.preset).toBeNull();
+    expect(body.config).toEqual({ min_risk_score: 9 });
+
+    unmount();
+    renderLive("/providers/am/settings");
+    expect(await screen.findByLabelText<HTMLInputElement>("Minimum interval")).toHaveValue("15m");
+    expect(score()).toBe("9");
+    expect(screen.queryByText("Schedule reset pending")).toBeNull();
+    expect(screen.queryByText("Preset problem")).toBeNull();
+  });
+
+  it("keeps the schedule override when detached without a reset", async () => {
+    const mock = mockMissingPresetProvider();
+
+    const { unmount } = renderLive("/providers/am/settings");
+    expect(await screen.findByText("Preset problem")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    expect(await screen.findByText("Detaching from preset am-preset")).toBeInTheDocument();
+    expect(interval()).toBe("1h");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(mock.puts()).toHaveLength(1);
+    const body = mock.puts()[0]?.body as FeedProviderDef;
+    expect(body.trigger).toEqual(overrideTrigger);
+    expect(body.preset).toBeNull();
+    expect(body.config).toEqual({ min_risk_score: 9 });
+
+    unmount();
+    renderLive("/providers/am/settings");
+    expect(await screen.findByLabelText<HTMLInputElement>("Minimum interval")).toHaveValue("1h");
+    expect(score()).toBe("9");
+  });
+});
