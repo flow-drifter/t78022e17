@@ -1478,7 +1478,8 @@ fn an_earlier_step_and_the_staged_one_over_the_budget_split_the_staged_group() {
     assert_eq!(f["bundles"], serde_json::json!(["st1", "st2", "ads"]));
     assert_eq!(f["peak_bytes"].as_u64(), Some(d.peak));
     // A byte short without the layer too: refused at `big`'s step, the staged group not split.
-    w.outside += p.budget - bundle_peak(p.start, &p.steps, "big") + 1;
+    let over = p.budget - bundle_peak(p.start, &p.steps, "big") + 1;
+    w.outside += over;
     let p = w.plan(&tg);
     let Outcome::Refused(r) = &p.outcome else {
         panic!("{:?} {:?}", p.outcome, p.modes)
@@ -1488,6 +1489,29 @@ fn an_earlier_step_and_the_staged_one_over_the_budget_split_the_staged_group() {
         "{r:?}"
     );
     assert!(p.batches.is_empty());
+    assert!(matches!(p.modes["st1"], Mode::Staged(_)), "{:?}", p.modes["st1"]);
+    assert!(matches!(p.modes["st2"], Mode::Staged(_)), "{:?}", p.modes["st2"]);
+    // The same bytes held by readers: once they let go, `big`'s step fits without the layer and
+    // the staged group splits, so it is retried, not refused.
+    w.waitable = over;
+    let p = w.plan(&tg);
+    assert!(
+        matches!(&p.outcome, Outcome::Wait { reason, .. } if reason.contains("readers")),
+        "{:?} {:?}",
+        p.outcome,
+        p.modes
+    );
+    // A MiB more resident, that MiB alone held by readers: still refused once they let go, so
+    // refused now.
+    w.outside += MIB;
+    w.waitable = MIB;
+    let p = w.plan(&tg);
+    assert!(
+        matches!(p.outcome, Outcome::Refused(_)),
+        "{:?} {:?}",
+        p.outcome,
+        p.modes
+    );
 }
 
 /// #1483: a staged step that fits neither once the replaced verdict directory is detached nor
@@ -1571,6 +1595,11 @@ fn a_split_detaches_a_replaced_directory_its_staged_step_needs_detached() {
     let f = crate::bundles::unstaged::headroom("t", &p).unwrap();
     assert_eq!(f["bundles"], serde_json::json!(["st1", "st2"]));
     assert_eq!(f["dropped"], serde_json::json!(d.dropped));
+    // The set's own event: the split's staged step at 69 MiB, which the detach brings to 45, not
+    // the normal plan's 94 the split's event reports.
+    let at = p.staged_peak().unwrap();
+    assert_eq!((at / MIB, d.peak / MIB), (69, 94), "{at} {d:?}");
+    assert!(at > p.budget && at - 24 * MIB <= p.budget);
     // 15 MiB more resident: `st1`'s step peaks at 69 MiB, refused.
     w.outside = 39 * MIB;
     let p = w.plan(&t);

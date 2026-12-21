@@ -6265,10 +6265,7 @@ impl BundleManager {
         cfg: &Desired,
         plan: &plan::object::ObjectPlan,
     ) -> Vec<String> {
-        let peak = match &plan.outcome {
-            plan::object::Outcome::Degraded(d) => d.peak,
-            _ => plan.budget,
-        };
+        let peak = plan.staged_peak().unwrap_or(plan.budget);
         let mut out = Vec::new();
         for (provider, head, bytes) in &plan.detach {
             if self

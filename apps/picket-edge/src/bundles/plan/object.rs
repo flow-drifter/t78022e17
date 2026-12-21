@@ -28,7 +28,7 @@
 //! the budget), each with the peak of undoing it from O's hints. When everything fits at once the
 //! sequence is one batch, publishing only the target with no layer or union.
 //!
-//! **Over the headroom** (§3.9): a staged step that doesn't fit, once replaced verdict directories
+//! **Over the headroom**: a staged step that doesn't fit, once replaced verdict directories
 //! are detached, makes the activation a degraded transition: the staged group swaps part by part
 //! with the protections that fit (layers, unions, exclude-role bundles in union mode, the
 //! transitional runtime), the directories still detached when its staged step needs it. An
@@ -378,6 +378,13 @@ pub struct ObjectPlan {
 }
 
 impl ObjectPlan {
+    /// The staged step's peak with every running directory still in memory: what detaching
+    /// replaced directories before it avoids. A split's is its own staged step's, not the normal
+    /// plan's its `headroom` event reports.
+    pub fn staged_peak(&self) -> Option<u64> {
+        staged_headroom(self.start, &self.steps, self.budget).map(|d| d.peak)
+    }
+
     /// The steps taken although undoing them doesn't fit (`revert_headroom`, §3.5).
     pub fn revert_headroom(&self) -> Vec<&batch::RevertHeadroom> {
         self.batches
@@ -1735,8 +1742,7 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     if let Some((i, peak, before)) = first_over(start, &steps, budget) {
         // Retried while what readers and stuck queries hold is all that is in the way: before
         // detaching or degrading (#153 §5.3, record 0150's order).
-        if let Some(waitable) =
-            waitable_if_unpinned(&ctx, &plan.modes, Shape::Normal, start, &steps, budget, false)
+        if let Some(waitable) = waitable_if_unpinned(&ctx, &plan.modes, Shape::Normal, start, &steps, budget)
         {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
@@ -1796,9 +1802,14 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
-            plan.outcome = if let Some(waitable) =
-                waitable_if_unpinned(&ctx, &plan.modes, Shape::Degraded, start, &steps, budget, true)
-            {
+            // Retried when the attempt fits once readers let go, however it is planned then.
+            let waitable = fits_once_released(s).then(|| {
+                s.pinned
+                    .values()
+                    .fold(0u64, |n, b| n.saturating_add(to_u64(*b)))
+                    .max(s.waitable)
+            });
+            plan.outcome = if let Some(waitable) = waitable {
                 waiting(&name, peak, cfg.memory.bundle_budget_mib, waitable, at)
             } else {
                 over_budget(name, peak, before, budget, cfg.memory.bundle_budget_mib, at)
@@ -1836,8 +1847,6 @@ fn over_budget(name: String, peak: u64, before: u64, budget: u64, budget_mib: u3
     })
 }
 
-/// What waiting frees when `pinned_steps` fit once readers let go (`detaching`: with replaced
-/// directories detached before the staged step, as the degraded re-plan may); `None` otherwise.
 fn waitable_if_unpinned(
     ctx: &Ctx<'_>,
     modes: &BTreeMap<String, Mode>,
@@ -1845,7 +1854,6 @@ fn waitable_if_unpinned(
     start: u64,
     pinned_steps: &[ObjectStep],
     budget: u64,
-    detaching: bool,
 ) -> Option<u64> {
     let s = ctx.s;
     if s.waitable == 0 && s.pinned.is_empty() {
@@ -1858,19 +1866,32 @@ fn waitable_if_unpinned(
         Some(sequence_with_pinned(ctx, modes, shape, &empty))
     };
     let check_steps = unpinned.as_deref().unwrap_or(pinned_steps);
-    let after = start.saturating_sub(s.waitable);
-    let fit = if detaching {
-        fits(s, after, check_steps, budget)
-    } else {
-        first_over(after, check_steps, budget).is_none()
-    };
-    if !fit {
+    if first_over(start.saturating_sub(s.waitable), check_steps, budget).is_some() {
         return None;
     }
     let pinned_end = end_of(start, pinned_steps);
     let unpinned_end = end_of(start.saturating_sub(s.waitable), check_steps);
     let releasable = s.waitable.max(pinned_end.saturating_sub(unpinned_end));
     (releasable > 0).then_some(releasable)
+}
+
+/// The attempt fits once readers and stuck queries let go of what they hold: planned again with
+/// it freed, it isn't refused.
+fn fits_once_released(s: &Start<'_>) -> bool {
+    if s.waitable == 0 && s.pinned.is_empty() {
+        return false;
+    }
+    let none = HashMap::new();
+    let released = Start {
+        outside: s.outside.saturating_sub(s.waitable),
+        waitable: 0,
+        pinned: &none,
+        ..*s
+    };
+    matches!(
+        plan_object(&released).outcome,
+        Outcome::Normal | Outcome::Degraded(_)
+    )
 }
 
 fn waiting(step: &str, peak: u64, budget_mib: u32, waitable: u64, at: At) -> Outcome {
@@ -2042,7 +2063,9 @@ fn headroom(peak: u64, before: u64, budget: u64) -> Degraded {
 
 /// [`headroom`] for the last of `steps` (the staged step) from `start`.
 fn staged_headroom(start: u64, steps: &[ObjectStep], budget: u64) -> Option<Degraded> {
-    let (last, rest) = steps.split_last()?;
+    let (last, rest) = steps
+        .split_last()
+        .filter(|(last, _)| last.phase == Phase::Staged)?;
     let before = end_of(start, rest);
     let peak = before
         .saturating_add(last.builds)
@@ -2145,7 +2168,7 @@ fn after_degraded() -> Outcome {
     })
 }
 
-/// The degraded re-plan (#153 §3.9): with `split_staged`, the staged group's bundles swap part
+/// The degraded re-plan: with `split_staged`, the staged group's bundles swap part
 /// by part. The split bundles' layers attach in bundle order while the whole sequence still fits
 /// with them; the others are dropped. Only if the sequence still doesn't fit, the layers of
 /// bundles in normal mode go the same way, and each bundle whose layer goes is split too: listed,

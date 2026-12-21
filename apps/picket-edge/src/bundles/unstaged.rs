@@ -15,7 +15,7 @@ use super::plan::batch::{Batch, RevertHeadroom};
 use super::plan::object::{DegradedReason, ObjectPlan, Outcome};
 use crate::logs::fields;
 
-/// The `headroom` event of a degraded bundle plan (§3.9): the bundles split, their parts and why
+/// The `headroom` event of a degraded bundle plan: the bundles split, their parts and why
 /// each staged, the staged step's peak in the normal plan and the headroom it had, and the
 /// protections dropped (a verdict set detached beside the split among them). `None` when `plan`
 /// isn't degraded for headroom, or when its verdict-set detach alone made the staged step fit:
