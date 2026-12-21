@@ -22,7 +22,7 @@ use crate::files::{
     LedgerAccess, ManagedFilePaths, TrackedRemoveAction, check_remove_tracked_file, remove_managed_files,
     scan_untracked_host_files,
 };
-use crate::iptables::{ensure_safe_to_remove_nat, remove_rules};
+use crate::iptables::{ensure_safe_to_remove_nat, remove_guard_chains};
 use crate::state::{
     acquire_state_file_lock, load_ledger, load_ledger_unlocked, remove_lock_files, save_ledger_unlocked,
     state_path_for,
@@ -703,9 +703,12 @@ pub fn run_uninstall(
 ) -> Result<()> {
     // Check before touching systemd units so a refused uninstall leaves the boot unit intact
     // rather than dropping PICKET-EGRESS-NAT on the next reboot while UniFi SNAT stays loaded.
-    if role == Role::Gateway {
-        ensure_safe_to_remove_nat(blackhole_ipv4, state_path, force)?;
-    }
+    // The controller lock stays held until the chains are removed, so the check still holds then.
+    let removal = if role == Role::Gateway {
+        Some(ensure_safe_to_remove_nat(blackhole_ipv4, state_path, force)?)
+    } else {
+        None
+    };
 
     let mut errors = Vec::new();
 
@@ -783,10 +786,12 @@ pub fn run_uninstall(
         errors.push(format!("{err:#}"));
     }
 
-    if role == Role::Gateway
-        && let Err(err) = remove_rules(blackhole_ipv4, state_path, force)
-    {
-        errors.push(format!("{err:#}"));
+    if let Some((controller_lock, gone)) = removal {
+        if let Err(err) = remove_guard_chains(state_path, &gone) {
+            errors.push(format!("{err:#}"));
+        }
+        // Release the controller lock before lock-file cleanup, which leaves a held lock file in place.
+        drop(controller_lock);
     }
 
     if let Err(err) = remove_managed_files(state_path) {

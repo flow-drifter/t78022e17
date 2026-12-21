@@ -325,7 +325,11 @@ pub fn forget_snat_targets(
     in_use: Option<Ipv4Addr>,
 ) -> Result<()> {
     update_ledger(state_path, |ledger| {
-        let nat_tracked = ledger.resources.iter().any(|r| r.kind == ResourceKind::NatRule);
+        // Groups count too: they are recorded before the NAT rule, whose create reply may be lost.
+        let nat_tracked = ledger
+            .resources
+            .iter()
+            .any(|r| matches!(r.kind, ResourceKind::NatRule | ResourceKind::FirewallGroup));
         if nat_tracked && in_use.is_none() {
             return Ok(());
         }

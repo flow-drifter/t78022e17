@@ -1462,15 +1462,6 @@ fn reconcile_nat_backstop(
         return Ok(());
     }
 
-    if !opts.dry_run && !opts.force && !opts.nat_exemption_ready {
-        bail!(
-            "PICKET-EGRESS-NAT exemption is not active in IPv4 *nat POSTROUTING; provisioning \
-             UniFi SNAT backstop now would blackhole Picket. Run 'provision-unifi --prep-only', \
-             then 'apply' (or 'systemctl restart picket-unifi-guard.service'), then 'provision-unifi' \
-             (or pass --force to bypass this check)."
-        );
-    }
-
     // Record the target before any UniFi rule can SNAT to it, so removal checks still see it after
     // the configured target changes or the backstop is disabled.
     if !opts.dry_run && ledger.backstop_snat_targets.insert(cfg.backstop.blackhole_ipv4) {
@@ -1833,10 +1824,21 @@ pub fn provision_unifi(
     local_gateway_ips: &[Ipv4Addr],
     state_path: Option<&Path>,
 ) -> Result<()> {
+    // Refuse before changing anything, so a refused run leaves WAN SLA, NTP and the ledger as they
+    // were (another command may have removed the exemption while this one waited for the lock).
+    let snat_backstop = cfg.backstop.enabled && !opts.prep_only;
+    if snat_backstop && !opts.dry_run && !opts.force && !opts.nat_exemption_ready {
+        bail!(
+            "PICKET-EGRESS-NAT exemption is not active in IPv4 *nat POSTROUTING; provisioning \
+             UniFi SNAT backstop now would blackhole Picket. Run 'provision-unifi --prep-only', \
+             then 'apply' (or 'systemctl restart picket-unifi-guard.service'), then 'provision-unifi' \
+             (or pass --force to bypass this check)."
+        );
+    }
     let site = &cfg.backstop.site;
     let networkconfs: Vec<WNetwork> = list(client, &networks_path(site, None))?;
 
-    let selected = if cfg.backstop.enabled && !opts.prep_only {
+    let selected = if snat_backstop {
         select_wans_and_gateway_ips(cfg, &networkconfs, local_gateway_ips)?
     } else {
         SelectedGateway {
@@ -2061,6 +2063,7 @@ mod tests {
 
     use super::*;
     use crate::config::parse_config_str;
+    use crate::iptables::{parse_table_save, retained_active_snat_targets};
     use crate::state::acquire_controller_lock;
 
     /// The shared fake controller, with the one site the guard manages.
@@ -2124,6 +2127,118 @@ mod tests {
             }
             Ok(reply.unwrap_or_default())
         }
+    }
+
+    /// Whether `remove`, `uninstall` or `apply` with the backstop disabled may remove
+    /// PICKET-EGRESS-NAT now, deciding under the controller lock as they do. `kernel_snat` says
+    /// whether the IPv4 *nat table SNATs to the configured target.
+    fn nat_removal_allowed(state_path: &Path, kernel_snat: bool) -> bool {
+        let bh = parse_config_str("{}").unwrap().backstop.blackhole_ipv4;
+        let rule = format!("-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -j SNAT --to-source {bh}\n");
+        let save = format!(
+            "*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{}COMMIT\n",
+            if kernel_snat { rule.as_str() } else { "" }
+        );
+        let dump = parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap();
+        let _lock = acquire_controller_lock(state_path).unwrap();
+        retained_active_snat_targets(bh, state_path, &dump)
+            .unwrap()
+            .is_empty()
+    }
+
+    /// Starts a removal decision on another thread; it waits while this thread holds the
+    /// controller lock.
+    fn spawn_nat_removal(state_path: &Path) -> std::thread::JoinHandle<bool> {
+        let state_path = state_path.to_path_buf();
+        std::thread::spawn(move || nat_removal_allowed(&state_path, false))
+    }
+
+    fn backstop_fixture() -> (FakeUnifi, [Ipv4Addr; 2]) {
+        let ncs = vec![
+            json!({"_id": "wan-1", "name": "WAN1", "purpose": "wan", "enabled": true, "wan_sla": ""}),
+            json!({"_id": "lan-1", "name": "LAN", "purpose": "corporate", "ip_subnet": "198.51.100.1/24"}),
+        ];
+        let local_ips = [Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 1)];
+        (FakeUnifi::new(ncs, vec![]), local_ips)
+    }
+
+    #[test]
+    fn nat_removal_waits_for_provisioning_and_counts_rules_not_yet_in_kernel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, local_ips) = backstop_fixture();
+
+        // A removal asks while provisioning holds the lock. It decides once provisioning is
+        // done, when the controller has the rules but UniFi has not loaded them into the kernel.
+        let provisioning = acquire_controller_lock(&state_path).unwrap();
+        let removal = spawn_nat_removal(&state_path);
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        assert!(!fake.nat_rules().is_empty());
+        drop(provisioning);
+        assert!(!removal.join().unwrap());
+
+        // Disabling the backstop: a provisioning pass deletes the rules while `apply` waits.
+        // The exemption stays until UniFi has taken them out of the kernel too.
+        let disabled = parse_config_str(r#"{"backstop":{"enabled":false}}"#).unwrap();
+        let provisioning = acquire_controller_lock(&state_path).unwrap();
+        let removal = spawn_nat_removal(&state_path);
+        provision_unifi(&disabled, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        assert!(fake.nat_rules().is_empty());
+        drop(provisioning);
+        assert!(removal.join().unwrap());
+        assert!(!nat_removal_allowed(&state_path, true));
+    }
+
+    #[test]
+    fn nat_removal_after_failed_provisioning_keeps_exemption_until_unprovisioned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, local_ips) = backstop_fixture();
+
+        // The pass fails after creating the firewall groups. The lock is released with them
+        // recorded, and a removal keeps the exemption.
+        fake.0.refuse_nat_create = true;
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        assert!(provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).is_err());
+        drop(lock);
+        assert!(fake.nat_rules().is_empty());
+        assert!(!fake.firewall_groups.is_empty());
+        assert!(!nat_removal_allowed(&state_path, false));
+
+        // The next pass completes from there.
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        drop(lock);
+        assert!(!fake.nat_rules().is_empty());
+        assert!(!nat_removal_allowed(&state_path, false));
+
+        // After unprovisioning, the exemption may go once the kernel has dropped the rules.
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        unprovision_unifi(&cfg, &mut fake, false, Some(&state_path)).unwrap();
+        drop(lock);
+        assert!(!nat_removal_allowed(&state_path, true));
+        assert!(nat_removal_allowed(&state_path, false));
+    }
+
+    #[test]
+    fn nat_removal_keeps_exemption_when_a_nat_create_reply_is_lost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, local_ips) = backstop_fixture();
+
+        // The controller made the rule but its reply was lost, so the ledger lacks it. The
+        // recorded firewall groups still keep the exemption.
+        fake.0.lose_nat_create = true;
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        assert!(provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).is_err());
+        drop(lock);
+        assert_eq!(fake.nat_rules().len(), 1);
+        let ledger = load_ledger(&state_path).unwrap();
+        assert!(!ledger.resources.iter().any(|r| r.kind == ResourceKind::NatRule));
+        assert!(!nat_removal_allowed(&state_path, false));
     }
 
     fn ready_opts() -> ProvisionOptions {
@@ -2213,6 +2328,10 @@ mod tests {
             ..ready_opts()
         };
         assert!(provision_unifi(&cfg, &mut fake, unready, &local_ips, Some(&state_path)).is_err());
+        // The refusal comes before any change.
+        assert_eq!(fake.wan_slas.len(), 1);
+        assert_eq!(fake.ntp()["ntp_server_1"], "203.0.113.123");
+        assert!(!state_path.try_exists().unwrap());
 
         // Prep-only succeeds without NAT exemption and configures SLA + NTP
         let prep = ProvisionOptions {

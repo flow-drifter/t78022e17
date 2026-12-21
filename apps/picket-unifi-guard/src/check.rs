@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{
     DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, HealthReportConfig,
-    Mode, ProbeTarget, ResolvedUids, Role, iface_pattern_matches, lookup_system_user, validate_picket_ui_url,
+    Mode, ProbeTarget, ResolvedUids, Role, iface_pattern_matches, load_config, lookup_system_user,
+    resolve_uids, validate_picket_ui_url,
 };
 use crate::files::{
     ApplyFilesOptions, DEFAULT_SYSTEMD_RUNTIME_DIR, ManagedFileControls, ManagedFilePaths,
@@ -25,7 +26,7 @@ use crate::install::WATCH_UNIT;
 use crate::iptables::{
     BackstopSnatGaps, TableDump, apply_rules, backstop_snat_coverage, backstop_snat_coverage_from_dump,
     backstop_snat_gaps, detect_local_gateway_ipv4s, forget_live_converged_snat_targets,
-    live_active_snat_targets, verify_applied_rules_with_nat,
+    live_active_snat_targets, nat_exemption_active, verify_applied_rules_with_nat,
 };
 use crate::state::{
     acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
@@ -1435,31 +1436,58 @@ where
     last.map(|present| !present)
 }
 
+/// Re-provisions the Layer 2 SNAT backstop for `check --repair`. Another command may have run
+/// while this check did, so it decides again under the controller lock: it stops when the config
+/// changed or the NAT exemption is not in place, and returns without provisioning when the kernel
+/// already covers every gateway IP.
 fn refresh_backstop_snat(
     cfg: &GuardConfig,
-    local_ips: &[Ipv4Addr],
-    desired_set: &BTreeSet<Ipv4Addr>,
-    nat_exemption_ready: bool,
+    config_path: &Path,
+    chains_ok: bool,
     state_path: &Path,
 ) -> Result<BackstopSnatGaps> {
     let key = read_api_key(Path::new(&cfg.backstop.api_key_file))?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, key, cfg.backstop.insecure_tls)?;
+    let lock = acquire_controller_lock(state_path)?;
+    if load_config(config_path)? != *cfg {
+        bail!("config changed during this check; leaving Layer 2 SNAT to the next check");
+    }
+    // Without the exemption provisioning would add no SNAT rules, yet still change WAN SLA and NTP
+    // and record them again after an 'unprovision-unifi' or 'remove' that ran meanwhile.
+    let nat_exemption_ready =
+        chains_ok && resolve_uids(cfg).is_ok_and(|uids| nat_exemption_active(cfg, &uids));
+    if !nat_exemption_ready {
+        bail!("PICKET-EGRESS-NAT is not in place; leaving Layer 2 SNAT to the next check");
+    }
+    let local_ips = if cfg.backstop.gateway_ips.is_empty() {
+        detect_local_gateway_ipv4s(cfg.backstop.blackhole_ipv4)?
+    } else {
+        cfg.backstop.gateway_ips.clone()
+    };
+    let desired_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
+    let coverage = backstop_snat_coverage(cfg.backstop.blackhole_ipv4)?;
+    let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
+    let gaps = backstop_snat_gaps(&coverage, &desired_set, &cfg.wan_interfaces, provisioned_wans);
+    if gaps.missing.is_empty() {
+        // Another run provisioned them while this one waited for the lock.
+        return Ok(gaps);
+    }
     let opts = ProvisionOptions {
         dry_run: false,
         prep_only: false,
         force: false,
-        nat_exemption_ready,
+        nat_exemption_ready: true,
         force_recreate: true,
     };
-    let lock = acquire_controller_lock(state_path)?;
-    provision_unifi(cfg, &mut client, opts, local_ips, Some(state_path))?;
+    provision_unifi(cfg, &mut client, opts, &local_ips, Some(state_path))?;
     // Read, still under the controller lock, the earlier targets provisioning replaced and the
     // WANs it provisioned.
     let replaced = replaced_snat_targets(state_path, cfg.backstop.blackhole_ipv4);
     let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
+    // The controller is done; wait for the kernel without holding the lock.
     drop(lock);
 
-    let gaps = wait_backstop_snat(cfg, desired_set, provisioned_wans);
+    let gaps = wait_backstop_snat(cfg, &desired_set, provisioned_wans);
     // Also forget targets an earlier provision replaced whose rules drained after its wait.
     let forgotten = replaced.and_then(|replaced| {
         forget_live_converged_snat_targets(state_path, &replaced, Some(cfg.backstop.blackhole_ipv4))
@@ -1481,15 +1509,19 @@ pub fn unknown_backstop_coverage_message(reason: &str) -> String {
 fn check_and_repair_backstop_snat(
     cfg: &GuardConfig,
     repair: bool,
+    config_path: &Path,
     state_path: &Path,
-    nat_dump: Option<&TableDump>,
-    rule_failures: &mut Vec<String>,
-    repaired: &mut bool,
-    repaired_issues: &mut Vec<String>,
+    chains: &mut ChainCheckResult,
 ) {
     if !cfg.backstop.enabled {
         return;
     }
+    let ChainCheckResult {
+        rule_failures,
+        repaired,
+        repaired_issues,
+        nat_dump,
+    } = chains;
     let local_ips = if !cfg.backstop.gateway_ips.is_empty() {
         cfg.backstop.gateway_ips.clone()
     } else {
@@ -1526,7 +1558,7 @@ fn check_and_repair_backstop_snat(
 
     let desired_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
     let gaps = backstop_snat_gaps(&coverage, &desired_set, &cfg.wan_interfaces, provisioned_wans);
-    let nat_exemption_ready = rule_failures.is_empty();
+    let chains_ok = rule_failures.is_empty();
     let missing_s = gaps.describe_missing();
     if !repair && !gaps.missing.is_empty() {
         rule_failures.push(format!(
@@ -1544,7 +1576,7 @@ fn check_and_repair_backstop_snat(
     eprintln!(
         "WARNING: Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}]; refreshing via UniFi API..."
     );
-    match refresh_backstop_snat(cfg, &local_ips, &desired_set, nat_exemption_ready, state_path) {
+    match refresh_backstop_snat(cfg, config_path, chains_ok, state_path) {
         Ok(still) if still.is_complete() => {
             *repaired = true;
             repaired_issues.push(format!("Layer 2 SNAT refreshed for gateway IP(s): {missing_s}"));
@@ -1960,23 +1992,22 @@ pub fn run_check_ap(cfg: &GuardConfig, repair: bool, state_path: &Path) -> Resul
     }
 }
 
-pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool, state_path: &Path) -> Result<bool> {
+pub fn run_check(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    repair: bool,
+    config_path: &Path,
+    state_path: &Path,
+) -> Result<bool> {
     let (probe_uid, probe_gid) = resolve_probe_user(cfg, uids)?;
+    let mut chains = check_and_repair_chains(cfg, uids, repair, state_path)?;
+    check_and_repair_backstop_snat(cfg, repair, config_path, state_path, &mut chains);
     let ChainCheckResult {
-        mut rule_failures,
-        mut repaired,
-        mut repaired_issues,
-        nat_dump,
-    } = check_and_repair_chains(cfg, uids, repair, state_path)?;
-    check_and_repair_backstop_snat(
-        cfg,
-        repair,
-        state_path,
-        nat_dump.as_ref(),
-        &mut rule_failures,
-        &mut repaired,
-        &mut repaired_issues,
-    );
+        rule_failures,
+        repaired,
+        repaired_issues,
+        ..
+    } = chains;
     let mut file_state = ManagedFileCheckState {
         rule_failures,
         warnings: Vec::new(),

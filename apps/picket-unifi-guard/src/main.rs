@@ -532,7 +532,7 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
             return Err(err);
         }
     };
-    run_check(&cfg, &uids, repair, &state_path)
+    run_check(&cfg, &uids, repair, config_path, &state_path)
 }
 
 fn write_status(
@@ -603,6 +603,20 @@ fn cmd_provision_unifi(
     let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
     let api_key = read_api_key(&key_path)?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+    let state_path = state_path_for(config_path);
+    // Decide under the controller lock, so a removal or config change made while waiting for it is
+    // seen before the controller is changed.
+    let lock = if dry_run {
+        None
+    } else {
+        Some(acquire_controller_lock(&state_path)?)
+    };
+    if lock.is_some() && load_config(config_path)? != cfg {
+        bail!(
+            "{} changed while waiting for the controller lock; run provision-unifi again",
+            config_path.display()
+        );
+    }
     let nat_exemption_ready = if cfg.backstop.enabled && !prep_only && !dry_run && !force {
         resolve_uids(&cfg)
             .map(|uids| nat_exemption_active(&cfg, &uids))
@@ -621,12 +635,6 @@ fn cmd_provision_unifi(
         force,
         nat_exemption_ready,
         force_recreate: false,
-    };
-    let state_path = state_path_for(config_path);
-    let lock = if dry_run {
-        None
-    } else {
-        Some(acquire_controller_lock(&state_path)?)
     };
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&state_path))?;
     // Read, still under the controller lock, the earlier targets this run replaced and the WANs it
