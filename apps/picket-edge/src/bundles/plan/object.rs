@@ -31,9 +31,10 @@
 //! **Over the headroom** (§3.9): a staged step that doesn't fit, once replaced verdict directories
 //! are detached, makes the activation a degraded transition: the staged group swaps part by part
 //! with the protections that fit (layers, unions, exclude-role bundles in union mode, the
-//! transitional runtime). An earlier step that doesn't fit drops layers; when the staged step is
-//! then over the budget, the staged group splits as well. A step that doesn't fit even then is
-//! refused at stage `budget`, or retried when what readers hold is all that is in the way.
+//! transitional runtime), the directories still detached when its staged step needs it. An
+//! earlier step that doesn't fit drops layers; when the staged step is then over the budget, the
+//! staged group splits as well. A step that doesn't fit even then is refused at stage `budget`, or
+//! retried when what readers hold is all that is in the way.
 //!
 //! **Exclude roles** (§3.2, §3.3): a bundle a lookup scope excludes, in either config, stages
 //! (`Exclude`, or `TwoRoles` beside a block, allow or include role), and the degraded split puts
@@ -1734,7 +1735,8 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     if let Some((i, peak, before)) = first_over(start, &steps, budget) {
         // Retried while what readers and stuck queries hold is all that is in the way: before
         // detaching or degrading (#153 §5.3, record 0150's order).
-        if let Some(waitable) = waitable_if_unpinned(&ctx, &plan.modes, Shape::Normal, start, &steps, budget)
+        if let Some(waitable) =
+            waitable_if_unpinned(&ctx, &plan.modes, Shape::Normal, start, &steps, budget, false)
         {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
@@ -1767,9 +1769,10 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     if let Some(mut d) = degraded {
         let (mut modes, mut seq) = degrade(&ctx, &plan.modes, start, budget, &mut d, split_staged);
         // Dropping layers for an earlier step can leave the staged step the first over the
-        // budget: split the staged group then, as when it was the first, from the normal modes,
-        // reporting the normal plan's staged step.
+        // budget, even once replaced directories are detached: split the staged group then, as
+        // when it was the first, from the normal modes, reporting the normal plan's staged step.
         if !split_staged
+            && !fits(s, start, &seq, budget)
             && first_over(start, &seq, budget)
                 .is_some_and(|(i, _, _)| seq.get(i).is_some_and(|st| st.phase == Phase::Staged))
             && plan.modes.values().any(|m| matches!(m, Mode::Staged(_)))
@@ -1779,12 +1782,22 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
             (modes, seq) = degrade(&ctx, &plan.modes, start, budget, &mut d, true);
         }
         plan.modes = modes;
+        // The staged step may fit only once replaced directories are detached before it: they
+        // free nothing before it.
+        if let Some((trial, chosen)) = detach_for(s, start, &seq, budget) {
+            seq = trial;
+            d.dropped.extend(detached_sets(&chosen));
+            plan.detach = chosen;
+        }
         steps = seq;
-        if let Some((i, peak, before)) = first_over(start, &steps, budget) {
+        // A plan that detaches fits: `detach_for` checked every step with the directories gone.
+        if plan.detach.is_empty()
+            && let Some((i, peak, before)) = first_over(start, &steps, budget)
+        {
             let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
             plan.outcome = if let Some(waitable) =
-                waitable_if_unpinned(&ctx, &plan.modes, Shape::Degraded, start, &steps, budget)
+                waitable_if_unpinned(&ctx, &plan.modes, Shape::Degraded, start, &steps, budget, true)
             {
                 waiting(&name, peak, cfg.memory.bundle_budget_mib, waitable, at)
             } else {
@@ -1823,6 +1836,8 @@ fn over_budget(name: String, peak: u64, before: u64, budget: u64, budget_mib: u3
     })
 }
 
+/// What waiting frees when `pinned_steps` fit once readers let go (`detaching`: with replaced
+/// directories detached before the staged step, as the degraded re-plan may); `None` otherwise.
 fn waitable_if_unpinned(
     ctx: &Ctx<'_>,
     modes: &BTreeMap<String, Mode>,
@@ -1830,6 +1845,7 @@ fn waitable_if_unpinned(
     start: u64,
     pinned_steps: &[ObjectStep],
     budget: u64,
+    detaching: bool,
 ) -> Option<u64> {
     let s = ctx.s;
     if s.waitable == 0 && s.pinned.is_empty() {
@@ -1842,7 +1858,13 @@ fn waitable_if_unpinned(
         Some(sequence_with_pinned(ctx, modes, shape, &empty))
     };
     let check_steps = unpinned.as_deref().unwrap_or(pinned_steps);
-    if first_over(start.saturating_sub(s.waitable), check_steps, budget).is_some() {
+    let after = start.saturating_sub(s.waitable);
+    let fit = if detaching {
+        fits(s, after, check_steps, budget)
+    } else {
+        first_over(after, check_steps, budget).is_none()
+    };
+    if !fit {
         return None;
     }
     let pinned_end = end_of(start, pinned_steps);
@@ -2082,6 +2104,11 @@ fn detach_for(
         .then_some((trial, chosen))
 }
 
+/// `steps` fit from `start`, as they are or once [`detach_for`] detaches directories.
+fn fits(s: &Start<'_>, start: u64, steps: &[ObjectStep], budget: u64) -> bool {
+    first_over(start, steps, budget).is_none() || detach_for(s, start, steps, budget).is_some()
+}
+
 /// [`first_over`] once `freed` bytes of detached directories are gone before step `at`.
 fn first_over_detached(
     start: u64,
@@ -2122,8 +2149,10 @@ fn after_degraded() -> Outcome {
 /// by part. The split bundles' layers attach in bundle order while the whole sequence still fits
 /// with them; the others are dropped. Only if the sequence still doesn't fit, the layers of
 /// bundles in normal mode go the same way, and each bundle whose layer goes is split too: listed,
-/// with why (`layer_budget`), as its profile loses the guarantee. Returns the modes and the
-/// sequence; `d` gets the bundles split, why each staged and the protections dropped.
+/// with why (`layer_budget`), as its profile loses the guarantee. A sequence fits here when it
+/// does once replaced verdict directories are detached before the staged step ([`fits`]): that
+/// comes before dropping a protection. Returns the modes and the sequence; `d` gets the bundles
+/// split, why each staged and the protections dropped.
 fn degrade(
     ctx: &Ctx<'_>,
     normal: &BTreeMap<String, Mode>,
@@ -2149,7 +2178,7 @@ fn degrade(
     let mut seq = sequence(ctx, &modes, Shape::Degraded);
     // The split bundles' layers first, then the others'.
     for split in [true, false] {
-        if first_over(start, &seq, budget).is_none() {
+        if fits(ctx.s, start, &seq, budget) {
             break;
         }
         let layered: Vec<String> = modes
@@ -2168,7 +2197,7 @@ fn degrade(
         for (b, m) in wanted {
             let before = modes.insert(b.clone(), m);
             let trial = sequence(ctx, &modes, Shape::Degraded);
-            if first_over(start, &trial, budget).is_some() {
+            if !fits(ctx.s, start, &trial, budget) {
                 if let Some(prev) = before {
                     modes.insert(b.clone(), prev);
                 }
