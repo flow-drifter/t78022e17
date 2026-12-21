@@ -974,13 +974,13 @@ impl Drop for Outbox<'_> {
         if self.failed.is_empty() {
             return;
         }
-        // The kernel missed these while ops queued before them may still be acked (and confirm
-        // their keys): a reconcile compares the two once the queue has drained.
-        self.c.dropped.store(true, Relaxed);
         for op in std::mem::take(&mut self.failed) {
             self.c.complete(op, &OpResult::Unreachable);
         }
-        // The fast task may have drained the queue since it refused them, and be waiting.
+        // The kernel missed these while ops queued before them may still be acked (and confirm
+        // their keys): a reconcile compares the two once the queue has drained. The fast task
+        // may have drained it since it refused them, and be waiting.
+        self.c.dropped.store(true, Relaxed);
         self.c.dropped_now.notify_one();
     }
 }
@@ -2291,8 +2291,9 @@ impl FwClient {
                         f.want = want;
                         f.dns_owner = dns_owner;
                         let mut fix = Self::op(OpKind::Ensure, op.key, timeout_s(secs), None);
-                        // It lowers the kernel's entry when the answer's op carried more.
-                        fix.shortening = exp < r.sent_exp;
+                        // It follows a delete or a lower `ensure`, and may lower what the kernel
+                        // holds since (an op queued in between may have carried more).
+                        fix.shortening = true;
                         fix.record = Some(Record {
                             dns_exp: want,
                             dns_owner,
