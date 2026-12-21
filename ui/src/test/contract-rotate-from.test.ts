@@ -63,6 +63,20 @@ describe("the contract models rotate_from (unit)", () => {
     expect(put({ lanca: { rotate_from: FRESH.lanca.fingerprint } }, FRESH)).toEqual([]);
   });
 
+  it("takes lanca.zones: null, nested or dotted, as the default zones (#1494)", () => {
+    const fp = ROTATED.lanca.fingerprint;
+    for (const reset of [(from?: unknown) => zones(null, from), (from?: unknown) => ({ "lanca.zones": null, ...(from === undefined ? {} : { "lanca.rotate_from": from }) })]) {
+      // On the default zones: no change, so nothing to confirm.
+      expect(put(reset(), FRESH)).toEqual([]);
+      // On other zones: a rotation, with the same confirmation and name checks as a list.
+      expect(put(reset(), ROTATED)).toEqual([expect.stringMatching(/422 .*send lanca\.rotate_from/)]);
+      expect(put(reset(null), ROTATED)).toEqual([expect.stringMatching(/422 .*send lanca\.rotate_from/)]);
+      expect(put(reset("SHA256:x"), ROTATED)).toEqual([expect.stringMatching(/409 lanca_root_changed/)]);
+      expect(put({ ...reset(fp), edge_dns: { name: "dns.lan.example" } }, ROTATED)).toEqual([expect.stringMatching(/422 .*orphan names in use: dns\.lan\.example/)]);
+      expect(put(reset(fp), ROTATED)).toEqual([]);
+    }
+  });
+
   it("the mock core flags an error core can't give, and reads a pure route's state for the rules", async () => {
     let state: SettingsView = ROTATING;
     mockApi([

@@ -357,10 +357,23 @@ const nameUnderZones = (name: string, zones: string[]) => {
 };
 
 /**
+ * The `lanca.zones` a PUT settings body asks for, as web/api.rs `put_settings` reads it: the nested
+ * key when it is there, null included, else the dotted one. `null` asks for the default zones
+ * (settings::LancaSettings); `undefined` leaves them out.
+ */
+function askedZones(b: Record<string, unknown> | null): unknown {
+  const raw = b?.lanca;
+  const given = typeof raw === "object" && raw !== null && "zones" in raw ? raw.zones : b?.["lanca.zones"];
+  if (given === null) return ["home.arpa"];
+  return given;
+}
+
+/**
  * PUT settings with other `lanca.zones` rotates the LAN CA root (lanca::rotation; web/api.rs
  * `put_settings`, core c58ba80), in core's order: zones core can't take are `422` (not DNS names, a
  * public suffix, none); the same zones (as sets, a form saving the whole object) pass and
- * `lanca.rotate_from` is ignored then; other zones need `lanca.rotate_from` (`422` without it, with
+ * `lanca.rotate_from` is ignored then; `lanca.zones: null` (nested or dotted) asks for the default
+ * zones and is checked as them; other zones need `lanca.rotate_from` (`422` without it, with
  * null, which core takes as left out, or when it isn't a string) naming the current root (`409
  * lanca_root_changed` when the settings' `lanca.fingerprint` is another: a change replaced it, core
  * 07acc1c); then `503` while core's clock isn't synchronised (`lanca.clock_synced` false), and
@@ -372,8 +385,8 @@ const nameUnderZones = (name: string, zones: string[]) => {
 function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: number, why: string) => void) {
   const b = body as Record<string, unknown> | null;
   const lanca = b?.lanca as { zones?: unknown; rotate_from?: unknown } | undefined;
-  const wanted = lanca?.zones ?? b?.["lanca.zones"];
-  if (wanted === undefined || wanted === null) return;
+  const wanted = askedZones(b);
+  if (wanted === undefined) return;
   if (!Array.isArray(wanted) || wanted.some((z) => typeof z !== "string")) {
     bad(422, "lanca.zones is a list of DNS names");
     return;

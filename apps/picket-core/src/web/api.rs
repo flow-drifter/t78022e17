@@ -1156,14 +1156,15 @@ pub struct SettingsSaveQuery {
 }
 
 /// `PUT settings`. A patch whose `lanca.zones` names other zones than the current root's rotates
-/// the LAN CA with the rest of the patch (core.md §11, `lanca::rotation`) when it also names the
-/// current root in `lanca.rotate_from`, so a rotation is always asked for explicitly: without it
-/// (or with `null`, which counts as left out, as a patch's null sets nothing that isn't a setting)
-/// `422`; with a root that is no longer the current one `409` with code `lanca_root_changed`
-/// (`lanca::rotation::ROOT_CHANGED`: reload and decide again); `503` while the clock isn't
-/// synchronised, `422` for names the new zones wouldn't cover or any other problem, and nothing
-/// changes on a refusal. The same zones (a UI saving the whole object, an old tab's merged form)
-/// pass, and `rotate_from` is ignored then.
+/// the LAN CA with the rest of the patch (`lanca::rotation`) when it also names the current root in
+/// `lanca.rotate_from`, so a rotation is always asked for explicitly. `lanca.zones: null` asks for
+/// the default zones, as `null` resets any other key, and takes the same path. Without
+/// `lanca.rotate_from` (or with `null`, which counts as left out, as a patch's null sets nothing
+/// that isn't a setting) `422`; with a root that is no longer the current one `409` with code
+/// `lanca_root_changed` (`lanca::rotation::ROOT_CHANGED`: reload and decide again); `503` while
+/// the clock isn't synchronised, `422` for names the new zones wouldn't cover or any other
+/// problem, and nothing changes on a refusal. The same zones (a UI saving the whole object, an old
+/// tab's merged form) pass, and `rotate_from` is ignored then.
 async fn put_settings(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
@@ -1192,9 +1193,13 @@ async fn put_settings(
     {
         p.remove("lanca");
     }
-    if let Some(z) = zones.filter(|z| !z.is_null()) {
-        let z: Vec<String> = serde_json::from_value(z)
-            .map_err(|_| ApiError::unprocessable("lanca.zones is a list of DNS names"))?;
+    if let Some(z) = zones {
+        let z: Vec<String> = if z.is_null() {
+            crate::settings::LancaSettings::default().zones
+        } else {
+            serde_json::from_value(z)
+                .map_err(|_| ApiError::unprocessable("lanca.zones is a list of DNS names"))?
+        };
         let z = crate::lanca::normalize_zones(&z).map_err(|e| ApiError::unprocessable(format!("{e:#}")))?;
         let current = s.lanca.load_full();
         if !crate::lanca::same_zones(current.zones(), &z) {
