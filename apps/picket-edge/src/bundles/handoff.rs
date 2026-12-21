@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
 use anyhow::{Context, Result, ensure};
 use picket_api::logs::BundleVersion;
@@ -65,17 +65,33 @@ impl BundleManager {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
-        stream.write_all(&digest).await?;
-        stream.write_u64_le(listeners).await?;
-        ensure!(
-            stream.read_u8().await? == u8::MAX,
-            "updater refused offline handoff"
-        );
+        // Set before the updater can accept: it restarts this service as soon as it has. Checked
+        // against a stop under way, which stores its floor as stopped unless it sees this.
+        self.handed_off.store(true, SeqCst);
+        if edge.assignment.is_stopping() {
+            self.handed_off.store(false, SeqCst);
+            anyhow::bail!("the edge is stopping");
+        }
+        let accepted = async {
+            stream.write_all(&digest).await?;
+            stream.write_u64_le(listeners).await?;
+            anyhow::Ok(stream.read_u8().await? == u8::MAX)
+        }
+        .await;
+        if !matches!(accepted, Ok(true)) {
+            self.handed_off.store(false, SeqCst);
+        }
+        ensure!(accepted?, "updater refused offline handoff");
         tokio::spawn(async move {
             let _closed = stream.read_u8().await;
             drop(guard);
         });
         Ok(())
+    }
+
+    /// Whether the updater may have accepted a handoff from this run.
+    pub(crate) fn handed_off(&self) -> bool {
+        self.handed_off.load(SeqCst)
     }
 
     pub(crate) fn set_trial(&self, active: bool) {
@@ -689,5 +705,36 @@ mod tests {
             "expected preserved resolver-loop reason, got: {msg}"
         );
         r.shutdown().await;
+    }
+
+    /// A clean stop stores the lease clock floor as stopped, and the next start stores it as taken
+    /// before serving. A run that handed off to an update doesn't mark it: the update's trial may
+    /// run without storing anything.
+    #[tokio::test]
+    async fn a_clean_stop_marks_the_clock_floor_unless_handed_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let path = data.join("state.json");
+        std::fs::write(&path, br#"{"unifi_clock_floor":{"at":1000,"stopped":true}}"#).unwrap();
+        let floor = || {
+            let store = StateStore::load(&path).unwrap();
+            store.get().unifi_clock_floor.clone().unwrap()
+        };
+
+        let r = running(&dir, Interfaces::simulated(Table::default())).await;
+        assert_eq!(r.edge.layout.state_json(), path);
+        assert!(!floor().stopped);
+        r.shutdown().await;
+        let stopped = floor();
+        // Taken without the allowance, and stored again as the edge stopped.
+        let range = 1000..1000 + crate::assignment::FLOOR_EVERY;
+        assert!(stopped.stopped && range.contains(&stopped.at), "{stopped:?}");
+
+        let r = running(&dir, Interfaces::simulated(Table::default())).await;
+        assert!(!floor().stopped);
+        r.edge.bundles.handed_off.store(true, Relaxed);
+        r.shutdown().await;
+        assert!(!floor().stopped);
     }
 }

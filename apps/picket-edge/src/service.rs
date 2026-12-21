@@ -361,7 +361,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
     // The UniFi assignment and any retained plain DNS listeners the last run stored apply from
     // the start.
     let initial_state = state.get();
-    let assignment = crate::assignment::Assignments::load(&layout, &initial_state);
+    let assignment = crate::assignment::Assignments::load_on_start(&layout, &state)
+        .context("writing state.json at start")?;
     dns.listeners.seed_from_state(&initial_state);
     let initial_assignment_slot = assignment.slot();
     let local_core_url = local.core_url.as_ref().map(|u| u.text.clone());
@@ -880,6 +881,8 @@ impl Running {
         )]
         let _ = self.shutdown.send(true);
         self.edge.dns.listeners.stop_all().await;
+        // No lease grants from here: the next boot needn't count time past this lease clock floor.
+        crate::assignment::keep_floor_on_stop(&self.edge).await;
         if tokio::time::timeout(Duration::from_secs(20), self.shipper)
             .await
             .is_err()
