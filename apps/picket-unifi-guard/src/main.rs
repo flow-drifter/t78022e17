@@ -36,11 +36,12 @@ use crate::files::{
 };
 use crate::install::{run_install, run_uninstall};
 use crate::iptables::{
-    apply_rules, detect_local_gateway_ipv4s, format_ip_set, live_active_snat_targets, nat_exemption_active,
-    print_status, remove_rules,
+    apply_rules, detect_local_gateway_ipv4s, forget_live_converged_snat_targets, format_ip_set,
+    nat_exemption_active, print_status, remove_rules,
 };
 use crate::state::{
-    acquire_controller_lock, forget_snat_targets, load_ledger, retained_snat_targets, state_path_for,
+    acquire_controller_lock, forget_snat_targets, load_ledger, replaced_snat_targets, retained_snat_targets,
+    state_path_for,
 };
 use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, cleanup_untracked_unifi_resources, provision_unifi, read_api_key,
@@ -628,6 +629,12 @@ fn cmd_provision_unifi(
         Some(acquire_controller_lock(&state_path)?)
     };
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&state_path))?;
+    // Read, still under the controller lock, the earlier targets this run replaced.
+    let replaced = if !dry_run && !prep_only && cfg.backstop.enabled {
+        replaced_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)
+    } else {
+        Ok(BTreeSet::new())
+    };
     drop(lock);
 
     if !dry_run && !prep_only && cfg.backstop.enabled {
@@ -646,7 +653,12 @@ fn cmd_provision_unifi(
             );
             return Ok(false);
         }
-        if let Err(err) = forget_replaced_snat_targets(&state_path, cfg.backstop.blackhole_ipv4) {
+        // Replaced targets still draining stay recorded until a later 'provision-unifi', or a
+        // 'check --repair' that re-provisions, finds them gone.
+        let forgotten = replaced.and_then(|replaced| {
+            forget_live_converged_snat_targets(&state_path, &replaced, Some(cfg.backstop.blackhole_ipv4))
+        });
+        if let Err(err) = forgotten {
             eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
         }
     }
@@ -660,20 +672,10 @@ fn cmd_provision_unifi(
     Ok(true)
 }
 
-/// After the UniFi SNAT rules were reconciled to `in_use`, forgets the earlier recorded targets
-/// that kernel iptables no longer SNATs to. The rest stay recorded until a later check sees them
-/// gone.
-fn forget_replaced_snat_targets(state_path: &Path, in_use: Ipv4Addr) -> Result<()> {
-    let targets = retained_snat_targets(state_path, in_use)?;
-    let active = live_active_snat_targets(&targets)?;
-    let gone: BTreeSet<Ipv4Addr> = targets.difference(&active).copied().collect();
-    forget_snat_targets(state_path, &gone, Some(in_use))
-}
-
 /// Waits for UniFi to remove deleted Layer 2 SNAT rules, to the configured target and to every
 /// earlier one recorded in the state ledger, from the kernel, so a `remove` or `uninstall` run
-/// straight afterwards isn't refused. Once they are gone the recorded targets are forgotten.
-/// `Ok(false)` (after a message) when they stay, keeping the targets recorded.
+/// straight afterwards isn't refused. The recorded targets that are gone are forgotten.
+/// `Ok(false)` (after a message) when some stay, keeping those recorded.
 fn backstop_snat_left_kernel(blackhole_ipv4: Ipv4Addr, state_path: &Path, after: &str) -> Result<bool> {
     let targets = retained_snat_targets(state_path, blackhole_ipv4)?;
     if wait_backstop_snat_gone(&targets)
@@ -682,11 +684,17 @@ fn backstop_snat_left_kernel(blackhole_ipv4: Ipv4Addr, state_path: &Path, after:
         forget_snat_targets(state_path, &targets, None)?;
         return Ok(true);
     }
+    // Forget the targets that did converge, and name only those still loaded.
+    let still_active = forget_live_converged_snat_targets(state_path, &targets, None)
+        .unwrap_or(targets);
+    if still_active.is_empty() {
+        return Ok(true);
+    }
     eprintln!(
         "FAIL: Layer 2 SNAT backstop rules to {} are still in kernel iptables (*nat) \
          {BACKSTOP_SNAT_WAIT_ATTEMPTS}s after {after}; 'remove' and 'uninstall' refuse while they \
          are there. Check the UniFi NAT rules, then run this command again.",
-        format_ip_set(&targets)
+        format_ip_set(&still_active)
     );
     Ok(false)
 }

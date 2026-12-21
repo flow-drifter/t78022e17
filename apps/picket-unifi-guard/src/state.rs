@@ -306,6 +306,15 @@ pub fn retained_snat_targets(state_path: &Path, configured: Ipv4Addr) -> Result<
     Ok(targets)
 }
 
+/// Returns the recorded SNAT backstop targets other than `in_use`, the one the tracked UniFi SNAT
+/// rules were just reconciled to. Read it under the controller lock: a target a concurrent
+/// provision records later must not be judged by kernel iptables before its rules can load.
+pub fn replaced_snat_targets(state_path: &Path, in_use: Ipv4Addr) -> Result<BTreeSet<Ipv4Addr>> {
+    let mut targets = load_ledger(state_path)?.backstop_snat_targets;
+    targets.remove(&in_use);
+    Ok(targets)
+}
+
 /// Forgets recorded SNAT backstop targets in `gone`, which the caller has seen absent from kernel
 /// iptables. `in_use` is the one target the tracked UniFi SNAT rules were just reconciled to and is
 /// kept. Without it nothing is forgotten while the ledger still tracks a UniFi SNAT rule, since that
