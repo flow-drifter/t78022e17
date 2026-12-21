@@ -499,20 +499,19 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
                 probed = true;
             }
         }
-        let notified = if probed {
-            let n = step_inner(&edge).await;
+        if probed {
+            step_inner(&edge).await;
             next_probe = tokio::time::Instant::now() + EVERY;
-            n
         } else {
             sync_handover(&edge, None).await;
-            false
-        };
+        }
+        // Wake the session only after sampling: a heartbeat it sends then carries this report or
+        // a later one. A wake before the sample could send an earlier state while this one is
+        // recorded as announced, leaving the change unsent until the next periodic heartbeat.
         let current = report(&edge);
         if current != last_reported {
             last_reported = current;
-            if !notified {
-                edge.heartbeat_now.notify_one();
-            }
+            edge.heartbeat_now.notify_one();
         }
     }
 }
@@ -577,12 +576,15 @@ pub(crate) fn refresh_ingress(edge: &Edge) {
     edge.fw.refresh_ingress(&edge.assignment);
 }
 
-/// One pass of [`run`].
+/// One pass of [`run`]; wakes a heartbeat when the proven targets changed.
 pub async fn step(edge: &Arc<Edge>) {
-    let _ = step_inner(edge).await;
+    if step_inner(edge).await {
+        // Redirects follow the target core knows.
+        edge.heartbeat_now.notify_one();
+    }
 }
 
-/// One pass of [`run`]; returns whether `heartbeat_now` was already notified.
+/// One pass of [`run`]; returns whether the proven targets changed.
 async fn step_inner(edge: &Arc<Edge>) -> bool {
     let mut updates = edge.dns.interfaces.subscribe_changes();
     refresh_ingress(edge);
@@ -627,12 +629,7 @@ async fn step_inner(edge: &Arc<Edge>) -> bool {
     // Hold newly probed targets before advertising them to Core, and release obsolete ports once
     // every redirect is confirmed on the replacement.
     sync_handover(edge, Some(&proven)).await;
-    if edge.dns.listeners.set_proven_targets(proven) {
-        // Redirects follow the target core knows.
-        edge.heartbeat_now.notify_one();
-        return true;
-    }
-    false
+    edge.dns.listeners.set_proven_targets(proven)
 }
 
 /// Configured redirect networks that actually have an active redirect (reported by the helper's
