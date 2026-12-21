@@ -354,4 +354,10 @@ fn http_json_optional_self_test() {
     let mut bad = spec_cfg();
     bad["self_test"] = json!({"name": "bad name", "expect": "block", "cron": "0 * * * *"});
     assert!(serde_json::from_value::<Config>(bad).is_err());
+    // Unknown keys are refused, not dropped.
+    let mut unknown = spec_cfg();
+    unknown["self_test"] =
+        json!({"name": "bad.example.org", "expect": "block", "cron": "0 * * * *", "every": "1h"});
+    let e = serde_json::from_value::<Config>(unknown).unwrap_err().to_string();
+    assert!(e.contains("unknown field `every`"), "{e}");
 }
