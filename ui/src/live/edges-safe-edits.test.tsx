@@ -486,7 +486,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(keyInput).toHaveValue(FP_B);
     expect(putCount).toBe(0);
 
-    // 2. An overwrite whose read finds the key replaced elsewhere only after expiry asks nothing over sign-in.
+    // 2. An overwrite whose read finishes while signed out writes nothing and draws nothing over sign-in.
     fireEvent.change(keyInput, { target: { value: FP_A } });
     fireEvent.change(nameInput, { target: { value: "Primary gateway" } });
     failConflictOnce = true;
@@ -494,13 +494,15 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(await within(gwSection).findByText("Gateway changed elsewhere")).toBeInTheDocument();
     expect(putCount).toBe(1);
 
-    stored = { ...stored, key: FP_B };
-    held = new Promise<void>((resolve) => {
-      release = () => {
-        held = null;
-        resolve();
-      };
-    });
+    const hold = () => {
+      held = new Promise<void>((resolve) => {
+        release = () => {
+          held = null;
+          resolve();
+        };
+      });
+    };
+    hold();
     const overwrite = within(gwSection).getByRole("button", { name: "Save mine over it" });
     fireEvent.click(overwrite);
     await waitFor(() => expect(overwrite).toBeDisabled());
@@ -510,12 +512,32 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     await waitFor(() => expect(overwrite).toBeEnabled());
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(document.activeElement).toBe(screen.getByLabelText("Password"));
+    expect(putCount).toBe(1);
 
     await auth.signIn();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await findGateway();
     expect(nameInput).toHaveValue("Primary gateway");
     expect(putCount).toBe(1);
+
+    // 3. An overwrite whose read finishes only after the same account signed in again writes nothing either.
+    hold();
+    const retry = within(gwSection).getByRole("button", { name: "Save mine over it" });
+    fireEvent.click(retry);
+    await waitFor(() => expect(retry).toBeDisabled());
+    await auth.expire();
+    await auth.signIn();
+    await findGateway();
+    release();
+    expect((await within(gwSection).findAllByText(/session ended before this was saved/)).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(nameInput).toHaveValue("Primary gateway");
+    expect(putCount).toBe(1);
+
+    // 4. Saving again in the same session writes the kept draft.
+    fireEvent.click(within(gwSection).getByRole("button", { name: "Save mine over it" }));
+    await waitFor(() => expect(putCount).toBe(2));
+    expect(stored).toMatchObject({ name: "Primary gateway", key: FP_A });
   });
 
   it("keeps the UniFi controller replacement confirmation closed over sign-in, including one an overwrite in flight asks for after expiry, and keeps the draft (#1504)", async () => {
@@ -574,7 +596,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null } },
     ]);
 
-    renderLive("/unifi/e1/settings");
+    const { qc } = renderLive("/unifi/e1/settings");
     // The controller section shows a loading placeholder under the same heading first: wait for its form.
     let urlInput = await screen.findByLabelText("Console URL");
     let ctlSection = urlInput.closest("section") as HTMLElement;
@@ -598,16 +620,19 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(urlInput).toHaveValue("https://198.51.100.3");
     expect(controllerPutCount).toBe(0);
 
-    // 2. An overwrite whose read finds a newer controller only after the session ended and the same
-    //    account signed in again asks nothing.
+    // 2. A confirmed overwrite whose read finds the confirmed controller unchanged, but only after the
+    //    session ended and the same account signed in again, writes nothing and keeps the draft.
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
     expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
     expect(controllerPutCount).toBe(1);
 
+    // Wait for the controller read the failed save started, so the confirmation is based on it.
+    await waitFor(() => expect(qc.isFetching({ queryKey: ["unifi"] })).toBe(0));
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-    const replace = await screen.findByRole("button", { name: "Replace controller" });
-    controller = makeController({ url: "https://198.51.100.7", generation: "gen-3", updated_at: T1 });
+    // The confirmation names the controller now saved, so the overwrite's read finds what was confirmed.
+    await within(await screen.findByRole("dialog")).findByText("https://198.51.100.9");
+    const replace = screen.getByRole("button", { name: "Replace controller" });
     held = new Promise<void>((resolve) => {
       release = () => {
         held = null;
@@ -624,10 +649,16 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const overwrite = within(ctlSection).getByRole("button", { name: "Save mine over it" });
     release();
     await waitFor(() => expect(overwrite).toBeEnabled());
+    expect((await within(ctlSection).findAllByText(/session ended before this was saved/)).length).toBeGreaterThan(0);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
     expect(urlInput).toHaveValue("https://198.51.100.3");
     expect(controllerPutCount).toBe(1);
+
+    // 3. Saving again asks for a fresh confirmation, then writes the kept draft.
+    fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    await waitFor(() => expect(controllerPutCount).toBe(2));
   });
 
   it("handles gateway and controller conflict retries, validation errors, failed reloads, and prevents unhandled rejections or duplicate writes (#1220)", async () => {
