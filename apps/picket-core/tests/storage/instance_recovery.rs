@@ -300,7 +300,39 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
         })
         .await
         .unwrap();
+    // A query's lookup waterfall follows its log record, which the backup leaves out; the
+    // pending lookup it waits on is kept (#1492).
+    let traced_at = picket_core::util::ts(&a.state.clock.now());
+    a.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, next_at, trace_key)
+                 VALUES ('lp', 'traced.example', 'test', ?1, '9999-01-01T00:00:00Z', 'w1')",
+                [&traced_at],
+            )?;
+            db.execute(
+                "INSERT INTO lookup_trace_queries(edge, boot, seq, provider, query_ts, clock_id, queued_us, work, generation, version, shared)
+                 VALUES ('e1', 'b1', 1, 'lp', ?1, 'c1', 0, 'w1', 'g1', 1, 0)",
+                [&traced_at],
+            )?;
+            db.execute(
+                "INSERT INTO lookup_trace_results(work, generation, through_version, clock_id, end_us, settled_us, attempts, outcome, joined, recorded_at)
+                 VALUES ('w1', 'g1', 1, 'c1', 1, 1, 1, 'clean', 0, ?1)",
+                [&traced_at],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
     let bytes = backup_bytes(&a).await;
+    for table in ["lookup_trace_queries", "lookup_trace_results"] {
+        assert_eq!(
+            q_i64(&a, &format!("SELECT count(*) FROM {table}")).await,
+            1,
+            "the backup leaves the live {table} alone"
+        );
+    }
 
     // Changes after the backup: some to be undone by the recovery, some that stay local.
     let r = ui(&a, Method::DELETE, "/feeds/m1").send().await.unwrap();
@@ -492,8 +524,22 @@ async fn a_backup_recovers_the_instance_through_a_restart() {
         assert!(row.4 > *named_at, "named again: {row:?}");
         assert!(row.5.is_none(), "not active until the edge reports: {row:?}");
     }
-    // Logs and metrics start empty.
+    // Logs and metrics start empty, and so do the lookup waterfalls of their records.
     assert_eq!(q_i64(&b, "SELECT count(*) FROM log_progress").await, 0);
+    for table in ["lookup_trace_queries", "lookup_trace_results"] {
+        assert_eq!(
+            q_i64(&b, &format!("SELECT count(*) FROM {table}")).await,
+            0,
+            "{table} follows the left-out logs"
+        );
+    }
+    assert_eq!(
+        q_text(&b, "SELECT trace_key FROM lookup_queue WHERE name = 'traced.example'")
+            .await
+            .as_deref(),
+        Some("w1"),
+        "the pending lookup is kept"
+    );
     let logs: Vec<_> = std::fs::read_dir(b.dir.path().join("logs")).unwrap().collect();
     assert!(logs.is_empty());
     assert_eq!(

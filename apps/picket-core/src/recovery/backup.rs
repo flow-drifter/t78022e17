@@ -22,9 +22,10 @@ use super::archive::{self, FileSum, Manifest, Source};
 use super::ensure_private_dir;
 
 /// Tables the snapshot holds empty: they follow the query logs and `metrics.db`, which a backup
-/// leaves out (progress through hourly partitions by rowid, analysis waiting on records, metric
-/// increments for `metrics.db`), and the generated browser and Suricata lists, rebuilt at start. A
-/// recovered instance starts with empty logs and metrics, as a new one does.
+/// leaves out (progress through hourly partitions by rowid, analysis waiting on records, the lookup
+/// waterfalls of query records, metric increments for `metrics.db`), and the generated browser and
+/// Suricata lists, rebuilt at start. A recovered instance starts with empty logs and metrics, as a
+/// new one does.
 pub const CLEARED: &[&str] = &[
     "log_progress",
     "retro_progress",
@@ -37,6 +38,9 @@ pub const CLEARED: &[&str] = &[
     "activation_query_bounds",
     "activation_windows",
     "edge_events",
+    // Keyed by a query record's (edge, boot, seq), with the results that only those rows name.
+    "lookup_trace_queries",
+    "lookup_trace_results",
     "browser_lists",
     "suricata_lists",
     "suricata_build_state",

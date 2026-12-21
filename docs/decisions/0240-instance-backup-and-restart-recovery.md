@@ -47,7 +47,9 @@ A backup leaves out the query logs, `metrics.db`, the generated browser and Suri
 (rebuilt at start), `tmp/`, `staging/`, `recovery/` and `initial-password`. The snapshot holds
 empty the tables that follow the logs or `metrics.db` (`recovery::backup::CLEARED`): progress
 through partitions by row id, analysis waiting on records, transition windows, metric increments,
-`edge_events`, `browser_lists`, `suricata_lists`, `suricata_build_state` and `suricata_coverage`.
+`edge_events`, the lookup waterfalls of query records (`lookup_trace_queries`,
+`lookup_trace_results`), `browser_lists`, `suricata_lists`, `suricata_build_state` and
+`suricata_coverage`.
 The positions in the logs that kept rows hold are reset too (`recovery::backup::RESET`): an
 alert's evidence backfill, and a running tier dry run, which starts again. Kept, they would point
 into partitions that a recovered instance doesn't have, or into a new partition with the same
