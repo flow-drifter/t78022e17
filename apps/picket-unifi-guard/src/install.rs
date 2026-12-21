@@ -588,8 +588,13 @@ fn refuse_unfinishable_install(
     loaded_guard_chains: &dyn Fn() -> Result<Vec<String>>,
 ) -> Result<()> {
     let mut retiring = BTreeSet::new();
+    let mut gateway_units_tracked = false;
     if state_path.try_exists()? {
         let ledger = load_ledger(state_path)?;
+        gateway_units_tracked = ledger.host_files.iter().any(|file| {
+            let name = Path::new(&file.path).file_name().and_then(std::ffi::OsStr::to_str);
+            file.logical_key.starts_with("systemd_unit:") && name.is_some_and(|n| !current_units.contains(&n))
+        });
         if role == Role::Ap
             && let Some(reason) = ap_role_gateway_blocker(&ledger)
         {
@@ -604,8 +609,9 @@ fn refuse_unfinishable_install(
             );
         }
     }
-    // Retiring gateway units means this was a gateway install, whose egress chains may be loaded.
-    if role == Role::Ap && online && !retiring.is_empty() {
+    // Tracked gateway-only units (retired, or kept because they were edited) mean this was a
+    // gateway install, whose egress chains may be loaded.
+    if role == Role::Ap && online && gateway_units_tracked {
         let loaded = loaded_guard_chains()?;
         if !loaded.is_empty() {
             bail!(
@@ -724,7 +730,15 @@ fn disable_retired_units(
     let mut disabled = BTreeSet::new();
     for unit in retiring {
         let result = match systemctl.as_deref_mut() {
-            Some(run) => run(&["disable", "--now", unit.as_str()]),
+            Some(run) => run(&["disable", "--now", unit.as_str()]).or_else(|err| {
+                // Without its unit file, `disable` fails before `--now` stops a still-loaded unit,
+                // so stop it explicitly ("not loaded" then means nothing runs).
+                if systemctl_failure_is_benign(&format!("{err:#}")) {
+                    run(&["stop", unit.as_str()])
+                } else {
+                    Err(err)
+                }
+            }),
             None => Err(anyhow::anyhow!("install ran with --no-enable")),
         };
         if let Err(err) = result
@@ -1578,12 +1592,16 @@ mod tests {
         assert_disabled_only_guard(&calls);
         assert!(env.tracked(&guard));
 
-        // Once disabled, the deleted unit is forgotten; the edited unit stays tracked and reported.
-        let (result, calls) = env.install(Role::Ap, true, None);
+        // Without its file, systemd's `disable` reports it missing before `--now` can stop the
+        // loaded unit, so install stops it explicitly. Then the deleted unit is forgotten; the
+        // edited unit stays tracked and reported.
+        let missing = format!("Failed to disable unit: Unit file {GUARD_UNIT} does not exist.");
+        let (result, calls) = env.install(Role::Ap, true, Some((disable_guard.as_str(), missing.as_str())));
         let msg = format!("{:#}", result.unwrap_err());
         assert!(!msg.contains("kept retired unit"), "{msg}");
         assert!(msg.contains("externally modified"), "{msg}");
         assert_disabled_only_guard(&calls);
+        assert!(calls.contains(&format!("stop {GUARD_UNIT}")), "{calls:?}");
         assert!(!env.tracked(&guard));
         assert!(!guard.try_exists().unwrap());
 
