@@ -191,13 +191,21 @@ fn is_hash_banner(line: &str) -> bool {
     line.len() >= 2 && line.bytes().all(|b| b == b'#')
 }
 
-/// A `## heading` line: `#`s, a space and a word. A comment in Hosts, Plain and Suricata lists,
-/// but a cosmetic rule in an Adblock list. `##.ad`, `###ad` and `## .ad` are never headings.
+/// A `## heading` line: `#`s, a space and words, a comment in Hosts, Plain and Suricata lists.
+/// After `##` it may be a cosmetic rule with a type selector, so it holds no selector syntax
+/// (`## div.ad` is a rule); after `###` it can't be one. `##.ad`, `###ad` and `## .ad` are never
+/// headings.
 fn is_hash_heading(line: &str) -> bool {
-    let Some(words) = line.strip_prefix("##").map(|l| l.trim_start_matches('#')) else {
+    let Some(rest) = line.strip_prefix("##") else {
         return false;
     };
-    words.starts_with(char::is_whitespace) && words.trim_start().starts_with(|c: char| c.is_alphanumeric())
+    let words = rest.trim_start_matches('#');
+    let deep = words.len() < rest.len();
+    let Some(text) = words.strip_prefix(char::is_whitespace).map(str::trim_start) else {
+        return false;
+    };
+    text.starts_with(char::is_alphanumeric)
+        && (deep || !text.contains(['.', '#', '[', '>', '~', '+', '*', '=']))
 }
 
 fn has_adblock_header(line: &str) -> bool {
@@ -430,17 +438,15 @@ pub fn detect_format(bytes: &[u8]) -> Detection {
     if looks_html_or_xml(text) {
         return unrecognized();
     }
-    // `## heading` lines are comments when the other lines read as Hosts, Plain or Suricata (or
-    // stay ambiguous, or are none); otherwise they are Adblock cosmetic rules.
+    // `## heading` lines are comments unless the list says it is Adblock or the other lines are
+    // unrecognized; then they are cosmetic rules.
     let stats = scan_line_stats(text, true);
+    let adblock = stats.adblock_header || stats.had_picket_export_format == Some(Format::Adblock);
     let other_lines = classify_line_stats(&stats);
-    match other_lines.outcome {
-        DetectOutcome::Detected(Format::Hosts | Format::Plain | Format::Suricata)
-        | DetectOutcome::Ambiguous
-        | DetectOutcome::Empty => other_lines,
-        _ if stats.headings == 0 => other_lines,
-        _ => classify_line_stats(&scan_line_stats(text, false)),
+    if stats.headings == 0 || (!adblock && other_lines.outcome != DetectOutcome::Unrecognized) {
+        return other_lines;
     }
+    classify_line_stats(&scan_line_stats(text, false))
 }
 
 /// Detects the feed format from a reopenable stream without truncating large MISP JSON files.
@@ -777,7 +783,7 @@ mod tests {
 
     #[test]
     fn adblock_cosmetic_and_regex_rules_with_comment_characters_stay_adblock() {
-        let adblock: [&[u8]; 9] = [
+        let adblock: [&[u8]; 13] = [
             b"##.ad\n",
             b"## .ad\n",
             b"###ad\n",
@@ -788,6 +794,11 @@ mod tests {
             // Spaced cosmetic rules beside host rules or bare names aren't headings.
             b"! Title: Hybrid\n0.0.0.0 ads.example\n## .ad-banner\n## .sponsored\n## #popup\n",
             b"! Title: Custom\nads.example\ntracker.example\n## .ad-banner\n## .sponsored\n## #popup\n",
+            b"! Title: Hybrid\n0.0.0.0 ads.example\n## div.ad-banner\n## iframe[src*=\"ads\"]\n",
+            b"[Adblock Plus 2.0]\n## div\n## span\n",
+            // A first token that isn't a Plain value doesn't make the rest of the line a comment.
+            b"192.0.2.0/24#frag ; $tag\n",
+            b"example.com#frag ; $third-party\n",
         ];
         for sample in adblock {
             let text = String::from_utf8_lossy(sample);
@@ -795,11 +806,6 @@ mod tests {
             assert!(check_compatible(Format::Adblock, sample).is_ok(), "{text}");
             assert!(check_compatible(Format::Hosts, sample).is_err(), "{text}");
             assert!(check_compatible(Format::Plain, sample).is_err(), "{text}");
-        }
-        // A first token that isn't a Plain value doesn't make the rest of the line a comment.
-        for sample in [&b"192.0.2.0/24#frag ; $tag\n"[..], b"example.com#frag ; $third-party\n"] {
-            let text = String::from_utf8_lossy(sample);
-            assert_ne!(detect_format(sample), detected(Format::Plain), "{text}");
         }
     }
 
