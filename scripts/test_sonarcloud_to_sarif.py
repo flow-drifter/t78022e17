@@ -10,6 +10,7 @@ import pathlib
 import sys
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "sonarcloud-to-sarif.py"
 SPEC = importlib.util.spec_from_file_location("sonarcloud_to_sarif", SCRIPT_PATH)
@@ -568,6 +569,42 @@ class MainFlowTests(unittest.TestCase):
 
 
 class TransportHardeningTests(unittest.TestCase):
+    def test_retries_resets_during_open_and_read(self) -> None:
+        import urllib.error
+
+        interrupted = mock.MagicMock()
+        interrupted.__enter__.return_value.read.side_effect = ConnectionResetError()
+        with (
+            mock.patch.object(mod, "_build_https_opener") as build,
+            mock.patch.object(mod.time, "sleep") as sleep,
+        ):
+            build.return_value.open.side_effect = [
+                urllib.error.URLError(ConnectionResetError()),
+                interrupted,
+                io.BytesIO(b'{"pullRequests": []}'),
+            ]
+            result = mod.sonar_get_json("/api/project_pull_requests/list", {})
+            self.assertEqual(result, {"pullRequests": []})
+            self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(2)])
+
+    def test_limits_reset_retries_and_fails_other_errors_immediately(self) -> None:
+        import urllib.error
+
+        for error, attempts in (
+            (urllib.error.URLError(ConnectionResetError()), 3),
+            (urllib.error.URLError("invalid request"), 1),
+            (urllib.error.HTTPError("https://sonarcloud.io", 403, "Forbidden", {}, io.BytesIO()), 1),
+        ):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(mod, "_build_https_opener") as build,
+                mock.patch.object(mod.time, "sleep"),
+            ):
+                build.return_value.open.side_effect = error
+                with self.assertRaises(mod.SonarApiError):
+                    mod.sonar_get_json("/api/issues/search", {})
+                self.assertEqual(build.return_value.open.call_count, attempts)
+
     def test_opener_forbids_file_http_and_redirects(self) -> None:
         import urllib.error
         import urllib.request
