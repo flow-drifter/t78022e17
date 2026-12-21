@@ -65,7 +65,7 @@ macro_rules! delayed_kinds {
     ($($name:ident = $kind:literal, $default_s:expr, $measures:expr;)*) => {
         /// Every kind whose raise waits for its delay ([`Delayed`]).
         pub mod delayed {
-            use super::{Delayed, EDGE_CONDITION};
+            use super::{Delayed, EDGE_CONDITION, UNIFI_CONTROLLER_CONDITION};
             $(pub const $name: Delayed = Delayed { kind: $kind, default_s: $default_s, measures: $measures };)*
             /// All of them.
             pub const ALL: &[Delayed] = &[$($name),*];
@@ -78,6 +78,20 @@ macro_rules! delayed_kinds {
 
 /// What an edge condition's delay counts.
 const EDGE_CONDITION: &str = "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.";
+
+/// What `edge_unifi_controller`'s delay counts: with the default delay, not from before
+/// [`UNIFI_CONTROLLER_START_S`] after core first heard from the edge's current start.
+const UNIFI_CONTROLLER_CONDITION: &str = "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised. \
+     With the default delay, it counts from no earlier than two minutes after core first heard from the edge since it \
+     last started: after a gateway reboot the UniFi Network application can take more than a minute to answer. A delay \
+     set here counts from when the condition began.";
+
+/// How long after core first hears from an edge's current start (a gateway reboot restarts it)
+/// its UniFi Network application may still be starting: with its default delay,
+/// `edge_unifi_controller` counts from no earlier than this after it. In field reboots the
+/// application answered 33 to 69 s after the gateway's WAN route came up; the default delay of a
+/// failure that began later is unchanged.
+pub const UNIFI_CONTROLLER_START_S: i64 = 120;
 
 delayed_kinds! {
     EDGE_OFFLINE = "edge_offline", 300,
@@ -115,7 +129,9 @@ delayed_kinds! {
     // too: after a gateway reboot the edge holds `unverifiable` until its clock synchronises,
     // which usually takes seconds; a refusal that lasts is still raised, as critical (#1410).
     EDGE_UNIFI_ASSIGNMENT = "edge_unifi_assignment", 60, EDGE_CONDITION;
-    EDGE_UNIFI_CONTROLLER = "edge_unifi_controller", 60, EDGE_CONDITION;
+    // A controller still starting after a gateway reboot raises nothing (#1552):
+    // UNIFI_CONTROLLER_START_S.
+    EDGE_UNIFI_CONTROLLER = "edge_unifi_controller", 60, UNIFI_CONTROLLER_CONDITION;
     EDGE_UNIFI_ASSIGNMENT_CONFLICT = "edge_unifi_assignment_conflict", 0, EDGE_CONDITION;
     // #729 §5: a NAT pass that fails once and works on the retry raises nothing.
     EDGE_UNIFI_NAT = "edge_unifi_nat", 60, EDGE_CONDITION;

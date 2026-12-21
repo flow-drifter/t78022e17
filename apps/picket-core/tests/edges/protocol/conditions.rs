@@ -1388,7 +1388,8 @@ async fn sustained_fw_ack_late_raises_dedupes_recovers_and_tracks_edges_independ
 /// #1410: an edge that reconnects after a gateway reboot reports `unifi_assignment`
 /// (`unverifiable`) and `unifi_controller` before its clock synchronises, its wall clock far
 /// behind core's. Core counts each delay from how long the edge says the condition has held, not
-/// from the edge's clock, so neither alert fires before its minute. One that lasts is raised.
+/// from the edge's clock, so neither alert fires before its minute. A refusal that lasts is
+/// raised; the controller's alert also waits out the edge's start (#1552, below).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_skewed_edge_clock_never_skips_a_condition_delay() {
     let start = Timestamp::now();
@@ -1442,7 +1443,10 @@ async fn a_skewed_edge_clock_never_skips_a_condition_delay() {
     time.advance(Duration::from_secs(40));
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     assert!(alert_open(&c, &assignment).await, "held 65 s");
-    assert!(alert_open(&c, &controller).await, "held 65 s");
+    assert!(
+        !alert_open(&c, &controller).await,
+        "held 65 s, but the edge started 60 s ago"
+    );
     let al = c.state.alerts.get_by_key(&assignment).await.unwrap().unwrap();
     assert_eq!(al.severity, picket_core::alerts::Severity::Critical);
     // A later heartbeat from a clock now ten minutes ahead, its `since` a moment off by
@@ -1494,4 +1498,161 @@ async fn a_unifi_assignment_delay_set_to_zero_raises_at_once() {
     let (_ws, _) = a.session(h).await;
     let key = format!("edge_unifi_assignment:{}:missing", a.id);
     assert!(eventually(|| alert_open(&c, &key)).await);
+}
+
+/// Sends a heartbeat of boot `boot`, `up_s` into the edge's start at core's time, reporting
+/// `unifi_controller` (`unreachable`) held `held_s` (none with `None`), and waits until core has
+/// processed it (its alert effects commit before the live copy changes).
+async fn beat(
+    c: &common::Core,
+    ws: &mut common::edge::Ws,
+    edge: &str,
+    boot: &str,
+    up_s: u64,
+    held_s: Option<i64>,
+) {
+    let now = c.state.clock.now();
+    let up_ms = up_s * 1000;
+    let mut hb = heartbeat(boot, now, up_ms, 0);
+    hb["conditions"] = held_s.map_or_else(|| json!([]), |h| unreachable_since(now, h));
+    send(ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(
+        eventually(|| async {
+            c.state
+                .edges
+                .hub
+                .live(edge)
+                .heartbeat
+                .as_ref()
+                .is_some_and(|x| x.boot == boot && x.up_ms == up_ms)
+        })
+        .await
+    );
+}
+
+/// An edge's `unifi_controller` condition (`unreachable`), held `held_s` at `now`.
+fn unreachable_since(now: Timestamp, held_s: i64) -> Value {
+    json!([{"kind": "unifi_controller", "key": "unreachable",
+            "since": ts(now - jiff::SignedDuration::from_secs(held_s)),
+            "detail": {"detail": "connection refused"}}])
+}
+
+/// #1552: after a gateway reboot the edge is up before the UniFi Network application, and its
+/// controller reads fail (`unreachable`) until the application answers: in the field, once for
+/// about 70 s. At the default delay `edge_unifi_controller` counts from no earlier than two
+/// minutes after core first heard from the edge's new start, so that start raises nothing. A
+/// failure later in the same start waits only its minute, and one that lasts past a start is
+/// raised three minutes after it, reopening the same alert. Each clears when the condition does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_controller_still_starting_after_a_reboot_raises_nothing() {
+    let t0 = Timestamp::now();
+    let time = picket_core::clock::ManualTime::starting_at(t0);
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let key = format!("edge_unifi_controller:{}:unreachable", a.id);
+    let secs = Duration::from_secs;
+    let watch = || picket_core::edges::status::watch_once(&c.state);
+    // A new start: the application isn't answering yet.
+    let mut h = hello("b1");
+    h["ts"] = json!(ts(t0));
+    h["conditions"] = unreachable_since(t0, 5);
+    let (mut ws, _) = a.session(h).await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).conditions.len() == 1 }).await);
+    time.advance(secs(30));
+    beat(&c, &mut ws, &a.id, "b1", 35, Some(35)).await;
+    watch().await.unwrap();
+    assert!(!alert_open(&c, &key).await, "held 35 s");
+    time.advance(secs(40));
+    beat(&c, &mut ws, &a.id, "b1", 75, Some(75)).await;
+    watch().await.unwrap();
+    assert!(!alert_open(&c, &key).await, "70 s into the start");
+    // The application answers: the start raised nothing.
+    time.advance(secs(5));
+    beat(&c, &mut ws, &a.id, "b1", 80, None).await;
+    watch().await.unwrap();
+    assert!(c.state.alerts.get_by_key(&key).await.unwrap().is_none());
+
+    // Later in the same start (135 s into it) the controller stops answering: the delay counts
+    // from when that began.
+    time.advance(secs(60));
+    beat(&c, &mut ws, &a.id, "b1", 140, Some(5)).await;
+    watch().await.unwrap();
+    assert!(!alert_open(&c, &key).await, "held 5 s");
+    time.advance(secs(54));
+    watch().await.unwrap();
+    assert!(!alert_open(&c, &key).await, "held 59 s");
+    time.advance(secs(1));
+    watch().await.unwrap();
+    assert!(alert_open(&c, &key).await, "held 60 s");
+    let first = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    beat(&c, &mut ws, &a.id, "b1", 200, None).await;
+    assert!(!alert_open(&c, &key).await, "cleared");
+
+    // The gateway reboots and the application stays down: the new start waits three minutes.
+    drop(ws);
+    time.advance(secs(60));
+    let t1 = time.now();
+    let mut h = hello("b2");
+    h["ts"] = json!(ts(t1));
+    h["conditions"] = unreachable_since(t1, 5);
+    let (mut ws, _) = a.session(h).await;
+    assert!(
+        eventually(|| async {
+            c.state
+                .edges
+                .hub
+                .live(&a.id)
+                .hello
+                .as_ref()
+                .is_some_and(|x| x.boot == "b2")
+        })
+        .await
+    );
+    time.advance(secs(70));
+    beat(&c, &mut ws, &a.id, "b2", 75, Some(75)).await;
+    watch().await.unwrap();
+    assert!(!alert_open(&c, &key).await, "70 s into the start");
+    time.advance(secs(109));
+    beat(&c, &mut ws, &a.id, "b2", 184, Some(184)).await;
+    watch().await.unwrap();
+    assert!(!alert_open(&c, &key).await, "179 s into the start");
+    time.advance(secs(1));
+    watch().await.unwrap();
+    assert!(alert_open(&c, &key).await, "180 s into the start");
+    let again = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(again.id, first.id, "the same alert reopens");
+    assert_eq!(again.count, 2);
+    beat(&c, &mut ws, &a.id, "b2", 200, None).await;
+    assert!(!alert_open(&c, &key).await, "cleared");
+}
+
+/// #1552: a delay set in `alerts.delays` for `edge_unifi_controller`, even the default's minute,
+/// counts from when the condition began, at the edge's start too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_controller_delay_counts_from_the_condition_at_a_start_too() {
+    let t0 = Timestamp::now();
+    let time = picket_core::clock::ManualTime::starting_at(t0);
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let r = common::feeds::ui(&c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"alerts": {"delays": {"edge_unifi_controller": "60s"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let key = format!("edge_unifi_controller:{}:unreachable", a.id);
+    let mut h = hello("b1");
+    h["ts"] = json!(ts(t0));
+    h["conditions"] = unreachable_since(t0, 5);
+    let (mut ws, _) = a.session(h).await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).conditions.len() == 1 }).await);
+    time.advance(Duration::from_secs(54));
+    beat(&c, &mut ws, &a.id, "b1", 59, Some(59)).await;
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &key).await, "held 59 s");
+    time.advance(Duration::from_secs(1));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &key).await, "held 60 s");
 }

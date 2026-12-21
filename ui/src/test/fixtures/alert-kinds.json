@@ -1103,7 +1103,7 @@
    "overridden": false,
    "min_s": 0,
    "max_s": 604800,
-   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised. With the default delay, it counts from no earlier than two minutes after core first heard from the edge since it last started: after a gateway reboot the UniFi Network application can take more than a minute to answer. A delay set here counts from when the condition began.",
    "reason": null
   },
   "boundary": null,

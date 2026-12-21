@@ -167,6 +167,27 @@ the edge allows for up to 15 minutes and 15 seconds of unsaved elapsed
 time. Access can expire that much earlier. Restore time synchronisation
 and check for a new complete read before assuming a new expiry.
 
+### Alerts during a gateway reboot
+
+After a gateway reboot the edge starts before the UniFi Network application,
+which can take more than a minute to answer. Until it does, the edge reports
+the controller as unreachable. With its default one-minute delay,
+`edge_unifi_controller` then counts from no earlier than two minutes after
+Core first hears from the restarted edge, so it is raised three minutes after
+the restart if the controller still doesn't answer. A failure that begins later
+waits only the minute. A delay set in **Settings**
+(`alerts.delays.edge_unifi_controller`) always counts from when the failure
+began, including after a restart.
+
+`unifi_snapshot_stale` is raised when no complete read arrives within three
+refresh periods. A reboot leaves the controller unread for up to one refresh
+period before it, then for the reboot and the application's start. The default
+refresh of five minutes gives a 15-minute window, which covers a normal reboot.
+A one-minute refresh gives a 3-minute window: in field tests it raised the
+alert on two of four reboots, while a two-minute refresh (6 minutes) raised
+nothing. With a refresh below two minutes, expect this alert on reboots. It
+resolves at the next complete read.
+
 A controller outage differs from a failed assignment download. When Core
 offers a replacement for the same controller and running configuration, the edge
 can serve the unexpired assignment while it verifies the replacement. A
