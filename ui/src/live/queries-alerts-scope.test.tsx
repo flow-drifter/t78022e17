@@ -489,7 +489,12 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
 });
 
 describe("alert replay links across retained, partially retained, and expired coverage (#738 items 132-133, #1060)", () => {
-  function setupSecurityAlert(alertTime: { first: string; last: string }, retainedFrom: string) {
+  function setupSecurityAlert(
+    alertTime: { first: string; last: string },
+    retainedFrom: string,
+    options: { retentionS?: number; details?: Record<string, unknown> } = {},
+  ) {
+    const retentionS = options.retentionS ?? 86400;
     const alert = {
       id: 401,
       kind: "category_blocked",
@@ -512,6 +517,7 @@ describe("alert replay links across retained, partially retained, and expired co
         domain: "malware.example.",
         edge: "e-home",
         device: "aa:bb:cc:dd:ee:01",
+        ...options.details,
       },
     };
     mockApi([
@@ -519,7 +525,7 @@ describe("alert replay links across retained, partially retained, and expired co
         method: "GET",
         path: "/coverage",
         body: {
-          query_logs: { retained_from: retainedFrom, retention_s: 86400, sample_s: null },
+          query_logs: { retained_from: retainedFrom, retention_s: retentionS, sample_s: null },
           dnssec_results: { retained_from: retainedFrom, retention_s: 86400, sample_s: null },
           metrics: { retained_from: retainedFrom, retention_s: 86400, sample_s: 300 },
           alerts: { retained_from: null, retention_s: null, sample_s: null },
@@ -695,5 +701,149 @@ describe("alert replay links across retained, partially retained, and expired co
     expect(addrHref).not.toContain("from=");
     expect(addrHref).not.toContain("to=");
     expect(addrLink.textContent).toContain("Recent retained queries");
+  });
+
+  // Core reads replay bounds as `[from, to)` against microsecond times; the occurrence times below
+  // carry sub-millisecond parts that Date.parse drops.
+  const DAY_MS = 86_400_000;
+
+  function replayBounds(link: HTMLElement): { from: string; to: string } {
+    const params = new URL(link.getAttribute("href") ?? "", "http://picket.test").searchParams;
+    return { from: params.get("from") ?? "", to: params.get("to") ?? "" };
+  }
+
+  /** Opens the alert and checks its replay link: bounds, the last occurrence within retention, label. */
+  async function expectReplay(expected: { from: string; to: string }, last: string, retentionMs: number, meta: string) {
+    renderLive("/alerts/401");
+    const nameLink = await screen.findByRole("link", { name: /Open in Queries · sub\[\.\]malware\[\.\]example/i });
+    const bounds = replayBounds(nameLink);
+    expect(bounds).toEqual(expected);
+    expectWithinRetention(bounds, last, retentionMs);
+    expect(nameLink.textContent).toContain(meta);
+  }
+
+  function expectWithinRetention(bounds: { from: string; to: string }, last: string, retentionMs: number) {
+    // `to` is past the last occurrence's millisecond, so Core's exclusive end keeps it.
+    expect(Date.parse(bounds.to)).toBeGreaterThan(Date.parse(last));
+    // The Queries console reports a longer window as partial coverage.
+    expect(Date.parse(bounds.to) - Date.parse(bounds.from)).toBeLessThanOrEqual(retentionMs);
+  }
+
+  it.each([
+    {
+      span: "just below retention",
+      first: "2026-11-23T10:00:00.000400Z",
+      last: "2026-11-24T09:59:59.999700Z",
+      from: "2026-11-23T10:00:00Z",
+      to: "2026-11-24T10:00:00Z",
+      meta: "Exact interval replay",
+    },
+    {
+      // Advancing the exclusive end by a millisecond moves the start past the first occurrence.
+      span: "equal to retention",
+      first: "2026-11-23T10:00:00.000400Z",
+      last: "2026-11-24T10:00:00.000700Z",
+      from: "2026-11-23T10:00:00.001Z",
+      to: "2026-11-24T10:00:00.001Z",
+      meta: "Retained part of alert interval",
+    },
+    {
+      span: "above retention",
+      first: "2026-11-23T09:00:00.000400Z",
+      last: "2026-11-24T10:00:00.000700Z",
+      from: "2026-11-23T10:00:00.001Z",
+      to: "2026-11-24T10:00:00.001Z",
+      meta: "Retained part of alert interval",
+    },
+  ])("includes the last occurrence of a span $span within one retention window", async ({ first, last, from, to, meta }) => {
+    setupSecurityAlert({ first, last }, "2026-11-23T00:00:00Z");
+
+    await expectReplay({ from, to }, last, DAY_MS, meta);
+  });
+
+  it("includes the last answered occurrence of a full-retention answer interval", async () => {
+    const answeredAt = "2026-11-24T10:00:00.000700Z";
+    setupSecurityAlert(
+      { first: "2026-11-23T10:00:00.000400Z", last: "2026-11-25T08:00:00Z" },
+      "2026-11-23T00:00:00Z",
+      { details: { answered_at: answeredAt } },
+    );
+
+    // The answer interval, not the later last_seen, sets the end.
+    await expectReplay(
+      { from: "2026-11-23T10:00:00.001Z", to: "2026-11-24T10:00:00.001Z" },
+      answeredAt,
+      DAY_MS,
+      "Retained part of alert interval",
+    );
+  });
+
+  it("clamps a full-retention span to retained_from and still includes its last occurrence", async () => {
+    const last = "2026-11-24T10:00:00.000700Z";
+    setupSecurityAlert({ first: "2026-11-23T10:00:00.000400Z", last }, "2026-11-23T12:00:00Z");
+
+    await expectReplay(
+      { from: "2026-11-23T12:00:00Z", to: "2026-11-24T10:00:00.001Z" },
+      last,
+      DAY_MS,
+      "Retained part of alert interval",
+    );
+  });
+
+  it("keeps the expiry guidance for a full-retention span that ended just before retained_from", async () => {
+    // Moving the end past the last occurrence must not bring back an interval that ended in the
+    // millisecond before retained_from.
+    setupSecurityAlert(
+      { first: "2026-11-21T23:59:59.999400Z", last: "2026-11-22T23:59:59.999700Z" },
+      "2026-11-23T00:00:00Z",
+    );
+
+    renderLive("/alerts/401");
+    expect(await screen.findByText("Original query interval expired")).toBeInTheDocument();
+    const nameLink = screen.getByRole("link", { name: /Open in Queries · sub\[\.\]malware\[\.\]example/i });
+    const href = nameLink.getAttribute("href") ?? "";
+    expect(href).not.toContain("from=");
+    expect(href).not.toContain("to=");
+    expect(nameLink.textContent).toContain("Recent retained queries");
+  });
+
+  it("pads a short sub-millisecond interval by a minute on each side", async () => {
+    const last = "2026-11-24T10:05:00.000700Z";
+    setupSecurityAlert({ first: "2026-11-24T10:00:00.000400Z", last }, "2026-11-24T00:00:00Z");
+
+    await expectReplay(
+      { from: "2026-11-24T09:59:00Z", to: "2026-11-24T10:06:00Z" },
+      last,
+      DAY_MS,
+      "Exact interval replay",
+    );
+  });
+
+  it.each([
+    { retainedFrom: "2026-11-24T09:59:00Z", from: "2026-11-24T09:59:30Z" },
+    { retainedFrom: "2026-11-24T09:59:50Z", from: "2026-11-24T09:59:50Z" },
+  ])(
+    "replays a single event within a one-minute retention window (retained from $retainedFrom)",
+    async ({ retainedFrom, from }) => {
+      const at = "2026-11-24T10:00:00.000500Z";
+      setupSecurityAlert({ first: at, last: at }, retainedFrom, { retentionS: 60 });
+
+      // Never a two-minute fallback window, which would exceed the retention.
+      await expectReplay({ from, to: "2026-11-24T10:00:30Z" }, at, 60_000, "Exact interval replay");
+    },
+  );
+
+  it("replays a one-minute span clamped to retained_from at its last occurrence without a two-minute window", async () => {
+    // The span fills the one-minute retention, so there is no padding, and retained_from is the
+    // last occurrence's millisecond.
+    const last = "2026-11-24T10:00:00.000500Z";
+    setupSecurityAlert({ first: "2026-11-24T09:59:00.000400Z", last }, "2026-11-24T10:00:00Z", { retentionS: 60 });
+
+    await expectReplay(
+      { from: "2026-11-24T10:00:00Z", to: "2026-11-24T10:00:00.001Z" },
+      last,
+      60_000,
+      "Retained part of alert interval",
+    );
   });
 });
