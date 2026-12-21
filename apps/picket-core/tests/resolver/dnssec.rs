@@ -3981,6 +3981,180 @@ async fn a_fallback_record_joining_a_servfail_item_keeps_its_retries() {
     assert_eq!((kind.as_str(), attempts, n), ("fallback", 1, 2));
 }
 
+/// Posts `first` from the test's edge and starts its item's check; while the check is asking for
+/// `paused`, runs `meanwhile` (records join the item, or it goes), then lets the check end.
+async fn while_checking<F, Fut>(s: &Setup, paused: &str, first: Vec<Value>, meanwhile: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    s.c.state.dnssec.set_resolver(Arc::new(Pausing {
+        world: ZoneResolver(s.world.clone()),
+        name: name(paused),
+        asked: tx,
+    }));
+    s.post(first).await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    let st = s.c.state.clone();
+    let checking = tokio::spawn(async move { picket_core::dnssec::drain(&st).await.unwrap() });
+    let resume = tokio::time::timeout(Duration::from_secs(60), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    meanwhile().await;
+    // Later queries for the name go on at once.
+    drop(rx);
+    resume.send(()).unwrap();
+    checking.await.unwrap();
+}
+
+/// A record for `qname` from another edge, client and upstream group.
+fn from_elsewhere(
+    s: &Setup,
+    qname: &str,
+    rcode: &str,
+    decision: &str,
+    answer: Option<(&str, Timestamp)>,
+) -> Value {
+    s.q(
+        qname,
+        "A",
+        rcode,
+        decision,
+        answer,
+        &[],
+        json!({"device": "second-client", "source_addr": "192.168.1.141",
+               "upstream": {"group": "quad9", "upstream": "q9-dot"}}),
+    )
+}
+
+async fn post_from(edge: &FakeEdge, lines: Vec<Value>) {
+    let r = edge.post_logs(&lines).await;
+    let st = r.status();
+    assert_eq!(st, 200, "{}", r.text().await.unwrap());
+}
+
+/// Checks that a Bogus result for `qname` lists both edges, clients and groups, as its
+/// `dnssec_bogus` alert does, with the validator group as selected.
+async fn assert_lists_both(s: &Setup, qname: &str, other: &FakeEdge) {
+    let r = s.results(qname).await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].0, "bogus", "{r:?}");
+    let d = &r[0].1;
+    assert_eq!(d["edges"], json!([s.edge.id, other.id]), "{d}");
+    assert_eq!(d["clients"], json!(["tablet", "second-client"]), "{d}");
+    assert_eq!(d["groups"], json!(["cloudflare", "quad9"]), "{d}");
+    assert_eq!(d["group"], json!("cloudflare"), "the validator group: {d}");
+    let a: Value = serde_json::from_str(
+        &s.sql::<String>("SELECT details_json FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await,
+    )
+    .unwrap();
+    let name0 = &a["names"][0];
+    for field in ["edges", "clients", "groups"] {
+        assert_eq!(name0[field], d[field], "{field}: {a}");
+    }
+}
+
+/// Issue #1498: edges, clients and groups whose records join a logged answer's item while it is
+/// checked are listed in its stored result, as in its alert and coverage counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_joining_an_answer_during_its_check_are_listed_in_its_result() {
+    let s = Setup::new(None).await;
+    let e2 = FakeEdge::registered(&s.c, "e2").await;
+    let wire = s.world.answer(&name("www.expired.test."), RecordType::A);
+    let at = Timestamp::now();
+    let first = s.logged("www.expired.test", "A", wire.clone(), at);
+    let id = first[1]["answer_id"].as_str().unwrap().to_string();
+    while_checking(&s, "expired.test.", first, || async {
+        let (a, _) = common::edge::answer(BOOT, s.next(), &ts(Timestamp::now()), &wire);
+        let q = from_elsewhere(&s, "www.expired.test", "NOERROR", "allow", Some((&id, at)));
+        post_from(&e2, vec![a, q]).await;
+        picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    })
+    .await;
+    assert_lists_both(&s, "www.expired.test", &e2).await;
+    assert_eq!(s.result_of(&id).await.0, "bogus");
+    let (st, page) = common::bundles::get(&s.c, "/dnssec/results").await;
+    assert_eq!(st, 200);
+    assert_eq!(page["items"][0]["edges"], json!([s.edge.id, e2.id]), "{page}");
+    assert_eq!(s.metric("dnssec_results", &[]).await, 1.0);
+    assert_eq!(s.metric("dnssec_coverage", &[("class", "bogus")]).await, 2.0);
+    for edge in [s.edge.id.as_str(), e2.id.as_str()] {
+        assert_eq!(
+            s.metric("dnssec_coverage", &[("class", "bogus"), ("edge", edge)])
+                .await,
+            1.0,
+            "{edge}"
+        );
+    }
+}
+
+/// Issue #1498: as for a logged answer, for core's own query after an upstream's SERVFAIL (an
+/// item keyed by name and type).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_joining_a_servfail_check_are_listed_in_its_result() {
+    let s = Setup::new(None).await;
+    let e2 = FakeEdge::registered(&s.c, "e2").await;
+    let first = vec![servfail(&s, "www.expired.test")];
+    while_checking(&s, "www.expired.test.", first, || async {
+        let q = from_elsewhere(&s, "www.expired.test", "SERVFAIL", "servfail", None);
+        post_from(&e2, vec![q]).await;
+        picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    })
+    .await;
+    assert_lists_both(&s, "www.expired.test", &e2).await;
+    assert_eq!(
+        s.results("www.expired.test").await[0].1["kind"],
+        json!("servfail")
+    );
+    assert_eq!(s.metric("dnssec_results", &[]).await, 1.0);
+    assert_eq!(
+        s.metric("dnssec_coverage", &[("class", "fallback"), ("outcome", "bogus")])
+            .await,
+        2.0
+    );
+    for edge in [s.edge.id.as_str(), e2.id.as_str()] {
+        assert_eq!(
+            s.metric(
+                "dnssec_coverage",
+                &[("class", "fallback"), ("outcome", "bogus"), ("edge", edge)]
+            )
+            .await,
+            1.0,
+            "{edge}"
+        );
+    }
+}
+
+/// Issue #1498: an item that is no longer queued when its check ends (taken from the queue while
+/// it was checked) stores no result and raises no alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_item_gone_from_the_queue_during_its_check_stores_no_result() {
+    let s = Setup::new(None).await;
+    let wire = s.world.answer(&name("www.expired.test."), RecordType::A);
+    let first = s.logged("www.expired.test", "A", wire, Timestamp::now());
+    while_checking(&s, "expired.test.", first, || async {
+        s.c.state
+            .db
+            .write(|db| {
+                db.execute("DELETE FROM dnssec_queue", [])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+    })
+    .await;
+    assert!(s.results("www.expired.test").await.is_empty());
+    assert_eq!(s.metric("dnssec_results", &[]).await, 0.0);
+    assert_eq!(
+        s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await,
+        0
+    );
+}
+
 /// Issue #138 item 96: the root, as log text spells it (`""`), is validated like any name, not
 /// left Indeterminate as a name that can't be queried; a record that spells it `.` shares its
 /// check and result.

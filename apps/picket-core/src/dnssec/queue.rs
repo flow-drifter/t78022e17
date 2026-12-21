@@ -490,19 +490,21 @@ pub fn kind_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Kind>> 
         .map(|k| Kind::parse(&k)))
 }
 
-/// Ends an item with its result row; returns the item's context as it stood, or `None` when the
+/// Ends an item with its result row, whose detail is made from the item's context as it stands
+/// now (records may have joined while it was checked); returns that context, or `None` when the
 /// item is no longer queued (its provider's flush or the queue's retention took it while it was
 /// checked): then nothing is stored.
 pub fn finish_in(
     tx: &Transaction<'_>,
     it: &Item,
     outcome: Outcome,
-    detail: &serde_json::Value,
+    detail: impl FnOnce(&Context) -> serde_json::Value,
     now: &str,
 ) -> rusqlite::Result<Option<Context>> {
     let Some(ctx) = context_in(tx, it.id)? else {
         return Ok(None);
     };
+    let detail = detail(&ctx);
     tx.execute(
         "INSERT INTO dnssec_results(answer_id, received_at, qname, qtype, at, outcome, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
