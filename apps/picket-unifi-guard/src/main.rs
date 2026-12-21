@@ -661,10 +661,11 @@ fn cmd_provision_unifi(
                 gaps.describe_missing(),
             );
         }
+        // Uncertain WAN identity is reported, not a failure: provisioning cannot resolve it.
         if let Some(reason) = &gaps.unknown {
-            eprintln!("FAIL: {}", unknown_backstop_coverage_message(reason));
+            eprintln!("WARNING: {}", unknown_backstop_coverage_message(reason));
         }
-        if !gaps.is_complete() {
+        if !gaps.missing.is_empty() {
             return Ok(false);
         }
         // Replaced targets still draining stay recorded until a later 'provision-unifi', or a

@@ -1384,20 +1384,22 @@ where
     if desired_set.is_empty() {
         return BackstopSnatGaps::default();
     }
-    let mut gaps = query().unwrap_or_else(|err| BackstopSnatGaps {
-        unknown: Some(format!(
-            "cannot inspect active Layer 2 SNAT backstop rules: {err:#}"
-        )),
-        ..BackstopSnatGaps::default()
-    });
-    if gaps.is_complete() {
-        return gaps;
-    }
+    // Waiting cannot settle which interfaces are the WANs, so stop once nothing is missing.
+    let mut gaps = match query() {
+        Ok(gaps) if gaps.missing.is_empty() => return gaps,
+        Ok(gaps) => gaps,
+        Err(err) => BackstopSnatGaps {
+            unknown: Some(format!(
+                "cannot inspect active Layer 2 SNAT backstop rules: {err:#}"
+            )),
+            ..BackstopSnatGaps::default()
+        },
+    };
     for _ in 0..attempts {
         sleep();
         if let Ok(updated) = query() {
             gaps = updated;
-            if gaps.is_complete() {
+            if gaps.missing.is_empty() {
                 break;
             }
         }

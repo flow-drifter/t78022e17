@@ -82,10 +82,11 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      every gateway IP must be covered by the rules that apply to each WAN's kernel interface (by
      exact `-o`, `+` wildcard, `! -o`, or no `-o`). The uplinks are the exact names in
      `wan_interfaces` plus the interfaces the rules name exactly (those `wan_interfaces` matches,
-     when it is set); the local state ledger gives the number of provisioned WANs. When fewer
-     uplinks are found than WANs are provisioned, `check` reports the coverage as unknown, and
-     `--repair` refreshes only gateway IPs found missing; re-run `provision-unifi` if a WAN's rule
-     is missing, or list each WAN's kernel interface in `wan_interfaces`.
+     when it is set); the local state ledger gives the number of provisioned WANs. Only
+     `wan_interfaces` identifies the WANs: on a gateway with more than one WAN, list each WAN's
+     kernel interface there (a stale rule's interface could otherwise stand in for a WAN without
+     a rule). Until then `check` reports the coverage as unknown and `provision-unifi` warns;
+     `--repair` refreshes only gateway IPs found missing.
    - All `picket-unifi-guard` systemd service units enforce cgroup memory (`MemoryHigh`/`MemoryMax`,
      `MemorySwapMax=0`) and `TasksMax` caps sized for UniFi OS gateways (with `CPUQuota` on `watch`
      and `check`, plus start-limit crash-loop bounds on `watch.service`).
