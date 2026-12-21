@@ -273,9 +273,9 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
     for d in &mut devices {
         if d.connected
             && let Some(parent) = &d.uplink.switch_mac
-            && let Some(port) = ports.get(&(parent.clone(), d.mac.clone()))
+            && let Some(&Some(port)) = ports.get(&(parent.clone(), d.mac.clone()))
         {
-            d.uplink.port = *port;
+            d.uplink.port = Some(port);
         }
     }
     devices.sort_by(|a, b| a.mac.cmp(&b.mac));
@@ -758,6 +758,49 @@ mod tests {
         assert_eq!(read(1), (true, Some(8)));
         assert_eq!(read(5), (true, Some(8)), "provisioning");
         assert_eq!(read(0), (false, Some(7)), "offline");
+    }
+
+    /// A parent that reports one child on two ports (a LAG, redundant links, a cable being moved)
+    /// says nothing about which port it is: the child's own cached port stands. One port, even
+    /// reported twice, still wins.
+    #[test]
+    fn an_ambiguous_lldp_match_keeps_the_cached_uplink_port() {
+        let read = |lldp_ports: &[u16]| {
+            let child = "02:00:00:00:00:12";
+            let lldp: Vec<_> = lldp_ports
+                .iter()
+                .map(|p| serde_json::json!({"chassis_id":child,"is_wired":true,"local_port_idx":p}))
+                .collect();
+            let (site, _) = assemble(SiteLists {
+                site: serde_json::from_value(serde_json::json!({"_id": "site", "name": "default"})).unwrap(),
+                devices: serde_json::from_value(serde_json::json!([
+                    {"mac":"02:00:00:00:00:11","type":"usw","state":1,"lldp_table":lldp,
+                     "port_table":[{"port_idx":3,"up":true,"is_uplink":false,"name":"Desk"},
+                                   {"port_idx":4,"up":true,"is_uplink":false,"name":"Shelf"},
+                                   {"port_idx":7,"name":"Hall"}]},
+                    {"mac":"02:00:00:00:00:12","type":"uap","state":1,
+                     "uplink":{"uplink_mac":"02:00:00:00:00:11","uplink_remote_port":7}}
+                ]))
+                .unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+            let u = &site.devices[1].uplink;
+            (u.port, u.port_name.clone())
+        };
+        assert_eq!(read(&[3, 4]), (Some(7), Some("Hall".into())), "two ports");
+        assert_eq!(
+            read(&[4, 3, 4]),
+            (Some(7), Some("Hall".into())),
+            "two ports, one repeated"
+        );
+        assert_eq!(read(&[3]), (Some(3), Some("Desk".into())), "one port");
+        assert_eq!(
+            read(&[4, 4]),
+            (Some(4), Some("Shelf".into())),
+            "one port, reported twice"
+        );
+        assert_eq!(read(&[]), (Some(7), Some("Hall".into())), "no live match");
     }
 
     /// An active client has the addresses the active list gives it; its known record's
