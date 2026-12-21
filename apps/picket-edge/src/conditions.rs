@@ -34,8 +34,11 @@ pub enum Source {
     UnifiFiles,
     /// Local external health drop-in files under `/run/picket-health/*.json`.
     ExternalHealth,
-    /// Core-driven AP guard deployment and update worker.
+    /// Core-driven AP guard deployment and update worker, for its per-AP and release findings.
     ApGuard,
+    /// The AP guard report receiver's own bind and setup, kept apart from [`Source::ApGuard`] so
+    /// each clears without the other: the receiver can recover while core sends no target list.
+    ApGuardReceiver,
 }
 
 /// Each synced condition's reporters, with their details.
