@@ -331,11 +331,6 @@ async fn a_refusal_after_the_queue_drained_asks_for_a_reconcile_at_once() {
 #[tokio::test]
 async fn a_forced_re_send_after_an_address_move_that_fails_is_compared_by_a_reconcile_at_once() {
     let (c, mut rx, _d) = super::confirm::manual();
-    c.view.store(Arc::new(View {
-        ack_wait_ms: 3000,
-        modes: [("br0".to_string(), FwMode::Enforce)].into_iter().collect(),
-        ..View::default()
-    }));
     let (a, b) = (MAC, [0x02, 0, 0, 0, 0, 2]);
     let k = pkey("192.168.1.50", "100.64.1.8");
     let ip = k.src.unwrap();
@@ -368,7 +363,7 @@ async fn a_forced_re_send_after_an_address_move_that_fails_is_compared_by_a_reco
     // a's ack is stale: the key is re-sent once more.
     c.complete(sent, &OpResult::Ok);
     let again = rx.try_recv().unwrap();
-    assert!(again.key == k && again.record.is_none() && again.shortening);
+    assert!(again.kind == OpKind::Ensure && again.key == k && again.record.is_none() && again.shortening);
     drop(answer);
     let failed = OpResult::Failed("permission".into());
     c.complete(resend, &failed);
