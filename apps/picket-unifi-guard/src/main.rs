@@ -698,9 +698,7 @@ fn cleanup_unifi_orphans(
     let cfg = load_config(config_path)?;
     if cfg.role == Role::Ap {
         if only_unifi {
-            bail!(
-                "cleanup-orphans --only-unifi is only supported on gateway role (config specifies role=ap)"
-            );
+            bail!("cleanup-orphans --unifi is only supported on gateway role (config specifies role=ap)");
         }
         println!("Skipping UniFi controller orphan scan (role=ap).");
         return Ok(0);
@@ -1037,5 +1035,23 @@ mod tests {
             fail_on_flush: true,
         };
         assert!(finish_status_output(flush_broken.flush()).unwrap());
+    }
+
+    #[test]
+    fn cleanup_orphans_unifi_on_ap_names_the_supported_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config_path = tmp.path().join("egress.json");
+        std::fs::write(&config_path, r#"{"role":"ap"}"#).unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let err = cleanup_unifi_orphans(&config_path, &state_path, false, true, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cleanup-orphans --unifi "), "{err}");
+        assert!(!err.contains("--only-unifi"), "{err}");
+
+        // Without --unifi the AP skips the controller scan instead of failing.
+        let skipped = cleanup_unifi_orphans(&config_path, &state_path, false, false, None).unwrap();
+        assert_eq!(skipped, 0);
     }
 }

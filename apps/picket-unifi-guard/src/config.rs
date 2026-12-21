@@ -1404,6 +1404,17 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         if uidb_loopback.enabled {
             bail!("uidb_loopback.enabled cannot be true when role is 'ap'");
         }
+        // The AP role has no Layer 1 rules for monitor mode to relax, and its install never
+        // writes the log filters.
+        if mode == Mode::Monitor {
+            bail!("mode cannot be 'monitor' when role is 'ap'");
+        }
+        if log_filters.systemd {
+            bail!("log_filters.systemd cannot be true when role is 'ap'");
+        }
+        if log_filters.syslog_ng {
+            bail!("log_filters.syslog_ng cannot be true when role is 'ap'");
+        }
     }
     Ok(GuardConfig {
         role,
@@ -1856,6 +1867,61 @@ mod tests {
         assert!(parse_config_str(r#"{"role":"ap","console_badge":{"enabled":true}}"#).is_err());
         assert!(parse_config_str(r#"{"role":"ap","uidb_loopback":{"enabled":true}}"#).is_err());
         assert!(parse_config_str(r#"{"role":"switch"}"#).is_err());
+    }
+
+    #[test]
+    fn ap_role_rejects_monitor_mode_and_log_filters() {
+        let monitor = parse_config_str(r#"{"role":"ap","mode":"monitor"}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(monitor.starts_with("mode cannot be 'monitor'"), "{monitor}");
+        for filter in ["systemd", "syslog_ng"] {
+            let json = format!(r#"{{"role":"ap","log_filters":{{"{filter}":true}}}}"#);
+            let err = parse_config_str(&json).unwrap_err().to_string();
+            let expected = format!("log_filters.{filter} cannot be true");
+            assert!(err.starts_with(&expected), "{json}: {err}");
+        }
+
+        let cfg = parse_config_str(r#"{"role":"ap","mode":"enforce"}"#).unwrap();
+        assert_eq!(cfg.mode, Mode::Enforce);
+        // The gateway role keeps accepting both.
+        let gw = parse_config_str(
+            r#"{"role":"gateway","mode":"monitor","log_filters":{"systemd":true,"syslog_ng":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(gw.mode, Mode::Monitor);
+        assert!(gw.log_filters.systemd && gw.log_filters.syslog_ng);
+    }
+
+    #[test]
+    fn ap_example_and_edge_rendered_ap_configs_parse() {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("egress.ap.example.json");
+        let cfg = load_config(&example).expect("AP example config must parse");
+        assert_eq!(cfg.role, Role::Ap);
+        assert_eq!(cfg.mode, Mode::Enforce);
+
+        // The shape Picket Edge renders for a managed AP; kept as a literal so Guard does not
+        // depend on the Edge crate.
+        let pin = "ab".repeat(32);
+        let rendered = format!(
+            r#"{{
+                "role": "ap",
+                "bluetooth_block": {{ "enabled": true }},
+                "log_filters": {{ "systemd": false, "syslog_ng": false }},
+                "health_report": {{
+                    "enabled": true,
+                    "url": "https://192.0.2.1:8449/ap-guard/report",
+                    "token_file": "/data/picket-unifi-guard/ap-report-token",
+                    "report_name": "picket-unifi-guard-ap-020000000001",
+                    "pin_sha256": "{pin}"
+                }},
+                "check": {{ "status_file": "/run/picket-health/picket-unifi-guard.json" }}
+            }}"#
+        );
+        let cfg = parse_config_str(&rendered).expect("Edge-rendered AP config must parse");
+        assert_eq!(cfg.role, Role::Ap);
+        assert_eq!(cfg.mode, Mode::Enforce);
+        assert!(cfg.health_report.enabled);
     }
 
     #[test]
