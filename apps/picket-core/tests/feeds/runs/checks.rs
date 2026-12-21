@@ -868,3 +868,192 @@ async fn check_now_waits_for_a_busy_feed() {
     wait_until("the check that covers it", || async { by_check_now().await == 1 }).await;
     assert_eq!(provider_checks().await, 2);
 }
+
+/// The text of feed file `b3` in the blob store, when it is there and reads back as `b3`.
+fn stored_text(c: &Core, b3: &str) -> Option<String> {
+    let mut t = picket_core::blobs::open_text(&c.state.data_dir, b3).ok()?;
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut t, &mut s).ok()?;
+    Some(s)
+}
+
+/// A check that downloads the file again: without its last state the `http` module probes
+/// afresh and reports the file it downloaded as `Changed`, so core compares its bytes with the
+/// newest run's blob.
+async fn download_again(c: &Core, feed: &str) {
+    exec(
+        c,
+        &format!("UPDATE feed_state SET last_json = NULL WHERE feed_id = '{feed}'"),
+    )
+    .await;
+    check_now(c, feed).await;
+}
+
+/// 1 when the newest check of `feed` succeeded and saw no change.
+async fn last_check_unchanged(c: &Core, feed: &str) -> i64 {
+    q_i64(
+        c,
+        "SELECT ok = 1 AND changed = 0 FROM feed_checks WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1",
+        feed,
+    )
+    .await
+}
+
+/// 1 when the newest check of `feed` confirmed a run: the run's `confirmed_at` is that check's
+/// time.
+async fn last_check_confirmed(c: &Core, feed: &str) -> i64 {
+    q_i64(
+        c,
+        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND confirmed_at =
+             (SELECT t FROM feed_checks WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1)",
+        feed,
+    )
+    .await
+}
+
+/// The start of `feed`'s current hold.
+async fn held_since(c: &Core, feed: &str) -> Option<String> {
+    let f = feed.to_string();
+    c.state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT held_since FROM feed_state WHERE feed_id = ?1",
+                [f],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// A download whose bytes match the newest run's blob restores that blob when its stored copy is
+/// missing or damaged, and leaves a healthy copy as it is; each check is still recorded as
+/// unchanged, confirms the run and adds none. A check the module answers `Unchanged` brings no
+/// bytes, so it can't restore anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matching_download_restores_a_missing_or_damaged_blob() {
+    use std::os::unix::fs::MetadataExt as _;
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let text = names("a", 50);
+    *body.lock().unwrap() = text.clone();
+    create_feed(&c, feed_def("rp", "exact")).await;
+    first_run(&c, "rp").await;
+    let run = newest_run(&c, "rp").await;
+    let b3 = run["blob"].as_str().unwrap().to_string();
+    let data_dir = c.state.data_dir.clone();
+    let gz = picket_core::blobs::gz_path(&data_dir, &b3).unwrap();
+    assert_eq!(stored_text(&c, &b3).as_deref(), Some(text.as_str()));
+    assert!(!picket_core::blobs::path(&data_dir, &b3).unwrap().exists());
+    let history = run_list(&c, "rp").await;
+
+    // Healthy: the stored file is kept (no new file renamed in).
+    let ino = std::fs::metadata(&gz).unwrap().ino();
+    download_again(&c, "rp").await;
+    assert_eq!(last_check_unchanged(&c, "rp").await, 1);
+    assert_eq!(last_check_confirmed(&c, "rp").await, 1);
+    assert_eq!(
+        std::fs::metadata(&gz).unwrap().ino(),
+        ino,
+        "a healthy blob is not rewritten"
+    );
+    assert_eq!(stored_text(&c, &b3).as_deref(), Some(text.as_str()));
+
+    // Missing: restored from the fresh bytes.
+    std::fs::remove_file(&gz).unwrap();
+    assert!(stored_text(&c, &b3).is_none());
+    download_again(&c, "rp").await;
+    assert_eq!(last_check_unchanged(&c, "rp").await, 1);
+    assert_eq!(last_check_confirmed(&c, "rp").await, 1);
+    assert_eq!(
+        stored_text(&c, &b3).as_deref(),
+        Some(text.as_str()),
+        "a missing blob is restored"
+    );
+
+    // Damaged: replaced by the fresh bytes.
+    std::fs::write(&gz, b"not gzip").unwrap();
+    assert!(stored_text(&c, &b3).is_none());
+    download_again(&c, "rp").await;
+    assert_eq!(last_check_unchanged(&c, "rp").await, 1);
+    assert_eq!(last_check_confirmed(&c, "rp").await, 1);
+    assert_eq!(
+        stored_text(&c, &b3).as_deref(),
+        Some(text.as_str()),
+        "a damaged blob is restored"
+    );
+
+    // With its last state the module answers the same bytes `Unchanged`, without them.
+    std::fs::remove_file(&gz).unwrap();
+    check_now(&c, "rp").await;
+    assert_eq!(last_check_unchanged(&c, "rp").await, 1);
+    assert!(
+        stored_text(&c, &b3).is_none(),
+        "an unchanged answer can't restore the blob"
+    );
+
+    // The checks added no run and changed none.
+    assert_eq!(run_list(&c, "rp").await, history);
+}
+
+/// A matching download restores a held run's missing or damaged blob and leaves the hold as it
+/// was: the run stays held, its window keeps its start, no run is added or changed and the
+/// applied entries stay. Once `confirm_after` has passed, a matching download confirms the held
+/// run, which reads the restored blob.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_matching_download_restores_a_held_runs_blob_and_keeps_the_hold() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(&c, feed_def("h", "exact")).await;
+    first_run(&c, "h").await;
+    let applied = open_keys(&c, "h");
+    let text = names("b", 50);
+    *body.lock().unwrap() = text.clone();
+    check_now(&c, "h").await;
+    let held = newest_run(&c, "h").await;
+    assert_eq!(held["status"], "held");
+    let held_id = held["id"].as_i64().unwrap();
+    let b3 = held["blob"].as_str().unwrap().to_string();
+    let gz = picket_core::blobs::gz_path(&c.state.data_dir, &b3).unwrap();
+    let history = run_list(&c, "h").await;
+    let since = held_since(&c, "h").await;
+    assert!(since.is_some());
+
+    for damaged in [false, true] {
+        if damaged {
+            std::fs::write(&gz, b"not gzip").unwrap();
+        } else {
+            std::fs::remove_file(&gz).unwrap();
+        }
+        assert!(stored_text(&c, &b3).is_none());
+        download_again(&c, "h").await;
+        assert_eq!(last_check_unchanged(&c, "h").await, 1);
+        assert_eq!(
+            stored_text(&c, &b3).as_deref(),
+            Some(text.as_str()),
+            "damaged: {damaged}"
+        );
+        assert_eq!(newest_run(&c, "h").await["status"], "held");
+        assert_eq!(run_list(&c, "h").await, history);
+        assert_eq!(held_since(&c, "h").await, since);
+        assert_eq!(open_keys(&c, "h"), applied);
+        assert_eq!(alert_state(&c, "feed_held:h").await.as_deref(), Some("open"));
+    }
+
+    // `confirm_after` has passed; the source still serves the held bytes: confirmed, under a
+    // new id.
+    age_hold(&c, "h").await;
+    download_again(&c, "h").await;
+    wait_until("the confirmation", || async { !c.state.feeds.is_busy("h") }).await;
+    let list = run_list(&c, "h").await;
+    let confirmed = list.last().unwrap().clone();
+    assert_eq!(
+        (confirmed.1.as_str(), confirmed.2.as_str(), confirmed.3),
+        ("accepted", "download", Some(held_id)),
+        "{list:?}"
+    );
+    assert_eq!(alert_state(&c, "feed_held:h").await.as_deref(), Some("resolved"));
+    assert!(open_keys(&c, "h").iter().all(|k| k.contains("example.b")));
+}
