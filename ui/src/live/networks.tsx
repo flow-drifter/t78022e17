@@ -646,9 +646,10 @@ function buildBindingChanges({
   const del: string[] = [];
 
   if (!draftPrimary) {
-    // Delete only additional bindings the user explicitly cleared (e.g., switching to Unmanaged or unchecking
-    // orphaned additional profiles), plus the primary binding if one existed.
-    const desiredSet = new Set(draftAdditional);
+    // Removing a saved primary removes every additional binding with it: Core refuses to delete a primary that
+    // still has additional bindings. Without a saved primary, delete only the orphaned additional profiles the
+    // user unchecked.
+    const desiredSet = new Set(primary ? [] : draftAdditional);
     for (const b of existingAdditional) {
       if (!desiredSet.has(b.profile)) del.push(b.id);
     }
@@ -1411,7 +1412,7 @@ function NetworkAssignmentEditor({
 
   const profileOptions = buildAssignmentProfileOptions(profiles, savedPrimary, draftPrimary, upsertsBlocked);
   const canSelectUnmanagedToClear = upsertsBlocked && Boolean(primary);
-  const canClearOrphanedAdditional = !draftPrimary && existingAdditional.length > 0;
+  const canClearOrphanedAdditional = !primary && !draftPrimary && existingAdditional.length > 0;
   const choiceDisabled = profilesStatus === "pending" || (upsertsBlocked && !canSelectUnmanagedToClear);
   const confirmOnly = needsReconfirm && !hasLocalEdits;
 
