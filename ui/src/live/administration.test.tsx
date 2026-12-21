@@ -698,13 +698,9 @@ describe("Certificate restart guidance clears when the HTTPS mode is switched ba
   const KEY = "/etc/picket/key.pem";
 
   async function chooseOption(label: string, optionText: string) {
-    const trigger = await screen.findByRole("combobox", { name: label });
-    fireEvent.click(trigger);
-    await screen.findByRole("listbox");
+    fireEvent.click(await screen.findByRole("combobox", { name: label }));
     const opt = await screen.findByRole("option", { name: new RegExp(optionText, "i") });
-    fireEvent.pointerDown(opt);
-    fireEvent.pointerUp(opt);
-    fireEvent.click(opt);
+    for (const event of ["pointerDown", "pointerUp", "click"] as const) fireEvent[event](opt);
     await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
   }
 
