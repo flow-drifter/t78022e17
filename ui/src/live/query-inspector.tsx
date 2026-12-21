@@ -792,8 +792,11 @@ function QueryContextSection({
   const reason = asReason(detail.reason);
   const decidingBundleId = reason?.bundle;
   const decidingBundle = decidingBundleId ? context.policy.bundles[decidingBundleId] : undefined;
-  const explainName =
-    reason?.stage && reason.stage !== "query" && reason.value ? reason.value : detail.qname;
+  const responseHop = reason?.stage && reason.stage !== "query" && reason.value ? reason.value : null;
+  const explainName = responseHop ?? detail.qname;
+  // Edge checks each CNAME hop as a CNAME lookup; answer addresses and SVCB/HTTPS targets and
+  // hints keep the question's own type, so ask the bundle about the type edge actually checked.
+  const explainQtype = responseHop !== null && reason?.stage === "cname" ? "CNAME" : detail.qtype;
   const attr = detail.attribution ?? null;
 
   return (
@@ -845,7 +848,7 @@ function QueryContextSection({
             bundleId={decidingBundleId}
             name={explainName}
             recordedHead={decidingBundle?.head ?? decidingBundle?.recorded}
-            qtype={detail.qtype}
+            qtype={explainQtype}
             clientMac={detail.device}
             sourceAddr={detail.source_addr}
             tags={detail.ctag}

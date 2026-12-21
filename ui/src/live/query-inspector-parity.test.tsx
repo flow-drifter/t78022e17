@@ -1093,3 +1093,132 @@ describe("Query inspector saved device thumbnail (#1388)", () => {
     expect(missing.row.querySelector("svg.device-art")).toBeInTheDocument();
   });
 });
+
+describe("Query inspector deciding-bundle explain question type (#1508)", () => {
+  const head = "abcdef0123456789abcdef01";
+
+  function decidedDetail(recId: string, qname: string, qtype: string, reason: Record<string, unknown>) {
+    return makeDetail({
+      id: recId,
+      qname,
+      qtype,
+      decision: "block",
+      reason: { kind: "bundle", bundle: "block-common", ...reason },
+      context: {
+        profile_selection: { listener: "lan", reason: "network_profile" },
+        policy: {
+          edge_config: "cfg-1122334455667788",
+          edge_config_recorded: "cfg-1122334455667788",
+          bundles: { "block-common": { head, recorded: head, partial: false } },
+        },
+        since: { profile_changed: false, bundle_changed: [], complete: true },
+      },
+    });
+  }
+
+  // Core enforces `$dnstype` with the `qtype` it is given: this rule only matches a CNAME lookup.
+  const cnameOnlyRule = "||tracker.cname.example^$dnstype=CNAME";
+  const explainRoute: Route = {
+    method: "GET",
+    path: "/bundles/block-common/explain",
+    body: (c: Call) => {
+      const matched = c.query.get("name") === "tracker.cname.example" && c.query.get("qtype") === "CNAME";
+      const at = c.query.get("head");
+      return {
+        bundle: "block-common",
+        name: c.query.get("name") ?? "",
+        outcome: matched ? "block" : "none",
+        step: matched ? "network" : null,
+        built: "same",
+        feed_runs: { "block-manual": 4 },
+        represents: at ? { kind: "head", head: at, built_at: null } : { kind: "current_feeds", head: null, built_at: null },
+        matches: matched ? [{ feed: "block-manual", line: 3, role: "decisive", rule: cnameOnlyRule }] : [],
+      };
+    },
+  };
+
+  /** Opens the record, explains it at the recorded head and with current feeds, and returns both requests. */
+  async function explainBoth(detail: ReturnType<typeof makeDetail>) {
+    const api = mockApi(inspectorRoutes(detail, [explainRoute]));
+    const explainCalls = () => api.calls.filter((c) => c.path === "/bundles/block-common/explain");
+    renderLive(`/queries/${detail.id}`);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Explain at recorded head/i }));
+    expect(await screen.findByText(`Recorded head ${head.slice(0, 16)}`)).toBeInTheDocument();
+    const recorded = explainCalls().find((c) => c.query.get("head") === head);
+
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    expect(await screen.findByText("Current feeds")).toBeInTheDocument();
+    const current = explainCalls().find((c) => !c.query.has("head"));
+
+    expect(recorded).toBeDefined();
+    expect(current).toBeDefined();
+    return { recorded: recorded!.query, current: current!.query };
+  }
+
+  it.each(["A", "AAAA"])(
+    "explains a %s query blocked at a CNAME hop as a CNAME lookup of the target, at the recorded head and with current feeds",
+    async (qtype) => {
+      const detail = decidedDetail("2026112401_e-home_boot1_401", "www.site.example", qtype, {
+        step: 5,
+        stage: "cname",
+        value: "tracker.cname.example",
+      });
+      const { recorded, current } = await explainBoth(detail);
+
+      for (const q of [recorded, current]) {
+        expect(q.get("name")).toBe("tracker.cname.example");
+        expect(q.get("qtype")).toBe("CNAME");
+      }
+      // The `$dnstype=CNAME` rule that decided is shown, not a false "no match".
+      expect(screen.getByText(cnameOnlyRule)).toBeInTheDocument();
+      expect(screen.queryByText("No rules in this bundle matched.")).not.toBeInTheDocument();
+    },
+  );
+
+  it.each([
+    {
+      label: "an ordinary AAAA query",
+      qname: "plain.example",
+      qtype: "AAAA",
+      reason: { step: 3, stage: "query" },
+      name: "plain.example",
+    },
+    {
+      label: "a CNAME decision without a recorded target",
+      qname: "hop.example",
+      qtype: "A",
+      reason: { step: 5, stage: "cname" },
+      name: "hop.example",
+    },
+    {
+      label: "an A answer address",
+      qname: "v4.example",
+      qtype: "A",
+      reason: { step: 5, stage: "answer_ip", value: "192.0.2.7" },
+      name: "192.0.2.7",
+    },
+    {
+      label: "an IPv4-mapped AAAA answer logged in dotted form",
+      qname: "mapped.example",
+      qtype: "AAAA",
+      reason: { step: 5, stage: "answer_ip", value: "192.0.2.7" },
+      name: "192.0.2.7",
+    },
+    {
+      label: "an HTTPS target",
+      qname: "svc.example",
+      qtype: "HTTPS",
+      reason: { step: 5, stage: "svcb", value: "alt.svc.example" },
+      name: "alt.svc.example",
+    },
+  ])("keeps the question type for $label", async ({ qname, qtype, reason, name }) => {
+    const detail = decidedDetail("2026112401_e-home_boot1_402", qname, qtype, reason);
+    const { recorded, current } = await explainBoth(detail);
+
+    for (const q of [recorded, current]) {
+      expect(q.get("name")).toBe(name);
+      expect(q.get("qtype")).toBe(qtype);
+    }
+  });
+});
