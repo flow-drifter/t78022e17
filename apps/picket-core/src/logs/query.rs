@@ -2012,7 +2012,8 @@ fn aggregate_into(
     key_expr: &str,
     extra: &[&dyn rusqlite::ToSql],
 ) -> Result<()> {
-    let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {sql_where}");
+    // The range is half-open: a record at `to` belongs to the next range.
+    let mut clause = format!("WHERE ts >= ?1 AND ts < ?2 {sql_where}");
     if p.has_column("events", "trial_only") {
         clause.push_str(" AND trial_only = 0");
     }
@@ -2692,8 +2693,13 @@ pub fn summary(
         Subject::Device(d) => ("AND device = ?3", d.clone()),
         Subject::Profile(p) => ("AND profile = ?3", p.clone()),
     };
-    let steps = (scope.secs() / scope.step_s).max(1);
     let start = scope.from.as_second() / scope.step_s * scope.step_s;
+    // Every bucket the half-open range intersects, through the one holding its last instant
+    // before `to` at the microseconds records store: a short first bucket still leaves room for
+    // the last, and an aligned `to` adds none.
+    let step_us = scope.step_s.saturating_mul(1_000_000);
+    let end = -(-scope.to.as_microsecond()).div_euclid(step_us) * scope.step_s;
+    let steps = ((end - start) / scope.step_s).max(1);
     let mut per: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut queries = 0i64;
     let mut blocked = 0i64;
@@ -2712,7 +2718,7 @@ pub fn summary(
         };
         aggregate_into(&top_tmp, &p, scope, cond, "qname", &[&val])?;
         aggregate_into(&blocked_tmp, &p, scope, &blocked_cond, "qname", &[&val])?;
-        let mut clause = format!("WHERE ts >= ?1 AND ts <= ?2 {cond}");
+        let mut clause = format!("WHERE ts >= ?1 AND ts < ?2 {cond}");
         if p.has_column("events", "trial_only") {
             clause.push_str(" AND trial_only = 0");
         }
@@ -2747,7 +2753,7 @@ pub fn summary(
                 let i = usize::try_from(idx / scope.step_s).unwrap_or(usize::MAX);
                 let line = per
                     .entry(d)
-                    .or_insert_with(|| vec![0.0; usize::try_from(steps + 1).unwrap_or(1)]);
+                    .or_insert_with(|| vec![0.0; usize::try_from(steps).unwrap_or(1)]);
                 if let Some(slot) = line.get_mut(i) {
                     *slot += n as f64;
                 }
@@ -3777,6 +3783,113 @@ mod trial_tests {
             off.limits
         );
         assert_eq!(off.coverage.query_log, Some(QueryLog::None));
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    /// The points of `decision`'s line: `(step start, count)`.
+    fn line(s: &Summary, decision: &str) -> Vec<(i64, f64)> {
+        let l = s
+            .decisions
+            .iter()
+            .find(|l| l.labels.get("decision").map(String::as_str) == Some(decision))
+            .unwrap();
+        l.points.iter().map(|(t, v)| (*t, v.unwrap())).collect()
+    }
+
+    /// #1517: a summary's chart holds every 30-second bucket its half-open range intersects, so
+    /// its decision counts add up to the totals, the devices and the top lists; a record at `to`
+    /// is in none of them, and an aligned `to` adds no bucket.
+    #[test]
+    fn summary_buckets_cover_the_half_open_range() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let base = hour_start(&Timestamp::now());
+        let p = store.open(&base, true).unwrap().unwrap();
+        let at = |ms: i64| base + SignedDuration::from_millis(ms);
+        let rows: [(i64, i64, &str); 6] = [
+            (1, 20_000, "allow"),
+            (2, 25_000, "allow"),
+            (3, 40_000, "block"),
+            (4, 60_000, "allow"),
+            (5, 64_500, "allow"),
+            (6, 65_000, "block"),
+        ];
+        for (seq, ms, decision) in rows {
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, device, decision) VALUES ('e', 'b', ?1, ?2, 'p', ?3, 'd1', ?4)",
+                    params![seq, crate::util::ts(&at(ms)), format!("n{seq}.example"), decision],
+                )
+                .unwrap();
+        }
+        drop(p);
+        let b = base.as_second();
+        let scope = |from: i64, to: i64| Scope {
+            from: at(from),
+            to: at(to),
+            step_s: 30,
+            edge: None,
+        };
+        let profile = Subject::Profile("p".into());
+        let run = |sc: &Scope| summary(&store, &profile, sc, Vec::new()).unwrap().0;
+        let sum = |s: &Summary| -> f64 {
+            s.decisions
+                .iter()
+                .flat_map(|l| l.points.iter().filter_map(|(_, v)| *v))
+                .sum()
+        };
+
+        // 00:00:20.5 (a start clipped mid-second, as retention clips it) to 00:01:05 spans three
+        // buckets; the record at 00:01:05 is left out.
+        let sc = scope(20_500, 65_000);
+        let s = run(&sc);
+        assert_eq!((s.queries, s.blocked), (4, 1));
+        assert_eq!(line(&s, "allow"), [(b, 1.0), (b + 30, 0.0), (b + 60, 2.0)]);
+        assert_eq!(line(&s, "block"), [(b, 0.0), (b + 30, 1.0), (b + 60, 0.0)]);
+        assert_eq!(sum(&s), 4.0, "the chart adds up to the totals");
+        assert_eq!(s.devices.len(), 1);
+        assert_eq!((s.devices[0].queries, s.devices[0].blocked), (4, 1));
+        let names: Vec<&str> = s.top.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(names, ["n2.example", "n3.example", "n4.example", "n5.example"]);
+        assert!(s.top.iter().all(|t| t.count == 1), "{:?}", s.top);
+        let blocked: Vec<&str> = s.top_blocked.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(blocked, ["n3.example"]);
+        // `GET top` shares the counting and the range.
+        assert_eq!(top_blocked(&store, &sc), ["n3.example"]);
+
+        // An aligned end adds no bucket, and its record belongs to the next range.
+        let s = run(&scope(0, 60_000));
+        assert_eq!((s.queries, s.blocked), (3, 1));
+        assert_eq!(line(&s, "allow"), [(b, 2.0), (b + 30, 0.0)]);
+        assert_eq!(line(&s, "block"), [(b, 0.0), (b + 30, 1.0)]);
+        assert_eq!(sum(&s), 3.0);
+
+        // An end just past a boundary reaches into the next bucket.
+        let s = run(&scope(0, 60_500));
+        assert_eq!((s.queries, s.blocked), (4, 1));
+        assert_eq!(line(&s, "allow"), [(b, 2.0), (b + 30, 0.0), (b + 60, 1.0)]);
+        assert_eq!(sum(&s), 4.0);
+
+        // The next range starts at the record the first one left out.
+        let sc = scope(65_000, 90_000);
+        let s = run(&sc);
+        assert_eq!((s.queries, s.blocked), (1, 1));
+        assert_eq!(line(&s, "block"), [(b + 60, 1.0)]);
+        assert_eq!(top_blocked(&store, &sc), ["n6.example"]);
+    }
+
+    /// The names `GET top?kind=blocked` lists for `sc`.
+    fn top_blocked(store: &LogStore, sc: &Scope) -> Vec<String> {
+        top(store, "blocked", sc, TOP_MAX)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|t| t.key)
+            .collect()
     }
 }
 
