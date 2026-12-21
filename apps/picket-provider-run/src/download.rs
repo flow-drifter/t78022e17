@@ -335,6 +335,13 @@ pub async fn collect(
             "name the files to collect in the config's `files` (`check` without them lists the provider's files)"
         );
     }
+    // Refused before the database or the provider is touched: otherwise a file the runner can't
+    // keep is bound to its format and downloaded first, and its binding blocks a corrected config.
+    for (file, format) in &p.files {
+        if let Err(e) = db::rules_format(*format) {
+            bail!("file {file:?}: {e}");
+        }
+    }
     let sqs_cfg = p.sqs.take();
     let mut conn = db::open(db_path)?;
     let location = p.module.epoch_key(&p.stored);

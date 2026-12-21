@@ -300,6 +300,164 @@ async fn collect_keeps_first_seen_dates_across_restarts_and_absences() {
 }
 
 #[tokio::test]
+async fn collect_refuses_a_misp_warninglist_file_before_binding_or_downloading_it() {
+    let srv = TestServer::start(&["lists.example"], |_| {
+        Reply::ok("a.example\nb.example\n").header("etag", "\"v1\"")
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    let config = json!({"url": "https://lists.example/domains.txt"});
+    // A supported file beside one the runner can't keep line by line.
+    let cfg = write_json(
+        dir.path(),
+        "mixed.json",
+        &json!({
+            "config": config,
+            "files": [
+                {"file": "other.txt", "format": "plain"},
+                {"file": "domains.txt", "format": "misp-warninglist"}
+            ]
+        }),
+    );
+    let err = run(
+        &runner(&srv, &[]),
+        &[
+            "collect",
+            "--module",
+            "example_list",
+            "--config",
+            s(&cfg),
+            "--db",
+            s(&db),
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.contains("file \"domains.txt\": misp-warninglist files aren't line-based"),
+        "{err}"
+    );
+    assert!(srv.seen().is_empty(), "nothing is downloaded");
+    assert!(!db.exists(), "nothing is bound");
+
+    // `check` keeps no state, so it still checks the file.
+    let out = run(
+        &runner(&srv, &[]),
+        &[
+            "check",
+            "--module",
+            "example_list",
+            "--config",
+            s(&cfg),
+            "--stage-dir",
+            s(dir.path()),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("file domains.txt: changed"), "{out}");
+    assert!(!db.exists(), "check binds nothing");
+
+    // The same files as supported formats collect into the same database.
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({
+            "config": config,
+            "files": [
+                {"file": "other.txt", "format": "plain"},
+                {"file": "domains.txt", "format": "plain"}
+            ]
+        }),
+    );
+    let out = run(
+        &runner(&srv, &[]),
+        &[
+            "collect",
+            "--module",
+            "example_list",
+            "--config",
+            s(&cfg),
+            "--db",
+            s(&db),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("domains.txt: changed, 2 lines (2 new)"), "{out}");
+    let lines: Vec<String> = exported(&runner(&srv, &[]), &db, "domains.txt", &[])
+        .await
+        .into_iter()
+        .map(|(_, l)| l)
+        .collect();
+    assert_eq!(lines, ["a.example", "b.example"]);
+}
+
+/// Selects one file by default, as a MISP warninglist, and is never checked.
+struct DefaultWarninglist;
+
+#[async_trait::async_trait]
+impl picket_download::DownloadModule for DefaultWarninglist {
+    fn id(&self) -> &'static str {
+        "default_warninglist"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::schema_for!(Value)
+    }
+    fn location(&self, _: &Value) -> String {
+        "https://lists.example/".to_owned()
+    }
+    fn default_files(&self) -> Vec<(String, Value)> {
+        vec![("list.json".into(), json!({"format": "misp-warninglist"}))]
+    }
+    fn normalize_config(&self, cfg: &Value) -> Result<picket_download::Normalized, String> {
+        Ok(picket_download::Normalized {
+            config: cfg.clone(),
+            notice: None,
+        })
+    }
+    async fn check(
+        &self,
+        _: &picket_download::Ctx,
+        _: &Value,
+        _: Option<&Value>,
+        _: &[picket_download::FileCheck],
+        _: &[String],
+    ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+        Err(anyhow::anyhow!("collect checks no file it can't keep").into())
+    }
+}
+
+/// A module's default file is refused like a configured one, before the database is opened.
+#[tokio::test]
+async fn collect_refuses_a_default_misp_warninglist_file_before_binding_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut modules = modules();
+    Arc::make_mut(&mut modules.downloads)
+        .register(Arc::new(DefaultWarninglist))
+        .unwrap();
+    let r = Runner::new(modules);
+    let cfg = write_json(dir.path(), "cfg.json", &json!({"config": {}}));
+    let db = dir.path().join("x.sqlite");
+    let args = [
+        "collect",
+        "--module",
+        "default_warninglist",
+        "--config",
+        s(&cfg),
+        "--db",
+        s(&db),
+    ];
+    let err = run(&r, &args).await.unwrap_err();
+    assert!(
+        err.contains("file \"list.json\": misp-warninglist files aren't line-based"),
+        "{err}"
+    );
+    assert!(!db.exists(), "nothing is bound");
+}
+
+#[tokio::test]
 async fn a_check_through_a_proxy_reports_its_route() {
     let srv = TestServer::start(&["lists.example"], |_| Reply::ok("one.example\n")).await;
     let dir = tempfile::tempdir().unwrap();
