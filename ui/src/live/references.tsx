@@ -8,6 +8,7 @@ import { icons } from "../../console/icons";
 import { AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
 import { useShellOverlay } from "../../console/overlay-context";
 import type { Go, Page } from "../../console/routes";
+import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
 export { liveListCount as liveCountText, shouldSelectLiveRow } from "./helpers";
@@ -78,14 +79,17 @@ function RefList({
   items,
   emptyText,
   go,
+  notice,
 }: Readonly<{
   title: string;
   items: readonly RefItem[];
   emptyText: string;
   go: Go;
+  notice?: ReactNode;
 }>) {
   return (
     <Section title={title}>
+      {notice}
       {items.length === 0 ? (
         <p>{emptyText}</p>
       ) : (
@@ -176,7 +180,25 @@ export function LiveReferences({
           </p>
         </Note>
       )}
-      <RefList title="Used by" items={refs.used_by} emptyText={emptyUsedBy} go={go} />
+      <RefList
+        title="Used by"
+        items={refs.used_by}
+        emptyText={emptyUsedBy}
+        go={go}
+        notice={
+          // A failed refetch keeps the last list; say it may be stale and offer Retry, since pages
+          // without a Delete section have no other way to retry.
+          query.isError && (
+            <ReadErrorNote
+              title="Showing last loaded references"
+              prefix="Could not refresh references: "
+              error={query.error}
+              retrying={query.isFetching}
+              onRetry={() => void query.refetch()}
+            />
+          )
+        }
+      />
       {showUses && refs.uses.length > 0 && (
         <RefList title="Uses" items={refs.uses} emptyText="No dependencies." go={go} />
       )}

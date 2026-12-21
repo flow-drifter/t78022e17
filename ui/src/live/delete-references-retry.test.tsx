@@ -164,6 +164,12 @@ function deleteRow(noun: string): HTMLElement {
   return row;
 }
 
+function usedBy(): HTMLElement {
+  const section = screen.getByRole("heading", { level: 3, name: "Used by" }).closest("section");
+  if (!(section instanceof HTMLElement)) throw new Error("Expected the Used by section");
+  return section;
+}
+
 describe("Delete sections keep references current (#1512)", () => {
   for (const c of CASES) {
     it(`refetches ${c.noun} references after a refused delete and retries a failed refetch from the Delete section`, async () => {
@@ -215,10 +221,18 @@ describe("Delete sections keep references current (#1512)", () => {
         expect(screen.getByRole("button", { name: `Delete ${c.noun}` })).toHaveAttribute("aria-disabled", "true");
       });
       const retry = await within(deleteRow(c.noun)).findByRole("button", { name: "Retry" });
+      // "Used by" keeps its last list but says the refetch failed (#1585).
+      if (c.listsUsers) {
+        expect(within(usedBy()).getByText("Showing last loaded references")).toBeInTheDocument();
+        expect(within(usedBy()).getByText("Not referenced by any saved resource.")).toBeInTheDocument();
+      }
 
       refs = "used";
       fireEvent.click(retry);
-      if (c.listsUsers) expect((await screen.findAllByText(c.user.name)).length).toBeGreaterThan(0);
+      if (c.listsUsers) {
+        expect(await within(usedBy()).findByText(c.user.name)).toBeInTheDocument();
+        expect(within(usedBy()).queryByText("Showing last loaded references")).toBeNull();
+      }
       await waitFor(() => {
         expect(within(deleteRow(c.noun)).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
       });
