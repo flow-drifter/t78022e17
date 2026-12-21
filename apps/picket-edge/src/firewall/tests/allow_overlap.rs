@@ -272,21 +272,25 @@ async fn a_later_ops_lapsed_entry_outlives_a_prune_until_the_answers_ack_is_corr
     assert_eq!(c.shadow().pending_total(), 0);
 }
 
-/// Control: an answer's `ensure` for a key whose lapsed entry wasn't pruned yet tags that entry
-/// itself. A prune before its ack keeps the entry, and the answer leaves with its own ack.
+/// Control: an address-scoped answer's `ensure` for a key whose lapsed entry wasn't pruned yet
+/// (no device is known for the address, so nothing reconciles it first) tags that entry itself.
+/// A prune before its ack keeps the entry, and the answer leaves with its own ack.
 #[tokio::test]
 async fn an_answers_own_tag_on_a_lapsed_entry_needs_no_correction_after_a_prune() {
-    let a = [0x02, 0, 0, 0, 0, 1];
-    let k = pkey("192.168.1.50", "100.100.100.100");
-    let ip = k.src.unwrap();
-    let (c, mut h, _d) = setup(ip, a);
+    let k = pkey("192.168.1.10", "100.100.100.100");
+    let (c, rx, _d) = super::confirm::manual();
+    let mut h = Helper {
+        rx,
+        kernel: HashMap::new(),
+    };
     {
         let now = c.now_s();
-        let owner = owner_of_mac(&a);
-        c.shadow().upsert_dns(k, now + 1, owner, Some(owner), now);
+        let owner = DeviceKey::Addr(k.src.unwrap()).with_text(owner_of);
+        c.shadow().upsert_dns(k, now + 1, owner, None, now);
     }
     c.skew_s.fetch_add(2, Relaxed);
-    let mut answer = Box::pin(ensure_mac(&c, ip, a, k.dst, 600));
+    let fw = ProfileFirewall::default();
+    let mut answer = Box::pin(ensure(&c, &fw, "100.100.100.100", 600));
     assert!((&mut answer).now_or_never().is_none());
     let ops = h.take();
     assert_eq!(ops.len(), 1, "the answer's ensure alone");
