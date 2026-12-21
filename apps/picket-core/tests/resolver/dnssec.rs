@@ -4757,3 +4757,132 @@ async fn two_provider_swap_pauses_crosscheck_preserves_queue_and_resumes() {
         "resolved"
     );
 }
+
+/// Issue #1524: a Bogus proof beside a request that failed after a member was reached is
+/// retried, and once its retries run out it is stored Indeterminate: counted as Indeterminate,
+/// no `dnssec_bogus`, its detail naming the failed request without a Bogus EDE. hickory proves a
+/// component whose DS or DNSKEY lookup failed Bogus, so the outcome alone can't tell a failure
+/// from a broken proof. The broken part comes first (a CNAME without its signature, then a
+/// denial in `other.test.`) or second (a CNAME in `other.test.`, then a denial in `test.` without
+/// its NSEC signatures), and every lookup of `other.test.` fails. When the failure clears, the
+/// next attempt stores Bogus with its alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bogus_part_beside_a_failed_request_ends_indeterminate() {
+    use hickory_proto::dnssec::rdata::DNSSECRData;
+    let covers = |r: &Record, t: RecordType| matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == t);
+    let at = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    for (what, qname) in [
+        ("the broken part first", "alias-other.test"),
+        ("the broken part second", "alias.other.test"),
+    ] {
+        for exhausted in [true, false] {
+            let case = format!("{what}, retries exhausted: {exhausted}");
+            let s = Setup::new(None).await;
+            let mut m = s.world.answer_message(&name(&format!("{qname}.")), RecordType::A);
+            if qname == "alias-other.test" {
+                m.answers.retain(|r| !covers(r, RecordType::CNAME));
+            } else {
+                m.authorities.retain(|r| !covers(r, RecordType::NSEC));
+            }
+            s.world.servfail.lock().unwrap().insert("other.test.".into());
+            let (a, id) = s.answer(&m.to_vec().unwrap());
+            s.post(vec![
+                a,
+                s.q(qname, "A", "NXDOMAIN", "allow", Some((&id, at)), &[], json!({})),
+            ])
+            .await;
+            s.run().await;
+            let bogus_alerts = || async {
+                s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+                    .await
+            };
+            assert!(s.results(qname).await.is_empty(), "{case}: retried");
+            assert_eq!(
+                s.sql::<i64>("SELECT attempts FROM dnssec_queue").await,
+                1,
+                "{case}"
+            );
+            assert_eq!(bogus_alerts().await, 0, "{case}");
+            if exhausted {
+                s.c.state
+                    .db
+                    .write(|db| {
+                        Ok::<_, anyhow::Error>(db.execute("UPDATE dnssec_queue SET attempts = 9", [])?)
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                s.world.servfail.lock().unwrap().clear();
+            }
+            due_now(&s, "dnssec_queue").await;
+            s.run().await;
+            let r = s.results(qname).await;
+            assert_eq!(r.len(), 1, "{case}: {r:?}");
+            let (outcome, detail) = &r[0];
+            if exhausted {
+                assert_eq!(outcome, "indeterminate", "{case}: {r:?}");
+                assert_eq!(detail["ede"], json!(null), "{case}: {r:?}");
+                assert!(
+                    detail["proof"]
+                        .as_str()
+                        .is_some_and(|p| p.starts_with("other.test. ")),
+                    "{case}: the failed request: {r:?}"
+                );
+                assert_eq!(detail["zone"], json!(null), "{case}: {r:?}");
+                assert_eq!(detail["attempts"], json!(10), "{case}: {r:?}");
+                assert_eq!(bogus_alerts().await, 0, "{case}");
+            } else {
+                assert_eq!(outcome, "bogus", "{case}: {r:?}");
+                assert!(detail["ede"].is_u64(), "{case}: {r:?}");
+                assert_eq!(detail["attempts"], json!(1), "{case}: {r:?}");
+                assert_eq!(bogus_alerts().await, 1, "{case}");
+            }
+            for (o, n) in [
+                ("indeterminate", f64::from(u8::from(exhausted))),
+                ("bogus", f64::from(u8::from(!exhausted))),
+            ] {
+                assert_eq!(
+                    s.metric("dnssec_results", &[("outcome", o)]).await,
+                    n,
+                    "{case}: {o}"
+                );
+                assert_eq!(
+                    s.metric("dnssec_coverage", &[("class", o)]).await,
+                    n,
+                    "{case}: {o}"
+                );
+            }
+        }
+    }
+}
+
+/// Issue #1524: a stale answer stays apart from a failed request: a SERVFAIL item (never
+/// retried) whose fallback answer is stale is stored Indeterminate at once, its detail naming
+/// the stale answer, with no EDE, zone or `dnssec_bogus`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_answer_is_stored_indeterminate_as_stale() {
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_resolver(Arc::new(EdeOnAnswer {
+        world: ZoneResolver(s.world.clone()),
+        question: (name("www.test."), RecordType::A),
+        code: 3,
+    }));
+    s.post(vec![servfail(&s, "www.test")]).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    let (outcome, detail) = &r[0];
+    assert_eq!(outcome, "indeterminate", "{r:?}");
+    assert_eq!(detail["proof"], json!("a stale answer (EDE 3 or 19)"), "{r:?}");
+    assert_eq!(detail["ede"], json!(null), "{r:?}");
+    assert_eq!(detail["zone"], json!(null), "{r:?}");
+    assert_eq!(
+        s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await,
+        0
+    );
+    assert_eq!(
+        s.metric("dnssec_results", &[("outcome", "indeterminate")]).await,
+        1.0
+    );
+}

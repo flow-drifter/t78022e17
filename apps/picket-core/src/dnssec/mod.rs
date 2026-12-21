@@ -1109,6 +1109,11 @@ fn store_result(
     attempts: i64,
     acc: &mut Applying,
 ) -> anyhow::Result<()> {
+    // A failed request or a stale fallback answer leaves the verdict inconclusive whatever hickory
+    // judged, once its retries run out: hickory proves a component whose DS, NS or DNSKEY lookup
+    // failed Bogus (`ProofErrorKind::Net`), so a Bogus verdict beside a failed request can't be
+    // told from one the failure caused, even when another component's proof failed on its own.
+    // A transient failure clears on a later attempt, which stores the definitive verdict.
     let outcome = if v.stale || v.failed.is_some() {
         Outcome::Indeterminate
     } else {
@@ -1127,9 +1132,15 @@ fn store_result(
     let detail = |ctx: &Context| {
         json!({
             "kind": it.kind.as_str(),
-            "ede": v.ede,
-            "proof": v.proof.as_deref().or(v.failed.as_deref()),
-            "zone": v.zone,
+            // An EDE and a broken zone are a Bogus result's; an inconclusive one names the request
+            // that failed or the stale answer.
+            "ede": v.ede.filter(|_| outcome == Outcome::Bogus),
+            "proof": v
+                .failed
+                .as_deref()
+                .or(v.stale.then_some("a stale answer (EDE 3 or 19)"))
+                .or(v.proof.as_deref()),
+            "zone": v.zone.as_deref().filter(|_| outcome == Outcome::Bogus),
             "group": group,
             "answered_by": v.answered,
             "rcode": v.rcode,

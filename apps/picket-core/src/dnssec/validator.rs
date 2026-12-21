@@ -2625,6 +2625,38 @@ mod tests {
         assert_eq!((o, i), (Some(Outcome::Indeterminate), None));
     }
 
+    /// Issue #1524: a part without a verdict (its lookup failed) leaves the chain without one in
+    /// either order, beside any definitive part, Bogus included: the failed lookup's error and
+    /// part decide, so the item is retried rather than judged on what was proved before or after.
+    #[test]
+    fn a_part_without_a_verdict_leaves_none_in_either_order() {
+        let failed = || -> Result<DnsResponse, NetError> { Err(NetError::from("timed out")) };
+        for proof in [Proof::Secure, Proof::Insecure, Proof::Bogus, Proof::Indeterminate] {
+            let (o, e, r, i) = Looked::Aliased(vec![judged(&[proof]), failed()]).verdict();
+            assert_eq!(
+                (o, e.as_deref(), i),
+                (None, Some("timed out"), Some(1)),
+                "{proof:?} first"
+            );
+            assert!(r.is_err(), "{proof:?} first");
+            let (o, e, r, i) = Looked::Aliased(vec![failed(), judged(&[proof])]).verdict();
+            assert_eq!(
+                (o, e.as_deref(), i),
+                (None, Some("timed out"), Some(0)),
+                "{proof:?} second"
+            );
+            assert!(r.is_err(), "{proof:?} second");
+        }
+        // The first part without a verdict decides between two.
+        let (o, e, _, i) = Looked::Aliased(vec![
+            judged(&[Proof::Bogus]),
+            Err(NetError::from("refused")),
+            failed(),
+        ])
+        .verdict();
+        assert_eq!((o, e.as_deref(), i), (None, Some("refused"), Some(1)));
+    }
+
     /// Issue #138: at a delegation point the parent's NSEC (no SOA) and the child's apex NSEC
     /// (with SOA) share owner and type; each goes with its own zone in either order.
     #[test]
