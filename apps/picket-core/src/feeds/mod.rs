@@ -570,6 +570,9 @@ pub struct Feeds {
     /// Held by [`Feeds::reload`] from its read of the definitions to its last step: reloads run
     /// one at a time, in the order they read the configuration.
     reloading: Arc<tokio::sync::Mutex<()>>,
+    /// How many reloads applied the definitions they read: [`Feeds::reload`] compares it before
+    /// and after its own, under [`Feeds::reloading`], to tell whether it did.
+    applied: std::sync::atomic::AtomicU64,
 }
 
 /// The bundled catalogue, for unit tests; a running core uses the catalogue it was started
@@ -633,6 +636,7 @@ impl Feeds {
             maintain: Arc::default(),
             upkeep: Arc::default(),
             reloading: Arc::default(),
+            applied: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -2146,8 +2150,12 @@ impl Feeds {
     /// and leaves the provider's queue unread (feed-scheduling.md §7: one task per enabled `sqs`
     /// provider). A reload reads the model only once it holds the lock, so the last one applies
     /// the newest definitions.
-    pub(crate) async fn reload(&self, state: &SharedState) {
+    ///
+    /// True when it applied the definitions it read; false when it could not read them, and so
+    /// left the previous ones in place.
+    pub(crate) async fn reload(&self, state: &SharedState) -> bool {
         let serial = self.reloading.clone().lock_owned().await;
+        let before = self.applied.load(std::sync::atomic::Ordering::Acquire);
         // A lookup request can disappear while sync waits. Once admitted, the reload owns
         // the lock until it has applied every change derived from the previous definitions.
         let state = state.clone();
@@ -2155,14 +2163,20 @@ impl Feeds {
             async move {
                 let _serial = serial;
                 state.feeds.apply_reload(&state).await;
+                // Read while the lock is still held: no other reload has applied since.
+                state.feeds.applied.load(std::sync::atomic::Ordering::Acquire) != before
             }
             .in_current_span(),
         );
-        if let Err(e) = task.await {
-            if e.is_panic() {
-                std::panic::resume_unwind(e.into_panic());
+        match task.await {
+            Ok(applied) => applied,
+            Err(e) => {
+                if e.is_panic() {
+                    std::panic::resume_unwind(e.into_panic());
+                }
+                tracing::warn!("feed reload task was cancelled");
+                false
             }
-            tracing::warn!("feed reload task was cancelled");
         }
     }
 
@@ -2488,6 +2502,7 @@ impl Feeds {
         self.claims.wake.notify_one();
         // A task skipped while its provider's definition was loading runs now.
         self.upkeep.wake.notify_one();
+        self.applied.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -3094,6 +3109,22 @@ impl Drop for FollowUpGuard {
     }
 }
 
+impl Feeds {
+    /// Moves each restored provider's place in the start's spread on by `ms` milliseconds, the
+    /// time the start waited for a read of the definitions, so checks still overdue spread from
+    /// when they load.
+    fn delay_start_spread(&self, ms: i64) {
+        let by = jiff::SignedDuration::from_millis(ms);
+        self.with(|i| {
+            for p in i.providers.values_mut() {
+                if let Some(at) = p.start_spread.as_mut() {
+                    *at = picket_api::time::saturating_add(*at, by);
+                }
+            }
+        });
+    }
+}
+
 /// Loads the `n`th provider's stored state at start, before the first reload gives it its
 /// definition.
 fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderState, now: Timestamp) {
@@ -3123,7 +3154,8 @@ fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderSta
 
 /// Starts the feeds runtime (after the database is open, before serving): forgets runs a stop
 /// interrupted, loads the providers and feeds and their schedules, rebuilds the learners, and
-/// starts the loop, the config watcher, the SQS polls and the timers.
+/// starts the loop, the config watcher, the SQS polls and the timers. Fails when it can't read
+/// the feed definitions, or core stops before it has.
 pub async fn start(state: &SharedState) -> anyhow::Result<()> {
     // Each module's share of the light lane, inside the feed checks' share (core.md §3:
     // per-provider limits; README §2 capped shares).
@@ -3186,7 +3218,34 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
             restore_provider(i, n, id, &st, now);
         }
     });
-    state.feeds.reload(state).await;
+    // The steps below need the definitions, and nothing serves until this start returns: a
+    // read that fails is tried again after each pause of the doubling sequence up to
+    // [`RELOAD_RETRY_MAX`], about a minute in all, which rides out a passing failure. A read
+    // still failing then fails the start, as core stopping meanwhile does, so core neither
+    // serves without its feed definitions nor confirms an upgrade or recovery that can't read
+    // them, and is not left hanging before it serves.
+    let mut retry: Option<Duration> = None;
+    let mut spread_from = now;
+    while !state.feeds.reload(state).await {
+        if retry == Some(RELOAD_RETRY_MAX) {
+            anyhow::bail!("cannot read the feed definitions, tried for about a minute");
+        }
+        let pause = next_reload_retry(retry);
+        retry = Some(pause);
+        tokio::select! {
+            _ = state.shutdown.cancelled() => {
+                anyhow::bail!("stopped before the feed definitions could be read")
+            }
+            _ = tokio::time::sleep(pause) => {}
+        }
+        // The spread runs from when the definitions load: the time a failed read took moves its
+        // places on.
+        let at = state.clock.now();
+        state
+            .feeds
+            .delay_start_spread(at.as_millisecond().saturating_sub(spread_from.as_millisecond()));
+        spread_from = at;
+    }
     state.feeds.config_seen.mark(start_generation);
     state.feeds.rebuild_learners(state).await;
     for p in &dirty_schedules {
@@ -3303,17 +3362,38 @@ pub fn check_turn(state: &SharedState) -> Duration {
         .min(MAX_SLEEP)
 }
 
+/// A reload that couldn't read the definitions is tried again after this long, doubling up to
+/// [`RELOAD_RETRY_MAX`].
+const RELOAD_RETRY_MIN: Duration = Duration::from_millis(500);
+const RELOAD_RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// The pause before the next try of a reload that failed: `last` is the pause before this try,
+/// none for the first.
+fn next_reload_retry(last: Option<Duration>) -> Duration {
+    last.map_or(RELOAD_RETRY_MIN, |p| (p * 2).min(RELOAD_RETRY_MAX))
+}
+
 /// Reloads the feed set after every configuration commit, then marks the generation it read as
-/// seen ([`Feeds::config_seen`]).
+/// seen ([`Feeds::config_seen`]). A reload that can't read the definitions marks nothing: it is
+/// tried again after a pause that doubles up to [`RELOAD_RETRY_MAX`], or at once on a newer
+/// commit, so a passing read failure doesn't leave the previous definitions in use until the
+/// next edit.
 fn spawn_config_watch(state: SharedState, mut rx: tokio::sync::watch::Receiver<u64>) {
     tokio::spawn(async move {
+        let mut retry: Option<Duration> = None;
         loop {
+            let pause = retry.unwrap_or(RELOAD_RETRY_MIN);
             tokio::select! {
                 _ = state.shutdown.cancelled() => return,
                 r = rx.changed() => if r.is_err() { return },
+                _ = tokio::time::sleep(pause), if retry.is_some() => {}
             }
             let generation = *rx.borrow_and_update();
-            state.feeds.reload(&state).await;
+            if !state.feeds.reload(&state).await {
+                retry = Some(next_reload_retry(retry));
+                continue;
+            }
+            retry = None;
             state.feeds.config_seen.mark(generation);
         }
     });
@@ -3731,6 +3811,63 @@ mod lifecycle_tests {
         assert_eq!(started(t0 + secs(8)), ["a", "b", "f", "h", "i"]);
         assert_eq!(started(t0 + secs(21)), ["c", "d", "g"]);
         assert!(started(t0 + secs(49)).is_empty());
+    }
+
+    /// A start that waits for its first read of the definitions spreads the checks still
+    /// overdue from when they load, not from when it began; a stored Check now isn't held.
+    #[test]
+    fn a_start_that_waits_for_its_definitions_spreads_from_when_they_load() {
+        let t0: Timestamp = "2026-06-15T12:00:00Z".parse().unwrap();
+        let time = crate::clock::ManualTime::starting_at(t0);
+        let f = Feeds {
+            clock: Arc::new(crate::clock::Clock::with_time(Some(time.clone()))),
+            ..Feeds::default()
+        };
+        let dynamic = Trigger::Dynamic {
+            min_interval: DurationStr::secs(0),
+        };
+        let overdue = store::ProviderState {
+            last_check_at: Some(t0 - secs(2 * 3600)),
+            ..Default::default()
+        };
+        let mut check_now = overdue.clone();
+        check_now.due_cause = Some("check_now".into());
+        let stored = [
+            ("a", overdue.clone()),
+            ("b", overdue.clone()),
+            ("c", overdue),
+            ("d", check_now),
+        ];
+        f.with(|i| {
+            for (n, (id, st)) in stored.iter().enumerate() {
+                restore_provider(i, n, id.to_string(), st, t0);
+            }
+        });
+        // The reads failed for 40 s.
+        time.advance(Duration::from_secs(40));
+        f.delay_start_spread(40_000);
+        for &(id, _) in &stored {
+            f.with(|i| {
+                let p = i.providers.get_mut(id).unwrap();
+                p.restored = false;
+                p.def = Some(FeedProviderDef {
+                    id: id.into(),
+                    module: "http".into(),
+                    trigger: dynamic.clone(),
+                    enabled: true,
+                    ..Default::default()
+                });
+            });
+            f.recompute_due(id);
+        }
+        let now = t0 + secs(40);
+        assert!(
+            f.next_due("a").unwrap() <= now,
+            "the first one is due once they load"
+        );
+        assert_eq!(f.next_due("b"), Some(now + secs(7)));
+        assert_eq!(f.next_due("c"), Some(now + secs(14)));
+        assert_eq!(f.next_due("d"), Some(now), "a stored Check now is due at once");
     }
 
     #[test]
