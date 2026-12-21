@@ -3445,6 +3445,40 @@ async fn fresh_controller_has_initial_grace_before_snapshot_expired() {
     );
 }
 
+/// Core refuses to date a read while its own clock is unsynchronised: `503 clock_unsynced` with a
+/// retry hint, nothing stored. The same read sent again once the clock is synchronised is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inventory_waits_for_core_clock_sync_and_is_stored_when_sent_again() {
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
+    let mut body = read("r-clock", Timestamp::now(), true, "Emma");
+    body["generation"] = json!(generation(&c, &e1).await);
+
+    c.state.clock.pin(false);
+    let r = e1
+        .http
+        .post(e1.url(picket_api::edge_api::paths::UNIFI_INVENTORY))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
+        Some("10")
+    );
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "clock_unsynced", "{v}");
+    let status = edge_status(&c, &e1).await;
+    assert_eq!(status["last_read"], Value::Null, "{status}");
+
+    c.state.clock.pin(true);
+    let (st, v) = post_read_as(&e1, &body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let status = edge_status(&c, &e1).await;
+    assert_eq!(status["last_complete_read"]["read_id"], "r-clock", "{status}");
+    assert_eq!(status["site"]["read_id"], "r-clock", "{status}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unsynced_inventory_is_stamped_with_core_clock_and_lease_carries_read_id() {
     let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
