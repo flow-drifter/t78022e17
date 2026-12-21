@@ -244,9 +244,8 @@ pub async fn watched(
 /// The end of `edge`'s start allowance ([`status::start_allowance_end`]).
 async fn start_allowance_end(s: &SharedState, edge: &str, now: Timestamp) -> ApiResult<Option<Timestamp>> {
     let edge = edge.to_owned();
-    let end = s
-        .db
-        .read(move |c| {
+    let end =
+        s.db.read(move |c| {
             let end = status::start_allowance_end(c, &edge, now)?;
             Ok::<_, CoreError>(end)
         })
