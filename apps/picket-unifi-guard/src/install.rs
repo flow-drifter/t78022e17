@@ -587,7 +587,6 @@ fn refuse_unfinishable_install(
     online: bool,
     loaded_guard_chains: &dyn Fn() -> Result<Vec<String>>,
 ) -> Result<()> {
-    let mut retiring = BTreeSet::new();
     let mut gateway_units_tracked = false;
     if state_path.try_exists()? {
         let ledger = load_ledger(state_path)?;
@@ -602,7 +601,7 @@ fn refuse_unfinishable_install(
         {
             bail!("refusing to install role=ap: {reason}");
         }
-        retiring = units_to_retire(&ledger, current_units);
+        let retiring = units_to_retire(&ledger, current_units);
         if !online && !retiring.is_empty() {
             bail!(
                 "refusing to install with --no-enable: retired units {} may still be enabled or running \
