@@ -20,9 +20,9 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::check::{
-    BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_ip_list, format_probe_outcome_line,
-    remove_public_status_file, run_check, run_check_ap, run_probe_connect, wait_backstop_snat,
-    wait_backstop_snat_gone, write_startup_failure_status,
+    BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_probe_outcome_line,
+    remove_public_status_file, run_check, run_check_ap, run_probe_connect, unknown_backstop_coverage_message,
+    wait_backstop_snat, wait_backstop_snat_gone, write_startup_failure_status,
 };
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
@@ -44,8 +44,8 @@ use crate::state::{
     state_path_for,
 };
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, cleanup_untracked_unifi_resources, provision_unifi, read_api_key,
-    unprovision_unifi,
+    HttpUnifiClient, ProvisionOptions, backstop_wan_count, cleanup_untracked_unifi_resources, provision_unifi,
+    read_api_key, unprovision_unifi,
 };
 use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 
@@ -629,12 +629,15 @@ fn cmd_provision_unifi(
         Some(acquire_controller_lock(&state_path)?)
     };
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&state_path))?;
-    // Read, still under the controller lock, the earlier targets this run replaced, or with the
-    // backstop disabled every target whose rules it waits to leave the kernel.
-    let replaced = if !dry_run && !prep_only && cfg.backstop.enabled {
-        replaced_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)
+    // Read, still under the controller lock, the earlier targets this run replaced and the WANs it
+    // provisioned, or with the backstop disabled every target whose rules it waits to leave the
+    // kernel.
+    let check_backstop = !dry_run && !prep_only && cfg.backstop.enabled;
+    let (replaced, provisioned_wans) = if check_backstop {
+        let replaced = replaced_snat_targets(&state_path, cfg.backstop.blackhole_ipv4);
+        (replaced, backstop_wan_count(&load_ledger(&state_path)?))
     } else {
-        Ok(BTreeSet::new())
+        (Ok(BTreeSet::new()), 0)
     };
     let retired = if !dry_run && !prep_only && !cfg.backstop.enabled {
         Some(retained_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)?)
@@ -643,20 +646,25 @@ fn cmd_provision_unifi(
     };
     drop(lock);
 
-    if !dry_run && !prep_only && cfg.backstop.enabled {
+    if check_backstop {
         let desired_ips = if !cfg.backstop.gateway_ips.is_empty() {
             &cfg.backstop.gateway_ips
         } else {
             &local_gateway_ips
         };
         let desired_set: BTreeSet<Ipv4Addr> = desired_ips.iter().copied().collect();
-        let still_missing = wait_backstop_snat(cfg.backstop.blackhole_ipv4, &desired_set);
-        if !still_missing.is_empty() {
+        let gaps = wait_backstop_snat(&cfg, &desired_set, provisioned_wans);
+        if !gaps.missing.is_empty() {
             eprintln!(
                 "FAIL: Layer 2 SNAT backstop rules did not appear in kernel iptables within {}s for gateway IP(s): {}",
                 BACKSTOP_SNAT_WAIT_ATTEMPTS,
-                format_ip_list(&still_missing),
+                gaps.describe_missing(),
             );
+        }
+        if let Some(reason) = &gaps.unknown {
+            eprintln!("FAIL: {}", unknown_backstop_coverage_message(reason));
+        }
+        if !gaps.is_complete() {
             return Ok(false);
         }
         // Replaced targets still draining stay recorded until a later 'provision-unifi', or a

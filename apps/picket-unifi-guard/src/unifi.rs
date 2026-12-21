@@ -33,6 +33,8 @@ const KEY_GROUP_WAN_SLA_IPS: &str = "firewall_group:wan_sla_ips";
 const KEY_GROUP_NTP_SERVERS: &str = "firewall_group:ntp_servers";
 const KEY_GROUP_NTP_PORT: &str = "firewall_group:ntp_port";
 const KEY_WAN_SLA: &str = "wan_sla:default";
+/// Logical-key prefix of the per-WAN "Block GW" SNAT rule; the controller WAN id follows it.
+const KEY_NAT_BLOCK_GW_PREFIX: &str = "nat:block_gw:";
 
 #[derive(Debug)]
 struct UnifiHttpError {
@@ -541,7 +543,7 @@ pub fn plan_unifi_nat_rules(
         let wan_id = wan.id.as_str();
         let wtag = wan_tag(wan_idx, total_wans);
         catch_alls.push(PlannedNatRule {
-            logical_key: format!("nat:block_gw:{wan_id}"),
+            logical_key: format!("{KEY_NAT_BLOCK_GW_PREFIX}{wan_id}"),
             body: json!({
                 "type": "SNAT",
                 "enabled": true,
@@ -562,6 +564,18 @@ pub fn plan_unifi_nat_rules(
     let mut planned = excludes;
     planned.extend(catch_alls);
     Ok(planned)
+}
+
+/// Number of controller WANs the Layer 2 SNAT backstop is provisioned for: one tracked "Block GW"
+/// rule per WAN in the local state ledger. 0 when none is recorded.
+pub fn backstop_wan_count(ledger: &StateLedger) -> usize {
+    ledger
+        .resources
+        .iter()
+        .filter(|r| r.kind == ResourceKind::NatRule && !r.released)
+        .filter_map(|r| r.logical_key.strip_prefix(KEY_NAT_BLOCK_GW_PREFIX))
+        .collect::<BTreeSet<&str>>()
+        .len()
 }
 
 pub fn plan_wan_sla(cfg: &GuardConfig) -> Option<WanSla> {
@@ -2123,6 +2137,35 @@ mod tests {
     }
 
     #[test]
+    fn backstop_wan_count_counts_each_unreleased_block_gw_wan_once() {
+        let nat_rule = |key: &str, id: &str, released: bool| TrackedResource {
+            logical_key: key.to_string(),
+            kind: ResourceKind::NatRule,
+            unifi_id: id.to_string(),
+            name: None,
+            site: Some("default".to_string()),
+            marker: None,
+            released,
+            extra: BTreeMap::new(),
+        };
+        let mut ledger = StateLedger::new(ManagedOwner::Guard);
+        assert_eq!(backstop_wan_count(&ledger), 0);
+
+        ledger.resources = vec![
+            nat_rule("nat:block_gw:wan1", "rule-1", false),
+            // A duplicate id for the same WAN counts once.
+            nat_rule("nat:block_gw:wan1", "rule-2", false),
+            // Released rules and other NAT rules do not count.
+            nat_rule("nat:block_gw:wan2", "rule-3", true),
+            nat_rule("nat:allow_sla:wan2", "rule-4", false),
+        ];
+        assert_eq!(backstop_wan_count(&ledger), 1);
+
+        ledger.resources.push(nat_rule("nat:block_gw:wan2", "rule-5", false));
+        assert_eq!(backstop_wan_count(&ledger), 2);
+    }
+
+    #[test]
     fn provision_is_idempotent_preserves_user_rules_and_restores_prior_state() {
         let tmp = tempfile::tempdir().unwrap();
         let state_path = tmp.path().join("unifi-state.json");
@@ -2744,6 +2787,8 @@ mod tests {
             .min()
             .unwrap();
         assert!(max_exclude < min_catchall);
+        // The ledger records each WAN's blackhole rule, so the coverage check can count WANs locally.
+        assert_eq!(backstop_wan_count(&load_ledger(&state_path).unwrap()), 2);
 
         // Mid-way POST failure must keep existing managed rules intact
         let updated = parse_config_str(

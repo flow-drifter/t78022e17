@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net};
 
-use crate::config::{GuardConfig, Mode, Proto, ResolvedUids};
+use crate::config::{GuardConfig, Mode, Proto, ResolvedUids, iface_pattern_matches};
 use crate::state::{forget_snat_targets, retained_snat_targets};
 
 pub const USERSPACE_UID_RANGE: &str = "0-4294967294";
@@ -973,30 +973,218 @@ fn read_ipset_ipv4_members_with(
     Ok(members)
 }
 
-fn active_backstop_snat_sources_from_dump_with(
+/// Egress interfaces one kernel rule applies to, from its `-o` match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OutIfaceMatch {
+    /// No `-o` match: every interface.
+    Any,
+    /// `-o NAME`, where NAME may end in the iptables `+` wildcard.
+    Only(String),
+    /// `! -o NAME`: every interface NAME does not match.
+    Except(String),
+}
+
+impl OutIfaceMatch {
+    /// iptables-save prints the interface matches before any `-m` module or the `-j` target, so
+    /// the scan stops there and a comment cannot be read as `-o`.
+    fn from_rule(line: &str) -> Self {
+        let tokens: Vec<&str> = line
+            .split_whitespace()
+            .take_while(|token| !matches!(*token, "-m" | "-j"))
+            .collect();
+        let Some(pos) = tokens.iter().position(|token| *token == "-o") else {
+            return Self::Any;
+        };
+        let Some(name) = tokens.get(pos + 1) else {
+            return Self::Any;
+        };
+        let negated = pos > 0 && tokens[pos - 1] == "!";
+        match (negated, *name) {
+            // A bare `+` matches every interface.
+            (false, "+") => Self::Any,
+            (false, name) => Self::Only(name.to_string()),
+            (true, name) => Self::Except(name.to_string()),
+        }
+    }
+
+    fn applies_to(&self, iface: &str) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Only(pattern) => iface_pattern_matches(pattern, iface),
+            Self::Except(pattern) => !iface_pattern_matches(pattern, iface),
+        }
+    }
+}
+
+/// Source IPv4 addresses of the active Layer 2 SNAT backstop rules, kept per rule with its `-o`
+/// match: UniFi provisions one rule per WAN, so coverage must be checked per uplink rather than
+/// as one union across uplinks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackstopSnatCoverage {
+    rules: Vec<(OutIfaceMatch, BTreeSet<Ipv4Addr>)>,
+}
+
+impl BackstopSnatCoverage {
+    /// Sources of every rule, whatever interface it applies to.
+    pub fn all_sources(&self) -> BTreeSet<Ipv4Addr> {
+        self.rules.iter().flat_map(|(_, s)| s.iter().copied()).collect()
+    }
+
+    /// Sources SNATed to the blackhole when traffic leaves through kernel interface `iface`.
+    fn sources_for(&self, iface: &str) -> BTreeSet<Ipv4Addr> {
+        self.rules
+            .iter()
+            .filter(|(out, _)| out.applies_to(iface))
+            .flat_map(|(_, s)| s.iter().copied())
+            .collect()
+    }
+
+    /// Sources of rules without an `-o` match (or with a bare `-o +`), which apply to every
+    /// uplink.
+    fn unrestricted_sources(&self) -> BTreeSet<Ipv4Addr> {
+        self.rules
+            .iter()
+            .filter(|(out, _)| *out == OutIfaceMatch::Any)
+            .flat_map(|(_, s)| s.iter().copied())
+            .collect()
+    }
+
+    /// Kernel interfaces named exactly (without a wildcard) by a positive `-o` match.
+    fn named_out_ifaces(&self) -> BTreeSet<String> {
+        self.rules
+            .iter()
+            .filter_map(|(out, _)| match out {
+                OutIfaceMatch::Only(name) if !name.ends_with('+') => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn backstop_snat_coverage_from_dump_with(
     nat_dump: &TableDump,
     blackhole_ipv4: Ipv4Addr,
     list_set: &mut impl FnMut(&str) -> Result<String>,
-) -> Result<BTreeSet<Ipv4Addr>> {
-    let mut covered = parse_backstop_snat_sources(nat_dump.all_rules(), blackhole_ipv4);
-    for set_name in extract_backstop_snat_match_sets(nat_dump.all_rules(), blackhole_ipv4) {
-        covered.extend(read_ipset_ipv4_members_with(&set_name, list_set)?);
+) -> Result<BackstopSnatCoverage> {
+    let mut set_members: BTreeMap<String, BTreeSet<Ipv4Addr>> = BTreeMap::new();
+    let mut coverage = BackstopSnatCoverage::default();
+    for line in nat_dump.all_rules() {
+        if !line_targets_snat_blackhole(line, blackhole_ipv4) {
+            continue;
+        }
+        let mut sources = parse_backstop_snat_sources([line], blackhole_ipv4);
+        for set_name in extract_backstop_snat_match_sets([line], blackhole_ipv4) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = set_members.entry(set_name.clone()) {
+                slot.insert(read_ipset_ipv4_members_with(&set_name, list_set)?);
+            }
+            if let Some(members) = set_members.get(&set_name) {
+                sources.extend(members.iter().copied());
+            }
+        }
+        coverage.rules.push((OutIfaceMatch::from_rule(line), sources));
     }
-    Ok(covered)
+    Ok(coverage)
 }
 
-pub fn active_backstop_snat_sources_from_dump(
+pub fn backstop_snat_coverage_from_dump(
     nat_dump: &TableDump,
     blackhole_ipv4: Ipv4Addr,
-) -> Result<BTreeSet<Ipv4Addr>> {
-    active_backstop_snat_sources_from_dump_with(nat_dump, blackhole_ipv4, &mut |name| {
+) -> Result<BackstopSnatCoverage> {
+    backstop_snat_coverage_from_dump_with(nat_dump, blackhole_ipv4, &mut |name| {
         run_checked("ipset", &["list", name], None)
     })
 }
 
-pub fn active_backstop_snat_sources(blackhole_ipv4: Ipv4Addr) -> Result<BTreeSet<Ipv4Addr>> {
+pub fn backstop_snat_coverage(blackhole_ipv4: Ipv4Addr) -> Result<BackstopSnatCoverage> {
     let dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))?;
-    active_backstop_snat_sources_from_dump(&dump, blackhole_ipv4)
+    backstop_snat_coverage_from_dump(&dump, blackhole_ipv4)
+}
+
+fn format_ip_list(ips: &[Ipv4Addr]) -> String {
+    ips.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// Desired Layer 2 SNAT sources not covered on some WAN uplink.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackstopSnatGaps {
+    /// Uncovered sources per kernel WAN interface. `None` holds the sources no rule covers on any
+    /// interface, reported when the uplinks cannot all be identified.
+    pub missing: BTreeMap<Option<String>, Vec<Ipv4Addr>>,
+    /// Why coverage could not be confirmed on every provisioned WAN, when it could not.
+    pub unknown: Option<String>,
+}
+
+impl BackstopSnatGaps {
+    pub fn is_complete(&self) -> bool {
+        self.missing.is_empty() && self.unknown.is_none()
+    }
+
+    /// Missing sources, labelled by interface, for messages.
+    pub fn describe_missing(&self) -> String {
+        self.missing
+            .iter()
+            .map(|(iface, ips)| match iface {
+                Some(iface) => format!("{} on {iface}", format_ip_list(ips)),
+                None => format_ip_list(ips),
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+}
+
+/// Checks that every `desired` source is SNATed to the blackhole on each WAN uplink, using only
+/// local state.
+///
+/// Controller WAN ids are not kernel interface names. The uplinks are the exact (non-`+`) names
+/// in `wan_interfaces` plus the kernel interfaces the active rules name exactly with `-o` (only
+/// those matching a `wan_interfaces` entry, when any is set). Each uplink is checked against every
+/// rule that applies to it. The uplinks are known when they are at least as many as the WANs the
+/// state ledger records (`provisioned_wans`, at least one). Otherwise coverage passes only when
+/// rules that apply to every interface cover every source; if not, it is reported as unknown,
+/// along with the sources no rule covers on any interface when no uplink is known.
+pub fn backstop_snat_gaps(
+    coverage: &BackstopSnatCoverage,
+    desired: &BTreeSet<Ipv4Addr>,
+    wan_interfaces: &[String],
+    provisioned_wans: usize,
+) -> BackstopSnatGaps {
+    let listed = |iface: &str| wan_interfaces.iter().any(|p| iface_pattern_matches(p, iface));
+    let mut uplinks = coverage.named_out_ifaces();
+    if !wan_interfaces.is_empty() {
+        uplinks.retain(|iface| listed(iface));
+    }
+    for iface in wan_interfaces {
+        if !iface.ends_with('+') {
+            uplinks.insert(iface.clone());
+        }
+    }
+    let mut gaps = BackstopSnatGaps::default();
+    for iface in &uplinks {
+        let covered = coverage.sources_for(iface);
+        let missing: Vec<Ipv4Addr> = desired.difference(&covered).copied().collect();
+        if !missing.is_empty() {
+            gaps.missing.insert(Some(iface.clone()), missing);
+        }
+    }
+    let wans = provisioned_wans.max(1);
+    if uplinks.len() >= wans || desired.is_subset(&coverage.unrestricted_sources()) {
+        return gaps;
+    }
+    // Sources no rule covers anywhere are definitely missing; with an uplink known they are
+    // already listed under it.
+    let missing: Vec<Ipv4Addr> = desired.difference(&coverage.all_sources()).copied().collect();
+    if uplinks.is_empty() && !missing.is_empty() {
+        gaps.missing.insert(None, missing);
+    }
+    let named: Vec<&str> = uplinks.iter().map(String::as_str).collect();
+    gaps.unknown = Some(format!(
+        "expected {wans} WAN uplink(s) but found Layer 2 SNAT coverage to check on {} kernel \
+         interface(s) [{}]; if a WAN's SNAT rule is missing run 'provision-unifi', otherwise list \
+         each WAN's kernel interface in wan_interfaces",
+        named.len(),
+        named.join(", ")
+    ));
+    gaps
 }
 
 fn apply_table_atomic(
@@ -1783,7 +1971,7 @@ COMMIT
     }
 
     #[test]
-    fn active_backstop_snat_sources_propagates_ipset_list_failures() {
+    fn backstop_snat_coverage_propagates_ipset_list_failures() {
         let nat_save = "\
 *nat
 :POSTROUTING ACCEPT [0:0]
@@ -1795,14 +1983,14 @@ COMMIT
         let bh = Ipv4Addr::new(192, 0, 2, 1);
 
         // Parent set failure must return Err instead of an empty set.
-        let parent_err = active_backstop_snat_sources_from_dump_with(&dump, bh, &mut |name| {
+        let parent_err = backstop_snat_coverage_from_dump_with(&dump, bh, &mut |name| {
             anyhow::bail!("ipset list {name} failed")
         })
         .unwrap_err();
         assert!(format!("{parent_err:#}").contains("UBIOS_fw_group_1"));
 
         // Child set failure inside a list:set must return Err instead of partial membership.
-        let child_err = active_backstop_snat_sources_from_dump_with(&dump, bh, &mut |name| match name {
+        let child_err = backstop_snat_coverage_from_dump_with(&dump, bh, &mut |name| match name {
             "UBIOS_fw_group_1" => Ok(
                 "Name: UBIOS_fw_group_1\nType: list:set\nMembers:\nUBIOS4fw_group_1\nUBIOS6fw_group_1\n"
                     .to_string(),
@@ -1816,7 +2004,7 @@ COMMIT
         assert!(format!("{child_err:#}").contains("UBIOS6fw_group_1"));
 
         // Successful parent + child expansion collects IPv4 members and ignores IPv6 sets cleanly.
-        let ok = active_backstop_snat_sources_from_dump_with(&dump, bh, &mut |name| match name {
+        let ok = backstop_snat_coverage_from_dump_with(&dump, bh, &mut |name| match name {
             "UBIOS_fw_group_1" => Ok(
                 "Name: UBIOS_fw_group_1\nType: list:set\nMembers:\nUBIOS4fw_group_1\nUBIOS6fw_group_1\n"
                     .to_string(),
@@ -1832,7 +2020,7 @@ COMMIT
         })
         .unwrap();
         assert_eq!(
-            ok,
+            ok.all_sources(),
             BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1)])
         );
     }
@@ -2160,5 +2348,271 @@ COMMIT
         let still = forget_converged_snat_targets(&state_path, &replaced, &drained, Some(in_use)).unwrap();
         assert!(still.is_empty());
         assert_eq!(recorded(), BTreeSet::from([in_use, newer]));
+    }
+
+    const GW_A: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
+    const GW_B: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 1);
+
+    /// Parses synthetic `*nat` rule lines; `sets` gives the members of each listed ipset.
+    fn snat_coverage(rules: &str, sets: &[(&str, &str)]) -> BackstopSnatCoverage {
+        let save = format!(
+            "*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{rules}COMMIT\n"
+        );
+        let dump = parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap();
+        backstop_snat_coverage_from_dump_with(&dump, Ipv4Addr::new(192, 0, 2, 1), &mut |name| {
+            let (_, members) = sets.iter().find(|(set, _)| *set == name).unwrap();
+            Ok(format!("Name: {name}\nType: hash:net\nMembers:\n{members}\n"))
+        })
+        .unwrap()
+    }
+
+    fn missing(entries: &[(Option<&str>, &[Ipv4Addr])]) -> BTreeMap<Option<String>, Vec<Ipv4Addr>> {
+        entries
+            .iter()
+            .map(|(iface, ips)| (iface.map(str::to_string), ips.to_vec()))
+            .collect()
+    }
+
+    /// Gaps for both gateway IPs, given `wan_interfaces` and the WAN count in the ledger.
+    fn gaps_for(coverage: &BackstopSnatCoverage, wan_interfaces: &[&str], wans: usize) -> BackstopSnatGaps {
+        let wan_interfaces: Vec<String> = wan_interfaces.iter().map(ToString::to_string).collect();
+        backstop_snat_gaps(coverage, &BTreeSet::from([GW_A, GW_B]), &wan_interfaces, wans)
+    }
+
+    #[test]
+    fn out_iface_match_reads_only_the_interface_match() {
+        let only = |name: &str| OutIfaceMatch::Only(name.to_string());
+        let except = |name: &str| OutIfaceMatch::Except(name.to_string());
+        let cases = [
+            ("-A H -o eth8 -j SNAT", only("eth8")),
+            ("-A H -o eth+ -j SNAT", only("eth+")),
+            ("-A H ! -o eth9 -j SNAT", except("eth9")),
+            ("-A H ! -o + -j SNAT", except("+")),
+            // A bare `+` matches every interface.
+            ("-A H -o + -j SNAT", OutIfaceMatch::Any),
+            ("-A H -s 198.51.100.10/32 -j SNAT", OutIfaceMatch::Any),
+            // A comment is not an interface match.
+            ("-A H -m comment --comment \"-o x\" -j SNAT", OutIfaceMatch::Any),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(OutIfaceMatch::from_rule(line), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn backstop_snat_gaps_checks_each_wan_for_direct_rules_and_address_sets() {
+        let sets = [
+            ("UBIOS4fw_group_1", "198.51.100.10\n203.0.113.1"),
+            ("UBIOS4fw_group_2", "198.51.100.10"),
+        ];
+
+        // Complete on both uplinks: eth8 by direct rules, eth9 by an address set, with GW_A
+        // repeated in a direct rule and in the set.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth9 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -o eth9 -m set --match-set UBIOS4fw_group_1 src -j SNAT --to-source 192.0.2.1
+";
+        let complete = snat_coverage(rules, &sets);
+        assert!(gaps_for(&complete, &[], 2).is_complete());
+
+        // eth9 covers only GW_A (twice): the union across uplinks is complete, but eth9 is not.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m set --match-set UBIOS4fw_group_1 src -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth9 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -o eth9 -m set --match-set UBIOS4fw_group_2 src -j SNAT --to-source 192.0.2.1
+";
+        let incomplete = snat_coverage(rules, &sets);
+        assert_eq!(incomplete.all_sources(), BTreeSet::from([GW_A, GW_B]));
+        let gaps = gaps_for(&incomplete, &[], 2);
+        assert_eq!(gaps.missing, missing(&[(Some("eth9"), &[GW_B])]));
+        assert_eq!(gaps.unknown, None);
+        assert_eq!(gaps.describe_missing(), "203.0.113.1 on eth9");
+
+        // The kernel names identify the uplinks whatever the controller calls its WANs; listing
+        // them in wan_interfaces changes nothing.
+        assert_eq!(gaps_for(&incomplete, &["eth8", "eth9"], 2), gaps);
+    }
+
+    #[test]
+    fn backstop_snat_gaps_distinguishes_unrestricted_wildcard_and_inverted_out_interfaces() {
+        // A rule without -o covers GW_B on every uplink.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth9 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -j SNAT --to-source 192.0.2.1
+";
+        assert!(gaps_for(&snat_coverage(rules, &[]), &[], 2).is_complete());
+
+        // So do rules with a bare `-o +`, even when no rule names an uplink.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o + -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o + -j SNAT --to-source 192.0.2.1
+";
+        assert!(gaps_for(&snat_coverage(rules, &[]), &[], 2).is_complete());
+
+        // A wildcard -o covers GW_B on every uplink it matches.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth9 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth+ -j SNAT --to-source 192.0.2.1
+";
+        assert!(gaps_for(&snat_coverage(rules, &[]), &[], 2).is_complete());
+
+        // An inverted -o covers GW_B on eth8 only, whether or not wan_interfaces lists them.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth9 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 ! -o eth9 -j SNAT --to-source 192.0.2.1
+";
+        let inverted = snat_coverage(rules, &[]);
+        for wan_interfaces in [&[][..], &["eth8", "eth9"]] {
+            let gaps = gaps_for(&inverted, wan_interfaces, 2);
+            assert_eq!(gaps.missing, missing(&[(Some("eth9"), &[GW_B])]));
+            assert_eq!(gaps.unknown, None);
+        }
+
+        // Only a wildcard rule: the uplinks' kernel names are unknown by default and with a
+        // wildcard wan_interfaces, and known once wan_interfaces lists them.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -o eth+ -m set --match-set UBIOS4fw_group_1 src -j SNAT --to-source 192.0.2.1
+";
+        let sets = [("UBIOS4fw_group_1", "198.51.100.10\n203.0.113.1")];
+        let wildcard_only = snat_coverage(rules, &sets);
+        for wan_interfaces in [&[][..], &["eth+"]] {
+            let gaps = gaps_for(&wildcard_only, wan_interfaces, 2);
+            assert!(gaps.missing.is_empty());
+            assert!(gaps.unknown.unwrap().contains("expected 2 WAN uplink(s)"));
+        }
+        assert!(gaps_for(&wildcard_only, &["eth8", "eth9"], 2).is_complete());
+        let gaps = gaps_for(&wildcard_only, &["eth8", "ppp0"], 2);
+        assert_eq!(gaps.missing, missing(&[(Some("ppp0"), &[GW_A, GW_B])]));
+        assert_eq!(gaps.unknown, None);
+
+        // A wildcard wan_interfaces with rules that may miss the uplinks it matches is unknown.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 ! -o eth+ -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o ppp+ -j SNAT --to-source 192.0.2.1
+";
+        let other_uplinks = snat_coverage(rules, &[]);
+        for wans in [1, 2] {
+            let gaps = gaps_for(&other_uplinks, &["eth+"], wans);
+            assert!(gaps.missing.is_empty());
+            assert!(gaps.unknown.is_some());
+        }
+
+        // A wildcard wan_interfaces selects the uplinks among the interfaces the rules name.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o ppp0 -j SNAT --to-source 192.0.2.1
+";
+        let eth8_and_ppp0 = snat_coverage(rules, &[]);
+        assert!(gaps_for(&eth8_and_ppp0, &["eth+"], 1).is_complete());
+        let gaps = gaps_for(&eth8_and_ppp0, &[], 1);
+        assert_eq!(gaps.missing, missing(&[(Some("ppp0"), &[GW_B])]));
+    }
+
+    #[test]
+    fn backstop_snat_gaps_keeps_single_uplink_checks_and_reports_unknown_wan_mapping() {
+        // Single uplink, whether or not the ledger records its WAN: checked on its interface.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth4 -j SNAT --to-source 192.0.2.1
+";
+        let eth4 = snat_coverage(rules, &[]);
+        for wans in [0, 1] {
+            let gaps = gaps_for(&eth4, &[], wans);
+            assert_eq!(gaps.missing, missing(&[(Some("eth4"), &[GW_B])]));
+            assert_eq!(gaps.unknown, None);
+        }
+
+        // A WAN listed in wan_interfaces without any rule is a definite gap, whatever the ledger
+        // records and whatever other interfaces the rules name.
+        let no_rules = snat_coverage("-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -j MASQUERADE\n", &[]);
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth8 -j SNAT --to-source 192.0.2.1
+";
+        let eth8_only = snat_coverage(rules, &[]);
+        // With more WANs recorded than uplinks found, the mapping is unknown as well.
+        for wans in [0, 1, 2] {
+            let gaps = gaps_for(&no_rules, &["eth8"], wans);
+            assert_eq!(gaps.missing, missing(&[(Some("eth8"), &[GW_A, GW_B])]));
+            assert_eq!(gaps.unknown.is_some(), wans == 2);
+            let gaps = gaps_for(&eth8_only, &["eth4"], wans);
+            assert_eq!(gaps.missing, missing(&[(Some("eth4"), &[GW_A, GW_B])]));
+            assert_eq!(gaps.unknown.is_some(), wans == 2);
+        }
+
+        // No backstop rule and no listed WAN: everything is missing and the uplinks are unknown.
+        for wans in [1, 2] {
+            let gaps = gaps_for(&no_rules, &[], wans);
+            assert_eq!(gaps.missing, missing(&[(None, &[GW_A, GW_B])]));
+            assert_eq!(gaps.describe_missing(), "198.51.100.10, 203.0.113.1");
+            assert!(gaps.unknown.is_some());
+        }
+
+        // Single uplink whose rules name no interface exactly: only rules that apply to every
+        // interface count, so inverted or disjoint wildcard rules leave it unknown.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 ! -o br0 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 ! -o br0 -j SNAT --to-source 192.0.2.1
+";
+        let inverted = snat_coverage(rules, &[]);
+        let gaps = gaps_for(&inverted, &[], 1);
+        assert!(gaps.missing.is_empty());
+        assert!(gaps.unknown.unwrap().contains("[]"));
+        assert!(gaps_for(&inverted, &["eth4"], 1).is_complete());
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth+ -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o ppp+ -j SNAT --to-source 192.0.2.1
+";
+        let disjoint = snat_coverage(rules, &[]);
+        let gaps = gaps_for(&disjoint, &[], 1);
+        assert!(gaps.missing.is_empty());
+        assert!(gaps.unknown.is_some());
+        let gaps = gaps_for(&disjoint, &["eth4"], 1);
+        assert_eq!(gaps.missing, missing(&[(Some("eth4"), &[GW_B])]));
+
+        // Two WANs provisioned but only eth8 carries rules: which uplink lacks them is unknown
+        // without config, never a pass.
+        let gaps = gaps_for(&eth8_only, &[], 2);
+        assert!(gaps.missing.is_empty());
+        assert!(gaps.unknown.unwrap().contains("[eth8]"));
+
+        // wan_interfaces naming the uplinks makes each gap definite.
+        let gaps = gaps_for(&eth8_only, &["eth8", "eth9"], 2);
+        assert_eq!(gaps.missing, missing(&[(Some("eth9"), &[GW_A, GW_B])]));
+        assert_eq!(gaps.unknown, None);
+        let gaps = gaps_for(&eth8_only, &["eth8", "eth9", "ppp0"], 2);
+        let expected = missing(&[(Some("eth9"), &[GW_A, GW_B]), (Some("ppp0"), &[GW_A, GW_B])]);
+        assert_eq!(gaps.missing, expected);
+
+        // Two WANs whose rules partly cover one named uplink: the definite gap is reported with
+        // the unknown mapping.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+";
+        let gaps = gaps_for(&snat_coverage(rules, &[]), &[], 2);
+        assert_eq!(gaps.missing, missing(&[(Some("eth8"), &[GW_B])]));
+        assert!(gaps.unknown.is_some());
+
+        // Exact and wildcard wan_interfaces together: the uplinks the wildcard matches are
+        // checked too.
+        let rules = "\
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth8 -j SNAT --to-source 192.0.2.1
+-A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o ppp0 -j SNAT --to-source 192.0.2.1
+";
+        let eth8_and_ppp0 = snat_coverage(rules, &[]);
+        let gaps = gaps_for(&eth8_and_ppp0, &["eth8", "ppp+"], 2);
+        assert_eq!(gaps.missing, missing(&[(Some("ppp0"), &[GW_B])]));
+        assert_eq!(gaps.unknown, None);
+
+        // wan_interfaces listing fewer WANs than the ledger records is not trusted to be complete.
+        let gaps = gaps_for(&eth8_and_ppp0, &["eth8"], 2);
+        assert!(gaps.missing.is_empty());
+        assert!(gaps.unknown.unwrap().contains("[eth8]"));
     }
 }
