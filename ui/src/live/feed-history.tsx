@@ -395,7 +395,8 @@ export function FeedPendingUpdateBanner({
 
 export function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) {
   const [days, setDays] = useState(30);
-  const from = useMemo(() => isoDayDaysAgo(days), [days]);
+  // Core's `from` is inclusive and summary days are UTC days, so N days end with today.
+  const from = useMemo(() => isoDayDaysAgo(days - 1), [days]);
   const summariesQuery = useFeedSummaries(feedId, { from });
   const sorted = useMemo(
     () => [...(summariesQuery.data ?? [])].sort((a, b) => b.day.localeCompare(a.day)),
