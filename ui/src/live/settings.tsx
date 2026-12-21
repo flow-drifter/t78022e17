@@ -1473,12 +1473,14 @@ function SettingsEditor({
       if (restartPaths.length > 0) {
         const before = metricsListenerValues(view.settings.metrics);
         const nextMetrics = updated?.settings.metrics;
+        // The bind as the patch sent it: an IPv6 literal in canonical form.
+        const savedBind = validateBindAddress(String(effectiveValue("metrics.bind")));
         const after = nextMetrics
           ? metricsListenerValues(nextMetrics)
           : metricsListenerValues({
               enabled: metricsEnabled,
               port: Number(String(effectiveValue("metrics.port")).trim()),
-              bind: String(effectiveValue("metrics.bind")),
+              bind: savedBind.ok ? savedBind.value : null,
             });
         // Record every metrics listener path, so turning metrics off also settles a port or bind
         // edited earlier: they match the running Core again when it runs no metrics listener.
