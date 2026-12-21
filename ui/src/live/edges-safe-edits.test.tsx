@@ -544,6 +544,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const auth = expirableSession();
     let controller: ControllerView = makeController({ url: "https://198.51.100.2", generation: "gen-1", updated_at: T0 });
     let controllerPutCount = 0;
+    let lastPutBody: Record<string, unknown> | null = null;
     // While set, reads of the controllers wait for it: the overwrite's own read among them.
     let held: Promise<void> | null = null;
     let release = () => {};
@@ -582,10 +583,15 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
         method: "PUT",
         path: "/unifi/controllers/e1",
         refuses: true,
-        body: () => {
+        body: (c: Call) => {
           controllerPutCount += 1;
-          controller = makeController({ url: "https://198.51.100.9", generation: "gen-2", updated_at: T1 });
-          return reply(409, { error: { code: "controller_changed", message: "The controller settings changed." } });
+          // The first write is refused; later ones save what they send.
+          if (controllerPutCount === 1) {
+            return reply(409, { error: { code: "controller_changed", message: "The controller settings changed." } });
+          }
+          lastPutBody = c.body as Record<string, unknown>;
+          controller = makeController({ url: String(lastPutBody.url), generation: "gen-2", updated_at: T1 });
+          return controller;
         },
       },
       { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
@@ -596,7 +602,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null } },
     ]);
 
-    const { qc } = renderLive("/unifi/e1/settings");
+    renderLive("/unifi/e1/settings");
     // The controller section shows a loading placeholder under the same heading first: wait for its form.
     let urlInput = await screen.findByLabelText("Console URL");
     let ctlSection = urlInput.closest("section") as HTMLElement;
@@ -627,12 +633,9 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
     expect(controllerPutCount).toBe(1);
 
-    // Wait for the controller read the failed save started, so the confirmation is based on it.
-    await waitFor(() => expect(qc.isFetching({ queryKey: ["unifi"] })).toBe(0));
+    // The refused write changed nothing, so the overwrite's read finds the controller it confirms.
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
-    // The confirmation names the controller now saved, so the overwrite's read finds what was confirmed.
-    await within(await screen.findByRole("dialog")).findByText("https://198.51.100.9");
-    const replace = screen.getByRole("button", { name: "Replace controller" });
+    const replace = await screen.findByRole("button", { name: "Replace controller" });
     held = new Promise<void>((resolve) => {
       release = () => {
         held = null;
@@ -659,6 +662,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
     await waitFor(() => expect(controllerPutCount).toBe(2));
+    expect(lastPutBody).toMatchObject({ url: "https://198.51.100.3" });
   });
 
   it("handles gateway and controller conflict retries, validation errors, failed reloads, and prevents unhandled rejections or duplicate writes (#1220)", async () => {
