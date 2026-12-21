@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it, vi } from "vitest";
 import type { ControllerView, PendingEdge, PolicyRow, UnifiEdgeStatus } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { expirableSession } from "@/test/helpers";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
@@ -387,6 +388,233 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(putCalls).toHaveLength(2);
     expect(putCalls[1]?.body.key).toBe(FP_B);
     expect(putCalls[1]?.body.cache).toEqual({ size_mib: 16 });
+  });
+
+  it("keeps the gateway key confirmation closed over sign-in, including one a save in flight asks for after expiry, and keeps the draft (#1504)", async () => {
+    const auth = expirableSession();
+    let stored: Record<string, unknown> = { id: "e1", name: "Home gateway", key: FP_A, cache: { size_mib: 16 } };
+    let revision = "rev-1";
+    let failConflictOnce = false;
+    let putCount = 0;
+    // While set, reads of the gateway's settings wait for it: the overwrite's own read among them.
+    let held: Promise<void> | null = null;
+    let release = () => {};
+    const resolvedView = () => ({
+      stored,
+      effective: { ...stored, auto_update: true, firewall: { ack_wait_ms: 20 } },
+      inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+      revision,
+    });
+
+    mockApi([
+      ...auth.routes,
+      {
+        method: "GET",
+        path: "/edges",
+        pure: true,
+        body: () => ({
+          items: [
+            {
+              id: "e1",
+              name: stored.name,
+              key: stored.key,
+              auto_update: true,
+              firewall: { ack_wait_ms: 20 },
+              status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges/e1/status",
+        pure: true,
+        body: () => ({ edge: "e1", name: stored.name, online: true, last_seen: T0, conditions: [], requests: [], events: [] }),
+      },
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        pure: true,
+        body: () => (held ? held.then(resolvedView) : resolvedView()),
+      },
+      {
+        method: "PUT",
+        path: "/edges/e1",
+        refuses: true,
+        body: (c: Call) => {
+          putCount += 1;
+          if (failConflictOnce) {
+            failConflictOnce = false;
+            revision = "rev-2";
+            return reply(409, { error: { code: "intent_changed", message: "Gateway changed elsewhere." } });
+          }
+          stored = c.body as Record<string, unknown>;
+          revision = `rev-${putCount + 2}`;
+          return { ok: true };
+        },
+      },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+    ]);
+
+    renderLive("/unifi/e1/settings");
+    const gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+    const nameInput = within(gwSection).getByLabelText("Gateway name");
+    const keyInput = within(gwSection).getByLabelText("Key fingerprint");
+
+    // 1. An open confirmation closes when the session expires and stays closed after signing in again.
+    fireEvent.change(keyInput, { target: { value: FP_B } });
+    fireEvent.click(within(gwSection).getByRole("button", { name: "Apply Changes" }));
+    expect(within(await screen.findByRole("dialog")).getByText("Replace gateway key fingerprint?")).toBeInTheDocument();
+
+    await auth.expire();
+    expect(screen.queryByText("Replace gateway key fingerprint?")).not.toBeInTheDocument();
+
+    await auth.signIn();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(keyInput).toHaveValue(FP_B);
+    expect(putCount).toBe(0);
+
+    // 2. An overwrite whose read finds the key replaced elsewhere only after expiry asks nothing over sign-in.
+    fireEvent.change(keyInput, { target: { value: FP_A } });
+    fireEvent.change(nameInput, { target: { value: "Primary gateway" } });
+    failConflictOnce = true;
+    fireEvent.click(within(gwSection).getByRole("button", { name: "Apply Changes" }));
+    expect(await within(gwSection).findByText("Gateway changed elsewhere")).toBeInTheDocument();
+    expect(putCount).toBe(1);
+
+    stored = { ...stored, key: FP_B };
+    held = new Promise<void>((resolve) => {
+      release = () => {
+        held = null;
+        resolve();
+      };
+    });
+    const overwrite = within(gwSection).getByRole("button", { name: "Save mine over it" });
+    fireEvent.click(overwrite);
+    await waitFor(() => expect(overwrite).toBeDisabled());
+
+    await auth.expire();
+    release();
+    await waitFor(() => expect(overwrite).toBeEnabled());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByLabelText("Password"));
+
+    await auth.signIn();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(nameInput).toHaveValue("Primary gateway");
+    expect(putCount).toBe(1);
+  });
+
+  it("keeps the UniFi controller replacement confirmation closed over sign-in, including one an overwrite in flight asks for after expiry, and keeps the draft (#1504)", async () => {
+    const auth = expirableSession();
+    let controller: ControllerView = makeController({ url: "https://198.51.100.2", generation: "gen-1", updated_at: T0 });
+    let controllerPutCount = 0;
+    // While set, reads of the controllers wait for it: the overwrite's own read among them.
+    let held: Promise<void> | null = null;
+    let release = () => {};
+
+    mockApi([
+      ...auth.routes,
+      {
+        method: "GET",
+        path: "/edges",
+        pure: true,
+        body: {
+          items: [{ id: "e1", name: "Home gateway", key: FP_A, auto_update: true, firewall: { ack_wait_ms: 20 } }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges/e1/status", pure: true, body: { edge: "e1", name: "Home gateway", online: true, last_seen: T0, conditions: [], requests: [], events: [] } },
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        pure: true,
+        body: {
+          stored: { id: "e1", name: "Home gateway", key: FP_A },
+          effective: { id: "e1", name: "Home gateway", key: FP_A, auto_update: true, firewall: { ack_wait_ms: 20 } },
+          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+          revision: "e-rev-1",
+        },
+      },
+      {
+        method: "GET",
+        path: "/unifi/controllers",
+        pure: true,
+        body: () => (held ? held.then(() => [controller]) : [controller]),
+      },
+      {
+        method: "PUT",
+        path: "/unifi/controllers/e1",
+        refuses: true,
+        body: () => {
+          controllerPutCount += 1;
+          controller = makeController({ url: "https://198.51.100.9", generation: "gen-2", updated_at: T1 });
+          return reply(409, { error: { code: "controller_changed", message: "The controller settings changed." } });
+        },
+      },
+      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [{ name: "unifi-key" }] } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null } },
+    ]);
+
+    renderLive("/unifi/e1/settings");
+    const ctlSection = (await screen.findByRole("heading", { name: "UniFi controller" })).closest("section") as HTMLElement;
+    const urlInput = within(ctlSection).getByLabelText("Console URL");
+    await waitFor(() => expect(urlInput).toHaveValue("https://198.51.100.2"));
+
+    // 1. An open confirmation closes when the session expires and stays closed after signing in again.
+    fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
+    fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
+    expect(await screen.findByText("Replace UniFi controller?")).toBeInTheDocument();
+
+    await auth.expire();
+    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
+
+    await auth.signIn();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(urlInput).toHaveValue("https://198.51.100.3");
+    expect(controllerPutCount).toBe(0);
+
+    // 2. An overwrite whose read finds a newer controller only after expiry asks nothing over sign-in.
+    fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+    expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
+    expect(controllerPutCount).toBe(1);
+
+    fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+    const replace = await screen.findByRole("button", { name: "Replace controller" });
+    controller = makeController({ url: "https://198.51.100.7", generation: "gen-3", updated_at: T1 });
+    held = new Promise<void>((resolve) => {
+      release = () => {
+        held = null;
+        resolve();
+      };
+    });
+    fireEvent.click(replace);
+    await waitFor(() => expect(replace).toBeDisabled());
+
+    await auth.expire();
+    expect(screen.queryByText("Replace UniFi controller?")).not.toBeInTheDocument();
+    const overwrite = within(ctlSection).getByRole("button", { name: "Save mine over it", hidden: true });
+    release();
+    await waitFor(() => expect(overwrite).toBeEnabled());
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByLabelText("Password"));
+
+    await auth.signIn();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(urlInput).toHaveValue("https://198.51.100.3");
+    expect(controllerPutCount).toBe(1);
   });
 
   it("handles gateway and controller conflict retries, validation errors, failed reloads, and prevents unhandled rejections or duplicate writes (#1220)", async () => {

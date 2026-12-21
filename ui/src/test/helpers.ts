@@ -1,7 +1,9 @@
 // What feature tests share beside the mock core (test/mock-api.ts) and the app renderer
 // (test/render.tsx): the wait they give a page, a page of a paged list, a stateful list of
 // entities, and the controls of the shared patterns found the way a reader finds them.
-import { screen } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { expect } from "vitest";
+import { session } from "@/api/session";
 import { reply, type Call, type Route } from "./mock-api";
 
 /** The wait a `findBy…` gets on a page that loads its module and several reads first. */
@@ -197,6 +199,62 @@ export function entityStore(kind: string, initial: Rec[], live?: LiveKind): Enti
     intent: (id) => intents.get(id),
     beforeNextWrite: (change) => {
       pending = change;
+    },
+  };
+}
+
+/**
+ * A session core can end while the page is open: the `GET`/`POST session` routes to put first in
+ * `mockApi`, `expire()` to end it and wait for the sign-in screen, and `signIn()` to sign the
+ * same account in again from it.
+ */
+export function expirableSession() {
+  let expired = false;
+  let seq = 1;
+  const view = () => ({
+    user: "admin",
+    provider: "local",
+    created_at: "2026-11-24T01:00:00Z",
+    expires_at: "2026-11-24T13:00:00Z",
+    idle_timeout_s: 3600,
+    id: `sess-expirable-${seq}`,
+  });
+  const routes: Route[] = [
+    {
+      method: "GET",
+      path: "/session",
+      refuses: true,
+      body: () =>
+        expired ? reply(401, { error: { code: "session_expired", message: "your session expired" } }) : view(),
+    },
+    {
+      method: "POST",
+      path: "/session",
+      body: () => {
+        expired = false;
+        seq += 1;
+        return view();
+      },
+    },
+  ];
+  return {
+    routes,
+    /** Ends the session and waits until no dialog is left over the sign-in screen and it holds focus. */
+    async expire() {
+      expired = true;
+      await act(async () => {
+        await session.confirm();
+      });
+      expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+      await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+      const password = screen.getByLabelText("Password");
+      await waitFor(() => expect(document.activeElement).toBe(password));
+    },
+    /** Signs the same account in again and waits for the shell to come back. */
+    async signIn() {
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
     },
   };
 }
