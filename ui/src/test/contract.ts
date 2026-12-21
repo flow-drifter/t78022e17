@@ -368,6 +368,14 @@ function askedZones(b: Record<string, unknown> | null): unknown {
   return given;
 }
 
+/** The `lanca.zones` or `lanca.rotate_from` key a PUT settings body gives both nested in `lanca` and dotted, if any. */
+function givenTwice(b: Record<string, unknown> | null): string | undefined {
+  if (typeof b !== "object" || b === null) return undefined;
+  const raw = b.lanca;
+  const nested = typeof raw === "object" && raw !== null ? raw : {};
+  return ["zones", "rotate_from"].find((k) => Object.hasOwn(nested, k) && Object.hasOwn(b, `lanca.${k}`));
+}
+
 /**
  * PUT settings with other `lanca.zones` rotates the LAN CA root (lanca::rotation; web/api.rs
  * `put_settings`, core c58ba80), in core's order: zones core can't take are `422` (not DNS names, a
@@ -387,9 +395,7 @@ function askedZones(b: Record<string, unknown> | null): unknown {
 function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: number, why: string) => void) {
   const b = body as Record<string, unknown> | null;
   const lanca = b?.lanca as { zones?: unknown; rotate_from?: unknown } | undefined;
-  const raw = b?.lanca;
-  const nested = typeof raw === "object" && raw !== null ? raw : {};
-  const twice = typeof b !== "object" || b === null ? undefined : ["zones", "rotate_from"].find((k) => Object.hasOwn(nested, k) && Object.hasOwn(b, `lanca.${k}`));
+  const twice = givenTwice(b);
   if (twice !== undefined) {
     bad(422, `lanca.${twice} is given twice, nested in lanca and as "lanca.${twice}": send it once`);
     return;
