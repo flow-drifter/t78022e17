@@ -850,6 +850,101 @@ async fn collect_runs_maintenance_and_keeps_rotated_secrets_across_restarts() {
     );
 }
 
+/// Has no route to its source: the whole check fails with `RouteUnavailable`, or with
+/// `"per_file": true` in its config each file does.
+struct Unroutable;
+
+#[async_trait::async_trait]
+impl picket_download::DownloadModule for Unroutable {
+    fn id(&self) -> &'static str {
+        "unroutable"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::schema_for!(Value)
+    }
+    fn location(&self, _: &Value) -> String {
+        "https://unroutable.example/".to_owned()
+    }
+    fn fixed_file(&self) -> Option<&'static str> {
+        Some("response")
+    }
+    fn normalize_config(&self, cfg: &Value) -> Result<picket_download::Normalized, String> {
+        Ok(picket_download::Normalized {
+            config: cfg.clone(),
+            notice: None,
+        })
+    }
+    async fn check(
+        &self,
+        _: &picket_download::Ctx,
+        cfg: &Value,
+        _: Option<&Value>,
+        feeds: &[picket_download::FileCheck],
+        _: &[String],
+    ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+        use picket_download::CheckError;
+        let unavailable = || CheckError::RouteUnavailable("no route to the source".into());
+        if cfg["per_file"] != true {
+            return Err(unavailable());
+        }
+        let files = feeds.iter().map(|f| (f.file.clone(), Err(unavailable())));
+        Ok(picket_download::ProviderCheck {
+            state: json!({}),
+            files: files.collect(),
+            listing: None,
+        })
+    }
+}
+
+/// A check that finds no route to its source, for the whole provider or for a file, is recorded
+/// as `route-unavailable` and `collect` carries on.
+#[tokio::test]
+async fn collect_records_a_route_unavailable_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut modules = modules();
+    Arc::make_mut(&mut modules.downloads)
+        .register(Arc::new(Unroutable))
+        .unwrap();
+    let r = Runner::new(modules);
+    for (name, per_file) in [("provider", false), ("file", true)] {
+        let cfg = write_json(
+            dir.path(),
+            &format!("{name}.json"),
+            &json!({"config": {"per_file": per_file}}),
+        );
+        let db = dir.path().join(format!("{name}.sqlite"));
+        let args = [
+            "collect",
+            "--module",
+            "unroutable",
+            "--config",
+            s(&cfg),
+            "--db",
+            s(&db),
+        ];
+        let out = run(&r, &args).await.unwrap();
+        assert!(
+            out.contains("response: route-unavailable: no route to the source"),
+            "{name}: {out}"
+        );
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let runs: (String, String, String) = c
+            .query_row("SELECT file, outcome, error FROM runs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            runs,
+            (
+                "response".to_owned(),
+                "route-unavailable".to_owned(),
+                "no route to the source".to_owned(),
+            ),
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn collect_takes_the_first_seen_dates_a_download_gives() {
     let body: Body = Arc::new(Mutex::new((
