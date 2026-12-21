@@ -189,9 +189,7 @@ async fn release_only_retries_saving_the_running_policy_on_304() {
     );
 
     // Force the state write after the policy swap to fail, even when run as root.
-    let path = d.data.join("state.json");
-    std::fs::remove_file(&path).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    let path = crate::support::block_state_writes(edge);
     let mut policy = config(Value::Null);
     policy["edge"]["name"] = json!("new-name");
     let next = core.set_config(&policy);
