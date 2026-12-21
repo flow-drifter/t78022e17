@@ -1382,6 +1382,62 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
     assert_eq!(state, "resolved");
 }
 
+/// #1477: exceptions meet the IP ranges (`plain` addresses and CIDR blocks) of other feeds: one
+/// naming an address a range holds cancels it, and a pattern that may match an address's text may
+/// cancel one (unproven). A range added later is met in an incremental build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exceptions_meet_ip_ranges_of_other_feeds() {
+    let c = core().await;
+    manual_feed(&c, "ra", json!({"format": "plain"})).await;
+    manual_feed(&c, "rb", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "rk1",
+        json!({"id": "rk1", "name": "rk1", "feeds": [{"feed": "ra"}, {"feed": "rb"}]}),
+    )
+    .await;
+    save(&c, "ra", "192.0.2.0/24\n2001:db8::/32\n").await;
+    save(
+        &c,
+        "rb",
+        "@@||192.0.2.1^\n@@||192.0.2.1^|\n@@||2001:db8::1^\n@@||198.51.100.1^\n@@||ads.example^\n",
+    )
+    .await;
+    build(&c, "rk1").await.unwrap();
+    let found = cancellations(&c, "rk1").await;
+    assert_eq!(found.len(), 3, "{:?}", found.keys());
+    for rule in ["@@||192.0.2.1^", "@@||192.0.2.1^|"] {
+        let w = &found[rule];
+        assert_eq!(
+            (w["proven"].clone(), w["exhaustive"].clone(), w["cancelled"].clone()),
+            (json!(true), json!(true), json!(1)),
+            "{w}"
+        );
+        assert_eq!(w["sample"], json!(["192.0.2.0/24 (ra)"]), "{w}");
+    }
+    // An IPv6 literal stays a pattern: the scan doesn't prove which addresses it matches.
+    let w = &found["@@||2001:db8::1^"];
+    assert_eq!(
+        (w["proven"].clone(), w["cancelled"].clone()),
+        (json!(false), json!(0)),
+        "{w}"
+    );
+
+    // A range added later holds the address an unchanged exception names.
+    save(&c, "ra", "192.0.2.0/24\n2001:db8::/32\n198.51.100.0/24\n").await;
+    build(&c, "rk1").await.unwrap();
+    let found = cancellations(&c, "rk1").await;
+    assert_eq!(found.len(), 4, "{:?}", found.keys());
+    let w = &found["@@||198.51.100.1^"];
+    assert_eq!(
+        (w["proven"].clone(), w["cancelled"].clone()),
+        (json!(true), json!(1)),
+        "{w}"
+    );
+    assert_eq!(w["sample"], json!(["198.51.100.0/24 (ra)"]), "{w}");
+}
+
 /// The raw rules of a bundle's open `broad_block` alerts, sorted.
 async fn broad_rules(c: &Core, bundle: &str) -> Vec<String> {
     let mut r: Vec<String> = open_alerts(c, "broad_block", bundle)

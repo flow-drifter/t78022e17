@@ -19,10 +19,14 @@
 //! unrelated rules). Picket resolves each `$badfilter` on its own, as the spec says.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use crate::analysis::{Budget, Exhausted, KeyMatcher, Overlap, patterns_overlap};
-use crate::flags::Flags;
+use crate::adguard::{MatchTarget, URL_PREFIX};
+use crate::analysis::{Budget, Exhausted, KeyMatcher, Overlap, can_match_after, patterns_overlap};
+use crate::flags::{Flags, Level};
+use crate::ip::{IpRange, go_ip_string};
+use crate::matcher::IpIndex;
 use crate::modifiers::{ClientCond, TagCond};
 use crate::rewrite::{RewriteCandidate, apply_rewrite_exceptions_by};
 use crate::rule::{Kind, PatternSpec, Rule, Suppressor};
@@ -255,8 +259,10 @@ pub struct CancellerReport {
     pub count: u64,
     /// The first of them found, at most [`CANCELLATION_SAMPLE`].
     pub sample: Vec<usize>,
-    /// False when the work cap stopped the scan before this rule was checked: it may cancel
-    /// rules of other feeds, so it is reported rather than missed.
+    /// False when the scan couldn't decide everything it may cancel: the work cap stopped the scan
+    /// before this rule was checked, or it is an exception pattern that may match addresses of an
+    /// IP range of another feed. It may cancel rules of other feeds (more than `count`), so it is
+    /// reported rather than missed.
     pub proven: bool,
 }
 
@@ -306,6 +312,18 @@ impl Collector {
             e.sample.push(cancelled);
         }
     }
+
+    /// `canceller` may cancel rules the scan couldn't decide.
+    fn unproven(&mut self, kind: CancelKind, canceller: usize) {
+        let e = self.by.entry(canceller).or_insert(CancellerReport {
+            kind,
+            canceller,
+            count: 0,
+            sample: Vec::new(),
+            proven: false,
+        });
+        e.proven = false;
+    }
 }
 
 /// Finds cancellations across feeds in one bundle (bundles.md §2 guardrail: "a cross-feed `@@` /
@@ -324,7 +342,9 @@ pub fn cross_feed_cancellations<F: PartialEq>(rules: &[Rule], feeds: &[F]) -> Cr
 /// and a block pattern, or an exception pattern and a keyed block, of different feeds when the
 /// pattern matches the key's name (`_EXACT`) or some name below it (`_SUBS`); an exception pattern
 /// and a block pattern of different feeds that can both match one name; `@@…$dnsrewrite` rules
-/// that cancel a rewrite of another feed at the same key or pattern.
+/// that cancel a rewrite of another feed at the same key or pattern; an exception with an address
+/// and the lower-level IP ranges of other feeds holding it, and (unproven) an exception pattern
+/// that may match the text of an address in such a range's family.
 ///
 /// The pattern tests are sound over ordinary names (rules.md §3 lists names with other bytes as an
 /// exception): "the key's name" is decided without the patterns' conditions (a `$dnstype` or
@@ -540,8 +560,158 @@ fn scan<F: PartialEq>(
             }
         }
     }
+    ip_range_cancellations(rules, &eff, feeds, c, budget)?;
     // Keyed rules against patterns, and patterns against patterns.
     keyed_pattern_cancellations(rules, &eff, feeds, limits, c, budget)
+}
+
+/// The addresses exception `r` (its keyed-equivalent form `eff`) applies to when the matcher meets
+/// an answer's address ([`crate::matcher::BundleMatcher::match_ip`]): an IP literal's or IP
+/// range's, or the IPv4 address a name exception or keyed-equivalent pattern names exactly
+/// (`@@||192.0.2.1^|`: that address's text, and no other address's).
+fn exception_addresses(r: &Rule, eff: Option<&(crate::name::RuleName, Flags)>) -> Option<IpRange> {
+    let ipv4 = |name: &str| -> Option<IpRange> {
+        let ip = IpAddr::V4(name.parse::<Ipv4Addr>().ok()?);
+        (go_ip_string(ip) == name).then(|| IpRange::single(ip))
+    };
+    match (r.kind, eff) {
+        (Kind::IpLiteral | Kind::IpRange, _) => r.ip_range(),
+        (_, Some((name, flags))) if flags.intersects(Flags::ALL_EXACT) => ipv4(name.as_str()),
+        (Kind::Name, None) if r.flags.intersects(Flags::ALL_EXACT) => ipv4(r.name()?.as_str()),
+        _ => None,
+    }
+}
+
+/// The bytes of an address's text as the matcher meets it: dotted IPv4, and IPv6 as Go writes it.
+const IPV4_TEXT: &[u8] = b"0123456789.";
+const IPV6_TEXT: &[u8] = b"0123456789abcdef:";
+
+/// True when pattern rule `r` may match the text of some address (`v4`: dotted IPv4; else IPv6 as
+/// Go writes it, lowercase hex digits and `:`), as the matcher meets an answer's address.
+/// Undecided counts as a match.
+fn may_match_address_text(r: &Rule, v4: bool) -> bool {
+    let Some(spec) = r.pattern_spec() else {
+        return false;
+    };
+    if spec.matches_all {
+        return true;
+    }
+    let Some(re) = &spec.regex else {
+        return false;
+    };
+    let alphabet = if v4 { IPV4_TEXT } else { IPV6_TEXT };
+    let prefix: &[u8] = match spec.target {
+        MatchTarget::Host => b"",
+        MatchTarget::HttpHost => URL_PREFIX.as_bytes(),
+    };
+    can_match_after(re, prefix, alphabet).unwrap_or(true)
+}
+
+/// True when the cross-feed scan meets exception `r` with the IP ranges (`Kind::IpRange` blocks)
+/// of other feeds: it has an address (an IP literal or range, or a name or keyed-equivalent pattern
+/// naming an IPv4 address exactly), or it is an exception pattern
+/// ([`is_pattern_exception`]) that may match an address's text. It meets a range only when the
+/// range is among the rules scanned, so a caller scanning part of a bundle must give it every IP
+/// range (or say that it couldn't).
+pub fn meets_ip_ranges(r: &Rule) -> bool {
+    let usable = r.is_exception() && !r.is_badfilter() && !r.is_rewrite() && !r.kind.is_browser();
+    if !usable || r.spec.matches_nothing {
+        return false;
+    }
+    if exception_addresses(r, keyed_equivalent(r).as_ref()).is_some() {
+        return true;
+    }
+    is_pattern_exception(r) && (may_match_address_text(r, true) || may_match_address_text(r, false))
+}
+
+/// Exceptions against the IP ranges (`Kind::IpRange` blocks: `plain`, MISP and Suricata addresses
+/// and CIDR blocks) of other feeds, which the matcher meets on an answer's address. An exception
+/// with an address ([`exception_addresses`]) cancels the lower-level ranges that hold it. An
+/// exception pattern that may match an address's text cancels a range for addresses the scan
+/// doesn't enumerate: it is reported unproven when a lower-level range of that address family in
+/// another feed exists.
+fn ip_range_cancellations<F: PartialEq>(
+    rules: &[Rule],
+    eff: &[Option<(crate::name::RuleName, Flags)>],
+    feeds: &[F],
+    c: &mut Collector,
+    budget: &mut Budget,
+) -> Result<(), Exhausted> {
+    let usable = |r: &Rule| !r.is_badfilter() && !r.is_rewrite() && !r.kind.is_browser();
+    let ranges: Vec<(usize, IpRange)> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.kind == Kind::IpRange && !r.is_exception() && usable(r))
+        .filter_map(|(i, r)| r.ip_range().map(|range| (i, range)))
+        .collect();
+    if ranges.is_empty() {
+        return Ok(());
+    }
+    budget.spend(u64::try_from(rules.len()).unwrap_or(u64::MAX))?;
+    let mut addressed = Vec::new();
+    let mut patterns = Vec::new();
+    for (i, r) in rules.iter().enumerate() {
+        if !r.is_exception() || !usable(r) || r.spec.matches_nothing {
+            continue;
+        }
+        let e = eff.get(i).and_then(Option::as_ref);
+        match exception_addresses(r, e) {
+            Some(range) => addressed.push((range, i)),
+            None if e.is_none() && matches!(r.kind, Kind::Pattern | Kind::Regex) => patterns.push(i),
+            None => {}
+        }
+    }
+    let wins = |exc: &Rule, blk: &Rule| exc.level().zip(blk.level()).is_some_and(|(el, bl)| bl > el);
+    // The exceptions' addresses held by each range: one search per range.
+    let index = IpIndex::of(addressed);
+    for &(b, range) in &ranges {
+        let Some(br) = rules.get(b) else { continue };
+        let mut hits: Vec<usize> = index.overlapping(&range).collect();
+        budget.spend(u64::try_from(hits.len()).unwrap_or(u64::MAX).saturating_add(1))?;
+        hits.sort_unstable();
+        for e in hits {
+            if feeds.get(e) != feeds.get(b) && rules.get(e).is_some_and(|er| wins(er, br)) {
+                c.add(CancelKind::Exception, e, b);
+            }
+        }
+    }
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    // Per address family and feed, the lowest precedence (highest level) of its ranges: a pattern
+    // outranking it may cancel one of them.
+    let mut lowest: Vec<(bool, usize, Level)> = Vec::new();
+    for &(b, range) in &ranges {
+        let Some(bl) = rules.get(b).and_then(Rule::level) else {
+            continue;
+        };
+        match lowest
+            .iter_mut()
+            .find(|(v4, f, _)| *v4 == range.v4 && feeds.get(*f) == feeds.get(b))
+        {
+            Some(l) => l.2 = l.2.max(bl),
+            None => lowest.push((range.v4, b, bl)),
+        }
+    }
+    budget.spend(u64::try_from(patterns.len()).unwrap_or(u64::MAX))?;
+    for e in patterns {
+        let Some(el) = rules.get(e).and_then(Rule::level) else {
+            continue;
+        };
+        let meets = |v4: bool| {
+            lowest
+                .iter()
+                .any(|&(fam, f, bl)| fam == v4 && feeds.get(f) != feeds.get(e) && bl > el)
+        };
+        let Some(er) = rules.get(e) else { continue };
+        if [true, false]
+            .into_iter()
+            .any(|v4| meets(v4) && may_match_address_text(er, v4))
+        {
+            c.unproven(CancelKind::Exception, e);
+        }
+    }
+    Ok(())
 }
 
 /// True when the cross-feed scan takes `r` as an exception pattern: an exception no key stands
@@ -1138,6 +1308,123 @@ mod tests {
         assert_eq!(r.len(), 2);
         let c = cross_feed_cancellations(&r, &[1, 2]);
         assert!(c.cancellers.is_empty(), "{:?}", c.cancellers);
+    }
+
+    /// `plain` feed lines, as a `plain` feed parses them.
+    fn plain(lines: &[&str]) -> Vec<Rule> {
+        use crate::formats::{DomainsAs, Format, parse_line};
+        let mut out = Vec::new();
+        for l in lines {
+            let Line::Items(items) = parse_line(Format::Plain, DomainsAs::Exact, l, false) else {
+                continue;
+            };
+            for i in items {
+                if let Item::Rule(r) = i {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    }
+
+    /// What the reference matcher decides for an answer's address.
+    fn ip_outcome(r: &[Rule], ip: &str) -> crate::matcher::Outcome {
+        let m = crate::matcher::BundleMatcher::new(crate::matcher::BundlePurpose::Block, r.to_vec());
+        let ctx = crate::modifiers::QueryCtx::default();
+        m.match_ip(ip.parse().unwrap(), &ctx).outcome
+    }
+
+    #[test]
+    fn address_exceptions_cancel_ip_ranges_of_other_feeds() {
+        use crate::matcher::Outcome;
+        // `plain` addresses and CIDR blocks are IP ranges, which the matcher meets on an answer's
+        // address: an exception naming an address they hold allows it there.
+        for exception in ["@@||192.0.2.1^", "@@||192.0.2.1^|", "@@|192.0.2.1^"] {
+            let mut r = plain(&["192.0.2.0/24", "192.0.2.1", "198.51.100.0/24"]);
+            r.extend(rules(&[exception]));
+            assert_eq!(r.len(), 4, "{exception}");
+            assert!(r[..3].iter().all(|x| x.kind == Kind::IpRange), "{r:?}");
+            assert_eq!(ip_outcome(&r, "192.0.2.1"), Outcome::Exception, "{exception}");
+            assert_eq!(ip_outcome(&r, "192.0.2.2"), Outcome::Block, "{exception}");
+            let c = cross_feed_cancellations(&r, &[1, 1, 1, 2]);
+            let e = c.get(3).unwrap_or_else(|| panic!("{exception}: {:?}", c.cancellers));
+            assert_eq!(
+                (e.kind, e.count, e.sample.clone(), e.proven),
+                (CancelKind::Exception, 2, vec![0, 1], true),
+                "{exception}"
+            );
+            // Within one feed it cancels nothing of another.
+            let same = cross_feed_cancellations(&r, &[1, 1, 1, 1]);
+            assert!(same.cancellers.is_empty(), "{exception}: {:?}", same.cancellers);
+            // A range that doesn't hold the address isn't cancelled.
+            let other = [r[2].clone(), r[3].clone()];
+            let c = cross_feed_cancellations(&other, &[1, 2]);
+            assert!(c.cancellers.is_empty(), "{exception}: {:?}", c.cancellers);
+        }
+    }
+
+    #[test]
+    fn ip_range_cancellations_follow_precedence() {
+        use crate::matcher::Outcome;
+        // An `$important` range outranks a plain exception, not an `@@…$important` one.
+        let mut r = plain(&["192.0.2.0/24"]);
+        r[0].flags = Flags::B_EXACT.with_important();
+        r.extend(rules(&["@@||192.0.2.1^", "@@||192.0.2.1^$important"]));
+        assert_eq!(r.len(), 3);
+        assert_eq!(ip_outcome(&r[..2], "192.0.2.1"), Outcome::Block);
+        assert_eq!(ip_outcome(&r, "192.0.2.1"), Outcome::Exception);
+        let c = cross_feed_cancellations(&r, &[1, 2, 2]);
+        assert!(c.get(1).is_none(), "{:?}", c.cancellers);
+        assert!(c.sampled(2, 0), "{:?}", c.cancellers);
+        // Nor does a pattern below it meet it.
+        let mut r = plain(&["2001:db8::/32"]);
+        r[0].flags = Flags::B_EXACT.with_important();
+        r.extend(rules(&["@@||2001:db8::1^"]));
+        let c = cross_feed_cancellations(&r, &[1, 2]);
+        assert!(c.cancellers.is_empty(), "{:?}", c.cancellers);
+    }
+
+    #[test]
+    fn patterns_that_may_match_addresses_meet_ip_ranges_unproven() {
+        use crate::matcher::Outcome;
+        // An IPv6 literal stays a pattern, and a regex is one: the scan doesn't enumerate a
+        // range's addresses, so such an exception is reported unproven when a range of its
+        // address family in another feed is below it.
+        for (exception, range, ip) in [
+            ("@@||2001:db8::1^", "2001:db8::/32", "2001:db8::1"),
+            ("@@/^192\\.0\\.2\\.[0-9]+$/", "192.0.2.0/24", "192.0.2.7"),
+        ] {
+            let mut r = plain(&[range]);
+            r.extend(rules(&[exception]));
+            assert_eq!(r.len(), 2, "{exception}");
+            assert!(matches!(r[1].kind, Kind::Pattern | Kind::Regex), "{exception}");
+            assert!(meets_ip_ranges(&r[1]), "{exception}");
+            assert_eq!(ip_outcome(&r, ip), Outcome::Exception, "{exception}");
+            let c = cross_feed_cancellations(&r, &[1, 2]);
+            assert!(!c.capped, "{exception}");
+            let e = c.get(1).unwrap_or_else(|| panic!("{exception}: {:?}", c.cancellers));
+            assert_eq!((e.count, e.proven), (0, false), "{exception}");
+            let same = cross_feed_cancellations(&r, &[1, 1]);
+            assert!(same.cancellers.is_empty(), "{exception}: {:?}", same.cancellers);
+        }
+        // Not against the other address family's ranges, and not for a pattern no address's text
+        // can match.
+        for exception in ["@@||2001:db8::1^", "@@||ads*.example^", "@@/ads[0-9]/"] {
+            let mut r = plain(&["192.0.2.0/24"]);
+            r.extend(rules(&[exception]));
+            assert_eq!(r.len(), 2, "{exception}");
+            let c = cross_feed_cancellations(&r, &[1, 2]);
+            assert!(c.cancellers.is_empty(), "{exception}: {:?}", c.cancellers);
+        }
+        assert!(!meets_ip_ranges(&rules(&["@@||ads*.example^"])[0]));
+        // An exception found cancelling a name of another feed is still unproven: it may cancel
+        // more.
+        let mut r = plain(&["2001:db8::/32"]);
+        r.extend(rules(&["||ads1.example^", "@@/^(ads1\\.example|2001:db8::1)$/"]));
+        assert_eq!(r.len(), 3);
+        let c = cross_feed_cancellations(&r, &[1, 1, 2]);
+        let e = c.get(2).unwrap_or_else(|| panic!("{:?}", c.cancellers));
+        assert_eq!((e.count, e.sample.clone(), e.proven), (1, vec![1], false));
     }
 
     #[test]

@@ -53,7 +53,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use picket_rules::badfilter::{
     CANCELLATION_SAMPLE, CrossFeedReport, ScanLimits, cross_feed_cancellations_within, is_pattern_exception,
-    keyed_equivalent_key,
+    keyed_equivalent_key, meets_ip_ranges,
 };
 use picket_rules::compile::{has_scoped_audience, is_broad, public_suffix_below_tld_section};
 use picket_rules::name::reverse_dotted;
@@ -447,8 +447,9 @@ pub struct CancelScan {
     /// Bundle patterns loaded once per scan (`None` = not loaded yet; `Some(None)` = over
     /// `MAX_PATTERN_RULES` cap; `Some(Some(pats))` = loaded).
     patterns: Option<Option<Arc<Vec<Row>>>>,
-    /// Bundle IP rules loaded once per scan when an IP canceller is encountered (`None` = not
-    /// loaded yet; `Some(None)` = over `MAX_RELATED` cap; `Some(Some(ips))` = loaded).
+    /// Bundle IP rules loaded once per scan when a canceller that meets them is encountered
+    /// (`None` = not loaded yet; `Some(None)` = over `MAX_RELATED` cap; `Some(Some(ips))` =
+    /// loaded).
     ip_rules: Option<Option<Arc<Vec<Row>>>>,
 }
 
@@ -692,15 +693,17 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             let entries = cx.entries.clone();
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
             let mut patterns = scan.patterns.take();
-            let (out, patterns_back) = cx
+            let mut ip_rules = scan.ip_rules.take();
+            let (out, patterns_back, ip_rules_back) = cx
                 .db
                 .read(move |c| {
-                    let out =
-                        scan_patterns(c, &View::new(&entries, &spec, &runs), &mut patterns, chunk, work)?;
-                    Ok::<_, anyhow::Error>((out, patterns))
+                    let view = View::new(&entries, &spec, &runs);
+                    let out = scan_patterns(c, &view, &mut patterns, &mut ip_rules, chunk, work)?;
+                    Ok::<_, anyhow::Error>((out, patterns, ip_rules))
                 })
                 .await?;
             scan.patterns = patterns_back;
+            scan.ip_rules = ip_rules_back;
             scan.work_left = scan.work_left.saturating_sub(out.spent);
             scan.gaps.extend(out.gaps);
             scan.pending.extend(out.pending);
@@ -962,8 +965,8 @@ struct ChunkOut {
 
 /// Scans one chunk of cancellers within `work`. Keyed and `$badfilter` cancellers meet the rules
 /// they can cancel (their keys, the keys above and, with a subdomain flag, below them, every
-/// pattern, the IP rules when one is an IP rule); exception patterns are left for
-/// [`scan_patterns`] and the key sweep.
+/// pattern, the IP rules when one is an IP rule or an exception with an address); exception
+/// patterns are left for [`scan_patterns`] and the key sweep.
 fn scan_chunk(
     c: &rusqlite::Connection,
     view: &View<'_>,
@@ -1020,7 +1023,7 @@ fn scan_chunk(
                 }
                 lookup_keys.insert(k);
             }
-            if matches!(r.rule.key_kind(), Kind::IpLiteral | Kind::IpRange) {
+            if matches!(r.rule.key_kind(), Kind::IpLiteral | Kind::IpRange) || meets_ip_ranges(&r.rule) {
                 ip_cancellers.push(r.order.clone());
             }
         }
@@ -1164,12 +1167,14 @@ struct PatternsOut {
     spent: u64,
 }
 
-/// Scans exception patterns against the block patterns (their keyed-equivalent ones included)
-/// within `work`; the key sweep then meets them with the keyed blocks.
+/// Scans exception patterns against the block patterns (their keyed-equivalent ones included) and,
+/// for those that may match an address's text, the IP ranges, within `work`; the key sweep then
+/// meets them with the keyed blocks.
 fn scan_patterns(
     c: &rusqlite::Connection,
     view: &View<'_>,
     cached_patterns: &mut Option<Option<Arc<Vec<Row>>>>,
+    cached_ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
     pats: Vec<Row>,
     work: u64,
 ) -> Result<PatternsOut> {
@@ -1196,12 +1201,32 @@ fn scan_patterns(
         out.gaps.insert(gap::PATTERNS);
     }
     let blocks = blocks.unwrap_or_default();
-    let no_blocks = blocks.is_empty();
+    let near_ips: Vec<bool> = pats.iter().map(|r| meets_ip_ranges(&r.rule)).collect();
+    let mut ranges: Vec<Row> = Vec::new();
+    let mut ips_missing = false;
+    if near_ips.contains(&true) {
+        if cached_ip_rules.is_none() {
+            let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
+            *cached_ip_rules = Some(loaded);
+        }
+        match cached_ip_rules.as_ref().and_then(Option::as_ref) {
+            Some(ips) => {
+                for r in ips.iter() {
+                    if r.rule.kind == Kind::IpRange && !r.rule.is_exception() {
+                        ranges.push(r.clone());
+                    }
+                }
+            }
+            None => ips_missing = true,
+        }
+    }
+    let no_blocks = blocks.is_empty() && ranges.is_empty();
     let mut rows: Vec<Row> = pats.clone();
     rows.extend(blocks);
+    rows.extend(ranges);
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
-    // No block pattern: nothing for the scanner to find.
+    // No block pattern or IP range: nothing for the scanner to find.
     let report = if no_blocks {
         CrossFeedReport::default()
     } else {
@@ -1219,6 +1244,9 @@ fn scan_patterns(
         out.gaps.insert(gap::WORK);
     }
     let complete = out.gaps.is_empty();
+    if ips_missing {
+        out.gaps.insert(gap::IPS);
+    }
     let mut need_raw: Vec<&Row> = Vec::new();
     for i in 0..pats.len() {
         if let Some(rep) = report.get(i) {
@@ -1230,7 +1258,9 @@ fn scan_patterns(
         }
     }
     let raw_map = resolve_raw_batch(c, view, &need_raw)?;
-    for (i, row) in pats.into_iter().enumerate() {
+    for (i, (row, near)) in pats.into_iter().zip(near_ips).enumerate() {
+        // Undecided against the IP ranges (or without them): it may cancel more.
+        let decided = report.get(i).is_none_or(|r| r.proven) && !(ips_missing && near);
         let (count, sample) = match report.get(i) {
             Some(rep) => (
                 rep.count,
@@ -1252,7 +1282,7 @@ fn scan_patterns(
         out.pending.push(Pending {
             row,
             count,
-            complete,
+            complete: complete && decided,
             sample,
         });
     }
