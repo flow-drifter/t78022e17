@@ -1594,6 +1594,35 @@ struct BackoffEntry {
     failures: u32,
     next_try: Instant,
     last_error: String,
+    /// What the failed attempt ran with: an attempt with other inputs ignores this entry.
+    inputs: AttemptInputs,
+}
+
+/// What a backed-off attempt ran with.
+#[derive(Debug, PartialEq, Eq)]
+enum AttemptInputs {
+    /// The release download every AP's deploy shares.
+    Release(GuardReleaseOffer),
+    /// One AP's deploy.
+    Deploy {
+        offer: GuardReleaseOffer,
+        device_id: Option<String>,
+        ip: Ipv4Addr,
+        report_url: String,
+        pin_sha256: String,
+    },
+}
+
+impl AttemptInputs {
+    fn deploy(ctx: &ReconcileCtx<'_>, target: &ApGuardTarget, offer: &GuardReleaseOffer) -> Self {
+        Self::Deploy {
+            offer: offer.clone(),
+            device_id: target.device_id.clone(),
+            ip: target.ip,
+            report_url: ctx.report_url.to_owned(),
+            pin_sha256: ctx.pin_sha256.to_owned(),
+        }
+    }
 }
 
 struct ActiveReceiver {
@@ -1833,6 +1862,17 @@ struct ReconcileCtx<'a> {
 
 type FailedCondition = (String, Option<String>, Option<serde_json::Value>);
 
+/// The entry `key` holds for an attempt with `inputs`. One left by an attempt with other inputs (an
+/// older release offer; the AP under another device id or address; another report URL or pin)
+/// counts as none, so its delay, failure count and error don't carry over.
+fn retry_backoff<'b>(
+    backoff: &'b BTreeMap<String, BackoffEntry>,
+    key: &str,
+    inputs: &AttemptInputs,
+) -> Option<&'b BackoffEntry> {
+    backoff.get(key).filter(|b| b.inputs == *inputs)
+}
+
 fn compute_retry_backoff(prev_failures: u32) -> (u32, Instant) {
     let failures = prev_failures.saturating_add(1);
     let wait = INITIAL_RETRY_BACKOFF
@@ -1992,7 +2032,8 @@ async fn ensure_guard_binary_cached<'a>(
     now_mono: Instant,
 ) -> Result<&'a [u8], &'a str> {
     if cache.is_none() {
-        if let Some(b) = ctx.backoff.get("release")
+        let inputs = AttemptInputs::Release(offer.clone());
+        if let Some(b) = retry_backoff(ctx.backoff, "release", &inputs)
             && now_mono < b.next_try
         {
             *cache = Some(Err(b.last_error.clone()));
@@ -2005,14 +2046,15 @@ async fn ensure_guard_binary_cached<'a>(
                 Err(e) => {
                     let err_text = crate::diag::cap_chain(&e);
                     tracing::warn!(error = %err_text, "AP guard binary download/verify failed");
-                    let prev_failures = ctx.backoff.get("release").map_or(0, |b| b.failures);
-                    let (failures, next_try) = compute_retry_backoff(prev_failures);
+                    let prev = retry_backoff(ctx.backoff, "release", &inputs);
+                    let (failures, next_try) = compute_retry_backoff(prev.map_or(0, |b| b.failures));
                     ctx.backoff.insert(
                         "release".to_owned(),
                         BackoffEntry {
                             failures,
                             next_try,
                             last_error: err_text.clone(),
+                            inputs,
                         },
                     );
                     *cache = Some(Err(err_text));
@@ -2117,14 +2159,16 @@ async fn record_ap_deploy_outcome(
                 error = %err_text,
                 "AP picket-unifi-guard deploy/update failed"
             );
-            let prev_failures = ctx.backoff.get(&target.mac).map_or(0, |b| b.failures);
-            let (failures, next_try) = compute_retry_backoff(prev_failures);
+            let inputs = AttemptInputs::deploy(ctx, target, offer);
+            let prev = retry_backoff(ctx.backoff, &target.mac, &inputs);
+            let (failures, next_try) = compute_retry_backoff(prev.map_or(0, |b| b.failures));
             ctx.backoff.insert(
                 target.mac.clone(),
                 BackoffEntry {
                     failures,
                     next_try,
                     last_error: err_text.clone(),
+                    inputs,
                 },
             );
             failed_conditions.push((
@@ -2249,7 +2293,8 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
         }
 
         let now_mono = Instant::now();
-        if let Some(b) = ctx.backoff.get(&target.mac)
+        let inputs = AttemptInputs::deploy(ctx, target, offer);
+        if let Some(b) = retry_backoff(ctx.backoff, &target.mac, &inputs)
             && now_mono < b.next_try
         {
             failed_conditions.push((
@@ -2924,9 +2969,8 @@ mod tests {
             &self.running.edge
         }
 
-        async fn reconcile(&mut self, desired: &ApGuardDesired) {
-            let eligible: Vec<&ApGuardTarget> = desired.targets.as_deref().unwrap_or(&[]).iter().collect();
-            let mut ctx = ReconcileCtx {
+        fn ctx(&mut self) -> ReconcileCtx<'_> {
+            ReconcileCtx {
                 edge: &self.running.edge,
                 cfg: &self.cfg,
                 base_dir: &self.base_dir,
@@ -2938,8 +2982,35 @@ mod tests {
                 tokens: &self.tokens,
                 deploy_state: &mut self.deploy_state,
                 backoff: &mut self.backoff,
+            }
+        }
+
+        async fn reconcile(&mut self, desired: &ApGuardDesired) {
+            let eligible: Vec<&ApGuardTarget> = desired.targets.as_deref().unwrap_or(&[]).iter().collect();
+            reconcile_once(&mut self.ctx(), desired, &eligible).await;
+        }
+
+        /// Core offers `offer` for `targets`, and the worker reconciles that.
+        async fn reconcile_offer(&mut self, offer: &GuardReleaseOffer, targets: &[ApGuardTarget]) {
+            let desired = ApGuardDesired {
+                guard_release: Some(offer.clone()),
+                targets: Some(targets.to_vec()),
             };
-            reconcile_once(&mut ctx, desired, &eligible).await;
+            self.edge().ap_guard.set_desired(desired.clone());
+            self.reconcile(&desired).await;
+        }
+
+        /// Records a deploy of `offer` to `target` failing, as an SSH error would.
+        async fn fail_deploy(&mut self, target: &ApGuardTarget, offer: &GuardReleaseOffer) {
+            record_ap_deploy_outcome(
+                &mut self.ctx(),
+                target,
+                offer,
+                Timestamp::now(),
+                Err(anyhow!("ssh refused")),
+                &mut Vec::new(),
+            )
+            .await;
         }
 
         fn deploy_failures(&self) -> Vec<Option<String>> {
@@ -2950,6 +3021,17 @@ mod tests {
                 .filter(|c| c.kind == AP_GUARD_DEPLOY_FAILED)
                 .map(|c| c.key)
                 .collect()
+        }
+
+        fn failure_detail(&self, key: &str) -> serde_json::Value {
+            self.edge()
+                .conditions
+                .snapshot()
+                .into_iter()
+                .filter(|c| c.kind == AP_GUARD_DEPLOY_FAILED)
+                .find(|c| c.key.as_deref() == Some(key))
+                .and_then(|c| c.detail)
+                .unwrap()
         }
 
         fn applied(&self, mac: &str) -> Option<ApGuardResult> {
@@ -3122,6 +3204,117 @@ mod tests {
         h.set_applied(&target.mac, reported.clone()).await;
         h.reconcile(&desired).await;
         assert_eq!(h.applied(&target.mac), Some(reported));
+
+        h.running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_new_release_offer_is_fetched_at_once_and_counts_its_failures_afresh() {
+        let mut h = Harness::start().await;
+        h.activate(true);
+        let target = ap_target();
+        let targets = std::slice::from_ref(&target);
+        let old = undeliverable_offer();
+
+        // A failed download backs off: the same offer again waits, its failure count unchanged.
+        h.reconcile_offer(&old, targets).await;
+        h.reconcile_offer(&old, targets).await;
+        assert_eq!(h.backoff["release"].failures, 1);
+        assert_eq!(h.backoff["release"].inputs, AttemptInputs::Release(old.clone()));
+        assert_eq!(h.failure_detail("release")["version"], "0.1.1");
+
+        // Once its delay is out, the same offer is tried again and counts on.
+        h.backoff.get_mut("release").unwrap().next_try = Instant::now();
+        h.reconcile_offer(&old, targets).await;
+        assert_eq!(h.backoff["release"].failures, 2);
+
+        // A new offer while that waits: fetched at once, its first failure counted from the
+        // initial delay, and shown with its own error only.
+        let new = GuardReleaseOffer {
+            version: "0.1.2".into(),
+            ..old.clone()
+        };
+        h.reconcile_offer(&new, targets).await;
+        let entry = &h.backoff["release"];
+        assert_eq!(entry.inputs, AttemptInputs::Release(new.clone()));
+        assert_eq!(entry.failures, 1);
+        assert!(entry.next_try <= Instant::now() + INITIAL_RETRY_BACKOFF);
+        let detail = h.failure_detail("release");
+        assert_eq!(detail["version"], "0.1.2");
+        let error = detail["error"].as_str().unwrap();
+        assert!(error.contains("0.1.2") && !error.contains("0.1.1"), "{error}");
+
+        // Another binary under the same version is a new offer too.
+        let rebuilt = GuardReleaseOffer {
+            binary_blake3: "c".into(),
+            ..new.clone()
+        };
+        h.reconcile_offer(&rebuilt, targets).await;
+        assert_eq!(h.backoff["release"].inputs, AttemptInputs::Release(rebuilt));
+        assert_eq!(h.backoff["release"].failures, 1);
+
+        h.running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_changed_target_or_release_is_deployed_at_once_and_only_its_backoff_restarts() {
+        let mut h = Harness::start().await;
+        h.activate(true);
+        let offer = undeliverable_offer();
+        let a = ap_target();
+        let b = ApGuardTarget {
+            mac: "02:00:00:00:00:02".into(),
+            device_id: Some("dev-2".into()),
+            ip: Ipv4Addr::new(192, 0, 2, 21),
+            ..ap_target()
+        };
+        for t in [&a, &a, &b, &b] {
+            h.fail_deploy(t, &offer).await;
+        }
+        let failures = |h: &Harness| (h.backoff[&a.mac].failures, h.backoff[&b.mac].failures);
+        assert_eq!(failures(&h), (2, 2));
+
+        // Unchanged, both wait out their delay, each showing its own failure; no deploy starts.
+        h.reconcile_offer(&offer, &[b.clone(), a.clone()]).await;
+        let mut failing = h.deploy_failures();
+        failing.sort();
+        assert_eq!(failing, vec![Some(a.mac.clone()), Some(b.mac.clone())]);
+        assert!(!h.backoff.contains_key("release"));
+        assert_eq!(h.failure_detail(&b.mac)["error"], "ssh refused");
+        assert_eq!(h.failure_detail(&b.mac)["failures"], 2);
+
+        // A at a new address is tried at once (failing here at the download), with no failure of
+        // its old address shown, while B still waits.
+        let a_moved = ApGuardTarget {
+            ip: Ipv4Addr::new(192, 0, 2, 30),
+            ..a.clone()
+        };
+        h.reconcile_offer(&offer, &[b.clone(), a_moved.clone()]).await;
+        let mut failing = h.deploy_failures();
+        failing.sort();
+        assert_eq!(failing, vec![Some(b.mac.clone()), Some("release".to_owned())]);
+
+        // A's next failure counts from the initial delay; B's count stands.
+        h.fail_deploy(&a_moved, &offer).await;
+        assert_eq!(failures(&h), (1, 2));
+
+        // So does B's under a new device id (the AP re-adopted).
+        let b_readopted = ApGuardTarget {
+            device_id: Some("dev-3".into()),
+            ..b.clone()
+        };
+        h.fail_deploy(&b_readopted, &offer).await;
+        assert_eq!(failures(&h), (1, 1));
+
+        // A new release while both wait: deployed at once, no old error shown against it.
+        let new = GuardReleaseOffer {
+            version: "0.1.2".into(),
+            ..offer.clone()
+        };
+        h.reconcile_offer(&new, &[b_readopted.clone(), a_moved.clone()])
+            .await;
+        assert_eq!(h.deploy_failures(), vec![Some("release".to_owned())]);
+        assert_eq!(h.failure_detail("release")["version"], "0.1.2");
 
         h.running.shutdown().await;
     }
