@@ -460,7 +460,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     await act(async () => {
       vi.advanceTimersByTime(600);
     });
-    expect(edgeRequests.length).toBe(countBeforePause);
+    expect(edgeRequests).toHaveLength(countBeforePause);
     expect(scroller.scrollTop).toBe(240);
     expect(screen.getByText("live follow newest row")).toBeInTheDocument();
     expect(screen.getByText("Dropped log entries")).toBeInTheDocument();

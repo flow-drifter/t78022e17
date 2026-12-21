@@ -1446,7 +1446,7 @@ function WireExamplesSection({
     try {
       const raw = atob(ex.wire);
       const bytes = new Uint8Array(raw.length);
-      for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+      for (let i = 0; i < raw.length; i++) bytes[i] = raw.codePointAt(i) ?? 0;
       saveBlob(new Blob([bytes], { type: "application/octet-stream" }), `picket-wire-mismatch-${index + 1}.bin`);
     } catch {
       setDecodeError("Could not decode stored base64 wire payload.");

@@ -1069,7 +1069,7 @@ fn build_new_allow(
                 profile: None,
                 block_time: None,
                 block_ttl: None,
-                addresses: ctx.addrs.iter().map(|a| a.to_string()).collect(),
+                addresses: ctx.addrs.iter().map(ToString::to_string).collect(),
                 created_at: ctx.now,
                 expires_at: end,
                 extra: Default::default(),
