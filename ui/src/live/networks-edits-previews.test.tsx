@@ -530,6 +530,9 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.getByText(/Removes the default profile/i)).toHaveTextContent("Kids Strict");
     expect(screen.getByText(/may lose DNS resolution/i)).toBeInTheDocument();
     expect(screen.queryByText(/leave DNS to UniFi|returns DNS to UniFi/i)).not.toBeInTheDocument();
+    // Removing the saved default removes every additional profile, so none can be kept (#1509).
+    expect(screen.queryByText("Saved additional profiles (inactive without default profile)")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Kids Strict/i })).not.toBeInTheDocument();
 
     // Cancel discards removal without calling preview or save.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -973,6 +976,73 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
     const previewCall = api.calls.find((c) => c.method === "POST" && c.path === "/unifi/preview");
     expect(previewCall?.body).toMatchObject({
+      upsert: [],
+      delete: ["b-orphan"],
+    });
+  });
+
+  it("deletes every additional binding when a stale orphan selection meets a saved default profile (#1509)", async () => {
+    let bindings = [makeBinding({ id: "b-orphan", profile: "kids", additional: true, state: "needs_network_profile" })];
+    const api = mockApi(
+      baseNetworkRoutes({
+        bindings: () => bindings,
+        extra: [{
+          method: "POST",
+          path: "/unifi/preview",
+          body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+        }],
+      }),
+    );
+    const { qc } = renderLive("/networks/e1%3Alan/settings");
+
+    // Uncheck and re-check the orphaned profile, leaving a draft that keeps it.
+    const orphanCheckbox = await screen.findByRole("checkbox", { name: /Kids Strict/i });
+    fireEvent.click(orphanCheckbox);
+    fireEvent.click(orphanCheckbox);
+    expect(orphanCheckbox).toBeChecked();
+
+    // A default profile is assigned elsewhere; the draft now removes it.
+    bindings = [
+      makeBinding({ id: "b1", profile: "home" }),
+      makeBinding({ id: "b-orphan", profile: "kids", additional: true }),
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi"] });
+    expect(await screen.findByText("Removing network profile assignment")).toBeInTheDocument();
+    expect(screen.queryByText("Saved additional profiles (inactive without default profile)")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox", { name: /Kids Strict/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await screen.findByText(/Preview ready/);
+    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
+      upsert: [],
+      delete: ["b-orphan", "b1"],
+    });
+  });
+
+  it("keeps removal of orphaned additional profiles when profiles cannot be read (#1509)", async () => {
+    const api = mockApi(
+      baseNetworkRoutes({
+        bindings: () => [
+          makeBinding({ id: "b-orphan", profile: "kids", additional: true, state: "needs_network_profile" }),
+        ],
+        profiles: () => reply(503, { error: { code: "unavailable", message: "Unavailable" } }),
+        extra: [{
+          method: "POST",
+          path: "/unifi/preview",
+          body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+        }],
+      }),
+    );
+    renderLive("/networks/e1%3Alan/settings");
+    await screen.findByText("Could not load profiles");
+    expect(screen.getByText("Saved additional profiles (inactive without default profile)")).toBeInTheDocument();
+    const orphanCheckbox = screen.getByRole("checkbox", { name: /kids/i });
+    expect(orphanCheckbox).toBeChecked();
+
+    fireEvent.click(orphanCheckbox);
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await screen.findByText(/Preview ready/);
+    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
       upsert: [],
       delete: ["b-orphan"],
     });
