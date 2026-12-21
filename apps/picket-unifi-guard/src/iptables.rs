@@ -2355,9 +2355,8 @@ COMMIT
 
     /// Parses synthetic `*nat` rule lines; `sets` gives the members of each listed ipset.
     fn snat_coverage(rules: &str, sets: &[(&str, &str)]) -> BackstopSnatCoverage {
-        let save = format!(
-            "*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{rules}COMMIT\n"
-        );
+        let save =
+            format!("*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{rules}COMMIT\n");
         let dump = parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap();
         backstop_snat_coverage_from_dump_with(&dump, Ipv4Addr::new(192, 0, 2, 1), &mut |name| {
             let (_, members) = sets.iter().find(|(set, _)| *set == name).unwrap();

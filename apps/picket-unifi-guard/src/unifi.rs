@@ -2161,7 +2161,9 @@ mod tests {
         ];
         assert_eq!(backstop_wan_count(&ledger), 1);
 
-        ledger.resources.push(nat_rule("nat:block_gw:wan2", "rule-5", false));
+        ledger
+            .resources
+            .push(nat_rule("nat:block_gw:wan2", "rule-5", false));
         assert_eq!(backstop_wan_count(&ledger), 2);
     }
 
