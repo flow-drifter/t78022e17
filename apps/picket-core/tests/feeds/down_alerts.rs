@@ -45,15 +45,17 @@ async fn alert(c: &Core, key: &str) -> Option<Alert> {
     c.state.alerts.get_by_key(key).await.unwrap()
 }
 
-/// Checks `feed` through its provider now and waits until the check is recorded and the
-/// provider and feed are free. Once the clock has moved, the provider's own retry may be due
-/// too: the scheduler can start that check first, and "Check now" then answers `queued` or
-/// `scheduled` behind it. Either way a check runs at the current time.
-async fn check(c: &Core, feed: &str) {
+/// Moves the clock on by `by`, checks `feed` through its provider and waits until a check at
+/// the new time is recorded and the provider and feed are free. Once the clock has moved, the
+/// provider's own retry may be due too: the scheduler can start that check first, and "Check
+/// now" then answers `queued` or `scheduled` behind it. The checks are counted before the clock
+/// moves (when none can be due), so either check counts.
+async fn check_after(c: &Core, time: &ManualTime, by: Duration, feed: &str) {
     let provider = c.state.feeds.def(feed).and_then(|d| d.provider).unwrap();
     let free = || async { !c.state.feeds.is_checking(&provider) && !c.state.feeds.is_busy(feed) };
     wait_until("the provider and feed to be free", free).await;
     let before = checks(c, feed).await;
+    time.advance(by);
     let body = check_provider(c, &provider).await;
     assert!(
         ["started", "queued", "scheduled"].contains(&body["result"].as_str().unwrap()),
@@ -80,12 +82,10 @@ async fn raised_after(
     wait: Duration,
     title: &str,
 ) -> Alert {
-    time.advance(wait - MINUTE);
-    check(c, feed).await;
+    check_after(c, time, wait - MINUTE, feed).await;
     assert!(alert(c, key).await.is_none(), "{key} raised before its delay");
 
-    time.advance(MINUTE);
-    check(c, feed).await;
+    check_after(c, time, MINUTE, feed).await;
     let a = alert(c, key).await.expect("raised once its delay has passed");
     assert_eq!(a.state, AlertState::Open);
     assert_eq!(a.title, title);
@@ -97,7 +97,7 @@ async fn raised_after(
         a.details
     );
 
-    check(c, feed).await;
+    check_after(c, time, Duration::ZERO, feed).await;
     let again = alert(c, key).await.unwrap();
     assert_eq!(again.state, AlertState::Open);
     assert_eq!((again.id, again.count, &again.title), (a.id, 1, &a.title));
@@ -142,7 +142,7 @@ async fn provider_down(delay: Option<&str>, wait: Duration) {
     assert!(alert(&c, "feed_down:down").await.is_none());
 
     ok.store(true, Ordering::SeqCst);
-    check(&c, "down").await;
+    check_after(&c, &time, Duration::ZERO, "down").await;
     let a = alert(&c, "feed_provider_down:down").await.unwrap();
     assert_eq!(a.state, AlertState::Resolved);
 }
@@ -188,7 +188,7 @@ async fn feed_down(delay: Option<&str>, wait: Duration) {
 
     // The streak begins with the first check that misses the file.
     repo.lock().unwrap().set(2, &[("good.txt", "a.example\n")]);
-    check(&c, "two-gone").await;
+    check_after(&c, &time, Duration::ZERO, "two-gone").await;
     assert!(alert(&c, "feed_down:two-gone").await.is_none());
 
     let name = c.state.feeds.def("two-gone").unwrap().name;
@@ -208,7 +208,7 @@ async fn feed_down(delay: Option<&str>, wait: Duration) {
     repo.lock()
         .unwrap()
         .set(3, &[("good.txt", "a.example\n"), ("gone.txt", "b.example\n")]);
-    check(&c, "two-gone").await;
+    check_after(&c, &time, Duration::ZERO, "two-gone").await;
     let a = alert(&c, "feed_down:two-gone").await.unwrap();
     assert_eq!(a.state, AlertState::Resolved);
 }
