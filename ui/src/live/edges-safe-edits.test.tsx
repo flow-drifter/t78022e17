@@ -49,6 +49,51 @@ function baseSettings() {
   };
 }
 
+/** Gateway e1's list entry, pending list and status, read from `stored` so they follow its changes. */
+function gatewayReadRoutes(stored: () => Record<string, unknown>): Route[] {
+  return [
+    {
+      method: "GET",
+      path: "/edges",
+      pure: true,
+      body: () => ({
+        items: [
+          {
+            id: "e1",
+            name: stored().name,
+            key: stored().key,
+            auto_update: true,
+            firewall: { ack_wait_ms: 20 },
+            status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
+          },
+        ],
+        next_cursor: null,
+      }),
+    },
+    { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+    {
+      method: "GET",
+      path: "/edges/e1/status",
+      pure: true,
+      body: () => ({ edge: "e1", name: stored().name, online: true, last_seen: T0, conditions: [], requests: [], events: [] }),
+    },
+  ];
+}
+
+/** The UniFi reads a gateway's settings page makes beside its controller. */
+const UNIFI_PAGE_ROUTES: Route[] = [
+  { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+  { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+  { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+  { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+];
+
+/** The secrets and trust stores the controller form offers. */
+const CONTROLLER_FORM_ROUTES: Route[] = [
+  { method: "GET", path: "/secrets", pure: true, body: { items: [{ name: "unifi-key" }] } },
+  { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null } },
+];
+
 function makeController(overrides: Partial<ControllerView> = {}): ControllerView {
   return {
     edge: "e1",
@@ -278,31 +323,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     const putCalls: Array<{ body: Record<string, unknown>; baseRevision: string | null }> = [];
 
     mockApi([
-      {
-        method: "GET",
-        path: "/edges",
-        pure: true,
-        body: () => ({
-          items: [
-            {
-              id: "e1",
-              name: stored.name,
-              key: stored.key,
-              auto_update: true,
-              firewall: { ack_wait_ms: 20 },
-              status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
-            },
-          ],
-          next_cursor: null,
-        }),
-      },
-      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/edges/e1/status",
-        pure: true,
-        body: () => ({ edge: "e1", name: stored.name, online: true, last_seen: T0, conditions: [], requests: [], events: [] }),
-      },
+      ...gatewayReadRoutes(() => stored),
       {
         method: "GET",
         path: "/edges/e1/resolved",
@@ -408,31 +429,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     mockApi([
       ...auth.routes,
-      {
-        method: "GET",
-        path: "/edges",
-        pure: true,
-        body: () => ({
-          items: [
-            {
-              id: "e1",
-              name: stored.name,
-              key: stored.key,
-              auto_update: true,
-              firewall: { ack_wait_ms: 20 },
-              status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
-            },
-          ],
-          next_cursor: null,
-        }),
-      },
-      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/edges/e1/status",
-        pure: true,
-        body: () => ({ edge: "e1", name: stored.name, online: true, last_seen: T0, conditions: [], requests: [], events: [] }),
-      },
+      ...gatewayReadRoutes(() => stored),
       {
         method: "GET",
         path: "/edges/e1/resolved",
@@ -456,10 +453,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
         },
       },
       { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
-      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
-      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
-      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
-      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+      ...UNIFI_PAGE_ROUTES,
     ]);
 
     renderLive("/unifi/e1/settings");
@@ -594,12 +588,8 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
           return controller;
         },
       },
-      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
-      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
-      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
-      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
-      { method: "GET", path: "/secrets", pure: true, body: { items: [{ name: "unifi-key" }] } },
-      { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null } },
+      ...UNIFI_PAGE_ROUTES,
+      ...CONTROLLER_FORM_ROUTES,
     ]);
 
     renderLive("/unifi/e1/settings");
