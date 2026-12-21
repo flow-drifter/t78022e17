@@ -1444,18 +1444,15 @@ enum Entry {
 
 impl Ctx {
     /// The domain keys of the bundle-wide rules (their rich rules follow the orders and the
-    /// entity table, so every build recomputes them).
+    /// entity table, so every build recomputes them). A `$badfilter` rule's key is its target's,
+    /// as [`source::touch`] gives it: a `$badfilter,dnsrewrite` rule compiles there as a rewrite.
     fn wide_keys(&self) -> Vec<String> {
         let mut v: Vec<String> = self
             .wide
             .orders
             .keys()
             .chain(self.wide.refused.iter())
-            .filter_map(|o| match o.kind {
-                "name" | "host_mapping" => Some(o.key.clone()),
-                "ip_literal" => Some(picket_rules::name::reverse_dotted(&o.key)),
-                _ => None,
-            })
+            .filter_map(|o| source::touch(o.kind, &o.key, o.rule_type, o.flags, &o.value_json).key)
             .collect();
         v.extend(self.wide.entity_keys.iter().cloned());
         v.sort();
