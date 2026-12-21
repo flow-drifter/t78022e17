@@ -315,6 +315,8 @@ impl Prepared {
                     &ProxyRef {
                         def: proxy.clone(),
                         trust,
+                        // A run reports no reach.
+                        epoch: 0,
                     },
                     credentials,
                 )
@@ -503,7 +505,7 @@ impl Dialer for OneProxy {
         })
     }
 
-    fn http_outcome(&self, _proxy: &str, _answered: bool) {}
+    fn http_outcome(&self, _proxy: &str, _epoch: u64, _answered: bool) {}
 }
 
 /// Core's DNS server client, every query through the run's proxy when there is one: core

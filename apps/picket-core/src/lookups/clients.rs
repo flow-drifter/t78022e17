@@ -152,8 +152,11 @@ impl picket_lookup::Clock for WallClock {
 /// `dns_group`. A provider with neither follows core's resolver.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderRoute {
+    /// The proxy, the epoch of its endpoint the route was read for (`ProxyDialer::epoch_of`),
+    /// and the route.
     Proxy(
         String,
+        u64,
         Result<crate::modules::download::client::HttpRoute, String>,
     ),
     Group(crate::modules::download::client::resolver::ResolverGroup),
@@ -192,13 +195,14 @@ impl LiveOptions {
         let mut opts = (*g.1).clone();
         let opts = match g.2.get(provider) {
             None => Ok(opts),
-            Some(ProviderRoute::Proxy(_, Err(e))) => Err(e.clone()),
-            Some(ProviderRoute::Proxy(id, Ok(route))) => {
+            Some(ProviderRoute::Proxy(_, _, Err(e))) => Err(e.clone()),
+            Some(ProviderRoute::Proxy(id, epoch, Ok(route))) => {
                 // The proxy resolves the destination's name: no resolver, no host overrides.
                 opts.proxy = Some(route.clone());
                 // Its requests tell core's dialer whether they reached the proxy (#303).
                 opts.proxy_watch = opts.dialer.clone().map(|dialer| ProxyWatch {
                     proxy: id.clone(),
+                    epoch: *epoch,
                     dialer,
                 });
                 opts.resolver = None;

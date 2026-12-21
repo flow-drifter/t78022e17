@@ -211,7 +211,8 @@ impl RefsRetry {
                     if r_.load().loaded {
                         return Ok(());
                     }
-                    let r = shared::load_refs(c).map_err(CoreError::Other)?;
+                    let mut r = shared::load_refs(c).map_err(CoreError::Other)?;
+                    r.carry_epochs(&r_.load());
                     let s = crate::settings::load(c).map_err(CoreError::Other)?;
                     s_.store(Arc::new(s));
                     r_.store(Arc::new(r));
@@ -311,10 +312,11 @@ impl ConfigStore {
 
     /// Reads the shared references from core.db (at start; commits publish them afterwards).
     pub async fn load_refs(&self) -> CoreResult<()> {
-        let refs = self
+        let mut refs = self
             .db
             .read(|c| shared::load_refs(c).map_err(CoreError::Other))
             .await?;
+        refs.carry_epochs(&self.refs.load());
         self.refs.store(Arc::new(refs));
         Ok(())
     }
@@ -360,11 +362,6 @@ impl ConfigStore {
     /// Core's sender-specific kernel route selector.
     pub fn routes(&self) -> Arc<picket_proxy::RouteSelector> {
         Arc::clone(&self.routes)
-    }
-
-    /// Forgets the reach of proxies `keep` refuses (deleted ones, #66).
-    pub fn retain_proxy_reach(&self, keep: impl Fn(&str) -> bool) {
-        self.dialer.retain_reach(keep);
     }
 
     /// The changes of each proxy's reach as core's connections find them (#66): taken once,
@@ -854,8 +851,10 @@ impl Publisher {
             Some(Err(e)) => Err(e.context("reading the settings after a commit")),
         };
         match loaded {
-            Ok(r) => {
-                if **self.refs.load() != r {
+            Ok(mut r) => {
+                let before = self.refs.load();
+                r.carry_epochs(&before);
+                if **before != r {
                     self.refs.store(Arc::new(r));
                 }
             }

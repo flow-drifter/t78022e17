@@ -188,6 +188,9 @@ pub struct HttpOptions {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProxyWatch {
     pub proxy: String,
+    /// The dialer's opaque identity of the proxy's endpoint this client was built for: an
+    /// outcome reported for an endpoint the proxy no longer has counts for nothing.
+    pub epoch: u64,
     pub dialer: crate::client::resolver::Dialers,
 }
 
@@ -199,7 +202,7 @@ impl ProxyWatch {
         let mut unfinished = Unfinished(Some(self));
         let sent = sent.await;
         unfinished.0 = None;
-        self.dialer.0.http_outcome(&self.proxy, sent.is_ok());
+        self.dialer.0.http_outcome(&self.proxy, self.epoch, sent.is_ok());
         sent
     }
 }
@@ -210,7 +213,7 @@ struct Unfinished<'a>(Option<&'a ProxyWatch>);
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
         if let Some(watch) = self.0 {
-            watch.dialer.0.http_outcome(&watch.proxy, false);
+            watch.dialer.0.http_outcome(&watch.proxy, watch.epoch, false);
         }
     }
 }
@@ -799,9 +802,10 @@ pub mod resolver {
             deadline: tokio::time::Instant,
         ) -> futures_util::future::BoxFuture<'static, std::io::Result<picket_proxy::Tunnel>>;
 
-        /// A request through `proxy` on an HTTP client of its own (reqwest's proxy) got an
-        /// answer (`answered`), or failed or was given up first, the hop unknown (#303).
-        fn http_outcome(&self, proxy: &str, answered: bool);
+        /// A request through `proxy` on an HTTP client of its own (reqwest's proxy), built for
+        /// the proxy's endpoint `epoch` ([`crate::client::ProxyWatch::epoch`]), got an answer
+        /// (`answered`), or failed or was given up first, the hop unknown (#303).
+        fn http_outcome(&self, proxy: &str, epoch: u64, answered: bool);
 
         /// Checks this sender's access and kernel route to `proxy`'s next-hop address before dialing.
         fn route_status(&self, _proxy: &str) -> picket_proxy::RouteStatus {
@@ -1890,7 +1894,8 @@ mod tests {
             Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
         }
 
-        fn http_outcome(&self, proxy: &str, answered: bool) {
+        fn http_outcome(&self, proxy: &str, epoch: u64, answered: bool) {
+            assert_eq!(epoch, 7, "the epoch the client was built for");
             self.0.lock().unwrap().push((proxy.to_owned(), answered));
         }
     }
@@ -1903,6 +1908,7 @@ mod tests {
         let outcomes = Arc::new(Outcomes::default());
         let watch = ProxyWatch {
             proxy: "relay".into(),
+            epoch: 7,
             dialer: resolver::Dialers(Arc::clone(&outcomes) as Arc<dyn resolver::Dialer>),
         };
         let reached = || outcomes.0.lock().unwrap().drain(..).collect::<Vec<_>>();

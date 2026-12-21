@@ -162,6 +162,25 @@ pub fn provider_dns_group(p: &LookupProviderDef) -> Option<&str> {
 pub struct ProxyRef {
     pub def: super::model::ProxyDef,
     pub trust: super::trust::Roots,
+    /// Which endpoint this is, as core reaches it: kept while publications carry the proxy with
+    /// the same connection (address, protocol, TLS name, authentication, trust) and the same
+    /// reach from core, new otherwise, including when the proxy is deleted and made again. What
+    /// a connection found counts for its epoch alone (`routes`). Opaque: compared for equality.
+    pub epoch: u64,
+}
+
+/// The next [`ProxyRef::epoch`] handed out (0: none, never current).
+static NEXT_PROXY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl ProxyRef {
+    /// Whether `self` is the endpoint `def` with `trust` as core reaches it: only the name and
+    /// the edges that reach it may differ.
+    pub fn same_endpoint_as(&self, def: &super::model::ProxyDef, trust: &super::trust::Roots) -> bool {
+        let mut mine = self.def.clone();
+        mine.name.clone_from(&def.name);
+        mine.reachable_from.edges.clone_from(&def.reachable_from.edges);
+        mine == *def && self.trust == *trust
+    }
 }
 
 /// Group `group`'s route as core's clients take it (#66): the proxy, and what it is (its
@@ -475,6 +494,19 @@ pub struct Refs {
 }
 
 impl Refs {
+    /// Gives each proxy its epoch ([`ProxyRef::epoch`]) against `before`, the references
+    /// published until now. Called on every publication, so a change that a later one undoes
+    /// still ends the epoch.
+    pub fn carry_epochs(&mut self, before: &Refs) {
+        use std::sync::atomic::Ordering;
+        for (id, p) in &mut self.proxies {
+            p.epoch = match before.proxies.get(id) {
+                Some(b) if b.epoch != 0 && b.same_endpoint_as(&p.def, &p.trust) => b.epoch,
+                _ => NEXT_PROXY_EPOCH.fetch_add(1, Ordering::Relaxed),
+            };
+        }
+    }
+
     /// True while independent DNS checks are enabled but paused by a provider overlap.
     pub fn crosscheck_paused(&self) -> bool {
         self.crosscheck_enabled && !self.crosscheck_conflicts.is_empty()
@@ -514,6 +546,8 @@ pub fn refs(m: &Model) -> Refs {
                     ProxyRef {
                         def: p.clone(),
                         trust,
+                        // Given by `Refs::carry_epochs` when published.
+                        epoch: 0,
                     },
                 )
             })
