@@ -2283,3 +2283,78 @@ async fn browser_rules_total_is_gated_on_current_browser_list_eligibility() {
         "stale browser_lists row must not report non-zero browser_rules when bundle drops browser rules: {st_after}"
     );
 }
+
+/// A browser list warning resolved by hand can be reopened while the list still has the
+/// exception behind it; once the exception goes, nothing would resolve the warning again, so
+/// reopening it is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_browser_list_warning_resolved_by_hand_is_not_reopened_once_it_clears() {
+    let c = core().await;
+    browser_feed(&c, "h1").await;
+    browser_feed(&c, "h2").await;
+    put_entity(
+        &c,
+        "bundles",
+        "hl",
+        json!({"id": "hl", "name": "hl", "feeds": [{"feed": "h1"}, {"feed": "h2"}]}),
+    )
+    .await;
+    save(&c, "h1", "||ads.example/banner.js\n").await;
+    save(&c, "h2", "@@||ads.example/banner.js\n").await;
+    build(&c, "hl").await;
+    picket_core::lists::build_bundle_list(&c.state, "hl")
+        .await
+        .unwrap();
+    let found = c
+        .state
+        .alerts
+        .list(
+            picket_core::alerts::AlertFilter {
+                kind: Some("bundle_guardrail".into()),
+                bundle: Some("hl".into()),
+                ..Default::default()
+            },
+            None,
+            50,
+        )
+        .await
+        .unwrap();
+    let warnings: Vec<_> = found
+        .iter()
+        .filter(|a| a.details["warning"] == "browser_between_feeds")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{found:?}");
+    let id = warnings[0].id;
+    let post = async |action: &str| {
+        ui(&c, Method::POST, &format!("/alerts/{id}/{action}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+
+    // The exception is still there: reopening stays possible.
+    assert!(post("resolve").await.is_success());
+    picket_core::lists::build_bundle_list(&c.state, "hl")
+        .await
+        .unwrap();
+    let alert = c.state.alerts.get(id).await.unwrap().0;
+    assert!(
+        alert.state == picket_core::alerts::AlertState::Open || alert.resolved_by_hand,
+        "not settled while its cause holds: {alert:?}"
+    );
+    assert_eq!(post("reopen").await, StatusCode::OK);
+
+    // Resolved by hand, then the exception goes.
+    assert!(post("resolve").await.is_success());
+    save(&c, "h2", "").await;
+    build(&c, "hl").await;
+    picket_core::lists::build_bundle_list(&c.state, "hl")
+        .await
+        .unwrap();
+    let (a, _, _) = c.state.alerts.get(id).await.unwrap();
+    assert_eq!(a.state, picket_core::alerts::AlertState::Resolved, "{a:?}");
+    assert!(!a.resolved_by_hand, "{a:?}");
+    assert_eq!(post("reopen").await, StatusCode::CONFLICT);
+}

@@ -216,9 +216,11 @@ pub struct Schema {
 /// Version 81: `ui_account.compact_rows` saves the account's Compact rows table density (#1339).
 /// Version 82: `temp_allows.subdomains` keeps the scope of a DNS allow as the gateway reported
 /// it, so `GET temp-allows` gives it without the grant (#1366).
+/// Version 83: `alerts_unsettled` indexes the open alerts and those resolved by hand, which the
+/// sweeps settling hand-resolved alerts read on every heartbeat and watcher tick (#1488).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 82,
+    version: 83,
     sql: CORE_SQL,
 };
 
@@ -1864,6 +1866,9 @@ CREATE INDEX temp_allows_edge ON temp_allows(edge_id, updated_at);
 -- capped shares).
 CREATE INDEX alerts_edge_state ON alerts(edge_id, state);
 CREATE INDEX alerts_kind_edge ON alerts(kind, edge_id);
+-- The alerts a cleared cause settles: open ones and those resolved by hand (`alerts::Alerts`),
+-- which the condition sweeps read on every heartbeat. Few rows on a healthy system.
+CREATE INDEX alerts_unsettled ON alerts(kind, edge_id) WHERE state = 'open' OR resolved_by_hand = 1;
 
 -- Feed providers, runs and checks (feeds.md, feed-scheduling.md, providers.md §2–§3) ----------
 -- One row per feed provider (providers.md §2, feed-scheduling.md): the module's state for the

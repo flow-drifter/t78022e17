@@ -1451,8 +1451,8 @@ async fn write_lists(
             }
             let open: Vec<String> = {
                 let mut st = tx.prepare(
-                    "SELECT dedupe_key FROM alerts WHERE state = 'open' AND kind = 'bundle_guardrail'
-                       AND substr(dedupe_key, 1, length(?1)) = ?1",
+                    "SELECT dedupe_key FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1)
+                       AND kind = 'bundle_guardrail' AND substr(dedupe_key, 1, length(?1)) = ?1",
                 )?;
                 st.query_map([&prefix], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?

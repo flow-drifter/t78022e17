@@ -295,7 +295,8 @@ pub async fn sync(state: &SharedState) {
             .db
             .read(|c| {
                 let mut st = c.prepare(
-                    "SELECT dedupe_key FROM alerts WHERE kind = 'sqs_queue_down' AND state = 'open'",
+                    "SELECT dedupe_key FROM alerts WHERE kind = 'sqs_queue_down'
+                       AND (state = 'open' OR resolved_by_hand = 1)",
                 )?;
                 let keys = st
                     .query_map([], |r| r.get::<_, String>(0))?

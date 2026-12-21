@@ -1708,3 +1708,127 @@ async fn a_set_controller_delay_counts_from_the_condition_at_a_start_too() {
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     assert!(alert_open(&c, &key).await, "held 60 s");
 }
+
+/// Posts `/alerts/{id}/{action}` (`resolve` or `reopen`) through the UI API; returns its status.
+async fn alert_action(c: &common::Core, id: i64, action: &str) -> reqwest::StatusCode {
+    common::feeds::ui(c, reqwest::Method::POST, &format!("/alerts/{id}/{action}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// An edge condition's alert resolved by hand can be reopened while the edge still reports the
+/// condition. Once a heartbeat no longer carries it, nothing would resolve the alert again, so
+/// reopening it is refused, also after a healthy heartbeat that reports nothing new; the
+/// condition coming back raises it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_alert_resolved_by_hand_is_not_reopened_once_a_heartbeat_clears_it() {
+    let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let since = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    let low = json!([{"kind": "memory_low", "since": ts(since)}]);
+    let mut h = hello("b1");
+    h["conditions"] = low.clone();
+    let (mut ws, _) = a.session(h).await;
+    let key = format!("edge_memory_low:{}", a.id);
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let id = c.state.alerts.get_by_key(&key).await.unwrap().unwrap().id;
+    let mut rx = c.state.events.subscribe();
+    let report = |conditions: Value| {
+        let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+        hb["conditions"] = conditions;
+        json!({"type": "heartbeat", "data": hb})
+    };
+
+    // The condition still holds: an alert resolved by mistake can be reopened.
+    assert!(alert_action(&c, id, "resolve").await.is_success());
+    send(&mut ws, report(low.clone())).await;
+    heartbeats_done(&mut rx, 1).await;
+    let alert = c.state.alerts.get(id).await.unwrap().0;
+    assert!(
+        alert.state == picket_core::alerts::AlertState::Open || alert.resolved_by_hand,
+        "not settled while its cause holds: {alert:?}"
+    );
+    assert_eq!(alert_action(&c, id, "reopen").await, reqwest::StatusCode::OK);
+    assert!(alert_open(&c, &key).await);
+
+    // Resolved by hand, then a heartbeat without the condition: its cause cleared.
+    assert!(alert_action(&c, id, "resolve").await.is_success());
+    send(&mut ws, report(json!([]))).await;
+    heartbeats_done(&mut rx, 1).await;
+    let cleared = c.state.alerts.get(id).await.unwrap().0;
+    assert_eq!(cleared.state, picket_core::alerts::AlertState::Resolved);
+    assert!(!cleared.resolved_by_hand, "{cleared:?}");
+    assert_eq!(
+        alert_action(&c, id, "reopen").await,
+        reqwest::StatusCode::CONFLICT
+    );
+
+    // A healthy heartbeat reporting nothing new changes nothing.
+    send(&mut ws, report(json!([]))).await;
+    heartbeats_done(&mut rx, 1).await;
+    assert_eq!(c.state.alerts.get(id).await.unwrap().0, cleared);
+    assert_eq!(
+        alert_action(&c, id, "reopen").await,
+        reqwest::StatusCode::CONFLICT
+    );
+
+    // The condition comes back: the alert is raised again.
+    send(
+        &mut ws,
+        report(json!([{"kind": "memory_low", "since": ts(Timestamp::now())}])),
+    )
+    .await;
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let again = c.state.alerts.get(id).await.unwrap().0;
+    assert!(!again.resolved_by_hand, "{again:?}");
+}
+
+/// `edge_crash_loop` resolved by hand can be reopened while the edge's boots are recent; once it
+/// has gone ten minutes without a new boot, the watcher clears it and reopening is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_loop_resolved_by_hand_is_not_reopened_once_the_edge_stays_up() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut h = hello("b1");
+    h["starts"] = json!(4);
+    let (_ws, _) = a.session(h).await;
+    let key = format!("edge_crash_loop:{}", a.id);
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let id = c.state.alerts.get_by_key(&key).await.unwrap().unwrap().id;
+
+    // Its boots are recent: the loop may go on.
+    assert!(alert_action(&c, id, "resolve").await.is_success());
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(c.state.alerts.get(id).await.unwrap().0.resolved_by_hand);
+
+    // Ten minutes on, with no new boot since.
+    let (edge, k) = (a.id.clone(), key.clone());
+    c.state
+        .db
+        .write(move |conn| {
+            let old = ts(Timestamp::now() - jiff::SignedDuration::from_mins(11));
+            conn.execute(
+                "UPDATE edge_boots SET first_seen = ?2 WHERE edge_id = ?1",
+                rusqlite::params![edge, old],
+            )?;
+            conn.execute(
+                "UPDATE alerts SET last_seen = ?2 WHERE dedupe_key = ?1",
+                rusqlite::params![k, old],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let cleared = c.state.alerts.get(id).await.unwrap().0;
+    assert_eq!(cleared.state, picket_core::alerts::AlertState::Resolved);
+    assert!(!cleared.resolved_by_hand, "{cleared:?}");
+    assert_eq!(
+        alert_action(&c, id, "reopen").await,
+        reqwest::StatusCode::CONFLICT
+    );
+}

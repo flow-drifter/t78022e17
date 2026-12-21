@@ -27,7 +27,7 @@
 //!   `cold_share_state` (README §2 Restarts), measured by the job's synchronised wall clock.
 //!   A bundle deleted or left without a cold part resolves at once.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -231,12 +231,14 @@ impl ColdShareJob {
                 let tx = c.transaction()?;
                 let mut ch = Changes::default();
                 let now = plan.now;
-                let open: BTreeSet<String> = {
+                // Bundle → whether its alert is open (`false`: resolved by hand, which settles once
+                // the share stays below the limit as an open one resolves).
+                let unsettled: BTreeMap<String, bool> = {
                     let mut st = tx.prepare(
-                        "SELECT bundle_id FROM alerts WHERE kind = 'bundle_cold_share' AND state = 'open'
-                           AND bundle_id IS NOT NULL",
+                        "SELECT bundle_id, state = 'open' FROM alerts WHERE kind = 'bundle_cold_share'
+                           AND (state = 'open' OR resolved_by_hand = 1) AND bundle_id IS NOT NULL",
                     )?;
-                    st.query_map([], |r| r.get(0))?
+                    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<rusqlite::Result<_>>()?
                 };
                 let held: BTreeMap<String, (Option<String>, Option<String>)> = {
@@ -259,7 +261,7 @@ impl ColdShareJob {
                     let (above_since, below_since) = held.get(b).cloned().unwrap_or_default();
                     let state = if share > SHARE_LIMIT {
                         let since = since_of(&above_since);
-                        if open.contains(b) {
+                        if unsettled.get(b) == Some(&true) {
                             alerts.update_details_in(&tx, &key, &d, &[], &mut ch)?;
                         } else {
                             let spec = RaiseSpec::new(
@@ -276,15 +278,17 @@ impl ColdShareJob {
                             alerts.condition_in(&tx, &spec, Some(since), threshold, now, &mut ch)?;
                         }
                         (Some(since), None)
-                    } else if open.contains(b) {
+                    } else if let Some(&open) = unsettled.get(b) {
                         let since = since_of(&below_since);
-                        if std::time::Duration::try_from(now - since).unwrap_or_default() >= threshold {
+                        let settles =
+                            std::time::Duration::try_from(now - since).unwrap_or_default() >= threshold;
+                        if settles {
                             alerts.resolve_in(&tx, &key, Some(&d), &mut ch)?;
-                            (None, None)
-                        } else {
+                        } else if open {
+                            // One resolved by hand keeps what it said until it settles.
                             alerts.update_details_in(&tx, &key, &d, &[], &mut ch)?;
-                            (None, Some(since))
                         }
+                        (None, (!settles).then_some(since))
                     } else {
                         (None, None)
                     };
@@ -303,8 +307,8 @@ impl ColdShareJob {
                         }
                     }
                 }
-                // A bundle deleted, or left without a cold part.
-                for b in open.iter().filter(|b| !plan.bundles.contains(b)) {
+                // A bundle deleted, or left without a cold part (its alert resolved by hand too).
+                for b in unsettled.keys().filter(|b| !plan.bundles.contains(b)) {
                     alerts.resolve_in(
                         &tx,
                         &format!("bundle_cold_share:{b}"),

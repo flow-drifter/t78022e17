@@ -6,6 +6,7 @@ mod ingest;
 mod live_defaults;
 mod maintenance;
 mod providers;
+mod review_alerts;
 mod runs;
 mod sqs;
 mod stale;

@@ -224,7 +224,8 @@ pub async fn resolve_retargeted(state: &SharedState) {
             let keys: Vec<String> = {
                 let mut st = tx.prepare(
                     "SELECT a.dedupe_key FROM alerts a LEFT JOIN feed_state s ON s.feed_id = a.feed_id
-                     WHERE a.kind = 'feed_stale' AND a.state = 'open' AND s.feed_id IS NOT NULL AND s.stale_ref_json IS NULL",
+                     WHERE a.kind = 'feed_stale' AND (a.state = 'open' OR a.resolved_by_hand = 1)
+                       AND s.feed_id IS NOT NULL AND s.stale_ref_json IS NULL",
                 )?;
                 st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
             };

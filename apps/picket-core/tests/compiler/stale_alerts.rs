@@ -320,3 +320,30 @@ async fn a_purpose_switch_leaves_only_the_broad_kind_the_bundle_raises() {
     assert_eq!(now.len(), 2, "{now:?}");
     assert!(now.contains(&allows[0]), "{now:?}");
 }
+
+/// #1488: a broad block resolved by hand settles when the bundle stops taking its rule type, so
+/// it can't be reopened with nothing left to resolve it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broad_block_resolved_by_hand_settles_when_its_rule_type_is_dropped() {
+    let c = core().await;
+    manual_feed(&c, "hf", json!({})).await;
+    save(&c, "hf", "||com^\n||ads.example^\n").await;
+    let def = |feed: Value| json!({"id": "hr1", "name": "hr1", "feeds": [feed]});
+    put_entity(&c, "bundles", "hr1", def(json!({"feed": "hf"}))).await;
+    build(&c, "hr1").await.unwrap();
+    let broad = open_keys(&c, "broad_block", "hr1").await;
+    assert_eq!(broad.len(), 1, "{broad:?}");
+    resolve_by_hand(&c, &broad[0]).await;
+    assert!(alert_of(&c, &broad[0]).await.resolved_by_hand);
+    let ip_only = def(json!({"feed": "hf", "rule_types": ["ip"]}));
+    put_entity(&c, "bundles", "hr1", ip_only).await;
+    build(&c, "hr1").await.unwrap();
+    assert_cleared(&c, &broad[0]).await;
+    let id = alert_of(&c, &broad[0]).await.id;
+    let r = ui(&c, Method::POST, &format!("/alerts/{id}/reopen"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+}

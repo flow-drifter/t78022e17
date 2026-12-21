@@ -2137,13 +2137,13 @@ fn boot_replaced_in(tx: &Transaction<'_>, edge: &str, boot: &str, at: &Timestamp
     .query_row(params![edge, boot, crate::util::ts(at)], |r| r.get(0))
 }
 
-/// Resolves, in `tx`, `edge`'s open `recovery_unavailable` alert when `ends`, given the boot it
-/// was raised in (`details.boot`), says that boot's leftover is over: on that boot's next
-/// `activation_completed` or `activation_reverted` (the config swap, or the revert back where it
-/// started), or on a hello from another boot (`edges::status::on_hello`). The pending revert
-/// lives in the edge's memory, so a restart drops it and the start from disk runs the stored
-/// config; what serves otherwise then is that start's own `activation_unstaged` (#153 §3.7
-/// Restart). `by` goes into the alert's history.
+/// Resolves, in `tx`, `edge`'s open (or resolved by hand) `recovery_unavailable` alert when
+/// `ends`, given the boot it was raised in (`details.boot`), says that boot's leftover is over:
+/// on that boot's next `activation_completed` or `activation_reverted` (the config swap, or the
+/// revert back where it started), or on a hello from another boot (`edges::status::on_hello`).
+/// The pending revert lives in the edge's memory, so a restart drops it and the start from disk
+/// runs the stored config; what serves otherwise then is that start's own
+/// `activation_unstaged`. `by` goes into the alert's history.
 pub fn resolve_recovery_in(
     alerts: &Alerts,
     tx: &Transaction<'_>,
@@ -2155,7 +2155,8 @@ pub fn resolve_recovery_in(
     let key = recovery_key(edge);
     let details: Option<String> = tx
         .query_row(
-            "SELECT details_json FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
+            "SELECT details_json FROM alerts
+             WHERE dedupe_key = ?1 AND (state = 'open' OR resolved_by_hand = 1)",
             [&key],
             |r| r.get(0),
         )

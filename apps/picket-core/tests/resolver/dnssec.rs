@@ -4886,3 +4886,87 @@ async fn a_stale_answer_is_stored_indeterminate_as_stale() {
         1.0
     );
 }
+
+/// `crosscheck_paused` resolved by hand can be reopened while the checks stay paused. Once the
+/// pause ends, by checks resuming or being disabled, nothing would resolve it again, so reopening
+/// it is refused; a new pause raises it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crosscheck_pause_resolved_by_hand_is_not_reopened_once_it_ends() {
+    use picket_core::alerts::AlertState;
+    use reqwest::StatusCode;
+    let (s, _f) = crosscheck_setup(true).await;
+    let put = async |path: &str, body: Value| {
+        let r = ui(&s.c, Method::PUT, path).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    };
+    let post = async |id: i64, action: &str| {
+        ui(&s.c, Method::POST, &format!("/alerts/{id}/{action}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let paused = async || {
+        s.c.state
+            .alerts
+            .get_by_key("crosscheck_paused")
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    // The default profile forwards to the check group: checks pause.
+    let def_prof: Value = ui(&s.c, Method::GET, "/profiles/default/resolved")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mut prof_body = def_prof["stored"].clone();
+    prof_body["upstream_group"] = json!("checker");
+    put("/profiles/default", prof_body.clone()).await;
+    let a = paused().await;
+    assert_eq!(a.state, AlertState::Open, "{a:?}");
+    let id = a.id;
+
+    // Still paused, also after an unrelated settings edit: reopening stays possible.
+    assert!(post(id, "resolve").await.is_success());
+    put("/settings", json!({"dnssec": {"max_per_minute": 180}})).await;
+    let alert = s.c.state.alerts.get(id).await.unwrap().0;
+    assert!(
+        alert.state == AlertState::Open || alert.resolved_by_hand,
+        "not settled while its cause holds: {alert:?}"
+    );
+    assert_eq!(post(id, "reopen").await, StatusCode::OK);
+
+    // Resolved by hand, then checks resume on another group: the pause ended.
+    assert!(post(id, "resolve").await.is_success());
+    put("/settings", json!({"crosscheck": {"group": "cloudflare"}})).await;
+    let a = paused().await;
+    assert_eq!(a.state, AlertState::Resolved, "{a:?}");
+    assert!(!a.resolved_by_hand, "{a:?}");
+    assert_eq!(post(id, "reopen").await, StatusCode::CONFLICT);
+
+    // A forward zone to the check group pauses them again: raised anew.
+    let r = ui(&s.c, Method::POST, "/forward-zones")
+        .json(&json!({"id": "fz-cf", "name": "FZ CF", "zone": "corp.example", "group": "cloudflare"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    prof_body["forward_zones"] = json!(["fz-cf"]);
+    put("/profiles/default", prof_body).await;
+    let a = paused().await;
+    assert_eq!((a.id, a.state), (id, AlertState::Open), "{a:?}");
+    assert!(!a.resolved_by_hand, "{a:?}");
+
+    // Resolved by hand, then checks are disabled: the pause ended too.
+    assert!(post(id, "resolve").await.is_success());
+    put("/settings", json!({"crosscheck": {"enabled": false}})).await;
+    let a = paused().await;
+    assert_eq!(a.state, AlertState::Resolved, "{a:?}");
+    assert!(!a.resolved_by_hand, "{a:?}");
+    assert_eq!(post(id, "reopen").await, StatusCode::CONFLICT);
+}

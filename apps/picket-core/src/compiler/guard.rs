@@ -1527,17 +1527,19 @@ pub fn apply(
     apply_cancellations(tx, &src, alerts, bundle, compiled, runs, findings, ch)?;
     // Per-rule alerts whose rule left the bundle, or that the bundle as defined now doesn't raise
     // for it (its rule type no longer taken from the feed, or a purpose that gives it the other
-    // kind or none); open broad blocks of rules still in it take the severity the policy gives
-    // them now (an older release's critical scoped block).
-    let open: Vec<(String, String, String, String)> = {
+    // kind or none), open or resolved by hand; open broad blocks of rules still in it take the
+    // severity the policy gives them now (an older release's critical scoped block). The
+    // severity is read for open ones only.
+    let unsettled: Vec<(String, String, String, Option<String>)> = {
         let mut st = tx.prepare(
-            "SELECT dedupe_key, details_json, kind, severity FROM alerts WHERE bundle_id = ?1 AND state = 'open'
+            "SELECT dedupe_key, details_json, kind, CASE WHEN state = 'open' THEN severity END FROM alerts
+             WHERE bundle_id = ?1 AND (state = 'open' OR resolved_by_hand = 1)
                AND kind IN ('broad_block', 'broad_allow')",
         )?;
         st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    for (key, details, kind, severity) in open {
+    for (key, details, kind, severity) in unsettled {
         let Ok(d) = serde_json::from_str::<Value>(&details) else {
             continue;
         };
@@ -1560,6 +1562,9 @@ pub fn apply(
             alerts.resolve_in(tx, &key, Some(&json!({"no_longer_raised": true})), ch)?;
             continue;
         }
+        let Some(severity) = severity else {
+            continue;
+        };
         if kind != "broad_block" || findings.items.iter().any(|f| f.dedupe_key == key) {
             continue;
         }
