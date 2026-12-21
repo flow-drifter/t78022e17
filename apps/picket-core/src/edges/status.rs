@@ -618,9 +618,9 @@ struct AlertApply<'a> {
 }
 
 /// Applies a condition snapshot (a hello or a stored heartbeat) in `tx`: each held condition
-/// raises once past its threshold, and each open condition alert of the edge that `list`
-/// doesn't carry resolves. Resolving against the open alerts, not against the previous report,
-/// also clears an alert raised late by the watcher.
+/// raises once past its threshold, and each open (or resolved by hand) condition alert of the
+/// edge that `list` doesn't carry resolves. Resolving against the alerts, not against the
+/// previous report, also clears an alert raised late by the watcher.
 fn apply_snapshot_in(
     ctx: &AlertApply<'_>,
     tx: &Transaction<'_>,
@@ -641,7 +641,7 @@ fn apply_snapshot_in(
     let kinds = serde_json::to_string(CONDITION_ALERT_KINDS).unwrap_or_else(|_| "[]".into());
     let open: Vec<String> = {
         let mut st = tx.prepare_cached(
-            "SELECT dedupe_key FROM alerts WHERE edge_id = ?1 AND state = 'open'
+            "SELECT dedupe_key FROM alerts WHERE edge_id = ?1 AND (state = 'open' OR resolved_by_hand = 1)
                AND kind IN (SELECT value FROM json_each(?2))",
         )?;
         st.query_map(params![ctx.edge_id, kinds], |r| r.get(0))?
@@ -2137,7 +2137,8 @@ fn resolve_activations_in(
     let open: Vec<(String, String)> = {
         let mut st = tx.prepare_cached(
             "SELECT dedupe_key, details_json FROM alerts
-             WHERE kind = 'edge_activation_failed' AND edge_id = ?1 AND state = 'open'",
+             WHERE kind = 'edge_activation_failed' AND edge_id = ?1
+               AND (state = 'open' OR resolved_by_hand = 1)",
         )?;
         st.query_map([edge], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
@@ -2530,10 +2531,11 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     Ok(())
 }
 
-/// What [`resolve_deleted_edges`] looks for: the open alerts about an edge `core.db` no longer
-/// has, of the kinds `?1` (a JSON array).
+/// What [`resolve_deleted_edges`] looks for: the open (or resolved by hand) alerts about an edge
+/// `core.db` no longer has, of the kinds `?1` (a JSON array).
 const DELETED_EDGES_OPEN: &str = "SELECT dedupe_key FROM alerts
-     WHERE state = 'open' AND edge_id IS NOT NULL AND edge_id NOT IN (SELECT id FROM edges)
+     WHERE (state = 'open' OR resolved_by_hand = 1)
+       AND edge_id IS NOT NULL AND edge_id NOT IN (SELECT id FROM edges)
        AND kind IN (SELECT value FROM json_each(?1))";
 
 /// Resolves the open alerts about deleted edges whose kinds core resolves itself (a condition
@@ -2601,7 +2603,7 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
         .read(move |c| {
             Ok::<_, CoreError>(
                 c.query_row(
-                    "SELECT 1 FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
+                    "SELECT 1 FROM alerts WHERE dedupe_key = ?1 AND (state = 'open' OR resolved_by_hand = 1)",
                     [k],
                     |_| Ok(()),
                 )
@@ -2626,7 +2628,8 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
             );
             let raised: Option<String> = tx
                 .query_row(
-                    "SELECT last_seen FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
+                    "SELECT last_seen FROM alerts
+                     WHERE dedupe_key = ?1 AND (state = 'open' OR resolved_by_hand = 1)",
                     [&key],
                     |r| r.get(0),
                 )
@@ -2658,7 +2661,8 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
 /// watcher waited for the writer keeps it open. At most [`MAX_TLS_REFUSED_PER_TICK`] a tick.
 async fn tls_refused_tick(state: &AppState, edge: &str) -> CoreResult<()> {
     const QUIET_SQL: &str = "SELECT dedupe_key FROM alerts
-         WHERE kind = 'edge_tls_version_refused' AND edge_id = ?1 AND state = 'open' AND last_seen < ?2
+         WHERE kind = 'edge_tls_version_refused' AND edge_id = ?1 AND (state = 'open' OR resolved_by_hand = 1)
+           AND last_seen < ?2
          LIMIT ?3";
     let cutoff = crate::util::ts(&crate::util::window_start(state.clock.now(), TLS_REFUSED_QUIET));
     // Most ticks have none: no writer transaction for them.

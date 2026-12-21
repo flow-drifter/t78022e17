@@ -928,3 +928,53 @@ async fn evidence_export_returns_atomic_snapshot_across_pages_expiry_concurrency
     let (st, _) = get(&s.c, &format!("/alerts/{alert_id}/evidence/export")).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+/// An edge's alerts resolved by hand can't be reopened once the edge is deleted: no check of it
+/// runs again, so nothing would resolve them. Another edge's alert resolved by hand can still be
+/// reopened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_edges_alerts_resolved_by_hand_are_not_reopened() {
+    use picket_core::alerts::{AlertState, RaiseSpec, Severity};
+    let c = core().await;
+    let g = FakeEdge::registered(&c, "gone").await.id;
+    let k = FakeEdge::registered(&c, "kept").await.id;
+    let post = async |id: i64, action: &str| {
+        ui(&c, Method::POST, &format!("/alerts/{id}/{action}"))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    let mut ids = Vec::new();
+    for (kind, edge) in [
+        ("edge_memory_low", &g),
+        ("edge_offline", &g),
+        ("edge_upstream_down", &k),
+    ] {
+        let key = format!("{kind}:{edge}");
+        let spec = RaiseSpec::new(kind, Severity::Warning, key, kind, json!({})).edge(edge.as_str());
+        let id = c.state.alerts.raise(spec).await.unwrap().id;
+        assert!(post(id, "resolve").await.is_success());
+        ids.push(id);
+    }
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(g.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    for id in &ids[..2] {
+        let (a, history, _) = c.state.alerts.get(*id).await.unwrap();
+        assert_eq!(a.state, AlertState::Resolved, "{a:?}");
+        assert!(!a.resolved_by_hand, "{a:?}");
+        // Its history says the gateway's deletion settled it, not a confirmation.
+        assert_eq!(
+            history.last().unwrap().detail,
+            Some(json!({"edge_deleted": true})),
+            "{a:?}"
+        );
+        assert_eq!(post(*id, "reopen").await, StatusCode::CONFLICT, "{a:?}");
+    }
+    assert!(c.state.alerts.get(ids[2]).await.unwrap().0.resolved_by_hand);
+    assert_eq!(post(ids[2], "reopen").await, StatusCode::OK);
+}

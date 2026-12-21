@@ -2254,7 +2254,8 @@ async fn over_budget_alerts(
         .iter()
         .all(|(_, r)| r.kept.is_empty() && r.verdict_directory_hold.is_none())
     {
-        // Nothing over budget: write only when an over-budget alert of these edges is open.
+        // Nothing over budget: write only when an over-budget alert of these edges is open (or
+        // resolved by hand: it fits now, so it settles).
         let edges: Vec<String> = budgets.iter().map(|(e, _)| e.clone()).collect();
         let open: i64 = state
             .db
@@ -2262,7 +2263,8 @@ async fn over_budget_alerts(
                 let mut n = 0i64;
                 for e in &edges {
                     n += c.query_row(
-                        "SELECT count(*) FROM alerts WHERE state = 'open' AND kind = 'bundle_over_budget' AND edge_id = ?1",
+                        "SELECT count(*) FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1)
+                           AND kind = 'bundle_over_budget' AND edge_id = ?1",
                         [e],
                         |r| r.get::<_, i64>(0),
                     )?;
@@ -2344,7 +2346,8 @@ async fn over_budget_alerts(
                 }
                 let open: Vec<String> = {
                     let mut st = tx.prepare(
-                        "SELECT dedupe_key FROM alerts WHERE state = 'open' AND kind = 'bundle_over_budget' AND edge_id = ?1",
+                        "SELECT dedupe_key FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1)
+                           AND kind = 'bundle_over_budget' AND edge_id = ?1",
                     )?;
                     st.query_map([edge], |row| row.get(0))?
                         .collect::<rusqlite::Result<_>>()?

@@ -1272,7 +1272,8 @@ async fn resolve_orphan_incomplete(cx: &BuildCx, active: &BTreeSet<String>) -> R
         .write(move |c| {
             let open_keys: Vec<(String, Option<String>)> = {
                 let mut st = c.prepare(
-                    "SELECT dedupe_key, bundle_id FROM alerts WHERE kind = 'safety_check_incomplete' AND state = 'open'",
+                    "SELECT dedupe_key, bundle_id FROM alerts WHERE kind = 'safety_check_incomplete'
+                       AND (state = 'open' OR resolved_by_hand = 1)",
                 )?;
                 st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?

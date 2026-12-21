@@ -956,7 +956,7 @@ fn snapshot_alert_for_edge(
     c: &Controller,
     edge_name: &str,
     raw_time: Option<&(Timestamp, u64)>,
-    open: &[String],
+    open: &[(String, bool)],
     now: Timestamp,
     want: &mut BTreeSet<String>,
 ) -> Option<crate::alerts::RaiseSpec> {
@@ -964,11 +964,12 @@ fn snapshot_alert_for_edge(
     let edge = &c.edge;
     // Give a newly configured or replaced controller a short window to deliver its first
     // complete read before alerting `unifi_snapshot_expired`, without auto-resolving an alert
-    // that is already open (e.g. when editing a failing controller).
+    // that is already open (e.g. when editing a failing controller), or settling one resolved by
+    // hand.
     if raw_time.is_none() && in_initial_snapshot_grace(c, now) {
         for kind in ["unifi_snapshot_expired", "unifi_snapshot_stale"] {
             let key = format!("{kind}:{edge}");
-            if open.contains(&key) {
+            if open.iter().any(|(k, _)| *k == key) {
                 want.insert(key);
             }
         }
@@ -999,7 +1000,7 @@ fn snapshot_alert_for_edge(
     };
     let key = format!("{kind}:{edge}");
     want.insert(key.clone());
-    if open.contains(&key) {
+    if open.contains(&(key.clone(), true)) {
         return None;
     }
     let observed_s = observed.map(|o| crate::util::ts(&o));
@@ -1048,12 +1049,13 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 }
             }
             for spec in &object_alerts {
-                if want.insert(spec.dedupe_key.clone()) && !open.contains(&spec.dedupe_key) {
+                if want.insert(spec.dedupe_key.clone()) && !open.contains(&(spec.dedupe_key.clone(), true)) {
                     alerts.raise_in(&tx, spec, &mut ch)?;
                 }
             }
             let cleared = serde_json::json!({"cleared": crate::util::ts(&now)});
-            for key in open.iter().filter(|k| !want.contains(*k)) {
+            // One resolved by hand settles too: nothing calls for it any more.
+            for (key, _) in open.iter().filter(|(k, _)| !want.contains(k)) {
                 alerts.resolve_in(&tx, key, Some(&cleared), &mut ch)?;
             }
             tx.commit()?;

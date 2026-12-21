@@ -862,8 +862,10 @@ fn capacity_alerts(
         }
     }
     let open: Vec<String> = {
-        let mut st =
-            tx.prepare("SELECT dedupe_key FROM alerts WHERE kind = 'feed_limit_reached' AND state = 'open'")?;
+        let mut st = tx.prepare(
+            "SELECT dedupe_key FROM alerts WHERE kind = 'feed_limit_reached'
+               AND (state = 'open' OR resolved_by_hand = 1)",
+        )?;
         st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
     };
     for key in open.into_iter().filter(|k| !skipping.contains(k)) {
@@ -886,8 +888,8 @@ pub async fn resolve_reviewed(state: &SharedState) {
             let tx = c.transaction()?;
             let open: Vec<(String, String)> = {
                 let mut st = tx.prepare(
-                    "SELECT a.dedupe_key, a.feed_id FROM alerts a WHERE a.kind = 'feed_added' AND a.state = 'open'
-                       AND a.feed_id IS NOT NULL",
+                    "SELECT a.dedupe_key, a.feed_id FROM alerts a WHERE a.kind = 'feed_added'
+                       AND (a.state = 'open' OR a.resolved_by_hand = 1) AND a.feed_id IS NOT NULL",
                 )?;
                 st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?

@@ -5085,3 +5085,41 @@ async fn inactive_primary_and_additional_bindings_remove_before_read_and_unblock
     let (st, v) = send_ui(&c, Method::DELETE, "/profiles/temp-extra", None).await;
     assert!(st.is_success(), "delete temp-extra after cleanup: {st} {v}");
 }
+
+/// `unifi_snapshot_stale` resolved by hand can be reopened while the snapshot stays stale; once a
+/// fresh read clears it, reopening is refused, as nothing would resolve it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_snapshot_alert_resolved_by_hand_is_not_reopened_after_a_fresh_read() {
+    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 86400})).await;
+    let old = Timestamp::now() - jiff::SignedDuration::from_secs(1000);
+    let (st, v) = post_read(&c, &e1, &read("r1", old, true, "Emma")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let key = format!("unifi_snapshot_stale:{}", e1.id);
+    let id = c.state.alerts.get_by_key(&key).await.unwrap().unwrap().id;
+    let post = async |action: &str| {
+        send_ui(&c, Method::POST, &format!("/alerts/{id}/{action}"), None)
+            .await
+            .0
+    };
+
+    // Still stale: reopening stays possible.
+    assert!(post("resolve").await.is_success());
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let alert = c.state.alerts.get(id).await.unwrap().0;
+    assert!(
+        alert.state == picket_core::alerts::AlertState::Open || alert.resolved_by_hand,
+        "not settled while its cause holds: {alert:?}"
+    );
+    assert_eq!(post("reopen").await, StatusCode::OK);
+
+    // A fresh read: the cause cleared.
+    assert!(post("resolve").await.is_success());
+    let (st, v) = post_read(&c, &e1, &read("r2", Timestamp::now(), true, "Emma")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let a = c.state.alerts.get(id).await.unwrap().0;
+    assert_eq!(a.state, picket_core::alerts::AlertState::Resolved, "{a:?}");
+    assert!(!a.resolved_by_hand, "{a:?}");
+    assert_eq!(post("reopen").await, StatusCode::CONFLICT);
+}

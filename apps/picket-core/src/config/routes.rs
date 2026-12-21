@@ -591,13 +591,15 @@ pub fn spawn_reach_alerts(state: crate::state::SharedState) {
     });
 }
 
-/// Resolves the open `proxy_unreachable` alerts of the proxies `which` selects.
+/// Resolves the open `proxy_unreachable` alerts of the proxies `which` selects, and settles those
+/// resolved by hand, which nothing would resolve again.
 async fn resolve_open(state: &crate::state::SharedState, which: impl Fn(&str) -> bool) -> anyhow::Result<()> {
     let keys: Vec<String> = state
         .db
         .read(|c| {
             let mut st = c.prepare(
-                "SELECT dedupe_key FROM alerts WHERE state = 'open' AND kind = 'proxy_unreachable'",
+                "SELECT dedupe_key FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1)
+                   AND kind = 'proxy_unreachable'",
             )?;
             let keys = st
                 .query_map([], |r| r.get::<_, String>(0))?

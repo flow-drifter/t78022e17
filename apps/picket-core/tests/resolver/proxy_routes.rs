@@ -936,14 +936,28 @@ async fn a_proxy_left_out_of_cores_reach_or_moved_ends_its_alert_and_starts_afre
     );
     assert!(eventually(|| async { checks(&c, "p1").await >= 1 && !c.state.feeds.is_checking("p1") }).await);
 
+    // #1488: resolved by hand while it still fails, it may be reopened until its cause goes.
+    let id = c.state.alerts.get_by_key(KEY).await.unwrap().unwrap().id;
+    send(&c, Method::POST, &format!("/alerts/{id}/resolve"), json!({})).await;
+
     // Its provider goes first (its feed before it); then core may no longer use it.
     send(&c, Method::DELETE, "/feeds/p1", json!({})).await;
     send(&c, Method::DELETE, "/feed-providers/p1", json!({})).await;
     send(&c, Method::PUT, "/proxies/relay", proxy(relay.addr, false)).await;
+    let settled = || async {
+        let a = c.state.alerts.get_by_key(KEY).await.unwrap().unwrap();
+        a.state == picket_core::alerts::AlertState::Resolved && !a.resolved_by_hand
+    };
     assert!(
-        eventually(|| async { !alert_open(&c, KEY).await }).await,
-        "left out of core's reach, its alert ends"
+        eventually(settled).await,
+        "left out of core's reach, its alert settles"
     );
+    let r = common::feeds::ui(&c, Method::POST, &format!("/alerts/{id}/reopen"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT, "nothing resolves it again");
 
     // Reachable from core again: a failure raises it at once.
     send(&c, Method::PUT, "/proxies/relay", proxy(relay.addr, true)).await;

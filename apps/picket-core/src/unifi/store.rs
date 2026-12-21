@@ -945,12 +945,16 @@ pub fn site_times(c: &Connection) -> rusqlite::Result<BTreeMap<String, (Timestam
     .collect()
 }
 
-pub fn open_alerts(c: &Connection) -> CoreResult<Vec<String>> {
+/// The open snapshot and profile-object alerts, and those resolved by hand (`false`), which
+/// settle once nothing calls for them.
+pub fn open_alerts(c: &Connection) -> CoreResult<Vec<(String, bool)>> {
     let mut st = c.prepare(
-        "SELECT dedupe_key FROM alerts WHERE state = 'open'
+        "SELECT dedupe_key, state = 'open' FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1)
            AND kind IN ('unifi_snapshot_stale', 'unifi_snapshot_expired', 'unifi_profile_object')",
     )?;
-    Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    Ok(st
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 // ---------------------------------------------------------------------------------------------

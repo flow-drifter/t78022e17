@@ -41,7 +41,7 @@
 //! `lists`); `safety_finding` and `allow_override` in `compiler::warn`; `bundle_cold_share`
 //! in `logs::cold_share` (through [`Alerts::condition_in`] and its threshold).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -454,8 +454,9 @@ pub struct Alerts {
     events: UiEvents,
     /// Dates every change.
     clock: Arc<Clock>,
-    /// Dedupe keys of open alerts, so condition updates don't hit the database every heartbeat.
-    open: Arc<Mutex<Option<HashSet<String>>>>,
+    /// Dedupe keys of open alerts (`true`) and of alerts resolved by hand (`false`), whose cause
+    /// clearing settles them, so condition updates don't hit the database every heartbeat.
+    open: Arc<Mutex<Option<HashMap<String, bool>>>>,
     per_kind_cap: i64,
     total_cap: i64,
     per_edge_cap: i64,
@@ -658,31 +659,36 @@ impl Alerts {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// The dedupe keys of open alerts. The cache is filled, and every later change to it made,
-    /// on the writer thread right after the change commits, so it follows `alerts` in commit
-    /// order: a raise and a resolve that race never leave it saying "open" for a resolved alert
-    /// (or the reverse), which would suppress a condition's next raise (core.md §9).
-    async fn open_set(&self) -> CoreResult<HashSet<String>> {
+    /// Whether the alert with `dedupe_key` is open (`Some(true)`) or resolved by hand
+    /// (`Some(false)`), from the cache of those keys. The cache is filled, and every later change
+    /// to it made, on the writer thread right after the change commits, so it follows `alerts` in
+    /// commit order: a raise and a resolve that race never leave it saying "open" for a resolved
+    /// alert (or the reverse), which would suppress a condition's next raise.
+    async fn cached(&self, dedupe_key: &str) -> CoreResult<Option<bool>> {
         if let Ok(g) = self.open.lock()
             && let Some(s) = g.as_ref()
         {
-            return Ok(s.clone());
+            return Ok(s.get(dedupe_key).copied());
         }
-        let open = self.open.clone();
+        let (open, key) = (self.open.clone(), dedupe_key.to_owned());
         self.db
             .write(move |c| {
                 let mut g = open
                     .lock()
                     .map_err(|_| CoreError::Other(anyhow::anyhow!("alert cache poisoned")))?;
                 if let Some(s) = g.as_ref() {
-                    return Ok(s.clone());
+                    return Ok(s.get(&key).copied());
                 }
-                let mut st = c.prepare("SELECT dedupe_key FROM alerts WHERE state = 'open'")?;
+                let mut st = c.prepare(
+                    "SELECT dedupe_key, state = 'open' FROM alerts
+                     WHERE state = 'open' OR resolved_by_hand = 1",
+                )?;
                 let keys = st
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<HashSet<String>>>()?;
-                *g = Some(keys.clone());
-                Ok::<_, CoreError>(keys)
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<HashMap<String, bool>>>()?;
+                let state = keys.get(&key).copied();
+                *g = Some(keys);
+                Ok::<_, CoreError>(state)
             })
             .await
     }
@@ -857,7 +863,8 @@ impl Alerts {
             )
             .optional()?;
         let Some(id) = id else {
-            // Its cause is gone: an alert resolved by hand before that is not to be reopened.
+            // Its cause is gone: an alert resolved by hand before that is not to be reopened. Its
+            // history says why, as a resolve would.
             let cleared = tx
                 .query_row(
                     &format!(
@@ -868,6 +875,13 @@ impl Alerts {
                     row_to_alert,
                 )
                 .optional()?;
+            if let Some(a) = &cleared {
+                tx.execute(
+                    "INSERT INTO alert_history(alert_id, at, change, detail_json) VALUES (?1, ?2, 'resolved', ?3)",
+                    params![a.id, self.clock.now_ts(), detail.map(|d| d.to_string())],
+                )?;
+                trim_history(tx, a.id, self.history_cap)?;
+            }
             ch.changed.extend(cleared);
             return Ok(None);
         };
@@ -888,6 +902,20 @@ impl Alerts {
             .is_some())
     }
 
+    /// Whether the alert with `dedupe_key` is open (`Some(true)`) or resolved by hand
+    /// (`Some(false)`), read in `tx`; `None` when it is neither. A cleared cause settles both:
+    /// one resolved by hand stays reopenable until [`Alerts::resolve_in`] notes that its cause is
+    /// gone, so sweeps looking for alerts to resolve select these, while dedupe and refresh read
+    /// open ones only.
+    pub fn unsettled_in(tx: &rusqlite::Transaction<'_>, dedupe_key: &str) -> rusqlite::Result<Option<bool>> {
+        tx.prepare_cached(
+            "SELECT state = 'open' FROM alerts
+             WHERE dedupe_key = ?1 AND (state = 'open' OR resolved_by_hand = 1)",
+        )?
+        .query_row([dedupe_key], |r| r.get(0))
+        .optional()
+    }
+
     /// [`Alerts::condition`] inside the caller's transaction `tx` (the open state read there).
     pub fn condition_in(
         &self,
@@ -898,10 +926,12 @@ impl Alerts {
         now: Timestamp,
         ch: &mut Changes,
     ) -> rusqlite::Result<bool> {
-        let open = Self::is_open_in(tx, &spec.dedupe_key)?;
+        let unsettled = Self::unsettled_in(tx, &spec.dedupe_key)?;
+        let open = unsettled == Some(true);
         match since {
             None => {
-                if open {
+                // One resolved by hand is settled too: its cause is gone.
+                if unsettled.is_some() {
                     self.resolve_in(
                         tx,
                         &spec.dedupe_key,
@@ -1135,7 +1165,7 @@ impl Alerts {
     /// `alerts` in commit order (module docs).
     pub fn committed(&self, ch: &Changes) {
         for (id, k, kind, count) in &ch.deleted {
-            mark(&self.open, k, false);
+            mark(&self.open, k, None);
             self.events
                 .coalesced()
                 .alert(crate::web::events::AlertEventItem::deleted(
@@ -1150,7 +1180,7 @@ impl Alerts {
             hook();
         }
         for a in &ch.changed {
-            mark(&self.open, &a.dedupe_key, a.state == AlertState::Open);
+            mark(&self.open, &a.dedupe_key, cached(a));
             self.events
                 .coalesced()
                 .alert(crate::web::events::AlertEventItem::of(a));
@@ -1279,7 +1309,7 @@ impl Alerts {
                 };
                 tx.commit()?;
                 // On the writer, right after the commit (module docs).
-                mark(&open, &a.dedupe_key, false);
+                mark(&open, &a.dedupe_key, cached(&a));
                 events
                     .coalesced()
                     .alert(crate::web::events::AlertEventItem::of(&a));
@@ -1367,7 +1397,7 @@ impl Alerts {
                 }
                 tx.commit()?;
                 for a in &items {
-                    mark(&open, &a.dedupe_key, false);
+                    mark(&open, &a.dedupe_key, cached(a));
                     events
                         .coalesced()
                         .alert(crate::web::events::AlertEventItem::of(a));
@@ -1427,10 +1457,12 @@ impl Alerts {
         threshold: std::time::Duration,
         now: Timestamp,
     ) -> CoreResult<bool> {
-        let open = self.open_set().await?.contains(&spec.dedupe_key);
+        let unsettled = self.cached(&spec.dedupe_key).await?;
+        let open = unsettled == Some(true);
         match since {
             None => {
-                if open {
+                // One resolved by hand is settled too: its cause is gone.
+                if unsettled.is_some() {
                     self.resolve(
                         &spec.dedupe_key,
                         Some(serde_json::json!({"cleared": crate::util::ts(&now)})),
@@ -1464,7 +1496,7 @@ impl Alerts {
         threshold: std::time::Duration,
         now: Timestamp,
     ) -> CoreResult<bool> {
-        if since.is_none() || !self.open_set().await?.contains(&spec.dedupe_key) {
+        if since.is_none() || self.cached(&spec.dedupe_key).await? != Some(true) {
             return self.condition(spec, since, threshold, now).await;
         }
         let Some(prep) = prepare(&spec) else {
@@ -1685,7 +1717,7 @@ impl Alerts {
                 // On the writer, right after the commit (module docs). Coalesced
                 // (`web::events`): a bulk delete of thousands sends one event, not one each.
                 for (id, k, kind, count) in &keys {
-                    mark(&open, k, false);
+                    mark(&open, k, None);
                     events
                         .coalesced()
                         .alert(crate::web::events::AlertEventItem::deleted(
@@ -1705,15 +1737,29 @@ impl Alerts {
     }
 }
 
-/// Updates the open-set cache (when loaded); called on the writer after a commit.
-fn mark(open: &Mutex<Option<HashSet<String>>>, key: &str, is_open: bool) {
+/// What the open-set cache holds for `a`: `Some(true)` when open, `Some(false)` when resolved by
+/// hand, else nothing.
+fn cached(a: &Alert) -> Option<bool> {
+    if a.state == AlertState::Open {
+        Some(true)
+    } else {
+        a.resolved_by_hand.then_some(false)
+    }
+}
+
+/// Updates the open-set cache (when loaded) to `state` (see [`cached`]); called on the writer
+/// after a commit.
+fn mark(open: &Mutex<Option<HashMap<String, bool>>>, key: &str, state: Option<bool>) {
     if let Ok(mut g) = open.lock()
         && let Some(s) = g.as_mut()
     {
-        if is_open {
-            s.insert(key.to_string());
-        } else {
-            s.remove(key);
+        match state {
+            Some(open) => {
+                s.insert(key.to_string(), open);
+            }
+            None => {
+                s.remove(key);
+            }
         }
     }
 }
@@ -2396,7 +2442,7 @@ mod tests {
         assert!(!ch.is_empty());
         a.announce(ch);
         assert!(a.get_by_key(&spec.dedupe_key).await.unwrap().is_some());
-        assert!(a.open_set().await.unwrap().contains(&spec.dedupe_key));
+        assert_eq!(a.cached(&spec.dedupe_key).await.unwrap(), Some(true));
     }
 
     #[tokio::test]
@@ -2504,5 +2550,148 @@ mod tests {
         assert!(unrec_key.len() <= MAX_KEY, "len={}", unrec_key.len());
         assert!(dev_key.contains("blake3:"));
         assert!(unrec_key.contains("blake3:"));
+    }
+
+    // An alert resolved by hand whose cause then clears can't be reopened: nothing would resolve
+    // it again. Each way a condition is fed clears the mark, while the cause holds it stays.
+
+    fn held_spec(key: &str) -> RaiseSpec {
+        RaiseSpec::new("feed_held", Severity::Warning, key, "Feed held", Value::Null)
+    }
+
+    /// Raises `spec` and resolves it by hand, as the UI does; returns its id.
+    async fn raised_then_resolved_by_hand(a: &Alerts, spec: &RaiseSpec) -> i64 {
+        let id = a.raise(spec.clone()).await.unwrap().id;
+        assert!(a.resolve_id(id).await.unwrap().resolved_by_hand);
+        id
+    }
+
+    /// The alert `id` is resolved, no longer marked as resolved by hand, and refuses a reopen.
+    async fn assert_cause_cleared(a: &Alerts, id: i64) {
+        let (alert, _, _) = a.get(id).await.unwrap();
+        assert_eq!(alert.state, AlertState::Resolved, "{alert:?}");
+        assert!(!alert.resolved_by_hand, "{alert:?}");
+        assert!(
+            matches!(a.reopen_id(id).await, Err(CoreError::Conflict(_))),
+            "its cause cleared"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_condition_clearing_after_a_resolve_by_hand_refuses_reopen() {
+        let (_d, a, _rx) = engine();
+        let spec = held_spec("feed_held:cleared");
+        let id = raised_then_resolved_by_hand(&a, &spec).await;
+        // Nothing evaluated yet: the cause may hold, and the mark stays.
+        assert!(a.get(id).await.unwrap().0.resolved_by_hand);
+
+        a.events.coalesced().take();
+        let now = Timestamp::now();
+        assert!(
+            !a.condition(spec.clone(), None, std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        let told = a.events.coalesced().take().alert.expect("announced");
+        assert_eq!(
+            told.alerts[0].id, id,
+            "an open page reads that it can't be reopened"
+        );
+        assert_cause_cleared(&a, id).await;
+
+        // Clearing again changes nothing.
+        assert!(
+            !a.condition(spec.clone(), None, std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        assert_cause_cleared(&a, id).await;
+
+        // A condition that never held raises nothing.
+        assert!(
+            !a.condition(held_spec("feed_held:never"), None, std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        assert!(a.get_by_key("feed_held:never").await.unwrap().is_none());
+
+        // A fresh recurrence raises it again.
+        assert!(
+            a.condition(spec, Some(now), std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        let (alert, _, _) = a.get(id).await.unwrap();
+        assert_eq!(alert.state, AlertState::Open, "{alert:?}");
+        assert!(!alert.resolved_by_hand, "{alert:?}");
+    }
+
+    #[tokio::test]
+    async fn condition_in_clears_a_resolve_by_hand_when_its_cause_clears() {
+        let (_d, a, _rx) = engine();
+        let spec = held_spec("feed_held:in_tx");
+        let id = raised_then_resolved_by_hand(&a, &spec).await;
+        let me = a.clone();
+        let s = spec.clone();
+        let cleared = a.db.write(move |c| {
+            let tx = c.transaction()?;
+            let mut ch = Changes::default();
+            let open = me.condition_in(
+                &tx,
+                &s,
+                None,
+                std::time::Duration::ZERO,
+                Timestamp::now(),
+                &mut ch,
+            )?;
+            tx.commit()?;
+            me.committed(&ch);
+            Ok::<_, CoreError>(open)
+        });
+        assert!(!cleared.await.unwrap());
+        assert_cause_cleared(&a, id).await;
+
+        // Raised again and resolved by hand: until its cause is seen to clear, it can be reopened.
+        let now = Timestamp::now();
+        assert!(
+            a.condition(spec.clone(), Some(now), std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        assert!(a.resolve_id(id).await.unwrap().resolved_by_hand);
+        assert!(a.get(id).await.unwrap().0.resolved_by_hand);
+        assert_eq!(a.reopen_id(id).await.unwrap().state, AlertState::Open);
+    }
+
+    #[tokio::test]
+    async fn condition_following_and_bulk_resolves_by_hand_clear_when_their_cause_clears() {
+        let (_d, a, _rx) = engine();
+        let now = Timestamp::now();
+        let one = held_spec("feed_held:bulk1");
+        let two = held_spec("feed_held:bulk2");
+        let id1 = a.raise(one.clone()).await.unwrap().id;
+        let id2 = a.raise(two.clone()).await.unwrap().id;
+        let (done, missing) = a.resolve_ids(vec![id1, id2]).await.unwrap();
+        assert_eq!((done, missing), (vec![id1, id2], vec![]));
+
+        assert!(
+            !a.condition_following(one, None, std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        assert_cause_cleared(&a, id1).await;
+        // The other's cause wasn't evaluated: it can still be reopened.
+        assert!(a.get(id2).await.unwrap().0.resolved_by_hand);
+        assert_eq!(a.reopen_id(id2).await.unwrap().state, AlertState::Open);
+
+        // Resolved in bulk again, then its condition clears.
+        a.resolve_ids(vec![id2]).await.unwrap();
+        assert!(a.get(id2).await.unwrap().0.resolved_by_hand);
+        assert!(
+            !a.condition(two, None, std::time::Duration::ZERO, now)
+                .await
+                .unwrap()
+        );
+        assert_cause_cleared(&a, id2).await;
     }
 }

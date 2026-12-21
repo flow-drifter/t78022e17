@@ -366,9 +366,9 @@ pub fn expiry_alerts_with_controllers(
 
 /// Brings the open expiry alerts in line with [`expiry_alerts`], in `tx`: raises the new ones
 /// (and reopens one resolved by hand while its certificate still calls for it), refreshes the
-/// details of open ones whose store, subject or consumers changed, and resolves the open ones
-/// nothing calls for any more (the certificate replaced, the store deleted or unused, or an
-/// expiring certificate now expired).
+/// details of open ones whose store, subject or consumers changed, and resolves the open ones,
+/// and those resolved by hand, that nothing calls for any more (the certificate replaced, the
+/// store deleted or unused, or an expiring certificate now expired).
 pub fn reconcile_in(
     tx: &rusqlite::Transaction<'_>,
     alerts: &crate::alerts::Alerts,
@@ -383,22 +383,23 @@ pub fn reconcile_in(
             .into_iter()
             .map(|s| (s.dedupe_key.clone(), s))
             .collect();
-    let open: BTreeMap<String, serde_json::Value> = {
+    // Key → details while open, `None` when resolved by hand (settled once nothing calls for it).
+    let unsettled: BTreeMap<String, Option<serde_json::Value>> = {
         let mut st = tx.prepare(
-            "SELECT dedupe_key, details_json FROM alerts WHERE state = 'open' AND kind IN (?1, ?2)",
+            "SELECT dedupe_key, details_json, state = 'open' FROM alerts
+             WHERE (state = 'open' OR resolved_by_hand = 1) AND kind IN (?1, ?2)",
         )?;
         st.query_map([EXPIRING_KIND, EXPIRED_KIND], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?
-                    .and_then(|d| serde_json::from_str(&d).ok())
-                    .unwrap_or(serde_json::Value::Null),
-            ))
+            let details = r
+                .get::<_, Option<String>>(1)?
+                .and_then(|d| serde_json::from_str(&d).ok())
+                .unwrap_or(serde_json::Value::Null);
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>(2)?.then_some(details)))
         })?
         .collect::<rusqlite::Result<_>>()?
     };
     for (key, spec) in &wanted {
-        match open.get(key) {
+        match unsettled.get(key).and_then(Option::as_ref) {
             Some(details) if *details == spec.details => {}
             Some(_) => {
                 alerts.update_summary_in(tx, key, &spec.title, &spec.details, ch)?;
@@ -409,7 +410,7 @@ pub fn reconcile_in(
         }
     }
     let cleared = serde_json::json!({"cleared": crate::util::ts(&now)});
-    for key in open.keys().filter(|k| !wanted.contains_key(*k)) {
+    for key in unsettled.keys().filter(|k| !wanted.contains_key(*k)) {
         alerts.resolve_in(tx, key, Some(&cleared), ch)?;
     }
     Ok(())

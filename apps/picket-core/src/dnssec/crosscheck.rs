@@ -664,7 +664,9 @@ pub async fn reconcile_pause(state: &SharedState) -> anyhow::Result<()> {
                 } else {
                     alerts.raise_in(&tx, &spec, &mut ch)?;
                 }
-            } else if crate::alerts::Alerts::is_open_in(&tx, PAUSED_ALERT_KEY)? {
+            } else if crate::alerts::Alerts::unsettled_in(&tx, PAUSED_ALERT_KEY)?.is_some() {
+                // Open, or resolved by hand: the pause ended either way, and the checks it held
+                // run again.
                 let status = if enabled && group.is_some() {
                     "resumed"
                 } else {
