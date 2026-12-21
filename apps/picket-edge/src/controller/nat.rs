@@ -524,8 +524,10 @@ fn candidates(
                     k.rule_id.clone_from(&l.rule_id);
                 }
                 // A target that disagrees with core's is settled by the live rule
-                // ([`follow_live_targets`]).
-                if k.target.is_none() {
+                // ([`follow_live_targets`]). A create without an id takes the local one: the edge
+                // saves a create's target before sending it, so it is the last one this edge sent,
+                // which a create whose reply was lost is found at ([`prove`]).
+                if k.target.is_none() || (k.rule_id.is_none() && l.target.is_some()) {
                     k.target = l.target;
                 }
                 if l.generation == generation {
@@ -754,6 +756,7 @@ pub async fn reconcile(
             })
             .collect()
     } else {
+        unread_targets(&mut out.rules, &acked);
         local.clone()
     };
     if local_after != out.local {
@@ -763,6 +766,17 @@ pub async fn reconcile(
         }
     }
     out
+}
+
+/// What a pass that couldn't read the rules reports of their targets. It doesn't know which target
+/// a rule core acknowledged carries: it reports only one core hasn't acknowledged (`acked`), and
+/// core keeps the one it recorded, which may be newer than the one it last sent this edge.
+fn unread_targets(recorded: &mut BTreeMap<String, NatRule>, acked: &BTreeMap<&str, &NatRule>) {
+    for (m, r) in recorded.iter_mut() {
+        if acked.get(m.as_str()).is_some_and(|k| k.target == r.target) {
+            r.target = None;
+        }
+    }
 }
 
 /// Proves each rule Picket recorded against the rules listed now. Ownership requires matching
@@ -2084,5 +2098,147 @@ mod tests {
         assert_eq!(out.rules[M].state, RuleState::Released);
         assert_eq!(disk.sent(Method::DELETE), 0);
         assert_eq!(disk.live().len(), 1);
+    }
+
+    /// A reservation core acknowledged at the old target, resumed for a new one, whose create is
+    /// made but answered with no usable id and whose read-back fails: the next pass, before core
+    /// acknowledges the new target, finds the rule at the target this edge sent, creates no other,
+    /// and the rule is deleted when core asks for its removal.
+    #[tokio::test]
+    async fn a_resumed_create_whose_reply_was_lost_is_found_at_its_new_target() {
+        let disk = Disk::with_rules(Vec::new(), BTreeMap::new()).await;
+        disk.controller.with(|s| {
+            s.malformed_write_reply = true;
+            s.fail_read_after_create = true;
+        });
+        let reserved = NatRule {
+            state: RuleState::Creating,
+            ..mine(None, T1)
+        };
+        let known = [reserved.clone()];
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Accepted);
+        assert_eq!(disk.live()[0]["port"], "5353");
+        assert_eq!(disk.saved()[M].rule_id, None);
+        assert_eq!(disk.saved()[M].target, at(T2));
+
+        let out = disk.pass(&[intent(Some(T2))], &known).await;
+        assert_eq!(out.results["k"].state, NatState::Verified);
+        assert_eq!(out.results["k"].marker.as_deref(), Some(M));
+        assert_eq!(out.rules[M].state, RuleState::Owned);
+        assert!(out.rules[M].rule_id.is_some());
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.saved()[M].rule_id, out.rules[M].rule_id);
+        assert_eq!(disk.sent(Method::POST), 1);
+
+        let out = disk.pass(&[], &[removal(reserved)]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert!(disk.live().is_empty());
+    }
+
+    /// A resumed create not listed yet, on a pass that writes nothing for it: the target this
+    /// edge sent stays recorded and saved, a rule at another target is never adopted, and the
+    /// create is found once the controller lists it.
+    #[tokio::test]
+    async fn a_resumed_create_listed_late_is_found_at_its_new_target() {
+        let local = BTreeMap::from([(
+            M.to_owned(),
+            NatRule {
+                state: RuleState::Creating,
+                ..mine(None, T2)
+            },
+        )]);
+        let disk = Disk::with_rule_at("192.168.1.1:5300", local).await;
+        let reserved = NatRule {
+            state: RuleState::Creating,
+            ..mine(None, T1)
+        };
+        let known = [reserved];
+        let out = disk.pass(&[], &known).await;
+        assert_eq!(out.rules[M].state, RuleState::Creating);
+        assert_eq!(out.rules[M].rule_id, None);
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.saved()[M].target, at(T2));
+
+        let mut late = desired_body(&intent(Some(T2)), T2.parse().unwrap(), M);
+        late["_id"] = json!("000000000000000000000002");
+        late["rule_index"] = json!(2);
+        disk.controller
+            .with(|s| s.sites[0].nat.as_mut().unwrap().push(late));
+        let out = disk.pass(&[], &known).await;
+        assert_eq!(out.rules[M].state, RuleState::Owned);
+        assert_eq!(out.rules[M].rule_id.as_deref(), Some("000000000000000000000002"));
+        assert_eq!(out.rules[M].target, at(T2));
+        assert_eq!(disk.live().len(), 2);
+        assert_eq!(
+            disk.sent(Method::PUT) + disk.sent(Method::POST) + disk.sent(Method::DELETE),
+            0
+        );
+    }
+
+    /// Two unclaimed Picket rules carry the target this edge sent for a resumed create: neither
+    /// is adopted.
+    #[tokio::test]
+    async fn a_resumed_create_found_twice_at_its_new_target_is_unproven() {
+        let local = BTreeMap::from([(
+            M.to_owned(),
+            NatRule {
+                state: RuleState::Creating,
+                ..mine(None, T2)
+            },
+        )]);
+        let copies = ["000000000000000000000001", "000000000000000000000002"].map(|id| {
+            let mut rule = desired_body(&intent(Some(T2)), T2.parse().unwrap(), M);
+            rule["_id"] = json!(id);
+            rule["rule_index"] = json!(1);
+            rule
+        });
+        let disk = Disk::with_rules(copies.to_vec(), local).await;
+        let reserved = NatRule {
+            state: RuleState::Creating,
+            ..mine(None, T1)
+        };
+        let out = disk.pass(&[intent(Some(T2))], &[reserved]).await;
+        assert_eq!(out.rules[M].state, RuleState::Unproven);
+        assert_eq!(out.rules[M].rule_id, None);
+        assert_eq!(out.results["k"].state, NatState::Conflict);
+        assert_eq!(disk.live().len(), 2);
+        assert_eq!(
+            disk.sent(Method::PUT) + disk.sent(Method::POST) + disk.sent(Method::DELETE),
+            0
+        );
+    }
+
+    /// A pass that can't read the rules reports no target core acknowledged, whether
+    /// `state.json` disagrees with it either way or holds none, so core keeps the one it recorded;
+    /// a resumed create's target core hasn't acknowledged is still reported.
+    #[tokio::test]
+    async fn an_unreadable_pass_reports_only_targets_core_hasnt_acknowledged() {
+        for (core, kept) in [(T1, Some(T2)), (T2, Some(T1)), (T2, None)] {
+            let local: BTreeMap<String, NatRule> = kept
+                .map(|t| (M.to_owned(), mine(Some(R1), t)))
+                .into_iter()
+                .collect();
+            let disk = Disk::with_rule_at(T2, local.clone()).await;
+            disk.controller.with(|s| s.fail.insert("/nat".into(), 500));
+            let out = disk.pass(&[intent(Some(T2))], &[mine(Some(R1), core)]).await;
+            assert!(!out.read_ok);
+            assert_eq!(out.rules[M].state, RuleState::Unknown);
+            assert_eq!(
+                out.rules[M].target, None,
+                "core at {core}, state.json at {kept:?}"
+            );
+            assert_eq!(disk.saved(), local, "state.json kept without a read");
+        }
+
+        let creating = |t| NatRule {
+            state: RuleState::Creating,
+            ..mine(None, t)
+        };
+        let local = BTreeMap::from([(M.to_owned(), creating(T2))]);
+        let disk = Disk::with_rules(Vec::new(), local).await;
+        disk.controller.with(|s| s.fail.insert("/nat".into(), 500));
+        let out = disk.pass(&[intent(Some(T2))], &[creating(T1)]).await;
+        assert_eq!(out.rules[M].target, at(T2));
     }
 }

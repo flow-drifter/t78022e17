@@ -533,8 +533,12 @@ pub fn note_rules(
         if !write {
             continue;
         }
+        // A report without a target keeps the stored one (an edge that couldn't read its rules).
         changed |= before.as_ref().is_none_or(|b| {
-            !b.live() || b.rule_id != r.rule_id || b.generation != r.generation || b.target != r.target
+            !b.live()
+                || b.rule_id != r.rule_id
+                || b.generation != r.generation
+                || (r.target.is_some() && b.target != r.target)
         }) || r.state == RuleState::Removed;
         tx.execute(
             "INSERT INTO unifi_nat_rules(marker, intent_key, owner_edge, network_id, family, generation,
@@ -1437,6 +1441,26 @@ mod tests {
             ),
             (1, "a", "a")
         );
+    }
+
+    #[test]
+    fn a_report_without_a_target_keeps_the_stored_one() {
+        let mut c = db();
+        let tx = c.transaction().unwrap();
+        let k = nat_key("a", "n1", Family::Ipv4);
+        let m = "1111111111111111";
+        let target: SocketAddr = "192.168.1.1:5353".parse().unwrap();
+        let owned = NatRule {
+            target: Some(target),
+            ..rule(m, &k, RuleState::Owned, "g1")
+        };
+        assert!(note_rules(&tx, "a", &BTreeMap::from([(m.to_owned(), owned)]), "t1").unwrap());
+        let unread = NatRule {
+            target: None,
+            ..rule(m, &k, RuleState::Unknown, "g1")
+        };
+        assert!(!note_rules(&tx, "a", &BTreeMap::from([(m.to_owned(), unread)]), "t2").unwrap());
+        assert_eq!(load_rules(&tx).unwrap()[0].target, Some(target));
     }
 
     #[test]
