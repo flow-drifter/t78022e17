@@ -2342,7 +2342,8 @@ impl Seen {
     }
 
     fn into_device(mut self, key: String, hints: &AddressMacs) -> Device {
-        self.addrs.sort_by(|x, y| y.1.cmp(&x.1));
+        self.addrs
+            .sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
         let mac = is_mac(&key).then(|| key.to_ascii_lowercase());
         // A hint only: the MAC last logged at its address by its edge.
         let hint = || hints.0.get(&(self.edge.clone()?, self.last_addr.clone()?));
@@ -2388,9 +2389,10 @@ impl AddressMacs {
 /// its edge (an address on another edge is another network). That one is a hint and never the
 /// device's `mac`: the address may be shared or reused.
 pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
+    // Newest first, so the bounds below keep the most recent devices, addresses and hints.
     let hours: Vec<Timestamp> = match (f.from, f.to) {
         (Some(a), Some(b)) => partitions_between(store, a, b)?,
-        _ => store.list()?.into_iter().map(|(h, _)| h).collect(),
+        _ => store.list()?.into_iter().rev().map(|(h, _)| h).collect(),
     };
     let (clause, args) = device_clause(f);
     // A profile filter keeps the devices with a record naming it (any record of theirs counts).
@@ -2412,7 +2414,7 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
     // `(Some(edge), client_ip)` so overlapping private IPs across different gateways stay distinct.
     let mut seen: HashMap<(Option<String>, String), Seen> = HashMap::new();
     let mut hints = AddressMacs::default();
-    for hour in hours.into_iter().rev() {
+    for hour in hours {
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
@@ -2424,7 +2426,8 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
         let mut st = p.conn.prepare(&format!(
             "SELECT coalesce(device, client_ip), client_ip, edge_id, max(ts), count(*),
                     sum(decision = 'block') FROM events {clause}{extra}
-             GROUP BY coalesce(device, client_ip), client_ip, edge_id"
+             GROUP BY coalesce(device, client_ip), client_ip, edge_id
+             ORDER BY max(ts) DESC, coalesce(device, client_ip), client_ip, edge_id"
         ))?;
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
             let sighting = Sighting {
@@ -4235,6 +4238,160 @@ mod totals_tests {
                 totals(&store, &q(bad), false, retention, end).is_err(),
                 "totals should refuse decision={bad:?}"
             );
+        }
+    }
+
+    /// One record of `device` (a MAC) at address `addr` on edge `e1` at `at`, in its hour's partition.
+    fn insert_sighting(store: &LogStore, seq: usize, at: Timestamp, addr: &str, device: &str) {
+        let p = store.open(&hour_start(&at), true).unwrap().unwrap();
+        p.conn
+            .execute(
+                "INSERT INTO events(edge_id, boot, seq, ts, client_ip, device, qname, decision)
+                 VALUES ('e1', 'b1', ?1, ?2, ?3, ?4, 'a.example', 'allow')",
+                params![seq, crate::util::ts(&at), addr, device],
+            )
+            .unwrap();
+    }
+
+    /// A `GET devices` read of `[from, to)`, and one without a range.
+    fn ranged_and_unranged(from: Timestamp, to: Timestamp) -> [(&'static str, DeviceFilter); 2] {
+        [
+            (
+                "ranged",
+                DeviceFilter {
+                    from: Some(from),
+                    to: Some(to),
+                    ..DeviceFilter::default()
+                },
+            ),
+            ("unranged", DeviceFilter::default()),
+        ]
+    }
+
+    /// A device seen at more addresses over several hours than a device keeps lists the newest,
+    /// ranged or not, and still counts every record.
+    #[test]
+    fn devices_keep_the_newest_addresses_across_hours() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let newest = hour_start(&Timestamp::now());
+        let oldest = newest - SignedDuration::from_hours(2);
+        let mac = "02:00:00:00:00:01";
+        let addr = |i: usize| format!("2001:db8::{i:04x}");
+        // 15 addresses an hour for three hours, each newer than the one before.
+        let at = |i: usize| {
+            oldest
+                + SignedDuration::from_hours(i64::try_from(i / 15).unwrap())
+                + SignedDuration::from_mins(i64::try_from(i % 15).unwrap())
+        };
+        for i in 0..45 {
+            insert_sighting(&store, i, at(i), &addr(i), mac);
+        }
+        let want: Vec<String> = (45 - MAX_ADDRESSES..45).rev().map(addr).collect();
+        for (name, f) in ranged_and_unranged(oldest, newest + SignedDuration::from_hours(1)) {
+            let scan = devices(&store, &f).unwrap();
+            assert!(scan.complete, "{name}");
+            assert_eq!(scan.items.len(), 1, "{name}: {:?}", scan.items);
+            let dev = &scan.items[0];
+            assert_eq!(dev.addresses, want, "{name}");
+            assert_eq!(dev.queries, 45, "{name}");
+            assert_eq!(dev.last_seen, Some(crate::util::ts(&at(44))), "{name}");
+        }
+    }
+
+    /// Within one hour a device keeps its newest addresses, whatever their text order, and
+    /// addresses last seen at the same time are kept and listed in text order.
+    #[test]
+    fn devices_keep_the_newest_addresses_within_an_hour() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let hour = hour_start(&Timestamp::now());
+        let addr = |i: usize| format!("2001:db8::{i:04x}");
+        // The newer device's addresses sort later in text the newer they are.
+        let newer = "02:00:00:00:00:01";
+        let at = |i: usize| hour + SignedDuration::from_secs(i64::try_from(i).unwrap());
+        for i in 0..40 {
+            insert_sighting(&store, i, at(i), &addr(i), newer);
+        }
+        // The tied device's addresses were all last seen at the same time, in reverse text order.
+        let tied = "02:00:00:00:00:02";
+        let tie = hour + SignedDuration::from_mins(5);
+        for i in (0..40).rev() {
+            insert_sighting(&store, 100 + i, tie, &addr(i), tied);
+        }
+        let want_newer: Vec<String> = (40 - MAX_ADDRESSES..40).rev().map(addr).collect();
+        let want_tied: Vec<String> = (0..MAX_ADDRESSES).map(addr).collect();
+        for (name, f) in ranged_and_unranged(hour, hour + SignedDuration::from_hours(1)) {
+            let scan = devices(&store, &f).unwrap();
+            assert!(scan.complete, "{name}");
+            let keys: Vec<&str> = scan.items.iter().map(|d| d.key.as_str()).collect();
+            assert_eq!(keys, [tied, newer], "{name}");
+            assert_eq!(scan.items[0].addresses, want_tied, "{name}");
+            assert_eq!(scan.items[0].queries, 40, "{name}");
+            assert_eq!(scan.items[1].addresses, want_newer, "{name}");
+            assert_eq!(scan.items[1].queries, 40, "{name}");
+        }
+    }
+
+    /// A scan past the device bound keeps the most recently seen devices, ranged or not, says it
+    /// is incomplete, and still counts the older records of the devices it keeps.
+    #[test]
+    fn devices_at_the_bound_keep_the_newest_devices() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let newest = hour_start(&Timestamp::now());
+        let older = newest - SignedDuration::from_hours(1);
+        let mac = |kind: u32, n: usize| {
+            format!(
+                "02:{kind:02x}:00:{:02x}:{:02x}:{:02x}",
+                n >> 16,
+                (n >> 8) & 0xff,
+                n & 0xff
+            )
+        };
+        // The older hour: as many devices as the bound holds, the later in text the newer.
+        let p = store.open(&older, true).unwrap().unwrap();
+        p.conn.execute_batch("BEGIN").unwrap();
+        for n in 0..MAX_DEVICES {
+            let at = older + SignedDuration::from_millis(i64::try_from(n).unwrap());
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, client_ip, device, qname, decision)
+                     VALUES ('e1', 'b1', ?1, ?2, '192.0.2.1', ?3, 'a.example', 'allow')",
+                    params![n, crate::util::ts(&at), mac(0xaa, n)],
+                )
+                .unwrap();
+        }
+        p.conn.execute_batch("COMMIT").unwrap();
+        drop(p);
+        // The newer hour: a new device, and the oldest one again at another address.
+        let new = mac(0xbb, 0);
+        let again = mac(0xaa, 0);
+        let seen_again = newest + SignedDuration::from_mins(2);
+        insert_sighting(
+            &store,
+            MAX_DEVICES,
+            newest + SignedDuration::from_mins(1),
+            "192.0.2.2",
+            &new,
+        );
+        insert_sighting(&store, MAX_DEVICES + 1, seen_again, "192.0.2.3", &again);
+        for (name, f) in ranged_and_unranged(older, newest + SignedDuration::from_hours(1)) {
+            let scan = devices(&store, &f).unwrap();
+            assert!(!scan.complete, "{name}");
+            assert_eq!(scan.items.len(), MAX_DEVICES, "{name}");
+            let find = |key: &str| scan.items.iter().find(|d| d.key == key);
+            // Newest first: the two devices of the newer hour, then the older hour's newest.
+            assert_eq!(scan.items[0].key, again, "{name}");
+            assert_eq!(scan.items[1].key, new, "{name}");
+            assert_eq!(scan.items[2].key, mac(0xaa, MAX_DEVICES - 1), "{name}");
+            // The one left out is the older hour's oldest device not seen again.
+            assert!(find(&mac(0xaa, 1)).is_none(), "{name}");
+            assert!(find(&mac(0xaa, 2)).is_some(), "{name}");
+            let kept = find(&again).unwrap();
+            assert_eq!(kept.queries, 2, "{name}");
+            assert_eq!(kept.addresses, ["192.0.2.3", "192.0.2.1"], "{name}");
+            assert_eq!(kept.last_seen, Some(crate::util::ts(&seen_again)), "{name}");
         }
     }
 }
