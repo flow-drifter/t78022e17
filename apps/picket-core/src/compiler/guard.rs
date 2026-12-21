@@ -437,9 +437,9 @@ pub struct CancelScan {
     /// Bundle patterns loaded once per scan (`None` = not loaded yet; `Some(None)` = over
     /// `MAX_PATTERN_RULES` cap; `Some(Some(pats))` = loaded).
     patterns: Option<Option<Arc<Vec<Row>>>>,
-    /// Bundle IP rules loaded once per scan when a canceller that meets them is encountered
-    /// (`None` = not loaded yet; `Some(None)` = over `MAX_RELATED` cap; `Some(Some(ips))` =
-    /// loaded).
+    /// Bundle IP rules loaded once per scan when a canceller that meets them or an exception
+    /// pattern is encountered (`None` = not loaded yet; `Some(None)` = over `MAX_RELATED` cap;
+    /// `Some(Some(ips))` = loaded).
     ip_rules: Option<Option<Arc<Vec<Row>>>>,
 }
 
@@ -1157,9 +1157,9 @@ struct PatternsOut {
     spent: u64,
 }
 
-/// Scans exception patterns against the block patterns (their keyed-equivalent ones included) and,
-/// for those that may match an address's text, the IP ranges, within `work`; the key sweep then
-/// meets them with the keyed blocks.
+/// Scans exception patterns against the block patterns (their keyed-equivalent ones included) and
+/// a sample of the IP ranges ([`range_samples`]), within `work`; the key sweep then meets them with
+/// the keyed blocks.
 fn scan_patterns(
     c: &rusqlite::Connection,
     view: &View<'_>,
@@ -1191,25 +1191,17 @@ fn scan_patterns(
         out.gaps.insert(gap::PATTERNS);
     }
     let blocks = blocks.unwrap_or_default();
-    let near_ips: Vec<bool> = pats.iter().map(|r| meets_ip_ranges(&r.rule)).collect();
-    let mut ranges: Vec<Row> = Vec::new();
-    let mut ips_missing = false;
-    if near_ips.contains(&true) {
-        if cached_ip_rules.is_none() {
-            let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
-            *cached_ip_rules = Some(loaded);
-        }
-        match cached_ip_rules.as_ref().and_then(Option::as_ref) {
-            Some(ips) => {
-                for r in ips.iter() {
-                    if r.rule.kind == Kind::IpRange && !r.rule.is_exception() {
-                        ranges.push(r.clone());
-                    }
-                }
-            }
-            None => ips_missing = true,
-        }
+    if cached_ip_rules.is_none() {
+        let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
+        *cached_ip_rules = Some(loaded);
     }
+    let ips = cached_ip_rules.as_ref().and_then(Option::as_ref);
+    let ranges = ips.map(|ips| range_samples(ips.as_slice())).unwrap_or_default();
+    // Past the cap the ranges weren't met: those that may meet one may cancel more.
+    let undecided: Vec<bool> = pats
+        .iter()
+        .map(|r| ips.is_none() && meets_ip_ranges(&r.rule))
+        .collect();
     let no_blocks = blocks.is_empty() && ranges.is_empty();
     let mut rows: Vec<Row> = pats.clone();
     rows.extend(blocks);
@@ -1234,7 +1226,7 @@ fn scan_patterns(
         out.gaps.insert(gap::WORK);
     }
     let complete = out.gaps.is_empty();
-    if ips_missing {
+    if undecided.contains(&true) {
         out.gaps.insert(gap::IPS);
     }
     let mut need_raw: Vec<&Row> = Vec::new();
@@ -1248,9 +1240,9 @@ fn scan_patterns(
         }
     }
     let raw_map = resolve_raw_batch(c, view, &need_raw)?;
-    for (i, (row, near)) in pats.into_iter().zip(near_ips).enumerate() {
-        // Undecided against the IP ranges (or without them): it may cancel more.
-        let decided = report.get(i).is_none_or(|r| r.proven) && !(ips_missing && near);
+    for (i, (row, undecided)) in pats.into_iter().zip(undecided).enumerate() {
+        // Undecided (against the IP ranges, or without them): it may cancel more.
+        let decided = report.get(i).is_none_or(|r| r.proven) && !undecided;
         let (count, sample) = match report.get(i) {
             Some(rep) => (
                 rep.count,
@@ -1277,6 +1269,30 @@ fn scan_patterns(
         });
     }
     Ok(out)
+}
+
+/// The IP ranges (`Kind::IpRange` blocks) an exception pattern step meets: at most two, of distinct
+/// feeds, per address family and level. The scan doesn't prove which addresses a pattern matches,
+/// only that a range of another feed than the pattern's lies below it, which these show.
+fn range_samples(ips: &[Row]) -> Vec<Row> {
+    let class = |x: &Row| x.rule.ip_range().map(|g| g.v4).zip(x.rule.level());
+    let mut out: Vec<Row> = Vec::new();
+    for r in ips {
+        let block = r.rule.kind == Kind::IpRange && !r.rule.is_exception() && !r.rule.is_rewrite();
+        let Some(key) = class(r).filter(|_| block) else {
+            continue;
+        };
+        let mut same = out.iter().filter(|&o| class(o) == Some(key));
+        let keep = match (same.next(), same.next()) {
+            (None, _) => true,
+            (Some(o), None) => o.feed != r.feed,
+            (Some(_), Some(_)) => false,
+        };
+        if keep {
+            out.push(r.clone());
+        }
+    }
+    out
 }
 
 /// What a sweep step came to.

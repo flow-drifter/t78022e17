@@ -512,6 +512,37 @@ impl Overlap {
         }
         Ok(out)
     }
+
+    /// True when a search automaton ([`Overlap::of`]) can match some text of its match target's
+    /// prefix and one or more `alphabet` bytes; over the proof limits, or for an anchored one,
+    /// true. Expanding a state costs its NFA's states, like the other proofs.
+    pub fn can_match_over(&mut self, alphabet: &[u8], budget: &mut Budget) -> Result<bool, Exhausted> {
+        let p = match self {
+            Overlap::Never => return Ok(false),
+            Overlap::Lazy(p) if !p.anchored && !p.matched => p,
+            _ => return Ok(true),
+        };
+        let mut seen = std::collections::HashSet::from([p.start]);
+        let mut queue = std::collections::VecDeque::from([p.start]);
+        while let Some(s) = queue.pop_front() {
+            budget.spend(p.nfa_states)?;
+            for &b in alphabet {
+                let Some(t) = next(p, s, b, budget)? else {
+                    return Ok(true);
+                };
+                if t.is_match() || eoi(p, t, budget)?.is_none_or(|e| e.is_match()) {
+                    return Ok(true);
+                }
+                if !t.is_dead() && seen.insert(t) {
+                    queue.push_back(t);
+                }
+            }
+            if seen.len() > OVERLAP_STATE_LIMIT {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 impl LazyPattern {
