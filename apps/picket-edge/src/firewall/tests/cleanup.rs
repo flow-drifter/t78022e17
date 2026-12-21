@@ -161,15 +161,17 @@ async fn a_shortening_the_helper_fails_is_sent_again_until_it_lands() {
     assert!(c.shadow().get(&k).is_some_and(|e| !e.unconfirmed && e.ext == 0));
 }
 
-/// Fills the fast queue while the helper takes a moment over one request: the queue drains
-/// right after.
-async fn saturate_briefly(c: &FwClient, f: &Fake) {
-    f.st().delay = Duration::from_millis(300);
+/// Fills the fast queue while the helper holds one request; the queue drains as soon as the
+/// returned pause is released.
+async fn saturate_held(c: &FwClient, f: &Fake) -> Arc<Notify> {
+    let pause = Arc::new(Notify::new());
+    f.st().pause_ensure = Some(Arc::clone(&pause));
     let filler = pkey("10.255.0.1", "13.0.0.0");
-    let first = FwClient::op(OpKind::Delete, filler, 1, None);
+    let first = FwClient::op(OpKind::Ensure, filler, 60, None);
     assert!(c.fast_tx.try_send(first).is_ok());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(until(T, || !ops_on(f, &filler).is_empty()).await);
     fill(c);
+    pause
 }
 
 /// The same cleanup refused by the full queue, which drains at once (usually within the second
@@ -181,7 +183,7 @@ async fn cleanup_the_full_queue_refused_lands_once_it_drains() {
         let k = pkey("192.168.1.50", "100.64.1.4");
         let c = granted(&f, k).await;
         let sent = ops_on(&f, &k).len();
-        saturate_briefly(&c, &f).await;
+        let pause = saturate_held(&c, &f).await;
         if shorten {
             c.retime_allow(&device(), &[k], 60);
             assert!(c.shadow().get(&k).is_some_and(|e| e.unconfirmed));
@@ -190,7 +192,7 @@ async fn cleanup_the_full_queue_refused_lands_once_it_drains() {
             assert!(c.shadow().get(&k).is_none());
         }
         assert_eq!(ops_on(&f, &k).len(), sent, "refused, not sent");
-        f.st().delay = Duration::ZERO;
+        pause.notify_one();
         assert!(
             until(T, || ops_on(&f, &k).len() > sent).await,
             "{shorten}: a reconcile follows the refused op"
@@ -288,6 +290,8 @@ async fn a_correction_failing_after_a_failed_removal_is_compared_by_a_reconcile_
     );
     let failed = OpResult::Failed("permission".into());
     c.complete(delete, &failed);
+    // A reconcile ran while the correction was out.
+    c.cleanup_failed.store(false, Relaxed);
     c.complete(fix, &failed);
     assert!(
         c.cleanup_failed.load(Relaxed),
@@ -298,4 +302,23 @@ async fn a_correction_failing_after_a_failed_removal_is_compared_by_a_reconcile_
     let d = reconcile_diff(&sh, &kernel, c.now_s(), start, &Default::default());
     let shortened: Vec<FwKey> = d.shortenings.iter().map(|(k, _)| *k).collect();
     assert_eq!(shortened, [k]);
+}
+
+/// A refusal wakes a fast task that has drained the queue and waits for the next op: the
+/// reconcile doesn't wait for unrelated work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_after_the_queue_drained_asks_for_a_reconcile_at_once() {
+    let f = fake(Duration::ZERO);
+    let k = pkey("192.168.1.50", "100.64.1.7");
+    let c = granted(&f, k).await;
+    settled(&f, &c, &k).await;
+    let asked = c.reconcile_asked.load(Relaxed);
+    {
+        let mut out = Outbox::new(&c);
+        out.refuse(FwClient::op(OpKind::Delete, k, 1, None));
+    }
+    assert!(
+        until(T, || c.reconcile_asked.load(Relaxed) > asked).await,
+        "no reconcile was asked for"
+    );
 }
