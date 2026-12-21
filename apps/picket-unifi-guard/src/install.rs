@@ -704,7 +704,7 @@ pub fn run_uninstall(
     // Check before touching systemd units so a refused uninstall leaves the boot unit intact
     // rather than dropping PICKET-EGRESS-NAT on the next reboot while UniFi SNAT stays loaded.
     if role == Role::Gateway {
-        ensure_safe_to_remove_nat(blackhole_ipv4, force)?;
+        ensure_safe_to_remove_nat(blackhole_ipv4, state_path, force)?;
     }
 
     let mut errors = Vec::new();
@@ -784,7 +784,7 @@ pub fn run_uninstall(
     }
 
     if role == Role::Gateway
-        && let Err(err) = remove_rules(blackhole_ipv4, force)
+        && let Err(err) = remove_rules(blackhole_ipv4, state_path, force)
     {
         errors.push(format!("{err:#}"));
     }

@@ -24,7 +24,7 @@ use crate::files::{
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
     TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
-    detect_local_gateway_ipv4s, has_active_backstop_snat, verify_applied_rules_with_nat,
+    detect_local_gateway_ipv4s, live_active_snat_targets, verify_applied_rules_with_nat,
 };
 use crate::state::{acquire_controller_lock, load_ledger, try_acquire_controller_lock};
 use crate::unifi::{
@@ -1290,8 +1290,13 @@ struct ChainCheckResult {
     nat_dump: Option<TableDump>,
 }
 
-fn check_and_repair_chains(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool) -> Result<ChainCheckResult> {
-    let initial = verify_applied_rules_with_nat(cfg, uids);
+fn check_and_repair_chains(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    repair: bool,
+    state_path: &Path,
+) -> Result<ChainCheckResult> {
+    let initial = verify_applied_rules_with_nat(cfg, uids, state_path);
     let mut rule_failures = initial.failures;
     if !repair || rule_failures.is_empty() {
         return Ok(ChainCheckResult {
@@ -1310,14 +1315,14 @@ fn check_and_repair_chains(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool)
         eprintln!("  drift: {issue}");
     }
     let repaired_issues = rule_failures.clone();
-    if let Err(err) = apply_rules(cfg, uids, false) {
+    if let Err(err) = apply_rules(cfg, uids, state_path, false) {
         let msg = format!("repair apply failed: {err:#}");
         rule_failures.push(msg.clone());
         persist_status_best_effort(cfg, false, &[], &rule_failures, &[]);
         bail!("{msg}");
     }
     // Discard pre-repair NAT snapshot and verify against fresh post-repair dumps.
-    let after = verify_applied_rules_with_nat(cfg, uids);
+    let after = verify_applied_rules_with_nat(cfg, uids, state_path);
     if after.failures.is_empty() {
         Ok(ChainCheckResult {
             rule_failures: after.failures,
@@ -1386,14 +1391,14 @@ where
     still_missing
 }
 
-/// Polls local kernel iptables until no Layer 2 SNAT backstop rule targets `blackhole_v4`, for at
+/// Polls local kernel iptables until no Layer 2 SNAT backstop rule targets any of `targets`, for at
 /// most [`BACKSTOP_SNAT_WAIT_ATTEMPTS`] seconds. UniFi's udapi-server removes them from the kernel a
 /// few seconds after the controller deletes them, and `remove`/`uninstall` refuse while they are
 /// there. `Ok(false)`: still there at the limit.
-pub fn wait_backstop_snat_gone(blackhole_v4: Ipv4Addr) -> Result<bool> {
+pub fn wait_backstop_snat_gone(targets: &BTreeSet<Ipv4Addr>) -> Result<bool> {
     wait_backstop_snat_gone_with(
         BACKSTOP_SNAT_WAIT_ATTEMPTS,
-        || has_active_backstop_snat(blackhole_v4),
+        || Ok(!live_active_snat_targets(targets)?.is_empty()),
         || std::thread::sleep(Duration::from_secs(1)),
     )
 }
@@ -1914,7 +1919,7 @@ pub fn run_check(cfg: &GuardConfig, uids: &ResolvedUids, repair: bool, state_pat
         mut repaired,
         mut repaired_issues,
         nat_dump,
-    } = check_and_repair_chains(cfg, uids, repair)?;
+    } = check_and_repair_chains(cfg, uids, repair, state_path)?;
     check_and_repair_backstop_snat(
         cfg,
         repair,

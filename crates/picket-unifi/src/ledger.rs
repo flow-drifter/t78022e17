@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -309,6 +310,11 @@ pub struct StateLedger {
     pub prior: PriorValues,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_files: Vec<TrackedHostFile>,
+    /// Guard only: every IPv4 address UniFi SNAT backstop rules were provisioned to, kept until
+    /// local kernel iptables no longer SNATs to it, so a changed or disabled target still blocks
+    /// removing the guard's NAT exemption while the earlier rules are loaded.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub backstop_snat_targets: BTreeSet<Ipv4Addr>,
     /// Preserved unknown top-level fields for forward/backward rollback compatibility.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -326,16 +332,18 @@ impl StateLedger {
             resources: Vec::new(),
             prior: PriorValues::default(),
             host_files: Vec::new(),
+            backstop_snat_targets: BTreeSet::new(),
             extra: BTreeMap::new(),
         }
     }
 
     /// Returns `true` when the ledger tracks no resources, no prior singleton values, no host
-    /// files, and no preserved forward-compat fields.
+    /// files, no SNAT backstop targets, and no preserved forward-compat fields.
     pub fn is_empty(&self) -> bool {
         self.resources.is_empty()
             && self.prior.is_empty()
             && self.host_files.is_empty()
+            && self.backstop_snat_targets.is_empty()
             && self.extra.is_empty()
     }
 

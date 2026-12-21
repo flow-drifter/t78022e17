@@ -1,9 +1,11 @@
+use std::collections::BTreeSet;
 use std::fs;
+use std::net::Ipv4Addr;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use picket_unifi::ledger::{ManagedOwner, StateLedger};
+use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
 
 pub const STATE_FILENAME: &str = "unifi-state.json";
 pub const CONTROLLER_LOCK_FILENAME: &str = "unifi-controller.lock";
@@ -273,8 +275,9 @@ pub fn update_ledger<T>(state_path: &Path, mutate: impl FnOnce(&mut StateLedger)
     Ok(out)
 }
 
-/// Persists only the UniFi portion (`controller_url`, `site`, `resources`, `prior`) of `source`
-/// into `state_path`, preserving any concurrent `host_files` updates made under [`StateFileLock`].
+/// Persists only the UniFi portion (`controller_url`, `site`, `resources`, `prior`,
+/// `backstop_snat_targets`) of `source` into `state_path`, preserving any concurrent `host_files`
+/// updates made under [`StateFileLock`].
 pub fn persist_unifi_section(state_path: &Path, source: &StateLedger) -> Result<()> {
     update_ledger(state_path, |disk| {
         if source.resources.is_empty() && source.prior.is_empty() {
@@ -288,14 +291,111 @@ pub fn persist_unifi_section(state_path: &Path, source: &StateLedger) -> Result<
         }
         disk.resources = source.resources.clone();
         disk.prior = source.prior.clone();
+        disk.backstop_snat_targets = source.backstop_snat_targets.clone();
         disk.sort_entries();
+        Ok(())
+    })
+}
+
+/// Returns the SNAT backstop targets whose kernel rules still require the guard's NAT exemption:
+/// `configured` plus every target recorded in the ledger. Fails when the ledger cannot be read, so
+/// callers keep the exemption rather than guess.
+pub fn retained_snat_targets(state_path: &Path, configured: Ipv4Addr) -> Result<BTreeSet<Ipv4Addr>> {
+    let mut targets = load_ledger(state_path)?.backstop_snat_targets;
+    targets.insert(configured);
+    Ok(targets)
+}
+
+/// Forgets recorded SNAT backstop targets in `gone`, which the caller has seen absent from kernel
+/// iptables. `in_use` is the one target the tracked UniFi SNAT rules were just reconciled to and is
+/// kept. Without it nothing is forgotten while the ledger still tracks a UniFi SNAT rule, since that
+/// rule may still use (and reload) any of them.
+pub fn forget_snat_targets(
+    state_path: &Path,
+    gone: &BTreeSet<Ipv4Addr>,
+    in_use: Option<Ipv4Addr>,
+) -> Result<()> {
+    update_ledger(state_path, |ledger| {
+        let nat_tracked = ledger.resources.iter().any(|r| r.kind == ResourceKind::NatRule);
+        if nat_tracked && in_use.is_none() {
+            return Ok(());
+        }
+        ledger
+            .backstop_snat_targets
+            .retain(|target| Some(*target) == in_use || !gone.contains(target));
         Ok(())
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use picket_unifi::ledger::TrackedResource;
+
     use super::*;
+
+    #[test]
+    fn recorded_snat_targets_outlive_unprovisioning_until_kernel_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join(STATE_FILENAME);
+        let earlier = Ipv4Addr::new(192, 0, 2, 1);
+        let current = Ipv4Addr::new(192, 0, 2, 2);
+        let both = BTreeSet::from([earlier, current]);
+
+        assert_eq!(
+            retained_snat_targets(&state_path, current).unwrap(),
+            BTreeSet::from([current])
+        );
+
+        update_ledger(&state_path, |ledger| {
+            ledger.backstop_snat_targets.extend([earlier, current]);
+            ledger.record_resource(TrackedResource {
+                logical_key: "nat:backstop:wan1".to_string(),
+                kind: ResourceKind::NatRule,
+                unifi_id: "nat-1".to_string(),
+                name: Some("PicketGuard:Backstop".to_string()),
+                site: Some("default".to_string()),
+                marker: None,
+                released: false,
+                extra: BTreeMap::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(retained_snat_targets(&state_path, current).unwrap(), both);
+
+        // While a UniFi SNAT rule is tracked and no caller knows its target, nothing is forgotten.
+        forget_snat_targets(&state_path, &both, None).unwrap();
+        assert_eq!(load_ledger(&state_path).unwrap().backstop_snat_targets, both);
+
+        // Provisioning reconciled the rules to `current`: the replaced target the kernel dropped goes.
+        forget_snat_targets(&state_path, &both, Some(current)).unwrap();
+        assert_eq!(
+            load_ledger(&state_path).unwrap().backstop_snat_targets,
+            BTreeSet::from([current])
+        );
+
+        // Unprovisioning removed the rules, but the target stays recorded (and the ledger file
+        // with it) until the kernel is seen without it, even with another target configured now.
+        update_ledger(&state_path, |ledger| {
+            ledger.resources.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(retained_snat_targets(&state_path, earlier).unwrap(), both);
+        forget_snat_targets(&state_path, &BTreeSet::from([earlier]), None).unwrap();
+        assert!(state_path.try_exists().unwrap());
+
+        // Converged: the ledger is empty and removed.
+        forget_snat_targets(&state_path, &BTreeSet::from([current]), None).unwrap();
+        assert!(!state_path.try_exists().unwrap());
+
+        // Unreadable state fails instead of guessing.
+        fs::write(&state_path, b"{not json").unwrap();
+        assert!(retained_snat_targets(&state_path, current).is_err());
+        assert!(forget_snat_targets(&state_path, &BTreeSet::from([current]), None).is_err());
+    }
 
     #[test]
     fn state_path_for_preserves_relative_parent_directory() {
