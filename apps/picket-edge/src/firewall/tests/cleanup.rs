@@ -219,7 +219,8 @@ fn fill(c: &FwClient) {
             dst: ip4(0x0d00_0000 + i),
             ..filler
         };
-        if c.fast_tx.try_send(FwClient::op(OpKind::Delete, key, 1, None)).is_err() {
+        let op = FwClient::op(OpKind::Delete, key, 1, None);
+        if c.fast_tx.try_send(op).is_err() {
             return;
         }
     }
