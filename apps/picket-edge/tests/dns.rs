@@ -4388,6 +4388,89 @@ async fn checks_go_for_unlogged_queries_core_still_checks() {
     env.shutdown().await;
 }
 
+/// #1484: with `query_log: none` and answer checks, a CNAME `$dnsrewrite` whose target resolves
+/// upstream, by default or through a forward zone, sends a `check` record with `answer` like the
+/// other rewrites with records; a target that answers NXDOMAIN sends none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cname_rewrites_resolved_upstream_send_answer_checks() {
+    let corp = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        Act::Answer(Ans::records(vec![a(&m.qname, "10.20.30.40", 60)]))
+    })
+    .await;
+    let ok = ok_upstream();
+    let up = FakeUpstream::plain(move |m: &Msg, q: &[u8]| {
+        if m.qname == "gone.example" {
+            Act::Answer(Ans {
+                rcode: 3,
+                authority: vec![soa(&m.qname, 300, 60)],
+                opt: true,
+                ..Default::default()
+            })
+        } else {
+            ok(m, q)
+        }
+    })
+    .await;
+    let mut cfg = base_config(
+        json!({
+            "g": {"upstreams": ["up1"], "strategy": "failover", "optimistic": true},
+            "corp": {"upstreams": ["corpdns"], "strategy": "failover", "optimistic": false},
+        }),
+        json!({"up1": plain_upstream(&up, "udp"), "corpdns": plain_upstream(&corp, "udp")}),
+    );
+    cfg["profiles"]["default"]["forward_zones"] = json!(["corp"]);
+    cfg["forward_zones"] = json!({"corp": {"zone": "corp.example", "group": "corp"}});
+    cfg["profiles"]["default"]["block"] = json!(["rw"]);
+    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["checks"] = json!({"default": {"answers": true}});
+    let env = start(cfg, |_| {}).await;
+    set_bundles(
+        env.edge(),
+        vec![(
+            "rw",
+            bundle(
+                "rw",
+                BundlePurpose::Block,
+                &[
+                    "||c.example^$dnsrewrite=NOERROR;CNAME;target.example",
+                    "||cz.example^$dnsrewrite=NOERROR;CNAME;host.corp.example",
+                    "||cx.example^$dnsrewrite=NOERROR;CNAME;gone.example",
+                ],
+            ),
+        )],
+    );
+    let addr = env.dns();
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let m = udp_q(addr, &Q::new("c.example", 1)).await;
+    assert_eq!(m.types(), vec![5, 1]);
+    assert_eq!(m.ips(), vec![ip("93.184.216.34")]);
+    let m = udp_q(addr, &Q::new("cz.example", 1)).await;
+    assert_eq!(m.types(), vec![5, 1]);
+    assert_eq!(m.ips(), vec![ip("10.20.30.40")]);
+    let m = udp_q(addr, &Q::new("cx.example", 1)).await;
+    assert_eq!(m.rcode, 3);
+    udp_q(addr, &Q::new("marker.example", 1)).await;
+    let checks = || -> Vec<Value> {
+        env.core
+            .with(|s| s.logs.iter().filter(|l| l["t"] == "check").cloned().collect())
+    };
+    // Records ship in order: the marker's check means every earlier one has arrived.
+    assert!(wait_until(T, || checks().iter().any(|r| r["qname"] == "marker.example")).await);
+    let c = checks();
+    let of = |n: &str| c.iter().filter(|r| r["qname"] == n).cloned().collect::<Vec<_>>();
+    for name in ["c.example", "cz.example"] {
+        let got = of(name);
+        assert_eq!(got.len(), 1, "{name}: {c:?}");
+        assert_eq!(got[0]["answer"], true, "{name}: {}", got[0]);
+    }
+    assert!(
+        of("cx.example").is_empty(),
+        "an NXDOMAIN target is no answer: {c:?}"
+    );
+    assert!(env.q_records().is_empty(), "none keeps no q record");
+    env.shutdown().await;
+}
+
 /// #32 (decision record 0043): during an activation attempt every query goes to core for its
 /// transition replay, whatever the profile's `query_log` keeps. A record the log wouldn't keep goes
 /// as a `transition` record (a kind of its own, so a core from before it drops it), carrying what

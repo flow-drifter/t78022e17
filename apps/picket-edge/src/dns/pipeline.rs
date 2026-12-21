@@ -1786,6 +1786,9 @@ impl<'a> Ctx<'a> {
                         &params,
                     )
                 });
+                // The reply carries the alias and the target's records: an answer core checks,
+                // as for the other rewrites with records.
+                log.rewrote = true;
                 // The target's addresses go to the firewall like any rewrite's, each with the TTL
                 // the client got for it: its record's remaining TTL clamped, or `stale_ttl`.
                 let refused = if self.wants_firewall() {
