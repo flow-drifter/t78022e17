@@ -5,7 +5,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{
@@ -19,10 +19,10 @@ use crate::config::{
 };
 use crate::csp::atomic_write_0644;
 use crate::files::{
-    LedgerAccess, ManagedFilePaths, TrackedRemoveAction, check_remove_tracked_file, remove_managed_files,
-    scan_untracked_host_files,
+    LedgerAccess, ManagedFilePaths, TrackedRemoveAction, ap_role_gateway_blocker, check_remove_tracked_file,
+    remove_managed_files, scan_untracked_host_files,
 };
-use crate::iptables::{ensure_safe_to_remove_nat, remove_guard_chains};
+use crate::iptables::{ensure_safe_to_remove_nat, loaded_guard_chains, remove_guard_chains};
 use crate::state::{
     acquire_state_file_lock, load_ledger, load_ledger_unlocked, remove_lock_files, save_ledger_unlocked,
     state_path_for,
@@ -310,14 +310,52 @@ fn enable_and_refresh_units_with(
 }
 
 fn run_systemctl_status(args: &[&str]) -> Result<()> {
-    let status = Command::new("systemctl")
+    let out = Command::new("systemctl")
         .args(args)
-        .status()
+        .stdout(Stdio::inherit())
+        .output()
         .with_context(|| format!("failed spawning systemctl {}", args.join(" ")))?;
-    if !status.success() {
-        bail!("systemctl {} failed ({status})", args.join(" "));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() {
+        bail!(
+            "systemctl {} failed ({}): {}",
+            args.join(" "),
+            out.status,
+            stderr.trim()
+        );
     }
+    eprint!("{stderr}");
     Ok(())
+}
+
+/// Whether a failed `systemctl` command only reports a unit systemd never loaded.
+fn systemctl_failure_is_benign(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("does not exist") || lower.contains("not loaded")
+}
+
+/// Names of the tracked units this install no longer installs whose file is still the installed
+/// one or is gone: they are stopped and disabled before their file and ledger entry are removed,
+/// since systemd keeps running a loaded unit whose file was deleted. An externally modified unit
+/// is kept. A unit that only moved to another `systemd_dir` keeps its name and keeps running under
+/// its new path.
+fn units_to_retire(ledger: &StateLedger, current_units: &[&str]) -> BTreeSet<String> {
+    let mut units = BTreeSet::new();
+    for file in &ledger.host_files {
+        let path = Path::new(&file.path);
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+        if let Some(name) = name
+            && file.logical_key.starts_with("systemd_unit:")
+            && !current_units.contains(&name)
+            && matches!(
+                check_tracked_host_file(file),
+                Ok(TrackedFileStatus::Matches | TrackedFileStatus::Missing)
+            )
+        {
+            units.insert(name.to_string());
+        }
+    }
+    units
 }
 
 fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
@@ -376,6 +414,35 @@ pub fn run_install_with_system_info(
     allow_untested_model: bool,
     system_info_path: &Path,
 ) -> Result<()> {
+    install_with(
+        install_dir,
+        config_path,
+        systemd_dir,
+        enable.then_some(&mut run_systemctl_status),
+        &loaded_guard_chains,
+        role,
+        allow_untested_model,
+        system_info_path,
+    )
+}
+
+/// Installs the binary and units; `systemctl` is `None` for `--no-enable`, which runs no
+/// `systemctl` command at all. `loaded_guard_chains` is only called for an online role=ap install
+/// that retires gateway units.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "host commands are injected so tests never run them"
+)]
+fn install_with(
+    install_dir: &Path,
+    config_path: &Path,
+    systemd_dir: &Path,
+    mut systemctl: Option<&mut impl FnMut(&[&str]) -> Result<()>>,
+    loaded_guard_chains: &dyn Fn() -> Result<Vec<String>>,
+    role: Role,
+    allow_untested_model: bool,
+    system_info_path: &Path,
+) -> Result<()> {
     if role == Role::Ap {
         let _ = verify_ap_model_supported(allow_untested_model, system_info_path)?;
     }
@@ -383,46 +450,23 @@ pub fn run_install_with_system_info(
     let abs_config = normalize_absolute(config_path)?;
     let abs_systemd = normalize_absolute(systemd_dir)?;
 
+    let state_path = state_path_for(&abs_config);
+    let current_units = installed_units(role);
+    refuse_unfinishable_install(
+        &state_path,
+        role,
+        current_units,
+        systemctl.is_some(),
+        loaded_guard_chains,
+    )?;
+
     let guard_unit = render_unit_guard(&abs_install, &abs_config)?;
     let files_unit = render_unit_files_service_for_role(&abs_install, &abs_config, role)?;
     let check_unit = render_unit_check_service_for_role(&abs_install, &abs_config, role)?;
     let watch_unit = render_unit_watch_service(&abs_install, &abs_config)?;
     let files_dropin = render_unifi_core_files_dropin(&abs_install, &abs_config)?;
 
-    let created_install_dir = !abs_install.try_exists()?;
-    fs::create_dir_all(&abs_install).with_context(|| format!("cannot create {}", abs_install.display()))?;
-    if created_install_dir {
-        fs::set_permissions(&abs_install, fs::Permissions::from_mode(0o755)) // NOSONAR: install dir must be traversable by privilege-dropped check probe user (nobody)
-            .with_context(|| format!("cannot chmod {}", abs_install.display()))?;
-    }
-    let exe = env::current_exe().context("cannot determine current executable path")?;
-    let dst_bin = abs_install.join(BIN_NAME);
-    copy_if_different(&exe, &dst_bin)?;
-
-    let example_dst = abs_install.join("egress.example.json");
-    fs::write(&example_dst, EXAMPLE_CONFIG)
-        .with_context(|| format!("cannot write {}", example_dst.display()))?;
-    let ap_example_dst = abs_install.join("egress.ap.example.json");
-    fs::write(&ap_example_dst, AP_EXAMPLE_CONFIG)
-        .with_context(|| format!("cannot write {}", ap_example_dst.display()))?;
-
-    if !abs_config.try_exists()? {
-        if let Some(parent) = abs_config.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
-        }
-        let template = match role {
-            Role::Gateway => EXAMPLE_CONFIG,
-            Role::Ap => AP_EXAMPLE_CONFIG,
-        };
-        fs::write(&abs_config, template).with_context(|| format!("cannot write {}", abs_config.display()))?;
-        fs::set_permissions(&abs_config, fs::Permissions::from_mode(0o640))
-            .with_context(|| format!("cannot chmod {}", abs_config.display()))?;
-        println!(
-            "Created default config at {} (role={})",
-            abs_config.display(),
-            role.as_str()
-        );
-    }
+    install_program_files(&abs_install, &abs_config, role)?;
 
     fs::create_dir_all(&abs_systemd).with_context(|| format!("cannot create {}", abs_systemd.display()))?;
     let check_timer = render_unit_check_timer_for_role(role);
@@ -482,93 +526,23 @@ pub fn run_install_with_system_info(
             ),
         ],
     };
-    let state_path = state_path_for(&abs_config);
+    let active_paths: BTreeSet<String> = managed_units
+        .iter()
+        .map(|(_, path, _)| path.to_string_lossy().into_owned())
+        .collect();
+    let retiring = record_managed_units(&state_path, role, &managed_units, current_units)?;
+
+    // Stop and disable retired units without holding the state lock, which a stopping unit (the
+    // watch service) may wait for.
     let mut retired_errors = Vec::new();
-    {
-        let _lock = acquire_state_file_lock(&state_path)?;
-        let mut ledger = load_ledger_unlocked(&state_path)?;
-        let mut active_paths = BTreeSet::new();
-
-        // Check existing untracked files before writing so install never silently clobbers an
-        // unrelated admin-authored file.
-        for (_, path, content) in &managed_units {
-            let path_str = path.to_string_lossy();
-            let is_tracked = ledger.host_files.iter().any(|f| f.path == path_str);
-            if !is_tracked {
-                match fs::read_to_string(path) {
-                    Ok(existing) if existing != *content && !existing.contains("picket-unifi-guard") => {
-                        bail!(
-                            "refusing to overwrite unmanaged systemd file {} \
-                             (not tracked in unifi-state.json and does not reference picket-unifi-guard)",
-                            path.display()
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        return Err(err).with_context(|| format!("cannot read {}", path.display()));
-                    }
-                }
-            }
-        }
-
-        // Atomically install each unit BEFORE recording its new SHA-256 in the ledger so a failed
-        // write never corrupts the unit on disk or commits a hash for bytes that were not installed.
-        for (logical_key, path, content) in &managed_units {
-            let path_str = path.to_string_lossy().into_owned();
-            active_paths.insert(path_str.clone());
-            atomic_write_0644(path, content).with_context(|| format!("cannot write {}", path.display()))?;
-            ledger.record_host_file(TrackedHostFile {
-                logical_key: (*logical_key).to_string(),
-                path: path_str,
-                sha256: sha256_hex(content.as_bytes()),
-                lifecycle: FileLifecycle::Persistent,
-                extra: BTreeMap::new(),
-            });
-            save_ledger_unlocked(&state_path, &ledger)?;
-        }
-
-        for obsolete in ledger.obsolete_host_files(&["systemd_unit:", "systemd_dropin:"], &active_paths) {
-            let p = Path::new(&obsolete.path);
-            match check_tracked_host_file(&obsolete) {
-                Ok(TrackedFileStatus::Matches) => {
-                    if let Err(err) = fs::remove_file(p)
-                        && err.kind() != io::ErrorKind::NotFound
-                    {
-                        retired_errors.push(format!("failed removing retired {}: {err}", p.display()));
-                        continue;
-                    }
-                    if let Some(parent) = p.parent()
-                        && parent
-                            .file_name()
-                            .and_then(std::ffi::OsStr::to_str)
-                            .is_some_and(|n| n.ends_with(".service.d"))
-                    {
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "best-effort cleanup of drop-in dir if now empty"
-                        )]
-                        let _ = fs::remove_dir(parent);
-                    }
-                    let _ = ledger.remove_host_file(&obsolete.path);
-                }
-                Ok(TrackedFileStatus::Missing) => {
-                    let _ = ledger.remove_host_file(&obsolete.path);
-                }
-                Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
-                    retired_errors.push(format!(
-                        "refusing to delete externally modified retired systemd file {} \
-                         (SHA-256 differs from state ledger)",
-                        p.display()
-                    ));
-                }
-                Err(err) => {
-                    retired_errors.push(format!("cannot verify retired {}: {err}", p.display()));
-                }
-            }
-        }
-        save_ledger_unlocked(&state_path, &ledger)?;
-    }
+    let disabled = disable_retired_units(&retiring, systemctl.as_deref_mut(), &mut retired_errors);
+    unlink_retired_files(
+        &state_path,
+        &active_paths,
+        current_units,
+        &disabled,
+        &mut retired_errors,
+    )?;
 
     match role {
         Role::Gateway => println!(
@@ -581,8 +555,8 @@ pub fn run_install_with_system_info(
         ),
     }
 
-    if enable {
-        enable_and_refresh_units_with(role, &mut run_systemctl_status)?;
+    if let Some(run) = systemctl {
+        enable_and_refresh_units_with(role, run)?;
     }
 
     if !retired_errors.is_empty() {
@@ -593,6 +567,250 @@ pub fn run_install_with_system_info(
     }
 
     Ok(())
+}
+
+/// Names of the units `role` installs.
+fn installed_units(role: Role) -> &'static [&'static str] {
+    match role {
+        Role::Gateway => &[GUARD_UNIT, FILES_UNIT, CHECK_UNIT, CHECK_TIMER, WATCH_UNIT],
+        Role::Ap => &[FILES_UNIT, CHECK_UNIT, CHECK_TIMER],
+    }
+}
+
+/// Refuses what install cannot finish before it changes anything: a role=ap install while the
+/// ledger still holds gateway state, an offline (`--no-enable`) install that would retire units,
+/// and an online role=ap install that retires gateway units while the guard chains are loaded.
+fn refuse_unfinishable_install(
+    state_path: &Path,
+    role: Role,
+    current_units: &[&str],
+    online: bool,
+    loaded_guard_chains: &dyn Fn() -> Result<Vec<String>>,
+) -> Result<()> {
+    let mut retiring = BTreeSet::new();
+    if state_path.try_exists()? {
+        let ledger = load_ledger(state_path)?;
+        if role == Role::Ap
+            && let Some(reason) = ap_role_gateway_blocker(&ledger)
+        {
+            bail!("refusing to install role=ap: {reason}");
+        }
+        retiring = units_to_retire(&ledger, current_units);
+        if !online && !retiring.is_empty() {
+            bail!(
+                "refusing to install with --no-enable: retired units {} may still be enabled or running \
+                 (re-run install without --no-enable to stop, disable and remove them)",
+                retiring.into_iter().collect::<Vec<_>>().join(", ")
+            );
+        }
+    }
+    // Retiring gateway units means this was a gateway install, whose egress chains may be loaded.
+    if role == Role::Ap && online && !retiring.is_empty() {
+        let loaded = loaded_guard_chains()?;
+        if !loaded.is_empty() {
+            bail!(
+                "refusing to install role=ap: the gateway egress firewall chains are still loaded ({}); \
+                 set \"role\": \"gateway\" again, run 'picket-unifi-guard remove' (or 'uninstall') to \
+                 remove them, then switch to \"role\": \"ap\" and retry",
+                loaded.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Installs the binary, the example configs and, when `abs_config` is absent, a default config.
+fn install_program_files(abs_install: &Path, abs_config: &Path, role: Role) -> Result<()> {
+    let created_install_dir = !abs_install.try_exists()?;
+    fs::create_dir_all(abs_install).with_context(|| format!("cannot create {}", abs_install.display()))?;
+    if created_install_dir {
+        fs::set_permissions(abs_install, fs::Permissions::from_mode(0o755)) // NOSONAR: install dir must be traversable by privilege-dropped check probe user (nobody)
+            .with_context(|| format!("cannot chmod {}", abs_install.display()))?;
+    }
+    let exe = env::current_exe().context("cannot determine current executable path")?;
+    let dst_bin = abs_install.join(BIN_NAME);
+    copy_if_different(&exe, &dst_bin)?;
+
+    let example_dst = abs_install.join("egress.example.json");
+    fs::write(&example_dst, EXAMPLE_CONFIG)
+        .with_context(|| format!("cannot write {}", example_dst.display()))?;
+    let ap_example_dst = abs_install.join("egress.ap.example.json");
+    fs::write(&ap_example_dst, AP_EXAMPLE_CONFIG)
+        .with_context(|| format!("cannot write {}", ap_example_dst.display()))?;
+
+    if !abs_config.try_exists()? {
+        if let Some(parent) = abs_config.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
+        }
+        let template = match role {
+            Role::Gateway => EXAMPLE_CONFIG,
+            Role::Ap => AP_EXAMPLE_CONFIG,
+        };
+        fs::write(abs_config, template).with_context(|| format!("cannot write {}", abs_config.display()))?;
+        fs::set_permissions(abs_config, fs::Permissions::from_mode(0o640))
+            .with_context(|| format!("cannot chmod {}", abs_config.display()))?;
+        println!(
+            "Created default config at {} (role={})",
+            abs_config.display(),
+            role.as_str()
+        );
+    }
+    Ok(())
+}
+
+/// Under the state lock: re-checks the role=ap refusal, writes the current units and records them
+/// in the ledger, then returns the tracked units to retire.
+fn record_managed_units(
+    state_path: &Path,
+    role: Role,
+    managed_units: &[(&str, PathBuf, &str)],
+    current_units: &[&str],
+) -> Result<BTreeSet<String>> {
+    let _lock = acquire_state_file_lock(state_path)?;
+    let mut ledger = load_ledger_unlocked(state_path)?;
+    if role == Role::Ap
+        && let Some(reason) = ap_role_gateway_blocker(&ledger)
+    {
+        bail!("refusing to install role=ap: {reason}");
+    }
+
+    // Check existing untracked files before writing so install never silently clobbers an
+    // unrelated admin-authored file.
+    for (_, path, content) in managed_units {
+        let path_str = path.to_string_lossy();
+        let is_tracked = ledger.host_files.iter().any(|f| f.path == path_str);
+        if !is_tracked {
+            match fs::read_to_string(path) {
+                Ok(existing) if existing != *content && !existing.contains("picket-unifi-guard") => {
+                    bail!(
+                        "refusing to overwrite unmanaged systemd file {} \
+                         (not tracked in unifi-state.json and does not reference picket-unifi-guard)",
+                        path.display()
+                    );
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(err).with_context(|| format!("cannot read {}", path.display()));
+                }
+            }
+        }
+    }
+
+    // Atomically install each unit BEFORE recording its new SHA-256 in the ledger so a failed
+    // write never corrupts the unit on disk or commits a hash for bytes that were not installed.
+    for (logical_key, path, content) in managed_units {
+        let path_str = path.to_string_lossy().into_owned();
+        atomic_write_0644(path, content).with_context(|| format!("cannot write {}", path.display()))?;
+        ledger.record_host_file(TrackedHostFile {
+            logical_key: (*logical_key).to_string(),
+            path: path_str,
+            sha256: sha256_hex(content.as_bytes()),
+            lifecycle: FileLifecycle::Persistent,
+            extra: BTreeMap::new(),
+        });
+        save_ledger_unlocked(state_path, &ledger)?;
+    }
+    Ok(units_to_retire(&ledger, current_units))
+}
+
+/// Stops and disables each retired unit and returns those disabled; a unit systemd never loaded
+/// counts as disabled. Each failure is pushed to `errors`, and that unit is kept.
+fn disable_retired_units(
+    retiring: &BTreeSet<String>,
+    mut systemctl: Option<&mut impl FnMut(&[&str]) -> Result<()>>,
+    errors: &mut Vec<String>,
+) -> BTreeSet<String> {
+    let mut disabled = BTreeSet::new();
+    for unit in retiring {
+        let result = match systemctl.as_deref_mut() {
+            Some(run) => run(&["disable", "--now", unit.as_str()]),
+            None => Err(anyhow::anyhow!("install ran with --no-enable")),
+        };
+        if let Err(err) = result
+            && !systemctl_failure_is_benign(&format!("{err:#}"))
+        {
+            errors.push(format!(
+                "kept retired unit {unit} because stopping and disabling it failed: {err:#}"
+            ));
+            continue;
+        }
+        disabled.insert(unit.clone());
+    }
+    disabled
+}
+
+/// Under the state lock: unlinks and forgets the tracked units and drop-ins this install no longer
+/// installs. Retired units that were not disabled stay tracked, and so do externally modified
+/// files, which are reported in `errors`.
+fn unlink_retired_files(
+    state_path: &Path,
+    active_paths: &BTreeSet<String>,
+    current_units: &[&str],
+    disabled: &BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> Result<()> {
+    let _lock = acquire_state_file_lock(state_path)?;
+    let mut ledger = load_ledger_unlocked(state_path)?;
+    for obsolete in ledger.obsolete_host_files(&["systemd_unit:", "systemd_dropin:"], active_paths) {
+        let p = Path::new(&obsolete.path);
+        match check_tracked_host_file(&obsolete) {
+            Ok(TrackedFileStatus::Matches) => {
+                // Keep a retired unit that was not stopped and disabled above.
+                if keeps_retired_unit(&obsolete, current_units, disabled) {
+                    continue;
+                }
+                if let Err(err) = fs::remove_file(p)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    errors.push(format!("failed removing retired {}: {err}", p.display()));
+                    continue;
+                }
+                if let Some(parent) = p.parent()
+                    && parent
+                        .file_name()
+                        .and_then(std::ffi::OsStr::to_str)
+                        .is_some_and(|n| n.ends_with(".service.d"))
+                {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort cleanup of drop-in dir if now empty"
+                    )]
+                    let _ = fs::remove_dir(parent);
+                }
+                let _ = ledger.remove_host_file(&obsolete.path);
+            }
+            // Systemd keeps running a loaded unit whose file is gone: forget a retired one only once
+            // it was stopped and disabled above.
+            Ok(TrackedFileStatus::Missing) => {
+                if !keeps_retired_unit(&obsolete, current_units, disabled) {
+                    let _ = ledger.remove_host_file(&obsolete.path);
+                }
+            }
+            Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
+                errors.push(format!(
+                    "refusing to delete externally modified retired systemd file {} \
+                     (SHA-256 differs from state ledger)",
+                    p.display()
+                ));
+            }
+            Err(err) => {
+                errors.push(format!("cannot verify retired {}: {err}", p.display()));
+            }
+        }
+    }
+    save_ledger_unlocked(state_path, &ledger)
+}
+
+/// Whether `file` is a unit this install retires but did not stop and disable, so it stays.
+fn keeps_retired_unit(file: &TrackedHostFile, current_units: &[&str], disabled: &BTreeSet<String>) -> bool {
+    let path = Path::new(&file.path);
+    let Some(unit_name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+        return false;
+    };
+    file.logical_key.starts_with("systemd_unit:")
+        && !current_units.contains(&unit_name)
+        && !disabled.contains(unit_name)
 }
 
 fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result<Vec<String>> {
@@ -726,9 +944,7 @@ pub fn run_uninstall(
             Ok(out) if out.status.success() => {}
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                let benign = stderr.to_ascii_lowercase().contains("does not exist")
-                    || stderr.to_ascii_lowercase().contains("not loaded");
-                if !benign {
+                if !systemctl_failure_is_benign(&stderr) {
                     errors.push(format!(
                         "systemctl {} failed ({}): {}",
                         args.join(" "),
@@ -1139,7 +1355,25 @@ mod tests {
         })
         .unwrap();
 
-        run_install(&inst_dir, &cfg_path, &sysd_dir, false, Role::Gateway, false).unwrap();
+        let mut disabled = Vec::new();
+        let mut systemctl = |args: &[&str]| {
+            if args.first() == Some(&"disable") {
+                disabled.push(args.join(" "));
+            }
+            Ok(())
+        };
+        install_with(
+            &inst_dir,
+            &cfg_path,
+            &sysd_dir,
+            Some(&mut systemctl),
+            &|| unreachable!("a gateway install never inspects the guard chains"),
+            Role::Gateway,
+            false,
+            Path::new(DEFAULT_UBNTHAL_SYSTEM_INFO),
+        )
+        .unwrap();
+        assert_eq!(disabled, ["disable --now picket-unifi-guard-legacy.service"]);
         assert!(!legacy_unit.try_exists().unwrap());
         assert_eq!(load_ledger(&state_path).unwrap().host_files.len(), 6);
 
@@ -1163,6 +1397,275 @@ mod tests {
             untracked_errs[0].contains("untracked systemd file"),
             "{untracked_errs:?}"
         );
+    }
+
+    struct InstallEnv {
+        _tmp: tempfile::TempDir,
+        inst_dir: PathBuf,
+        sysd_dir: PathBuf,
+        cfg_path: PathBuf,
+        state_path: PathBuf,
+        ux_info: PathBuf,
+        /// What the simulated iptables reports as loaded guard chains.
+        chains: Vec<String>,
+    }
+
+    impl InstallEnv {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let inst_dir = tmp.path().join("install");
+            let cfg_path = inst_dir.join("egress.json");
+            let ux_info = tmp.path().join("ux.info");
+            fs::write(&ux_info, "systemid=a667\nshortname=UX\n").unwrap();
+            Self {
+                sysd_dir: tmp.path().join("systemd"),
+                state_path: state_path_for(&cfg_path),
+                inst_dir,
+                cfg_path,
+                ux_info,
+                chains: Vec::new(),
+                _tmp: tmp,
+            }
+        }
+
+        /// Runs `install` for `role`: offline like `--no-enable` when `enable` is false, otherwise
+        /// with a simulated `systemctl` that records each command and fails `failing.0` with stderr
+        /// `failing.1`, and a simulated iptables reporting `self.chains`.
+        fn install(
+            &self,
+            role: Role,
+            enable: bool,
+            failing: Option<(&str, &str)>,
+        ) -> (Result<()>, Vec<String>) {
+            let mut calls = Vec::new();
+            let mut systemctl = |args: &[&str]| {
+                let cmd = args.join(" ");
+                calls.push(cmd.clone());
+                if let Some((target, stderr)) = failing
+                    && target == cmd
+                {
+                    bail!("systemctl {cmd} failed (exit status: 1): {stderr}");
+                }
+                Ok(())
+            };
+            let chains = || -> Result<Vec<String>> {
+                assert!(enable && role == Role::Ap, "unexpected iptables check");
+                Ok(self.chains.clone())
+            };
+            let result = install_with(
+                &self.inst_dir,
+                &self.cfg_path,
+                &self.sysd_dir,
+                enable.then_some(&mut systemctl),
+                &chains,
+                role,
+                false,
+                &self.ux_info,
+            );
+            (result, calls)
+        }
+
+        fn tracked(&self, path: &Path) -> bool {
+            let ledger = load_ledger(&self.state_path).unwrap();
+            ledger.host_files.iter().any(|f| Path::new(&f.path) == path)
+        }
+    }
+
+    #[test]
+    fn install_ap_over_gateway_disables_retired_units_before_unlinking_them() {
+        let env = InstallEnv::new();
+        let (result, calls) = env.install(Role::Gateway, true, None);
+        result.unwrap();
+        assert!(!calls.iter().any(|c| c.starts_with("disable")), "{calls:?}");
+        fs::write(&env.cfg_path, r#"{"role":"ap"}"#).unwrap();
+        let guard = env.sysd_dir.join(GUARD_UNIT);
+        let watch = env.sysd_dir.join(WATCH_UNIT);
+        let dropin_dir = env.sysd_dir.join(UNIFI_CORE_DROPIN_DIR);
+        let dropin = dropin_dir.join(UNIFI_CORE_FILES_DROPIN);
+        let untracked = env.sysd_dir.join("picket-unifi-guard-custom.service");
+        fs::write(&untracked, "[Unit]\n").unwrap();
+        let ledger_before = fs::read(&env.state_path).unwrap();
+        let files_unit_before = fs::read(env.sysd_dir.join(FILES_UNIT)).unwrap();
+
+        // Offline, the retired gateway units may still be enabled or running: install refuses
+        // before changing anything and says how to finish.
+        let (result, calls) = env.install(Role::Ap, false, None);
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.contains("without --no-enable"), "{msg}");
+        assert!(msg.contains(GUARD_UNIT) && msg.contains(WATCH_UNIT), "{msg}");
+        assert!(calls.is_empty(), "{calls:?}");
+        assert_eq!(fs::read(&env.state_path).unwrap(), ledger_before);
+        let files_unit = fs::read(env.sysd_dir.join(FILES_UNIT)).unwrap();
+        assert_eq!(files_unit, files_unit_before);
+        for unit in [&guard, &watch, &dropin] {
+            assert!(unit.try_exists().unwrap(), "{}", unit.display());
+        }
+
+        // A unit that fails to stop and disable keeps its file and ledger entry.
+        let disable_guard = format!("disable --now {GUARD_UNIT}");
+        let (result, calls) = env.install(Role::Ap, true, Some((disable_guard.as_str(), "Access denied")));
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.contains("kept retired unit"), "{msg}");
+        assert!(msg.contains(GUARD_UNIT), "{msg}");
+        assert!(guard.try_exists().unwrap());
+        assert!(env.tracked(&guard));
+        let disable_watch = format!("disable --now {WATCH_UNIT}");
+        assert!(calls.contains(&disable_watch), "{calls:?}");
+        assert!(!watch.try_exists().unwrap());
+        assert!(!env.tracked(&watch));
+        assert!(!dropin.try_exists().unwrap());
+        assert!(!env.tracked(&dropin));
+        let files_unit = fs::read_to_string(env.sysd_dir.join(FILES_UNIT)).unwrap();
+        assert!(files_unit.contains("mesh-mode.target"), "{files_unit}");
+
+        // A rerun finishes the switch, disabling only the units no longer installed; a unit
+        // systemd never loaded counts as disabled.
+        let not_loaded = format!("Unit {GUARD_UNIT} not loaded.");
+        let failing = Some((disable_guard.as_str(), not_loaded.as_str()));
+        let (result, calls) = env.install(Role::Ap, true, failing);
+        result.unwrap();
+        let disabled: Vec<&String> = calls.iter().filter(|c| c.starts_with("disable")).collect();
+        assert_eq!(disabled, [&disable_guard]);
+        assert!(!guard.try_exists().unwrap());
+        assert!(!env.tracked(&guard));
+        assert_eq!(load_ledger(&env.state_path).unwrap().host_files.len(), 3);
+        assert!(untracked.try_exists().unwrap());
+
+        let (result, calls) = env.install(Role::Ap, true, None);
+        result.unwrap();
+        let enable = format!("enable {FILES_UNIT} {CHECK_TIMER}");
+        assert_eq!(calls, vec!["daemon-reload".to_string(), enable]);
+    }
+
+    #[test]
+    fn install_ap_over_gateway_disables_tracked_units_whose_file_was_deleted() {
+        let env = InstallEnv::new();
+        let (result, _) = env.install(Role::Gateway, true, None);
+        result.unwrap();
+        fs::write(&env.cfg_path, r#"{"role":"ap"}"#).unwrap();
+        // The guard unit file is deleted while systemd may still run the loaded unit, the watch
+        // unit is edited by hand, and a custom unit was never installed by Picket.
+        let guard = env.sysd_dir.join(GUARD_UNIT);
+        let watch = env.sysd_dir.join(WATCH_UNIT);
+        let untracked = env.sysd_dir.join("picket-unifi-guard-custom.service");
+        fs::remove_file(&guard).unwrap();
+        fs::write(&watch, "[Unit]\n# edited\n").unwrap();
+        fs::write(&untracked, "[Unit]\n").unwrap();
+        let disable_guard = format!("disable --now {GUARD_UNIT}");
+        // Only the deleted unit is disabled; the edited and the untracked units are left alone.
+        let assert_disabled_only_guard = |calls: &[String]| {
+            let disabled: Vec<&String> = calls.iter().filter(|c| c.starts_with("disable")).collect();
+            assert_eq!(disabled, [&disable_guard]);
+            assert_eq!(fs::read_to_string(&watch).unwrap(), "[Unit]\n# edited\n");
+            assert!(env.tracked(&watch));
+            assert_eq!(fs::read_to_string(&untracked).unwrap(), "[Unit]\n");
+        };
+
+        // Offline, the deleted unit may still be loaded and running: install refuses.
+        let (result, calls) = env.install(Role::Ap, false, None);
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.contains("without --no-enable"), "{msg}");
+        assert!(msg.contains(GUARD_UNIT), "{msg}");
+        assert!(!msg.contains(WATCH_UNIT), "{msg}");
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(env.tracked(&guard));
+
+        // A failed disable keeps the ledger entry, so a rerun retries it.
+        let (result, calls) = env.install(Role::Ap, true, Some((disable_guard.as_str(), "Access denied")));
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(msg.contains("kept retired unit"), "{msg}");
+        assert!(msg.contains("externally modified"), "{msg}");
+        assert_disabled_only_guard(&calls);
+        assert!(env.tracked(&guard));
+
+        // Once disabled, the deleted unit is forgotten; the edited unit stays tracked and reported.
+        let (result, calls) = env.install(Role::Ap, true, None);
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(!msg.contains("kept retired unit"), "{msg}");
+        assert!(msg.contains("externally modified"), "{msg}");
+        assert_disabled_only_guard(&calls);
+        assert!(!env.tracked(&guard));
+        assert!(!guard.try_exists().unwrap());
+
+        // With no unit left to disable, an offline install no longer refuses.
+        let (result, calls) = env.install(Role::Ap, false, None);
+        let msg = format!("{:#}", result.unwrap_err());
+        assert!(!msg.contains("--no-enable"), "{msg}");
+        assert!(msg.contains("externally modified"), "{msg}");
+        assert!(calls.is_empty(), "{calls:?}");
+        assert!(env.tracked(&watch));
+    }
+
+    #[test]
+    fn install_ap_refuses_live_gateway_state_before_changing_anything() {
+        let mut env = InstallEnv::new();
+        let (result, _) = env.install(Role::Gateway, true, None);
+        result.unwrap();
+        crate::state::update_ledger(&env.state_path, |l| {
+            l.prior.wan_slas.insert("wan-1".into(), String::new());
+            l.prior.ntp = Some(picket_unifi::api::NtpSetting::default());
+            Ok(())
+        })
+        .unwrap();
+        let files_unit = env.sysd_dir.join(FILES_UNIT);
+        let files_unit_before = fs::read(&files_unit).unwrap();
+        let assert_refused = |env: &InstallEnv, enable: bool, needles: &[&str]| {
+            let ledger_before = fs::read(&env.state_path).unwrap();
+            let (result, calls) = env.install(Role::Ap, enable, None);
+            let msg = format!("{:#}", result.unwrap_err());
+            assert!(msg.contains("refusing to install role=ap"), "{msg}");
+            assert!(needles.iter().all(|n| msg.contains(n)), "{msg}");
+            assert!(calls.is_empty(), "{calls:?}");
+            assert_eq!(fs::read(&env.state_path).unwrap(), ledger_before);
+            assert_eq!(fs::read(&files_unit).unwrap(), files_unit_before);
+            assert!(env.sysd_dir.join(GUARD_UNIT).try_exists().unwrap());
+        };
+
+        let needles = [
+            "prior WAN SLA settings",
+            "prior NTP setting",
+            "unprovision-unifi --restore-ntp",
+        ];
+        for enable in [true, false] {
+            assert_refused(&env, enable, needles.as_slice());
+        }
+
+        // Once unprovisioned, guard chains still loaded block an online switch until removed.
+        crate::state::update_ledger(&env.state_path, |l| {
+            l.prior = Default::default();
+            Ok(())
+        })
+        .unwrap();
+        env.chains = vec!["IPv4 *raw PICKET-EGRESS".to_string()];
+        let needles = ["IPv4 *raw PICKET-EGRESS", "picket-unifi-guard remove"];
+        assert_refused(&env, true, needles.as_slice());
+    }
+
+    #[test]
+    fn new_ap_install_does_not_depend_on_guard_chains() {
+        let mut env = InstallEnv::new();
+        // Chains reported as loaded refuse a gateway-to-AP switch; an AP that never ran the
+        // gateway units installs whatever iptables reports.
+        env.chains = vec!["IPv4 *raw PICKET-EGRESS".to_string()];
+        let (result, _) = env.install(Role::Ap, true, None);
+        result.unwrap();
+    }
+
+    #[test]
+    fn install_into_another_systemd_dir_unlinks_moved_units_without_disabling_them() {
+        let mut env = InstallEnv::new();
+        let (result, _) = env.install(Role::Gateway, true, None);
+        result.unwrap();
+        let old_dir = env.sysd_dir.clone();
+        env.sysd_dir = env.inst_dir.with_file_name("systemd-moved");
+
+        let (result, calls) = env.install(Role::Gateway, true, None);
+        result.unwrap();
+        assert!(!calls.iter().any(|c| c.starts_with("disable")), "{calls:?}");
+        assert!(!old_dir.join(GUARD_UNIT).try_exists().unwrap());
+        assert!(!old_dir.join(UNIFI_CORE_DROPIN_DIR).try_exists().unwrap());
+        assert!(env.sysd_dir.join(GUARD_UNIT).try_exists().unwrap());
+        assert_eq!(load_ledger(&env.state_path).unwrap().host_files.len(), 6);
     }
 
     #[test]

@@ -236,6 +236,14 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      ```
 
      The first check may fail (and report it); start the timer anyway, so later checks run.
+   - To switch a gateway install to `"role": "ap"`, first run `unprovision-unifi` with the
+     gateway config (add `--restore-ntp` if Picket changed the NTP setting), then `remove`:
+     `install` and `apply-files` refuse the AP role while `unifi-state.json` still tracks UniFi
+     controller resources or prior settings to restore, and `install` refuses while the
+     gateway firewall chains are loaded. Then set `"role": "ap"` and run `install` without
+     `--no-enable`: it stops and disables the gateway-only units before removing them. The next
+     `apply-files` or `check --repair` removes the tracked gateway-only files and keeps any
+     modified since.
    - Enforces a tested-model allowlist (`UX` / `systemid=a667` via `/proc/ubnthal/system.info`;
      override only explicitly with `--allow-untested-model`). When bundled with `picket-core`,
      `picket-core` and `picket-edge` automatically deploy and update AP guard on adopted tested

@@ -1575,6 +1575,28 @@ pub fn remove_guard_chains(state_path: &Path, gone: &BTreeSet<Ipv4Addr>) -> Resu
     Ok(())
 }
 
+/// Lists the guard chains loaded in the kernel (`*raw` in both families, `*nat` in IPv4), as
+/// `<family> *<table> <chain>`.
+pub fn loaded_guard_chains() -> Result<Vec<String>> {
+    let mut errors = Vec::new();
+    let mut loaded = Vec::new();
+    for (family, table, chains) in [
+        (Family::V4, "raw", &RAW_CHAINS[..]),
+        (Family::V6, "raw", &RAW_CHAINS[..]),
+        (Family::V4, "nat", &[NAT_CHAIN][..]),
+    ] {
+        for chain in chains {
+            if chain_exists(family.iptables_bin(), table, chain, &mut errors) {
+                loaded.push(format!("{} *{table} {chain}", family.label()));
+            }
+        }
+    }
+    if !errors.is_empty() {
+        bail!("cannot inspect egress guard chains:\n- {}", errors.join("\n- "));
+    }
+    Ok(loaded)
+}
+
 pub fn print_status(cfg: &GuardConfig, uids: &ResolvedUids, out: &mut impl Write) -> io::Result<()> {
     writeln!(
         out,

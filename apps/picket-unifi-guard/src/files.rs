@@ -1325,7 +1325,8 @@ fn reconcile_systemd_log_filters(
     state_path: Option<&Path>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
-    if !path_is_dir(runtime_dir) {
+    // When disabled, still forget tracked entries whose directory (and so file) is gone.
+    if enabled && !path_is_dir(runtime_dir) {
         return Ok(());
     }
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
@@ -1500,7 +1501,8 @@ fn reconcile_syslog_ng_filter(
     state_path: Option<&Path>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
-    if !path_is_dir(conf_d) {
+    // When disabled, still forget tracked entries whose directory (and so file) is gone.
+    if enabled && !path_is_dir(conf_d) {
         return Ok(());
     }
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
@@ -1890,7 +1892,122 @@ fn reconcile_bluetooth_block(
     Ok(())
 }
 
+/// Ledger scopes of host files that only the gateway role installs.
+const GATEWAY_FILE_SCOPES: [&str; 5] = [
+    "nginx:",
+    "script:",
+    "unifi_core:",
+    "systemd_logfilter:",
+    "syslog_ng:",
+];
+/// Ledger scopes of the Bluetooth block files, which every role manages.
+const BLUETOOTH_FILE_SCOPES: [&str; 3] = ["bluetooth_modprobe:", "bluetooth_udev:", "bluetooth_systemd:"];
+/// Why role=ap fails closed when the state ledger cannot be read.
+const AP_LEDGER_UNREADABLE: &str =
+    "cannot read unifi-state.json to rule out gateway state an earlier role=gateway install left";
+
+/// Returns why a `role: "ap"` configuration must not take over `ledger`, or `None` if it may.
+///
+/// Tracked UniFi controller resources (including the backstop SNAT rules) and prior UniFi
+/// settings awaiting restoration can only be removed or restored by `unprovision-unifi`, which
+/// refuses to run once the configuration says `role: "ap"`. Resources released to the
+/// administrator are no longer Picket's to remove. A prior NTP setting is restored (and forgotten)
+/// only by `unprovision-unifi --restore-ntp`.
+pub(crate) fn ap_role_gateway_blocker(ledger: &StateLedger) -> Option<String> {
+    let resources = ledger.resources.iter().filter(|r| !r.released).count();
+    let mut held = Vec::new();
+    if resources > 0 {
+        held.push(format!("{resources} tracked UniFi controller resource(s)"));
+    }
+    if !ledger.prior.wan_slas.is_empty() {
+        held.push("prior WAN SLA settings to restore".to_string());
+    }
+    if ledger.prior.ntp.is_some() {
+        held.push("a prior NTP setting to restore".to_string());
+    }
+    if held.is_empty() {
+        return None;
+    }
+    let restore_ntp = ledger.prior.ntp.as_ref().map_or("", |_| " --restore-ntp");
+    Some(format!(
+        "unifi-state.json still records gateway state that only the gateway configuration can remove \
+         ({}); set \"role\": \"gateway\" again, run 'picket-unifi-guard unprovision-unifi{restore_ntp}', \
+         then switch to \"role\": \"ap\" and retry",
+        held.join(" and ")
+    ))
+}
+
+/// Loads the state ledger at `state_path` if one exists, without creating its directory. Only a
+/// missing ledger counts as absent: a path that cannot be inspected or read is an error.
+fn load_existing_ledger(state_path: Option<&Path>) -> Result<Option<StateLedger>> {
+    let Some(p) = state_path else {
+        return Ok(None);
+    };
+    match fs::symlink_metadata(p) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot inspect {}", p.display())),
+        Ok(_) => load_ledger(p).map(Some),
+    }
+}
+
 fn print_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFilesOptions) {
+    match cfg.role {
+        crate::config::Role::Gateway => print_gateway_dry_run(cfg, paths, opts),
+        crate::config::Role::Ap => match ap_retirement_dry_run(paths, opts) {
+            Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+            Err(refusal) => {
+                println!("=== role=ap would be refused: {refusal} ===");
+                return;
+            }
+        },
+    }
+    if !opts.http_only {
+        print_bluetooth_dry_run(cfg, paths);
+    }
+}
+
+/// Describes what an AP apply would do with gateway-only files: retire only those the ledger
+/// tracks, or (as `Err`) the refusal while the ledger is unreadable or holds live gateway state.
+fn ap_retirement_dry_run(
+    paths: ManagedFilePaths<'_>,
+    opts: ApplyFilesOptions,
+) -> Result<Vec<String>, String> {
+    let ledger = match load_existing_ledger(paths.state_path) {
+        Ok(Some(ledger)) => ledger,
+        Ok(None) => return Ok(Vec::new()),
+        Err(err) => return Err(format!("{AP_LEDGER_UNREADABLE}: {err:#}")),
+    };
+    if let Some(reason) = ap_role_gateway_blocker(&ledger) {
+        return Err(reason);
+    }
+    // `apply-files --http-only` reconciles only the nginx and script scopes.
+    let scopes = if opts.http_only {
+        &GATEWAY_FILE_SCOPES[..2]
+    } else {
+        &GATEWAY_FILE_SCOPES[..]
+    };
+    let mut lines = Vec::new();
+    for entry in ledger.obsolete_host_files(scopes, &BTreeSet::new()) {
+        let path = &entry.path;
+        match check_tracked_host_file(&entry) {
+            Ok(TrackedFileStatus::Matches) => {
+                lines.push(format!("=== Unused gateway-only file (would remove {path}) ==="));
+            }
+            Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
+                lines.push(format!(
+                    "=== Modified gateway-only file {path} (would keep it) ==="
+                ));
+            }
+            Ok(TrackedFileStatus::Missing) => {}
+            Err(err) => {
+                lines.push(format!("=== Cannot verify gateway-only file {path} ({err}) ==="));
+            }
+        }
+    }
+    Ok(lines)
+}
+
+fn print_gateway_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFilesOptions) {
     let csp_target = csp_config_path(paths.csp.http_config_dir);
     if cfg.console_csp.enabled {
         println!(
@@ -1998,7 +2115,9 @@ fn print_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFile
             syslog_target.display()
         );
     }
+}
 
+fn print_bluetooth_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>) {
     let modprobe_target = modprobe_bluetooth_path(paths.bluetooth.modprobe_dir);
     let udev_target = udev_bluetooth_path(paths.bluetooth.udev_rules_dir);
     if cfg.bluetooth_block.enabled {
@@ -2105,6 +2224,8 @@ fn apply_gateway_host_files(
     summary: &mut ApplyFilesSummary,
     errors: &mut Vec<String>,
 ) {
+    // On role=ap the log filters are retired even if the config enables them.
+    let gateway = cfg.role == crate::config::Role::Gateway;
     // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
     if let Some(uidb_cfg) = uidb_override
         && let Err(err) = reconcile_uidb_override(
@@ -2117,7 +2238,7 @@ fn apply_gateway_host_files(
         errors.push(format!("{err:#}"));
     }
     if let Err(err) = reconcile_systemd_log_filters(
-        cfg.log_filters.systemd,
+        gateway && cfg.log_filters.systemd,
         paths.systemd_runtime_dir,
         controls.systemd,
         reload,
@@ -2127,7 +2248,7 @@ fn apply_gateway_host_files(
         errors.push(format!("{err:#}"));
     }
     if let Err(err) = reconcile_syslog_ng_filter(
-        cfg.log_filters.syslog_ng,
+        gateway && cfg.log_filters.syslog_ng,
         paths.syslog_ng_conf_d,
         controls.syslog_ng,
         reload,
@@ -2153,6 +2274,15 @@ fn apply_managed_files_inner(
         });
     }
 
+    // A ledger left by an earlier role=gateway install may still hold state that only the gateway
+    // configuration can remove: refuse before changing anything rather than convert half-way.
+    if cfg.role == crate::config::Role::Ap {
+        let ledger = load_existing_ledger(paths.state_path).context(AP_LEDGER_UNREADABLE)?;
+        if let Some(reason) = ledger.as_ref().and_then(ap_role_gateway_blocker) {
+            bail!("refusing to apply role=ap files: {reason}");
+        }
+    }
+
     let mut summary = ApplyFilesSummary::default();
     let mut errors: Vec<String> = Vec::new();
     let uidb_active = resolve_uidb_active(cfg, paths, opts, &mut summary, &mut errors);
@@ -2161,35 +2291,33 @@ fn apply_managed_files_inner(
     let badge_cfg = cfg.console_badge.enabled.then_some(cfg);
     let uidb_cfg = uidb_active.then_some(&cfg.uidb_loopback);
 
+    // The gateway-only files are reconciled on every role: role=ap never wants them (its config
+    // rejects the features), so this retires the ones an earlier role=gateway install left tracked.
     let mut nginx_failed = false;
-    if cfg.role == crate::config::Role::Gateway
-        && let Err(err) = reconcile_nginx_files(
-            csp_cfg,
-            badge_cfg,
-            uidb_cfg,
-            paths,
-            controls.nginx,
-            opts.reload,
-            &mut summary,
-        )
-    {
+    if let Err(err) = reconcile_nginx_files(
+        csp_cfg,
+        badge_cfg,
+        uidb_cfg,
+        paths,
+        controls.nginx,
+        opts.reload,
+        &mut summary,
+    ) {
         nginx_failed = true;
         errors.push(format!("{err:#}"));
     }
 
     if !opts.http_only {
-        if cfg.role == crate::config::Role::Gateway {
-            let uidb_override = (!(nginx_failed && uidb_active)).then_some(uidb_cfg);
-            apply_gateway_host_files(
-                cfg,
-                uidb_override,
-                paths,
-                controls,
-                opts.reload,
-                &mut summary,
-                &mut errors,
-            );
-        }
+        let uidb_override = (!(nginx_failed && uidb_active)).then_some(uidb_cfg);
+        apply_gateway_host_files(
+            cfg,
+            uidb_override,
+            paths,
+            controls,
+            opts.reload,
+            &mut summary,
+            &mut errors,
+        );
 
         if let Err(err) = reconcile_bluetooth_block(
             cfg.bluetooth_block.enabled,
@@ -2746,16 +2874,7 @@ fn verify_retired_and_untracked_files(
     ledger: &StateLedger,
     tracker: &mut VerifyTracker<'_>,
 ) {
-    let file_scopes = [
-        "nginx:",
-        "script:",
-        "unifi_core:",
-        "systemd_logfilter:",
-        "syslog_ng:",
-        "bluetooth_modprobe:",
-        "bluetooth_udev:",
-        "bluetooth_systemd:",
-    ];
+    let file_scopes = [&GATEWAY_FILE_SCOPES[..], &BLUETOOTH_FILE_SCOPES[..]].concat();
     for entry in ledger.obsolete_host_files(&file_scopes, &tracker.known_paths) {
         match check_tracked_host_file(&entry) {
             Ok(TrackedFileStatus::Matches) => {
@@ -2840,6 +2959,15 @@ pub fn verify_managed_files_with(
             warnings: initial_warnings,
         },
     };
+
+    if cfg.role == crate::config::Role::Ap {
+        if ledger_load_failed {
+            tracker.out.failures.push(AP_LEDGER_UNREADABLE.to_string());
+        }
+        if let Some(reason) = ledger.as_ref().and_then(ap_role_gateway_blocker) {
+            tracker.out.failures.push(reason);
+        }
+    }
 
     if cfg.role == crate::config::Role::Gateway {
         // 1. Console CSP nginx drop-in
@@ -5229,5 +5357,189 @@ mod tests {
         assert!(!orphan_dropin_dir.try_exists().unwrap());
         assert!(ok_bt.calls.borrow().iter().any(|c| c == "udev-reload"));
         assert!(ok_systemd.calls.borrow().contains(&"daemon-reload"));
+    }
+
+    #[test]
+    fn ap_role_retires_tracked_gateway_files_or_refuses_live_gateway_state() {
+        use picket_unifi::ledger::{ResourceKind, TrackedResource};
+
+        let env = TestEnv::new();
+        env.write_seed(r#"{"devices":[]}"#);
+        let gateway_cfg = env.default_cfg();
+        let ap_cfg = parse_config_str(r#"{"role":"ap"}"#).unwrap();
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
+        };
+        let apply = ApplyFilesOptions {
+            dry_run: false,
+            reload: true,
+            http_only: false,
+        };
+        let dry_run = ApplyFilesOptions {
+            dry_run: true,
+            ..apply
+        };
+        let clear_calls = || {
+            nginx.calls.borrow_mut().clear();
+            systemd.calls.borrow_mut().clear();
+            syslog_ng.calls.borrow_mut().clear();
+        };
+        let gateway_tracked = || {
+            let ledger = load_ledger(&env.state_path).unwrap();
+            ledger.obsolete_host_files(&GATEWAY_FILE_SCOPES, &BTreeSet::new())
+        };
+
+        // A role=gateway install leaves 8 tracked gateway-only files behind.
+        apply_managed_files_with(&gateway_cfg, env.paths(), &controls, apply).unwrap();
+        let syslog_filter = syslog_ng_filter_path(&env.syslog_dir);
+        let retired = [
+            csp_config_path(&env.http_dir),
+            ui_nginx_config_path(&env.http_dir),
+            env.badge_js.clone(),
+            uidb_nginx_config_path(&env.http_dir),
+            uidb_override_path(&env.overrides_dir),
+            systemd_logfilter_path(&env.systemd_dir, SYSTEMD_LOGFILTER_UNITS[0].0),
+            systemd_logfilter_path(&env.systemd_dir, SYSTEMD_LOGFILTER_UNITS[1].0),
+        ];
+        for path in retired.iter().chain([&syslog_filter]) {
+            assert!(path.try_exists().unwrap(), "{}", path.display());
+        }
+        assert_eq!(gateway_tracked().len(), 8);
+
+        // Controller resources and prior settings only the gateway config can remove: every AP
+        // entry point refuses before touching a file or a daemon.
+        crate::state::update_ledger(&env.state_path, |l| {
+            l.record_resource(TrackedResource {
+                logical_key: "nat:backstop:wan1".into(),
+                kind: ResourceKind::NatRule,
+                unifi_id: "nat-1".into(),
+                name: None,
+                site: None,
+                marker: None,
+                released: false,
+                extra: BTreeMap::new(),
+            });
+            l.prior.wan_slas.insert("wan-1".into(), String::new());
+            Ok(())
+        })
+        .unwrap();
+        clear_calls();
+        for result in [
+            apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply),
+            repair_managed_files_with(&ap_cfg, env.paths(), &controls, apply),
+        ] {
+            let msg = format!("{:#}", result.unwrap_err());
+            assert!(msg.contains("refusing to apply role=ap files"), "{msg}");
+            assert!(msg.contains("1 tracked UniFi controller resource(s)"), "{msg}");
+            assert!(msg.contains("prior WAN SLA settings"), "{msg}");
+            assert!(msg.contains("unprovision-unifi"), "{msg}");
+        }
+        let refusal = ap_retirement_dry_run(env.paths(), apply).unwrap_err();
+        assert!(refusal.contains("unprovision-unifi"), "{refusal}");
+        let previewed = apply_managed_files_with(&ap_cfg, env.paths(), &controls, dry_run).unwrap();
+        assert!(previewed.dry_run);
+        let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
+        assert!(
+            report.failures.iter().any(|f| f.contains("unprovision-unifi")),
+            "{:?}",
+            report.failures
+        );
+        for path in retired.iter().chain([&syslog_filter]) {
+            assert!(path.try_exists().unwrap(), "{}", path.display());
+        }
+        assert_eq!(gateway_tracked().len(), 8);
+        assert!(nginx.calls.borrow().is_empty());
+        assert!(systemd.calls.borrow().is_empty());
+        assert!(syslog_ng.calls.borrow().is_empty());
+
+        // Once unprovisioned (released resources belong to the administrator), the tracked gateway
+        // files are stale on role=ap and apply retires them; an externally modified one is kept.
+        crate::state::update_ledger(&env.state_path, |l| {
+            for resource in &mut l.resources {
+                resource.released = true;
+            }
+            l.prior.wan_slas.clear();
+            Ok(())
+        })
+        .unwrap();
+        fs::write(&syslog_filter, "# admin edit\n").unwrap();
+        let untracked = env.http_dir.join("site-picket-admin.conf");
+        fs::write(&untracked, "# admin file\n").unwrap();
+        let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
+        assert_eq!(report.failures.len(), retired.len(), "{:?}", report.failures);
+        assert!(report.failures.iter().all(|f| f.contains("stale tracked file")));
+
+        // The dry run lists exactly the tracked files apply would remove, and the modified one.
+        let planned = ap_retirement_dry_run(env.paths(), apply).unwrap();
+        assert_eq!(planned.len(), retired.len() + 1, "{planned:?}");
+        for path in &retired {
+            let needle = format!("would remove {})", path.display());
+            assert!(planned.iter().any(|l| l.contains(&needle)), "{planned:?}");
+        }
+        let needle = format!("{} (would keep it)", syslog_filter.display());
+        assert!(planned.iter().any(|l| l.contains(&needle)), "{planned:?}");
+        let http_only = ApplyFilesOptions {
+            http_only: true,
+            ..apply
+        };
+        assert_eq!(ap_retirement_dry_run(env.paths(), http_only).unwrap().len(), 4);
+        let previewed = apply_managed_files_with(&ap_cfg, env.paths(), &controls, dry_run).unwrap();
+        assert!(previewed.dry_run);
+        assert!(retired.iter().all(|p| p.try_exists().unwrap()));
+
+        clear_calls();
+        let err = apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply).unwrap_err();
+        assert!(format!("{err:#}").contains("externally modified"), "{err:#}");
+        for path in &retired {
+            assert!(!path.try_exists().unwrap(), "{}", path.display());
+        }
+        assert!(syslog_filter.try_exists().unwrap());
+        assert!(untracked.try_exists().unwrap());
+        assert_eq!(*nginx.calls.borrow(), vec!["test", "reload"]);
+        assert_eq!(*systemd.calls.borrow(), vec!["daemon-reload"]);
+        assert!(syslog_ng.calls.borrow().is_empty());
+        assert_eq!(gateway_tracked().len(), 1);
+        let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(
+            report.warnings.iter().any(|w| w.contains("modified externally")),
+            "{:?}",
+            report.warnings
+        );
+
+        // `check --repair` treats the kept file as an alert, and a rerun changes nothing else.
+        clear_calls();
+        let repaired = repair_managed_files_with(&ap_cfg, env.paths(), &controls, apply).unwrap();
+        assert_eq!(repaired.refused_removals.len(), 1);
+        assert!(repaired.removed_paths.is_empty());
+        assert!(nginx.calls.borrow().is_empty());
+        assert!(systemd.calls.borrow().is_empty());
+
+        // After the administrator deals with the files, apply forgets them and verify is clean.
+        fs::remove_file(&syslog_filter).unwrap();
+        fs::remove_file(&untracked).unwrap();
+        let summary = apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply).unwrap();
+        assert!(summary.removed_paths.is_empty());
+        assert!(gateway_tracked().is_empty());
+        assert!(ap_retirement_dry_run(env.paths(), apply).unwrap().is_empty());
+        let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
+        assert!(report.is_empty(), "{report:?}");
+
+        // An unreadable ledger cannot rule out gateway state: role=ap fails closed.
+        fs::write(&env.state_path, "not json").unwrap();
+        let err = apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply).unwrap_err();
+        assert!(format!("{err:#}").contains(AP_LEDGER_UNREADABLE), "{err:#}");
+        assert!(ap_retirement_dry_run(env.paths(), apply).is_err());
+        let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
+        assert!(
+            report.failures.iter().any(|f| f == AP_LEDGER_UNREADABLE),
+            "{report:?}"
+        );
     }
 }
