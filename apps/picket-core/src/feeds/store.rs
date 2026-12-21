@@ -894,6 +894,26 @@ pub struct CheckRecord {
 /// Returns the check's id.
 pub fn record_check(c: &Connection, r: &CheckRecord) -> rusqlite::Result<i64> {
     ensure_state(c, &r.feed)?;
+    let id = insert_check(c, r)?;
+    if r.ok {
+        c.execute(
+            "UPDATE feed_state SET last_check_at = ?2, last_ok_at = ?2, failures = 0, failing_since = NULL WHERE feed_id = ?1",
+            params![r.feed, ts(&r.at)],
+        )?;
+    } else {
+        c.execute(
+            "UPDATE feed_state SET last_check_at = ?2, failures = failures + 1, failing_since = coalesce(failing_since, ?2)
+             WHERE feed_id = ?1",
+            params![r.feed, ts(&r.at)],
+        )?;
+    }
+    Ok(id)
+}
+
+/// Inserts the check (and its changes) without touching the feed's health in `feed_state`: for a
+/// warm start's synthetic records, which observe the history but are no check of the feed.
+/// Returns the check's id.
+pub fn insert_check(c: &Connection, r: &CheckRecord) -> rusqlite::Result<i64> {
     c.execute(
         "INSERT INTO feed_checks(feed_id, t, duration_ms, method, ok, changed, bytes, ref, predicted_rate, error, provider_check_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -920,18 +940,6 @@ pub fn record_check(c: &Connection, r: &CheckRecord) -> rusqlite::Result<i64> {
         c.execute(
             "INSERT INTO feed_changes(feed_id, check_id, t_change, exact, t_lo, t_seen, origin) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![r.feed, id, t_change, exact, t_lo, ts(&r.at), r.origin],
-        )?;
-    }
-    if r.ok {
-        c.execute(
-            "UPDATE feed_state SET last_check_at = ?2, last_ok_at = ?2, failures = 0, failing_since = NULL WHERE feed_id = ?1",
-            params![r.feed, ts(&r.at)],
-        )?;
-    } else {
-        c.execute(
-            "UPDATE feed_state SET last_check_at = ?2, failures = failures + 1, failing_since = coalesce(failing_since, ?2)
-             WHERE feed_id = ?1",
-            params![r.feed, ts(&r.at)],
         )?;
     }
     Ok(id)

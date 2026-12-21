@@ -2597,8 +2597,9 @@ async fn warm_start(
             if !store::source_current(&tx, &f, source_gen)? {
                 return Ok::<_, anyhow::Error>(false);
             }
-            store::record_check(&tx, &a2)?;
-            store::record_check(&tx, &b2)?;
+            // Not checks of the feed: its health (`last_ok_at`, `failures`) stays as it is.
+            store::insert_check(&tx, &a2)?;
+            store::insert_check(&tx, &b2)?;
             store::set_warm_started(&tx, &f, now)?;
             store::set_warm_span(&tx, &f, Some(span_start))?;
             if let Some(r) = &reference {
