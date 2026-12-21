@@ -83,9 +83,33 @@ impl Handler for Edge {
         Ok(())
     }
 
-    fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
+    fn delete_rows(tx: &Transaction<'_>, now: jiff::Timestamp, id: &str) -> Result<()> {
+        let now = crate::util::ts(&now);
         tx.execute("DELETE FROM edges WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM edge_status WHERE edge_id = ?1", [id])?;
+        // Foreign keys are off, so its `ON DELETE CASCADE` does nothing.
+        tx.execute("DELETE FROM edge_external_health WHERE edge_id = ?1", [id])?;
+        // Its current boot is superseded now, so boot retention ages it out; query records
+        // still read its version until then.
+        tx.execute(
+            "UPDATE edge_boots SET superseded_at = ?2 WHERE edge_id = ?1 AND superseded_at IS NULL",
+            [id, now.as_str()],
+        )?;
+        // A deleted edge never acknowledges a revoke or logs an end: its active allows (pending
+        // revokes included) end now, and revoke-only placeholders, which show nowhere, go.
+        // Expired and revoked allows keep their outcome; retention ages them all out.
+        tx.execute(
+            &format!(
+                "UPDATE temp_allows SET ended_at = ?2 WHERE edge_id = ?1 AND {}",
+                crate::lookups::api::ACTIVE_ALLOW_SQL.replace("?now", "?2")
+            ),
+            [id, now.as_str()],
+        )?;
+        tx.execute(
+            "DELETE FROM temp_allows WHERE edge_id = ?1 AND created_at IS NULL AND ended_at IS NULL
+               AND revoke_requested_at IS NOT NULL AND revoke_acked_at IS NULL",
+            [id],
+        )?;
         tx.execute("DELETE FROM edge_requests WHERE edge_id = ?1", [id])?;
         // Grants wait for their edge as requests do (A-26): an edge added later under the
         // same id must not receive them.

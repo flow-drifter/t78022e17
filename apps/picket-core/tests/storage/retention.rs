@@ -1772,3 +1772,216 @@ async fn resolved_alerts_age_out_under_long_term_retention_and_protect_open_and_
     assert_eq!(cov["query_logs"]["retention_s"], json!(48 * 3600));
     assert_eq!(cov["alerts"]["retention_s"], json!(30 * 86_400));
 }
+
+/// #1489: deleting an edge ends its active temporary allows (pending revokes included, which it
+/// can no longer acknowledge), drops its revoke-only placeholders and external health, and
+/// supersedes its current boot, so none of them stays listed, published or kept for ever.
+/// Expired and revoked allows keep their outcome, and retention ages everything out: allows past
+/// the window, the boot past the window and its arrival margin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_edges_allows_boots_and_health_end_and_age_out() {
+    use picket_core::config::model::{EdgeDef, EntityKind};
+    use picket_core::config::{Actor, Op};
+
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    let edge = common::edge::FakeEdge::registered(&c, "edge-a").await;
+    let id = edge.id.clone();
+    let t0 = c.state.clock.now();
+    let at = |mins: i64| picket_core::util::ts(&(t0 + jiff::SignedDuration::from_mins(mins)));
+    let (past, recent, before, later) = (at(-120), at(-20), at(-10), at(60));
+    let e = id.clone();
+    c.state
+        .db
+        .write(move |conn| {
+            for (allow, created, expires, ended, requested, acked) in [
+                ("a-active", &recent, Some(&later), None, None, None),
+                // Past its expiry: only its pending revoke keeps it active.
+                ("a-pending", &recent, Some(&before), None, None, None),
+                ("expired", &past, Some(&before), None, None, None),
+                ("revoked", &past, Some(&later), None, Some(&recent), Some(&before)),
+                ("ended", &past, Some(&later), Some(&before), None, None),
+            ] {
+                conn.execute(
+                    "INSERT INTO temp_allows(edge_id, allow_id, created_at, expires_at, ended_at,
+                        revoke_requested_at, revoke_acked_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?3)",
+                    rusqlite::params![e, allow, created, expires, ended, requested, acked],
+                )?;
+            }
+            for (boot, superseded) in [("b-old", Some(&recent)), ("b-now", None)] {
+                conn.execute(
+                    "INSERT INTO edge_boots(edge_id, boot, edge_version, first_seen, superseded_at)
+                     VALUES (?1, ?2, '1.0.0', ?3, ?4)",
+                    rusqlite::params![e, boot, past, superseded],
+                )?;
+            }
+            conn.execute(
+                "INSERT INTO edge_external_health(edge_id, name, status, checked_at_unix)
+                 VALUES (?1, 'guard', 'ok', ?2)",
+                rusqlite::params![e, t0.as_second()],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    // A revoke of an issued allow, and of one core never heard of (a revoke-only placeholder).
+    for allow in ["a-pending", "a-unknown"] {
+        picket_core::edges::requests::revoke_allow(&c.state, &id, allow)
+            .await
+            .unwrap();
+    }
+    // Each allow's outcome columns.
+    type Row = (String, Option<String>, Option<String>, Option<String>);
+    let rows = || {
+        let e = id.clone();
+        c.state.db.read(move |conn| {
+            let mut st = conn.prepare(
+                "SELECT allow_id, expires_at, ended_at, revoke_acked_at FROM temp_allows
+                 WHERE edge_id = ?1 ORDER BY allow_id",
+            )?;
+            let v = st
+                .query_map([e], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<Row>>>()?;
+            Ok::<_, anyhow::Error>(v)
+        })
+    };
+    let history = |rows: &[Row]| -> Vec<Row> {
+        rows.iter()
+            .filter(|r| ["ended", "expired", "revoked"].contains(&r.0.as_str()))
+            .cloned()
+            .collect()
+    };
+    let kept = history(&rows().await.unwrap());
+    assert_eq!(kept.len(), 3);
+    // What `GET temp-allows` lists for the edge: (allow id, state).
+    let listed = |state: &'static str| {
+        let (c, e) = (&c, id.clone());
+        async move {
+            let path = format!("/temp-allows?edge={e}&state={state}");
+            let (st, v) = common::bundles::get(c, &path).await;
+            assert_eq!(st, reqwest::StatusCode::OK, "{v}");
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    let s = |k: &str| a[k].as_str().unwrap().to_string();
+                    (s("allow_id"), s("state"))
+                })
+                .collect::<std::collections::BTreeMap<String, String>>()
+        }
+    };
+    assert_eq!(listed("active").await.len(), 2);
+
+    c.state
+        .config
+        .apply(EntityKind::Edge, Op::Delete(id.clone()), Actor::cli(), None)
+        .await
+        .unwrap();
+    assert!(
+        listed("active").await.is_empty(),
+        "no allow of a deleted edge is active"
+    );
+    let all = listed("all").await;
+    let want: std::collections::BTreeMap<String, String> = [
+        ("a-active", "ended"),
+        ("a-pending", "ended"),
+        ("ended", "ended"),
+        ("expired", "expired"),
+        ("revoked", "revoked"),
+    ]
+    .into_iter()
+    .map(|(a, s)| (a.to_string(), s.to_string()))
+    .collect();
+    assert_eq!(all, want, "the placeholder stays out of every state");
+    let after = rows().await.unwrap();
+    assert_eq!(
+        history(&after),
+        kept,
+        "expired and revoked outcomes are not rewritten"
+    );
+    assert!(
+        after.iter().all(|r| r.0 != "a-unknown"),
+        "the revoke-only placeholder goes: {after:?}"
+    );
+    let e = id.clone();
+    let (current, health): (i64, i64) = c
+        .state
+        .db
+        .read(move |conn| {
+            Ok::<_, anyhow::Error>((
+                conn.query_row(
+                    "SELECT count(*) FROM edge_boots WHERE edge_id = ?1 AND superseded_at IS NULL",
+                    [&e],
+                    |r| r.get(0),
+                )?,
+                conn.query_row(
+                    "SELECT count(*) FROM edge_external_health WHERE edge_id = ?1",
+                    [&e],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (current, health),
+        (0, 0),
+        "the boot is superseded and the health goes"
+    );
+
+    // An edge added again under the same id is neither sent nor charged the old revokes.
+    let again = common::edge::FakeEdge::new(&c, "edge-a");
+    picket_core::edges::add(
+        &c.state.config,
+        EdgeDef {
+            id: id.clone(),
+            name: "edge-a".into(),
+            key: again.fingerprint.clone(),
+            ..Default::default()
+        },
+        Actor::cli(),
+    )
+    .await
+    .unwrap();
+    let requests = picket_core::edges::requests(&c.state.db, &c.state.clock, &id)
+        .await
+        .unwrap();
+    assert!(requests.revoked_allows.is_none(), "{requests:?}");
+    picket_core::edges::requests::revoke_allow(&c.state, &id, "a-new")
+        .await
+        .unwrap();
+    let requests = picket_core::edges::requests(&c.state.db, &c.state.clock, &id)
+        .await
+        .unwrap();
+    assert_eq!(requests.revoked_allows.unwrap().allows, ["a-new"]);
+    assert!(listed("active").await.is_empty());
+    assert_eq!(history(&rows().await.unwrap()), kept);
+
+    // Retention: the allows go past the window, the boot only past its arrival margin too.
+    let boots = || {
+        let e = id.clone();
+        c.state.db.read(move |conn| {
+            let mut st = conn.prepare("SELECT boot FROM edge_boots WHERE edge_id = ?1 ORDER BY boot")?;
+            let v = st
+                .query_map([e], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok::<_, anyhow::Error>(v)
+        })
+    };
+    let window = c.state.settings().retention.short_term.as_duration();
+    let margin = picket_core::edges::BOOT_ARRIVAL_MARGIN;
+    time.advance(window + margin - Duration::from_secs(60));
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    let left: Vec<String> = rows().await.unwrap().into_iter().map(|r| r.0).collect();
+    assert_eq!(left, ["a-new"], "only the new edge's pending revoke stays");
+    assert_eq!(boots().await.unwrap(), ["b-now"], "inside its arrival margin");
+    time.advance(Duration::from_secs(120));
+    run_retention(&c).await;
+    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
+    assert!(boots().await.unwrap().is_empty(), "past it");
+}
