@@ -463,9 +463,14 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     ]);
 
     renderLive("/unifi/e1/settings");
-    const gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
-    const nameInput = within(gwSection).getByLabelText("Gateway name");
-    const keyInput = within(gwSection).getByLabelText("Key fingerprint");
+    let gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+    let nameInput = within(gwSection).getByLabelText("Gateway name");
+    let keyInput = within(gwSection).getByLabelText("Key fingerprint");
+    const findGateway = async () => {
+      gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+      nameInput = within(gwSection).getByLabelText("Gateway name");
+      keyInput = within(gwSection).getByLabelText("Key fingerprint");
+    };
 
     // 1. An open confirmation closes when the session expires and stays closed after signing in again.
     fireEvent.change(keyInput, { target: { value: FP_B } });
@@ -477,6 +482,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     await auth.signIn();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await findGateway();
     expect(keyInput).toHaveValue(FP_B);
     expect(putCount).toBe(0);
 
@@ -507,6 +513,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     await auth.signIn();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await findGateway();
     expect(nameInput).toHaveValue("Primary gateway");
     expect(putCount).toBe(1);
   });
@@ -568,8 +575,13 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     ]);
 
     renderLive("/unifi/e1/settings");
-    const ctlSection = (await screen.findByRole("heading", { name: "UniFi controller" })).closest("section") as HTMLElement;
-    const urlInput = within(ctlSection).getByLabelText("Console URL");
+    // The controller section shows a loading placeholder under the same heading first: wait for its form.
+    let urlInput = await screen.findByLabelText("Console URL");
+    let ctlSection = urlInput.closest("section") as HTMLElement;
+    const findController = async () => {
+      urlInput = await screen.findByLabelText("Console URL");
+      ctlSection = urlInput.closest("section") as HTMLElement;
+    };
     await waitFor(() => expect(urlInput).toHaveValue("https://198.51.100.2"));
 
     // 1. An open confirmation closes when the session expires and stays closed after signing in again.
@@ -582,6 +594,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     await auth.signIn();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await findController();
     expect(urlInput).toHaveValue("https://198.51.100.3");
     expect(controllerPutCount).toBe(0);
 
@@ -613,6 +626,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     await auth.signIn();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await findController();
     expect(urlInput).toHaveValue("https://198.51.100.3");
     expect(controllerPutCount).toBe(1);
   });
