@@ -591,8 +591,9 @@ struct Flight {
     owner: u64,
     reserved: bool,
     generation: u64,
-    /// A delete or a shorter `ensure` for the key was queued behind this flight's `ensure` (a
-    /// revoke, a shortening, an undone grant): its ack is followed by a correction, and the
+    /// A delete or another `ensure` for the key was queued behind this flight's `ensure` (a
+    /// revoke, a shortening, an undone grant, an IP allow's or a re-send's `ensure`): the kernel
+    /// ends with what the later op carried, so the ack is followed by a correction, and the
     /// flight's waiters are settled by the correction's ack, as after a takeover.
     undercut: bool,
 }
@@ -714,8 +715,9 @@ impl Flights {
 
 impl Flight {
     /// Whether its waiters are settled by a correction's ack rather than this flight's own: a
-    /// takeover (a new generation) follows a move's delete, and an undercut one a revoke's or a
-    /// shortening's; a first-discovery adoption needs no more than a plain follow-up.
+    /// takeover (a new generation) follows a move's delete, and an undercut one a revoke's, a
+    /// shortening's or another op queued behind it; a first-discovery adoption needs no more than
+    /// a plain follow-up.
     fn awaits_correction(&self) -> bool {
         self.correct && (self.generation != 0 || self.undercut)
     }
@@ -2236,13 +2238,22 @@ impl FwClient {
                     );
                     let exp = sh.get(&op.key).map_or(want, |e| e.exp());
                     let secs = exp.saturating_sub(now).max(1);
-                    // Only a takeover or an undercut flight follows a delete
+                    // Another `ensure` for the key was queued behind this one (an IP allow's, a
+                    // re-send) and holds the key's tag: the helper applies it last, so the kernel
+                    // ends with what it carried, which may be less than the map records now.
+                    if sh.get(&op.key).is_some_and(|e| e.ext != 0 && e.ext != op.tag)
+                        && let Some(f) = flight.as_mut()
+                    {
+                        f.correct = true;
+                        f.undercut = true;
+                    }
+                    // Only a takeover or an undercut flight follows a delete or a later `ensure`
                     // ([`Flight::awaits_correction`]).
                     if let Some(mut f) = flight.take_if(|f| f.awaits_correction()) {
                         // A move queued a delete while this op awaited its ack, and a fresh
                         // current-owner request replaced the revoked flight (or a revoke, a
-                        // shortening or an undone grant lowered the key behind it): the correction
-                        // follows the delete even if the expiry matches. The flight's waiters
+                        // shortening, an undone grant or another `ensure` changed the key behind
+                        // it): the correction follows them even if the expiry matches. The flight's waiters
                         // are settled by the correction's own ack, not this one, so a refused
                         // correction can't report success; the key stays unconfirmed (later
                         // answers join the flight) until then.
@@ -6074,6 +6085,7 @@ mod tests {
     use picket_api::edge_config::NetworkFirewall as ProfileFirewall;
 
     mod acks;
+    mod allow_overlap;
     mod confirm;
     mod ingress;
 
