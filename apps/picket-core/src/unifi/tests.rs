@@ -1160,3 +1160,32 @@ fn known_devices_mac_for_scopes_by_edge_and_rejects_ambiguous_unscoped_id() {
         Some("dev-2".into())
     );
 }
+
+/// #1552: `unifi_snapshot_stale` is raised three refresh periods after the last complete read,
+/// whatever kept the next one away. A gateway reboot leaves the controller unread for up to a
+/// refresh period before it, then the reboot and the Network application's start: in the field,
+/// the shortest refresh (60 s, a 180 s window) raised it on some reboots, 120 s (360 s) didn't,
+/// and the default 300 s gives 900 s (docs/unifi-controller.md). The window isn't widened.
+#[test]
+fn the_stale_window_is_three_refresh_periods_short_or_default() {
+    let now = Timestamp::now();
+    let raised = |refresh_s: u32, age_s: i64| {
+        let c = Controller {
+            refresh_s,
+            max_age_s: 86_400,
+            ..controller("e1")
+        };
+        let read = (now - jiff::SignedDuration::from_secs(age_s), 86_400);
+        let mut want = BTreeSet::new();
+        snapshot_alert_for_edge(&c, "e1", Some(&read), &[], now, &mut want).map(|s| s.kind)
+    };
+    let stale = Some("unifi_snapshot_stale".to_owned());
+    assert_eq!(raised(60, 179), None);
+    assert_eq!(raised(60, 180), stale);
+    assert_eq!(raised(120, 359), None);
+    assert_eq!(raised(120, 360), stale);
+    let default = picket_api::unifi::DEFAULT_REFRESH_S;
+    assert_eq!(raised(default, 240), None, "a reboot within the default");
+    assert_eq!(raised(default, 899), None);
+    assert_eq!(raised(default, 900), stale);
+}
