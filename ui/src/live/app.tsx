@@ -1664,6 +1664,56 @@ function ConnectionStatusBadge({ connection }: Readonly<{ connection: Connection
   );
 }
 
+/**
+ * The navigation a LAN CA leave prompt holds, dropped while the sign-in screen shows so it neither
+ * reopens nor runs after sign-in.
+ */
+function usePendingRootAction(active: boolean) {
+  const [action, setAction] = useState<() => void>();
+  if (!active && action) setAction(undefined);
+  return [action, setAction] as const;
+}
+
+/** Asks before leaving LAN CA while the replacement root is unconfirmed; runs `action` only when the user leaves. */
+function LeaveUnconfirmedRootDialog({
+  action,
+  onClose,
+}: Readonly<{ action: (() => void) | undefined; onClose: () => void }>) {
+  const active = useShellOverlay();
+  return (
+    <Dialog.Root
+      open={active && action !== undefined}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup className="popup editor" finalFocus={active ? undefined : false}>
+          <Dialog.Title>Leave without confirming the replacement root?</Dialog.Title>
+          <Dialog.Description>
+            Save the replacement LAN CA root and choose “I have the root file” before leaving. Under managed HTTPS,
+            new requests may fail until this browser trusts the new root.
+          </Dialog.Description>
+          <div className="editor-footer">
+            <Dialog.Close className="secondary action">Stay on LAN CA</Dialog.Close>
+            <button
+              type="button"
+              className="primary action destructive"
+              onClick={() => {
+                onClose();
+                action?.();
+              }}
+            >
+              Leave without confirming
+            </button>
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
 function LiveAuthenticatedShell({
   active,
   skippedInitialPassword,
@@ -1699,20 +1749,18 @@ function LiveAuthenticatedShell({
   const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
   const panel = useRef<HTMLElement>(null);
   const pendingRootRef = useRef(false);
-  const [pendingRootAction, setPendingRootAction] = useState<() => void>();
-  // A leave prompt asked before the session ended must not come back, nor its action run, after sign-in.
-  if (!active && pendingRootAction) setPendingRootAction(undefined);
+  const [pendingRootAction, setPendingRootAction] = usePendingRootAction(active);
   const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
   const onPendingRootChange = useCallback((pending: boolean) => {
     pendingRootRef.current = pending;
     if (!pending) setPendingRootAction(undefined);
-  }, []);
+  }, [setPendingRootAction]);
   const hasPendingRoot = useCallback(() => pendingRootRef.current, []);
   const clearGuards = useCallback(() => {
     clearDiscard();
     setPendingRootAction(undefined);
-  }, [clearDiscard]);
+  }, [clearDiscard, setPendingRootAction]);
   const guardNavigation = useCallback(
     (proceed: () => void, nextPage?: Page) => {
       if (pendingRootRef.current && nextPage !== "ca") {
@@ -1721,7 +1769,7 @@ function LiveAuthenticatedShell({
       }
       guard(proceed);
     },
-    [guard],
+    [guard, setPendingRootAction],
   );
 
   const {
@@ -1890,35 +1938,7 @@ function LiveAuthenticatedShell({
       overlays={
         <>
           {dialog}
-          <Dialog.Root
-            open={active && Boolean(pendingRootAction)}
-            onOpenChange={(open) => !open && setPendingRootAction(undefined)}
-          >
-            <Dialog.Portal>
-              <Dialog.Backdrop className="scrim" />
-              <Dialog.Popup className="popup editor" finalFocus={active ? undefined : false}>
-                <Dialog.Title>Leave without confirming the replacement root?</Dialog.Title>
-                <Dialog.Description>
-                  Save the replacement LAN CA root and choose “I have the root file” before leaving. Under managed
-                  HTTPS, new requests may fail until this browser trusts the new root.
-                </Dialog.Description>
-                <div className="editor-footer">
-                  <Dialog.Close className="secondary action">Stay on LAN CA</Dialog.Close>
-                  <button
-                    type="button"
-                    className="primary action destructive"
-                    onClick={() => {
-                      const next = pendingRootAction;
-                      setPendingRootAction(undefined);
-                      next?.();
-                    }}
-                  >
-                    Leave without confirming
-                  </button>
-                </div>
-              </Dialog.Popup>
-            </Dialog.Portal>
-          </Dialog.Root>
+          <LeaveUnconfirmedRootDialog action={pendingRootAction} onClose={() => setPendingRootAction(undefined)} />
           {finder && <LiveFinder go={go} close={closeFinder} />}
         </>
       }
