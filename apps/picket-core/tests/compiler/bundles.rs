@@ -646,6 +646,95 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
     );
 }
 
+/// #1589: a `$badfilter` rule that carries `$dnsrewrite` answers as a rewrite at its target's key,
+/// with a stored order. Edits elsewhere that move that order (rewrites added before it, which
+/// turn on urlfilter's exact filing; rewrites removed again) recompile its domain key in an
+/// incremental build, so its name-key and IP-shard copies carry the order picket-bundle's
+/// reference compile gives them (with exact filing) or a build from scratch does (without), and
+/// decide as the reference matcher does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn badfilter_rewrite_orders_follow_incremental_builds() {
+    let c = core().await;
+    c.state.compiler.set_order_rows(Some(7));
+    manual_feed(&c, "bfa", json!({})).await;
+    manual_feed(&c, "bfb", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "bfr",
+        json!({"id": "bfr", "name": "bfr", "feeds": [{"feed": "bfa"}, {"feed": "bfb"}]}),
+    )
+    .await;
+    save(
+        &c,
+        "bfb",
+        "||192.0.2.1^$badfilter,dnsrewrite=NOERROR;A;198.51.100.1\n||192.0.2.1^\n||x.example^\n",
+    )
+    .await;
+    let queries = [
+        Q::ip("192.0.2.1"),
+        Q::name("192.0.2.1"),
+        Q::name("rw.example"),
+        Q::name("x.example"),
+        Q::name("pad.example"),
+    ];
+    // The build's mode and exact filing; with exact filing, the reference compile's answers (the
+    // stored orders of both copies); the decisions.
+    let check = async |head: &str, mode: Option<&str>, exact: bool, step: &str| {
+        let (_, st) = get(&c, "/bundles/bfr/status").await;
+        if let Some(mode) = mode {
+            assert_eq!(st["stats"]["mode"], mode, "{step}: {st}");
+        }
+        assert_eq!(st["stats"]["exact_rewrite_order"], exact, "{step}: {st}");
+        let (b, pages, h) = load(&c, head);
+        if exact {
+            assert_eq!(
+                layer_fields(&h),
+                layer_fields(&reference_head(&c, "bfr").await),
+                "{step}: the stored rewrite orders"
+            );
+        }
+        let reference = reference(&c, "bfr").await;
+        for q in &queries {
+            assert_eq!(decide(&b, &pages, q), decide_ref(&reference, q), "{step}: {q:?}");
+        }
+        h
+    };
+    // 1. The badfilter rewrite alone: ranked among the rewrites, without exact filing.
+    save(&c, "bfa", "||pad.example^\n").await;
+    let head = build(&c, "bfr").await.unwrap();
+    check(&head, None, false, "first build").await;
+    // 2. Pattern rewrites added before it, at no key of its: exact filing, a new order for it.
+    save(
+        &c,
+        "bfa",
+        "||pad.example^\n/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4\n\
+         @@/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4\n",
+    )
+    .await;
+    let head = build(&c, "bfr").await.unwrap();
+    check(&head, Some("incremental"), true, "patterns added").await;
+    // 3. The patterns removed and a rewrite at another key added before it: its rank moves again.
+    save(
+        &c,
+        "bfa",
+        "||pad.example^\n||rw.example^$dnsrewrite=NOERROR;CNAME;t.example\n",
+    )
+    .await;
+    let head = build(&c, "bfr").await.unwrap();
+    check(&head, Some("incremental"), true, "a keyed rewrite").await;
+    // 4. Every other rewrite removed: ranked again, as a build from scratch of the same rules.
+    save(&c, "bfa", "||pad.example^\n").await;
+    let head = build(&c, "bfr").await.unwrap();
+    let h4 = check(&head, Some("incremental"), false, "rewrites removed").await;
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "bfr", None)
+        .await
+        .unwrap();
+    let head = build(&c, "bfr").await.unwrap();
+    let h5 = check(&head, Some("fresh"), false, "from scratch").await;
+    assert_eq!(layer_fields(&h5), layer_fields(&h4));
+}
+
 /// #153 step 5 review, 2: a block bundle with more allow keys than an overlay holds (1 Mi, the cap
 /// `overrides.bin`'s reader no longer applies) still builds. Its head is published with an
 /// `overrides.bin` that an edge's layer loads within its allowance (`check_hints`), and the build
