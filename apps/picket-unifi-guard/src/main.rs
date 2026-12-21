@@ -683,7 +683,10 @@ fn backstop_snat_left_kernel(targets: BTreeSet<Ipv4Addr>, state_path: &Path, aft
     if wait_backstop_snat_gone(&targets)
         .context("cannot read kernel iptables (*nat) to confirm the Layer 2 SNAT rules are gone")?
     {
-        forget_snat_targets(state_path, &targets, None)?;
+        // The rules are gone; failing to forget them only keeps the exemption longer.
+        if let Err(err) = forget_snat_targets(state_path, &targets, None) {
+            eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
+        }
         return Ok(true);
     }
     // Forget the targets that did converge, and name only those still loaded.
