@@ -234,8 +234,9 @@ Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (anothe
   seen at the directive's date, as core reads it: clamped to the check's time, and never later
   than a date the line already has.
 - `runs`: one row per file per check: `started_at`, `finished_at`, `route`, `outcome`
-  (`changed`, `unchanged`, `missing`, `rate-limited`, `failed`), the source's `version`, `bytes`,
-  `lines` and the `error` text.
+  (`changed`, `unchanged`, `missing`, `rate-limited`, `route-unavailable` (no route or allowed
+  proxy reaches the source), `failed`), the source's `version`, `bytes`, `lines` and the `error`
+  text.
 - `files`: each file's `format`, the module's last run of it (`updated_at`, `version`, `state`),
   so conditional requests carry on after a restart, and `seen_at`, when its current list was last
   confirmed (its lines carry that `last_seen_at`; an import dates history and never changes it).

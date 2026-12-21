@@ -30,7 +30,7 @@ const RUNNER_PROVIDER: &str = "provider";
 
 /// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
 /// pre-release: a file of another version is refused, not upgraded.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const SCHEMA: &str = "
 CREATE TABLE provider (
@@ -60,7 +60,9 @@ CREATE TABLE runs (
     started_at TEXT NOT NULL,
     finished_at TEXT NOT NULL,
     route TEXT NOT NULL,
-    outcome TEXT NOT NULL CHECK (outcome IN ('changed', 'unchanged', 'missing', 'rate-limited', 'failed')),
+    outcome TEXT NOT NULL CHECK (
+        outcome IN ('changed', 'unchanged', 'missing', 'rate-limited', 'route-unavailable', 'failed')
+    ),
     version TEXT,
     bytes INTEGER NOT NULL,
     lines INTEGER,
