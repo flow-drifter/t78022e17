@@ -1068,6 +1068,305 @@ describe("Queries Follow while the browser is offline (#1436)", () => {
   });
 });
 
+describe("Queries Follow when a list or totals read stalls (#1521)", () => {
+  type Endpoint = "logs" | "totals";
+  /** Where the answer stops: before its headers, or in the body of a 200 or a 503. */
+  type Stage = "headers" | "success body" | "error body";
+  interface StalledRead {
+    endpoint: Endpoint;
+    signal: AbortSignal;
+    /** Lets the rest of a stalled body arrive (a late answer). */
+    finish: (text: string) => void;
+  }
+
+  const staleTitle = "Follow refresh failed — showing stale results";
+  const chartTotal = () => document.querySelector(".chart-total");
+  const urlTo = () => new URLSearchParams(window.location.search).get("to");
+  const abortReason = (signal: AbortSignal): Error => {
+    const reason: unknown = signal.reason;
+    return reason instanceof Error ? reason : new DOMException("The operation was aborted.", "AbortError");
+  };
+
+  function stalledAnswer(stall: { endpoint: Endpoint; stage: Stage }, signal: AbortSignal, stalled: StalledRead[]) {
+    if (stall.stage === "headers") {
+      // Like fetch, a request still waiting for its headers fails when its signal aborts.
+      stalled.push({ endpoint: stall.endpoint, signal, finish: () => undefined });
+      return new Promise<Response>((_, reject) => {
+        signal.addEventListener("abort", () => {
+          reject(abortReason(signal));
+        });
+      });
+    }
+    // Headers arrive, then the body stops. Like fetch, aborting the request errors the body.
+    let finish: (text: string) => void = () => undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        signal.addEventListener("abort", () => {
+          c.error(abortReason(signal));
+        });
+        finish = (text) => {
+          if (signal.aborted) return;
+          c.enqueue(new TextEncoder().encode(text));
+          c.close();
+        };
+      },
+    });
+    stalled.push({ endpoint: stall.endpoint, signal, finish: (text) => finish(text) });
+    return Promise.resolve(
+      new Response(body, {
+        status: stall.stage === "error body" ? 503 : 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+  }
+
+  function setupStallingFollow() {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
+    const state = {
+      rows: "verified.example",
+      allow: 40,
+      stall: null as { endpoint: Endpoint; stage: Stage } | null,
+      calls: { logs: 0, totals: 0 },
+      stalled: [] as StalledRead[],
+    };
+    mockApi(
+      baseRoutes([
+        {
+          method: "GET",
+          path: "/logs",
+          body: () => ({ items: [makeLog({ id: `q-${state.rows}`, qname: state.rows, decision: "allow" })], next_cursor: null }),
+        },
+        {
+          method: "GET",
+          path: "/logs/totals",
+          body: (c: Call) =>
+            makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? "", {
+              allow: state.allow,
+              block: 2,
+              refused: 0,
+              servfail: 0,
+              rewrite: 0,
+            }),
+        },
+      ]),
+    );
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      const path = new URL(req.url).pathname;
+      let endpoint: Endpoint | null = null;
+      if (path === "/api/ui/v1/logs") endpoint = "logs";
+      else if (path === "/api/ui/v1/logs/totals") endpoint = "totals";
+      if (endpoint === null) return baseFetch(input, init);
+      state.calls[endpoint] += 1;
+      const stall = state.stall;
+      if (stall !== null && stall.endpoint === endpoint) return stalledAnswer(stall, req.signal, state.stalled);
+      return baseFetch(input, init);
+    });
+    return state;
+  }
+
+  async function startFollow() {
+    const { qc } = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z", { retry: true });
+    expect(await screen.findByText("verified.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("42"));
+    fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+  }
+
+  const cases: [Endpoint, Stage][] = [
+    ["logs", "headers"],
+    ["logs", "success body"],
+    ["logs", "error body"],
+    ["totals", "headers"],
+    ["totals", "success body"],
+    ["totals", "error body"],
+  ];
+
+  it.each(cases)(
+    "fails a %s read stalled at its %s after the Follow read limit, keeps the verified window marked stale and recovers on the next tick",
+    async (endpoint, stage) => {
+      const state = setupStallingFollow();
+      await startFollow();
+      const verified = new URLSearchParams(window.location.search);
+      const before = { ...state.calls };
+
+      // The next tick's read of one endpoint stalls; the other answers.
+      state.stall = { endpoint, stage };
+      state.rows = "unverified.example";
+      state.allow = 70;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      expect(state.stalled).toHaveLength(1);
+      const stalledRead = state.stalled[0]!;
+      const stalledTo = urlTo();
+      expect(stalledTo).not.toBe(verified.get("to"));
+
+      // A slow read may span Follow ticks: nothing fails yet and no read overlaps it.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(stalledRead.signal.aborted).toBe(false);
+      expect(screen.queryByText(staleTitle)).not.toBeInTheDocument();
+      expect(state.calls).toEqual({ logs: before.logs + 1, totals: before.totals + 1 });
+      expect(urlTo()).toBe(stalledTo);
+
+      // Past the limit the stalled read is cancelled and fails like any other Follow refresh. Real
+      // time also moves the clock here, so a later tick may already have sent another stalled read:
+      // nothing below depends on how many ticks have passed.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(22_000);
+      });
+      expect(stalledRead.signal.aborted).toBe(true);
+      const alert = (await screen.findByText(staleTitle)).closest('[role="alert"]') as HTMLElement;
+      expect(alert).toHaveTextContent(endpoint === "logs" ? "Queries:" : "Totals:");
+      expect(alert).toHaveTextContent(/did not finish answering within 30 seconds/);
+      expect(Array.from(alert.querySelectorAll("time"), (el) => el.getAttribute("datetime"))).toEqual([
+        new Date(verified.get("from") ?? "").toISOString(),
+        new Date(verified.get("to") ?? "").toISOString(),
+      ]);
+      expect(screen.getByText("verified.example")).toBeInTheDocument();
+      expect(screen.queryByText("unverified.example")).not.toBeInTheDocument();
+      expect(chartTotal()).toHaveTextContent("42");
+
+      // A later tick reads the current window again and clears the notice once both reads succeed.
+      // Running past one more limit also ends a stalled read a late tick may have sent.
+      state.stall = null;
+      state.rows = "recovered.example";
+      state.allow = 80;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(36_000);
+      });
+      expect(await screen.findByText("recovered.example")).toBeInTheDocument();
+      await waitFor(() => expect(chartTotal()).toHaveTextContent("82"));
+      expect(screen.queryByText(staleTitle)).not.toBeInTheDocument();
+      // Every stalled read was cancelled, so none can land later.
+      expect(state.stalled.every((read) => read.signal.aborted)).toBe(true);
+    },
+  );
+
+  it("cancels a stalled read on a scope change, so its late answer never reaches the new scope", async () => {
+    const state = setupStallingFollow();
+    await startFollow();
+
+    state.stall = { endpoint: "logs", stage: "success body" };
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(state.stalled).toHaveLength(1);
+    const stalledRead = state.stalled[0]!;
+
+    state.stall = null;
+    state.rows = "blocked-scope.example";
+    fireEvent.click(screen.getByRole("button", { name: /blocked/i }));
+    // Cancelling the read also ends its body, so its answer can never reach the new scope.
+    await waitFor(() => expect(stalledRead.signal.aborted).toBe(true));
+    expect(await screen.findByText("blocked-scope.example")).toBeInTheDocument();
+    expect(screen.queryByText(staleTitle)).not.toBeInTheDocument();
+  });
+
+  it("does not time a Follow read while it waits offline to be sent", async () => {
+    const state = setupStallingFollow();
+    await startFollow();
+    try {
+      act(() => {
+        onlineManager.setOnline(false);
+      });
+      // Longer than the read limit: the paused read was never sent, so it has not stalled.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(45_000);
+      });
+      expect(screen.queryByText(staleTitle)).not.toBeInTheDocument();
+
+      state.rows = "back-online.example";
+      act(() => {
+        onlineManager.setOnline(true);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      expect(await screen.findByText("back-online.example")).toBeInTheDocument();
+      expect(screen.queryByText(staleTitle)).not.toBeInTheDocument();
+    } finally {
+      onlineManager.setOnline(true);
+    }
+  });
+
+  it.each<Endpoint>(["logs", "totals"])(
+    "bounds a stalled ordinary %s read when Follow is switched on for the same window",
+    async (endpoint) => {
+      const state = setupStallingFollow();
+      state.stall = { endpoint, stage: "success body" };
+      const { qc } = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z", {
+        retry: true,
+      });
+      await waitFor(() => expect(state.stalled).toHaveLength(1));
+      const other: Endpoint = endpoint === "logs" ? "totals" : "logs";
+      // The other endpoint has answered: only the stalled read is still out.
+      if (other === "logs") expect(await screen.findByText("verified.example")).toBeInTheDocument();
+      else await waitFor(() => expect(chartTotal()).toHaveTextContent("42"));
+      await waitFor(() => expect(qc.isFetching()).toBe(1));
+
+      // Within the same second, Follow's first window is the one the stalled read is for.
+      vi.setSystemTime(Date.parse("2026-11-24T02:00:00.500Z"));
+      fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      // The unbounded read is cancelled before the window is read again, bounded; the other
+      // endpoint's answer for the window stands.
+      await waitFor(() => expect(state.stalled).toHaveLength(2));
+      expect(state.stalled[0]!.signal.aborted).toBe(true);
+      expect(state.calls).toEqual({ [endpoint]: 2, [other]: 1 });
+
+      // While the bounded read is slow, Follow's ticks wait for it.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_000);
+      });
+      expect(state.stalled[1]!.signal.aborted).toBe(false);
+      expect(urlTo()).toBe("2026-11-24T02:00:00Z");
+
+      // Past the limit the bounded read fails, so Follow's ticks go on and a later one recovers.
+      state.stall = null;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(state.stalled[1]!.signal.aborted).toBe(true);
+      expect(state.stalled[1]!.signal.reason).toMatchObject({ code: "stalled" });
+      expect(await screen.findByText("verified.example")).toBeInTheDocument();
+      await waitFor(() => expect(chartTotal()).toHaveTextContent("42"));
+      expect(urlTo()).not.toBe("2026-11-24T02:00:00Z");
+    },
+  );
+
+  it("leaves reads outside Follow unbounded", async () => {
+    const state = setupStallingFollow();
+    state.stall = { endpoint: "logs", stage: "success body" };
+    renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z", { retry: true });
+    await waitFor(() => expect(state.stalled).toHaveLength(1));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(state.stalled[0]!.signal.aborted).toBe(false);
+    expect(state.calls.logs).toBe(1);
+    expect(screen.queryByText("verified.example")).not.toBeInTheDocument();
+
+    await act(async () => {
+      state.stalled[0]!.finish(
+        JSON.stringify({ items: [makeLog({ id: "q-slow", qname: "slow.example", decision: "allow" })], next_cursor: null }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(await screen.findByText("slow.example")).toBeInTheDocument();
+  });
+});
+
 describe("Queries export cancellation, partial reporting, and click-time stability (#1244)", () => {
   it("aborts in-flight export on unmount and prevents late saveBlob even if a response wins the race", async () => {
     const { saveSpy, held, exportSignals } = setupHeldExport("q-e1", "exp.example");
