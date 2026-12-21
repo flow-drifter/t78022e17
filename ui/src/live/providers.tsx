@@ -3074,13 +3074,16 @@ function buildDetachedProviderBase(opts: {
   const hasPresetProvenance = Object.values(provenance ?? {}).some(
     (p) => p.source === "preset" || p.inherited_from === "preset",
   );
+  const resetSet = new Set(resetConfig ?? []);
   if (presetProblem && !hasPresetProvenance) {
-    const next: FeedProviderDef = { ...stored, preset: null, config: structuredClone(asRecord(effective.config)) };
+    const config = structuredClone(asRecord(effective.config));
+    // A field reset before detaching still falls back to Core's default, as the form shows it.
+    for (const key of resetSet) Reflect.deleteProperty(config, key);
+    const next: FeedProviderDef = { ...stored, preset: null, config };
     if (effective.trigger !== undefined) next.trigger = structuredClone(effective.trigger);
     return next;
   }
 
-  const resetSet = new Set(resetConfig ?? []);
   const nextConfig = structuredClone(asRecord(stored.config));
   for (const key of resetSet) Reflect.deleteProperty(nextConfig, key);
   materializePresetLeaves(nextConfig, asRecord(inherited.config), asRecord(effective.config), provenance, resetSet);

@@ -247,7 +247,7 @@ function fieldInheritanceInfo(
   inheritance: SourceInheritance | undefined,
   draft: SourceDraft,
 ): FieldInheritanceInfo {
-  if (!inheritance?.presetId || inheritance.detached) {
+  if (!inheritance?.presetId) {
     return {
       wrap: false,
       fromPreset: false,
@@ -265,9 +265,11 @@ function fieldInheritanceInfo(
     Boolean(draft.config && Object.hasOwn(draft.config, key)) ||
     Boolean(draft.misp && Object.hasOwn(draft.misp, key)) ||
     (key === "headers" && draft.headers !== undefined);
-  const wrap = hasInheritedKey || provs.length > 0;
+  // A detached provider hides the preset controls, but a reset made before detaching still
+  // saves the baseline (buildDetachedProviderBase), so the field keeps showing it.
+  const wrap = !inheritance.detached && (hasInheritedKey || provs.length > 0);
   const fromPreset = provs.some((p) => p.source === "preset" || p.inherited_from === "preset");
-  const overridden = !resetInDraft && (editedInDraft || hasStoredKey || provs.some((p) => p.source === "override"));
+  const overridden = editedInDraft || (!resetInDraft && (hasStoredKey || provs.some((p) => p.source === "override")));
   const baselineValue = hasInheritedKey ? inheritance.inheritedConfig[key] : provs[0]?.inherited;
   return {
     wrap,
@@ -577,11 +579,10 @@ function ProviderHeadersSection({
   const headers = draft.headers?.rows ?? savedHeaders;
   const auth = headers.find((h) => h.authorization);
 
+  // A pending headers reset stays in the draft: the rows are merged onto the baseline, so
+  // overrides the reset removed stay removed instead of coming back from the stored headers.
   function changeHeaders(rows: Header[], pendingScheme = draft.pendingAuthScheme) {
-    const nextReset = (draft.resetConfig ?? []).filter((k) => k !== "headers");
     const nextDraft: SourceDraft = { ...draft };
-    if (nextReset.length > 0) nextDraft.resetConfig = nextReset;
-    else delete nextDraft.resetConfig;
     if (pendingScheme && !rows.some((row) => row.authorization)) nextDraft.pendingAuthScheme = pendingScheme;
     else delete nextDraft.pendingAuthScheme;
     if (deepEqual(normalizedHeaders(rows), normalizedHeaders(savedHeaders))) {
