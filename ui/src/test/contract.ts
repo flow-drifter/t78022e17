@@ -389,7 +389,7 @@ function zonesRefusals(body: unknown, lookup: Lookup | undefined, bad: (status: 
   const lanca = b?.lanca as { zones?: unknown; rotate_from?: unknown } | undefined;
   const raw = b?.lanca;
   const nested = typeof raw === "object" && raw !== null ? raw : {};
-  const twice = b === null ? undefined : ["zones", "rotate_from"].find((k) => Object.hasOwn(nested, k) && Object.hasOwn(b, `lanca.${k}`));
+  const twice = typeof b !== "object" || b === null ? undefined : ["zones", "rotate_from"].find((k) => Object.hasOwn(nested, k) && Object.hasOwn(b, `lanca.${k}`));
   if (twice !== undefined) {
     bad(422, `lanca.${twice} is given twice, nested in lanca and as "lanca.${twice}": send it once`);
     return;
