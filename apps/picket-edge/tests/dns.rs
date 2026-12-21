@@ -99,13 +99,14 @@ impl Env {
     async fn set_config(&self, cfg: &Value) {
         let edge = Arc::clone(self.edge());
         // Bundles these tests set by hand (`set_bundles`) aren't named in the config object, so
-        // the activator unloads them after the swap (edge.md §13): put them back once it is done.
+        // the activator unloads them after the swap: put them back once it is done. Copies: the
+        // swap waits for whatever still holds a bundle it drops.
         let held: Vec<(String, Arc<picket_bundle::matcher::Bundle>)> = edge
             .active()
             .bundles
             .bundles
             .iter()
-            .map(|(k, b)| (k.to_string(), Arc::clone(b)))
+            .map(|(k, b)| (k.to_string(), Arc::new(picket_bundle::matcher::Bundle::clone(b))))
             .collect();
         let id = self.core.set_config(cfg);
         self.core.changed(&id);
