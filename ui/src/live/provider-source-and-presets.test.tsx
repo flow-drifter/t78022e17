@@ -13,6 +13,62 @@ function renderLive(path: string) {
   return { qc, ...render(<LiveApp queryClient={qc} />) };
 }
 
+/**
+ * Core for one provider installed from a preset that supplies `inheritedConfig`: its resolved
+ * view (no preset layer once detached) and the routes its settings page reads. A save replaces
+ * the stored provider.
+ */
+function mockPresetProvider(opts: {
+  stored: FeedProviderDef & { id: string; name: string };
+  inheritedConfig: Record<string, unknown>;
+  provenance: (storedCfg: Record<string, unknown>) => ResolvedView["provenance"];
+  presetProblem?: string;
+  secrets?: unknown;
+}) {
+  const { id, name, module } = opts.stored;
+  let stored: FeedProviderDef = opts.stored;
+  const trigger: FeedProviderDef["trigger"] = { kind: "dynamic", min_interval: "15m" };
+  const resolvedView = (): ResolvedView => {
+    const hasPreset = Boolean(stored.preset);
+    const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
+    return {
+      stored,
+      effective: {
+        ...stored,
+        config: hasPreset ? { ...opts.inheritedConfig, ...storedCfg } : { ...storedCfg },
+        trigger: stored.trigger ?? trigger,
+      },
+      inherited: hasPreset ? { config: opts.inheritedConfig, trigger } : {},
+      provenance: hasPreset ? opts.provenance(storedCfg) : {},
+      chain: [],
+      preset_problem: hasPreset ? (opts.presetProblem ?? null) : null,
+      revision: "rev-p1",
+    };
+  };
+  const status = () => makeProviderStatus({ provider: id, name, module });
+  const api = mockApi([
+    { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
+    { path: "/feed-provider-status", body: () => ({ items: [status()] }) },
+    { path: `/feed-providers/${id}/status`, body: status },
+    { path: `/feed-providers/${id}/resolved`, body: resolvedView },
+    {
+      method: "PUT",
+      path: `/feed-providers/${id}`,
+      body: (c: Call) => {
+        stored = c.body as FeedProviderDef;
+        return stored;
+      },
+    },
+    { path: "/secrets", body: opts.secrets ?? { items: [] } },
+    { path: "/proxies", body: { items: [] } },
+    { path: "/trust-stores", body: { items: [] } },
+    { path: "/sqs-queues", body: { items: [] } },
+    { path: "/feeds", body: { items: [] } },
+    { path: "/bundles", body: { items: [] } },
+  ]);
+  return { api, stored: () => stored };
+}
+
 describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fields (#1283, Checklists D & F)", () => {
   it("supports raw and prefixed HTTP schemes on create and edit, cancellation, and secret masking", async () => {
     let stored: FeedProviderDef = {
@@ -438,66 +494,29 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
   });
 
   it("shows resolved overrides, resets overridden fields without pinning defaults, surfaces preset_problem, and detaches cleanly across save and reload", async () => {
-    const inheritedConfig = { owner: "hagezi", repo: "dns-blocklists", branch: "main" };
-    let stored: FeedProviderDef = {
-      id: "hagezi",
-      name: "HaGeZi",
-      module: "github",
-      enabled: true,
-      preset: { id: "hagezi-pro" },
-      config: { repo: "custom-fork", token: "${secret:moved-token}" },
-    };
-
-    const resolvedView = (): ResolvedView => {
-      const hasPreset = Boolean(stored.preset);
-      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
-      const effectiveCfg = hasPreset ? { ...inheritedConfig, ...storedCfg } : { ...storedCfg };
-      const effective: FeedProviderDef = {
-        ...stored,
-        config: effectiveCfg,
-        trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
-      };
-      return {
-        stored,
-        effective,
-        inherited: hasPreset ? { config: inheritedConfig, trigger: { kind: "dynamic", min_interval: "15m" } } : {},
-        provenance: hasPreset
-          ? {
-              "config.owner": { source: "preset" },
-              "config.repo": Object.hasOwn(storedCfg, "repo")
-                ? { source: "override", inherited: "dns-blocklists", inherited_from: "preset" }
-                : { source: "preset" },
-              "config.branch": { source: "preset" },
-              "config.token": { source: "override", inherited: "${secret:preset-gh}", inherited_from: "preset" },
-              trigger: { source: "preset" },
-            }
-          : {},
-        chain: [],
-        preset_problem: hasPreset ? 'preset "hagezi-pro": credential secret moved-token not found' : null,
-        revision: "rev-p1",
-      };
-    };
-
-    const api = mockApi([
-      { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
-      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "hagezi", name: "HaGeZi" })] }) },
-      { path: "/feed-providers/hagezi/status", body: () => makeProviderStatus({ provider: "hagezi", name: "HaGeZi" }) },
-      { path: "/feed-providers/hagezi/resolved", body: () => resolvedView() },
-      {
-        method: "PUT",
-        path: "/feed-providers/hagezi",
-        body: (c: Call) => {
-          stored = c.body as FeedProviderDef;
-          return stored;
-        },
+    const mock = mockPresetProvider({
+      stored: {
+        id: "hagezi",
+        name: "HaGeZi",
+        module: "github",
+        enabled: true,
+        preset: { id: "hagezi-pro" },
+        config: { repo: "custom-fork", token: "${secret:moved-token}" },
       },
-      { path: "/secrets", body: { items: [makeSecret({ name: "other-secret" })] } },
-      { path: "/proxies", body: { items: [] } },
-      { path: "/trust-stores", body: { items: [] } },
-      { path: "/sqs-queues", body: { items: [] } },
-      { path: "/feeds", body: { items: [] } },
-      { path: "/bundles", body: { items: [] } },
-    ]);
+      inheritedConfig: { owner: "hagezi", repo: "dns-blocklists", branch: "main" },
+      provenance: (storedCfg) => ({
+        "config.owner": { source: "preset" },
+        "config.repo": Object.hasOwn(storedCfg, "repo")
+          ? { source: "override", inherited: "dns-blocklists", inherited_from: "preset" }
+          : { source: "preset" },
+        "config.branch": { source: "preset" },
+        "config.token": { source: "override", inherited: "${secret:preset-gh}", inherited_from: "preset" },
+        trigger: { source: "preset" },
+      }),
+      presetProblem: 'preset "hagezi-pro": credential secret moved-token not found',
+      secrets: { items: [makeSecret({ name: "other-secret" })] },
+    });
+    const { api } = mock;
 
     const { unmount } = renderLive("/providers/hagezi/settings");
 
@@ -515,9 +534,9 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Provider saved")).toBeInTheDocument();
 
-    expect(stored.config).toEqual({ token: "${secret:moved-token}" });
-    expect(Object.hasOwn(stored.config as Record<string, unknown>, "owner")).toBe(false);
-    expect(Object.hasOwn(stored.config as Record<string, unknown>, "branch")).toBe(false);
+    expect(mock.stored().config).toEqual({ token: "${secret:moved-token}" });
+    expect(Object.hasOwn(mock.stored().config as Record<string, unknown>, "owner")).toBe(false);
+    expect(Object.hasOwn(mock.stored().config as Record<string, unknown>, "branch")).toBe(false);
 
     // 3) Detach from preset shows unresolved dependencies, supports Cancel without altering saved provider.
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
@@ -536,14 +555,14 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Provider saved")).toBeInTheDocument();
 
-    expect(stored.preset).toBeNull();
-    expect(stored.config).toEqual({
+    expect(mock.stored().preset).toBeNull();
+    expect(mock.stored().config).toEqual({
       owner: "hagezi",
       repo: "dns-blocklists",
       branch: "main",
       token: "${secret:moved-token}",
     });
-    expect(stored.trigger).toEqual({ kind: "dynamic", min_interval: "15m" });
+    expect(mock.stored().trigger).toEqual({ kind: "dynamic", min_interval: "15m" });
 
     unmount();
     renderLive("/providers/hagezi/settings");
@@ -553,64 +572,23 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
   });
 
   it("labels Core defaults distinctly from preset fields, masks secret tooltips, and detaches without pinning defaults", async () => {
-    let stored: FeedProviderDef = {
-      id: "misp-preset",
-      name: "MISP Preset",
-      module: "misp",
-      enabled: true,
-      preset: { id: "misp-starter", version: 1 },
-      config: { url: "https://custom.misp.example" },
-    };
-    const inheritedConfig = {
-      url: "https://preset.misp.example",
-      to_ids_only: true,
-      published_only: false,
-    };
-    const resolvedView = (): ResolvedView => {
-      const hasPreset = Boolean(stored.preset);
-      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
-      return {
-        stored,
-        effective: {
-          ...stored,
-          config: hasPreset ? { ...inheritedConfig, ...storedCfg } : { ...storedCfg },
-          trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
-        },
-        inherited: hasPreset ? { config: inheritedConfig, trigger: { kind: "dynamic", min_interval: "15m" } } : {},
-        provenance: hasPreset
-          ? {
-              "config.url": { source: "override", inherited: "https://preset.misp.example", inherited_from: "preset" },
-              "config.to_ids_only": { source: "default" },
-              "config.published_only": { source: "default" },
-              trigger: { source: "default" },
-            }
-          : {},
-        chain: [],
-        preset_problem: null,
-        revision: "rev-m1",
-      };
-    };
-
-    mockApi([
-      { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
-      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "misp-preset", name: "MISP Preset", module: "misp" })] }) },
-      { path: "/feed-providers/misp-preset/status", body: () => makeProviderStatus({ provider: "misp-preset", name: "MISP Preset", module: "misp" }) },
-      { path: "/feed-providers/misp-preset/resolved", body: () => resolvedView() },
-      {
-        method: "PUT",
-        path: "/feed-providers/misp-preset",
-        body: (c: Call) => {
-          stored = c.body as FeedProviderDef;
-          return stored;
-        },
+    const mock = mockPresetProvider({
+      stored: {
+        id: "misp-preset",
+        name: "MISP Preset",
+        module: "misp",
+        enabled: true,
+        preset: { id: "misp-starter", version: 1 },
+        config: { url: "https://custom.misp.example" },
       },
-      { path: "/secrets", body: { items: [] } },
-      { path: "/proxies", body: { items: [] } },
-      { path: "/trust-stores", body: { items: [] } },
-      { path: "/sqs-queues", body: { items: [] } },
-      { path: "/feeds", body: { items: [] } },
-      { path: "/bundles", body: { items: [] } },
-    ]);
+      inheritedConfig: { url: "https://preset.misp.example", to_ids_only: true, published_only: false },
+      provenance: () => ({
+        "config.url": { source: "override", inherited: "https://preset.misp.example", inherited_from: "preset" },
+        "config.to_ids_only": { source: "default" },
+        "config.published_only": { source: "default" },
+        trigger: { source: "default" },
+      }),
+    });
 
     renderLive("/providers/misp-preset/settings");
 
@@ -625,9 +603,9 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Provider saved")).toBeInTheDocument();
 
-    expect(stored.preset).toBeNull();
-    expect(stored.config).toEqual({ url: "https://preset.misp.example" });
-    expect(stored.trigger).toBeUndefined();
+    expect(mock.stored().preset).toBeNull();
+    expect(mock.stored().config).toEqual({ url: "https://preset.misp.example" });
+    expect(mock.stored().trigger).toBeUndefined();
   });
 });
 
@@ -645,65 +623,29 @@ function placeholderSecret(name: string, sourceUnavailable = false): SecretView 
 }
 
 describe("detach warnings for Core's missing-secret placeholders (#1511)", () => {
-  function mockPresetProvider(secretsBody: () => unknown) {
-    const inheritedConfig = { owner: "hagezi", repo: "dns-blocklists", branch: "main" };
-    let stored: FeedProviderDef = {
-      id: "hagezi",
-      name: "HaGeZi",
-      module: "github",
-      enabled: true,
-      preset: { id: "hagezi-pro" },
-      config: { token: "${secret:moved-token}" },
-    };
-    const resolvedView = (): ResolvedView => {
-      const hasPreset = Boolean(stored.preset);
-      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
-      return {
-        stored,
-        effective: {
-          ...stored,
-          config: hasPreset ? { ...inheritedConfig, ...storedCfg } : { ...storedCfg },
-          trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
-        },
-        inherited: hasPreset ? { config: inheritedConfig, trigger: { kind: "dynamic", min_interval: "15m" } } : {},
-        provenance: hasPreset
-          ? {
-              "config.owner": { source: "preset" },
-              "config.repo": { source: "preset" },
-              "config.branch": { source: "preset" },
-              "config.token": { source: "override", inherited: "${secret:preset-gh}", inherited_from: "preset" },
-              trigger: { source: "preset" },
-            }
-          : {},
-        chain: [],
-        preset_problem: null,
-        revision: "rev-p1",
-      };
-    };
-    const api = mockApi([
-      { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
-      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "hagezi", name: "HaGeZi" })] }) },
-      { path: "/feed-providers/hagezi/status", body: () => makeProviderStatus({ provider: "hagezi", name: "HaGeZi" }) },
-      { path: "/feed-providers/hagezi/resolved", body: () => resolvedView() },
-      {
-        method: "PUT",
-        path: "/feed-providers/hagezi",
-        body: (c: Call) => {
-          stored = c.body as FeedProviderDef;
-          return stored;
-        },
+  function mockHagezi(secrets: () => unknown) {
+    return mockPresetProvider({
+      stored: {
+        id: "hagezi",
+        name: "HaGeZi",
+        module: "github",
+        enabled: true,
+        preset: { id: "hagezi-pro" },
+        config: { token: "${secret:moved-token}" },
       },
-      { path: "/secrets", body: secretsBody },
-      { path: "/proxies", body: { items: [] } },
-      { path: "/trust-stores", body: { items: [] } },
-      { path: "/sqs-queues", body: { items: [] } },
-      { path: "/feeds", body: { items: [] } },
-      { path: "/bundles", body: { items: [] } },
-    ]);
-    return { api, stored: () => stored };
+      inheritedConfig: { owner: "hagezi", repo: "dns-blocklists", branch: "main" },
+      provenance: () => ({
+        "config.owner": { source: "preset" },
+        "config.repo": { source: "preset" },
+        "config.branch": { source: "preset" },
+        "config.token": { source: "override", inherited: "${secret:preset-gh}", inherited_from: "preset" },
+        trigger: { source: "preset" },
+      }),
+      secrets,
+    });
   }
 
-  async function detachAndSaveKeepsReference(mock: ReturnType<typeof mockPresetProvider>) {
+  async function detachAndSaveKeepsReference(mock: ReturnType<typeof mockHagezi>) {
     expect(mock.api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(mock.api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);
@@ -717,7 +659,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
   }
 
   it("warns about a secret Core lists only as an empty-source placeholder, and still saves the reference", async () => {
-    const mock = mockPresetProvider(() => ({
+    const mock = mockHagezi(() => ({
       items: [placeholderSecret("moved-token"), makeSecret({ name: "other-secret" })],
     }));
     renderLive("/providers/hagezi/settings");
@@ -733,7 +675,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
   });
 
   it("says a placeholder's source is unavailable instead of calling the secret missing", async () => {
-    const mock = mockPresetProvider(() => ({ items: [placeholderSecret("moved-token", true)] }));
+    const mock = mockHagezi(() => ({ items: [placeholderSecret("moved-token", true)] }));
     renderLive("/providers/hagezi/settings");
     expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
 
@@ -747,7 +689,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
   });
 
   it("gives no missing-secret warning when the secrets read fails", async () => {
-    const mock = mockPresetProvider(() => reply(503, { error: { code: "unavailable", message: "secrets list unavailable" } }));
+    const mock = mockHagezi(() => reply(503, { error: { code: "unavailable", message: "secrets list unavailable" } }));
     const { qc } = renderLive("/providers/hagezi/settings");
     expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
     await waitFor(() => expect(qc.getQueryState(qk.secrets)?.status).toBe("error"));
