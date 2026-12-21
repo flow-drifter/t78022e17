@@ -250,8 +250,8 @@ struct RetainedEntry {
     id: Arc<str>,
     bind: String,
     local: SocketAddr,
-    /// Kept because the replacement plain DNS listener failed to bind rather than for a held
-    /// redirect target; released once the replacement binds.
+    /// Kept because the replacement plain DNS listener failed to bind, whether or not it also
+    /// serves a held redirect target; cleared once the replacement binds.
     fallback: bool,
     bound: Bound,
 }
@@ -1124,21 +1124,21 @@ fn reconcile_retained(
         }
         let bind_text = b.spec.load().bind_text.clone();
         if let Some(existing) = ret.live.iter_mut().find(|e| e.local == local) {
-            existing.fallback &= !is_held;
+            existing.fallback |= is_fallback;
             to_close.push(b);
             continue;
         }
         tracing::info!(
             listener = %id,
             local = %local,
-            fallback = !is_held,
+            fallback = is_fallback,
             "keeping previous plain DNS listener open"
         );
         ret.live.push(RetainedEntry {
             id,
             bind: bind_text,
             local,
-            fallback: !is_held,
+            fallback: is_fallback,
             bound: b,
         });
         changed = true;
@@ -1167,16 +1167,20 @@ fn reconcile_retained(
         match bind(edge, &spec, p.local, None) {
             Ok(b) => {
                 let local = b.local.first().copied().unwrap_or(p.local);
+                // Which of a failing listener's records stood in for its replacement isn't
+                // recorded, so each is kept as a fallback until the replacement binds.
+                let fallback = failed_dns_ids.contains(&spec.id);
                 tracing::info!(
                     listener = %p.id,
                     local = %local,
+                    fallback,
                     "restored retained plain DNS listener until handover completes"
                 );
                 ret.live.push(RetainedEntry {
                     id: Arc::clone(&spec.id),
                     bind: p.bind,
                     local,
-                    fallback: false,
+                    fallback,
                     bound: b,
                 });
                 rebound = true;
