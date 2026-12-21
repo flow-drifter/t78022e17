@@ -1199,18 +1199,28 @@ fn entity_lists_eq(
 
 /// Zero-allocation semantic equality between two encoded rules, possibly from different segments.
 pub(super) fn rules_eq(a: &[u8], ea: &[EntitySlot], b: &[u8], eb: &[EntitySlot]) -> bool {
-    let (fa, pa) = read_header(a);
-    let (fb, pb) = read_header(b);
-    if fa != fb || pa != pb {
+    rules_eq_from(a, ea, b, eb, 0)
+}
+
+/// [`rules_eq`] apart from the rules' flags (the header's first two bytes).
+pub(super) fn rules_eq_but_flags(a: &[u8], ea: &[EntitySlot], b: &[u8], eb: &[EntitySlot]) -> bool {
+    rules_eq_from(a, ea, b, eb, 2)
+}
+
+/// [`rules_eq`] over the encoded rules from byte `from` on.
+fn rules_eq_from(a: &[u8], ea: &[EntitySlot], b: &[u8], eb: &[EntitySlot], from: usize) -> bool {
+    let (_, pa) = read_header(a);
+    let (_, pb) = read_header(b);
+    if pa != pb {
         return false;
     }
     if pa & (BIT_ENTITIES | BIT_UNLESS) == 0 {
-        return a == b;
+        return a.get(from..) == b.get(from..);
     }
     let (Some(mut ca), Some(mut cb)) = (cursor_at_entities(a, pa), cursor_at_entities(b, pb)) else {
         return false;
     };
-    if a.get(..ca.pos) != b.get(..cb.pos) {
+    if a.get(from..ca.pos) != b.get(from..cb.pos) {
         return false;
     }
     if pa & BIT_ENTITIES != 0 && !entity_lists_eq(&mut ca, ea, &mut cb, eb).unwrap_or(false) {

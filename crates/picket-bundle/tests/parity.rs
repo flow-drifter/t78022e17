@@ -551,3 +551,190 @@ fn build_and_test_examples() {
         }
     }
 }
+
+/// An IP-literal `$dnsrewrite` rule matches an address both by its reversed name key and by its
+/// IP run. The compiled matcher must take it once, as the reference does: a second copy moves
+/// urlfilter's exception cursor past a later `@@…$dnsrewrite`, so a cancelled rewrite answers and
+/// a blocked answer address escapes its block.
+#[test]
+fn ip_literal_rewrite_counts_once() {
+    let rules: Vec<String> = [
+        "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+        "/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+        "@@/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+        "||192.0.2.1^",
+        "@@||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let q = Query::ip("192.0.2.1".parse().unwrap());
+    let reference = reference(BundlePurpose::Block, parse_rules(&rules));
+    assert_eq!(decision(&reference_outcome(&reference, &q)), "block");
+    for tiering in [Tiering::AllHot, Tiering::Mixed, Tiering::AllCold] {
+        let l = compile_and_load(BundlePurpose::Block, &parse_rules(&rules), 0, tiering);
+        assert_eq!(decision(&compiled_outcome(&l, &q)), "block", "{tiering:?}");
+    }
+}
+
+/// Answer-address queries for the IP-literal rewrite cases below.
+fn rewrite_ip_queries() -> Vec<Query> {
+    let mut out = Vec::new();
+    for ip in [
+        "192.0.2.1",
+        "::ffff:192.0.2.1",
+        "192.0.2.2",
+        "2001:db8::1",
+        "2001:db8::2",
+    ] {
+        let q = Query::ip(ip.parse().unwrap());
+        let mut aaaa = q.clone();
+        aaaa.qtype = 28;
+        let mut client = q.clone();
+        client.client_ip = Some("192.168.1.7".parse().unwrap());
+        out.extend([q, aaaa, client]);
+    }
+    out
+}
+
+/// Distinct source rules stay distinct while one rule's two copies count once: `|` beside `||`
+/// (equal flags at an address), one line listed twice (as two feeds would), and one address with
+/// different modifiers.
+#[test]
+fn ip_literal_rewrite_variants() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "| and ||",
+            &[
+                "|192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+                "@@/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+                "||192.0.2.1^",
+                "@@||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+            ],
+        ),
+        (
+            "| and || cancelled by |",
+            &[
+                "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "|192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "@@|192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "||192.0.2.1^",
+            ],
+        ),
+        (
+            "one line twice",
+            &[
+                "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+                "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "@@/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+                "||192.0.2.1^",
+                "@@||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+            ],
+        ),
+        (
+            "exception twice",
+            &[
+                "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "@@||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.2",
+                "@@||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "||192.0.2.1^",
+            ],
+        ),
+        (
+            "modifiers",
+            &[
+                "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+                "||192.0.2.1^$important,dnsrewrite=NOERROR;A;198.51.100.1",
+                "||192.0.2.1^$dnstype=A,dnsrewrite=NOERROR;A;198.51.100.1",
+                "||192.0.2.1^$client=192.168.1.0/24,dnsrewrite=NOERROR;A;198.51.100.1",
+                "/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+                "@@/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+                "||192.0.2.1^",
+                "@@||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+            ],
+        ),
+        (
+            "IPv6",
+            &[
+                "||2001:db8::1^$dnsrewrite=NOERROR;AAAA;2001:db8::99",
+                "/2001:db8::1/$dnsrewrite=NOERROR;AAAA;2001:db8::98",
+                "@@/2001:db8::1/$dnsrewrite=NOERROR;AAAA;2001:db8::98",
+                "||2001:db8::1^",
+                "@@||2001:db8::1^$dnsrewrite=NOERROR;AAAA;2001:db8::99",
+            ],
+        ),
+    ];
+    let queries = rewrite_ip_queries();
+    let mut failures = Vec::new();
+    for (title, rules) in cases {
+        let rules: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
+        for purpose in [BundlePurpose::Block, BundlePurpose::LookupScope] {
+            check_case(title, purpose, &rules, &queries, &mut failures);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mismatches:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// IP-literal and IP-text rewrites, their exceptions and blocks, all at one address, so most sets
+/// hold several rewrites an address matches twice.
+const IP_REWRITES: &[&str] = &[
+    "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+    "|192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+    "||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.2",
+    "||192.0.2.1^$important,dnsrewrite=NOERROR;A;198.51.100.3",
+    "||192.0.2.1^$dnstype=A,dnsrewrite=NOERROR;A;198.51.100.5",
+    "||192.0.2.1^$client=192.168.1.0/24,dnsrewrite=NOERROR;A;198.51.100.6",
+    "||192.0.2.1^$dnsrewrite=NXDOMAIN;;",
+    "/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+    "*192.0.2*$dnsrewrite=NOERROR;A;198.51.100.7",
+    "@@/192\\.0\\.2\\.1/$dnsrewrite=NOERROR;A;198.51.100.4",
+    "@@||192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.1",
+    "@@|192.0.2.1^$dnsrewrite=NOERROR;A;198.51.100.2",
+    "@@||192.0.2.1^$important,dnsrewrite=NOERROR;A;198.51.100.3",
+    "@@||192.0.2.1^$dnsrewrite",
+    "||192.0.2.1^",
+    "@@||192.0.2.1^",
+    "||2001:db8::1^$dnsrewrite=NOERROR;AAAA;2001:db8::99",
+    "@@||2001:db8::1^$dnsrewrite=NOERROR;AAAA;2001:db8::99",
+    "||2001:db8::1^",
+];
+
+#[test]
+fn parity_randomized_ip_rewrites() {
+    let mut rng = Rng(0x5eed_2026_1474);
+    let queries = rewrite_ip_queries();
+    let mut failures = Vec::new();
+    for i in 0..400 {
+        // Picked with repeats, so one line can stand twice as two feeds would list it.
+        let n = 2 + rng.below(7);
+        let rules: Vec<String> = (0..n).map(|_| rng.pick(IP_REWRITES).to_string()).collect();
+        let purpose = if i % 10 == 9 {
+            BundlePurpose::LookupScope
+        } else {
+            BundlePurpose::Block
+        };
+        check_case(&format!("ip {i}"), purpose, &rules, &queries, &mut failures);
+        if failures.len() > 40 {
+            break;
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} mismatches:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    let c = take_coverage();
+    for k in ["block", "rewrite"] {
+        assert!(c.kind(k) > 50, "too few {k} decisions: {c:?}");
+    }
+}
