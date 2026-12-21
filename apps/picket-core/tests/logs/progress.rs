@@ -272,6 +272,37 @@ async fn retro_match_evaluates_conditional_patterns_per_record() {
     assert!(s.alert(&key).await.is_some());
 }
 
+/// A retro-matched address is checked with the type of the record that carried it: an AAAA
+/// answer holding an IPv4-mapped address, which the edge logs as IPv4, is AAAA, so a
+/// `$dnstype=A` rule added by a feed run counts only for the A answer (#1594).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_checks_answer_addresses_with_their_record_type() {
+    let s = Setup::new(None).await;
+    let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
+    let mut a = s.q("b-t", 1, then, "typed-a.example", "allow", Value::Null);
+    a["answers"] = json!(["198.51.100.8"]);
+    let mut mapped = s.q("b-t", 2, then, "typed-aaaa.example", "allow", Value::Null);
+    mapped["qtype"] = json!("AAAA");
+    mapped["answers"] = json!(["198.51.100.8"]);
+    s.post(vec![a, mapped]).await;
+    s.drain().await;
+    analysis::drain_retro(&s.c.state).await.unwrap();
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||198.51.100.8^$dnstype=A\n",
+    )
+    .await;
+    let hits = analysis::drain_retro(&s.c.state).await.unwrap();
+    assert_eq!(hits, 1, "the A answer only");
+    let key = picket_core::alerts::category_answered_key(
+        picket_core::alerts::AnsweredBy::Feed("f-sec"),
+        Some((&s.edge.id, "tablet")),
+        "typed-a.example",
+    );
+    assert!(s.alert(&key).await.is_some());
+}
+
 /// Partitions an older release created (log schema 2, without this release's columns) are
 /// analysed and retro-matched like new ones, including records appended to them after the
 /// upgrade (README §2 Compatibility; storage.md §5: partitions are never migrated).
