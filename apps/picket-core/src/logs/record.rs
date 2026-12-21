@@ -332,24 +332,6 @@ pub struct AnswerValues {
 }
 
 impl AnswerValues {
-    /// Every value with the response-check stage it belongs to.
-    pub fn staged(&self) -> Vec<(Stage, &Value)> {
-        let mut v: Vec<(Stage, &Value)> = Vec::new();
-        v.extend(self.cname.iter().map(|x| (Stage::Cname, x)));
-        v.extend(self.addrs.iter().map(|(x, src)| {
-            (
-                if src.is_hint() {
-                    Stage::Svcb
-                } else {
-                    Stage::AnswerIp
-                },
-                x,
-            )
-        }));
-        v.extend(self.targets.iter().map(|x| (Stage::Svcb, x)));
-        v
-    }
-
     /// Every value with its response-check stage and original answer RR type, matching the edge's
     /// `Ctx::response_checks`: CNAME uses `CNAME`, A uses `A`, AAAA uses `AAAA` (even when the
     /// address is IPv4-mapped IPv6), and HTTPS/SVCB hints and targets use `qtype`.
@@ -475,13 +457,7 @@ impl Rec {
             .answers
             .iter()
             .filter_map(|a| a.parse::<IpAddr>().ok())
-            .map(|ip| {
-                let src = match ip {
-                    IpAddr::V4(_) => AddrSource::A,
-                    IpAddr::V6(_) => AddrSource::Aaaa,
-                };
-                (Value::Ip(ip), src)
-            })
+            .map(|ip| (Value::Ip(ip), preview_source(ip, self.qtype_num())))
             .collect();
         v.targets = self
             .targets
@@ -494,6 +470,21 @@ impl Rec {
     /// The record's id in the query-log API: its hour, edge, boot and seq.
     pub fn api_id(&self) -> String {
         record_id(&self.ts, &self.edge, &self.boot, self.seq)
+    }
+}
+
+/// The record an address in a record's preview came from. An upstream answer keeps only address
+/// records of the query's type, and the edge logs an IPv4-mapped AAAA address as IPv4: the query
+/// type tells A from AAAA and an HTTPS/SVCB hint from either; for any other type, the address
+/// family.
+fn preview_source(ip: IpAddr, qtype: u16) -> AddrSource {
+    match (qtype, ip) {
+        (rtype::A, _) => AddrSource::A,
+        (rtype::AAAA, _) => AddrSource::Aaaa,
+        (rtype::SVCB | rtype::HTTPS, IpAddr::V4(_)) => AddrSource::Ipv4Hint,
+        (rtype::SVCB | rtype::HTTPS, IpAddr::V6(_)) => AddrSource::Ipv6Hint,
+        (_, IpAddr::V4(_)) => AddrSource::A,
+        (_, IpAddr::V6(_)) => AddrSource::Aaaa,
     }
 }
 
@@ -540,6 +531,29 @@ mod tests {
         use base64::Engine;
         let junk = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("2026-11-13T10\te\tb\tx");
         assert!(parse_record_id(&junk).is_none());
+    }
+
+    /// A preview's address is checked with the type the edge checked it with: the query's type
+    /// for A, AAAA (an IPv4-mapped address is logged as IPv4) and HTTPS/SVCB hints.
+    #[test]
+    fn preview_addresses_take_the_query_type() {
+        let typed = |qtype: &str, ip: &str| {
+            let r = Rec {
+                qtype: qtype.into(),
+                answers: vec![ip.into()],
+                ..Default::default()
+            };
+            let av = r.answer_values();
+            av.staged_with_qtype(r.qtype_num())
+                .into_iter()
+                .map(|(s, _, t)| (s, t))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(typed("A", "198.51.100.7"), [(Stage::AnswerIp, rtype::A)]);
+        assert_eq!(typed("AAAA", "198.51.100.7"), [(Stage::AnswerIp, rtype::AAAA)]);
+        assert_eq!(typed("AAAA", "2001:db8::7"), [(Stage::AnswerIp, rtype::AAAA)]);
+        assert_eq!(typed("HTTPS", "198.51.100.7"), [(Stage::Svcb, rtype::HTTPS)]);
+        assert_eq!(typed("SVCB", "2001:db8::7"), [(Stage::Svcb, rtype::SVCB)]);
     }
 
     #[test]

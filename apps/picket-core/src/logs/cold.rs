@@ -29,7 +29,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use picket_api::edge_config::ResponseChecks;
-use picket_api::logs::{BundleVersion, ColdShardVersion, Decision, Stage};
+use picket_api::logs::{BundleVersion, ColdShardVersion, Decision};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::{COLD_BF8, COLD_IDX, COLD_PAGES, Head, Manifest};
 use picket_bundle::page::{PAGE_SIZE, PageError, PageReader};
@@ -38,7 +38,7 @@ use picket_rules::{Flags, Outcome};
 use rusqlite::Connection;
 use tokio::time::{Duration, Instant};
 
-use super::attribution::{self, Env, value_qtype};
+use super::attribution::{self, Env};
 use super::record::Rec;
 use super::replay::{self, BundleAt, CandKey, ClientCtx, Lru, Value};
 
@@ -242,12 +242,13 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    /// Walks `v`'s ladder, pushing each block bundle whose cold stage it reached onto `reached`.
-    /// `stop_at`: the bundle that decided the record for this name (its own stage isn't an
-    /// unchecked cold lookup: the edge decided there, hot or from a cold part it read).
+    /// Walks `v`'s ladder, checked with record type `vt`, pushing each block bundle whose cold
+    /// stage it reached onto `reached`. `stop_at`: the bundle that decided the record for this
+    /// name (its own stage isn't an unchecked cold lookup: the edge decided there, hot or from a
+    /// cold part it read).
     fn walk(
         &self,
-        stage: Stage,
+        vt: u16,
         v: &Value,
         stop_at: Option<&str>,
         reached: &mut Vec<String>,
@@ -266,7 +267,7 @@ impl Walk<'_> {
                 retained: at.retained,
             };
             let cands = replay::candidates(self.env.c, self.env.caches, at, key)?;
-            let res = self.client.eval(&cands, v, value_qtype(stage, v, self.qtype));
+            let res = self.client.eval(&cands, v, vt);
             match (*step, &res.outcome) {
                 (2, Outcome::Allow) => return Ok(Ladder::Allowed),
                 (2, _) => {}
@@ -530,7 +531,7 @@ pub fn check(
             _ => None,
         };
         let mut reached = Vec::new();
-        q_ladder = walk.walk(Stage::Query, &q, stop, &mut reached)?;
+        q_ladder = walk.walk(walk.qtype, &q, stop, &mut reached)?;
         push(labels.clone(), reached, matches!(q_ladder, Ladder::Passed { .. }));
     }
     // The response checks (rules.md §5 step 5): run on an allowed answer, unless the profile
@@ -557,18 +558,18 @@ pub fn check(
                 Ok(ip) => Some(Value::Ip(ip)),
                 Err(_) => Value::name_from_log(v),
             });
-        let order: Vec<(Stage, &Value)> = av.staged();
+        let order = av.staged_with_qtype(walk.qtype);
         // The edge logs an IPv4-mapped address as IPv4: compare canonical forms.
         let stop_index = deciding
             .map(|d| d.canonical())
-            .and_then(|d| order.iter().position(|(_, v)| v.canonical() == d));
-        for (i, (stage, v)) in order.iter().enumerate() {
+            .and_then(|d| order.iter().position(|(_, v, _)| v.canonical() == d));
+        for (i, (_, v, vt)) in order.iter().enumerate() {
             if stop_index.is_some_and(|s| i > s) {
                 break;
             }
             let stop = (stop_index == Some(i)).then_some(deciding_bundle).flatten();
             let mut reached = Vec::new();
-            let l = walk.walk(*stage, v, stop, &mut reached)?;
+            let l = walk.walk(*vt, v, stop, &mut reached)?;
             push(value_labels(v), reached, matches!(l, Ladder::Passed { .. }));
         }
     }

@@ -203,26 +203,6 @@ pub fn wanted(r: &Rec) -> bool {
     }
 }
 
-/// The record type a response value is checked with (rules.md §6: `$dnstype` matches the
-/// record's type).
-pub fn value_qtype(stage: Stage, v: &Value, qtype: u16) -> u16 {
-    match stage {
-        Stage::Query => qtype,
-        Stage::Cname => 5,
-        Stage::AnswerIp => match v {
-            Value::Ip(ip) if picket_rules::ip::canonical_ip(*ip).is_ipv4() => 1,
-            _ => 28,
-        },
-        Stage::Svcb => {
-            if qtype == 64 || qtype == 65 {
-                qtype
-            } else {
-                65
-            }
-        }
-    }
-}
-
 pub fn stage_str(s: Stage) -> &'static str {
     match s {
         Stage::Query => "query",
@@ -385,28 +365,29 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let client = ClientCtx::of(r);
     let qtype = r.qtype_num();
     let response_phase = reason.step == 5;
-    // The values: the query name, and for a response-phase block the answer's. A value is
-    // replayed once, at its first stage; `also_staged` keeps the later stages it appears at, which
-    // the stage check accepts too.
-    let mut values: Vec<(Stage, Value)> = Vec::new();
+    // The values, each with the record type the edge checks it with: the query name, and for a
+    // response-phase block the answer's. A value is replayed once, at its first stage;
+    // `also_staged` keeps the later stages it appears at, which the stage check accepts too.
+    let mut values: Vec<(Stage, Value, u16)> = Vec::new();
     let mut also_staged: Vec<(Stage, Value)> = Vec::new();
     if let Some(q) = r.qname_value() {
-        values.push((Stage::Query, q));
+        values.push((Stage::Query, q, qtype));
     }
     if response_phase {
         let av = r.answer_values();
-        for (s, v) in av.staged() {
-            if values.iter().any(|(_, x)| x == v) {
+        for (s, v, vt) in av.staged_with_qtype(qtype) {
+            if values.iter().any(|(_, x, _)| x == v) {
                 also_staged.push((s, v.clone()));
             } else {
-                values.push((s, v.clone()));
+                values.push((s, v.clone(), vt));
             }
         }
     }
-    // The deciding value of a response-phase block.
+    // The deciding value of a response-phase block, canonical: the edge logs an IPv4-mapped
+    // address as IPv4.
     let deciding: Option<Value> = reason.value.as_deref().and_then(|v| match v.parse() {
-        Ok(ip) => Some(Value::Ip(ip)),
-        Err(_) => Value::name_from_log(v),
+        Ok(ip) => Some(Value::Ip(ip).canonical()),
+        Err(_) => Value::name_from_log(v).map(|n| n.canonical()),
     });
     let mut partial = false;
     // The candidate LRU's version key: the record's version set (its BLAKE3; the text itself for
@@ -419,7 +400,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     // Results per (bundle index, value index).
     let mut results: BTreeMap<(usize, usize), (Arc<Candidates>, MatchResult)> = BTreeMap::new();
     for (bi, (_, at)) in bundles.iter().enumerate() {
-        for (vi, (stage, v)) in values.iter().enumerate() {
+        for (vi, (_, v, vt)) in values.iter().enumerate() {
             let key = CandKey {
                 versions: vkey.clone(),
                 value: v.clone(),
@@ -440,11 +421,11 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
                 });
                 return Ok(Some(fx));
             }
-            let res = client.eval(&cands, v, value_qtype(*stage, v, qtype));
+            let res = client.eval(&cands, v, *vt);
             results.insert((bi, vi), (cands, res));
         }
     }
-    let query_vi = values.iter().position(|(s, _)| *s == Stage::Query);
+    let query_vi = values.iter().position(|(s, _, _)| *s == Stage::Query);
     // The edge view (see the module docs): the results as the edge could have them, for the
     // ladder; the stored matches stay the full view's, so a cold rule the edge couldn't read
     // still shows (`also_matched`), except where the edge view decided.
@@ -460,7 +441,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let deciding_vi = if response_phase {
         deciding
             .as_ref()
-            .and_then(|d| values.iter().position(|(_, v)| v == d))
+            .and_then(|d| values.iter().position(|(_, v, _)| v.canonical() == *d))
     } else {
         query_vi
     };
@@ -473,7 +454,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             unknown.push((bi, None, "cold_listing"));
             continue;
         }
-        for (vi, value) in values.iter().enumerate() {
+        for (vi, (_, v, vt)) in values.iter().enumerate() {
             if cold_read && reason.bundle.as_deref() == Some(at.bundle.as_str()) && Some(vi) == deciding_vi {
                 continue;
             }
@@ -486,7 +467,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
                 versions: &versions,
                 at,
             };
-            if let Some(why) = view.edge_view(value, &client, qtype, entry)? {
+            if let Some(why) = view.edge_view_with_qtype(v, &client, *vt, entry)? {
                 unknown.push((bi, Some(vi), why));
             }
         }
@@ -501,9 +482,9 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let ladder_vi = if response_phase {
         deciding
             .as_ref()
-            .and_then(|d| values.iter().position(|(_, v)| v == d))
+            .and_then(|d| values.iter().position(|(_, v, _)| v.canonical() == *d))
             .or_else(|| {
-                values.iter().enumerate().position(|(vi, (s, _))| {
+                values.iter().enumerate().position(|(vi, (s, _, _))| {
                     *s != Stage::Query
                         && bundles.iter().enumerate().any(|(bi, (st, _))| {
                             *st == 3 && results.get(&(bi, vi)).is_some_and(|x| decides(&x.1, 5))
@@ -554,7 +535,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let mut matches = Vec::new();
     for ((bi, vi), full) in &results_full {
         let (_, at) = &bundles[*bi];
-        let (stage, v) = &values[*vi];
+        let (stage, v, _) = &values[*vi];
         let here = decisive.is_some_and(|(b, x, _)| b == *bi && x == *vi);
         let (cands, res) = if here {
             results.get(&(*bi, *vi)).unwrap_or(full)
@@ -850,19 +831,9 @@ impl View<'_> {
         })
     }
 
-    /// Turns one listed bundle's result for a value into the edge's: while a cold key blocks it,
-    /// that key's rules go and the bundle is matched again. `Some(reason)` when the edge's
-    /// result can't be told.
-    fn edge_view(
-        &self,
-        (stage, v): &(Stage, Value),
-        client: &ClientCtx,
-        qtype: u16,
-        entry: &mut (Arc<Candidates>, MatchResult),
-    ) -> anyhow::Result<Option<&'static str>> {
-        self.edge_view_with_qtype(v, client, value_qtype(*stage, v, qtype), entry)
-    }
-
+    /// Turns one listed bundle's result for a value, checked with record type `vt`, into the
+    /// edge's: while a cold key blocks it, that key's rules go and the bundle is matched again.
+    /// `Some(reason)` when the edge's result can't be told.
     fn edge_view_with_qtype(
         &self,
         v: &Value,
@@ -988,7 +959,7 @@ struct Checks<'a> {
     r: &'a Rec,
     reason: &'a Reason,
     bundles: &'a [(u8, BundleAt)],
-    values: &'a [(Stage, Value)],
+    values: &'a [(Stage, Value, u16)],
     /// The later stages a replayed value appears at in the answer.
     also_staged: &'a [(Stage, Value)],
     results: &'a BTreeMap<(usize, usize), (Arc<Candidates>, MatchResult)>,
@@ -1008,7 +979,7 @@ impl Checks<'_> {
         if step != reason.step || reason.bundle.as_deref() != Some(at.bundle.as_str()) {
             return Ok(Verdict::Mismatch("ladder"));
         }
-        let (Some((cands, res)), Some((stage, v))) = (self.results.get(&(bi, vi)), self.values.get(vi))
+        let (Some((cands, res)), Some((stage, v, _))) = (self.results.get(&(bi, vi)), self.values.get(vi))
         else {
             return Ok(Verdict::Mismatch("ladder"));
         };
@@ -1019,7 +990,7 @@ impl Checks<'_> {
         // The stage (any the value appears at), and at step 5 the deciding value.
         let staged =
             *stage == reason.stage || self.also_staged.iter().any(|(s, x)| x == v && *s == reason.stage);
-        if !staged || (step == 5 && self.deciding.is_some_and(|d| d != v)) {
+        if !staged || (step == 5 && self.deciding.is_some_and(|d| *d != v.canonical())) {
             return Ok(Verdict::Mismatch("stage"));
         }
         // The responsible rule.
@@ -1111,19 +1082,5 @@ mod tests {
             decision: "allow".into(),
             ..Default::default()
         }));
-    }
-
-    #[test]
-    fn response_values_take_their_record_type() {
-        let v4 = Value::Ip("192.0.2.1".parse().unwrap());
-        let v6 = Value::Ip("2001:db8::1".parse().unwrap());
-        let mapped = Value::Ip("::ffff:192.0.2.1".parse().unwrap());
-        assert_eq!(value_qtype(Stage::AnswerIp, &v4, 28), 1);
-        assert_eq!(value_qtype(Stage::AnswerIp, &v6, 1), 28);
-        assert_eq!(value_qtype(Stage::AnswerIp, &mapped, 28), 1);
-        assert_eq!(value_qtype(Stage::Cname, &v4, 1), 5);
-        assert_eq!(value_qtype(Stage::Svcb, &v4, 64), 64);
-        assert_eq!(value_qtype(Stage::Svcb, &v4, 1), 65);
-        assert_eq!(value_qtype(Stage::Query, &v4, 16), 16);
     }
 }

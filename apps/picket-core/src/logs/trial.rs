@@ -46,7 +46,7 @@ use picket_rules::matcher::{MatchHow, Outcome, Role};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use super::attribution::{Env, Match, Status, matches_of, stage_str, value_qtype};
+use super::attribution::{Env, Match, Status, matches_of, stage_str};
 use super::record::Rec;
 use super::replay::{self, BundleAt, CandKey, ClientCtx, Value};
 use crate::state::SharedState;
@@ -532,14 +532,15 @@ pub fn check_bundles(
         return Ok(out);
     }
     let qtype = r.qtype_num();
-    let mut values: Vec<(Stage, Value)> = Vec::new();
+    // Each value with the record type the edge checks it with.
+    let mut values: Vec<(Stage, Value, u16)> = Vec::new();
     if let Some(q) = r.qname_value() {
-        values.push((Stage::Query, q));
+        values.push((Stage::Query, q, qtype));
     }
     let av = r.answer_values();
-    for (s, v) in av.staged() {
-        if !values.iter().any(|(_, x)| x == v) {
-            values.push((s, v.clone()));
+    for (s, v, vt) in av.staged_with_qtype(qtype) {
+        if !values.iter().any(|(_, x, _)| x == v) {
+            values.push((s, v.clone(), vt));
         }
     }
     let client = ClientCtx::of(r);
@@ -598,7 +599,7 @@ pub fn check_bundles(
         let mut first: Option<(usize, String, Stage)> = None;
         let mut matches = Vec::new();
         let mut partial = false;
-        for (vi, (stage, v)) in values.iter().enumerate() {
+        for (vi, (stage, v, vt)) in values.iter().enumerate() {
             let key = CandKey {
                 versions: format!("trial:{head}"),
                 value: v.clone(),
@@ -614,7 +615,7 @@ pub fn check_bundles(
                 partial = true;
                 continue;
             }
-            let res = client.eval(&cands, v, value_qtype(*stage, v, qtype));
+            let res = client.eval(&cands, v, *vt);
             // A host-IP mapping on the query name rewrites the answer (api.md §5 `rewrite`); on a
             // response value the edge's response check blocks on it, as on a hosts block line
             // (rules.md §3, §5), while a `$dnsrewrite` there is ignored.
