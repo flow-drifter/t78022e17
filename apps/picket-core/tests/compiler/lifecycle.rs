@@ -483,6 +483,188 @@ async fn a_bundle_created_again_during_a_build_builds_afresh() {
     assert_eq!(alert_state(&c, "bundle_build_failed:b").await, None);
 }
 
+/// Makes the bundle's build row one that an earlier incarnation left: the bundle was deleted and
+/// created again with its id before that one retired. Returns that incarnation.
+async fn row_of_an_earlier_incarnation(c: &Core) -> i64 {
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE bundle_builds SET incarnation = ~incarnation WHERE bundle_id = 'b'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT incarnation FROM bundle_builds WHERE bundle_id = 'b'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn scalar(c: &Core, sql: &'static str) -> i64 {
+    c.state
+        .db
+        .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+        .await
+        .unwrap()
+}
+
+/// #1486: the sweep retires a deleted bundle's build row on a configuration read that may be
+/// stale: the bundle may have been created again with its id since. Retiring the earlier
+/// incarnation while the new bundle's build waits at its commit takes none of that build's work
+/// or pending blobs, so it commits its complete head; retiring the row the new bundle has
+/// committed since takes nothing either. (The read the sweep acts on can't be held from outside,
+/// so the test hands the sweep's retirement the stale pairs itself.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_retirement_spares_the_bundle_created_again() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    with_bundle(&c).await;
+    idle(&c).await;
+    let keys = c.state.keys.head_rows("b").unwrap();
+    assert!(!keys.is_empty());
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    let earlier = row_of_an_earlier_incarnation(&c).await;
+
+    // The bundle defined now builds afresh; the earlier incarnation's retirement comes while its
+    // build waits at its commit, with its blobs registered as pending.
+    let (at_commit, release) = hold_next_commit(&c);
+    let mut events = c.state.compiler.events();
+    request(&c, "created again", true);
+    reached(at_commit).await;
+    let pending = "SELECT count(*) FROM bundle_build_blobs WHERE bundle_id = 'b'";
+    assert!(scalar(&c, pending).await > 0, "the build's blobs are pending");
+    picket_core::compiler::retire_deleted(&cx, "b", earlier)
+        .await
+        .unwrap();
+    assert!(scalar(&c, pending).await > 0, "the build's blobs stay protected");
+    release.send(()).unwrap();
+    let head = match next_build(&c, &mut events, "b").await {
+        BuildEvent::Built { head: Some(h), .. } => h,
+        e => panic!("expected the bundle defined now to build: {e:?}"),
+    };
+    idle(&c).await;
+    assert_eq!(c.state.keys.head_rows("b").unwrap(), keys, "the whole key set");
+    let (b, pages, _) = load(&c, &head);
+    assert_eq!(decide(&b, &pages, &Q::name("a.example")), "block");
+    let row = build_row(&c, "b").await.expect("a build row");
+    assert_eq!((row.0.as_str(), row.1), ("ok", Some(head.clone())));
+    let shards = "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b'";
+    let shards_before = scalar(&c, shards).await;
+    assert!(shards_before > 0);
+
+    // A stale read that missed the bundle, paired with the row it has committed since.
+    let live = scalar(&c, "SELECT incarnation FROM bundles WHERE id = 'b'").await;
+    picket_core::compiler::retire_deleted(&cx, "b", live)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "no retirement"
+    );
+    assert_eq!(build_row(&c, "b").await.unwrap().1, Some(head.clone()));
+    assert_eq!(c.state.keys.head_rows("b").unwrap(), keys);
+    assert_eq!(scalar(&c, shards).await, shards_before);
+    let missing = "SELECT count(*) FROM bundle_shards s WHERE bundle_id = 'b'
+                     AND NOT EXISTS (SELECT 1 FROM blobs WHERE blake3 = s.base_blake3)";
+    assert_eq!(scalar(&c, missing).await, 0, "the shards' blobs stay");
+    let (b, pages, _) = load(&c, &head);
+    assert_eq!(decide(&b, &pages, &Q::name("a.example")), "block");
+}
+
+/// #1486: the first build of a bundle created again with a deleted bundle's id fails while the
+/// deleted one's build row is still there: the failure claims the row and takes the deleted
+/// bundle's domain and IP shards and key set with it, so none of them reads as the new bundle's,
+/// and it says that no build of the new bundle has succeeded. A later failure of the new bundle
+/// keeps its last good build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_first_build_failing_after_the_id_is_reused_keeps_nothing_of_the_earlier_bundle() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    settled(&c).await;
+    manual_feed(
+        &c,
+        "f",
+        json!({"modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}}}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]}),
+    )
+    .await;
+    save_quietly(&c, "||a.example^\n||10.255.255.255^\n").await;
+    build(&c, "b").await.expect("a head");
+    idle(&c).await;
+    let shards = "SELECT count(*) FROM bundle_shards WHERE bundle_id = 'b'";
+    let ip_shards = "SELECT count(*) FROM bundle_ip_shards WHERE bundle_id = 'b'";
+    let stored = "SELECT count(*) FROM bundle_store WHERE bundle_id = 'b'";
+    assert!(scalar(&c, shards).await > 0, "domain shards");
+    assert!(scalar(&c, ip_shards).await > 0, "IP shards");
+    assert!(!c.state.keys.head_rows("b").unwrap().is_empty(), "a key set");
+    row_of_an_earlier_incarnation(&c).await;
+
+    let mut events = c.state.compiler.events();
+    c.state.compiler.fail_next_build("b", "first failure");
+    request(&c, "created again", true);
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
+    assert_eq!(scalar(&c, shards).await, 0, "no domain shards left");
+    assert_eq!(scalar(&c, ip_shards).await, 0, "no IP shards left");
+    assert_eq!(scalar(&c, stored).await, 0, "no key set row left");
+    assert!(c.state.keys.head_rows("b").unwrap().is_empty(), "no key set");
+    let (status, head, _) = build_row(&c, "b").await.expect("the failure's row");
+    assert_eq!((status.as_str(), head), ("failed", None));
+    assert_eq!(
+        alert_title(&c, "bundle_build_failed:b").await.as_deref(),
+        Some("Bundle b failed to build; no build has succeeded yet")
+    );
+    assert_eq!(alert_previous(&c, "bundle_build_failed:b").await, "none");
+    let st = status_of(&c, "b").await;
+    assert_eq!(
+        (&st["status"], &st["previous"]),
+        (&json!("failed"), &json!("none")),
+        "{st}"
+    );
+
+    // The new bundle builds, then fails: its own build stays.
+    request(&c, "retry", true);
+    let head = match next_build(&c, &mut events, "b").await {
+        BuildEvent::Built { head: Some(h), .. } => h,
+        e => panic!("expected the new bundle to build: {e:?}"),
+    };
+    let kept = (
+        scalar(&c, shards).await,
+        scalar(&c, ip_shards).await,
+        scalar(&c, stored).await,
+    );
+    assert!(kept.0 > 0 && kept.1 > 0 && kept.2 > 0, "{kept:?}");
+    let keys = c.state.keys.head_rows("b").unwrap();
+    assert!(!keys.is_empty());
+    c.state.compiler.fail_next_build("b", "second failure");
+    request(&c, "again", true);
+    assert!(matches!(
+        next_build(&c, &mut events, "b").await,
+        BuildEvent::Failed { .. }
+    ));
+    let now = (
+        scalar(&c, shards).await,
+        scalar(&c, ip_shards).await,
+        scalar(&c, stored).await,
+    );
+    assert_eq!(now, kept, "the last good build's shards and key set row stay");
+    assert_eq!(c.state.keys.head_rows("b").unwrap(), keys);
+    assert_eq!(build_row(&c, "b").await.unwrap().1, Some(head));
+    assert_eq!(alert_previous(&c, "bundle_build_failed:b").await, "version");
+}
+
 /// #168: a build's follow-up that the full heavy queue refuses is left for the sweep, not
 /// marked queued: the sweep resubmits it once the queue has room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -640,6 +640,7 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
     let b = bundle.to_string();
     let msg = crate::util::sanitize_for_message(error, 1000);
     let alerts = cx.alerts.clone();
+    let keys = cx.keys.clone();
     let clock = Arc::clone(&cx.clock);
     // The write may run after this future is gone (a stop): it holds the directory's lock.
     let lock = Arc::clone(&cx.lock);
@@ -649,41 +650,49 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
             let _held = &lock;
             // Stamped inside the write, as the failure is recorded, not when it was queued.
             let now = clock.now_ts();
-            let tx = c.transaction()?;
-            let previous = store::record_failure(&tx, &b, incarnation, &msg, &now)?;
-            store::clear_work(&tx, &b)?;
-            let mut ch = Changes::default();
-            // A bundle deleted meanwhile raises nothing: its retirement follows.
-            if let Some(previous) = previous {
-                // No build of the bundle as defined now has completed, so no scan of it raised
-                // its public-suffix or cancellation warnings: any under its id are a deleted
-                // bundle's, whose retirement skips this row (the id was reused before it
-                // retired). They resolve, and can't be reopened, rather than read as current.
-                if previous == store::Previous::None {
-                    guard::retire_public_suffix(&tx, &alerts, &b, &mut ch)?;
-                    guard::retire_cancellations(&tx, &alerts, &b, &mut ch)?;
+            let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
+                let previous = store::record_failure(tx, &b, incarnation, &msg, &now)?;
+                store::clear_work(tx, &b)?;
+                let mut ch = Changes::default();
+                // A bundle deleted meanwhile raises nothing: its retirement follows.
+                if let Some(previous) = previous {
+                    // No build of the bundle as defined now has completed, so no scan of it raised
+                    // its public-suffix or cancellation warnings, and no build of it left shards or
+                    // a key set: any under its id are a deleted bundle's, whose retirement skips
+                    // this row (the id was reused before it retired). The warnings resolve, and
+                    // can't be reopened, rather than read as current; the shards and key set go,
+                    // rather than read as this bundle's data.
+                    if previous == store::Previous::None {
+                        guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
+                        guard::retire_cancellations(tx, &alerts, &b, &mut ch)?;
+                        for t in ["bundle_shards", "bundle_ip_shards"] {
+                            tx.execute(&format!("DELETE FROM {t} WHERE bundle_id = ?1"), [&b])?;
+                        }
+                        let retired = keys.retire(tx, &b)?;
+                        swaps.then(move || retired.install());
+                    }
+                    let title = match previous {
+                        store::Previous::Version | store::Previous::Build => {
+                            format!("Bundle {b} failed to build; the previous build is retained")
+                        }
+                        store::Previous::None => {
+                            format!("Bundle {b} failed to build; no build has succeeded yet")
+                        }
+                    };
+                    let spec = RaiseSpec::new(
+                        "bundle_build_failed",
+                        Severity::Warning,
+                        format!("bundle_build_failed:{b}"),
+                        title,
+                        json!({"bundle": b, "error": msg, "previous": previous}),
+                    )
+                    .bundle(b.clone());
+                    alerts.raise_in(tx, &spec, &mut ch)?;
                 }
-                let title = match previous {
-                    store::Previous::Version | store::Previous::Build => {
-                        format!("Bundle {b} failed to build; the previous build is retained")
-                    }
-                    store::Previous::None => {
-                        format!("Bundle {b} failed to build; no build has succeeded yet")
-                    }
-                };
-                let spec = RaiseSpec::new(
-                    "bundle_build_failed",
-                    Severity::Warning,
-                    format!("bundle_build_failed:{b}"),
-                    title,
-                    json!({"bundle": b, "error": msg, "previous": previous}),
-                )
-                .bundle(b.clone());
-                alerts.raise_in(&tx, &spec, &mut ch)?;
-            }
-            tx.commit()?;
-            alerts.committed(&ch);
-            Ok::<_, anyhow::Error>(ch)
+                Ok(crate::store::publish::Decision::Publish(ch))
+            })?;
+            alerts.committed(&published.value);
+            Ok::<_, anyhow::Error>(published.value)
         })
         .await;
     cx.keys.end_build(bundle);
@@ -701,8 +710,27 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
 /// A deleted bundle (or one created again since): its compiled state goes (its versions age out
 /// with retention, while edges still run them), and its build failure is resolved. With the
 /// `incarnation` retired, a build row of another one (the bundle created again has built since)
-/// is not the deleted bundle's: nothing is retired. `None` retires what the bundle has.
+/// is not the deleted bundle's: nothing is retired. `None` retires what the bundle has. For the
+/// bundle's own build, or one that holds the bundle's run.
 pub async fn retire(cx: &BuildCx, bundle: &str, incarnation: Option<i64>) -> anyhow::Result<()> {
+    retire_as(cx, bundle, incarnation, false).await
+}
+
+/// Retires the `incarnation` of a bundle that an earlier read of the configuration no longer
+/// defined ([`derive_pending`]), without holding its run. The read may be stale: the bundle may
+/// have been created again since, and a build of it may be running or have committed. Nothing is
+/// retired while the bundle is defined when the retirement writes: the new bundle's own build or
+/// failure replaces the earlier incarnation's row.
+pub async fn retire_deleted(cx: &BuildCx, bundle: &str, incarnation: i64) -> anyhow::Result<()> {
+    retire_as(cx, bundle, Some(incarnation), true).await
+}
+
+async fn retire_as(
+    cx: &BuildCx,
+    bundle: &str,
+    incarnation: Option<i64>,
+    only_if_undefined: bool,
+) -> anyhow::Result<()> {
     let b = bundle.to_string();
     let alerts = cx.alerts.clone();
     let keys = cx.keys.clone();
@@ -710,6 +738,9 @@ pub async fn retire(cx: &BuildCx, bundle: &str, incarnation: Option<i64>) -> any
     let ch = cx
         .db
         .write(move |c| {
+            if only_if_undefined && store::incarnation(c, &b)?.is_some() {
+                return Ok::<_, anyhow::Error>(None);
+            }
             if let Some(inc) = incarnation
                 && store::build_row(c, &b)?.is_some_and(|r| r.incarnation != inc)
             {
@@ -733,15 +764,17 @@ pub async fn retire(cx: &BuildCx, bundle: &str, incarnation: Option<i64>) -> any
                 store::clear_work(tx, &b)?;
                 Ok(crate::store::publish::Decision::Publish(ch))
             })?;
+            // The work file goes on the writer, in order with the rows: a build of the bundle
+            // created again empties its work in a later write and only then starts its own.
+            keys.end_build(&b);
             alerts.committed(&published.value);
             Ok(Some(published.value))
         })
         .await?;
     let Some(ch) = ch else {
-        tracing::info!(bundle = %bundle, "the bundle created again has built since: nothing is retired");
+        tracing::info!(bundle = %bundle, "the bundle is defined again or built since: nothing is retired");
         return Ok(());
     };
-    cx.keys.end_build(bundle);
     cx.alerts.announce(ch);
     tracing::info!(bundle = %bundle, "a deleted bundle's compiled state was retired");
     // Edges get configs without it at once, then its warnings resolve (bundles.md §3: no block
@@ -820,7 +853,7 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
         })
         .await?;
     for (b, inc) in &gone {
-        retire(cx, b, Some(*inc)).await?;
+        retire_deleted(cx, b, *inc).await?;
     }
     for b in &due {
         cx.compiler.request(
