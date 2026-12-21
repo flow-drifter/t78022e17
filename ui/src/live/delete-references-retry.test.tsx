@@ -1,8 +1,8 @@
-// SQS queue, trust store and secret inspectors refresh their references after a refused delete,
-// and offer Retry in the Delete section when a references refetch fails over cached data (#1512).
+// Delete sections refresh references after a refused delete, and offer Retry when a references
+// refetch fails over cached data (#1512).
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import type { SecretView, SqsQueueDef, TrustStoreDef } from "@/api/types";
+import type { FeedProviderDef, SecretView, SqsQueueDef, TrustStoreDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
@@ -36,6 +36,17 @@ const SECRET: SecretView = {
   edges: [],
 };
 
+const PROVIDER: FeedProviderDef = {
+  id: "prov-1",
+  name: "Used Provider",
+  module: "http",
+  enabled: true,
+  config: { url: "https://lists.example/a.txt" },
+  files: [],
+  exclude: [],
+  trigger: { kind: "dynamic" },
+};
+
 interface Case {
   noun: string;
   kind: string;
@@ -43,6 +54,8 @@ interface Case {
   path: string;
   deletePath: string;
   user: { kind: string; id: string; name: string; field: string };
+  /** The page lists references ("Used by") beside its Delete section. */
+  listsUsers: boolean;
   routes: Route[];
 }
 
@@ -54,6 +67,7 @@ const CASES: Case[] = [
     path: "/queues/feed-q",
     deletePath: "/sqs-queues/feed-q",
     user: { kind: "feed_provider", id: "partner-feed", name: "Partner Feed", field: "trigger.queue" },
+    listsUsers: true,
     routes: [
       { method: "GET", path: "/sqs-queues", pure: true, body: { items: [QUEUE], next_cursor: null } },
       { method: "GET", path: "/sqs-queues/feed-q", pure: true, body: QUEUE },
@@ -69,6 +83,7 @@ const CASES: Case[] = [
     path: "/stores/internal-ca",
     deletePath: "/trust-stores/internal-ca",
     user: { kind: "upstream", id: "secure-dns", name: "Secure DNS", field: "trust_store" },
+    listsUsers: true,
     routes: [
       { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
       { method: "GET", path: "/trust-stores", pure: true, body: { items: [STORE], next_cursor: null } },
@@ -82,9 +97,61 @@ const CASES: Case[] = [
     path: "/secrets/shared_tok",
     deletePath: "/secrets/shared_tok",
     user: { kind: "feed_provider", id: "partner-feed", name: "Partner Feed", field: "config.token" },
+    listsUsers: true,
     routes: [
       { method: "GET", path: "/secrets", pure: true, body: { items: [SECRET], next_cursor: null } },
       { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+    ],
+  },
+  {
+    noun: "bundle",
+    kind: "bundle",
+    id: "blk-1",
+    path: "/bundles/blk-1/settings",
+    deletePath: "/bundles/blk-1",
+    user: { kind: "profile", id: "default", name: "Default", field: "block" },
+    listsUsers: false,
+    routes: [
+      { method: "GET", path: "/bundles", pure: true, body: { items: [{ id: "blk-1", name: "Main Block", purpose: "block", feeds: [] }], next_cursor: null } },
+      { method: "GET", path: "/bundle-status", pure: true, body: [] },
+      { method: "GET", path: "/bundles/blk-1/status", pure: true, body: { id: "blk-1", name: "Main Block", purpose: "block", status: "ok", feeds: [], dry_run: false } },
+      { method: "GET", path: "/bundles/blk-1/versions", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feed-status", pure: true, body: { items: [], next_cursor: null } },
+    ],
+  },
+  {
+    noun: "provider",
+    kind: "feed_provider",
+    id: "prov-1",
+    path: "/providers/prov-1/settings",
+    deletePath: "/feed-providers/prov-1",
+    user: { kind: "feed", id: "prov-feed", name: "Provider Feed", field: "provider" },
+    listsUsers: false,
+    routes: [
+      { method: "GET", path: "/feed-providers", pure: true, body: { items: [PROVIDER], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-providers/prov-1/resolved",
+        pure: true,
+        body: { stored: PROVIDER, effective: PROVIDER, inherited: {}, sources: {}, applies: {} },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/prov-1/status",
+        pure: true,
+        body: { provider: "prov-1", name: "Used Provider", enabled: true, checking: false, failures_24h: 0 },
+      },
+      { method: "GET", path: "/feed-providers/prov-1/discoveries", pure: true, body: { pending: [] } },
+      { method: "GET", path: "/download-modules", pure: true, body: [{ id: "http", lists_files: false, needs_secret: false }] },
+      { method: "GET", path: "/feed-formats", pure: true, body: [] },
+      { method: "GET", path: "/feeds", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feed-status", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/sqs-queues", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
     ],
   },
 ];
@@ -151,7 +218,7 @@ describe("Delete sections keep references current (#1512)", () => {
 
       refs = "used";
       fireEvent.click(retry);
-      expect((await screen.findAllByText(c.user.name)).length).toBeGreaterThan(0);
+      if (c.listsUsers) expect((await screen.findAllByText(c.user.name)).length).toBeGreaterThan(0);
       await waitFor(() => {
         expect(within(deleteRow(c.noun)).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
       });
