@@ -5469,33 +5469,9 @@ fn set_helper_redirect(h: &crate::helperkit::Helper, iface: &str, port: u16) {
     );
 }
 
-/// The port is unbound during startup and restarts. Stay outside the ephemeral range so
-/// an outgoing socket cannot take it in the meantime. Vary the search across parallel tests.
 fn free_dualstack_port_excluding(exclude: &[u16]) -> u16 {
-    use rand::seq::SliceRandom;
-    use std::net::{Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
-
-    let ephemeral = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|range| {
-            let mut bounds = range.split_whitespace();
-            let low = bounds.next()?.parse::<u16>().ok()?;
-            let high = bounds.next()?.parse::<u16>().ok()?;
-            (low <= high).then_some(low..=high)
-        })
-        // Without procfs, avoid the usual Linux ephemeral range and all higher ports.
-        .unwrap_or(32768..=u16::MAX);
-    let mut ports: Vec<_> = (1024..=u16::MAX)
-        .filter(|p| !ephemeral.contains(p) && !exclude.contains(p))
-        .collect();
-    ports.shuffle(&mut rand::rng());
-    for port in ports {
-        let at = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-        if UdpSocket::bind(at).is_ok() && TcpListener::bind(at).is_ok() {
-            return port;
-        }
-    }
-    panic!("no free dual-stack DNS port outside the ephemeral range");
+    let (tcp, _udp) = reserve_dns_port(std::net::Ipv6Addr::UNSPECIFIED.into(), exclude);
+    tcp.local_addr().unwrap().port()
 }
 
 fn free_dualstack_port() -> u16 {

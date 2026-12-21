@@ -654,13 +654,9 @@ fn hold(bind: &str) -> Busy {
 
 /// A port of `ip` free in both protocols, held, and its `ip:port`.
 fn busy_port(ip: &str) -> (Busy, String) {
-    loop {
-        let tcp = std::net::TcpListener::bind((ip, 0)).unwrap();
-        let addr = tcp.local_addr().unwrap();
-        if let Ok(udp) = std::net::UdpSocket::bind(addr) {
-            return ((tcp, udp), addr.to_string());
-        }
-    }
+    let busy = crate::dnsh::reserve_dns_port(ip.parse().unwrap(), &[]);
+    let addr = busy.0.local_addr().unwrap();
+    (busy, addr.to_string())
 }
 
 /// Hands over to a trial with `listeners` configured, of which the ones at `binds` open.
