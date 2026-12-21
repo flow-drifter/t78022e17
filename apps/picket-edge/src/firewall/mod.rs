@@ -595,9 +595,10 @@ struct Flight {
     reserved: bool,
     generation: u64,
     /// A delete or another `ensure` for the key was queued behind this flight's `ensure` (a
-    /// revoke, a shortening, an undone grant, an IP allow's or a re-send's `ensure`): the kernel
-    /// ends with what the later op carried, so the ack is followed by a correction, and the
-    /// flight's waiters are settled by the correction's ack, as after a takeover.
+    /// revoke, a shortening, an undone grant, a reconcile's delete of a lapsed or moved entry, an
+    /// IP allow's or a re-send's `ensure`): the kernel ends with what the later op carried, so
+    /// the ack is followed by a correction, and the flight's waiters are settled by the
+    /// correction's ack, as after a takeover.
     undercut: bool,
 }
 
@@ -703,6 +704,14 @@ impl Flights {
 
     fn iter_mut(&mut self) -> impl Iterator<Item = (&FwKey, &mut Flight)> {
         self.map.iter_mut()
+    }
+
+    /// Marks the flight for `k`, if there is one, as undercut ([`FwClient::undercut`]).
+    fn undercut(&mut self, k: &FwKey) {
+        if let Some(f) = self.map.get_mut(k) {
+            f.correct = true;
+            f.undercut = true;
+        }
     }
 
     /// The latest linkless sighting of `src` its pending flights have.
@@ -2231,7 +2240,15 @@ impl FwClient {
                     // is only brought back to what the map holds, without this answer.
                     let disputed = current_mac.is_some_and(|m| is_disputed(&m));
                     if let Some(mac) = current_mac.filter(|m| !is_disputed(m)) {
-                        self.reconcile_key(&mut sh, &mut follow, op.key, mac, false, true);
+                        self.reconcile_key(
+                            &mut sh,
+                            &mut self.inflight(),
+                            &mut follow,
+                            op.key,
+                            mac,
+                            false,
+                            true,
+                        );
                     } else {
                         if !disputed
                             && let Some(e) = sh.get(&op.key).copied()
@@ -3792,7 +3809,7 @@ impl FwClient {
                     return None;
                 }
                 let adopt = self.can_adopt_unowned(sh, &k, src, link, per_link, current);
-                self.reconcile_key(sh, q, k, current, adopt, false);
+                self.reconcile_key(sh, inf, q, k, current, adopt, false);
                 Some((Some((current, at)), per_link))
             }
             LinkOwner::Absent => Some((None, false)),
@@ -4211,10 +4228,7 @@ impl FwClient {
     /// when that matches what it carried, and the answer waits for that one ([`Self::complete`]).
     /// Under the shadow lock, before `inflight`.
     fn undercut(&self, k: &FwKey) {
-        if let Some(f) = self.inflight().get_mut(k) {
-            f.correct = true;
-            f.undercut = true;
-        }
+        self.inflight().undercut(k);
     }
 
     /// Sets the allow expiry of `keys` (a revoke: `None`; a re-time: the new expiry in seconds
@@ -4475,11 +4489,19 @@ impl FwClient {
     // ------------------------------------------------------------------------------------------
     // Neighbour changes (edge-firewall.md §1)
 
-    /// Reconciles one pair key under the shadow guard. DNS authorization is kept
-    /// separately from share accounting and survives the bounded backfill table's caps.
+    /// Reconciles one pair key under the shadow guard and the inflight guard (`inf`). DNS
+    /// authorization is kept separately from share accounting and survives the bounded backfill
+    /// table's caps. A `delete` it queues marks the flight of an answer whose `ensure` for the key
+    /// awaits its ack as undercut ([`Self::undercut`]): removing the entry also clears the tag that
+    /// ack would find, and the kernel ends without the entry the ack records.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reconciles one key under the caller's held shadow and inflight locks"
+    )]
     fn reconcile_key(
         &self,
         sh: &mut Shadow,
+        inf: &mut Flights,
         out: &mut Outbox<'_>,
         k: FwKey,
         mac: Mac,
@@ -4489,6 +4511,7 @@ impl FwClient {
         let now = self.now_s();
         let Some(e) = sh.get(&k).copied() else {
             if force {
+                inf.undercut(&k);
                 out.delete(k);
             }
             return;
@@ -4505,12 +4528,14 @@ impl FwClient {
         };
         let exp = dns_exp.max(allow_exp);
         if exp <= now {
+            inf.undercut(&k);
             sh.remove(&k);
             out.delete(k);
         } else {
             // What stays serves only `owner` now (a move, an adoption), so that device pays for
             // it within its share, or loses it when it has no room left (edge-firewall.md §2).
             if e.owner != owner && !sh.transfer_owner(&k, owner) {
+                inf.undercut(&k);
                 sh.remove(&k);
                 out.delete(k);
                 return;
@@ -4619,7 +4644,9 @@ impl FwClient {
             for k in keys {
                 let force = inflight.get(&k).is_some_and(|f| f.revoked);
                 match key_mac(&k) {
-                    Some(on) => self.reconcile_key(&mut sh, &mut out, k, on, adopt && on == mac, force),
+                    Some(on) => {
+                        self.reconcile_key(&mut sh, &mut inflight, &mut out, k, on, adopt && on == mac, force)
+                    }
                     None if sh.remove(&k).is_some() || force => out.delete(k),
                     None => {}
                 }
@@ -6140,6 +6167,7 @@ mod tests {
     mod cleanup;
     mod confirm;
     mod ingress;
+    mod move_overlap;
 
     #[test]
     fn helper_conditions_name_each_family_and_network_without_coverage() {
