@@ -558,10 +558,7 @@ pub fn condition_alerts(state: &AppState, edge: &str, list: &[Condition]) -> Vec
 /// Whether `kind`'s delay counts from no earlier than [`start_allowance_end`]:
 /// `edge_unifi_controller` at its default delay. A delay set in `alerts.delays` counts from when
 /// the condition began.
-pub fn counts_after_start(
-    alerts: &crate::settings::AlertsSettings,
-    kind: crate::alerts::Delayed,
-) -> bool {
+pub fn counts_after_start(alerts: &crate::settings::AlertsSettings, kind: crate::alerts::Delayed) -> bool {
     kind == crate::alerts::delayed::EDGE_UNIFI_CONTROLLER && !alerts.overridden(kind.kind())
 }
 
