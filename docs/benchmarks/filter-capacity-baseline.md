@@ -83,7 +83,8 @@ Admission cost decides which patterns fit. It is not the memory the loaded patte
 | 224 MiB | 168 MiB | 64.4 MiB | 5,104 | 0 | 28.4 MiB |
 
 Core counts 5,106 patterns, two more than the edge can load. Two regexes repeat up to 1,200 times, over
-the limit of 1,000, so neither budget admits them.
+the limit of 1,000, so neither budget admits them. At 32 MiB they come after the budget ran out and are
+among the 3,203. At 224 MiB they are the difference between 5,106 and 5,104.
 
 ## Edge memory
 
@@ -157,7 +158,7 @@ edge kept answering from its working policy in every case and never moved lookup
   because the change would peak at 36 MiB. The second
   generated bundle was refused at 512 MiB because loading it would peak at 574 MiB.
 - **A later update does not fit.** The edge keeps the previous version. Old blocks still applied and
-  the refused names still passed. A pattern replacement in the 10.5 MiB bundle was refused at 28 MiB
+  the refused names still passed. A pattern replacement in the first small bundle (10.5 MiB) was refused at 28 MiB
   because it would peak at 33 MiB.
 
 ## Core
