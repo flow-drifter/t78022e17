@@ -141,14 +141,14 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       id: "gh", name: "GitHub Lists", module: "github", enabled: true,
       config: { owner: "o", repo: "r" }, files: [], exclude: [],
     };
-    const preview = (format: "plain" | "adblock", domains_as: "exact" | "subdomains", bare_ips: number) => ({
+    const preview = (format: "plain" | "adblock", domains_as: "exact" | "subdomains", bare_ips: number, sample = "gihub.com") => ({
       format,
       format_options: { domains_as, bare_ips: "ignore" as const },
       parse: {
         rule_lines: 12,
         errors: 0,
         bare_ips,
-        bare_names: { names: 9, suffixes: 1, samples: ["gihub.com"], suffix_samples: ["github.io"] },
+        bare_names: { names: 9, suffixes: 1, samples: [sample], suffix_samples: ["github.io"] },
       },
     });
     const files = [
@@ -158,7 +158,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         detect_outcome: "detected",
         detected_format: "plain",
         detect_candidates: ["plain", "adblock"],
-        previews: [preview("plain", "subdomains", 0), preview("adblock", "exact", 0)],
+        previews: [preview("plain", "subdomains", 0, "*.exaapi.com"), preview("adblock", "exact", 0, "*.exaapi.com")],
       }),
       makeFile({ file: "ids.rules", detect_outcome: "detected", detected_format: "suricata" }),
     ];
@@ -188,13 +188,13 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(mixed).toHaveTextContent("gihub.com matches, www.gihub.com does not");
     expect(mixed).toHaveTextContent("2 ignored");
     expect(mixed).toHaveTextContent("1 single labels or public suffixes, always matched exactly (github.io…)");
-    expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("gihub.com and www.gihub.com match");
+    expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("exaapi.com and www.exaapi.com match");
     expect(screen.queryByRole("region", { name: "Preview of ids.rules" })).toBeNull();
 
     // A list several formats read can be added as another than the detected one.
     expect(screen.queryByRole("combobox", { name: "Format for mixed.txt" })).toBeNull();
     await choose("Format for names.txt", "Adblock");
-    expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("gihub.com matches, www.gihub.com does not");
+    expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("www.exaapi.com matches, exaapi.com does not");
 
     await choose("Domain matching for new feeds", "The name and its subdomains");
     expect(mixed).toHaveTextContent("gihub.com and www.gihub.com match");
