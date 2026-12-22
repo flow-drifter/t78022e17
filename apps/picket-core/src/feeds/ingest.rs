@@ -858,6 +858,51 @@ struct Run {
     entries_version: Option<Option<i64>>,
 }
 
+/// What a run reads of the feed's history before it starts.
+#[derive(Default)]
+struct Inputs {
+    newest: Option<RunRow>,
+    held_since: Option<Timestamp>,
+    first_run: bool,
+    ratio_base: TypeCounts,
+    /// The accepted file a re-ingest or a replay reads.
+    blob_again: Option<String>,
+    due: Option<Due>,
+}
+
+impl Inputs {
+    /// `reingest`, `replay`: the settings of such a run.
+    fn read(
+        c: &rusqlite::Connection,
+        feed: &str,
+        reingest: Option<&IngestParams>,
+        replay: Option<&IngestParams>,
+    ) -> Result<Self> {
+        let totals = store::open_totals(c, feed)?;
+        let mut out = Self {
+            newest: store::newest_download(c, feed)?,
+            held_since: store::load_state(c, feed)?.held_since,
+            first_run: !store::has_applied(c, feed)?,
+            ratio_base: store::latest_provider_source(c, feed)?.map_or(totals, |r| r.total),
+            ..Self::default()
+        };
+        if let Some(want) = reingest {
+            out.blob_again = store::blob_to_reingest(c, feed, want)?;
+        }
+        if let Some(want) = replay {
+            out.due = replay::due(c, feed, want)?;
+            out.blob_again = out
+                .due
+                .as_ref()
+                .and_then(|d| d.source.as_ref())
+                .and_then(|r| r.blob.clone());
+            // A replay replaces what is open now, imports among it.
+            out.ratio_base = totals;
+        }
+        Ok(out)
+    }
+}
+
 /// A parser replay as its run was set up.
 struct ReplayRun {
     due: Due,
@@ -1013,37 +1058,25 @@ impl IngestJob {
             import_blob = Some(row.blob);
             import_id = Some((id, row.source_gen));
         }
-        // What the run reads.
-        let (newest, held_since, first_run, ratio_base, reingest_blob, due) = if import_id.is_some() {
+        let Inputs {
+            newest,
+            held_since,
+            first_run,
+            ratio_base,
+            blob_again,
+            due,
+        } = match &self.work {
             // Imports add entries; they never evaluate the source download's change or drop gates.
-            (None, None, false, TypeCounts::default(), None, None)
-        } else {
-            let feed = feed.clone();
-            let reingest = matches!(self.work, Work::Reingest).then(|| params.clone());
-            let replay = matches!(self.work, Work::Replay).then(|| params.clone());
-            self.state
-                .db
-                .read(move |c| {
-                    let st = store::load_state(c, &feed)?;
-                    let newest = store::newest_download(c, &feed)?;
-                    let applied = store::has_applied(c, &feed)?;
-                    let totals = store::open_totals(c, &feed)?;
-                    let blob = match reingest {
-                        Some(want) => store::blob_to_reingest(c, &feed, &want)?,
-                        None => None,
-                    };
-                    let due = match replay {
-                        Some(want) => replay::due(c, &feed, &want)?,
-                        None => None,
-                    };
-                    let base = match &due {
-                        // A replay replaces what is open now, imports among it.
-                        Some(_) => totals,
-                        None => store::latest_provider_source(c, &feed)?.map_or(totals, |r| r.total),
-                    };
-                    Ok::<_, anyhow::Error>((newest, st.held_since, !applied, base, blob, due))
-                })
-                .await?
+            Work::Import { .. } => Inputs::default(),
+            work => {
+                let feed = feed.clone();
+                let reingest = matches!(work, Work::Reingest).then(|| params.clone());
+                let replay = matches!(work, Work::Replay).then(|| params.clone());
+                self.state
+                    .db
+                    .read(move |c| Inputs::read(c, &feed, reingest.as_ref(), replay.as_ref()))
+                    .await?
+            }
         };
         let held = newest
             .as_ref()
@@ -1052,11 +1085,7 @@ impl IngestJob {
         let (blob, existing, held) = match &self.work {
             Work::Download(d) => (Some(d.blob.clone()), None, held),
             Work::Import { .. } => (import_blob, None, held),
-            Work::Reingest => (reingest_blob, None, None),
-            Work::Replay => {
-                let source = due.as_ref().and_then(|d| d.source.as_ref());
-                (source.and_then(|r| r.blob.clone()), None, None)
-            }
+            Work::Reingest | Work::Replay => (blob_again, None, None),
             Work::Confirm { run_id, .. } | Work::Regate { run_id } | Work::Accept { run_id, .. } => {
                 let existing = newest.filter(|r| r.id == *run_id);
                 (existing.as_ref().and_then(|r| r.blob.clone()), existing, None)
