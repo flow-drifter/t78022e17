@@ -3693,7 +3693,7 @@ test("provider Files keeps selections across pages and tabs after a failed save"
   const files = Array.from({ length: 251 }, (_, i) => ({
     file: "region/eu/list-" + String(i).padStart(3, "0") + ".txt",
     selected: false, excluded: false, excluded_by: [], feed: null, no_feed: null,
-    detected_format: "hosts", detect_outcome: "detected", detect_candidates: [], confirmed_format: null,
+    detected_format: "hosts", detect_outcome: "detected", detect_candidates: [], confirmed_format: null, previews: [],
   }));
   await page.route("**/feed-providers/gh-lists/listing*", (route) => {
     const params = new URL(route.request().url()).searchParams;
@@ -4068,6 +4068,7 @@ async function installRecordTableFixtures(page) {
       detected_format: "hosts",
       detect_outcome: "detected",
       detect_candidates: [],
+      previews: [],
       confirmed_format: null,
     }));
     return route.fulfill({ json: { items, prefixes: [], next_cursor: null, listing: { files: items.length, whole: true } } });
