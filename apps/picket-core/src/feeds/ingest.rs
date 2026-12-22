@@ -896,6 +896,8 @@ struct Run {
     latest_change: Option<i64>,
     /// What the feed's rules could let through when the run was reviewed.
     scope: Option<Scope>,
+    /// Some of the feed's entries were read with other settings than the run's.
+    other_settings: bool,
     /// The gate a held run waits at.
     gate: &'static str,
     /// The parser version of the feed's entries before the run (`None` for a feed without any).
@@ -1354,6 +1356,7 @@ impl IngestJob {
             unreprocessed: TypeCounts::default(),
             latest_change,
             scope: None,
+            other_settings: false,
             gate: "change_ratio",
             entries_version: None,
         });
@@ -1789,7 +1792,7 @@ impl IngestJob {
     async fn after_gates(&mut self, run: &mut Run) -> Result<Phase> {
         let reads_again = matches!(self.work, Work::Replay { .. })
             || (!matches!(self.work, Work::Import { .. } | Work::Expire)
-                && (run.outdated() || run.other_settings())
+                && (run.outdated() || run.other_settings)
                 && run.outcome == Some(Outcome::Applied));
         if reads_again
             && run.scope.is_none()
@@ -1833,6 +1836,15 @@ impl IngestJob {
             }),
             _ => false,
         };
+        if changes.widened > 0 && matches!(self.work, Work::Reingest) {
+            // A bundle that needs approval took the feed since the run was queued: a replay, which
+            // can wait for it, does this instead.
+            self.state.feeds.recheck_when_free(&self.feed);
+            run.outcome = Some(Outcome::Nothing);
+            run.joined = None;
+            self.run = Some(run);
+            return Ok(Phase::Finalize);
+        }
         if changes.widened > 0 && !approved && run.outcome == Some(Outcome::Applied) {
             run.gate = PARSER_SCOPE;
             if let Some(joined) = &run.joined {
@@ -1935,14 +1947,19 @@ impl IngestJob {
     /// Only a full listing can replace the old set. An import keeps the parse settings of the
     /// surviving entries alongside its own, including across later imports and restarts.
     async fn listing(&mut self, run: &mut Run, live_open: u64) -> Result<Listing> {
-        let feed = self.feed.clone();
-        let (latest, unreprocessed) = self
+        let (feed, params) = (self.feed.clone(), run.params.clone());
+        let (latest, unreprocessed, other_settings) = self
             .state
             .db
             .read(move |c| {
-                Ok::<_, anyhow::Error>((store::applied_listing(c, &feed)?, store::unreprocessed(c, &feed)?))
+                Ok::<_, anyhow::Error>((
+                    store::applied_listing(c, &feed)?,
+                    store::unreprocessed(c, &feed)?,
+                    replay::settings_differ(c, &feed, &params)?,
+                ))
             })
             .await?;
+        run.other_settings = other_settings;
         run.unreprocessed = unreprocessed;
         run.live_open_before = live_open;
         run.prev_params = latest.as_ref().and_then(|r| r.params.clone());
@@ -2558,8 +2575,8 @@ impl IngestJob {
                     super::suricata_sigs::active_count(tx, &feed)?
                 };
                 let (applied_inc, held_inc, rejected_inc) = match status {
-                    // The daily counts are the provider's updates.
-                    _ if replayed.is_some() => (0, 0, 0),
+                    // The daily counts are the provider's updates, and edits that are applied.
+                    _ if replayed.as_ref().is_some_and(|r| r.due.parser || !applied) => (0, 0, 0),
                     RunStatus::Accepted | RunStatus::EntriesExpired => (1, 0, 0),
                     RunStatus::Held => (0, 1, 0),
                     RunStatus::Rejected => (0, 0, 1),
@@ -2643,8 +2660,8 @@ impl IngestJob {
                         match super::pending::read(tx, &feed, &update_gates, is_download_feed) {
                             Ok(pending) => details["pending_update"] = json!(pending),
                             // A damaged download cannot undo an unrelated import's terminal rejection.
-                            Err(e) if work_is_import && gate == Some("import_stale") && unreadable_value(&e) => {}
-                            Err(e) => return Err(e.into()),
+                            Err(e) if work_is_import && gate == Some("import_stale") && e.downcast_ref().is_some_and(unreadable_value) => {}
+                            Err(e) => return Err(e),
                         }
                         let spec = RaiseSpec::new(
                             "feed_held",
@@ -2723,7 +2740,16 @@ impl IngestJob {
         self.guard.finished();
         // A replay checks what a listing leaves, and one that waits for approval is judged again
         // for the entries as they are now.
-        if applied && !replaying && (mixed || (outdated && !source_run)) {
+        let mut again = mixed || (outdated && !source_run);
+        if applied && !source_run && !again {
+            let f = self.feed.clone();
+            let newest = state
+                .db
+                .read(move |c| Ok::<_, anyhow::Error>(store::newest_replay(c, &f)?))
+                .await?;
+            again = newest.is_some_and(|r| r.status == Some(RunStatus::Held));
+        }
+        if applied && !replaying && again {
             state.feeds.recheck_when_free(&self.feed);
         }
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {
@@ -2929,12 +2955,6 @@ impl Run {
     /// True when another parser version read the feed's entries, or some of them.
     fn outdated(&self) -> bool {
         self.entries_version.is_some_and(|v| v != Some(PARSER_VERSION))
-    }
-
-    /// True when the feed's entries were read with other settings than the run's.
-    fn other_settings(&self) -> bool {
-        let before = self.prev_params.as_ref();
-        before.is_some_and(|p| p.reads_differently(&self.params))
     }
 
     /// True when every entry `listing` finds was read with the run's format settings.

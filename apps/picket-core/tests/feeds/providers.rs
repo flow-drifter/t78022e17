@@ -4309,11 +4309,44 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
         "{v}"
     );
 
+    // The option goes with the others a save takes.
+    let mut bundle = json!({"id": "more", "name": "More", "purpose": "allow", "feeds": []});
+    let (st, v) = post(&c, "/bundles?accept_subdomains=false", bundle.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    bundle["feeds"] = json!([{"feed": "wide"}]);
+    let revision = get_json(&c, "/bundles/more").await["revision"].clone();
+    let path = format!(
+        "/bundles/more?base_revision={}&review_broad=true",
+        revision.as_str().unwrap()
+    );
+    let (st, v) = put(&c, &path, bundle.clone()).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("subdomains_review")),
+        "{v}"
+    );
+    let (st, v) = put(&c, &format!("{path}&accept_subdomains=true"), bundle).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
     let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
         "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
         "scope": {"include_bundles": [], "exclude_bundles": ["block-common"]}});
-    let (st, v) = post(&c, "/lookup-providers", lookup).await;
+    let (st, v) = post(&c, "/lookup-providers", lookup.clone()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
+    let mut both = lookup;
+    both["scope"]["exclude_bundles"] = json!(["block-common", "more-blocks"]);
+    let blocks = json!({"id": "more-blocks", "name": "b", "purpose": "block", "feeds": [{"feed": "wide"}]});
+    let (st, v) = post(&c, "/bundles", blocks).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let path = "/lookup-providers/lp?clear_cached_verdicts=true";
+    let (st, v) = put(&c, path, both.clone()).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("subdomains_review")),
+        "{v}"
+    );
+    let (st, v) = put(&c, &format!("{path}&accept_subdomains=true"), both).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
     let (st, v) = post(&c, "/feed-presets/alphamountain-threat-1000", json!({})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["pending"]["state"], "refused", "{v}");

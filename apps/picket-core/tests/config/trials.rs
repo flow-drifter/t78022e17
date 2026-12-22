@@ -1139,3 +1139,30 @@ async fn profile_delete_and_direct_edit_clean_up_generated_trial_bundles() {
     assert!(bundle(&c, &reused_bid).await.is_null());
     assert_eq!(feeds(&bundle(&c, &temp_shared).await), ["ads", "malware"]);
 }
+
+/// A promotion puts the trial's feed in another bundle: one that covers subdomains asks first where
+/// a lookup provider leaves that bundle out, and nothing of the trial ends until it is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn promoting_a_feed_that_covers_subdomains_asks_where_lookups_are_skipped() {
+    let c = setup().await;
+    let wide = json!({"format": "plain", "format_options": {"domains_as": "subdomains"}});
+    manual_feed(&c, "wide", wide).await;
+    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
+        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        "scope": {"include_bundles": [], "exclude_bundles": ["base"]}});
+    put_entity(&c, "lookup-providers", "lp", lookup).await;
+    let trial = start(&c, "wide").await["bundle"].as_str().unwrap().to_owned();
+    let promote = format!("/profiles/kids/trials/{trial}/promote");
+    let into = || Some(json!({"into": "base"}));
+    let (st, v) = send(&c, Method::POST, &promote, into()).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("subdomains_review")),
+        "{v}"
+    );
+    assert_eq!(lists(&c, "kids").await.1, json!([trial]));
+    let accepted = format!("{promote}?accept_subdomains=true");
+    let (st, v) = send(&c, Method::POST, &accepted, into()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(feeds(&bundle(&c, "base").await).contains(&"wide"));
+}

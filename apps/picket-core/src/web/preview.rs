@@ -595,7 +595,12 @@ pub async fn preview(
             .proposed_change
             .clone()
             .ok_or_else(|| ApiError::bad_request("proposed_change is required for proposed policy"))?;
-        Some(s.config.preview(change.proposed()?, Default::default()).await?)
+        // It shows what the change would do and saves nothing.
+        let opts = crate::config::SaveOpts {
+            accept_subdomains: true,
+            ..Default::default()
+        };
+        Some(s.config.preview(change.proposed()?, opts).await?)
     } else {
         None
     };

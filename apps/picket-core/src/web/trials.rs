@@ -34,7 +34,7 @@ use crate::config::store::{self, Actor, Committed, Effects, Op, SaveOpts};
 use crate::config::{layers, profile_live};
 use crate::error::CoreError;
 use crate::state::SharedState;
-use crate::web::api::{IntentSaveQuery, actor, parse_revision};
+use crate::web::api::{AcceptQuery, IntentSaveQuery, actor, parse_revision};
 use crate::web::error::{ApiJson, ApiPath, ApiQuery, ApiResult};
 use crate::web::openapi::{Op as Route, Routes};
 use crate::web::protect::PeerAddr;
@@ -51,6 +51,8 @@ pub struct TrialBundleQuery {
     /// trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
     /// bundle check is unconditional.
     pub bundle_revision: Option<String>,
+    #[serde(flatten)]
+    pub accept: AcceptQuery,
 }
 
 impl TrialBundleQuery {
@@ -60,6 +62,7 @@ impl TrialBundleQuery {
         Ok((
             SaveOpts {
                 base_revision,
+                accept_subdomains: self.accept.accept_subdomains,
                 ..SaveOpts::default()
             },
             bundle_revision,
@@ -258,7 +261,10 @@ async fn run(
                         apply(
                             EntityKind::Bundle,
                             Op::Update(into.clone(), body),
-                            SaveOpts::default(),
+                            SaveOpts {
+                                accept_subdomains: opts.accept_subdomains,
+                                ..SaveOpts::default()
+                            },
                         )?;
                     }
                     Some(into.clone())

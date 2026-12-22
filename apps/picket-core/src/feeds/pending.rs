@@ -224,7 +224,7 @@ pub fn read(
     feed: &str,
     update_gates: &UpdateGates,
     provider_feed: bool,
-) -> rusqlite::Result<Option<PendingUpdate>> {
+) -> anyhow::Result<Option<PendingUpdate>> {
     let Some(run) = waiting_download(c, feed)? else {
         return Ok(None);
     };
@@ -258,17 +258,14 @@ pub fn read(
             jiff::SignedDuration::from_secs(crate::util::sat_i64(update_gates.confirm_after.as_secs())),
         )
     });
-    let parser_held = held
-        && run.gate.as_deref() == Some(super::ingest::PARSER_SCOPE)
-        && store::latest_applied(c, feed)?.is_some_and(|head| {
-            let settings = store::run_by_id(c, run.id).ok().flatten().and_then(|r| r.params);
-            let edited = head
-                .params
-                .as_ref()
-                .zip(settings)
-                .is_some_and(|(p, s)| p.reads_differently(&s));
-            edited || super::replay::outdated(&head)
-        });
+    let parser_held = held && run.gate.as_deref() == Some(super::ingest::PARSER_SCOPE) && {
+        let settings = store::run_by_id(c, run.id)?.and_then(|r| r.params);
+        let edited = settings
+            .map(|p| super::replay::settings_differ(c, feed, &p))
+            .transpose()?;
+        edited == Some(true)
+            || store::latest_applied(c, feed)?.is_some_and(|head| super::replay::outdated(&head))
+    };
     let next = if parser_held {
         Next {
             kind: "none".into(),
@@ -334,9 +331,7 @@ pub async fn current(s: &SharedState, feed: &str) -> ApiResult<Option<PendingUpd
     let f = feed.to_string();
     let provider = def.provider.is_some();
     let update_gates = def.update_gates.clone();
-    let p =
-        s.db.read(move |c| Ok::<_, anyhow::Error>(read(c, &f, &update_gates, provider)?))
-            .await?;
+    let p = s.db.read(move |c| read(c, &f, &update_gates, provider)).await?;
     Ok(p.map(|mut p| {
         p.accept = s
             .feeds

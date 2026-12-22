@@ -37769,6 +37769,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action\nwas decided from. Refused with `409 intent_changed` unless the profile still has it. Left\nout, the profile check is unconditional.",
             "in": "query",
             "name": "base_revision",
@@ -37888,6 +37897,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action\nwas decided from. Refused with `409 intent_changed` unless the profile still has it. Left\nout, the profile check is unconditional.",
             "in": "query",
             "name": "base_revision",
@@ -38004,6 +38022,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

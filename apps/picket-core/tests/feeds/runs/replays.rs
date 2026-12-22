@@ -1193,6 +1193,102 @@ async fn a_settings_edit_that_allows_more_waits_for_approval() {
     .await;
 }
 
+/// An import or the expiry sweep changes what an edit was reviewed against, so it is judged again
+/// and can be approved as it is now. The import, read with the new settings, does not make a later
+/// download pass for one the feed already reads so. The hold is the same in a lookup exclusion.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_renews_a_held_settings_edit() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let def = |domains_as: &str| {
+        let mut f = aggregate("f");
+        f["format_options"] = json!({"domains_as": domains_as, "bare_ips": "keep"});
+        f
+    };
+    *body.lock().unwrap() = "one.example.com\ntwo.example.com\n".into();
+    create_feed(&c, def("exact")).await;
+    first_run(&c, "f").await;
+    put_bundle(&c, "unasked", "lookup_scope", &["f"]).await;
+    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
+        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        "scope": {"include_bundles": [], "exclude_bundles": ["unasked"]}});
+    common::bundles::put_entity(&c, "lookup-providers", "lp", lookup).await;
+    common::settled(&c).await;
+    update_feed(&c, "f", def("subdomains")).await;
+    let first = replayed(&c, "f").await;
+    assert_eq!(first["status"], "held", "{first}");
+    let scope = &first["parse"]["replay"]["scope"];
+    assert_eq!(
+        (&scope["excludes"], &scope["bundles"]),
+        (&json!(true), &json!(["unasked"]))
+    );
+
+    merge(&c, "f", "imported.example.com\n").await;
+    let waits = |old: Value| {
+        let c = &c;
+        async move {
+            wait_until("the edit judged again", || async {
+                let status = parser_status(c, "f").await;
+                status["state"] == "held" && status["replay"]["id"] != old
+            })
+            .await;
+            parser_status(c, "f").await["replay"]["id"].clone()
+        }
+    };
+    let second = waits(first["id"].clone()).await;
+    *body.lock().unwrap() = "one.example.com\ntwo.example.com\nthree.example.com\n".into();
+    check_now(&c, "f").await;
+    let download = newest_run(&c, "f").await;
+    assert_eq!(
+        (&download["kind"], &download["status"], &download["gate"]),
+        (&json!("download"), &json!("held"), &json!("parser_scope")),
+        "{download}"
+    );
+    age_hold(&c, "f").await;
+    check_now(&c, "f").await;
+    assert_eq!(
+        newest_run(&c, "f").await["id"],
+        download["id"],
+        "no wait confirms it"
+    );
+    assert_eq!(open(&c, "f")["name:com.example.one"].flags, 1);
+
+    let (code, _) = parser_replay(&c, "f", json!({"approve": first["id"]})).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, answer) = parser_replay(&c, "f", json!({"approve": second})).await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    wait_until("the approved edit", || async {
+        open(&c, "f")["name:com.example.one"].flags == 3 && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    assert_eq!(parser_status(&c, "f").await, Value::Null);
+}
+
+/// A feed of imports alone keeps them as they were read, whatever its settings say since: what
+/// they cover is what an allow bundle would get.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_is_asked_about_as_its_entries_were_read() {
+    let c = core_with(None, None).await;
+    let def = |domains_as: &str| {
+        let mut f = aggregate("seeded");
+        f["format_options"] = json!({"domains_as": domains_as, "bare_ips": "keep"});
+        f
+    };
+    create_feed(&c, def("subdomains")).await;
+    merge(&c, "seeded", "one.example.com\n").await;
+    update_feed(&c, "seeded", def("exact")).await;
+    assert_eq!(open(&c, "seeded")["name:com.example.one"].flags, 3);
+    let body = json!({"id": "passes", "name": "passes", "purpose": "allow", "feeds": [{"feed": "seeded"}]});
+    let r = ui(&c, Method::POST, "/bundles").json(&body).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "subdomains_review", "{v}");
+    assert_eq!(
+        v["error"]["details"]["feeds"][0]["names"]["samples"],
+        json!(["one.example.com"])
+    );
+}
+
 /// What an edit waits for ends with the bundle that needed it, and with the edit taken back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_held_settings_edit_ends_with_its_reason() {

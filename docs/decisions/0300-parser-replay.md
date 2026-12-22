@@ -125,7 +125,8 @@ made meanwhile is held too, and `POST /feeds/{id}/parser-replay` approves it.
 - Once applied it is a run of kind `reingest`, so retro-match and activity count it as before.
 
 The hold ends when the edit is taken back, or when no such bundle holds the feed any more; then the
-settings apply.
+settings apply. An import is read with the new settings, since an admin adds its lines. It ends no
+hold: the feed counts as read with them only once its file is.
 
 **An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`)
 covers names its list never gave. A save that puts one with DNS rules in an allow bundle, or in a
@@ -137,6 +138,8 @@ The same save with `accept_subdomains=true` goes through, or the feed can read i
 - The check compares every feed's places before and after the change, in the transaction that saves
   it. So it does not matter whether the feed, the bundle, the provider or the profile is edited last,
   and a place accepted before is not asked for again.
+- A feed counts by its settings and by those its entries were read with, so one that was just set to
+  exact names is asked about until its file has been read again.
 - An edit of the feed itself is held instead, since its run can show the changes. Only a feed that
   has accepted no file yet is refused at the save.
 - What nobody is there to accept is refused: a preset install that waits for its provider's listing

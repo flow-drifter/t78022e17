@@ -718,14 +718,16 @@ export function usePromoteProfileTrial() {
       bundleRevision?: string;
     }): Promise<TrialOutcome> =>
       entityWrite("profiles", profileId, () =>
-        unwrap(
-          client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/promote", {
-            params: {
-              path: { id: profileId, bundle: bundleId },
-              query: trialRevisionQuery(baseRevision, bundleRevision),
-            },
-            body: { into },
-          }),
+        withSubdomainsReview((accepted) =>
+          unwrap(
+            client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/promote", {
+              params: {
+                path: { id: profileId, bundle: bundleId },
+                query: { ...trialRevisionQuery(baseRevision, bundleRevision), ...(accepted ? { accept_subdomains: true } : {}) },
+              },
+              body: { into },
+            }),
+          ),
         ),
       ),
     onSettled: () => settleTrialMutation(qc),

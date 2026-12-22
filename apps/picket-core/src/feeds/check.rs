@@ -203,8 +203,6 @@ pub(crate) struct FeedBefore {
     pub source: Option<store::StoredSource>,
     /// Another parser version read the feed's entries ([`super::replay`]).
     pub outdated: bool,
-    /// The settings they were read with.
-    pub params: Option<IngestParams>,
 }
 
 pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
@@ -218,8 +216,7 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp
         |r| r.get(0),
     )?;
     let source = store::stored_source(c, f)?;
-    let head = store::latest_applied(c, f)?;
-    let outdated = head.as_ref().is_some_and(super::replay::outdated);
+    let outdated = store::latest_applied(c, f)?.is_some_and(|r| super::replay::outdated(&r));
     Ok(FeedBefore {
         st,
         newest_download,
@@ -227,7 +224,6 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp
         mean_unchanged_bytes,
         source,
         outdated,
-        params: head.and_then(|r| r.params),
     })
 }
 
@@ -2356,18 +2352,17 @@ async fn on_unchanged(
         .as_ref()
         .filter(|m| m.gate.as_deref() == Some(super::ingest::PARSER_SCOPE))
     {
-        Some(m)
-            if before.outdated
-                || before
-                    .params
-                    .as_ref()
-                    .is_some_and(|p| p.reads_differently(&IngestParams::of(fc.def))) =>
-        {
+        Some(m) => {
+            let (f, want) = (feed.clone(), IngestParams::of(fc.def));
+            let edited = state
+                .db
+                .read(move |c| super::replay::settings_differ(c, &f, &want))
+                .await?;
             let model = state.config.model().await?;
             let scope = super::types::ReplayScope::of(&model, &feed, before.outdated);
-            m.judged_scope() == Some(&scope)
+            (before.outdated || edited) && m.judged_scope() == Some(&scope)
         }
-        _ => false,
+        None => false,
     };
     let confirm = matched
         .as_ref()

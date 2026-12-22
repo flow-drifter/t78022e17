@@ -191,6 +191,14 @@ pub(super) fn outstanding(
     }))
 }
 
+/// True when some of the feed's entries were read with other settings than `want`. An import made
+/// after an edit was read with the new ones, whatever its file still says.
+pub(super) fn settings_differ(c: &Connection, feed: &str, want: &IngestParams) -> Result<bool> {
+    let head = store::latest_applied(c, feed)?.and_then(|r| r.params);
+    let edited = head.is_some_and(|p| p.reads_differently(want));
+    Ok(edited || store::blob_to_reingest(c, feed, want)?.is_some())
+}
+
 /// True when another parser version read the entries accepted run `head` left.
 pub(super) fn outdated(head: &RunRow) -> bool {
     head.parser_version != Some(PARSER_VERSION)
