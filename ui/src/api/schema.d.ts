@@ -19054,6 +19054,12 @@ export type StopProfileTrialData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
          * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
          * out, the profile check is unconditional.
@@ -19123,6 +19129,12 @@ export type KeepProfileTrialData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
          * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
          * out, the profile check is unconditional.
@@ -19191,6 +19203,12 @@ export type PromoteProfileTrialData = {
         bundle: string;
     };
     query?: {
+        /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
         /**
          * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
          * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left

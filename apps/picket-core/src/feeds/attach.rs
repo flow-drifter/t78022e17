@@ -108,8 +108,9 @@ fn wide(f: &FeedDef) -> bool {
     f.format_options.effective(f.format).domains_as == Some(DomainsAs::Subdomains)
 }
 
-/// The feeds that read bare names with their subdomains and that `after` has in a place `before`
-/// doesn't, or whose edit makes them such feeds before they have any entries.
+/// The feeds that read bare names with their subdomains, by their settings or by those their
+/// entries still have, and that `after` has in a place `before` doesn't; or whose edit makes them
+/// such feeds before they have any entries.
 pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<Option<SubdomainsReview>> {
     if before.feeds == after.feeds
         && before.bundles == after.bundles
@@ -124,13 +125,18 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
         feeds: Vec::new(),
     };
     for (id, now) in places(after) {
-        if !after.feeds.get(id).is_some_and(wide) {
-            continue;
-        }
+        let is_wide = after.feeds.get(id).is_some_and(wide);
         let same = BTreeSet::new();
         let old = had.get(id).unwrap_or(&same);
+        if now.is_subset(old) && (!is_wide || before.feeds.get(id).is_some_and(wide)) {
+            continue;
+        }
         let run = store::latest_applied(c, id)?;
-        let edited = run.is_none() && !before.feeds.get(id).is_some_and(wide);
+        let read = run.as_ref().and_then(|r| r.params.as_ref());
+        if !is_wide && read.is_none_or(|p| p.format_options.domains_as != Some(DomainsAs::Subdomains)) {
+            continue;
+        }
+        let edited = is_wide && run.is_none() && !before.feeds.get(id).is_some_and(wide);
         let new: Vec<Place> = now.into_iter().filter(|p| edited || !old.contains(p)).collect();
         if new.is_empty() {
             continue;
