@@ -6,7 +6,9 @@ Measured on GitHub Actions with `main` at `3a38404d` and the fix on top of it.
 **Conclusion.** Every changed key was looked up in the temporary files already written. Once their
 Bloom filters together passed the 4 MiB budget, each lookup evicted one filter to load another. Now
 keys are not looked up when they are added, and no filter is evicted for another. The budget stays
-at 4 MiB per stage, and there is no size at which builds suddenly slow down.
+at 4 MiB per stage. Collecting takes 1.6, 2.1 and 3.6 µs an entry at 1.8, 7.7 and 19.8 million
+entries: more as the merges grow, but without a jump where the filters pass the budget. Larger
+builds were not measured.
 
 ## Results
 
@@ -42,7 +44,7 @@ process, with what the build added in brackets.
 - **Workload:** feeds of `||name^` lines drawn at random from one set of names, so each feed spans
   the whole key range and overlaps the others. 16 feeds of 500,000 lines from 6 million names, 40 of
   500,000 from 24 million, and 8 of 250,000 from 1.5 million. For the large incremental build, 6
-  feeds of 50,000 lines each became 1.2 million lines from 6 million names.
+  feeds went from 50,000 lines each to 1.2 million lines each, from 6 million names.
 - **Build:** release profile without LTO, 16 codegen units. One process runs core and steps the build
   itself, with nothing else on the heavy lane. The fix was measured together with that of #1730,
   which does nothing here: no reference or allow bundle concerned the bundle.
@@ -53,5 +55,6 @@ process, with what the build added in brackets.
 
 - The reference mix of 114 lists was not run. Its 28.6 million entries are 1.4 times the largest
   workload here.
+- The fix was measured at the 4 MiB budget only.
 - Two large builds at once, and core under its packaged 1 GiB limit, were not measured.
 - The memory figures vary by tens of MiB between equal runs and include the harness.
