@@ -236,9 +236,11 @@ async fn entries_outside_the_file_are_checked_by_their_lines() {
     misread(&c, "seeded").await;
     outdate(&c, "seeded", 0).await;
     merge(&c, "seeded", "last.example\n").await;
+    let uncertified =
+        "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND kind = 'import' AND parser_version IS NULL";
     assert_eq!(
-        newest_run(&c, "seeded").await["parser_version"],
-        Value::Null,
+        q_i64(&c, uncertified, "seeded").await,
+        1,
         "an import does not certify what was there before it, for either version"
     );
 
