@@ -42,6 +42,7 @@ pub static ALL: &[Queue] = &[
     heavy("retention", "Retention"),
     heavy("feed_ingest", "Feed ingest"),
     heavy("feed_reingest", "Feed re-ingest"),
+    heavy("feed_replay", "Feed parser replays"),
     heavy("feed_confirm", "Feed confirmations"),
     heavy("feed_regate", "Feed gate checks"),
     heavy("feed_accept", "Accepted feed runs"),

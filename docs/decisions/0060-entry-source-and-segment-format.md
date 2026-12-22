@@ -213,7 +213,8 @@ Decision: a rebuild keeps everything it can still read, then replays what downlo
      when its blob is still retained (`Listing::Full`, as a re-ingest reads it: for a `replace`
      type it decides what is open, as 0003 says). If the newest source run's blob is missing,
      older retained source blobs replay only as `Listing::Recover` so salvaged state stays
-     authoritative.
+     authoritative. So does every retained blob while another parser version read the
+     feed's entries: a parser replay follows the rebuild and judges the new parse (0300).
    - Accepted imports recorded after the newest accepted source run—or all accepted imports on
      an import-only feed—replay as `Listing::RecoverImport` with their original run reference
      and timestamp, preserving both their undropped state and their `first_seen_at` /

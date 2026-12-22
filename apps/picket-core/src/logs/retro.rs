@@ -250,6 +250,7 @@ impl Tally {
 /// first start of this release) existing runs are recorded at their own download or source time,
 /// so entries that predate the window's answers aren't matched as new. A `rebuild` run is never
 /// recorded: the entries it gave back are not new (docs/decisions/0003-feed-storage.md, Rebuild).
+/// Nor is a `replay` run: its source listed them when it was read.
 pub fn record_new_runs(c: &mut Connection, clock: &Clock) -> rusqlite::Result<usize> {
     let tx = c.transaction()?;
     let newest: Option<i64> = tx.query_row("SELECT max(run_id) FROM retro_runs", [], |r| r.get(0))?;
@@ -258,14 +259,14 @@ pub fn record_new_runs(c: &mut Connection, clock: &Clock) -> rusqlite::Result<us
         Some(newest) => tx.execute(
             "INSERT OR IGNORE INTO retro_runs(run_id, feed_id, at)
              SELECT id, feed_id, ?2 FROM feed_runs
-             WHERE id > ?1 AND status = 'accepted' AND coalesce(kind, 'download') <> 'rebuild'
+             WHERE id > ?1 AND status = 'accepted' AND coalesce(kind, 'download') NOT IN ('rebuild', 'replay')
              ORDER BY id LIMIT 1000",
             params![newest, now],
         )?,
         None => tx.execute(
             "INSERT OR IGNORE INTO retro_runs(run_id, feed_id, at)
              SELECT id, feed_id, min(?1, coalesce(downloaded_at, updated_at, ?1)) FROM feed_runs
-             WHERE status = 'accepted' AND coalesce(kind, 'download') <> 'rebuild' ORDER BY id DESC LIMIT 1000",
+             WHERE status = 'accepted' AND coalesce(kind, 'download') NOT IN ('rebuild', 'replay') ORDER BY id DESC LIMIT 1000",
             params![now],
         )?,
     };

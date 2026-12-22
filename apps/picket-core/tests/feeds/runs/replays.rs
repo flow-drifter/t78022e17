@@ -1,0 +1,607 @@
+//! Parser replays (docs/decisions/0300-parser-replay.md): a feed's accepted file read again, from
+//! core's own copy, after core's parser changed. A test makes stored entries what an earlier
+//! parser made of the same lines, marks their runs as another version's and starts core again.
+
+use super::*;
+use picket_core::feeds::testkit;
+use picket_rules::formats::PARSER_VERSION;
+
+type Row = testkit::Row;
+
+/// Starts core again on what `c` stored.
+async fn start_again(
+    c: Core,
+    srv: Option<&TestServer>,
+    time: Option<&picket_core::clock::ManualTime>,
+) -> Core {
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+    common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: srv
+                .map(picket_download::testkit::http_options)
+                .unwrap_or_default(),
+            time: time.cloned(),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// Another parser version read every run of `feed` so far.
+async fn outdate(c: &Core, feed: &str, version: i64) {
+    exec(
+        c,
+        &format!("UPDATE feed_runs SET parser_version = {version} WHERE feed_id = '{feed}'"),
+    )
+    .await;
+}
+
+/// Makes the entries of `feed` what an earlier parser made of the same lines: `*.exaapi.com` a
+/// loose text pattern, and nothing of `once-ignored.example`.
+async fn misread(c: &Core, feed: &str) {
+    let rule = picket_rules::classify::classify_adblock_line("*.exaapi.com", false);
+    let picket_rules::classify::Line::Items(items) = rule else {
+        unreachable!()
+    };
+    let Some(picket_rules::classify::Item::Rule(loose)) = items.into_iter().next() else {
+        unreachable!()
+    };
+    assert_eq!(loose.kind, picket_rules::Kind::Pattern);
+    let recs = testkit::records(&c.state, feed)
+        .into_iter()
+        .filter(|r| r.raw != "once-ignored.example")
+        .map(|mut r| {
+            if r.raw == "*.exaapi.com" {
+                r.kind = loose.kind;
+                r.key.clone_from(&loose.key);
+                r.flags = loose.flags.0;
+                r.value_json = loose.value_json();
+            }
+            r
+        })
+        .collect();
+    testkit::put(&c.state, feed, None, recs).await.unwrap();
+}
+
+async fn replayed(c: &Core, feed: &str) -> Value {
+    wait_until("the parser replay", || async {
+        newest_run(c, feed).await["kind"] == "replay" && !c.state.feeds.is_busy(feed)
+    })
+    .await;
+    newest_run(c, feed).await
+}
+
+fn open(c: &Core, feed: &str) -> std::collections::BTreeMap<String, Row> {
+    let rows = common::feeds::stored(c, feed).into_iter().filter(Row::is_open);
+    rows.map(|r| (format!("{}:{}", r.kind, r.key), r)).collect()
+}
+
+/// What of a row a replay carries over.
+fn history(r: &Row) -> (String, u64, String, Option<String>) {
+    (
+        r.first_seen_at.clone(),
+        r.last_seen_run,
+        r.last_seen_at.clone(),
+        r.dropped_at.clone(),
+    )
+}
+
+async fn unreprocessed(c: &Core, feed: &str) -> i64 {
+    q_i64(
+        c,
+        "SELECT unreprocessed_dns + unreprocessed_ip + unreprocessed_browser FROM feed_state WHERE feed_id = ?1",
+        feed,
+    )
+    .await
+}
+
+fn aggregate(id: &str) -> Value {
+    json!({"id": id, "name": id, "provider": "http",
+           "provider_config": {"url": format!("https://{HOST}/{id}.txt")}, "format": "plain",
+           "modes": {"dns": {"mode": "aggregate"}}, "update_gates": {"max_change_ratio": 100.0}})
+}
+
+async fn merge(c: &Core, feed: &str, body: &'static str) {
+    let before = runs(c, feed).await;
+    let r = ui(c, Method::POST, &format!("/feeds/{feed}/import?mode=merge"))
+        .header("content-type", "text/plain")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the import", || async {
+        runs(c, feed).await > before && !c.state.feeds.is_busy(feed)
+    })
+    .await;
+}
+
+/// Monday lists `older`, Tuesday the loose `*.exaapi.com`, a line the parser ignored, and `same`;
+/// an import lists `same` again and `imported`. Reading Tuesday's file again retires the loose
+/// pattern and keeps everything else, with every date and listing as it was, and asks the source
+/// nothing. A second start does nothing more, and a rollback reads the file again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parser_change_corrects_what_the_accepted_file_stands_for() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "older.example\nsame.example\n".into();
+    create_feed(&c, aggregate("ag")).await;
+    first_run(&c, "ag").await;
+    *body.lock().unwrap() = "*.exaapi.com\nonce-ignored.example\nsame.example\n".into();
+    check_now(&c, "ag").await;
+    let listing = newest_run(&c, "ag").await;
+    merge(&c, "ag", "same.example\nimported.example\n").await;
+    misread(&c, "ag").await;
+    outdate(&c, "ag", PARSER_VERSION - 1).await;
+    let before = open(&c, "ag");
+    assert!(before.contains_key("pattern:*.exaapi.com"), "{before:?}");
+    let asked = checks(&c, "ag").await;
+    let status = get_json(&c, "/feeds/ag/status").await;
+
+    let c = start_again(c, Some(&srv), None).await;
+    let run = replayed(&c, "ag").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    assert_eq!(run["parser_version"], PARSER_VERSION);
+    assert_eq!(run["observed_run"], listing["id"]);
+    for k in ["version", "updated_at", "downloaded_at", "confirmed_at", "blob"] {
+        assert_eq!(run[k], listing[k], "{k} is the source run's");
+    }
+    assert!(run["replayed_at"].is_string());
+    let after = open(&c, "ag");
+    let keys: Vec<&str> = after.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        [
+            "name:com.exaapi",
+            "name:example.imported",
+            "name:example.older",
+            "name:example.once-ignored",
+            "name:example.same"
+        ]
+    );
+    for k in ["name:example.imported", "name:example.older", "name:example.same"] {
+        assert_eq!(history(&after[k]), history(&before[k]), "{k}");
+        assert_eq!(after[k].id, before[k].id, "{k}");
+    }
+    let corrected = &after["name:com.exaapi"];
+    assert_eq!(history(corrected), history(&before["pattern:*.exaapi.com"]));
+    let new = &after["name:example.once-ignored"];
+    assert_eq!(new.last_seen_run, listing["id"].as_u64().unwrap());
+    assert_eq!(
+        new.first_seen_at, corrected.last_seen_at,
+        "seen when the source listed it"
+    );
+    assert_eq!(unreprocessed(&c, "ag").await, 0);
+    assert_eq!(checks(&c, "ag").await, asked, "the source was not asked");
+    let now = get_json(&c, "/feeds/ag/status").await;
+    assert_eq!(now["last_change"], listing["updated_at"]);
+    for k in ["last_download", "last_ok", "pending_update"] {
+        assert_eq!(now[k], status[k], "{k}");
+    }
+
+    let n = runs(&c, "ag").await;
+    let c = start_again(c, Some(&srv), None).await;
+    assert_eq!(runs(&c, "ag").await, n, "a start repeats no finished replay");
+
+    outdate(&c, "ag", PARSER_VERSION + 1).await;
+    let c = start_again(c, Some(&srv), None).await;
+    let back = replayed(&c, "ag").await;
+    assert_eq!(
+        back["observed_run"], listing["id"],
+        "the listing, not the replay of it"
+    );
+    assert_eq!(
+        (&back["added"]["dns"], &back["removed"]["dns"]),
+        (&json!(0), &json!(0))
+    );
+    assert_eq!(open(&c, "ag"), after);
+    // The next listing without the corrected rule drops it, last seen on Tuesday.
+    *body.lock().unwrap() = "same.example\n".into();
+    check_now(&c, "ag").await;
+    let dropped = &open(&c, "ag")["name:com.exaapi"];
+    assert_eq!(dropped.last_seen_run, listing["id"].as_u64().unwrap());
+    assert!(dropped.dropped_at.is_some());
+}
+
+/// An entry outside the file is corrected by its own line when that line can tell, with its
+/// dropped mark, and counted when it cannot. The same goes for a feed of imports alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn entries_outside_the_file_are_checked_by_their_lines() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "*.exaapi.com\nplain.example\n".into();
+    create_feed(&c, aggregate("old")).await;
+    first_run(&c, "old").await;
+    *body.lock().unwrap() = "plain.example\n".into();
+    check_now(&c, "old").await;
+    misread(&c, "old").await;
+    outdate(&c, "old", 0).await;
+    let before = open(&c, "old");
+    let loose = &before["pattern:*.exaapi.com"];
+    assert!(loose.dropped_at.is_some());
+
+    // A feed whose source never answered has its imports only.
+    let mut seeded = aggregate("seeded");
+    seeded["provider_config"]["url"] = json!("https://nowhere.example/list.txt");
+    create_feed(&c, seeded).await;
+    merge(&c, "seeded", "*.exaapi.com\n").await;
+    merge(&c, "seeded", "*.exaapi.com\nlater.example\n").await;
+    misread(&c, "seeded").await;
+    outdate(&c, "seeded", 0).await;
+    merge(&c, "seeded", "last.example\n").await;
+    assert_eq!(
+        newest_run(&c, "seeded").await["parser_version"],
+        0,
+        "an import does not certify what was there before it"
+    );
+
+    let c = start_again(c, Some(&srv), None).await;
+    replayed(&c, "old").await;
+    let after = open(&c, "old");
+    assert!(!after.contains_key("pattern:*.exaapi.com"));
+    assert_eq!(history(&after["name:com.exaapi"]), history(loose));
+    assert_eq!(unreprocessed(&c, "old").await, 0);
+
+    // The second import listed the loose pattern again, by a line that is not kept.
+    let run = replayed(&c, "seeded").await;
+    assert_eq!(
+        (&run["status"], &run["observed_run"]),
+        (&json!("accepted"), &Value::Null)
+    );
+    let keys: Vec<String> = open(&c, "seeded").into_keys().collect();
+    assert_eq!(
+        keys,
+        ["name:example.last", "name:example.later", "pattern:*.exaapi.com"]
+    );
+    assert_eq!(unreprocessed(&c, "seeded").await, 1);
+    let n = runs(&c, "seeded").await;
+    let c = start_again(c, Some(&srv), None).await;
+    assert_eq!(
+        runs(&c, "seeded").await,
+        n,
+        "what no line can tell is not asked again"
+    );
+    merge(&c, "seeded", "more.example\n").await;
+    assert_eq!(
+        unreprocessed(&c, "seeded").await,
+        1,
+        "an import checks nothing older"
+    );
+}
+
+/// Reading every rule with other flags is 100 % of removals and additions: the change ratio does
+/// not judge it, and a download it holds still waits, for its own admin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flag_change_is_applied_beside_a_held_download() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(&c, feed_def("f", "subdomains")).await;
+    first_run(&c, "f").await;
+    *body.lock().unwrap() = names("b", 50);
+    check_now(&c, "f").await;
+    let held = newest_run(&c, "f").await;
+    assert_eq!(held["status"], "held");
+    testkit::edit(&c.state, "f", |r| r.flags = 1).await.unwrap();
+    outdate(&c, "f", 0).await;
+
+    let c = start_again(c, Some(&srv), None).await;
+    let run = replayed(&c, "f").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    assert_eq!(
+        (&run["added"]["dns"], &run["removed"]["dns"]),
+        (&json!(50), &json!(50))
+    );
+    assert!(
+        open(&c, "f")
+            .values()
+            .all(|r| r.flags == 3 && r.key.starts_with("example.a"))
+    );
+    let waiting = get_json(&c, "/feeds/f/status").await["pending_update"].clone();
+    assert_eq!(
+        (&waiting["run"], &waiting["status"]),
+        (&held["id"], &json!("held"))
+    );
+    assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("open"));
+    let r = ui(&c, Method::POST, &format!("/feeds/f/runs/{}/accept", held["id"]))
+        .json(&json!({"blob": held["blob"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the held download", || async {
+        open(&c, "f").values().all(|r| r.key.starts_with("example.b")) && !c.state.feeds.is_busy("f")
+    })
+    .await;
+}
+
+/// A replay that loses most of a type is rejected, once: not again at the next start, only after
+/// the gate that rejected it changes. The accepted entries stay meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_replay_waits_for_a_relevant_change() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let mut def = feed_def("f", "exact");
+    def["update_gates"] = json!({"reject_drop_ratio": 0.5, "reject_drop_min_entries": 10});
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(&c, def.clone()).await;
+    first_run(&c, "f").await;
+    // The file as a parser reads it that makes nothing of most of its lines.
+    let short = store_blob(&c, "f", names("a", 5).as_bytes()).await;
+    exec(
+        &c,
+        &format!("UPDATE feed_runs SET blob = '{short}' WHERE feed_id = 'f'"),
+    )
+    .await;
+    outdate(&c, "f", 0).await;
+
+    let c = start_again(c, Some(&srv), None).await;
+    let run = replayed(&c, "f").await;
+    assert_eq!(
+        (&run["status"], &run["gate"]),
+        (&json!("rejected"), &json!("drop")),
+        "{run}"
+    );
+    assert_eq!(open(&c, "f").len(), 50);
+    let n = runs(&c, "f").await;
+    let c = start_again(c, Some(&srv), None).await;
+    assert_eq!(runs(&c, "f").await, n, "a start does not repeat a known failure");
+    assert_eq!(
+        get_json(&c, "/feeds/f/status").await["pending_update"],
+        Value::Null
+    );
+
+    def["update_gates"] = json!({"reject_drop_ratio": null});
+    update_feed(&c, "f", def).await;
+    wait_until("the replay under the new gates", || async {
+        open(&c, "f").len() == 5 && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    assert_eq!(newest_run(&c, "f").await["kind"], "replay");
+}
+
+/// Without the accepted file nothing older stands in for it: the replay says so and waits until a
+/// check brings the same content back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_file_is_reported_until_a_check_restores_it() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "first.example\n".into();
+    create_feed(&c, aggregate("f")).await;
+    first_run(&c, "f").await;
+    *body.lock().unwrap() = "*.exaapi.com\n".into();
+    check_now(&c, "f").await;
+    let blob = newest_run(&c, "f").await["blob"].as_str().unwrap().to_string();
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let before = open(&c, "f");
+    let path = picket_core::blobs::path(&c.state.data_dir, &blob).unwrap();
+    for p in [path.with_extension("gz"), path] {
+        std::fs::remove_file(p).ok();
+    }
+
+    let c = start_again(c, Some(&srv), None).await;
+    let run = replayed(&c, "f").await;
+    assert_eq!(
+        (&run["status"], &run["gate"]),
+        (&json!("rejected"), &json!("source_missing")),
+        "{run}"
+    );
+    assert_eq!(open(&c, "f"), before);
+    let n = runs(&c, "f").await;
+    let c = start_again(c, Some(&srv), None).await;
+    assert_eq!(runs(&c, "f").await, n);
+
+    // Without its last state the check downloads the file again and compares its bytes.
+    exec(&c, "UPDATE feed_state SET last_json = NULL WHERE feed_id = 'f'").await;
+    check_now(&c, "f").await;
+    wait_until("the replay of the restored file", || async {
+        open(&c, "f").contains_key("name:com.exaapi") && !c.state.feeds.is_busy("f")
+    })
+    .await;
+}
+
+/// Settings edited while the parser changed too: one run reads the file with both, whatever the
+/// format edit does to the entries of an aggregating feed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_edit_and_a_parser_change_are_one_run() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 20);
+    create_feed(&c, feed_def("f", "exact")).await;
+    first_run(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let n = runs(&c, "f").await;
+    update_feed(&c, "f", feed_def("f", "subdomains")).await;
+    let run = replayed(&c, "f").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    assert!(open(&c, "f").values().all(|r| r.flags == 3));
+    let c = start_again(c, Some(&srv), None).await;
+    assert_eq!(runs(&c, "f").await, n + 1);
+}
+
+/// A stop right before a replay's last transaction leaves nothing of it; the next start runs it.
+/// An edit there makes it start over with the new settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_replay_starts_over() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "*.exaapi.com\n".into();
+    create_feed(&c, aggregate("f")).await;
+    first_run(&c, "f").await;
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let n = runs(&c, "f").await;
+    let job = || {
+        let guard = picket_core::feeds::JobGuard::new(c.state.clone(), "f");
+        let work = picket_core::feeds::ingest::Work::Replay;
+        picket_core::feeds::ingest::IngestJob::new(c.state.clone(), "f", work, guard)
+    };
+    let mut stale = job();
+    step_to_final(&mut stale).await;
+    exec(
+        &c,
+        "UPDATE feed_state SET source_gen = source_gen + 1 WHERE feed_id = 'f'",
+    )
+    .await;
+    assert_eq!(stale.step().await.unwrap(), Step::Done);
+    assert_eq!(runs(&c, "f").await, n, "set up for another source");
+    drop(stale);
+    replayed(&c, "f").await;
+
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let mut stopped = job();
+    step_to_final(&mut stopped).await;
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let again = common::start_core_in(
+        dir,
+        c.init.clone(),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: picket_download::testkit::http_options(&srv),
+            ..Default::default()
+        },
+    )
+    .await;
+    drop(stopped);
+    wait_until("the replay the stop interrupted", || async {
+        runs(&again, "f").await == n + 2 && !again.state.feeds.is_busy("f")
+    })
+    .await;
+    let run = newest_run(&again, "f").await;
+    assert_eq!(
+        (&run["kind"], &run["status"]),
+        (&json!("replay"), &json!("accepted")),
+        "{run}"
+    );
+    let keys: Vec<String> = open(&again, "f").into_keys().collect();
+    assert_eq!(keys, ["name:com.exaapi"]);
+}
+
+/// On a manual clock: a replay moves no expiry clock, and a corrected dropped entry expires when
+/// the superseded one would have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_moves_no_expiry() {
+    let hour = Duration::from_secs(3600);
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::now());
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    create_feed(
+        &c,
+        json!({"id": "ex", "name": "EX", "provider": "manual", "format": "plain",
+               "modes": {"dns": {"mode": "aggregate", "expire_after": "3h"}}}),
+    )
+    .await;
+    save_and_run(&c, "ex", 1, "*.exaapi.com\nkept.example\n".into()).await;
+    time.advance(hour);
+    save_and_run(&c, "ex", 2, "kept.example\n".into()).await;
+    misread(&c, "ex").await;
+    outdate(&c, "ex", 0).await;
+    time.advance(2 * hour);
+    let c = start_again(c, None, Some(&time)).await;
+    replayed(&c, "ex").await;
+    assert!(open(&c, "ex")["name:com.exaapi"].dropped_at.is_some());
+    let n = runs(&c, "ex").await;
+    picket_core::feeds::sweep_expired(&c.state);
+    wait_until("a sweep too early", || async { !c.state.feeds.is_busy("ex") }).await;
+    assert_eq!(runs(&c, "ex").await, n, "dropped two hours ago");
+    time.advance(hour + Duration::from_secs(60));
+    picket_core::feeds::sweep_expired(&c.state);
+    wait_until("the sweep", || async {
+        open(&c, "ex").len() == 1 && !c.state.feeds.is_busy("ex")
+    })
+    .await;
+    assert!(open(&c, "ex").contains_key("name:example.kept"));
+}
+
+/// A store damaged before the replay is rebuilt first. The rebuild reads no listing with the new
+/// parser and certifies nothing; the replay after it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuilt_store_is_replayed_after_it() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "jd", "name": "JD", "provider": "manual", "format": "plain",
+               "modes": {"dns": {"mode": "aggregate"}}}),
+    )
+    .await;
+    save_and_run(&c, "jd", 1, format!("*.exaapi.com\n{}", names("a", 4000))).await;
+    misread(&c, "jd").await;
+    outdate(&c, "jd", 0).await;
+    let path = testkit::view(&c.state, "jd").unwrap().segs[0]
+        .path()
+        .to_path_buf();
+    common::feeds::damage_file(&path);
+
+    let c = start_again(c, None, None).await;
+    let run = replayed(&c, "jd").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    let kinds: Vec<String> = run_list(&c, "jd").await.into_iter().map(|r| r.2).collect();
+    assert_eq!(kinds, ["save", "rebuild", "replay"]);
+    assert_eq!(
+        q_i64(
+            &c,
+            "SELECT parser_version FROM feed_runs WHERE feed_id = ?1 AND kind = 'rebuild'",
+            "jd"
+        )
+        .await,
+        0
+    );
+    let rows = open(&c, "jd");
+    assert_eq!(rows.len(), 4001);
+    assert!(rows.contains_key("name:com.exaapi"));
+}
+
+/// Two feeds of a bundle are read again while the compiler changed too: the bundle builds once,
+/// from both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bundle_builds_once_after_its_feeds_settle() {
+    use common::bundles::{build_row, put_entity};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    for f in ["one", "two"] {
+        create_feed(
+            &c,
+            json!({"id": f, "name": f, "provider": "manual", "format": "plain"}),
+        )
+        .await;
+        save_and_run(&c, f, 1, format!("*.exaapi.com\n{f}.example\n")).await;
+    }
+    put_entity(
+        &c,
+        "bundles",
+        "b",
+        json!({"id": "b", "name": "B", "feeds": [{"feed": "one"}, {"feed": "two"}]}),
+    )
+    .await;
+    common::settled(&c).await;
+    for f in ["one", "two"] {
+        misread(&c, f).await;
+        outdate(&c, f, 0).await;
+    }
+    exec(
+        &c,
+        "UPDATE bundle_builds SET definition_hash = 'another compiler' WHERE bundle_id = 'b'",
+    )
+    .await;
+    let attempts = "SELECT attempt FROM bundle_builds WHERE bundle_id = ?1";
+    let before = q_i64(&c, attempts, "b").await;
+
+    let c = start_again(c, None, None).await;
+    let (one, two) = (replayed(&c, "one").await, replayed(&c, "two").await);
+    c.state.feeds.dirty().flush();
+    common::settled(&c).await;
+    assert_eq!(q_i64(&c, attempts, "b").await, before + 1);
+    let (status, _, read) = build_row(&c, "b").await.unwrap();
+    assert_eq!(status, "ok");
+    assert_eq!(
+        (Some(read["one"]), Some(read["two"])),
+        (one["id"].as_i64(), two["id"].as_i64())
+    );
+}

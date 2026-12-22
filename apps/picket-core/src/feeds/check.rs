@@ -2068,10 +2068,12 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         let b = b3.clone();
         let sgen = fc.source_gen;
         let data_dir = state.data_dir.clone();
-        state
+        let retry = state
             .db
             .write(move |db| {
                 let tx = db.transaction()?;
+                let repaired = repair.is_some();
+                let mut retry = false;
                 if store::source_current(&tx, &f, sgen)? {
                     store::set_seen_blake3(&tx, &f, &b)?;
                     let restored = match repair {
@@ -2085,12 +2087,18 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
                             error = %format!("{e:#}"),
                             "restoring a feed's stored download failed"
                         );
+                    } else if repaired {
+                        // A parser replay that had no file to read has one now.
+                        retry = super::replay::forget_failure(&tx, &f)?;
                     }
                 }
                 tx.commit()?;
-                Ok::<_, anyhow::Error>(())
+                Ok::<_, anyhow::Error>(retry)
             })
             .await?;
+        if retry {
+            state.feeds.recheck_when_free(&feed);
+        }
         return on_unchanged(fc, c.bytes, c.method, times, Some(new_last), seen).await;
     }
     let obs = obs_of(now, &times);

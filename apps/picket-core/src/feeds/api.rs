@@ -461,8 +461,8 @@ fn bounds(range: Option<crate::web::range::Range>) -> (Option<String>, Option<St
 }
 
 /// A run's time for a range: when its content was downloaded, else when it was confirmed or
-/// applied (a confirmation, a re-gate, a re-ingest).
-const RUN_TIME: &str = "coalesce(downloaded_at, confirmed_at, updated_at)";
+/// applied (a confirmation, a re-gate, a re-ingest); a parser replay's is its own.
+const RUN_TIME: &str = "coalesce(replayed_at, downloaded_at, confirmed_at, updated_at)";
 
 async fn runs(
     State(s): State<SharedState>,
