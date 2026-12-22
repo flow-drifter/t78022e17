@@ -82,6 +82,17 @@ const EXPECTED_DEVIATIONS: &[(&str, &str, &str, u16)] = &[
     (NORMALISATION, "c118", "ok.ads.comment.test", 1),
     (NORMALISATION, "c118", "ad1.comment.test", 1),
     (NORMALISATION, "c118", "banner.comment.test", 1),
+    // An address or a CIDR block by itself is those addresses, which urlfilter finds as text.
+    (NORMALISATION, "c119", "177.83.39.188", 1),
+    (NORMALISATION, "c119", "77.83.39.188.example.com", 1),
+    (NORMALISATION, "c119", "x.77.83.39.188.example.com", 1),
+    (NORMALISATION, "c119", "198.51.100.7", 1),
+    (NORMALISATION, "c119", "2001:db8:1::10", 28),
+    // So is a DNS name its host-name check refuses.
+    (NORMALISATION, "c120", "x-access-logs-1.net.daraz.com", 1),
+    (NORMALISATION, "c120", "-access-logs-1.net.daraz.com.evil.net", 1),
+    (NORMALISATION, "c120", "bad_server.example.com", 1),
+    (NORMALISATION, "c120", "ad_server.example.com.evil.net", 1),
     // urlfilter's filterNegatedRules keeps a rule unless every $badfilter matching the request
     // negates it; Picket resolves each $badfilter on its own (rules.md §4).
     (MULTI_BADFILTER, "b0", "www.example.com", 1),

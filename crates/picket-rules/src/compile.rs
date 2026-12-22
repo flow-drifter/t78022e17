@@ -528,7 +528,7 @@ mod tests {
             !can_match_ip_text(&rule("||1.2.3.4^")),
             "an IP rule, not an IP-text pattern"
         );
-        assert!(can_match_ip_text(&rule("1.2.3.4")));
+        assert!(can_match_ip_text(&rule("1.2.3.4^")));
         assert!(can_match_ip_text(&rule("||2001:db8::1^")));
         assert!(can_match_ip_text(&rule("/^10\\./")));
         assert!(!can_match_ip_text(&rule("/^ads\\./")));

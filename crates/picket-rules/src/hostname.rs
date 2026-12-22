@@ -165,11 +165,15 @@ fn permitted(label: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::classify::{ErrorReason, Item, Line};
-    use crate::formats::{DomainsAs, Format, parse_line_with};
+    use crate::formats::{Format, ReadOptions, parse_line_with};
     use crate::rule::Kind;
 
     fn item(format: Format, text: &str, strict: bool) -> Item {
-        let Line::Items(mut items) = parse_line_with(format, DomainsAs::Exact, text, false, strict) else {
+        let read = ReadOptions {
+            strict_hostnames: strict,
+            ..ReadOptions::default()
+        };
+        let Line::Items(mut items) = parse_line_with(format, read, text, false) else {
             panic!("missing result for {text}");
         };
         assert_eq!(items.len(), 1, "{text}");

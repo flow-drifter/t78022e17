@@ -209,6 +209,31 @@ pub fn is_adguard_host_name(name: &str) -> bool {
     false
 }
 
+/// True for a name whose subdomains a list may mean when it only gives the name: not a single label
+/// or a public suffix, private ones (`github.io`) included.
+pub(crate) fn covers_subdomains(name: &str) -> bool {
+    crate::psl::bundled()
+        .trie()
+        .public_suffix_match(name)
+        .suffix
+        .len()
+        < name.len()
+}
+
+/// True for a lowercase dotted name that only an `_` or an outer `-` keeps from being a host name
+/// ([`is_adguard_host_name`]), as in `-access-logs-1.net.daraz.com`. Such text is often part of a
+/// URL (`_ad.png`, `-banner.`), so it must be a name that can exist: below a known public suffix,
+/// with a registrable domain that is a host name.
+pub(crate) fn is_dns_literal(name: &str) -> bool {
+    let m = crate::psl::bundled().trie().public_suffix_match(name);
+    let below = name.strip_suffix(m.suffix).and_then(|b| b.strip_suffix('.'));
+    m.known
+        && below.is_some_and(|b| {
+            // Whoever runs a private suffix gives out names as they like.
+            !m.icann || b.rsplit('.').next().is_some_and(adguard_label_ok)
+        })
+}
+
 fn adguard_label_ok(label: &str) -> bool {
     let b = label.as_bytes();
     if b.is_empty() || b.len() > MAX_LABEL_LEN {

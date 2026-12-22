@@ -486,7 +486,7 @@ m ||example.org^| ~~ example.org sub.example.org ~~ example.org.uk
 m http://example.org^ ~~ example.org ~~ sub.example.org
 m ||1.2.3.4^ ~~ 1.2.3.4 ::ffff:1.2.3.4 ~~ 1.2.3.5 11.2.3.4 1.2.3.40
 m |1.2.3.4^ ~~ 1.2.3.4 ~~ 1.2.3.45 11.2.3.4
-m 1.2.3.4 ~~ 1.2.3.4 11.2.3.4 1.2.3.45 ~~ 1.2.3.5
+m 1.2.3.4^ ~~ 1.2.3.4 11.2.3.4 ~~ 1.2.3.45 1.2.3.5
 m ||1.2.3^ ~~ 5.1.2.3 ~~ 1.2.3.4
 m ||2001:db8::1^ ~~ 2001:db8::1 2001:db8::1:5 ~~ 2001:db8::2 2001:db8::10
 m /^10\./ ~~ 10.1.2.3 ~~ 110.1.2.3 1.10.2.3
@@ -629,3 +629,33 @@ e ads.comment.test block
 e ok.ads.comment.test exception
 e ad1.comment.test block
 e banner.comment.test block
+
+= an address or a CIDR block by itself is exactly those addresses (picket)
+r 77.83.39.188
+r 198.51.100.0/24
+r 2001:db8:1::1
+i 77.83.39.188 block
+i 177.83.39.188 none
+i 77.83.39.18 none
+e 77.83.39.188.example.com none
+e x.77.83.39.188.example.com none
+i 198.51.100.7 block
+i 198.51.101.7 none
+i 2001:db8:1::1 block qtype=AAAA
+i 2001:db8:1::10 none qtype=AAAA
+
+= a DNS name with an underscore or an outer hyphen is that name (picket)
+r -access-logs-1.net.daraz.com
+r ad_server.example.com
+e -access-logs-1.net.daraz.com block
+e x-access-logs-1.net.daraz.com none
+e -access-logs-1.net.daraz.com.evil.net none
+e ad_server.example.com block
+e bad_server.example.com none
+e ad_server.example.com.evil.net none
+
+= other text with an underscore or an outer hyphen matches inside names
+r _ad_
+r -banner.
+e x_ad_1.example.com block
+e top-banner.example.com block

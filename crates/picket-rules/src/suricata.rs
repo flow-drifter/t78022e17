@@ -36,7 +36,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use crate::classify::{self, ErrorReason, Item, Line, WarnReason};
-use crate::formats::{DomainsAs, ip_indicator, plain_token};
+use crate::formats::{DomainsAs, ReadOptions, ip_indicator, plain_token};
 use crate::ip::IpRange;
 
 /// The actions that make a rule a block.
@@ -698,7 +698,14 @@ fn exact(name: &str, domains_as: DomainsAs, strict: bool) -> Line {
 /// would match nothing), or one that isn't a DNS rule, isn't converted.
 fn regex_items(re: &str, strict: bool) -> Line {
     let text = regex_pattern(re);
-    match classify::classify_adblock_with(&text, false, strict) {
+    match classify::classify_adblock_with(
+        &text,
+        false,
+        ReadOptions {
+            strict_hostnames: strict,
+            ..ReadOptions::default()
+        },
+    ) {
         Line::Items(items)
             if items.iter().any(|i| {
                 matches!(i, Item::Rule(r) if r.rule_type == crate::RuleType::Dns

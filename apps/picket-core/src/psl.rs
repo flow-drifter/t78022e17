@@ -5,8 +5,6 @@
 
 use std::sync::OnceLock;
 
-const LIST_TEXT: &str = include_str!("../data/public_suffix_list.dat");
-
 const ROOT: &str = include_str!("../data/tlds-alpha-by-domain.txt");
 
 pub fn root_version() -> &'static str {
@@ -49,7 +47,7 @@ pub fn rule_notice(rule: &picket_rules::Rule) -> Option<picket_rules::classify::
 }
 
 pub fn suffix_version() -> &'static str {
-    LIST_TEXT
+    picket_rules::psl::BUNDLED_TEXT
         .lines()
         .find_map(|l| l.strip_prefix("// VERSION: "))
         .unwrap_or_default()
@@ -59,8 +57,7 @@ pub fn suffix_version() -> &'static str {
 /// `$denyallow` entity expansion, the reference matcher, the public-suffix guardrail,
 /// registrable-domain extraction, and feed root notices.
 pub fn rules_list() -> &'static picket_rules::psl::PublicSuffixList {
-    static LIST: OnceLock<picket_rules::psl::PublicSuffixList> = OnceLock::new();
-    LIST.get_or_init(|| picket_rules::psl::PublicSuffixList::parse(LIST_TEXT))
+    picket_rules::psl::bundled()
 }
 
 /// The registrable domain of `name` (its public suffix plus one label), lowercase, without a
