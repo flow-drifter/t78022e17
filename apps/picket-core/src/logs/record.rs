@@ -4,6 +4,7 @@
 //! Partitions are read by the columns they have ([`select_sql_from`]): a column an older
 //! partition lacks reads as its default.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::time::{Instant, SystemTime};
 
@@ -467,6 +468,29 @@ impl Rec {
         v
     }
 
+    /// The record's values in the order the edge checks them, each with its stage and the record
+    /// type it is checked with: the query name, then, with `answer`, the values of the logged
+    /// answer ([`AnswerValues::staged_with_qtype`]). A value the edge checks at several stages (a
+    /// CNAME chain name that is also an HTTPS/SVCB target) is there once for each, since a rule's
+    /// `$dnstype` can match at one and not the other; a repeat at the same stage and type, whose
+    /// check can only give the same result, is left out.
+    pub fn checked_values(&self, answer: bool) -> Vec<(Stage, Value, u16)> {
+        let qtype = self.qtype_num();
+        let mut out: Vec<(Stage, Value, u16)> = Vec::new();
+        if let Some(q) = self.qname_value() {
+            out.push((Stage::Query, q, qtype));
+        }
+        if answer {
+            let mut seen: HashSet<(Stage, Value, u16)> = HashSet::new();
+            for (stage, v, vt) in self.answer_values().staged_with_qtype(qtype) {
+                if seen.insert((stage, v.canonical(), vt)) {
+                    out.push((stage, v.clone(), vt));
+                }
+            }
+        }
+        out
+    }
+
     /// The record's id in the query-log API: its hour, edge, boot and seq.
     pub fn api_id(&self) -> String {
         record_id(&self.ts, &self.edge, &self.boot, self.seq)
@@ -554,6 +578,43 @@ mod tests {
         assert_eq!(typed("AAAA", "2001:db8::7"), [(Stage::AnswerIp, rtype::AAAA)]);
         assert_eq!(typed("HTTPS", "198.51.100.7"), [(Stage::Svcb, rtype::HTTPS)]);
         assert_eq!(typed("SVCB", "2001:db8::7"), [(Stage::Svcb, rtype::SVCB)]);
+    }
+
+    /// A name that is both a CNAME chain name and a service target is checked at both stages, each
+    /// with its own type, and the addresses in between keep their place; a repeat within a stage,
+    /// an address in its IPv4-mapped form included, is there once.
+    #[test]
+    fn checked_values_keep_each_stage_and_type_in_order() {
+        for (qtype, t) in [("HTTPS", rtype::HTTPS), ("SVCB", rtype::SVCB)] {
+            let r = Rec {
+                qname: "app.example".into(),
+                qtype: qtype.into(),
+                cname: vec!["cdn.example".into(), "cdn.example".into()],
+                answers: vec![
+                    "198.51.100.7".into(),
+                    "::ffff:198.51.100.7".into(),
+                    "2001:db8::7".into(),
+                ],
+                targets: vec!["cdn.example".into(), "app.example".into(), "cdn.example".into()],
+                ..Default::default()
+            };
+            let got: Vec<(Stage, String, u16)> = r
+                .checked_values(true)
+                .into_iter()
+                .map(|(s, v, t)| (s, v.text(), t))
+                .collect();
+            let want = [
+                (Stage::Query, "app.example", t),
+                (Stage::Cname, "cdn.example", rtype::CNAME),
+                (Stage::Svcb, "198.51.100.7", t),
+                (Stage::Svcb, "2001:db8::7", t),
+                (Stage::Svcb, "cdn.example", t),
+                (Stage::Svcb, "app.example", t),
+            ]
+            .map(|(s, v, t)| (s, v.to_string(), t));
+            assert_eq!(got, want, "{qtype}");
+            assert_eq!(r.checked_values(false).len(), 1, "the query name alone");
+        }
     }
 
     #[test]

@@ -4085,7 +4085,7 @@ fn replay_endpoint(
                     x.cold == Some(true)
                         && x.stage == stage
                         && x.bundle.as_deref() == Some(at.bundle.as_str())
-                        && x.value.as_deref().is_some_and(|lv| value_matches_text(val, lv))
+                        && x.value.as_deref().is_some_and(|lv| val.is_logged_as(lv))
                 });
                 if !logged_cold_read {
                     if !at.spec().is_some_and(attribution::may_have_cold) {
@@ -4314,22 +4314,6 @@ fn single_bundle_versions(bundle: &str, head_id: &str) -> Versions {
     v.bundles
         .insert(bundle.to_string(), BundleVersion::Plain(head_id.to_string()));
     v
-}
-
-fn value_matches_text(val: &Value, text: &str) -> bool {
-    match val {
-        Value::Ip(ip) => text
-            .parse::<IpAddr>()
-            .ok()
-            .is_some_and(|t| t.to_canonical() == ip.to_canonical()),
-        Value::Name(_) => Value::name_from_log(text).is_some_and(|other| {
-            let mut a = val.clone();
-            let mut b = other;
-            a.canonicalize();
-            b.canonicalize();
-            a == b
-        }),
-    }
 }
 
 // ---------------------------------------------------------------------------------------------

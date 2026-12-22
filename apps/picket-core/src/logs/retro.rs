@@ -42,9 +42,11 @@
 //! - **Counting:** an added entry counts for a record only if it would block the answer: a block
 //!   rule (not an exception, `$badfilter`, rewrite or host mapping) of a feed and rule type that
 //!   a bundle in the record's profile's `block` list takes (that list as in the record's config
-//!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record. Each match
-//!   counts in `retro_hits{feed}` at the time of the run, and raises `category_answered` (keyed on
-//!   the feed, the record's device on its edge and the registrable domain) for profiles whose
+//!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record. A value the
+//!   edge checks at several stages is checked with each stage's record type, and an entry
+//!   counts once per value. Each match counts in `retro_hits{feed}` at the time of the run, and
+//!   raises `category_answered` (keyed on the feed, the record's device on its edge and the
+//!   registrable domain) for profiles whose
 //!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
 //!   by alert key and each key is raised once with their count. A feed the profile only trials
 //!   never counts.
@@ -616,23 +618,6 @@ impl RunMatcher {
     }
 }
 
-/// The values of an answered record: the query name, the answer's names and addresses, each
-/// with the record type the edge checks it with.
-pub fn record_values(r: &Rec) -> Vec<(Value, u16)> {
-    let qtype = r.qtype_num();
-    let mut v: Vec<(Value, u16)> = Vec::new();
-    if let Some(q) = r.qname_value() {
-        v.push((q, qtype));
-    }
-    let av = r.answer_values();
-    for (_, x, t) in av.staged_with_qtype(qtype) {
-        if !v.iter().any(|(y, _)| y == x) {
-            v.push((x.clone(), t));
-        }
-    }
-    v
-}
-
 /// The matching of one step (see the module docs): the runs' additions looked up once per value
 /// and compiled once per entry, every match aggregated into a [`Tally`] as it is found, the work
 /// counted against [`STEP_WORK`].
@@ -767,7 +752,9 @@ impl<'a> StepMatch<'a> {
             return Ok(());
         }
         let mut found: Vec<(SeenRun, Arc<Added>, String)> = Vec::new();
-        for (v, vt) in record_values(r) {
+        // An entry counts once per value, however many stages the value is checked at.
+        let mut counted: HashSet<(i64, Value)> = HashSet::new();
+        for (_, v, vt) in r.checked_values(true) {
             if !want(&v) {
                 continue;
             }
@@ -779,7 +766,7 @@ impl<'a> StepMatch<'a> {
                     continue;
                 }
                 self.work = self.work.saturating_add(1);
-                if self.counts(r, a, vt, &v)? {
+                if self.counts(r, a, vt, &v)? && counted.insert((a.entry, v.canonical())) {
                     found.push((run.clone(), a.clone(), v.text()));
                 }
             }
@@ -847,7 +834,7 @@ pub fn answered_rows(recs: &[Rec]) -> (Answered, Answered) {
             continue;
         }
         let p = r.profile.clone().unwrap_or_default();
-        for (v, _) in record_values(r) {
+        for (_, v, _) in r.checked_values(true) {
             match v {
                 Value::Name(_) => {
                     names.insert((value_key(&v), p.clone()));

@@ -9,7 +9,8 @@
 //! `trial_check` is set and stored would-blocks stand across restarts.
 //!
 //! - **Values:** the query name, and the CNAME targets, addresses and HTTPS/SVCB targets of the
-//!   complete logged answer (the answer `answer_id` names, else `response`, else the preview).
+//!   complete logged answer (the answer `answer_id` names, else `response`, else the preview),
+//!   each at every stage the edge checks it, with that stage's record type.
 //! - **Matching:** each trial bundle on its own, at its current head, as a block bundle is matched
 //!   (its exceptions and `$badfilter` cancel its own blocks; rich rules as in attribution). Core
 //!   replays the head's feed runs ([`super::replay`]), which decides as the head's compiled keys,
@@ -35,9 +36,10 @@
 //!   would-blocks already stored for it as its results for those bundles and counts them then,
 //!   rather than checking those bundles again at a head that may have changed; only bundles with
 //!   no stored result are checked.
-//! - **Attribution:** every rule of the bundle's feeds that matched the name or the answer, with
-//!   role `would_block`, or `overridden` when an exception or `$badfilter` cancels it; no
-//!   self-check and no alert. Would-blocks raise no `category_blocked` or other alert.
+//! - **Attribution:** every rule of the bundle's feeds that matched the name or the answer, once
+//!   per value, with role `would_block`, or `overridden` when an exception or `$badfilter`
+//!   cancels it; no self-check and no alert. Would-blocks raise no `category_blocked` or other
+//!   alert.
 
 use std::collections::BTreeMap;
 
@@ -46,9 +48,9 @@ use picket_rules::matcher::{MatchHow, Outcome, Role};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
-use super::attribution::{Env, Match, Status, matches_of, stage_str};
+use super::attribution::{Env, Match, Status, dedup_matches, matches_of, stage_str};
 use super::record::Rec;
-use super::replay::{self, BundleAt, CandKey, ClientCtx, Value};
+use super::replay::{self, BundleAt, CandKey, ClientCtx};
 use crate::state::SharedState;
 
 /// Trial bundles one profile may run at once: [`check`] checks a record against at most this
@@ -532,17 +534,7 @@ pub fn check_bundles(
         return Ok(out);
     }
     let qtype = r.qtype_num();
-    // Each value with the record type the edge checks it with.
-    let mut values: Vec<(Stage, Value, u16)> = Vec::new();
-    if let Some(q) = r.qname_value() {
-        values.push((Stage::Query, q, qtype));
-    }
-    let av = r.answer_values();
-    for (s, v, vt) in av.staged_with_qtype(qtype) {
-        if !values.iter().any(|(_, x, _)| x == v) {
-            values.push((s, v.clone(), vt));
-        }
-    }
+    let values = r.checked_values(true);
     let client = ClientCtx::of(r);
     for bundle in bundles {
         if let Some(wb) = stored.iter().find(|wb| wb.bundle == *bundle) {
@@ -651,13 +643,19 @@ pub fn check_bundles(
                 v,
                 |role| match role {
                     Role::Overridden(_) => ("overridden".into(), None),
+                    // Ranks above the rule's other matches of the value until they are
+                    // deduplicated, so the match kept is one that would block.
+                    Role::Decisive if hit => ("decisive".into(), None),
                     _ => ("would_block".into(), None),
                 },
                 &mut matches,
             );
         }
+        let mut matches = dedup_matches(matches);
+        for m in matches.iter_mut().filter(|m| m.role == "decisive") {
+            m.role = "would_block".into();
+        }
         if let Some((_, key, stage)) = first {
-            matches.dedup_by(|a, b| a.entry == b.entry && a.value == b.value);
             out.would_blocks.push(WouldBlock {
                 bundle: bundle.clone(),
                 head: head.clone(),
@@ -672,7 +670,6 @@ pub fn check_bundles(
                 stored: false,
             });
         } else if let Some(em) = edge_match {
-            matches.dedup_by(|a, b| a.entry == b.entry && a.value == b.value);
             out.would_blocks.push(WouldBlock {
                 bundle: bundle.clone(),
                 head: em.head.clone(),

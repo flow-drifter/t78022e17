@@ -596,6 +596,267 @@ async fn answer_values_take_the_type_of_their_record() {
     assert_eq!(cold_check(22), "missed", "the A answer reaches the cold key");
 }
 
+/// A name that is both a CNAME chain name and an HTTPS/SVCB target is replayed at both stages, with
+/// each stage's record type, as the edge checks it: a rule for one type alone is found by
+/// attribution and trial results at the stage it blocked, a rule that matches at both stages is
+/// stored once, and the cold check goes as far as the logged stage, not the value's first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_checked_at_two_stages_are_replayed_at_both() {
+    use base64::Engine as _;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::rdata::{CNAME, NULL};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    manual_feed(&s.c, "f-stage", json!({"category": "security"})).await;
+    let rules: String = [("https", "HTTPS"), ("svcb", "SVCB")]
+        .iter()
+        .map(|(n, t)| {
+            format!(
+                "||svc.{n}.example^$dnstype={t}\n||chain.{n}.example^$dnstype=CNAME\n||any.{n}.example^\n\
+                 ||exc.{n}.example^\n@@||exc.{n}.example^$dnstype=CNAME\n\
+                 ||rw.{n}.example^\n||rw.{n}.example^$dnstype=CNAME,dnsrewrite=NXDOMAIN;;\n"
+            )
+        })
+        .chain(["||3.4^\n".to_string()])
+        .collect();
+    save(&s.c, "f-stage", &rules).await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-stage",
+        json!({"id": "b-stage", "name": "b-stage", "feeds": [{"feed": "f-stage"}]}),
+    )
+    .await;
+    let stage_head = build(&s.c, "b-stage").await.expect("b-stage head");
+    manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
+    save(&s.c, "f-cold", "0.0.0.0 198.51.100.7\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-cold",
+        json!({"id": "b-cold", "name": "b-cold", "feeds": [{"feed": "f-cold", "tier": "cold"}]}),
+    )
+    .await;
+    let cold_head = build(&s.c, "b-cold").await.expect("cold head");
+    let mut config = String::new();
+    for (id, block, trial) in [
+        ("p-stage", json!(["b-stage"]), json!([])),
+        ("p-trial", json!([]), json!(["b-stage"])),
+        ("p-cold", json!(["b-stage", "b-cold"]), json!([])),
+    ] {
+        put_entity(
+            &s.c,
+            "profiles",
+            id,
+            json!({"id": id, "name": id, "block": block, "trial_bundles": trial}),
+        )
+        .await;
+        config = publish(&s, id).await;
+    }
+    let versions = json!({"config": short(&config), "bundles": {
+        "b-stage": short(&stage_head), "b-cold": short(&cold_head)}});
+    // After the trial started: a record from before it is never checked.
+    time.advance(std::time::Duration::from_secs(1));
+    let now = time.now();
+
+    // The answer `qname CNAME chain`, `chain <qtype> 1 target ipv4hint=198.51.100.7`.
+    let wire = |qname: &str, qtype: RecordType, chain: &str, target: &str| {
+        let name = |n: &str| Name::from_ascii(format!("{n}.")).unwrap();
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.add_query(Query::query(name(qname), qtype));
+        msg.add_answer(Record::from_rdata(
+            name(qname),
+            60,
+            RData::CNAME(CNAME(name(chain))),
+        ));
+        let params = [("ipv4hint".to_string(), "198.51.100.7".to_string())];
+        let raw = picket_wire::svcb::rewrite_rdata(1, &format!("{target}."), &params).unwrap();
+        msg.add_answer(Record::from_rdata(
+            name(chain),
+            60,
+            RData::Unknown {
+                code: qtype,
+                rdata: NULL::with(raw),
+            },
+        ));
+        base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap())
+    };
+
+    let mut lines = Vec::new();
+    for (base, label, qtype) in [(0, "https", RecordType::HTTPS), (100, "svcb", RecordType::SVCB)] {
+        let mut add = |seq: u64, profile: &str, reason: Value, chain: &str, target: &str| {
+            let qname = format!("q{seq}.{label}.example");
+            let decision = if reason.is_null() { "allow" } else { "block" };
+            let mut r = rec(
+                &s,
+                base + seq,
+                now,
+                &qname,
+                decision,
+                reason,
+                (profile, &versions),
+            );
+            r["qtype"] = json!(qtype.to_string());
+            r["response"] = json!(wire(&qname, qtype, chain, target));
+            if profile == "p-cold" {
+                r["cold_unchecked"] = json!(["b-cold"]);
+            }
+            lines.push(r);
+        };
+        let step5 = |stage: &str, value: &str, kind: &str| {
+            json!({"step": 5, "bundle": "b-stage", "key": value, "kind": kind, "stage": stage,
+                   "value": value})
+        };
+        let [svc, chain, any, exc] = ["svc", "chain", "any", "exc"].map(|n| format!("{n}.{label}.example"));
+        // Attribution: 1. a rule for the query's type blocks the target, after the same name passed
+        // in the chain; 2. a CNAME rule blocks the chain name; 3. a rule for any type blocks at the
+        // chain, though it matches the target too; 4. an exception lets the chain name through.
+        add(1, "p-stage", step5("svcb", &svc, "rich"), &svc, &svc);
+        add(2, "p-stage", step5("cname", &chain, "rich"), &chain, &chain);
+        add(3, "p-stage", step5("cname", &any, "exact"), &any, &any);
+        add(4, "p-stage", step5("svcb", &exc, "exact"), &exc, &exc);
+        // 5. Logged at the stage where the rule can't match: not explained by the target's match.
+        add(5, "p-stage", step5("cname", &svc, "rich"), &svc, &svc);
+        // 6. A chain name that reads as an address is still a name.
+        let mut numeric = step5("cname", "1.2.3.4", "subs");
+        numeric["key"] = json!("3.4");
+        add(6, "p-stage", numeric.clone(), "1.2.3.4", "1.2.3.4");
+        // Trial results of the same answers, allowed.
+        add(11, "p-trial", Value::Null, &svc, &svc);
+        add(12, "p-trial", Value::Null, &chain, &chain);
+        add(13, "p-trial", Value::Null, &any, &any);
+        add(14, "p-trial", Value::Null, &exc, &exc);
+        // 15. Two names under one rule, each its own match.
+        add(
+            15,
+            "p-trial",
+            Value::Null,
+            &format!("one.{any}"),
+            &format!("two.{any}"),
+        );
+        // 16. A rewrite of the chain name is ignored there, so the plain rule blocks at the target.
+        let rw = format!("rw.{label}.example");
+        add(16, "p-trial", Value::Null, &rw, &rw);
+        // Cold check: `b-cold` holds the address between the two stages. 21. a block at the target
+        // came after it; 22. a block at the chain name, before it, and 23. at a numeric one.
+        add(21, "p-cold", step5("svcb", &svc, "rich"), &svc, &svc);
+        add(22, "p-cold", step5("cname", &chain, "rich"), &chain, &chain);
+        add(23, "p-cold", numeric, "1.2.3.4", "1.2.3.4");
+    }
+    s.post(lines).await;
+    s.drain().await;
+
+    // (text, role, stage, value) of each stored match.
+    type Match = (String, String, String, String);
+    let shown = |m: &Value| -> Vec<Match> {
+        let field = |x: &Value, k: &str| x[k].as_str().unwrap().to_string();
+        m.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| {
+                (
+                    field(x, "text"),
+                    field(x, "role"),
+                    field(x, "stage"),
+                    field(x, "value"),
+                )
+            })
+            .collect()
+    };
+    for (base, label, qtype) in [(0, "https", "HTTPS"), (100, "svcb", "SVCB")] {
+        let [svc, chain, any, exc] = ["svc", "chain", "any", "exc"].map(|n| format!("{n}.{label}.example"));
+        let cases = [
+            (1, "svcb", &svc, format!("||{svc}^$dnstype={qtype}")),
+            (2, "cname", &chain, format!("||{chain}^$dnstype=CNAME")),
+            (3, "cname", &any, format!("||{any}^")),
+            (4, "svcb", &exc, format!("||{exc}^")),
+        ];
+        for (seq, stage, value, text) in &cases {
+            let (status, m) = attribution(&s, now, base + seq);
+            assert_eq!(status, "complete", "{qtype} {seq}: {m}");
+            assert_eq!(m["self_check"], "ok", "{qtype} {seq}: {m}");
+            assert_eq!(m["decisive"], json!([5, "b-stage"]), "{qtype} {seq}: {m}");
+            let of_rule: Vec<Match> = shown(&m["matches"])
+                .into_iter()
+                .filter(|x| x.0 == *text)
+                .collect();
+            let want: Match = (text.clone(), "decisive".into(), (*stage).into(), (*value).clone());
+            assert_eq!(
+                of_rule,
+                [want],
+                "{qtype} {seq}: one match, at the deciding stage: {m}"
+            );
+        }
+        let (_, m) = attribution(&s, now, base + 5);
+        assert_eq!(m["self_check"], "mismatch", "{qtype}: {m}");
+        let (_, m) = attribution(&s, now, base + 6);
+        assert_eq!(m["self_check"], "ok", "{qtype}: {m}");
+
+        let rw = format!("rw.{label}.example");
+        let rw_case = (6, "svcb", &rw, format!("||{rw}^"));
+        for (seq, stage, value, text) in cases.iter().chain([&rw_case]) {
+            let seq = base + 10 + seq;
+            let row = |col: &str| {
+                s.part::<String>(now, &format!("SELECT {col} FROM would_blocks WHERE seq = {seq}"))
+            };
+            assert_eq!(row("stage"), *stage, "{qtype} {seq}");
+            assert_eq!(row("key"), **value, "{qtype} {seq}");
+            let m: Value = serde_json::from_str(&row("matches_json")).unwrap();
+            let of_rule: Vec<Match> = shown(&m).into_iter().filter(|x| x.0 == *text).collect();
+            let want: Match = (
+                text.clone(),
+                "would_block".into(),
+                (*stage).into(),
+                (*value).clone(),
+            );
+            assert_eq!(of_rule, [want], "{qtype} {seq}: {m}");
+        }
+        let m: String = s.part(
+            now,
+            &format!("SELECT matches_json FROM would_blocks WHERE seq = {}", base + 15),
+        );
+        let values: Vec<(String, String)> = shown(&serde_json::from_str(&m).unwrap())
+            .into_iter()
+            .map(|(_, _, stage, value)| (stage, value))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("cname".to_string(), format!("one.{any}")),
+                ("svcb".to_string(), format!("two.{any}"))
+            ],
+            "{qtype}: one match for each name"
+        );
+
+        let cold = |seq: u64| {
+            s.part::<String>(
+                now,
+                &format!("SELECT cold_check FROM events WHERE seq = {}", base + seq),
+            )
+        };
+        assert_eq!(
+            cold(21),
+            "missed",
+            "{qtype}: the address was checked before the target"
+        );
+        for seq in [22, 23] {
+            assert_eq!(
+                cold(seq),
+                "ok",
+                "{qtype} {seq}: nothing after the chain name was checked"
+            );
+        }
+    }
+    assert_eq!(
+        s.metric_total("trial_would_block", "\"bundle\":\"b-stage\"")
+            .await,
+        12.0,
+        "one for each record"
+    );
+}
+
 /// N19 (core.md §6 step 4; README §2 Bounded): a value with more candidate rules than replay
 /// reads ([`picket_core::logs::replay::MAX_CANDIDATES`]) is replayed partially: its attribution
 /// is `incomplete` and skips the self-check, so no `attribution_mismatch` only a person could

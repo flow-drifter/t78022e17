@@ -1468,6 +1468,17 @@ impl Value {
         picket_api::names::decode_labels(t).map(Value::Name)
     }
 
+    /// Whether a record's `text` names this value, read as the value's own kind: a name can look
+    /// like an address (`1.2.3.4`). Compared in canonical form, since the edge logs an IPv4-mapped
+    /// address as IPv4.
+    pub fn is_logged_as(&self, text: &str) -> bool {
+        let logged = match self {
+            Value::Name(_) => Value::name_from_log(text),
+            Value::Ip(_) => text.parse().ok().map(Value::Ip),
+        };
+        logged.is_some_and(|l| l.canonical() == self.canonical())
+    }
+
     /// Its log text (names) or address text.
     pub fn text(&self) -> String {
         match self {

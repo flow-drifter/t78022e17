@@ -303,6 +303,70 @@ async fn retro_match_checks_answer_addresses_with_their_record_type() {
     assert!(s.alert(&key).await.is_some());
 }
 
+/// Retro-match checks a name that is both a CNAME chain name and an HTTPS/SVCB target with each
+/// stage's record type, and counts an added entry once per value: a rule for any type matches such
+/// a name at both stages but counts once, two names under one rule count twice, and an address
+/// hint given in both families counts once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_checks_names_at_each_stage_and_counts_them_once() {
+    let s = Setup::new(None).await;
+    let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
+    let mut lines = Vec::new();
+    let mut rules = String::from("||ads.example^\n||tracker.example^\n||198.51.100.7^\n||198.51.100.9^\n");
+    // Each case's names are under a registrable domain of its own, so its alert counts its hits
+    // alone (an address's alert is for the query name).
+    let mut want: Vec<(String, Option<i64>)> = Vec::new();
+    for (base, label, qtype) in [(0, "https", "HTTPS"), (10, "svcb", "SVCB")] {
+        let domain = |case: &str| format!("{case}-{label}.example");
+        let mut add = |seq: u64, qname: &str, chain: &str, target: &str, answers: Value| {
+            let mut r = s.q("b-m", base + seq, then, qname, "allow", Value::Null);
+            r["qtype"] = json!(qtype);
+            r["cname"] = json!([chain]);
+            r["targets"] = json!([target]);
+            r["answers"] = answers;
+            lines.push(r);
+        };
+        let [q, svc, chain, any, many, hint, other] =
+            ["q", "svc", "chain", "any", "many", "hint", "other"].map(domain);
+        add(1, &q, &svc, &svc, json!([]));
+        add(2, &q, &chain, &chain, json!([]));
+        add(3, &q, &any, &any, json!([]));
+        add(4, &q, &format!("one.{many}"), &format!("two.{many}"), json!([]));
+        add(5, &hint, &q, &q, json!(["198.51.100.9", "::ffff:198.51.100.9"]));
+        // No rule for the type the name is checked with at either stage.
+        add(6, &q, &other, &other, json!([]));
+        rules.push_str(&format!(
+            "||{svc}^$dnstype={qtype}\n||{chain}^$dnstype=CNAME\n||{any}^\n||{many}^\n||{other}^$dnstype=A\n"
+        ));
+        want.extend([
+            (svc, Some(1)),
+            (chain, Some(1)),
+            (any, Some(1)),
+            (many, Some(2)),
+            (hint, Some(1)),
+            (other, None),
+        ]);
+    }
+    s.post(lines).await;
+    s.drain().await;
+    analysis::drain_retro(&s.c.state).await.unwrap();
+    save(&s.c, "f-sec", &rules).await;
+    let hits = analysis::drain_retro(&s.c.state).await.unwrap();
+    let mut got = Vec::new();
+    for (domain, _) in &want {
+        let key = picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Feed("f-sec"),
+            Some((&s.edge.id, "tablet")),
+            domain,
+        );
+        let count = s.alert(&key).await.and_then(|a| a["count"].as_i64());
+        got.push((domain.clone(), count));
+    }
+    assert_eq!(got, want);
+    assert_eq!(hits, 12);
+    assert_eq!(s.metric_total("retro_hits", "\"feed\":\"f-sec\"").await, 12.0);
+}
+
 /// Partitions an older release created (log schema 2, without this release's columns) are
 /// analysed and retro-matched like new ones, including records appended to them after the
 /// upgrade (README §2 Compatibility; storage.md §5: partitions are never migrated).
