@@ -1655,7 +1655,7 @@ async fn every_kind_of_build_ends_the_warnings_that_no_longer_hold() {
     for mode in ["fresh", "full", "incremental"] {
         idle(&c).await;
         if mode == "incremental" {
-            // Both names and both address rules change.
+            // A name and an address rule leave the feed.
             save(&c, "f", "hit.example\n10.1.0.0/16\n").await;
         }
         // Only this test steps a build of the bundle: the heavy lane is held.
