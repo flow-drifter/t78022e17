@@ -5,15 +5,18 @@
 //! goes through when sent without the parameter. Builds nobody is watching raise the
 //! [`super::guard`] alerts for the same rules instead.
 //!
+//! A pattern is listed whether or not the bundle's pattern budget admits it, as the alerts do.
+//!
 //! Only block bundles are reviewed, whose feeds' cancellations stay in the feed
 //! ([`Spec::isolates_feeds`]), so a member the edit doesn't touch can't gain a rule.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
-use picket_rules::RuleType;
 use picket_rules::badfilter::BadfilterEffect;
 use picket_rules::name::reverse_dotted;
+use picket_rules::rule::Suppressor;
+use picket_rules::{Rule, RuleType};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -21,8 +24,8 @@ use serde::Serialize;
 use super::guard::{Breadth, Identity, breadth, public_suffix_names};
 use super::source::{Row, View, badfilter_effects};
 use super::spec::{self, Member, Spec};
-use crate::config::model::{BundlePurpose, FeedDef, Mode, Tier};
-use crate::config::{EntityKind, Op, Proposed};
+use crate::config::model::{BundlePurpose, Mode, Tier};
+use crate::config::{EntityKind, Op, Proposed, SaveOpts};
 use crate::entries::seg::OrderedEntries;
 use crate::state::AppState;
 
@@ -84,9 +87,9 @@ fn in_force(isolate_feeds: bool, rows: Vec<Row>) -> Vec<Row> {
         .collect()
 }
 
-/// True for a broad block and a rule that may cancel one.
-fn matters(r: &Row) -> bool {
-    r.rule.is_badfilter() || breadth(&r.rule).is_some()
+/// True for a broad block and a rule that may cancel one for every query.
+fn matters(rule: &Rule) -> bool {
+    breadth(rule).is_some() || rule.is_badfilter() && Suppressor::of(rule).is_unconditional()
 }
 
 /// The rules of `view` that matter to a review. Names are read at the keys that can be broad alone
@@ -107,19 +110,19 @@ fn candidates(c: &Connection, view: &View<'_>) -> Result<Vec<Row>> {
             rows.extend(
                 view.key_rules_ordered(&mut src, key, &mut bad)?
                     .into_iter()
-                    .filter(matters),
+                    .filter(|r| matters(&r.rule)),
             );
         }
     }
     // Past the cap no build takes them.
     if let Ok(patterns) = view.patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)? {
-        rows.extend(patterns.into_iter().filter(matters));
+        rows.extend(patterns.into_iter().filter(|r| matters(&r.rule)));
     }
     for (feed, _) in view.feeds() {
         let mut cursor = None;
         loop {
             let (page, next) = view.ip_page(c, feed, cursor.as_ref(), IP_PAGE, &mut bad)?;
-            rows.extend(page.into_iter().filter(matters));
+            rows.extend(page.into_iter().filter(|r| matters(&r.rule)));
             match next {
                 Some(n) => cursor = Some(n),
                 None => break,
@@ -167,15 +170,16 @@ fn review(
 }
 
 /// The broad blocks bundle `id` would gain by `body`, its proposed definition: those of the
-/// members it adds or takes more rule types from. `None`: none, or not a block bundle. An invalid
-/// `body` is refused as its save would be.
+/// members it adds or takes more rule types from. `None`: none, or not a block bundle. What
+/// a save of `body` with `opts` is refused for refuses this too.
 pub async fn review_bundle(
     state: &AppState,
     id: &str,
     body: serde_json::Value,
+    opts: SaveOpts,
 ) -> crate::error::CoreResult<Option<BroadReview>> {
     let change = Proposed::Entity(EntityKind::Bundle, Op::Update(id.to_string(), body));
-    let proposed = state.config.preview(change).await?;
+    let proposed = state.config.preview(change, opts).await?;
     let current = state.config.model().await?;
     let of = |m: &crate::config::Model| {
         let spec = m.bundles.get(id).map(|d| Spec::of(d, m));
@@ -210,11 +214,12 @@ pub async fn review_bundle(
     Ok(found)
 }
 
-/// The broad blocks manual feed `def` would gain by the staged text at `file`, in the rule types
-/// the block bundles listing it take. `None`: none, or no block bundle lists it.
+/// The broad blocks manual feed `id` would gain by the staged text at `file`, as the feed is
+/// defined now and in the rule types the block bundles listing it take. `None`: none, or no block
+/// bundle lists it.
 pub(crate) async fn review_feed(
     state: &AppState,
-    def: &FeedDef,
+    id: &str,
     file: std::path::PathBuf,
 ) -> Result<Option<BroadReview>> {
     let model = state.config.model().await?;
@@ -222,19 +227,19 @@ pub(crate) async fn review_feed(
     for b in model.bundles.values() {
         let spec = Spec::of(b, &model);
         if spec.isolates_feeds()
-            && let Some(m) = spec.member(&def.id)
+            && let Some(m) = spec.member(id)
         {
             types.extend(spec.compiled_types(m));
         }
     }
-    if types.is_empty() || !def.enabled {
+    let Some(def) = model.feeds.get(id).filter(|d| d.enabled && !types.is_empty()) else {
         return Ok(None);
-    }
+    };
     let spec = Spec {
         id: String::new(),
         purpose: BundlePurpose::Block,
         members: vec![Member {
-            feed: def.id.clone(),
+            feed: id.to_string(),
             position: 0,
             types: types.iter().copied().collect(),
             tier: Tier::Hot,
@@ -246,54 +251,48 @@ pub(crate) async fn review_feed(
         def_hash: String::new(),
     };
     let params = crate::feeds::types::IngestParams::of(def);
-    // An aggregating rule type keeps the rules the file no longer has, cancellations included.
-    let keeps: Vec<RuleType> = types
+    let aggregates: Vec<RuleType> = types
         .iter()
         .copied()
         .filter(|t| params.mode(*t) == Mode::Aggregate)
         .collect();
-    let (feed, now) = (def.id.clone(), state.clock.now());
-    let parsed = tokio::task::spawn_blocking(move || -> Result<Vec<(Row, String)>> {
-        let mut rows = Vec::new();
+    let (feed, now, p) = (id.to_string(), state.clock.now(), params.clone());
+    let parsed = tokio::task::spawn_blocking(move || -> Result<HashMap<Identity, (Row, String)>> {
+        // One per rule, at its first line, as the feed stores it.
+        let mut rows = HashMap::new();
         let open = || std::fs::File::open(&file).map(std::io::BufReader::new);
-        crate::feeds::ingest::kept_rules(open, &params, now, |e| {
-            if types.contains(&e.rule.rule_type) {
+        crate::feeds::ingest::kept_rules(open, &p, now, |e| {
+            if types.contains(&e.rule.rule_type) && matters(&e.rule) {
                 let line = i64::try_from(e.line_no).unwrap_or(i64::MAX);
                 let mut row = Row::alone(feed.clone(), e.rule, line);
-                if matters(&row) {
-                    row.order.line_no = line;
-                    row.order.value_json = row.rule.value_json();
-                    rows.push((row, e.raw));
-                }
+                row.order.line_no = line;
+                row.order.value_json = row.rule.value_json();
+                rows.entry(Identity::from_row(&row)).or_insert((row, e.raw));
             }
         })?;
         Ok(rows)
     })
     .await??;
-    if !parsed.iter().any(|(r, _)| breadth(&r.rule).is_some()) {
+    if !parsed.values().any(|(r, _)| breadth(&r.rule).is_some()) {
         return Ok(None);
     }
-    let entries = state.entries.clone();
-    let stored = state
+    let (entries, feed) = (state.entries.clone(), id.to_string());
+    let (stored, replaces) = state
         .db
         .read(move |c| {
             let snapshot = spec::snapshot(&entries, &spec);
-            candidates(c, &View::new(&entries, &spec, &snapshot.runs))
+            let stored = candidates(c, &View::new(&entries, &spec, &snapshot.runs))?;
+            Ok::<_, anyhow::Error>((stored, crate::feeds::ingest::replaces_all(c, &feed, &params)?))
         })
         .await?;
-    let texts: HashMap<Identity, String> = parsed
-        .iter()
-        .map(|(r, raw)| (Identity::from_row(r), raw.clone()))
-        .collect();
-    let mut after: Vec<Row> = parsed.into_iter().map(|(r, _)| r).collect();
-    after.extend(
-        stored
-            .iter()
-            .filter(|r| r.rule.is_badfilter() && keeps.contains(&r.rule.rule_type))
-            .cloned(),
-    );
+    // An aggregating rule type keeps the cancellations the file no longer has, unless the file
+    // replaces everything.
+    let keeps = |r: &&Row| r.rule.is_badfilter() && !replaces && aggregates.contains(&r.rule.rule_type);
+    let mut after: Vec<Row> = parsed.values().map(|(r, _)| r.clone()).collect();
+    after.extend(stored.iter().filter(keeps).cloned());
+    after.sort_by(|a, b| a.order.cmp(&b.order));
     review(&in_force(true, stored), &in_force(true, after), |r| {
-        let text = texts.get(&Identity::from_row(r)).cloned();
+        let text = parsed.get(&Identity::from_row(r)).map(|(_, raw)| raw.clone());
         Ok((text.unwrap_or_default(), Some(r.order.line_no)))
     })
 }

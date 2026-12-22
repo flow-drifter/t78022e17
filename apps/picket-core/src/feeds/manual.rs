@@ -648,7 +648,7 @@ pub async fn save(
     check_base(current.as_ref(), base_version.as_deref())?;
     if review_broad
         && let Some(found) =
-            crate::compiler::broad::review_feed(state, &accepted.def, file.path().to_path_buf()).await?
+            crate::compiler::broad::review_feed(state, feed, file.path().to_path_buf()).await?
     {
         return Err(SaveError::Broad(found));
     }

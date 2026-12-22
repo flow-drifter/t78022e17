@@ -319,6 +319,14 @@ async fn a_purpose_switch_leaves_only_the_broad_kind_the_bundle_raises() {
     let now = open_keys(&c, "broad_allow", "pb1").await;
     assert_eq!(now.len(), 2, "{now:?}");
     assert!(now.contains(&allows[0]), "{now:?}");
+    // An allow bundle's feeds are one list: the manual feed cancels the downloaded one's allow, and
+    // gives it back.
+    save(&c, "mf", "||two.example^\n||com^$badfilter\n").await;
+    build(&c, "pb1").await.unwrap();
+    assert_eq!(open_keys(&c, "broad_allow", "pb1").await, allows);
+    save(&c, "mf", "||two.example^\n").await;
+    build(&c, "pb1").await.unwrap();
+    assert_eq!(open_keys(&c, "broad_allow", "pb1").await, now);
 }
 
 /// #1488: a broad block resolved by hand settles when the bundle stops taking its rule type, so
