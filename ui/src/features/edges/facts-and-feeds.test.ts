@@ -287,6 +287,9 @@ describe("feed state precedence, import mismatches, lookup scope refusals, and n
     expect(importMismatch(null, { format: "plain" })).toBeNull();
     expect(importMismatch({ format: "hosts" }, { format: "adblock" })).toMatch(/read as hosts and this feed reads adblock/);
     expect(importMismatch({ format: "adblock", format_options: { strict_hostnames: true } }, { format: "adblock" })).toMatch(/strict hostname/);
+    expect(importMismatch({ format: "adblock", format_options: { all_as_dns: true } }, { format: "adblock" })).toMatch(/all_as_dns/);
+    expect(importMismatch({ format: "adblock", format_options: { all_as_dns: false } }, { format: "adblock" })).toBeNull();
+    expect(importMismatch({ format: "hosts" }, { format: "hosts", format_options: { literal_punycode: true } })).toMatch(/literal_punycode/);
     expect(importMismatch({ format: "plain", format_options: { domains_as: "suffix" } }, { format: "plain" })).toMatch(/format_options\.domains_as/);
     expect(importMismatch({ format: "plain" }, { format: "plain", format_options: { domains_as: "exact" } })).toBeNull();
   });

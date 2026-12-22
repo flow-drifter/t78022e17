@@ -61,6 +61,12 @@ export function declaredOption(
   return typeof raw === "string" ? raw : JSON.stringify(raw);
 }
 
+/** The first option that is on or off in the feed (`reads`) and the other way in an export. */
+function differentFlag(declared: unknown, reads: ReturnType<typeof effectiveOptions>): string | undefined {
+  const theirs = (declared && typeof declared === "object" ? declared : {}) as Record<string, unknown>;
+  return (["literal_punycode", "all_as_dns"] as const).find((o) => reads[o] !== undefined && (theirs[o] ?? false) !== reads[o]);
+}
+
 /**
  * Why core would refuse an export for this feed (feeds/transfer.rs `same_format` and
  * `mixed_format_settings`), from what the export declares: mixed format settings, the format its
@@ -87,6 +93,8 @@ export function importMismatch(
   if (a !== b) return `The export's names match ${a ?? ""} and this feed's ${b ?? ""} (format_options.domains_as): replacing and merging need the same.`;
   const [c, d] = [declaredOption(declared, "bare_ips"), reads.bare_ips];
   if (c !== d) return `The export's setting for lines that are only an address is ${c ?? ""} and this feed's ${d ?? ""} (format_options.bare_ips): replacing and merging need the same.`;
+  const flag = differentFlag(options, reads);
+  if (flag) return `The export and feed use different format_options.${flag} settings: replacing and merging need the same.`;
   if (ours === "misp-warninglist" && currentMispType && declared.misp_type && declared.misp_type !== currentMispType) {
     return `This MISP warninglist has type ${declared.misp_type} and this feed holds ${currentMispType}: replacing and merging need the same MISP list type.`;
   }

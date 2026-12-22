@@ -74,16 +74,20 @@ describe("feed formats", () => {
   });
 
   it("reads an omitted option as its default, and gives a format only the options it has", () => {
-    expect(effectiveOptions({ format: "plain" })).toEqual({ domains_as: "exact", bare_ips: "keep" });
-    expect(effectiveOptions({ format: "plain", format_options: { domains_as: null } })).toEqual({ domains_as: "exact", bare_ips: "keep" });
-    expect(effectiveOptions({ format: "adblock", format_options: { domains_as: "subdomains", bare_ips: "ignore" } })).toEqual({ domains_as: "subdomains", bare_ips: "ignore" });
-    expect(effectiveOptions({ format: "hosts", format_options: { bare_ips: "ignore" } })).toEqual({ domains_as: "exact" });
+    expect(effectiveOptions({ format: "plain" })).toEqual({ domains_as: "exact", bare_ips: "keep", literal_punycode: false });
+    expect(effectiveOptions({ format: "plain", format_options: { domains_as: null } })).toEqual({ domains_as: "exact", bare_ips: "keep", literal_punycode: false });
+    expect(effectiveOptions({ format: "adblock", format_options: { domains_as: "subdomains", bare_ips: "ignore" } })).toEqual({ domains_as: "subdomains", bare_ips: "ignore", literal_punycode: false, all_as_dns: false });
+    expect(effectiveOptions({ format: "hosts", format_options: { bare_ips: "ignore" } })).toEqual({ domains_as: "exact", literal_punycode: false });
     expect(effectiveOptions({ format: "suricata", format_options: { domains_as: "subdomains" } })).toEqual({});
     expect(readsAlike({ format: "plain" }, { format: "plain", format_options: { domains_as: "exact", bare_ips: "keep" } })).toBe(true);
     expect(readsAlike({ format: "plain", format_options: { domains_as: "exact" } }, { format: "plain", format_options: { domains_as: "subdomains" } })).toBe(false);
     expect(readsAlike({ format: "adblock" }, { format: "adblock", format_options: { bare_ips: "ignore" } })).toBe(false);
     expect(readsAlike({ format: "hosts", format_options: { bare_ips: "ignore" } }, { format: "hosts" })).toBe(true);
     expect(readsAlike({ format: "hosts" }, { format: "plain" })).toBe(false);
+    expect(readsAlike({ format: "adblock" }, { format: "adblock", format_options: { literal_punycode: false, all_as_dns: false } })).toBe(true);
+    expect(readsAlike({ format: "adblock" }, { format: "adblock", format_options: { all_as_dns: true } })).toBe(false);
+    expect(readsAlike({ format: "hosts" }, { format: "hosts", format_options: { literal_punycode: true } })).toBe(false);
+    expect(readsAlike({ format: "plain" }, { format: "plain", format_options: { all_as_dns: true } })).toBe(true);
     expect(readsAlike({}, { format: "adblock" })).toBe(true);
   });
 });

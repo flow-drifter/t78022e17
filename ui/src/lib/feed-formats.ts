@@ -56,33 +56,48 @@ export function formatRefusal(module: Partial<Module> | undefined, format: unkno
 
 type Reads = Pick<FeedDef, "format" | "format_options">;
 
+export type FormatOptionKey = "domains_as" | "bare_ips" | "literal_punycode" | "all_as_dns";
+
 /** The format options besides `strict_hostnames` that `format` has (core's `FormatInfo.options`). */
-export function formatOptionKeys(format: FeedDef["format"]): readonly ("domains_as" | "bare_ips")[] {
+export function formatOptionKeys(format: FeedDef["format"]): readonly FormatOptionKey[] {
   switch (format ?? "adblock") {
-    case "plain":
     case "adblock":
-      return ["domains_as", "bare_ips"];
+      return ["domains_as", "bare_ips", "literal_punycode", "all_as_dns"];
+    case "plain":
+      return ["domains_as", "bare_ips", "literal_punycode"];
     case "hosts":
-      return ["domains_as"];
+      return ["domains_as", "literal_punycode"];
     default:
       return [];
   }
 }
 
 /**
- * The options a format reads with: `exact` names and addresses kept unless it says otherwise. An
+ * The options a format reads with: `exact` names, addresses kept and the others off unless it says otherwise. An
  * option left out and its default spelled out are one setting: neither re-reads the feed nor
  * refuses an import.
  */
-export function effectiveOptions(feed: Reads): { domains_as?: string; bare_ips?: string } {
+export function effectiveOptions(feed: Reads): {
+  domains_as?: string;
+  bare_ips?: string;
+  literal_punycode?: boolean;
+  all_as_dns?: boolean;
+} {
   const has = formatOptionKeys(feed.format);
   return {
     ...(has.includes("domains_as") ? { domains_as: feed.format_options?.domains_as ?? "exact" } : {}),
     ...(has.includes("bare_ips") ? { bare_ips: feed.format_options?.bare_ips ?? "keep" } : {}),
+    ...(has.includes("literal_punycode") ? { literal_punycode: feed.format_options?.literal_punycode ?? false } : {}),
+    ...(has.includes("all_as_dns") ? { all_as_dns: feed.format_options?.all_as_dns ?? false } : {}),
   };
 }
 
 /** Two settings read a file as the same entries: the same format with the same effective options. */
 export function readsAlike(a: Reads, b: Reads): boolean {
-  return (a.format ?? "adblock") === (b.format ?? "adblock") && !!a.format_options?.strict_hostnames === !!b.format_options?.strict_hostnames && effectiveOptions(a).domains_as === effectiveOptions(b).domains_as && effectiveOptions(a).bare_ips === effectiveOptions(b).bare_ips;
+  const [x, y] = [effectiveOptions(a), effectiveOptions(b)];
+  return (
+    (a.format ?? "adblock") === (b.format ?? "adblock") &&
+    !!a.format_options?.strict_hostnames === !!b.format_options?.strict_hostnames &&
+    formatOptionKeys(a.format).every((k) => x[k] === y[k])
+  );
 }

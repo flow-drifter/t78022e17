@@ -499,6 +499,8 @@ function manualApplicable(f: FeedDef): FeedStatus["applicable"] {
     "rule_policy.browser_changes": adblock ? browser : no("browser rules"),
     "format_options.domains_as": adblock || format === "plain" || format === "hosts" ? yes : { applies: false, reason: `Each rule of a ${format} list says which names it matches` },
     "format_options.bare_ips": adblock || format === "plain" ? yes : { applies: false, reason: `A ${format} list reads its addresses as its rules say` },
+    "format_options.literal_punycode": adblock || format === "plain" || format === "hosts" ? yes : { applies: false, reason: `A ${format} list skips names that are not valid` },
+    "format_options.all_as_dns": adblock ? dns : no("$all rules"),
     "format_options.strict_hostnames": yes,
   };
 }

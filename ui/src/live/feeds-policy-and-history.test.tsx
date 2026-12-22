@@ -642,6 +642,72 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     });
   });
 
+  it("shows what the $all and xn-- switches reach before they are turned on, and saves only what changed", async () => {
+    let stored: FeedDef = {
+      id: "all-rules", name: "All Rules", format: "adblock", category: "security",
+      provider: "gh-lists", file: "all.txt", enabled: true,
+    };
+    const effectiveOf = (s: FeedDef): FeedDef => ({
+      ...s,
+      format_options: { strict_hostnames: false, domains_as: "exact", bare_ips: "keep", literal_punycode: false, all_as_dns: false, ...s.format_options },
+      update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
+      modes: { ...CORE_MODE_DEFAULTS, ...s.modes },
+    });
+    const run = baseRunRow({
+      id: 7,
+      feed_id: "all-rules",
+      parse: {
+        lines: 10,
+        rule_lines: 10,
+        kept: 9,
+        warnings: { InvalidPunycode: 3 },
+        all_rules: { names: 1, important: 2, samples: ["heroagigo.com"], important_samples: ["cloudflare.com", "cloudflare.net"] },
+      },
+    });
+    const expired = baseRunRow({ id: 8, feed_id: "all-rules", kind: "expire", parse: {} });
+    const held = baseRunRow({ id: 9, feed_id: "all-rules", status: "held", parse: { rule_lines: 5, kept: 5, all_rules: { names: 7, important: 0 } } });
+    const api = mockApi([
+      { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [effectiveOf(stored)], next_cursor: null }) },
+      { method: "GET", path: "/feeds/status", body: { items: [baseFeedStatus({ feed: "all-rules", name: "All Rules", latest_run: expired })] } },
+      { method: "GET", path: "/feeds/all-rules/status", body: baseFeedStatus({ feed: "all-rules", name: "All Rules", latest_run: expired }) },
+      { method: "GET", path: "/feeds/all-rules/resolved", pure: true, body: () => makeResolvedView(stored, effectiveOf(stored)) },
+      { method: "GET", path: "/feeds/all-rules/runs", body: { items: [held, expired, run], next_cursor: null } },
+      { method: "GET", path: "/feeds/all-rules/summaries", body: [] },
+      { method: "GET", path: "/feeds/all-rules/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "PUT",
+        path: "/feeds/all-rules",
+        body: (call: Call) => {
+          stored = call.body as FeedDef;
+          return effectiveOf(stored);
+        },
+      },
+    ]);
+    const putOptions = () =>
+      api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/all-rules").map((c) => (c.body as FeedDef).format_options);
+
+    renderLive("/feeds/all-rules/settings");
+    const dns = await screen.findByRole("switch", { name: "Block $all rules in DNS too" });
+    expect(dns).not.toBeChecked();
+    // From the last run that read the file, not the expiry or the held download after it.
+    expect(
+      await screen.findByText(/1 \(heroagigo\.com…\) · 2 with \$important \(cloudflare\.com, cloudflare\.net…\)\. Each covers the name, everything below it and names whose CNAME leads there/),
+    ).toBeInTheDocument();
+    expect(screen.getByText("The last update skipped 3 such names. They are not blocked.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
+
+    fireEvent.click(dns);
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putOptions()).toEqual([{ all_as_dns: true }]));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reset Block $all rules in DNS too to default" }));
+    fireEvent.click(screen.getByRole("switch", { name: "Block invalid xn-- names as written" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(putOptions()[1]).toEqual({ literal_punycode: true }));
+  });
+
   it("displays successful, held, rejected, and expired run details with samples and retains daily summaries when runs expire", async () => {
     const feed: FeedDef = {
       id: "adblock-feed",
