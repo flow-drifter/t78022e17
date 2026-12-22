@@ -2297,6 +2297,80 @@ async fn a_layer_decided_exception_is_replayed_from_its_transition_heads() {
     assert_eq!(m["self_check"].as_str(), Some("mismatch"), "{m}");
 }
 
+/// Mid-activation a new head's `$badfilter` cancels an exception in its own parts only: the layer
+/// still holds the old head's exception, keyed or a pattern, so the record that names both heads
+/// passes the self-check as allowed, and one whose layer holds the new head alone as blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_heads_badfilter_leaves_the_layers_exception() {
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-lb", json!({"category": "security"})).await;
+    let rules = "||ads.example^\n@@||ok.ads.example^\n@@||ad*.ads.example^\n";
+    save(&s.c, "f-lb", rules).await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-lb",
+        json!({"id": "b-lb", "name": "b-lb", "feeds": [{"feed": "f-lb"}]}),
+    )
+    .await;
+    let first = build(&s.c, "b-lb").await.expect("first head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "plb",
+        json!({"id": "plb", "name": "plb", "block": ["b-lb"]}),
+    )
+    .await;
+    let cancels = "@@||ok.ads.example^$badfilter\n@@||ad*.ads.example^$badfilter\n";
+    save(&s.c, "f-lb", &format!("{rules}{cancels}")).await;
+    let second = build(&s.c, "b-lb").await.expect("second head");
+    let config = publish(&s, "plb").await;
+    let (_, _, h2) = common::bundles::load(&s.c, &second);
+    let shards: serde_json::Map<String, Value> = h2
+        .shard_dir
+        .iter()
+        .map(|e| (e.shard.to_string(), json!(short(&second))))
+        .collect();
+    let parts = |transition: Value| {
+        json!({"config": short(&config), "bundles": {"b-lb": {
+            "head": short(&second), "shards": shards.clone(), "ip_shards": {},
+            "segments": {"patterns.bin": short(&second), "rich.json": short(&second)},
+            "transition": transition}}})
+    };
+    let layered = parts(json!([short(&first), short(&second)]));
+    let new_only = parts(json!([short(&second)]));
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let allow = |key: &str, kind: &str| json!({"step": 3, "bundle": "b-lb", "key": key, "kind": kind, "stage": "query"});
+    let block = json!({"step": 3, "bundle": "b-lb", "key": "ads.example", "kind": "subs", "stage": "query"});
+    let mut lines = Vec::new();
+    for (i, (name, reason)) in [
+        ("ok.ads.example", allow("ok.ads.example", "subs")),
+        ("ad1.ads.example", allow("||ad*.ads.example^", "pattern")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let seq = 2 * i as u64 + 1;
+        lines.push(rec(&s, seq, now, name, "allow", reason, ("plb", &layered)));
+        lines.push(rec(
+            &s,
+            seq + 1,
+            now,
+            name,
+            "block",
+            block.clone(),
+            ("plb", &new_only),
+        ));
+    }
+    s.post(lines).await;
+    s.drain().await;
+    for seq in 1..=4 {
+        let (status, m) = attribution(&s, now, seq);
+        assert_eq!(status, "complete", "record {seq}: {m}");
+        assert_eq!(m["self_check"].as_str(), Some("ok"), "record {seq}: {m}");
+    }
+}
+
 /// Union mode (#153 §3.5, §6.8): while an allow bundle's parts swap, the version it ran before
 /// still allows, and the record names it under `previous`. `b-un`'s first head allows
 /// `old.example`, its second only `new.example`; the edge, asked about `old.example` between the

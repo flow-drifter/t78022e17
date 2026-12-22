@@ -40,6 +40,7 @@ use picket_api::logs::{BundleVersion, ColdShardVersion, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
 use picket_rules::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
+use picket_rules::badfilter::cancels;
 use picket_rules::matcher::{PatternRegex, RegexProvider};
 use picket_rules::name::OwnedName;
 use picket_rules::rule::PatternSpec;
@@ -1103,43 +1104,28 @@ impl ReplayCaches {
         Ok(v)
     }
 
-    /// The patterns of `v` that match the text form `text`, with the `$badfilter` rules
-    /// cancelling one of them, at their members' positions; and whether a feed's patterns are past
-    /// the cap (left out).
+    /// The patterns of `v` that match the text form `text`, with the `$badfilter` rules written as
+    /// one of them, at their members' positions; and whether a feed's patterns are past the cap
+    /// (left out).
     fn patterns_matching(&self, c: &Connection, v: &VersionInfo, text: &str) -> Result<(Vec<Row>, bool)> {
         let view = View::new(&self.entries, &v.spec, &v.runs);
-        let mut feeds = Vec::new();
+        let mut hit: Vec<Row> = Vec::new();
+        let mut badfilters: Vec<Row> = Vec::new();
         let mut over_cap = false;
         for (feed, run) in view.feeds() {
             let Some(m) = v.spec.member(feed) else { continue };
             let fp = self.feed_patterns(c, &v.spec, m, run)?;
             over_cap |= fp.over_cap;
-            feeds.push((m.position, fp));
-        }
-        let at = |position: u32, mut r: Row| {
-            r.order.position = position;
-            r
-        };
-        let mut hit: Vec<Row> = Vec::new();
-        for (position, fp) in &feeds {
-            hit.extend(
-                fp.matching(text, &self.budget)
-                    .into_iter()
-                    .map(|r| at(*position, r)),
-            );
-        }
-        let matched = hit.len();
-        for (position, fp) in &feeds {
-            for b in &fp.badfilters {
-                if hit
-                    .iter()
-                    .take(matched)
-                    .any(|r| picket_rules::badfilter::cancels(&b.rule, &r.rule))
-                {
-                    hit.push(at(*position, b.clone()));
-                }
+            let (h, b) = (hit.len(), badfilters.len());
+            hit.extend(fp.matching(text, &self.budget));
+            badfilters.extend(fp.badfilters.iter().cloned());
+            for r in hit.iter_mut().skip(h).chain(badfilters.iter_mut().skip(b)) {
+                r.order.position = m.position;
             }
         }
+        let written: HashSet<&str> = hit.iter().filter_map(|r| r.rule.adguard_pattern()).collect();
+        badfilters.retain(|b| b.rule.adguard_pattern().is_some_and(|p| written.contains(p)));
+        hit.append(&mut badfilters);
         Ok((hit, over_cap))
     }
 
@@ -1621,9 +1607,21 @@ pub fn gather(
     }
     // The allow items of the heads an activation layer held (#153 §3.2, §6.8).
     for v in at.transition.iter().filter_map(BundleAt::ok) {
-        let (layer, cut) = layer_rows(c, caches, v, value, &mut bad)?;
-        partial |= cut;
-        for r in layer {
+        let layer = layer_rows(c, caches, v, value, &mut bad)?;
+        partial |= layer.cut;
+        // The layer's file isn't cancelled by the parts: a `$badfilter` its head doesn't have
+        // leaves its exception standing.
+        let isolated = v.spec.isolates_feeds();
+        rows.retain(|(b, _)| {
+            !b.rule.is_badfilter()
+                || b.rule.is_rewrite()
+                || layer.badfilters.contains(&b.entry_id)
+                || !layer
+                    .allows
+                    .iter()
+                    .any(|r| (!isolated || r.feed == b.feed) && cancels(&b.rule, &r.rule))
+        });
+        for r in layer.allows {
             push(&mut rows, r, v);
         }
     }
@@ -1675,21 +1673,27 @@ fn value_text(value: &Value) -> String {
     }
 }
 
-/// The allow items head `v`'s `overrides.bin` holds for `value` (#153 §6.6), as rows: its
+/// What an activation layer's head holds for one value ([`layer_rows`]).
+struct LayerRows {
+    allows: Vec<Row>,
+    /// The entry ids of the head's own `$badfilter` rules at the value.
+    badfilters: HashSet<i64>,
+    /// A cap cut the rows (the candidates are partial).
+    cut: bool,
+}
+
+/// The allow items head `v`'s `overrides.bin` holds for `value`, as rows: its
 /// exceptions at the value's keys, the IP exceptions covering it and the admitted exception
 /// patterns hitting its text, each kept only when `v`'s own `$badfilter` rules leave it (a
 /// conditional removal keeps it, as its `unless` does), and none that answers. A layer's items
-/// allow beside the parts, so they join the candidates; whether the record's other parts'
-/// `$badfilter` rules would cancel one isn't told apart (the layer's file isn't cancelled by them),
-/// which only matters for an exception badfiltered by the new head while an older one held it.
-/// The flag: a cap cut the rows (the candidates are partial).
+/// allow beside the parts, so they join the candidates.
 fn layer_rows(
     c: &Connection,
     caches: &ReplayCaches,
     v: &VersionInfo,
     value: &Value,
     bad: &mut u64,
-) -> Result<(Vec<Row>, bool)> {
+) -> Result<LayerRows> {
     let view = View::new(&caches.entries, &v.spec, &v.runs);
     let mut own: Vec<Row> = Vec::new();
     for key in value_keys(value) {
@@ -1713,7 +1717,12 @@ fn layer_rows(
     }
     own.extend(hit);
     let effects = badfilter_effects(v.spec.isolates_feeds(), &own);
-    let out = own
+    let badfilters = own
+        .iter()
+        .filter(|r| r.rule.is_badfilter())
+        .map(|r| r.entry_id)
+        .collect();
+    let allows = own
         .into_iter()
         .zip(effects)
         .filter(|(r, e)| {
@@ -1724,7 +1733,11 @@ fn layer_rows(
         })
         .map(|(r, _)| r)
         .collect();
-    Ok((out, cut))
+    Ok(LayerRows {
+        allows,
+        badfilters,
+        cut,
+    })
 }
 
 /// The IP rules of `v`'s member feeds (at their runs) whose range covers `ip`, plus the
