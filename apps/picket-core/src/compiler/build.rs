@@ -1218,7 +1218,7 @@ impl BuildJob {
         Ok(())
     }
 
-    /// Adds keys to the build's changed keys; returns how many were new.
+    /// Adds keys to the build's changed keys; returns what [`BuildKeys::add_changed`] does.
     async fn add_changed(&mut self, keys: Vec<String>) -> Result<usize> {
         let bundle = self.bundle.clone();
         let keyset = self.cx.keys.clone();
