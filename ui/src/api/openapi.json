@@ -2467,7 +2467,7 @@
             "type": "string"
           },
           "pattern_budget_mib": {
-            "default": 32,
+            "default": 224,
             "description": "Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.",
             "format": "uint32",
             "maximum": 1024,
@@ -5843,7 +5843,7 @@
             "type": "boolean"
           },
           "bundle_budget_mib": {
-            "default": 384,
+            "default": 512,
             "description": "Per-edge total of in-memory bundle data in MiB.",
             "format": "uint32",
             "minimum": 0,
@@ -6629,7 +6629,7 @@
             "type": "boolean"
           },
           "bundle_budget_mib": {
-            "default": 384,
+            "default": 512,
             "description": "Per-edge total of in-memory bundle data in MiB.",
             "format": "uint32",
             "minimum": 0,

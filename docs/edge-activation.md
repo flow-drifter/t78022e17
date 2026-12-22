@@ -66,7 +66,7 @@ first step leaves none. Set the budget below the device's memory limit with room
   overlays count in it, and are also held to `overlay_budget_mib` with the verdict sets' overlays.
 
 The edge unit's `MemoryMax` is 810 MiB (about 850 MB), with `MemoryHigh` at 720 MiB on UniFi, against
-the default 384 MiB budget. The unit's memory includes page cache from the bundle files the edge
+the default 512 MiB budget. The unit's memory includes page cache from the bundle files the edge
 writes. A large activation can fill it up to `MemoryHigh`, and the kernel then reclaims that cache.
 What must stay below `MemoryHigh` is the process's own memory, which cannot be reclaimed without swap.
 It can pass the bundle budget, because the allocator keeps some freed memory.

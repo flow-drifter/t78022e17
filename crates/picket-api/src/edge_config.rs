@@ -1123,6 +1123,8 @@ impl Default for Limits {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MemoryConfig {
+    /// Every bundle's memory together, updates included. The default leaves about 200 MiB of the
+    /// UniFi unit's `MemoryHigh` for everything else (`docs/benchmarks/edge-memory-limits.md`).
     pub bundle_budget_mib: u32,
     pub overlay_budget_mib: u32,
 }
@@ -1130,8 +1132,8 @@ pub struct MemoryConfig {
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
-            bundle_budget_mib: 384,
-            overlay_budget_mib: 4,
+            bundle_budget_mib: 512,
+            overlay_budget_mib: 16,
         }
     }
 }

@@ -779,7 +779,7 @@
    },
    "lookup_providers": {},
    "memory": {
-    "bundle_budget_mib": 384,
+    "bundle_budget_mib": 512,
     "overlay_budget_mib": 16
    },
    "profiles": {

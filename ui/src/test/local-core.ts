@@ -108,7 +108,7 @@ export function profileView(entity: Rec) {
 function edgeDefaults(): Rec {
   return {
     auto_update: true,
-    bundle_budget_mib: 384,
+    bundle_budget_mib: 512,
     cache: { prefetch_min_hits: 3, size_mib: 8, stale_max_s: 86_400, stale_ttl_s: 30 },
     firewall: { ack_wait_ms: 20 },
     limits: { client_inflight: 64, client_qps: 100, max_rrset_records: 256 },
