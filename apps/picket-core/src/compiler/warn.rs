@@ -49,7 +49,8 @@
 //! serves them per pair the configuration makes, a pair with no row or a recorded re-check being
 //! pending.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::BuildHasher;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -732,10 +733,38 @@ fn ip_rules_page(
     Ok((rows, Some(next)))
 }
 
-/// A block bundle build's warning check (bundles.md §3 "When"; build step 2), a bounded step at a
-/// time: the matchers of the warn and allow bundles concerned load page by page, then every
-/// changed key is checked a page per step, then (when IP rules may have changed) its IP rules a
-/// page per step. Each step applies what it found.
+/// A block bundle's open warnings, as 64-bit hashes: a bundle can have very many. Two that collide
+/// cost an update that changes nothing.
+#[derive(Clone, Debug, Default)]
+struct OpenWarnings(HashSet<u64>);
+
+impl OpenWarnings {
+    fn add(&mut self, o: &OpenWarning) {
+        let of_value = self.0.hasher().hash_one(&o.value);
+        let whole = self.hash(&o.kind, &o.by_bundle, &o.value, &o.feed);
+        self.0.extend([of_value, whole]);
+    }
+
+    fn hash(&self, kind: &str, by_bundle: &str, value: &str, feed: &str) -> u64 {
+        self.0.hasher().hash_one((kind, by_bundle, value, feed))
+    }
+
+    /// True when `value` has an open warning.
+    fn any(&self, value: &str) -> bool {
+        !self.0.is_empty() && self.0.contains(&self.0.hasher().hash_one(value))
+    }
+
+    /// True when `value` has an open warning of `m` for `feed`.
+    fn has(&self, m: &Matcher, value: &str, feed: &str) -> bool {
+        !self.0.is_empty() && self.0.contains(&self.hash(m.kind, &m.bundle, value, feed))
+    }
+}
+
+/// A block bundle build's warning check, a bounded step at a time: the matchers of the warn and
+/// allow bundles concerned load page by page, then the bundle's open warnings, then every changed
+/// key is checked a page per step, then (when IP rules may have changed) its IP rules a page per
+/// step. Each step applies what it found: a warning that holds, and the end of an open one that
+/// doesn't. Most keys match nothing and have no warning, so they need no write.
 pub struct WarnCheck {
     warn: BTreeMap<String, BTreeSet<String>>,
     ids: Vec<String>,
@@ -743,6 +772,9 @@ pub struct WarnCheck {
     loading: Option<MatcherLoad>,
     loaded: BTreeMap<String, Option<Matcher>>,
     matchers: Option<Arc<BTreeMap<String, Option<Matcher>>>>,
+    /// The open warnings read so far, up to id `open_at` (`None`: all of them).
+    open: Arc<OpenWarnings>,
+    open_at: Option<i64>,
     /// How loading each warn or allow bundle ended, recorded once the check is done.
     outcomes: Vec<(String, Checked)>,
     cursor: String,
@@ -773,6 +805,8 @@ impl WarnCheck {
             loading: None,
             loaded: BTreeMap::new(),
             matchers: None,
+            open: Arc::default(),
+            open_at: Some(0),
             outcomes: Vec::new(),
             cursor: String::new(),
             keys_done: false,
@@ -816,6 +850,23 @@ async fn load_next_matcher(cx: &BuildCx, w: &mut WarnCheck) -> Result<()> {
     Ok(())
 }
 
+/// Reads the next page of `bundle`'s open warnings.
+async fn load_open_step(cx: &BuildCx, bundle: &str, w: &mut WarnCheck, cursor: i64) -> Result<()> {
+    let bundle = bundle.to_string();
+    let page = cx
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(open_page(c, "bundle_id", Some(&bundle), cursor)?))
+        .await?;
+    w.open_at = (page.len() >= OPEN_PER_STEP)
+        .then(|| page.last().map(|o| o.id))
+        .flatten();
+    let open = Arc::make_mut(&mut w.open);
+    for o in &page {
+        open.add(o);
+    }
+    Ok(())
+}
+
 async fn check_keys_step(
     cx: &BuildCx,
     ctx: &super::build::Ctx,
@@ -830,6 +881,7 @@ async fn check_keys_step(
     let keyset = cx.keys.clone();
     let fresh = ctx.mode == super::build::Mode::Fresh;
     let ordered_in = w.ordered.take();
+    let open = w.open.clone();
     let (ops, last, ordered_back) = cx
         .db
         .read(move |c| {
@@ -845,7 +897,7 @@ async fn check_keys_step(
                     None => ordered.insert(view.open_ordered()?),
                 };
                 for k in &keys {
-                    check_key_ordered(c, ord, &view, &matchers, &warn, k, &mut ops)?;
+                    check_key_ordered(c, ord, &view, &matchers, &warn, &open, k, &mut ops)?;
                 }
             }
             let last = (keys.len() >= KEYS_PER_STEP)
@@ -882,6 +934,7 @@ async fn check_ips_step(
     let entries = cx.entries.clone();
     let warn = w.warn.clone();
     let at = w.ip_at.clone();
+    let open = w.open.clone();
     let (ops, next) = cx
         .db
         .read(move |c| {
@@ -889,7 +942,7 @@ async fn check_ips_step(
             let (rows, next) = ip_rules_page(c, &view, at)?;
             let ms: Vec<&Matcher> = matchers.values().flatten().collect();
             let mut ops = Vec::new();
-            check_ip_rows(c, &view, &bundle, &ms, &warn, &rows, &mut ops)?;
+            check_ip_rows(c, &view, &bundle, &ms, &warn, &open, &rows, &mut ops)?;
             Ok::<_, anyhow::Error>((ops, next))
         })
         .await?;
@@ -919,6 +972,11 @@ pub async fn check_step(cx: &BuildCx, ctx: &mut super::build::Ctx) -> Result<boo
             return Ok(false);
         }
         w.matchers = Some(Arc::new(std::mem::take(&mut w.loaded)));
+    }
+    if let Some(cursor) = w.open_at {
+        load_open_step(cx, &ctx.spec.id, &mut w, cursor).await?;
+        ctx.warn = Some(w);
+        return Ok(false);
     }
     let matchers = w.matchers.clone().unwrap_or_default();
     let no_ips = matchers.values().flatten().all(|m| m.ips.is_empty());
@@ -1344,16 +1402,35 @@ fn ip_rows_for_value(
     Ok(out)
 }
 
-/// One block key against the matchers, using a persistent [`OrderedEntries`] reader.
+/// One block key against the matchers, using a persistent [`OrderedEntries`] reader. `open`: the
+/// bundle's open warnings, of which those that no longer hold end.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "check step's connection, persistent reader, view, matchers, open warnings and ops"
+)]
 fn check_key_ordered(
     c: &Connection,
     src: &mut OrderedEntries,
     view: &View<'_>,
     matchers: &BTreeMap<String, Option<Matcher>>,
     warn: &BTreeMap<String, BTreeSet<String>>,
+    open: &OpenWarnings,
     key: &str,
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
+    let value = reverse_dotted(key);
+    let ip_range = IpRange::from_text(&value);
+    let hits: Vec<(&String, &Matcher, Option<String>, Option<String>)> = matchers
+        .iter()
+        .filter_map(|(id, m)| m.as_ref().map(|m| (id, m)))
+        .map(|(id, m)| {
+            let ip_hit = ip_range.as_ref().and_then(|r| m.matches_ip(r));
+            (id, m, m.matches_key(key), ip_hit)
+        })
+        .collect();
+    if !open.any(&value) && hits.iter().all(|(_, _, k, ip)| k.is_none() && ip.is_none()) {
+        return Ok(());
+    }
     let mut bad = 0u64;
     let rows = view.key_rules_ordered(src, key, &mut bad)?;
     // Feeds listing the key with a keyed block (not an exception).
@@ -1364,20 +1441,12 @@ fn check_key_ordered(
         }
         listing.entry(r.feed.clone()).or_insert(r);
     }
-    let value = reverse_dotted(key);
-    let ip_range = IpRange::from_text(&value);
-    let any_ip_hit = ip_range
-        .as_ref()
-        .is_some_and(|r| matchers.values().flatten().any(|m| m.matches_ip(r).is_some()));
-    let ip_listing = if any_ip_hit {
+    let ip_listing = if hits.iter().any(|(_, _, _, ip)| ip.is_some()) {
         ip_rows_for_value(src, view, &value)?
     } else {
         BTreeMap::new()
     };
-    for (id, m) in matchers {
-        let Some(m) = m else { continue };
-        let key_hit = m.matches_key(key);
-        let ip_hit = ip_range.as_ref().and_then(|r| m.matches_ip(r));
+    for (id, m, key_hit, ip_hit) in hits {
         let feeds: Vec<&String> = match m.kind {
             "warn" => warn.get(id).map(|fs| fs.iter().collect()).unwrap_or_default(),
             _ => view.spec.members.iter().map(|x| &x.feed).collect(),
@@ -1401,13 +1470,14 @@ fn check_key_ordered(
                         bundle: view.spec.id.clone(),
                     });
                 }
-                None => ops.push(WarnOp::Clear {
+                None if open.has(m, &value, f) => ops.push(WarnOp::Clear {
                     kind: m.kind,
                     by_bundle: id.clone(),
                     value: value.clone(),
                     feed: f.clone(),
                     bundle: view.spec.id.clone(),
                 }),
+                None => {}
             }
         }
     }
@@ -1461,13 +1531,19 @@ fn ip_row_keyed_outcome(
 }
 
 /// A page of the block bundle's IP rules against the matchers' ranges. A rule that left its feed
-/// isn't among them: [`ResolveJob`] resolves its warning after the build.
+/// isn't among them: [`ResolveJob`] resolves its warning after the build. `open`: as in
+/// [`check_key_ordered`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "check step's connection, view, bundle, matchers, open warnings, rows and ops"
+)]
 fn check_ip_rows(
     c: &Connection,
     view: &View<'_>,
     bundle: &str,
     matchers: &[&Matcher],
     warn: &BTreeMap<String, BTreeSet<String>>,
+    open: &OpenWarnings,
     rows: &[super::source::Row],
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
@@ -1506,13 +1582,14 @@ fn check_ip_rows(
                         bundle: bundle.to_string(),
                     });
                 }
-                None => ops.push(WarnOp::Clear {
+                None if open.has(m, &value, &r.feed) => ops.push(WarnOp::Clear {
                     kind: m.kind,
                     by_bundle: id.clone(),
                     value,
                     feed: r.feed.clone(),
                     bundle: bundle.to_string(),
                 }),
+                None => {}
             }
         }
     }
@@ -2380,17 +2457,13 @@ impl RecheckJob {
                         let (warn, _) = concerned_for(&model, &block);
                         let (rows, next) = ip_rules_page(c, &view, at)?;
                         let mut ops = Vec::new();
-                        check_ip_rows(c, &view, &block, &[&*matcher], &warn, &rows, &mut ops)?;
+                        // Holds only: the resolve stage ends the open warnings that went.
+                        let none = OpenWarnings::default();
+                        check_ip_rows(c, &view, &block, &[&*matcher], &warn, &none, &rows, &mut ops)?;
                         Ok::<_, anyhow::Error>((ops, next))
                     })
                     .await?;
-                apply_ops(
-                    &self.cx,
-                    ops.into_iter()
-                        .filter(|o| matches!(o, WarnOp::Hold { .. }))
-                        .collect(),
-                )
-                .await?;
+                apply_ops(&self.cx, ops).await?;
                 match next {
                     Some(at) => RStage::Ips { m, b, at },
                     None => self.next_block(m, b),
@@ -2991,6 +3064,129 @@ pub fn pairing_digest(model: &Model) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checks of a build end only the open warnings that no longer hold: with none open, what
+    /// matches nothing gives no change at all, however many feeds and allow bundles there are.
+    #[test]
+    fn only_open_warnings_that_no_longer_hold_are_ended() {
+        use crate::feeds::testkit;
+        use crate::store::record::tests::run;
+        use picket_rules::RuleType;
+        use picket_rules::classify::{Item, Line};
+        use picket_rules::formats::{DomainsAs, Format, parse_line};
+
+        let c = crate::store::control::tests::db();
+        let entries = testkit::memory(&c).unwrap();
+        let put = |feed: &str, lines: &[&str]| {
+            let recs = lines.iter().zip(1u64..).map(|(l, id)| {
+                let Line::Items(items) = parse_line(Format::Plain, DomainsAs::Subdomains, l, false) else {
+                    panic!("skipped {l}")
+                };
+                let [Item::Rule(r)] = items.as_slice() else {
+                    panic!("{l}: {items:?}")
+                };
+                testkit::rule(id, r, l, run(1))
+            });
+            testkit::seed(&c, entries.registry(), feed, Some(1), recs.collect()).unwrap();
+        };
+        put(
+            "f1",
+            &["hit.example", "miss.example", "10.1.0.0/16", "192.0.2.0/24"],
+        );
+        put("f2", &["miss.example"]);
+        put("ref", &["hit.example", "10.0.0.0/8"]);
+        let spec = |id: &str, purpose, feeds: &[&str]| Spec {
+            id: id.into(),
+            purpose,
+            members: feeds
+                .iter()
+                .zip(0u32..)
+                .map(|(f, position)| Member {
+                    feed: (*f).into(),
+                    position,
+                    types: vec![RuleType::Dns, RuleType::Ip],
+                    tier: Tier::Hot,
+                    downloaded: true,
+                })
+                .collect(),
+            max_shard_keys: 0,
+            hot_max_mib: None,
+            pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
+            def_hash: String::new(),
+        };
+        let matcher = |id: &str, purpose| Matcher::load(&entries, &c, &spec(id, purpose, &["ref"])).unwrap();
+        let matchers = BTreeMap::from([
+            ("al".to_string(), Some(matcher("al", BundlePurpose::Allow))),
+            ("wr".to_string(), Some(matcher("wr", BundlePurpose::Reference))),
+        ]);
+        // The reference bundle is checked for f1 only.
+        let warn = BTreeMap::from([("wr".to_string(), BTreeSet::from(["f1".to_string()]))]);
+        let block = spec("b", BundlePurpose::Block, &["f1", "f2"]);
+        let runs = Runs::from([("f1".into(), 1), ("f2".into(), 1)]);
+        let view = View::new(&entries, &block, &runs);
+
+        let check = |open: &OpenWarnings| {
+            let mut ops = Vec::new();
+            let mut src = view.open_ordered().unwrap();
+            for key in ["example.gone", "example.hit", "example.miss"] {
+                check_key_ordered(&c, &mut src, &view, &matchers, &warn, open, key, &mut ops).unwrap();
+            }
+            let (rows, _) = ip_rules_page(&c, &view, IpAt::START).unwrap();
+            assert_eq!(rows.len(), 2);
+            let ms: Vec<&Matcher> = matchers.values().flatten().collect();
+            check_ip_rows(&c, &view, "b", &ms, &warn, open, &rows, &mut ops).unwrap();
+            let mut holds = Vec::new();
+            let mut clears = Vec::new();
+            for op in ops {
+                match op {
+                    WarnOp::Hold {
+                        by_bundle,
+                        value,
+                        feed,
+                        ..
+                    } => holds.push((by_bundle, value, feed)),
+                    WarnOp::Clear {
+                        by_bundle,
+                        value,
+                        feed,
+                        ..
+                    } => clears.push((by_bundle, value, feed)),
+                }
+            }
+            (holds, clears)
+        };
+        let of = |v: &[(&str, &str, &str)]| -> Vec<(String, String, String)> {
+            v.iter()
+                .map(|(by, value, feed)| ((*by).into(), (*value).into(), (*feed).into()))
+                .collect()
+        };
+        let held = of(&[
+            ("al", "hit.example", "f1"),
+            ("wr", "hit.example", "f1"),
+            ("al", "10.1.0.0/16", "f1"),
+            ("wr", "10.1.0.0/16", "f1"),
+        ]);
+        assert_eq!(check(&OpenWarnings::default()), (held.clone(), Vec::new()));
+
+        let gone = of(&[
+            ("al", "gone.example", "f2"),
+            ("al", "miss.example", "f1"),
+            ("wr", "miss.example", "f1"),
+            ("al", "192.0.2.0/24", "f1"),
+        ]);
+        let mut open = OpenWarnings::default();
+        for (by_bundle, value, feed) in held.iter().chain(&gone) {
+            open.add(&OpenWarning {
+                id: 0,
+                kind: if by_bundle == "wr" { "warn" } else { "allow" }.into(),
+                by_bundle: by_bundle.clone(),
+                value: value.clone(),
+                feed: feed.clone(),
+                bundle: Some("b".into()),
+            });
+        }
+        assert_eq!(check(&open), (held, gone));
+    }
 
     fn index(ranges: Vec<(IpRange, &str)>) -> IpIndex {
         let mut acc = IpAcc::default();
