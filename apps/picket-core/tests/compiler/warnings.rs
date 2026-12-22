@@ -1623,3 +1623,149 @@ async fn compiled_totals_deduplicated_and_global_category_safety_checks() {
     })
     .await;
 }
+
+/// The warning check of a fresh, a full and an incremental build ends each open warning of its
+/// bundle that no longer holds, of a name or an address rule, keeps and refreshes those that do,
+/// and leaves another bundle's alone. Read before the build commits, so the re-check that follows
+/// some builds can't be what ended them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_kind_of_build_ends_the_warnings_that_no_longer_hold() {
+    use picket_core::scheduler::{HeavyJob, Priority};
+
+    let c = core().await;
+    manual_feed(&c, "rf", json!({"format": "plain"})).await;
+    save(&c, "rf", "hit.example\n10.0.0.0/8\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "rb",
+        json!({"id": "rb", "name": "rb", "purpose": "reference", "feeds": [{"feed": "rf"}]}),
+    )
+    .await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"safety_checks": {"security": ["rb"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    manual_feed(&c, "f", json!({"format": "plain", "category": "security"})).await;
+    save(&c, "f", "hit.example\nmiss.example\n10.1.0.0/16\n192.0.2.0/24\n").await;
+    let bundle = |max_shard_keys: u64| json!({"id": "b", "name": "b", "max_shard_keys": max_shard_keys, "feeds": [{"feed": "f"}]});
+
+    for mode in ["fresh", "full", "incremental"] {
+        idle(&c).await;
+        if mode == "incremental" {
+            // Both names and both address rules change.
+            save(&c, "f", "hit.example\n10.1.0.0/16\n").await;
+        }
+        // Only this test steps a build of the bundle: the heavy lane is held.
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (on, held) = tokio::sync::oneshot::channel::<()>();
+        c.state
+            .scheduler
+            .heavy
+            .submit_fn("test_hold", "lane", Priority::P0, move || async move {
+                on.send(()).ok();
+                wait.await.ok();
+                Ok(())
+            });
+        held.await.unwrap();
+        match mode {
+            "fresh" => put_entity(&c, "bundles", "b", bundle(1_000)).await,
+            "full" => put_entity(&c, "bundles", "b", bundle(2_000)).await,
+            _ => {}
+        }
+        // Every warning is open from before, more of them than one step reads.
+        c.state
+            .db
+            .write(|db| {
+                let tx = db.transaction()?;
+                tx.execute("DELETE FROM warnings", [])?;
+                let mut st = tx.prepare(
+                    "INSERT INTO warnings(kind, by_bundle_id, by_feed_id, value, feed_id, raw, bundle_id,
+                        first_seen, last_seen, status)
+                     VALUES ('warn', 'rb', 'rf', ?1, 'f', ?1, ?2, 'before', 'before', 'open')",
+                )?;
+                for i in 0..picket_core::compiler::warn::OPEN_PER_STEP {
+                    st.execute([format!("n{i}.other.example"), "b".to_string()])?;
+                }
+                for value in ["hit.example", "miss.example", "10.1.0.0/16", "192.0.2.0/24"] {
+                    for bundle in ["b", "elsewhere"] {
+                        st.execute([value, bundle])?;
+                    }
+                }
+                drop(st);
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        let mut job =
+            picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "b");
+        let mut checked = false;
+        loop {
+            let phase = job.phase_name();
+            if checked && phase != "warnings" {
+                break;
+            }
+            checked |= phase == "warnings";
+            assert_ne!(phase, "done", "{mode}: the build has a warning check");
+            job.step().await.unwrap();
+        }
+        assert_eq!(job.mode_name(), Some(mode));
+        let rows: Vec<(String, String, bool)> = c
+            .state
+            .db
+            .read(|db| {
+                let mut st = db.prepare(
+                    "SELECT value, status, last_seen <> 'before' FROM warnings
+                     WHERE bundle_id = 'b' AND value NOT LIKE '%.other.example' ORDER BY value",
+                )?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok::<_, anyhow::Error>(rows)
+            })
+            .await
+            .unwrap();
+        // An address rule that left its feed is the re-check's to end, after the commit.
+        let address = if mode == "incremental" {
+            ("open", false)
+        } else {
+            ("resolved", true)
+        };
+        // An incremental build looks at the changed names only.
+        let name_seen = mode != "incremental";
+        let want = [
+            ("10.1.0.0/16", "open", true),
+            ("192.0.2.0/24", address.0, address.1),
+            ("hit.example", "open", name_seen),
+            ("miss.example", "resolved", true),
+        ];
+        let want: Vec<(String, String, bool)> = want
+            .iter()
+            .map(|(v, s, seen)| ((*v).into(), (*s).into(), *seen))
+            .collect();
+        assert_eq!(rows, want, "{mode}");
+        let elsewhere: i64 = q(
+            &c,
+            "SELECT count(*) FROM warnings WHERE bundle_id = 'elsewhere' AND last_seen = 'before' AND status = 'open'",
+        )
+        .await;
+        assert_eq!(elsewhere, 4, "{mode}: another bundle's warnings are left alone");
+
+        // The build ends as usual, and what follows it resolves the address rule too.
+        while job.phase_name() != "done" {
+            job.step().await.unwrap();
+        }
+        drop(job);
+        go.send(()).unwrap();
+        idle(&c).await;
+        let open = open_findings(&c)
+            .await
+            .into_iter()
+            .filter(|w| w.3 == "b")
+            .map(|w| w.1);
+        assert_eq!(open.collect::<Vec<_>>(), ["10.1.0.0/16", "hit.example"], "{mode}");
+    }
+}
