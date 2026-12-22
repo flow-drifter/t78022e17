@@ -397,6 +397,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         category: "security",
         domain: "badcdn.example",
         name: "www.site.example",
+        stage: "cname",
         value: "tracker.badcdn.example",
         rule: "||tracker.badcdn.example^",
         line: 42,
@@ -662,6 +663,110 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       socket().emit({ type: "resync", data: {} });
     });
     expect(await screen.findByText("Evidence copy no longer retained")).toBeInTheDocument();
+  });
+
+  it.each([
+    { what: "an address hint", qtype: "HTTPS", stage: "svcb_hint", value: "198.51.100.9", noun: "SVCB/HTTPS address hint", checked: "HTTPS", type: "address" },
+    { what: "a target that reads like the hint", qtype: "SVCB", stage: "svcb", value: "198.51.100.9", noun: "SVCB/HTTPS target", checked: "SVCB", type: "name" },
+    { what: "an address", qtype: "A", stage: "answer_ip", value: "198.51.100.9", noun: "answer IP", checked: "A", type: "address" },
+    { what: "an IPv4 address of an AAAA answer", qtype: "AAAA", stage: "answer_ip", value: "198.51.100.9", noun: "answer IP", checked: "AAAA", type: "address" },
+    { what: "the query name", qtype: "HTTPS", stage: "query", value: "front.example", noun: null, checked: null, type: null },
+  ])("checks a retro-match at the stage Core matched, on the triggering copy only: $what", async ({ qtype, stage, value, noun, checked, type }) => {
+    const alert = {
+      id: 510,
+      kind: "category_answered",
+      dedupe_key: "category_answered:feed:sec:e-home:tablet:front.example",
+      title: "Tablet got an answer for front.example, which feed sec now blocks",
+      type: "security",
+      area: "traffic",
+      severity: "warning",
+      edge: "e-home",
+      bundle: null,
+      feed: "sec",
+      feed_provider: null,
+      first_seen: "2026-12-18T10:00:00Z",
+      last_seen: "2026-12-18T10:00:00Z",
+      count: 2,
+      state: "open",
+      resolved_by_hand: false,
+      details: { source: "feed", feed: "sec", name: "front.example", domain: "front.example", stage, value, rule: "/retro/", run: 3, record: "rec-trigger" },
+    };
+    // Both copies hold the value at every stage: only Core's says which one the rule matched.
+    const held = { qname: "front.example", qtype, decision: "allow", reason: { step: 6 }, answers: ["198.51.100.9"], targets: ["198.51.100.9"] };
+    const copies = [
+      makeEvidenceCopy({ ...held, id: "rec-trigger", seq: 2 }),
+      makeEvidenceCopy({ ...held, id: "rec-other", seq: 1 }),
+    ];
+    const profile = { id: "kids", name: "Kids", allow: [], block: ["block-sec"], trial_bundles: [], forward_zones: [], lookup_providers: [] };
+    const api = mockApi([
+      { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/510", body: { alert, history: [], history_dropped: 0, device_context: null, device_id: null } },
+      {
+        method: "GET",
+        path: "/alerts/510/evidence",
+        body: { items: copies, next_cursor: null, total: 2, examples: [], counts: {}, incomplete: false, answers: [], rule: null },
+      },
+      {
+        method: "GET",
+        path: /^\/alerts\/510\/evidence\/rec-/,
+        body: (c: Call) => ({ item: copies.find((copy) => c.path.endsWith(copy.id)), answers: [] }),
+      },
+      { method: "GET", path: "/profiles", body: { items: [profile], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: { items: [{ id: "block-sec", name: "Security blocks", purpose: "block", feeds: [{ feed: "sec" }] }], next_cursor: null },
+      },
+      { method: "GET", path: "/feeds", body: { items: [{ id: "sec", name: "Sec", format: "adblock", category: "security" }], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-sec/explain",
+        body: (c: Call) => ({
+          bundle: "block-sec",
+          name: c.query.get("name") ?? "",
+          step: "query",
+          built: "same",
+          feed_runs: { sec: 3 },
+          represents: { kind: "current_feeds", head: null, built_at: null },
+          // An address range, as Core applies it: to addresses only.
+          ...(c.query.get("name") === "198.51.100.9" && c.query.get("value_type") !== "name"
+            ? { outcome: "block", matches: [{ feed: "sec", line: 9, role: "decisive", rule: "198.51.100.0/24" }] }
+            : { outcome: "none", matches: [] }),
+        }),
+      },
+    ]);
+    const explained = () =>
+      api.calls.filter((c) => c.path === "/bundles/block-sec/explain").map((c) => ["name", "qtype", "value_type"].map((k) => c.query.get(k)));
+    const check = async (id: string) => {
+      const copy = (await screen.findByRole("heading", { name: `Evidence copy · ${id}` })).closest("section")!;
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: /Check current feeds/i })).not.toHaveAttribute("aria-disabled", "true"),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+      await screen.findByText(/Evaluated against current feeds/i);
+      await waitFor(() => expect(screen.queryByText(/^Checking current feeds for/i)).not.toBeInTheDocument());
+      return copy;
+    };
+
+    renderLive("/alerts/510/evidence/rec-trigger");
+    openSocket();
+    const trigger = await check("rec-trigger");
+    // The retro-match is shown beside the recorded decision, never as its reason.
+    expect(factValue(trigger, "Recorded decision")).toBe("Allowed");
+    expect(factValue(trigger, "Matched stage")).toBeNull();
+    expect(factValue(trigger, "Matched value")).toBe(noun ? value : null);
+    const headings = screen.queryAllByRole("heading", { name: /^Response check/ }).map((h) => h.textContent);
+    expect(headings).toEqual(noun ? [`Response check · ${noun} ${value} (${checked})`] : []);
+    expect(screen.queryAllByText("198.51.100.0/24")).toHaveLength(type === "address" ? 1 : 0);
+    const query = ["front.example", qtype, null];
+    expect(explained()).toEqual(noun ? [query, [value, checked, type]] : [query]);
+
+    const before = explained().length;
+    fireEvent.click(within(trigger).getByRole("button", { name: "Next copy" }));
+    const other = await check("rec-other");
+    expect(factValue(other, "Matched value")).toBeNull();
+    expect(screen.queryByRole("heading", { name: /^Response check/ })).not.toBeInTheDocument();
+    expect(explained().slice(before)).toEqual([query]);
   });
 
   it("evaluates query-name ladder before answer checks (forwarded skips answer check; response_checks=all checks .local CNAME without local-name false positive; svcb 500 yields Unknown; wire_mismatch has no noise)", async () => {

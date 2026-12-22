@@ -367,6 +367,97 @@ async fn retro_match_checks_names_at_each_stage_and_counts_them_once() {
     assert_eq!(s.metric_total("retro_hits", "\"feed\":\"f-sec\"").await, 12.0);
 }
 
+/// The alert a retro-match raises names the stage its record's value matched at, so a hint, a
+/// target that reads like an address and an ordinary address are told apart: each with the rule
+/// and the value of the same match, the earliest record's when an alert has several.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_alerts_name_the_matched_stage() {
+    let s = Setup::new(None).await;
+    // In the middle of an hour that has closed, so every record is of the same hour.
+    let then = hour_start(&(Timestamp::now() - jiff::SignedDuration::from_mins(150)))
+        + jiff::SignedDuration::from_mins(30);
+    let mut lines = Vec::new();
+    let mut add = |seq: u64, qname: &str, qtype: &str, answers: &[&str], target: Option<&str>| {
+        // Later records first: the earliest of an alert's matches is the one it shows.
+        let at = then - jiff::SignedDuration::from_millis(seq.cast_signed());
+        let mut r = s.q("b-g", seq, at, qname, "allow", Value::Null);
+        r["qtype"] = json!(qtype);
+        r["answers"] = json!(answers);
+        r["targets"] = target.into_iter().collect();
+        lines.push(r);
+    };
+    add(1, "plain.example", "A", &["198.51.100.20"], None);
+    add(2, "mapped.example", "AAAA", &["198.51.100.21"], None);
+    add(3, "hint-https.example", "HTTPS", &["198.51.100.22"], None);
+    add(4, "hint-svcb.example", "SVCB", &["198.51.100.22"], None);
+    // One rule matches the hint and the target: two values, so two matches, of an alert each.
+    add(5, "both-https.example", "HTTPS", &["10.9.8.7"], Some("10.9.8.7"));
+    add(6, "both-svcb.example", "SVCB", &["10.9.8.6"], Some("10.9.8.6"));
+    // One alert for the domain: first the name asked for, then, earlier, a target.
+    add(7, "www.later.example", "A", &[], None);
+    add(8, "front.example", "HTTPS", &[], Some("svc.later.example"));
+    // A query for a name that reads like an address.
+    add(9, "10.9.8.5", "A", &[], None);
+    s.post(lines).await;
+    s.drain().await;
+    analysis::drain_retro(&s.c.state).await.unwrap();
+    // Each alert: the type its value is checked with, its domain, then the name asked for, the
+    // stage, the value and the rule shown.
+    let want = r"
+        A      plain.example       plain.example       answer_ip  198.51.100.20      ||198.51.100.20^
+        AAAA   mapped.example      mapped.example      answer_ip  198.51.100.21      ||198.51.100.21^$dnstype=AAAA
+        HTTPS  hint-https.example  hint-https.example  svcb_hint  198.51.100.22      ||198.51.100.22^$dnstype=HTTPS|SVCB
+        SVCB   hint-svcb.example   hint-svcb.example   svcb_hint  198.51.100.22      ||198.51.100.22^$dnstype=HTTPS|SVCB
+        HTTPS  both-https.example  both-https.example  svcb_hint  10.9.8.7           /^10\.9\.8\.[567]$/
+        HTTPS  10.9.8.7            both-https.example  svcb       10.9.8.7           /^10\.9\.8\.[567]$/
+        SVCB   both-svcb.example   both-svcb.example   svcb_hint  10.9.8.6           /^10\.9\.8\.[567]$/
+        SVCB   10.9.8.6            both-svcb.example   svcb       10.9.8.6           /^10\.9\.8\.[567]$/
+        A      10.9.8.5            10.9.8.5            query      10.9.8.5           /^10\.9\.8\.[567]$/
+        HTTPS  later.example       front.example       svcb       svc.later.example  ||svc.later.example^$dnstype=HTTPS
+    ";
+    let want: Vec<Vec<&str>> = want
+        .lines()
+        .map(|l| l.split_whitespace().collect())
+        .filter(|l: &Vec<_>| !l.is_empty())
+        .collect();
+    let mut rules = vec!["||ads.example^", "||tracker.example^", "||198.51.100.7^"];
+    rules.push("||www.later.example^");
+    rules.extend(want.iter().map(|w| w[5]));
+    rules.dedup();
+    save(&s.c, "f-sec", &format!("{}\n", rules.join("\n"))).await;
+    let hits = analysis::drain_retro(&s.c.state).await.unwrap();
+    assert_eq!(hits, 11, "both matches of later.example, one of each other alert");
+    for w in want {
+        let key = picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Feed("f-sec"),
+            Some((&s.edge.id, "tablet")),
+            w[1],
+        );
+        let a = s.alert(&key).await.expect(w[1]);
+        let got = ["domain", "name", "stage", "value", "rule"].map(|k| a["details"][k].as_str());
+        assert_eq!(
+            got.to_vec(),
+            w[1..].iter().copied().map(Some).collect::<Vec<_>>(),
+            "{a}"
+        );
+        // Explain, asked as the stage says, finds the match again.
+        let kind = match w[3] {
+            "answer_ip" | "svcb_hint" => "address",
+            _ => "name",
+        };
+        let path = format!(
+            "/bundles/b1/explain?name={}&qtype={}&value_type={kind}",
+            w[4], w[0]
+        );
+        let (status, explained) = get(&s.c, &path).await;
+        assert_eq!(
+            (status.as_u16(), &explained["outcome"]),
+            (200, &json!("block")),
+            "{path}: {explained}"
+        );
+    }
+}
+
 /// Partitions an older release created (log schema 2, without this release's columns) are
 /// analysed and retro-matched like new ones, including records appended to them after the
 /// upgrade (README §2 Compatibility; storage.md §5: partitions are never migrated).
