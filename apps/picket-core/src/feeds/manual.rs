@@ -75,6 +75,9 @@ pub enum SaveError {
     /// `base_version` isn't the file's current version.
     #[error("the file changed since it was read (version {current}); reload it and save again")]
     Conflict { current: String },
+    /// The file would make these broad blocks effective, and the save asked to review them (`409`).
+    #[error("the file would make broad blocks effective; review them, then save again without review_broad")]
+    Broad(crate::compiler::broad::BroadReview),
     /// The feed was deleted and created again with its id while the write was in progress
     /// (`409`).
     #[error("the feed was deleted and created again while the file was saved; reload it and save again")]
@@ -605,11 +608,13 @@ pub(crate) fn spool_reader(
     Ok(Box::new(body::Capped::new(inner, cap)))
 }
 
-/// `PUT feeds/{id}/file?base_version=…`: `body` is the file.
+/// `PUT feeds/{id}/file?base_version=…`: `body` is the file. `review_broad`: refused when it would
+/// make broad blocks effective ([`crate::compiler::broad`]).
 pub async fn save(
     state: &SharedState,
     feed: &str,
     base_version: Option<String>,
+    review_broad: bool,
     body: axum::body::Body,
     encoding: Option<&str>,
     actor: Actor,
@@ -641,6 +646,12 @@ pub async fn save(
     .map_err(|e| anyhow::anyhow!("the save failed: {e}"))??;
     let (current, base) = observe(state, feed, accepted.source_gen, Needs::File).await?;
     check_base(current.as_ref(), base_version.as_deref())?;
+    if review_broad
+        && let Some(found) =
+            crate::compiler::broad::review_feed(state, &accepted.def, file.path().to_path_buf()).await?
+    {
+        return Err(SaveError::Broad(found));
+    }
     store_and_check(state, feed, file, current, base, actor).await
 }
 

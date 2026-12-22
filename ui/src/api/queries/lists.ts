@@ -549,11 +549,14 @@ export function useDiscardFeedRun() {
 export function useSaveFeedFile() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, content, baseVersion }: { id: string; content: string; baseVersion?: string }): Promise<SaveResult> =>
+    mutationFn: ({ id, content, baseVersion, reviewBroad = false }: { id: string; content: string; baseVersion?: string; reviewBroad?: boolean }): Promise<SaveResult> =>
       entityWrite("feeds", id, () =>
         request<SaveResult>("PUT", `/feeds/${encodeURIComponent(id)}/file`, {
           body: new Blob([content], { type: "text/plain; charset=utf-8" }),
-          query: baseVersion ? { base_version: baseVersion } : undefined,
+          query: {
+            ...(baseVersion ? { base_version: baseVersion } : {}),
+            ...(reviewBroad ? { review_broad: true } : {}),
+          },
         }),
       ),
     onSettled: (_data, _err, vars) => {

@@ -1170,6 +1170,7 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         e @ (E::Conflict { .. } | E::Replaced | E::Edited(_)) => {
             ApiError::new(StatusCode::CONFLICT, "conflict", e.to_string())
         }
+        E::Broad(found) => ApiError::broad_blocks(&found),
         e @ E::TooLarge(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e.to_string()),
         e @ E::Encoding(_) => ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -1196,6 +1197,11 @@ pub struct FileSaveQuery {
     /// The version the file was edited from (`GET feeds/{id}/file`'s `version`). Left out only
     /// while the feed has no file (the first save); any other than the current one: 409.
     pub base_version: Option<String>,
+    /// Refuse the save with `409 broad_blocks_review` when the file would make blocks of a whole
+    /// top-level domain, a public suffix or most names effective in a block bundle that lists the
+    /// feed, `details` naming them. Send it again without this once they are reviewed.
+    #[serde(default)]
+    pub review_broad: bool,
 }
 
 async fn put_file(
@@ -1211,6 +1217,7 @@ async fn put_file(
         &s,
         &id,
         q.base_version,
+        q.review_broad,
         body,
         encoding(&headers).as_deref(),
         actor(peer),

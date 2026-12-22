@@ -16,6 +16,7 @@
 //! | [`commit`] | the one transaction that publishes a version |
 //! | [`tier`] | hot/cold placement, ranking, re-rank, promotions |
 //! | [`guard`] | guardrail alerts (`broad_block`, `broad_allow`, `bundle_guardrail`) |
+//! | [`broad`] | the broad blocks an edit would make effective, for review before it is saved |
 //! | [`warn`] | compile-time warnings from warn and allow bundles (bundles.md §3) |
 //! | [`budget`] | per-edge heads within `bundle_budget_mib`, the overlays on each edge (bundles.md §2 Budget, §5) |
 //! | [`retention`] | versions and their blobs, kept while pinned, current or in use (storage.md §4) |
@@ -55,6 +56,7 @@
 
 pub mod api;
 pub mod assemble;
+pub mod broad;
 pub mod budget;
 pub mod build;
 pub mod commit;

@@ -56,6 +56,7 @@ import {
 } from "../../console/primitives";
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   BUNDLE_TIER_LABEL,
   BUNDLE_TIER_OPTIONS,
@@ -957,6 +958,7 @@ function BundleSettingsPanel({
   const [draft, setDraft] = useState<BundleSettingsDraft | null>(null);
   const [conflict, setConflict] = useState<BundleConflictState | null>(null);
   const [saveError, setSaveError] = useState("");
+  const broad = useBroadReview();
   const base = draft?.base ?? bundle;
   const savedFeeds = base.feeds ?? [];
 
@@ -987,10 +989,12 @@ function BundleSettingsPanel({
     setDraft(null);
     setConflict(null);
     setSaveError("");
+    broad.clear();
   }
 
   function patchDraft(update: (prev: BundleSettingsDraft) => BundleSettingsDraft) {
     setSaveError("");
+    broad.clear();
     setDraft((prev) =>
       update(
         prev ?? {
@@ -1089,12 +1093,18 @@ function BundleSettingsPanel({
       ? mergeBundleEdits(base, mine, reviewedConflict.current, supportsMemoryCap, supportsSuricata)
       : mine;
     try {
-      const outcome = await saveBundle.mutateAsync({ id: bundle.id, body, base: effectiveBase });
+      const outcome = await saveBundle.mutateAsync({
+        id: bundle.id,
+        body,
+        base: effectiveBase,
+        flags: broad.reviewBroad ? { review_broad: true } : undefined,
+      });
       resetDraft();
       const warnIssues = outcome.warnings.filter((w) => w.severity === "warning");
       onWarnings(warnIssues);
       notify(`Bundle saved${warningCountSuffix(warnIssues.length)}`);
     } catch (e) {
+      if (broad.take(e)) return;
       if (e instanceof StaleEntity || isIntentChangedError(e)) {
         const latestRaw =
           e instanceof StaleEntity && e.current && typeof e.current === "object"
@@ -1175,12 +1185,18 @@ function BundleSettingsPanel({
       <BundleWarningsNote warnings={warnings} onDismiss={() => onWarnings([])} />
       <InlineEdit
         dirty={dirty}
+        submit={broad.review ? "Save anyway" : undefined}
         submitDisabled={Boolean(effectiveConflict)}
         error={saveError}
         cancel={resetDraft}
         apply={() => saveWithBase(null)}
         footerNote={
-          effectiveConflict && (
+          <>
+            <BroadReviewNote
+              review={broad.review}
+              feedName={(id) => feeds.find((f) => f.id === id)?.name ?? id}
+            />
+            {effectiveConflict && (
             <EntityConflictBanner
               title={effectiveConflict.count > 1 ? "Bundle changed again elsewhere" : "Bundle changed elsewhere"}
               message={formatConflictMessage("bundle", effectiveConflict.fields, effectiveConflict.count)}
@@ -1193,7 +1209,8 @@ function BundleSettingsPanel({
                 void saveWithBase(effectiveConflict).catch((err: unknown) => setSaveError(errorMessage(err)))
               }
             />
-          )
+            )}
+          </>
         }
       >
         <label className="field">

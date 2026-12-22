@@ -263,6 +263,11 @@ pub struct BundleSaveQuery {
     /// refused with `409 intent_changed` unless the bundle still has it, so nothing written since
     /// that read is lost. Left out, the save is unconditional.
     pub base_revision: Option<String>,
+    /// Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a
+    /// block bundle would make blocks of a whole top-level domain, a public suffix or most names
+    /// effective, `details` naming them. Send it again without this once they are reviewed.
+    #[serde(default)]
+    pub review_broad: bool,
 }
 
 impl BundleSaveQuery {
@@ -473,7 +478,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
         EntityKind::Bundle => routes.route(
             put.query::<BundleSaveQuery>().err(
                 "409",
-                "`intent_changed`: base_revision no longer matches the bundle; read it again. Nothing changed.",
+                "`intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. Nothing changed.",
             ),
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,
@@ -481,6 +486,12 @@ fn entity_routes(r: EntityRoute) -> Routes {
                   ApiQuery(q): ApiQuery<BundleSaveQuery>,
                   ApiJson(body): ApiJson<Value>| async move {
                 let opts = q.opts()?;
+                if q.review_broad
+                    && let Some(found) =
+                        crate::compiler::broad::review_bundle(&s, &id, body.clone()).await?
+                {
+                    return Err(ApiError::broad_blocks(&found));
+                }
                 update_entity(s, kind, actor(peer), id, opts, body).await
             },
         ),

@@ -91,6 +91,54 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     }));
   });
 
+  it("shows the broad blocks a new member makes effective before saving it", async () => {
+    const bundle = { id: "blk-1", name: "Main Block", purpose: "block", pattern_budget_mib: 32, revision: "rev-1", feeds: [] };
+    const review = {
+      total: 3,
+      rules: [
+        { feed: "ads", rule: "||pl.ua^", line: 7, breadth: "public_suffix" },
+        { feed: "ads", rule: "||com^", line: null, breadth: "broad" },
+      ],
+    };
+    const detail = baseBundleDetail();
+    const api = mockApi([
+      { method: "GET", path: "/bundles", body: { items: [bundle], next_cursor: null } },
+      { method: "GET", path: "/bundles/blk-1", body: bundle },
+      { method: "GET", path: "/bundle-status", body: [detail] },
+      { method: "GET", path: "/bundles/blk-1/status", body: detail },
+      { method: "GET", path: "/feeds", body: { items: [{ id: "ads", name: "Ad list", format: "adblock" }], next_cursor: null } },
+      {
+        method: "PUT",
+        path: "/bundles/blk-1",
+        body: (call: Call) =>
+          call.query.get("review_broad") === "true"
+            ? reply(409, { error: { code: "broad_blocks_review", message: "review", details: review } })
+            : { entity: call.body as BundleDef, warnings: [] },
+      },
+    ]);
+    const puts = () => api.calls.filter((c) => c.method === "PUT");
+
+    renderLive("/bundles/blk-1/settings");
+    const member = await screen.findByRole("checkbox", { name: /Ad list/ });
+    fireEvent.click(member);
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(await screen.findByText("This change makes 3 broad blocks effective")).toBeInTheDocument();
+    expect(screen.getByText("||pl.ua^").closest("li")).toHaveTextContent("||pl.ua^ in Ad list, line 7 (public suffix)");
+    expect(screen.getByText("||com^")).toBeInTheDocument();
+    expect(screen.getByText("And 1 more.")).toBeInTheDocument();
+    expect(screen.queryByText(/changed elsewhere/)).not.toBeInTheDocument();
+
+    // Another edit asks for a new review.
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed" } });
+    expect(screen.queryByText("||pl.ua^")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Save anyway" }));
+    expect(await screen.findByText("Bundle saved")).toBeInTheDocument();
+    expect(puts().map((c) => c.query.get("review_broad"))).toEqual(["true", "true", null]);
+    expect(puts().at(-1)?.body).toMatchObject({ name: "Renamed", feeds: [{ feed: "ads" }] });
+  });
+
   it("supports per-feed storage tiers, preserves options on reselect, and renders Overview memory/storage/dry-run (#1322)", async () => {
     let savedBundle: BundleDef = {
       id: "blk-1",

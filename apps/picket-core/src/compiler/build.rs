@@ -1058,8 +1058,12 @@ impl BuildJob {
 
     /// Classifies a page of entries: keys into the work table, touched parts, guardrail checks.
     async fn absorb(&mut self, m: &spec::Member, compiled: &[RuleType], entries: Vec<Entry>) -> Result<()> {
+        let entries_store = self.cx.entries.clone();
+        let db = self.cx.db.clone();
         let ctx = self.ctx()?;
         let mut keys: Vec<String> = Vec::new();
+        // `$badfilter` rules that left: what they cancelled may be in force again.
+        let mut lifted: Vec<picket_rules::Rule> = Vec::new();
         ctx.stats.entries_read += entries.len() as u64;
         for e in &entries {
             let (rule_type, kind, key, flags, value_json, added) = match e {
@@ -1116,6 +1120,26 @@ impl BuildJob {
             }
             if added {
                 super::guard::check_entry(ctx, m, rt, kind, key, flags, value_json);
+            } else if kind == picket_rules::Kind::Badfilter.as_str()
+                && let Ok(b) = picket_rules::Rule::from_stored(rt.as_str(), kind, key, flags, value_json)
+            {
+                lifted.push(b);
+            }
+        }
+        if !lifted.is_empty() {
+            let (spec, runs, feed) = (ctx.spec.clone(), ctx.runs.clone(), m.feed.clone());
+            let restored = db
+                .read(move |c| {
+                    let view = View::new(&entries_store, &spec, &runs);
+                    super::guard::restored(c, &view, &feed, &lifted)
+                })
+                .await?;
+            for r in restored {
+                if let Some(m) = ctx.spec.member(&r.feed).cloned() {
+                    let o = &r.order;
+                    let rt = r.rule.rule_type;
+                    super::guard::check_entry(ctx, &m, rt, o.kind, &o.key, o.flags, &o.value_json);
+                }
             }
         }
         keys.sort();

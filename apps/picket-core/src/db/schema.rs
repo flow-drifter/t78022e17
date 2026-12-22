@@ -2468,8 +2468,8 @@ CREATE TABLE cold_share_state (
 -- suffix below the top level, the durable affected set behind that pair's grouped
 -- `bundle_guardrail` alerts (ICANN as Warning under `public_suffix`, private-section entries as
 -- Info under `public_suffix_private`). A row goes when its rule leaves the bundle (or the feed,
--- or the bundle, goes). alerted: the alert has shown this rule's suffix; a suffix no row of which
--- is alerted is newly affected and reopens a resolved alert.
+-- or the bundle, goes) or a `$badfilter` cancels it. alerted: the alert has shown this rule's
+-- suffix; a suffix no row of which is alerted is newly affected and reopens a resolved alert.
 CREATE TABLE bundle_psl_hits (
     bundle_id TEXT NOT NULL,
     feed_id TEXT NOT NULL,

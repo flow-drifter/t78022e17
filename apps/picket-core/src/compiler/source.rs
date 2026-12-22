@@ -220,6 +220,29 @@ impl<'a> View<'a> {
         self.key_rules_from(&self.entries.open(c), key, bad)
     }
 
+    /// The rules the view takes stored under exactly `key` (an address rule under its text), with
+    /// the `$badfilter` rules targeting one: of every feed, or of `only`.
+    pub fn stored_at(
+        &self,
+        c: &Connection,
+        key: &str,
+        only: Option<&str>,
+        bad: &mut u64,
+    ) -> entries::Result<Vec<Row>> {
+        let feeds: Vec<FeedRun<'_>> = self
+            .pairs
+            .iter()
+            .copied()
+            .filter(|(f, _)| only.is_none_or(|o| o == *f))
+            .collect();
+        let mut out = Vec::new();
+        self.entries.open(c).at_key(&feeds, key, false, &mut |_, e| {
+            out.extend(self.row(e, bad));
+            ControlFlow::Continue(())
+        })?;
+        Ok(out)
+    }
+
     /// Preview candidates with a cumulative budget of live entries read, enforced before parsing,
     /// accumulating or sorting. `None` means the decision inputs are incomplete.
     pub fn preview_rules(

@@ -916,7 +916,7 @@ async fn bundle_feeds(
 /// Saves a small text as a manual feed's file through the normal save path.
 async fn write_text(state: &SharedState, feed: &str, text: &str, actor: Actor) -> CoreResult<()> {
     let body = axum::body::Body::from(text.to_string());
-    match super::manual::save(state, feed, None, body, None, actor).await {
+    match super::manual::save(state, feed, None, false, body, None, actor).await {
         Ok(_) => Ok(()),
         Err(super::manual::SaveError::Conflict { .. }) => Ok(()), // saved meanwhile
         Err(e) => Err(CoreError::Other(anyhow::anyhow!("{e}"))),
