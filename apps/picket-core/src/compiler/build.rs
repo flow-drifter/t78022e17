@@ -698,12 +698,13 @@ impl BuildJob {
         tracing::info!(bundle = %self.bundle, mode = mode.as_str(), reasons = ?request.reasons, "bundle build started");
         let now = self.cx.compiler.now(&self.cx.clock);
         let purpose = Action(spec.rules_action());
+        let isolate_feeds = spec.isolates_feeds();
         self.ctx = Some(Box::new(Ctx {
             incarnation,
             last_digest,
             order: None,
             rerank,
-            wide_pass: Some(WidePass::new(purpose)),
+            wide_pass: Some(WidePass::new(purpose, isolate_feeds)),
             spec,
             runs,
             pin,
@@ -714,6 +715,7 @@ impl BuildJob {
             now,
             wide: Arc::new(BundleWide {
                 purpose,
+                isolate_feeds,
                 ..BundleWide::default()
             }),
             wide_digest: String::new(),
@@ -1497,6 +1499,7 @@ enum WideAt {
 pub struct WidePass {
     at: WideAt,
     purpose: Action,
+    isolate_feeds: bool,
     exact: bool,
     orders: HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
     wanted: HashSet<source::OrderKey>,
@@ -1511,10 +1514,11 @@ pub struct WidePass {
 }
 
 impl WidePass {
-    pub fn new(purpose: Action) -> WidePass {
+    pub fn new(purpose: Action, isolate_feeds: bool) -> WidePass {
         WidePass {
             at: WideAt::Rewrites,
             purpose,
+            isolate_feeds,
             exact: false,
             orders: HashMap::new(),
             wanted: HashSet::new(),
@@ -1535,7 +1539,7 @@ impl WidePass {
     ) -> Result<Option<(BundleWide, HashSet<source::OrderKey>)>> {
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
-        let purpose = self.purpose.0;
+        let (purpose, isolate) = (self.purpose.0, self.isolate_feeds);
         match std::mem::replace(&mut self.at, WideAt::Done) {
             WideAt::Rewrites => {
                 let (rewrites, bad) = cx
@@ -1613,7 +1617,12 @@ impl WidePass {
                             let mut out = Vec::new();
                             for k in &page {
                                 let group = view.key_rules_ordered(&mut ordered, k, &mut bad)?;
-                                out.extend(compile::entity_candidates(purpose, &group, &mut copies)?);
+                                out.extend(compile::entity_candidates(
+                                    purpose,
+                                    isolate,
+                                    &group,
+                                    &mut copies,
+                                )?);
                             }
                             Ok::<_, anyhow::Error>((out, bad, ordered, copies))
                         })
@@ -1651,7 +1660,7 @@ impl WidePass {
                         let pats = view
                             .patterns(c, MAX_PATTERN_RULES, &mut bad)?
                             .map_err(|n| anyhow!("more than {n} pattern rules"))?;
-                        let cands = compile::entity_candidates(purpose, &pats, &mut copies)?;
+                        let cands = compile::entity_candidates(purpose, isolate, &pats, &mut copies)?;
                         Ok::<_, anyhow::Error>((cands, bad, copies))
                     })
                     .await?;
@@ -1686,7 +1695,7 @@ impl WidePass {
                             super::ipfold::read_groups(c, &bundle, &cursor, rows, &mut bad)?;
                         let mut out = Vec::new();
                         for g in &groups {
-                            out.extend(compile::entity_candidates(purpose, g, &mut copies)?);
+                            out.extend(compile::entity_candidates(purpose, isolate, g, &mut copies)?);
                         }
                         let next = next.map(|(fam, _)| {
                             if fam == cur.0 {
@@ -1718,6 +1727,7 @@ impl WidePass {
         (
             BundleWide {
                 purpose: self.purpose,
+                isolate_feeds: self.isolate_feeds,
                 orders: std::mem::take(&mut self.orders),
                 exact_orders: self.exact,
                 entities,

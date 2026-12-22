@@ -400,6 +400,77 @@ async fn serving_proposed_historical_and_source_selection_are_explicit() {
     c.stop.cancel();
 }
 
+/// A `$badfilter` cancels only its own feed's rules in every preview of a block bundle: the
+/// serving version (replayed from its published inputs), a proposed change of a member's rule
+/// types (evaluated from the feeds), and an older version whose member took other types.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn badfilters_stay_in_their_feed_across_serving_proposed_and_historical_previews() {
+    let (c, edge) = setup().await;
+    manual_feed(&c, "preview-other", json!({})).await;
+    let bundle = |other: Value| {
+        json!({"id":"preview-block","name":"Preview block","purpose":"block","feeds":[
+            {"feed":"preview-feed"},{"feed":"preview-other","rule_types":other}]})
+    };
+    put_entity(&c, "bundles", "preview-block", bundle(json!(["dns", "ip"]))).await;
+    save_feed(&c, "preview-other", "||cancelled.preview.demo^\n").await;
+    let served = |c: &Core| {
+        c.state
+            .edges
+            .publisher
+            .current(&edge.id)
+            .unwrap()
+            .manifest
+            .bundles["preview-block"]
+            .clone()
+    };
+    let old = served(&c);
+    // Each match of the deciding stage: its feed and role.
+    let roles = |r: &Value| -> Vec<(String, String)> {
+        let stages = r["stages"].as_array().unwrap();
+        let stage = stages.iter().find(|s| s["bundle"] == "preview-block").unwrap();
+        let mut v: Vec<(String, String)> = stage["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| (m["feed"].as_str().unwrap().into(), m["role"].to_string()))
+            .collect();
+        v.sort();
+        v
+    };
+    let cancelled = (
+        "preview-feed".to_string(),
+        json!({"overridden": "badfilter"}).to_string(),
+    );
+    let decisive = ("preview-other".to_string(), json!("decisive").to_string());
+
+    let mut b = body(&edge, "cancelled.preview.demo");
+    b["after"] = json!("proposed");
+    b["proposed_change"] =
+        json!({"kind":"bundle","id":"preview-block","op":"put","body":bundle(json!(["ip"]))});
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    assert_eq!(roles(&r["before"]), [cancelled.clone(), decisive.clone()]);
+    assert_eq!(r["after"]["outcome"], "answer", "{r}");
+    assert_eq!(roles(&r["after"]), std::slice::from_ref(&cancelled));
+
+    // The change saved: the older version still decides by the types it was built with, and
+    // proposing them again decides as it did.
+    put_entity(&c, "bundles", "preview-block", bundle(json!(["ip"]))).await;
+    common::settled(&c).await;
+    assert_ne!(served(&c), old);
+    b["proposed_change"]["body"] = bundle(json!(["dns", "ip"]));
+    let r = preview(&c, b.clone()).await;
+    assert_eq!(r["before"]["outcome"], "answer", "{r}");
+    assert_eq!(r["after"]["outcome"], "block_response", "{r}");
+    assert_eq!(roles(&r["after"]), [cancelled.clone(), decisive.clone()]);
+    b.as_object_mut().unwrap().remove("proposed_change");
+    b["after"] = json!({"head": old});
+    let r = preview(&c, b).await;
+    assert_eq!(r["after"]["outcome"], "block_response", "{r}");
+    assert_eq!(roles(&r["after"]), [cancelled, decisive]);
+    c.stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effects() {
     let (c, edge) = setup().await;

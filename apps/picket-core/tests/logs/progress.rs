@@ -194,7 +194,7 @@ async fn retro_match_steps_survive_a_stop_and_count_once() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||later.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||later.example^\n",
     )
     .await;
     // A stop just before the first step whose matches would commit.
@@ -259,7 +259,7 @@ async fn retro_match_evaluates_conditional_patterns_per_record() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||cond*.example^$dnstype=A\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||cond*.example^$dnstype=A\n",
     )
     .await;
     let hits = analysis::drain_retro(&s.c.state).await.unwrap();
@@ -290,7 +290,7 @@ async fn retro_match_checks_answer_addresses_with_their_record_type() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||198.51.100.8^$dnstype=A\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||198.51.100.8^$dnstype=A\n",
     )
     .await;
     let hits = analysis::drain_retro(&s.c.state).await.unwrap();
@@ -312,7 +312,9 @@ async fn retro_match_checks_names_at_each_stage_and_counts_them_once() {
     let s = Setup::new(None).await;
     let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
     let mut lines = Vec::new();
-    let mut rules = String::from("||ads.example^\n||tracker.example^\n||198.51.100.7^\n||198.51.100.9^\n");
+    let mut rules = String::from(
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||198.51.100.9^\n",
+    );
     // Each case's names are under a registrable domain of its own, so its alert counts its hits
     // alone (an address's alert is for the query name).
     let mut want: Vec<(String, Option<i64>)> = Vec::new();
@@ -420,7 +422,12 @@ async fn retro_match_alerts_name_the_matched_stage() {
         .map(|l| l.split_whitespace().collect())
         .filter(|l: &Vec<_>| !l.is_empty())
         .collect();
-    let mut rules = vec!["||ads.example^", "||tracker.example^", "||198.51.100.7^"];
+    let mut rules = vec![
+        "||ads.example^",
+        "||tracker.example^",
+        "||tracker.example^$badfilter",
+        "||198.51.100.7^",
+    ];
     rules.push("||www.later.example^");
     rules.extend(want.iter().map(|w| w[5]));
     rules.dedup();
@@ -499,7 +506,7 @@ async fn older_partitions_are_analysed_and_retro_matched() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||later.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||later.example^\n",
     )
     .await;
     assert_eq!(analysis::drain_retro(&s.c.state).await.unwrap(), 1);

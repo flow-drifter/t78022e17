@@ -72,7 +72,7 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n@@||ok.ads.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n@@||ok.ads.example^\n",
     )
     .await;
     let b1 = build(&s.c, "b1").await.expect("b1 head");
@@ -1584,7 +1584,7 @@ async fn a_hint_and_a_target_with_the_same_text_are_told_apart() {
 async fn capped_replays_are_incomplete_and_skip_the_self_check() {
     let s = Setup::new(None).await;
     let n = picket_core::logs::replay::MAX_CANDIDATES + 1;
-    let mut text = String::from("||ads.example^\n||tracker.example^\n");
+    let mut text = String::from("||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n");
     for i in 0..n {
         text.push_str(&format!(
             "||capped.example^$client=10.{}.{}.{}\n",
@@ -1624,7 +1624,7 @@ async fn compiled_patterns_share_one_budget_given_back_on_clear() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n/^ad[0-9]+\\.example$/\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n/^ad[0-9]+\\.example$/\n",
     )
     .await;
     let head = build(&s.c, "b1").await.expect("b1 head");
@@ -1689,15 +1689,10 @@ async fn a_version_an_edge_keeps_running_past_retention_attributes_completely() 
     save(
         &s.c,
         "f-sec",
-        "||tracker.example^\n||198.51.100.7^\n||new.example^\n",
+        "||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||new.example^\n",
     )
     .await;
-    save(
-        &s.c,
-        "f-priv",
-        "||tracker.example^$badfilter\n|tracker.example^\n",
-    )
-    .await;
+    save(&s.c, "f-priv", "|tracker.example^\n").await;
     let newer = build(&s.c, "b1").await.expect("newer head");
     assert_ne!(newer, old);
     // Everything is old enough to go, unless in use.
@@ -1831,7 +1826,7 @@ async fn the_self_check_compares_what_the_edge_could_evaluate() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n@@||ok.ads.example^\n||sub.ads.example^\n||tracker.example^\n||198.51.100.7^\n",
+        "||ads.example^\n@@||ok.ads.example^\n||sub.ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n",
     )
     .await;
     let b1 = build(&s.c, "b1").await.expect("b1 head");

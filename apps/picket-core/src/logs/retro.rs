@@ -74,8 +74,8 @@ use super::record::Rec;
 use super::replay::{ClientCtx, ReplayCaches, Value};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
 use crate::clock::Clock;
-use crate::compiler::source::OrderKey;
-use crate::config::model::Model;
+use crate::compiler::source::Row;
+use crate::config::model::{BundlePurpose, Model};
 use crate::entries::{Added as AddedBy, Entries, Entry, EntrySource};
 use crate::metrics::outbox::{self, Item};
 use crate::state::AppState;
@@ -680,26 +680,10 @@ impl<'a> StepMatch<'a> {
         if let Some(c) = self.evals.get(&entry.entry) {
             return c.clone();
         }
-        let matcher = self
-            .env
-            .caches
-            .matcher(picket_rules::BundlePurpose::Block, vec![entry.rule.clone()]);
+        let rows = vec![Row::alone(entry.feed.clone(), entry.rule.clone(), entry.entry)];
+        let matcher = self.env.caches.matcher(BundlePurpose::Block, &rows);
         let c = Arc::new(super::replay::Candidates {
-            rows: vec![crate::compiler::source::Row {
-                order: OrderKey {
-                    position: 0,
-                    line_no: 0,
-                    rule_type: entry.rule.rule_type.as_str(),
-                    kind: entry.rule.kind.as_str(),
-                    key: entry.rule.key.clone(),
-                    flags: entry.rule.flags.bits(),
-                    value_json: String::new(),
-                },
-                feed: entry.feed.clone(),
-                rule: entry.rule.clone(),
-                first_seen_at: String::new(),
-                entry_id: entry.entry,
-            }],
+            rows,
             formats: vec![None],
             matcher,
             partial: false,
@@ -724,7 +708,7 @@ impl<'a> StepMatch<'a> {
         };
         let takes = profile.block.iter().any(|b| {
             env.model.bundles.get(b).is_some_and(|def| {
-                def.purpose == crate::config::model::BundlePurpose::Block
+                def.purpose == BundlePurpose::Block
                     && def.feeds.iter().any(|f| {
                         f.feed == entry.feed
                             && f.rule_types.as_ref().is_none_or(|ts| {

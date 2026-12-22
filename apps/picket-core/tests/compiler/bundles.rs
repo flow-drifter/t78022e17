@@ -1556,18 +1556,167 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
         .await
         .unwrap();
     assert_eq!(state, "resolved");
-    // A `$badfilter` rule meets only its own key: the keys below it aren't read, nor cut.
+    // A `$badfilter` rule cancels nothing of another feed in a block bundle. Elsewhere it does,
+    // and meets only its own key: the keys below it aren't read, nor cut.
     save(&c, "qa", &format!("{blocks}||example.org^\n")).await;
     save(&c, "qb", "||example.org^$badfilter\n").await;
     build(&c, "qk1").await.unwrap();
-    let found = cancellations(&c, "qk1").await;
+    assert!(cancellations(&c, "qk1").await.is_empty());
+    put_entity(
+        &c,
+        "bundles",
+        "qk2",
+        json!({"id": "qk2", "name": "qk2", "purpose": "allow", "feeds": [{"feed": "qa"}, {"feed": "qb"}]}),
+    )
+    .await;
+    build(&c, "qk2").await.unwrap();
+    let found = cancellations(&c, "qk2").await;
     let w = &found["||example.org^$badfilter"];
     assert_eq!(w["exhaustive"], true, "{w}");
     assert_eq!(w["cancelled"], 1, "{w}");
-    let (state, _) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete")
-        .await
-        .unwrap();
-    assert_eq!(state, "resolved");
+    for key in [
+        "bundle_guardrail:qk1:cancel_scan_incomplete",
+        "bundle_guardrail:qk2:cancel_scan_incomplete",
+    ] {
+        assert!(alert(&c, key).await.is_none_or(|(state, _)| state == "resolved"));
+    }
+}
+
+/// In a block bundle a `$badfilter` rule cancels only rules of its own feed: another provider's
+/// identical block, pattern or IP rule stands, and so does its exception. Checked in both feed
+/// orders against written-out decisions, for incremental builds (a cancellation added or removed,
+/// with the other feed edited at the same time), a changed member rule type, and a build from
+/// scratch after each step. Other purposes keep one list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_badfilter_cancels_only_its_own_feeds_rules() {
+    let c = core().await;
+    manual_feed(&c, "fa", json!({})).await;
+    manual_feed(&c, "fb", json!({})).await;
+    let define = async |id: &str, purpose: &str, order: [&str; 2], fa_types: Value| {
+        let feeds: Vec<Value> = order
+            .iter()
+            .map(|f| match *f {
+                "fa" => json!({"feed": "fa", "rule_types": fa_types}),
+                f => json!({"feed": f}),
+            })
+            .collect();
+        put_entity(
+            &c,
+            "bundles",
+            id,
+            json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds}),
+        )
+        .await;
+    };
+    let all = json!(["dns", "ip"]);
+    let blocks = "||pl.ua^\n||both.example^\n||cond.example^\n||exc.example^\n@@||exc.example^\n\
+                  ||kept.example^\n@@||kept.example^\n||ad*.pat.example^\n||192.0.2.1^\n";
+    let own = "||pl.ua^$badfilter\n||both.example^$badfilter\n||cond.example^$badfilter,dnstype=AAAA\n\
+               @@||exc.example^$badfilter\n||ad*.pat.example^$badfilter\n||192.0.2.1^$badfilter\n";
+    let fa = format!("{blocks}{own}");
+    let fb = "||pl.ua^\n||both.example^\n||both.example^$badfilter\n@@||kept.example^$badfilter\n\
+              ||ad*.pat.example^\n||192.0.2.1^\n";
+    let queries = || {
+        [
+            Q::name("www.pl.ua"),
+            Q::name("both.example"),
+            Q::name("cond.example"),
+            Q {
+                qtype: 28,
+                ..Q::name("cond.example")
+            },
+            Q::name("exc.example"),
+            Q::name("kept.example"),
+            Q::name("ad1.pat.example"),
+            Q::ip("192.0.2.1"),
+        ]
+    };
+    // What each step edits, `fa`'s rule types, and the decision of each query above.
+    type Step = (
+        &'static str,
+        &'static str,
+        String,
+        String,
+        Value,
+        [&'static str; 8],
+    );
+    let steps: [Step; 5] = [
+        (
+            "both cancel, or only fa",
+            "fresh",
+            fa.clone(),
+            fb.into(),
+            all.clone(),
+            [
+                "block", "none", "block", "none", "block", "allow", "block", "block",
+            ],
+        ),
+        (
+            "fa's cancellations leave as fb's blocks do",
+            "incremental",
+            blocks.into(),
+            "||both.example^\n||both.example^$badfilter\n@@||kept.example^$badfilter\n".into(),
+            all.clone(),
+            [
+                "block", "block", "block", "block", "allow", "allow", "block", "block",
+            ],
+        ),
+        (
+            "fa's cancellations return as fb adds a condition's block",
+            "incremental",
+            fa.clone(),
+            "||cond.example^\n||cond.example^$badfilter,dnstype=A\n".into(),
+            all.clone(),
+            ["none", "none", "block", "block", "block", "allow", "none", "none"],
+        ),
+        (
+            "fa gives only its address rules",
+            "full",
+            fa.clone(),
+            fb.into(),
+            json!(["ip"]),
+            ["block", "none", "none", "none", "none", "none", "block", "block"],
+        ),
+        (
+            "fa gives every rule again",
+            "full",
+            fa.clone(),
+            fb.into(),
+            all.clone(),
+            [
+                "block", "none", "block", "none", "block", "allow", "block", "block",
+            ],
+        ),
+    ];
+    for (step, mode, fa, fb, types, want) in steps {
+        save(&c, "fa", &fa).await;
+        save(&c, "fb", &fb).await;
+        for (id, order) in [("iso-ab", ["fa", "fb"]), ("iso-ba", ["fb", "fa"])] {
+            define(id, "block", order, types.clone()).await;
+            // As the feeds changed, then from scratch.
+            for mode in [mode, "fresh"] {
+                if mode == "fresh" {
+                    let cx = picket_core::compiler::BuildCx::of(&c.state);
+                    picket_core::compiler::retire(&cx, id, None).await.unwrap();
+                }
+                let head = build(&c, id).await.unwrap();
+                let (_, st) = get(&c, &format!("/bundles/{id}/status")).await;
+                assert_eq!(st["stats"]["mode"], mode, "{step}: {id}: {st}");
+                let (bundle, pages, _) = load(&c, &head);
+                let reference = reference(&c, id).await;
+                for (q, want) in queries().iter().zip(want) {
+                    assert_eq!(decide(&bundle, &pages, q), want, "{step}: {id}: {mode}: {q:?}");
+                    assert_eq!(decide_ref(&reference, q), want, "{step}: {id}: reference: {q:?}");
+                }
+            }
+        }
+    }
+    // An allow bundle's feeds are one list: fa's cancellation takes fb's rule out too.
+    define("iso-allow", "allow", ["fa", "fb"], all).await;
+    let head = build(&c, "iso-allow").await.unwrap();
+    let (bundle, pages, _) = load(&c, &head);
+    assert_eq!(decide(&bundle, &pages, &Q::name("www.pl.ua")), "none");
+    assert_eq!(decide(&bundle, &pages, &Q::ip("192.0.2.1")), "none");
 }
 
 /// #1477: exceptions meet the IP ranges (`plain` addresses and CIDR blocks) of other feeds: one
@@ -2759,7 +2908,7 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
     save(
         &c,
         "cb",
-        "@@||example.org^\n@@||a1.example^\n@@||a2.example^\n@@||a3.example^\n||b1.example^$badfilter\n",
+        "@@||example.org^\n@@||a1.example^\n@@||a2.example^\n@@||a3.example^\n@@||b1.example^\n",
     )
     .await;
     build(&c, "c1").await.unwrap();
@@ -2839,8 +2988,8 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
             "@@||a1.example^",
             "@@||a2.example^",
             "@@||a3.example^",
-            "@@||example.org^",
-            "||b1.example^$badfilter"
+            "@@||b1.example^",
+            "@@||example.org^"
         ]
     );
     assert_eq!(get(&c, "/bundles/c1/cancellations?feed=ca").await.1["total"], 0);
@@ -2848,7 +2997,7 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
     assert_eq!(get(&c, "/bundles/c1/cancellations?cursor=bad").await.0, 400);
 
     // A cancelling rule leaves: the summary follows, no new occurrence.
-    let fewer = "@@||example.org^\n@@||a1.example^\n@@||a2.example^\n||b1.example^$badfilter\n";
+    let fewer = "@@||example.org^\n@@||a1.example^\n@@||a2.example^\n@@||b1.example^\n";
     save(&c, "cb", fewer).await;
     build(&c, "c1").await.unwrap();
     let a = alert_of(&c, &cancel_key("c1", "cb")).await;

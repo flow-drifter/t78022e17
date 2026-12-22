@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::common::*;
-use picket_rules::matcher::BundlePurpose;
+use picket_rules::matcher::{BundleMatcher, BundlePurpose};
 
 fn corpus_tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -164,14 +164,37 @@ fn check_case(
     queries: &[Query],
     failures: &mut Vec<String>,
 ) {
-    let parsed = parse_rules(rules);
-    let reference = reference(purpose, parsed.clone());
+    check_rules(
+        title,
+        purpose,
+        rules,
+        &parse_rules(rules),
+        None,
+        queries,
+        failures,
+    );
+}
+
+/// [`check_case`] over parsed rules; with `feeds` (each rule's), the feeds are isolated.
+fn check_rules(
+    title: &str,
+    purpose: BundlePurpose,
+    rules: &[String],
+    parsed: &[picket_rules::Rule],
+    feeds: Option<&[&str]>,
+    queries: &[Query],
+    failures: &mut Vec<String>,
+) {
+    let reference = match feeds {
+        Some(f) => BundleMatcher::by_feed(purpose, parsed.to_vec(), f).with_public_suffix_list(psl()),
+        None => reference(purpose, parsed.to_vec()),
+    };
     for (tiering, cap) in [
         (Tiering::AllHot, 0u64),
         (Tiering::Mixed, 1),
         (Tiering::AllCold, 3),
     ] {
-        let loaded = compile_and_load(purpose, &parsed, cap, tiering);
+        let loaded = compile_and_load_feeds(purpose, parsed, feeds, cap, tiering);
         COVERAGE.with(|c| {
             let mut c = c.borrow_mut();
             c.multi_shard += usize::from(loaded.built.head.shards.len() > 1);
@@ -454,6 +477,43 @@ fn parity_randomized() {
         c.cold_matches > 100 && c.multi_shard > 100 && c.ip_shards > 100 && c.patterns > 100,
         "{c:?}"
     );
+}
+
+/// Rules of two feeds with cancellations isolated: the compiled bundle decides as the reference,
+/// and some decisions differ from the same rules as one list.
+#[test]
+fn parity_randomized_by_feed() {
+    let mut rng = Rng(0x5eed_2026_1222);
+    let mut failures = Vec::new();
+    let mut differ = 0usize;
+    for i in 0..300 {
+        let mut rules = random_rules(&mut rng);
+        // A cancellation of one of its rules, in either feed.
+        if let Some(r) = rules.iter().find(|r| r.starts_with("||") && !r.contains('$')) {
+            rules.push(format!("{r}$badfilter"));
+        }
+        let parsed = parse_rules(&rules);
+        let feeds: Vec<&str> = parsed.iter().map(|_| *rng.pick(&["a", "b"])).collect();
+        let queries = random_queries(&mut rng);
+        check_rules(
+            &format!("feeds {i} {feeds:?}"),
+            BundlePurpose::Block,
+            &rules,
+            &parsed,
+            Some(&feeds),
+            &queries,
+            &mut failures,
+        );
+        let isolated = BundleMatcher::by_feed(BundlePurpose::Block, parsed.clone(), &feeds)
+            .with_public_suffix_list(psl());
+        let one_list = reference(BundlePurpose::Block, parsed);
+        differ += queries
+            .iter()
+            .filter(|q| reference_outcome(&isolated, q) != reference_outcome(&one_list, q))
+            .count();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert!(differ > 50, "isolation changed only {differ} decisions");
 }
 
 #[test]

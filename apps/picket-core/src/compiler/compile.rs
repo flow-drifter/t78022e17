@@ -4,7 +4,8 @@
 //!
 //! - **One key** ([`compile_key`]): the rules folding into a domain key, with `$badfilter`
 //!   resolved among them (a `$badfilter` targets rules with its own pattern text, which name the
-//!   same key), folded into flags and rich rules ([`KeyValue`]).
+//!   same key; in a block bundle only those of its own feed, [`super::source::badfilter_effects`]),
+//!   folded into flags and rich rules ([`KeyValue`]).
 //! - **Patterns** ([`compile_patterns`]) and **IP rules** ([`compile_ips_ordered`]): every one of the
 //!   bundle's, read in full each build that needs them; the pattern admission is the reference
 //!   matcher's ([`pattern_admission`]), so the edge drops exactly what core's reference drops.
@@ -28,9 +29,7 @@ use picket_bundle::compile::CompiledPattern;
 use picket_bundle::head::IpPatternClass;
 use picket_bundle::patterns::PatternAdmit;
 use picket_bundle::runs::IpRuleInput;
-use picket_rules::badfilter::{
-    BadfilterEffect, SuppressorCopies, TooManySuppressors, effective_rich, resolve,
-};
+use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppressors, effective_rich};
 use picket_rules::compile::{KeyValue, can_match_ip_text};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
 use picket_rules::flags::Level;
@@ -39,12 +38,14 @@ use picket_rules::order::MatchOrder;
 use picket_rules::rule::{Folded, RichRule};
 use picket_rules::{Flags, Kind, Rule, RuleType};
 
-use super::source::{OrderKey, Row, domain_key};
+use super::source::{OrderKey, Row, badfilter_effects, domain_key};
 
 /// What every part of one build compiles against.
 #[derive(Clone, Debug, Default)]
 pub struct BundleWide {
     pub purpose: Action,
+    /// [`super::spec::Spec::isolates_feeds`].
+    pub isolate_feeds: bool,
     /// The `$dnsrewrite` rules' orders, by their place in bundle order.
     pub orders: HashMap<OrderKey, MatchOrder>,
     /// True when the orders are urlfilter's exact filing (two rewrites can match one query).
@@ -144,8 +145,7 @@ pub fn compile_key(
     rows: &[Row],
     counts: &mut CompileCounts,
 ) -> Result<Option<KeyValue>, TooManySuppressors> {
-    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-    let effects = resolve(&rules);
+    let effects = badfilter_effects(wide.isolate_feeds, rows);
     let mut kv = KeyValue::default();
     let mut any = false;
     for (i, row) in rows.iter().enumerate() {
@@ -201,8 +201,7 @@ pub fn compile_patterns(
     counts: &mut CompileCounts,
     cached: Option<PatternAdmission>,
 ) -> Result<Patterns, TooManySuppressors> {
-    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-    let effects = resolve(&rules);
+    let effects = badfilter_effects(wide.isolate_feeds, &rows);
     let mut patterns = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
@@ -236,7 +235,10 @@ pub fn compile_patterns(
     }
     // The reference's admission over its own pattern list (badfiltered and entity-refused rules
     // included, as it holds them).
-    let adm = cached.unwrap_or_else(|| pattern_admission(wide.purpose.0, &rules, budget));
+    let adm = cached.unwrap_or_else(|| {
+        let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
+        pattern_admission(wide.purpose.0, &rules, budget)
+    });
     let resident: HashMap<usize, usize> = adm.resident.iter().copied().collect();
     let over: HashSet<usize> = adm.over_budget.iter().copied().collect();
     let large: HashSet<usize> = adm.too_large.iter().copied().collect();
@@ -267,8 +269,7 @@ pub fn compile_ips_ordered(
     rows: &[Row],
     counts: &mut CompileCounts,
 ) -> Result<Vec<(OrderKey, IpRuleInput)>, TooManySuppressors> {
-    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-    let effects = resolve(&rules);
+    let effects = badfilter_effects(wide.isolate_feeds, rows);
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
@@ -422,11 +423,11 @@ pub fn expand_entities(
 /// their own: the key, pattern and IP passes make the same copies again.
 pub fn entity_candidates(
     purpose: BundlePurpose,
+    isolate_feeds: bool,
     rows: &[Row],
     copies: &mut SuppressorCopies,
 ) -> Result<Vec<(OrderKey, RichRule)>, TooManySuppressors> {
-    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-    let effects = resolve(&rules);
+    let effects = badfilter_effects(isolate_feeds, rows);
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let r = &row.rule;

@@ -32,7 +32,8 @@ async fn retro_steps_count_every_pattern_probe_in_both_phases() {
     picket_core::logs::analysis::drain_retro(&s.c.state)
         .await
         .unwrap();
-    let mut text = String::from("||ads.example^\n||tracker.example^\n||198.51.100.7^\n");
+    let mut text =
+        String::from("||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n");
     for i in 0..40 {
         text.push_str(&format!("/nomatch{i}\\.example$/\n"));
     }

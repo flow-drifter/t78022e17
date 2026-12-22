@@ -252,7 +252,7 @@ async fn blocks_in_window(s: &Setup, boot: &str) {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||sec-only.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||sec-only.example^\n",
     )
     .await;
     common::bundles::build(&s.c, "b1").await.unwrap();
@@ -289,7 +289,7 @@ async fn a_first_split_waits_for_its_dry_run() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||sec-only.example^\n||more.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||sec-only.example^\n||more.example^\n",
     )
     .await;
     s.c.state.compiler.request(

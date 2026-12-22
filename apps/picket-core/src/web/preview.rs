@@ -16,7 +16,7 @@ use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::error::{ApiError, ApiJson, ApiResult};
-use crate::compiler::source::{OrderKey, PreviewSpecials, Row, View};
+use crate::compiler::source::{OrderKey, PreviewSpecials, Row, View, reference_matcher};
 use crate::compiler::spec::{self, Spec};
 use crate::config::Model;
 use crate::logs::{protection, replay};
@@ -265,12 +265,9 @@ impl Evaluator<'_> {
             return matcher;
         }
         let matcher = Rc::new(
-            picket_rules::BundleMatcher::new(
-                spec.rules_action(),
-                rows.iter().map(|r| r.rule.clone()).collect(),
-            )
-            .with_regex_budget(spec.pattern_budget)
-            .with_public_suffix_list(crate::psl::rules_list()),
+            reference_matcher(spec.purpose, rows)
+                .with_regex_budget(spec.pattern_budget)
+                .with_public_suffix_list(crate::psl::rules_list()),
         );
         built.insert(
             0,

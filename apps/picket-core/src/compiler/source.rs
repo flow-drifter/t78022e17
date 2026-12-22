@@ -11,13 +11,16 @@
 //! build, so outputs are deterministic (bundles.md §2 "Determinism").
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::ops::ControlFlow;
 
+use picket_rules::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use picket_rules::name::reverse_dotted;
-use picket_rules::{Kind, Rule, RuleType};
+use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
 use rusqlite::Connection;
 
 use super::spec::{Runs, Spec};
+use crate::config::model::BundlePurpose;
 use crate::entries::{self, Entries, Entry, EntrySource, FeedRun, KeyFilter, RawLine, Special};
 
 pub use crate::entries::{KeyCursor, OrderCursor};
@@ -44,6 +47,27 @@ pub struct Row {
     pub first_seen_at: String,
     /// The entry's id (to fetch its line for alerts).
     pub entry_id: i64,
+}
+
+impl Row {
+    /// `rule` as the only rule of its bundle (a one-rule matcher's row).
+    pub fn alone(feed: String, rule: Rule, entry_id: i64) -> Row {
+        Row {
+            order: OrderKey {
+                position: 0,
+                line_no: 0,
+                rule_type: rule.rule_type.as_str(),
+                kind: rule.kind.as_str(),
+                key: rule.key.clone(),
+                flags: rule.flags.bits(),
+                value_json: String::new(),
+            },
+            feed,
+            rule,
+            first_seen_at: String::new(),
+            entry_id,
+        }
+    }
 }
 
 /// The member feeds a build reads, with their snapshot runs and the types it takes.
@@ -426,15 +450,20 @@ impl<'a> View<'a> {
         })
     }
 
-    /// Every exception (any `@@` level) and `$badfilter` rule: the cancellers of the cross-feed
-    /// guardrail (bundles.md §2).
+    /// The rules that can cancel rules of other feeds, for the cross-feed guardrail: every
+    /// exception (any `@@` level) and, unless the bundle isolates its feeds
+    /// ([`Spec::isolates_feeds`]), every `$badfilter` rule.
     pub fn cancellers(
         &self,
         c: &Connection,
         cap: usize,
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
-        let mut a = match self.select(c, Special::Exceptions, cap, bad, |r| !r.kind.is_browser())? {
+        let isolated = self.spec.isolates_feeds();
+        let mut a = match self.select(c, Special::Exceptions, cap, bad, |r| {
+            !r.kind.is_browser() && !(isolated && r.is_badfilter())
+        })? {
+            Ok(v) if isolated => return Ok(Ok(v)),
             Ok(v) => v,
             Err(n) => return Ok(Err(n)),
         };
@@ -655,6 +684,46 @@ impl<'a> View<'a> {
         self.entries
             .open(c)
             .raw_of((&row.feed, self.run_of(&row.feed)), row.entry_id)
+    }
+}
+
+/// What the `$badfilter` rules among `rows` do to each row, `isolate_feeds` as
+/// [`Spec::isolates_feeds`] gives it: only those of a row's own feed, or any member's.
+pub fn badfilter_effects(isolate_feeds: bool, rows: &[Row]) -> Vec<BadfilterEffect> {
+    // Most keys have no `$badfilter` rule.
+    if !rows.iter().any(|r| r.rule.is_badfilter()) {
+        return vec![BadfilterEffect::Kept; rows.len()];
+    }
+    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
+    if isolate_feeds {
+        resolve_by_feed(&rules, &row_feeds(rows))
+    } else {
+        resolve(&rules)
+    }
+}
+
+fn row_feeds(rows: &[Row]) -> Vec<&str> {
+    rows.iter().map(|r| r.feed.as_str()).collect()
+}
+
+/// The reference matcher over `rows` (in bundle order) of a bundle of `purpose`, cancelling as
+/// the compiler does.
+pub fn reference_matcher(purpose: BundlePurpose, rows: &[Row]) -> BundleMatcher {
+    let rules = rows.iter().map(|r| r.rule.clone()).collect();
+    matcher_by_feed(purpose, rules, &row_feeds(rows))
+}
+
+/// [`reference_matcher`] over bare rules, `feeds[i]` telling `rules[i]`'s feed from the others'.
+pub fn matcher_by_feed<F: Copy + Eq + Hash>(
+    purpose: BundlePurpose,
+    rules: Vec<Rule>,
+    feeds: &[F],
+) -> BundleMatcher {
+    let action = super::spec::rules_action(purpose);
+    if super::spec::isolates_feeds(purpose) {
+        BundleMatcher::by_feed(action, rules, feeds)
+    } else {
+        BundleMatcher::new(action, rules)
     }
 }
 

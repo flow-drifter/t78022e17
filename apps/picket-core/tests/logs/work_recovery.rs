@@ -325,7 +325,7 @@ async fn a_record_failing_retro_match_is_skipped_after_its_attempts() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||later.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||later.example^\n",
     )
     .await;
     s.c.state.analysis.poison_in("retro", Some("bad.later.example"));

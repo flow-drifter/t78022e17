@@ -4,8 +4,8 @@
 //! [`compile_rules`] takes a bundle's rules in bundle order (feed order, then line order; browser
 //! rules included, since they take slots in urlfilter's matched-rule order) and applies, with
 //! picket-rules' helpers:
-//! - `$badfilter` bundle-wide ([`picket_rules::badfilter::resolve`]): removed rules are left out;
-//!   conditionally removed ones become rich rules carrying their suppressors;
+//! - `$badfilter`, within each feed of a block bundle ([`CompileOptions::feeds`]): removed rules
+//!   are left out; conditionally removed ones become rich rules carrying their suppressors;
 //! - folding rule forms into key flags ([`picket_rules::compile::KeyValue`]); rules with
 //!   conditions or answers become rich rules, `$dnsrewrite` ones with urlfilter's matched-rule
 //!   order ([`picket_rules::order::urlfilter_order`]);
@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use picket_rules::Flags;
-use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, effective_rich, resolve};
+use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, effective_rich, resolve, resolve_by_feed};
 use picket_rules::compile::{KeyValue, Part, can_match_ip_text, covering_subs, is_subsumed};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
 use picket_rules::flags::Level;
@@ -64,6 +64,9 @@ pub struct CompileOptions<'a> {
     /// The pattern budget: the reference matcher's ([`crate::patterns::DEFAULT_BUDGET`]); the edge
     /// loads `patterns.bin` with the same budget.
     pub pattern_budget: usize,
+    /// Each rule's feed, for a block bundle: a `$badfilter` rule cancels only rules of its own
+    /// feed. `None`: the rules are one list.
+    pub feeds: Option<&'a [&'a str]>,
 }
 
 impl<'a> CompileOptions<'a> {
@@ -73,6 +76,7 @@ impl<'a> CompileOptions<'a> {
             psl,
             max_entities: MAX_ENTITIES_PER_BUNDLE,
             pattern_budget: crate::patterns::DEFAULT_BUDGET,
+            feeds: None,
         }
     }
 }
@@ -142,7 +146,10 @@ fn has_entities(r: &RichRule) -> bool {
 
 /// Compiles a bundle's rules (see the module docs).
 pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
-    let effects = resolve(rules);
+    let effects = match opts.feeds {
+        Some(feeds) => resolve_by_feed(rules, feeds),
+        None => resolve(rules),
+    };
     let orders = answer_orders(rules);
     let mut expander = opts.psl.map(|l| EntityExpander::new(l, opts.max_entities));
     let mut out = Compiled::default();

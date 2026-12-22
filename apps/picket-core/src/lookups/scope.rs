@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use picket_api::edge_config::LookupAttachment;
 use picket_rules::{BundleMatcher, Outcome, QueryCtx, Rule};
 
-use crate::compiler::source::View;
+use crate::compiler::source::{View, matcher_by_feed};
 use crate::compiler::spec::{self, Spec};
 use crate::config::Model;
 use crate::config::model::{LookupProviderDef, ProfileDef};
@@ -34,6 +34,8 @@ const CACHED: usize = 16;
 /// A bundle's patterns at its current runs, and the matcher of the patterns alone.
 struct Patterns {
     rules: Arc<[Rule]>,
+    /// Each rule's member position.
+    feeds: Arc<[u32]>,
     matcher: Option<Arc<BundleMatcher>>,
 }
 
@@ -75,6 +77,7 @@ pub fn in_bundle(
     let view = View::new(entries, &spec, &runs);
     let mut bad = 0u64;
     let mut rules: Vec<Rule> = Vec::new();
+    let mut feeds: Vec<u32> = Vec::new();
     let rn = picket_rules::OwnedName::from_dotted(name);
     let labels: Vec<String> = rn
         .as_labels()
@@ -86,11 +89,10 @@ pub fn in_bundle(
         if suffix.iter().any(|l| l.contains('.')) {
             continue;
         }
-        rules.extend(
-            view.key_rules(c, &suffix.join("."), &mut bad)?
-                .into_iter()
-                .map(|r| r.rule),
-        );
+        for r in view.key_rules(c, &suffix.join("."), &mut bad)? {
+            feeds.push(r.order.position);
+            rules.push(r.rule);
+        }
     }
     // The effective definition decides which rows the view reads (each member's rule types)
     // and the matcher's action, so an edit that leaves the runs as they were still misses
@@ -105,16 +107,18 @@ pub fn in_bundle(
         None => {
             let p = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
                 Ok(rows) => {
-                    let p: Vec<Rule> = rows.into_iter().map(|r| r.rule).collect();
+                    let (feeds, p): (Vec<u32>, Vec<Rule>) =
+                        rows.into_iter().map(|r| (r.order.position, r.rule)).unzip();
                     let matcher = (!p.is_empty()).then(|| {
                         Arc::new(
-                            BundleMatcher::new(spec.rules_action(), p.clone())
+                            matcher_by_feed(spec.purpose, p.clone(), &feeds)
                                 .with_regex_budget(spec.pattern_budget)
                                 .with_public_suffix_list(crate::psl::rules_list()),
                         )
                     });
                     Ok(Patterns {
                         rules: p.into(),
+                        feeds: feeds.into(),
                         matcher,
                     })
                 }
@@ -156,7 +160,8 @@ pub fn in_bundle(
         m.match_dotted(name, &ctx)
     } else {
         rules.extend(patterns.rules.iter().cloned());
-        BundleMatcher::new(spec.rules_action(), rules)
+        feeds.extend(patterns.feeds.iter());
+        matcher_by_feed(spec.purpose, rules, &feeds)
             .with_regex_budget(spec.pattern_budget)
             .with_public_suffix_list(crate::psl::rules_list())
             .match_dotted(name, &ctx)

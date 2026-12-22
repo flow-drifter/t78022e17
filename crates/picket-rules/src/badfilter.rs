@@ -1,6 +1,10 @@
-//! `$badfilter` (rules.md §4: resolved at compile time across the whole bundle, removing only the
-//! rules it targets) and the cross-feed cancellations core reports as `bundle_guardrail`
-//! (bundles.md §2).
+//! `$badfilter` (resolved at compile time, removing only the rules it targets) and the cross-feed
+//! cancellations core reports as `bundle_guardrail`.
+//!
+//! **Scope.** In a block bundle a `$badfilter` cancels rules of its own feed only: one provider's
+//! correction of its own list must not remove the same rule from another provider's
+//! ([`resolve_by_feed`]). Every other bundle is one list, whichever feed a rule came from
+//! ([`resolve`]).
 //!
 //! A `$badfilter` rule targets rules as urlfilter's `negatesBadfilter` does: same exception-ness,
 //! same pattern text (as urlfilter keeps it), same negated request types, same `$important`, and
@@ -19,6 +23,7 @@
 //! unrelated rules). Picket resolves each `$badfilter` on its own, as the spec says.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
@@ -76,21 +81,34 @@ pub fn is_target(rule: &Rule) -> bool {
         && rule.adguard_pattern().is_some()
 }
 
-/// Resolves every `$badfilter` rule of a bundle against the others. Index i of the result is the
-/// effect on `rules[i]` (`Kept` for the `$badfilter` rules themselves).
+/// Resolves every `$badfilter` rule of a list against the others, all as one feed. Index i of the
+/// result is the effect on `rules[i]` (`Kept` for the `$badfilter` rules themselves).
 pub fn resolve(rules: &[Rule]) -> Vec<BadfilterEffect> {
-    let mut by_identity: HashMap<Identity<'_>, Vec<usize>> = HashMap::new();
+    resolve_scoped(rules, |_| Some(()))
+}
+
+/// [`resolve`] for a block bundle: `feeds[i]` is the feed of `rules[i]`, and a `$badfilter` rule
+/// cancels only rules of its own feed. A rule without a feed (`feeds` too short) is left as it is.
+pub fn resolve_by_feed<F: Copy + Eq + Hash>(rules: &[Rule], feeds: &[F]) -> Vec<BadfilterEffect> {
+    resolve_scoped(rules, |i| feeds.get(i).copied())
+}
+
+fn resolve_scoped<F: Copy + Eq + Hash>(
+    rules: &[Rule],
+    scope: impl Fn(usize) -> Option<F>,
+) -> Vec<BadfilterEffect> {
+    let mut by_identity: HashMap<(F, Identity<'_>), Vec<usize>> = HashMap::new();
     for (i, r) in rules.iter().enumerate() {
         // A `$badfilter` applies only to requests it matches itself; a bare `^` never does.
         if r.is_badfilter()
             && !r.spec.matches_nothing
-            && let Some(id) = identity(r)
+            && let Some(id) = scope(i).zip(identity(r))
         {
             by_identity.entry(id).or_default().push(i);
         }
     }
     // One effect per identity group, shared by its targets.
-    let groups: HashMap<Identity<'_>, BadfilterEffect> = by_identity
+    let groups: HashMap<(F, Identity<'_>), BadfilterEffect> = by_identity
         .into_iter()
         .map(|(id, bs)| {
             let sups: Vec<Suppressor> = bs
@@ -111,11 +129,13 @@ pub fn resolve(rules: &[Rule]) -> Vec<BadfilterEffect> {
         .collect();
     rules
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
             if !is_target(r) {
                 return BadfilterEffect::Kept;
             }
-            identity(r)
+            scope(i)
+                .zip(identity(r))
                 .and_then(|id| groups.get(&id))
                 .cloned()
                 .unwrap_or(BadfilterEffect::Kept)
@@ -325,8 +345,8 @@ impl Collector {
     }
 }
 
-/// Finds cancellations across feeds in one bundle (bundles.md §2 guardrail: "a cross-feed `@@` /
-/// `$badfilter` cancellation"), within [`ScanLimits::default`]. `feeds[i]` is the feed of
+/// Finds cancellations across feeds in one bundle whose feeds act as one list (a block bundle's
+/// `$badfilter` rules cancel nothing across feeds: its caller leaves them out), within [`ScanLimits::default`]. `feeds[i]` is the feed of
 /// `rules[i]`. See [`cross_feed_cancellations_within`].
 pub fn cross_feed_cancellations<F: PartialEq>(rules: &[Rule], feeds: &[F]) -> CrossFeedReport {
     cross_feed_cancellations_within(rules, feeds, ScanLimits::default())
@@ -1192,6 +1212,73 @@ mod tests {
         assert_eq!(rich.unless.len(), 1);
         assert_eq!(copies.made, 2, "one suppressor, one query type");
         assert!(effective_rich(&r[0], &eff[0], &mut copies).unwrap().is_none());
+    }
+
+    /// Each feed's `$badfilter` rules resolve as they do in that feed alone, wherever the feeds'
+    /// rules stand in the list; [`resolve`] takes them as one list.
+    #[test]
+    fn a_feeds_badfilters_leave_other_feeds_alone() {
+        let a = [
+            "||pl.ua^",
+            "||pl.ua^$badfilter",
+            "||both.example^",
+            "||both.example^$badfilter",
+            "||cond.example^",
+            "||cond.example^$badfilter,dnstype=AAAA",
+            "@@||exc.example^",
+            "@@||exc.example^$badfilter",
+            "||ad*.example^",
+            "||ad*.example^$badfilter",
+            "||192.0.2.1^",
+            "||192.0.2.1^$badfilter",
+        ];
+        let b = [
+            "||pl.ua^",
+            "||both.example^",
+            "||both.example^$badfilter",
+            "||cond.example^",
+            "@@||exc.example^",
+            "||ad*.example^",
+            "||192.0.2.1^",
+        ];
+        let (ra, rb) = (rules(&a), rules(&b));
+        assert_eq!((ra.len(), rb.len()), (a.len(), b.len()));
+        // A rule's effect without the indices, which depend on its place.
+        let shape = |e: &BadfilterEffect| match e {
+            BadfilterEffect::Kept => "kept".to_string(),
+            BadfilterEffect::Removed { by } => format!("removed by {}", by.len()),
+            BadfilterEffect::Suppressed { unless, .. } => format!("unless {unless:?}"),
+        };
+        let alone = |r: &[Rule]| resolve(r).iter().map(shape).collect::<Vec<_>>();
+        let interleaved: Vec<(usize, &Rule)> = (0..ra.len())
+            .flat_map(|i| [ra.get(i).map(|r| (0, r)), rb.get(i).map(|r| (1, r))])
+            .flatten()
+            .collect();
+        let one = |feed: usize, r: &'_ [Rule]| r.iter().map(|x| (feed, x.clone())).collect::<Vec<_>>();
+        for order in [
+            [one(0, &ra), one(1, &rb)].concat(),
+            [one(1, &rb), one(0, &ra)].concat(),
+            interleaved.into_iter().map(|(f, r)| (f, r.clone())).collect(),
+        ] {
+            let (feeds, all): (Vec<usize>, Vec<Rule>) = order.into_iter().unzip();
+            let eff = resolve_by_feed(&all, &feeds);
+            for (feed, own) in [(0, &ra), (1, &rb)] {
+                let got: Vec<String> = eff
+                    .iter()
+                    .zip(&feeds)
+                    .filter(|(_, f)| **f == feed)
+                    .map(|(e, _)| shape(e))
+                    .collect();
+                assert_eq!(got, alone(own), "feed {feed}");
+            }
+            // As one list, both feeds' `||pl.ua^` go.
+            let kept = resolve(&all)
+                .iter()
+                .zip(&all)
+                .filter(|(e, r)| **e == BadfilterEffect::Kept && !r.is_badfilter())
+                .count();
+            assert_eq!(kept, 0);
+        }
     }
 
     /// `groups` identity groups, each `targets` rules differing only in `$denyallow` and

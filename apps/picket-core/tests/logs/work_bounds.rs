@@ -247,7 +247,8 @@ async fn retro_steps_are_capped_by_work_and_count_every_match() {
     s.drain().await;
     analysis::drain_retro(&s.c.state).await.unwrap();
     // Thirty patterns each match every one of the forty names.
-    let mut text = String::from("||ads.example^\n||tracker.example^\n||198.51.100.7^\n");
+    let mut text =
+        String::from("||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n");
     for i in 0..30 {
         text.push_str(&format!("/wide{i}|wide\\.example$/\n"));
     }

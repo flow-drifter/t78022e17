@@ -27,7 +27,8 @@
 //!   (one that left and came back included), recording which.
 //! - **`bundle_guardrail`** for cross-feed cancellations (#1345): one per (bundle, feed) whose
 //!   `@@` / `$badfilter` rules cancel rules of other feeds of the bundle, keyed
-//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. Each such rule is kept in
+//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. A block bundle's `$badfilter`
+//!   rules cancel only rules of their own feed, so there only `@@` rules count. Each such rule is kept in
 //!   `bundle_cancellers` with what it was found to cancel ("at least" that when the scan's
 //!   candidates were cut), or as "may cancel" when the bounded scan couldn't prove it
 //!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]). The alert shows how many

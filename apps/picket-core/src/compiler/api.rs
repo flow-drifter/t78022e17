@@ -1156,12 +1156,9 @@ async fn explain(
             }
             rows.sort_by(|a, b| a.order.cmp(&b.order));
             rows.dedup_by(|a, b| a.order == b.order);
-            let matcher = picket_rules::BundleMatcher::new(
-                spec.rules_action(),
-                rows.iter().map(|r| r.rule.clone()).collect(),
-            )
-            .with_regex_budget(spec.pattern_budget)
-            .with_public_suffix_list(crate::psl::rules_list());
+            let matcher = super::source::reference_matcher(spec.purpose, &rows)
+                .with_regex_budget(spec.pattern_budget)
+                .with_public_suffix_list(crate::psl::rules_list());
             let tags: Vec<String> = q
                 .tags
                 .as_deref()
