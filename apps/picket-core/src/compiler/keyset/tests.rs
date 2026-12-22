@@ -1634,6 +1634,7 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
         for budget in [0u64, 400, 4 << 20] {
             let mem = MemFs::new();
             mem.create_dir_all(Path::new("/d/staging")).unwrap();
+            mem.count_only(&[FsOp::Read]);
             let fs: FsRef = Arc::new(mem.clone());
             let work_dir = tempfile::tempdir().unwrap();
             let core = crate::store::control::tests::db();
@@ -1677,12 +1678,17 @@ fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
                 assert_eq!(kv.is_changed(k).unwrap(), oracle.is_changed(k).unwrap(), "{k}");
                 assert!(work.loaded_filter_bytes().0 <= budget);
             };
+            let unread = mem.calls();
             all.iter().chain(&absent).for_each(probe);
             assert_eq!(work.loaded_filter_bytes().0 > 0, budget > 0);
-            let reads = || mem.log().iter().filter(|(op, _)| *op == FsOp::Read).count();
-            let before = reads();
+            let read_once = mem.calls();
+            assert!(read_once > unread, "budget {budget}: the runs are on disk");
             all.iter().chain(&absent).for_each(probe);
-            assert_eq!(reads(), before, "budget {budget}: the runs were read again");
+            assert_eq!(
+                mem.calls(),
+                read_once,
+                "budget {budget}: the runs were read again"
+            );
 
             // New keys and spilled ones, enough to spill while the pages are read.
             let more: Vec<String> = all.iter().chain(&absent).cloned().collect();
