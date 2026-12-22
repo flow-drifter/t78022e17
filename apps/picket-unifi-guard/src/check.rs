@@ -1474,14 +1474,14 @@ where
 
 /// Re-provisions the Layer 2 SNAT backstop for `check --repair`. Another command may have run
 /// while this check did, so it decides again under the controller lock: it stops when the config
-/// changed or the NAT exemption is not in place, and returns without provisioning when the kernel
-/// already covers every gateway IP.
+/// changed or the NAT exemption is not in place, and does not provision when the kernel already
+/// covers every gateway IP.
 fn refresh_backstop_snat(
     cfg: &GuardConfig,
     config_path: &Path,
     chains_ok: bool,
     state_path: &Path,
-) -> Result<BackstopSnatGaps> {
+) -> Result<BackstopRefresh> {
     let key = read_api_key(Path::new(&cfg.backstop.api_key_file))?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, key, cfg.backstop.insecure_tls)?;
     let lock = acquire_controller_lock(state_path)?;
@@ -1504,10 +1504,6 @@ fn refresh_backstop_snat(
     let coverage = backstop_snat_coverage(cfg.backstop.blackhole_ipv4)?;
     let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
     let gaps = backstop_snat_gaps(&coverage, &desired_set, &cfg.wan_interfaces, provisioned_wans);
-    if gaps.missing.is_empty() {
-        // Another run provisioned them while this one waited for the lock.
-        return Ok(gaps);
-    }
     let opts = ProvisionOptions {
         dry_run: false,
         prep_only: false,
@@ -1515,8 +1511,55 @@ fn refresh_backstop_snat(
         nat_exemption_ready: true,
         force_recreate: true,
     };
-    provision_unifi(cfg, &mut client, opts, &local_ips, Some(state_path))?;
-    settle_backstop_snat(&lock, cfg, &desired_set, state_path)
+    provision_if_missing(gaps, || {
+        provision_unifi(cfg, &mut client, opts, &local_ips, Some(state_path))?;
+        settle_backstop_snat(&lock, cfg, &desired_set, state_path)
+    })
+}
+
+/// How [`refresh_backstop_snat`] left Layer 2 SNAT coverage.
+struct BackstopRefresh {
+    gaps: BackstopSnatGaps,
+    /// Whether this check provisioned. If not, the gap was gone once it had the controller lock,
+    /// for example because another command filled it.
+    provisioned: bool,
+}
+
+/// Runs `provision` only if `gaps`, read under the controller lock, still lack a source.
+fn provision_if_missing(
+    gaps: BackstopSnatGaps,
+    provision: impl FnOnce() -> Result<BackstopSnatGaps>,
+) -> Result<BackstopRefresh> {
+    let provisioned = !gaps.missing.is_empty();
+    let gaps = if provisioned { provision()? } else { gaps };
+    Ok(BackstopRefresh { gaps, provisioned })
+}
+
+/// Records a refresh for the gateway IPs in `missing_s`: a repair only if this check provisioned.
+fn record_backstop_refresh(refresh: &BackstopRefresh, missing_s: &str, chains: &mut ChainCheckResult) {
+    let BackstopRefresh { gaps, provisioned } = refresh;
+    if !gaps.missing.is_empty() {
+        chains.rule_failures.push(format!(
+            "Layer 2 SNAT backstop still missing gateway IP(s) after refresh: {}",
+            gaps.describe_missing()
+        ));
+    }
+    if let Some(reason) = &gaps.unknown {
+        chains
+            .rule_failures
+            .push(unknown_backstop_coverage_message(reason));
+    }
+    if !gaps.is_complete() {
+        return;
+    }
+    if *provisioned {
+        chains.repaired = true;
+        chains
+            .repaired_issues
+            .push(format!("Layer 2 SNAT refreshed for gateway IP(s): {missing_s}"));
+    } else {
+        eprintln!("Layer 2 SNAT coverage is now complete; no refresh was needed.");
+    }
 }
 
 pub fn unknown_backstop_coverage_message(reason: &str) -> String {
@@ -1539,10 +1582,9 @@ fn check_and_repair_backstop_snat(
     }
     let ChainCheckResult {
         rule_failures,
-        repaired,
-        repaired_issues,
         nat_dump,
-    } = chains;
+        ..
+    } = &mut *chains;
     let local_ips = if !cfg.backstop.gateway_ips.is_empty() {
         cfg.backstop.gateway_ips.clone()
     } else {
@@ -1598,21 +1640,7 @@ fn check_and_repair_backstop_snat(
         "WARNING: Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}]; refreshing via UniFi API..."
     );
     match refresh_backstop_snat(cfg, config_path, chains_ok, state_path) {
-        Ok(still) if still.is_complete() => {
-            *repaired = true;
-            repaired_issues.push(format!("Layer 2 SNAT refreshed for gateway IP(s): {missing_s}"));
-        }
-        Ok(still) => {
-            if !still.missing.is_empty() {
-                rule_failures.push(format!(
-                    "Layer 2 SNAT backstop still missing gateway IP(s) after refresh: {}",
-                    still.describe_missing()
-                ));
-            }
-            if let Some(reason) = &still.unknown {
-                rule_failures.push(unknown_backstop_coverage_message(reason));
-            }
-        }
+        Ok(refresh) => record_backstop_refresh(&refresh, &missing_s, chains),
         Err(err) => {
             rule_failures.push(format!(
                 "Layer 2 SNAT backstop missing gateway IP(s) [{missing_s}] and auto-refresh failed: {err:#}"
@@ -2094,6 +2122,8 @@ pub fn run_check(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -3086,6 +3116,83 @@ unreachable default table 202 metric 4278198272
         let gaps = wait_backstop_snat_with(&desired, 2, || Err(anyhow::anyhow!("no iptables")), || {});
         assert!(gaps.missing.is_empty());
         assert!(gaps.unknown.unwrap().contains("no iptables"));
+    }
+
+    #[test]
+    fn snat_gap_filled_by_another_command_is_healthy_but_not_a_repair() {
+        let missing = || BackstopSnatGaps {
+            missing: BTreeMap::from([(None, vec![Ipv4Addr::new(198, 51, 100, 10)])]),
+            unknown: None,
+        };
+        let unknown = || BackstopSnatGaps {
+            unknown: Some("which interfaces are the WANs".to_string()),
+            ..BackstopSnatGaps::default()
+        };
+        let record = |refresh: Result<BackstopRefresh>| {
+            let mut chains = ChainCheckResult {
+                rule_failures: Vec::new(),
+                repaired: false,
+                repaired_issues: Vec::new(),
+                nat_dump: None,
+            };
+            record_backstop_refresh(&refresh.unwrap(), "198.51.100.10", &mut chains);
+            chains
+        };
+        let not_needed = || -> Result<BackstopSnatGaps> { panic!("provisioned without a gap") };
+
+        // Another command filled the gap before this check got the lock: healthy, no repair.
+        let chains = record(provision_if_missing(BackstopSnatGaps::default(), not_needed));
+        assert!(chains.rule_failures.is_empty(), "{:?}", chains.rule_failures);
+        assert!(!chains.repaired && chains.repaired_issues.is_empty());
+
+        // The gap was still there: this check provisioned, which is a repair.
+        let chains = record(provision_if_missing(
+            missing(),
+            || Ok(BackstopSnatGaps::default()),
+        ));
+        assert!(chains.rule_failures.is_empty(), "{:?}", chains.rule_failures);
+        assert!(chains.repaired);
+        assert_eq!(
+            chains.repaired_issues,
+            ["Layer 2 SNAT refreshed for gateway IP(s): 198.51.100.10"]
+        );
+
+        // Coverage left incomplete or unconfirmed is a failure either way, never a repair.
+        for (refresh, failure) in [
+            (
+                provision_if_missing(missing(), || Ok(missing())),
+                "still missing gateway IP(s)",
+            ),
+            (
+                provision_if_missing(missing(), || Ok(unknown())),
+                "which interfaces are the WANs",
+            ),
+            (
+                provision_if_missing(unknown(), not_needed),
+                "which interfaces are the WANs",
+            ),
+        ] {
+            let chains = record(refresh);
+            assert_eq!(chains.rule_failures.len(), 1, "{:?}", chains.rule_failures);
+            assert!(
+                chains.rule_failures[0].contains(failure),
+                "{:?}",
+                chains.rule_failures
+            );
+            assert!(!chains.repaired && chains.repaired_issues.is_empty());
+        }
+
+        // A repair the chain check already made is kept.
+        let mut chains = ChainCheckResult {
+            rule_failures: Vec::new(),
+            repaired: true,
+            repaired_issues: vec!["chain drift".to_string()],
+            nat_dump: None,
+        };
+        let filled = provision_if_missing(BackstopSnatGaps::default(), not_needed).unwrap();
+        record_backstop_refresh(&filled, "198.51.100.10", &mut chains);
+        assert!(chains.repaired);
+        assert_eq!(chains.repaired_issues, ["chain drift"]);
     }
 
     #[test]
