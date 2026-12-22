@@ -448,6 +448,7 @@ export function ManualLinesEditor({
 
   const reviewed = [session.snapshot?.version, editedRows];
   const review = broad.reviewOf(reviewed);
+  const saveLabel = review ? "Save anyway" : "Save changes";
 
   useEffect(() => {
     onDirtyChange?.(dirty);
@@ -525,8 +526,8 @@ export function ManualLinesEditor({
     } catch (e) {
       try {
         broad.take(e, reviewed);
-      } catch (review) {
-        setSaveError(errorMessage(review));
+      } catch (error_) {
+        setSaveError(errorMessage(error_));
         return;
       }
       if (e instanceof ApiError && e.status === 409) {
@@ -630,7 +631,7 @@ export function ManualLinesEditor({
               disabled={saveFile.isPending}
               onClick={() => void handleSave()}
             >
-              {saveFile.isPending ? "Saving…" : review ? "Save anyway" : "Save changes"}
+              {saveFile.isPending ? "Saving…" : saveLabel}
             </button>
             <button type="button" className="action secondary" disabled={saveFile.isPending} onClick={resetDraft}>
               Discard changes
