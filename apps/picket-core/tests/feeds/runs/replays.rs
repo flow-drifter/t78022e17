@@ -407,6 +407,37 @@ async fn a_missing_file_is_reported_until_a_check_restores_it() {
     .await;
 }
 
+/// A new download applied before any replay could be: it only drops the loose pattern, so it does
+/// not certify the feed, and the replay that follows it corrects the pattern by its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_that_leaves_old_entries_is_replayed() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "*.exaapi.com\nfirst.example\n".into();
+    create_feed(&c, aggregate("f")).await;
+    first_run(&c, "f").await;
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    *body.lock().unwrap() = "second.example\n".into();
+    check_now(&c, "f").await;
+    let run = replayed(&c, "f").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    let kinds: Vec<String> = run_list(&c, "f").await.into_iter().map(|r| r.2).collect();
+    assert_eq!(kinds, ["download", "download", "replay"]);
+    let rows = open(&c, "f");
+    let keys: Vec<&str> = rows.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        ["name:com.exaapi", "name:example.first", "name:example.second"]
+    );
+    assert!(rows["name:com.exaapi"].dropped_at.is_some());
+    assert_eq!(unreprocessed(&c, "f").await, 0);
+    let n = runs(&c, "f").await;
+    *body.lock().unwrap() = "third.example\n".into();
+    check_now(&c, "f").await;
+    assert_eq!(runs(&c, "f").await, n + 1, "a certified feed needs no replay");
+}
+
 /// Settings edited while the parser changed too: one run reads the file with both, whatever the
 /// format edit does to the entries of an aggregating feed.
 #[tokio::test(flavor = "multi_thread")]

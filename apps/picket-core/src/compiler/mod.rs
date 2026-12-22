@@ -977,8 +977,8 @@ pub async fn start(core: &SharedState) -> anyhow::Result<()> {
         tracing::info!(bundles = n, "bundles behind their feeds or definition build now");
     }
     // A damaged key set (found at start, or by a read or the scrub later) builds its bundle in
-    // full (decision 0003, Start-up), whatever else the bundle waits for; other bundles' builds
-    // go on as before.
+    // full (decision 0003, Start-up), whatever else the bundle waits for but its feeds' parser
+    // replays; other bundles' builds go on as before.
     // The hook may run on the database writer's thread: the work goes to the runtime. It holds
     // core's state weakly: the key sets hold the hook.
     let weak = Arc::downgrade(core);

@@ -1562,6 +1562,18 @@ impl Feeds {
         cx.compiler.feed_settled(&cx, feed);
     }
 
+    /// Looks at the feed again in [`REPLAY_RETRY`]: nothing else asks before the next start.
+    fn reingest_later(&self, state: &SharedState, feed: &str) {
+        let (s, f) = (state.clone(), feed.to_string());
+        let at = self.clock.instant() + REPLAY_RETRY;
+        tokio::spawn(async move {
+            tokio::select! {
+                () = s.shutdown.cancelled() => {}
+                () = s.clock.sleep_until(at) => s.feeds.maybe_reingest(&s, &f).await,
+            }
+        });
+    }
+
     /// Looks at whether the feed's accepted file must be read again once its job in progress
     /// ends.
     pub(crate) fn recheck_when_free(&self, feed: &str) {
@@ -1635,15 +1647,7 @@ impl Feeds {
             }
             tracing::warn!(feed = %feed, "the heavy lane is full; the feed's run waits for its next check");
             if replay {
-                // Nothing else asks for it before the next start.
-                let (s, f) = (state.clone(), feed.to_string());
-                let at = self.clock.instant() + REPLAY_RETRY;
-                tokio::spawn(async move {
-                    tokio::select! {
-                        () = s.shutdown.cancelled() => {}
-                        () = s.clock.sleep_until(at) => s.feeds.maybe_reingest(&s, &f).await,
-                    }
-                });
+                self.reingest_later(state, feed);
             }
             // A manual feed has no next scheduled check: its run is tried again in a minute.
             self.retry_manual(feed, self.clock.now() + jiff::SignedDuration::from_mins(1));
@@ -1830,6 +1834,7 @@ impl Feeds {
             .unwrap_or_else(|e| {
                 tracing::warn!(feed = %feed, error = %format!("{e:#}"),
                     "cannot tell whether the feed's file must be read again");
+                self.reingest_later(state, feed);
                 None
             });
         let Some((work, bundles)) = work else {
@@ -3442,7 +3447,7 @@ fn next_reload_retry(last: Option<Duration>) -> Duration {
     last.map_or(RELOAD_RETRY_MIN, |p| (p * 2).min(RELOAD_RETRY_MAX))
 }
 
-/// How long after the full heavy lane refused a parser replay it is asked for again.
+/// How long after a parser replay could not be queued, or looked for, it is asked for again.
 const REPLAY_RETRY: Duration = Duration::from_secs(60);
 
 /// Reloads the feed set after every configuration commit, then marks the generation it read as
