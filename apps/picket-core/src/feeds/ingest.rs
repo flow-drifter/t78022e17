@@ -1184,52 +1184,15 @@ impl IngestJob {
         self.guard.set_run(run_id);
         let params = IngestParams::of(&def);
         self.replays_with = due.is_some().then(|| params.clone());
-        // Reject incompatible downloaded content on a confirmed-format provider feed without
-        // replacing active data, on both fresh downloads and any subsequent re-evaluation.
-        let mut refusal = None;
-        if due.as_ref().is_some_and(|d| d.source.is_some()) {
-            let kept = match &blob {
-                Some(b) => {
-                    let (dir, b) = (self.state.data_dir.clone(), b.clone());
-                    blocking(move || crate::blobs::try_has_text(&dir, &b)).await??
-                }
-                None => false,
-            };
-            if !kept {
-                refusal = Some((
-                    "source_missing",
-                    "core no longer has the feed's accepted file, so it can't be read again".to_string(),
-                ));
-            }
-        }
-        if refusal.is_none()
-            && matches!(
-                self.work,
-                Work::Download(_)
-                    | Work::Replay
-                    | Work::Confirm { .. }
-                    | Work::Regate { .. }
-                    | Work::Accept { .. }
+        let has_source = due.as_ref().is_some_and(|d| d.source.is_some());
+        let confirmed = !def.is_manual() && confirmed_fmt.as_deref() == Some(def.format.as_str());
+        let refusal = self
+            .refuse_unread(
+                blob.as_deref(),
+                has_source,
+                confirmed.then(|| params.rules_format()),
             )
-            && !def.is_manual()
-            && confirmed_fmt.as_deref() == Some(def.format.as_str())
-            && let Some(b3) = blob.as_ref()
-        {
-            let dd = self.state.data_dir.clone();
-            let b3_clone = b3.clone();
-            let expected = params.rules_format();
-            let check = tokio::task::spawn_blocking(move || -> anyhow::Result<Result<(), String>> {
-                Ok(picket_rules::detect::check_compatible_reader(expected, || {
-                    crate::blobs::open_text(&dd, &b3_clone)
-                        .map(std::io::BufReader::new)
-                        .map_err(std::io::Error::other)
-                })?)
-            })
-            .await??;
-            if let Err(reason) = check {
-                refusal = Some(("format_mismatch", reason));
-            }
-        }
+            .await?;
         // The earlier read's refusal stands (a fast rejection); else this transaction's.
         let import = import.map(|(row, refusal)| {
             if stale_import.is_none() {
@@ -1307,6 +1270,47 @@ impl IngestJob {
             self.plan_replay().await?;
         }
         Ok(true)
+    }
+
+    /// Why the run refuses `blob` before it reads it (gate, reason): a replay whose accepted file
+    /// (`replays_source`) is gone, or content that is not in the format `confirmed` for a
+    /// provider's feed, on a fresh download and any later evaluation. The active data stays.
+    async fn refuse_unread(
+        &mut self,
+        blob: Option<&str>,
+        replays_source: bool,
+        confirmed: Option<picket_rules::formats::Format>,
+    ) -> Result<Option<(&'static str, String)>> {
+        let dir = self.state.data_dir.clone();
+        if replays_source {
+            let (dir, blob) = (dir.clone(), blob.map(str::to_string));
+            let kept =
+                blocking(move || blob.map_or(Ok(false), |b| crate::blobs::try_has_text(&dir, &b))).await??;
+            if !kept {
+                let reason = "core no longer has the feed's accepted file, so it can't be read again";
+                return Ok(Some(("source_missing", reason.to_string())));
+            }
+        }
+        let judged = matches!(
+            self.work,
+            Work::Download(_)
+                | Work::Replay
+                | Work::Confirm { .. }
+                | Work::Regate { .. }
+                | Work::Accept { .. }
+        );
+        let (true, Some(expected), Some(blob)) = (judged, confirmed, blob.map(str::to_string)) else {
+            return Ok(None);
+        };
+        let check = blocking(move || {
+            picket_rules::detect::check_compatible_reader(expected, || {
+                crate::blobs::open_text(&dir, &blob)
+                    .map(std::io::BufReader::new)
+                    .map_err(std::io::Error::other)
+            })
+        })
+        .await??;
+        Ok(check.err().map(|reason| ("format_mismatch", reason)))
     }
 
     /// The view a replay reads and what its file is to it: before the parse, which reads the
