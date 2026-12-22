@@ -1,41 +1,52 @@
-# Hostname globs: pattern admission and memory
+# Hostname globs: decisions, pattern admission and memory
 
-What reading hostname globs, `*.name` and domain regexes as hostnames (#1715) costs the pattern
-engine. It changes no defaults.
+What reading hostname globs, `*.name` and domain regexes as hostnames (#1715) changes on the 114-feed
+mix of `filter-capacity-baseline.md`: same files, formats and settings (names `exact`, addresses
+kept). It changes no defaults.
 
-## Findings
+## Patterns
 
-- **It costs no more than before.** The mix's patterns need 39.6 MiB instead of 40.1 MiB. At the
-  default 32 MiB pattern budget 1,110 patterns are left out instead of 1,144.
-- **Only 131 lines change** in 115 lists: 128 globs, one `*.name` and two domain regexes. The regexes
-  become keys and leave the pattern engine.
-- **A Plain list of such names is no longer refused.** The one with 126 globs had 127 unreadable lines
-  of 8,950 (1.42%, over the 1% gate). One is left (0.01%): `cms-clickmap-prod-*.*.`.
+| | Baseline `b98c7209` | With #1713's parser | With this change |
+| --- | ---: | ---: | ---: |
+| Patterns, each feed's own | 5,106 | 5,101 | 5,099 |
+| Cost of all of them | 64.4 MiB | 64.28 MiB | 63.81 MiB |
+| Left out at the default 32 MiB budget | 3,203 | 3,199 | 3,179 |
+| Left out at 224 MiB | 0 | 0 | 0 |
+| Unreadable lines | 600 | 600 | 600 |
 
-## Measurements
+- 128 globs move from text patterns to anchored regexes, and two domain regexes become keys.
+- Patterns left out are counted when a bundle is built. They are no parse errors.
+- Read as Plain, the list with 126 globs had 127 unreadable lines of 8,950 (1.42%, over the 1% gate).
+  One is left (0.01%): `cms-clickmap-prod-*.*.`.
 
-115 public lists downloaded on 22 December 2026 (one is a repeat), each read whole in its detected
-format with address rules on. The patterns of all lists, without duplicates, are admitted as one block
-bundle does it (`picket_rules::matcher::pattern_admission`).
+## Decisions
 
-| | Parser version 2 | Parser version 3 |
-| --- | ---: | ---: |
-| Detected as Adblock / Plain / Hosts | 35 / 71 / 9 | 34 / 72 / 9 |
-| Unreadable lines | 596 | 596 |
-| Different pattern rules | 3,296 | 3,294 |
-| Cost of all of them | 40.10 MiB | 39.63 MiB |
-| Left out at a 32 MiB budget | 1,144 | 1,110 |
-| Left out at 108 MiB or more | 0 | 0 |
-| Patterns too large to build | 0 | 0 |
+Each feed by itself, on the baseline's 59,475 names. #1713's parser changes none of them.
 
-Patterns left out are counted when a bundle is built. They are no parse errors.
+| Finding | Blocks gained | Blocks lost | Why |
+| --- | ---: | ---: | --- |
+| F08 globs | 0 | 51 | 43 names are below a match, which a mixed list covers only with `subdomains`. 8 need a star to cross a dot |
+| F16 `*.name` | 0 | 0 | The only such line is in a Plain list, which read it so before |
+| F18 regexes | 2 | 0 | Names below `gameforge.com`, whose regex matched nothing |
 
-The 126 globs of the list above, read as Plain with `subdomains`, cost 1.20 MiB, about 10 KiB each.
+All 51 are in one feed. Other feeds of the mix still block 40. The other 11 are generated names
+(`probe-x.mkt9338.com`).
 
-The admission order is the lists' order here and the build's order in a bundle. Which patterns are left
-out, and how many, depends on it.
+Those names hardly meet globs, so the changed lines were also compared on every hostname in the files
+(30.3 million, with repeats). With `exact`, 594 names stop matching:
+
+| Why | Line and name pairs |
+| --- | ---: |
+| The text started inside a label: `affclick.online` for `click*.online` | 244 |
+| A star would cross a dot: `ads.eu.msn.com` for `ads*.msn.com` | 214 |
+| Below a match: `data.mistat.intl.xiaomi.com` for `mistat.*.xiaomi.com` | 89 |
+| The name goes on after the ending: `click.onlineinsuranceusa.com` | 47 |
+
+**One line loses names it was meant for.** `tags.*.greylabeldelivery.com` accounts for 170 of the 214:
+its real names hold whole domains (`tags.seek.com.greylabeldelivery.com`), and a star that is a whole
+label is one label. Another feed of the mix lists them all by name.
 
 ## Not measured
 
-A full Core build and the edge process with this mix: only 0.5 MiB of patterns differ, less than the
+A full Core build and the edge process with this mix. The pattern cost differs by 0.5 MiB, below the
 20 MiB such measurements vary by. #1716 repeats those once all parser changes are in.
