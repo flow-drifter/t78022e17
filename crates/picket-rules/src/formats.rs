@@ -21,8 +21,9 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// The version of what core makes of a feed's file. Bump it with every change that can read the
 /// same bytes, with the same settings, as other rules: parsing, classification, normalisation,
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
-/// change of what a bundle makes of stored rules bumps the compiler version instead.
-pub const PARSER_VERSION: i64 = 1;
+/// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
+/// Suffix List is such a change too: it decides which bare names cover their subdomains.
+pub const PARSER_VERSION: i64 = 2;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -42,23 +43,45 @@ pub enum Format {
     Suricata,
 }
 
-/// `format_options.domains_as` for `plain` feeds (feeds.md §1, §4).
+/// `format_options.domains_as`: how a bare name matches, a line of a `plain` or `adblock` list or
+/// a blocked name of a `hosts` list. Rules that say it themselves (`||name^`, `*.name`) keep what
+/// they say.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DomainsAs {
     /// The exact name (AdGuard semantics), the default.
     #[default]
     Exact,
-    /// The name and its subdomains, as `||name^`.
+    /// The name and its subdomains, as `||name^`. A single label or a public suffix (`com`,
+    /// `github.io`) stays exact: nobody lists every site below one by naming it.
     Subdomains,
+}
+
+/// `format_options.bare_ips`: what a line that is only an address or a CIDR block does in a
+/// `plain` or `adblock` list. An address in another rule (`||1.2.3.4^`, a hosts line) is not bare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BareIps {
+    /// An IP rule for exactly those addresses, the default.
+    #[default]
+    Keep,
+    /// No rule: counted as [`classify::WarnReason::BareIp`].
+    Ignore,
+}
+
+/// A feed's settings that change what a line of its file means.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ReadOptions {
+    pub domains_as: DomainsAs,
+    pub bare_ips: BareIps,
+    pub strict_hostnames: bool,
 }
 
 /// How to parse one run.
 #[derive(Clone, Debug)]
 pub struct ParseConfig {
     pub format: Format,
-    pub domains_as: DomainsAs,
-    pub strict_hostnames: bool,
+    pub read: ReadOptions,
     /// The run's time: future first-seen dates are clamped to it (feeds.md §4).
     pub run_time: Timestamp,
     /// Longest line accepted.
@@ -70,8 +93,10 @@ impl ParseConfig {
     pub fn new(format: Format, domains_as: DomainsAs, run_time: Timestamp) -> ParseConfig {
         ParseConfig {
             format,
-            domains_as,
-            strict_hostnames: false,
+            read: ReadOptions {
+                domains_as,
+                ..ReadOptions::default()
+            },
             run_time,
             max_line_len: DEFAULT_MAX_LINE_LEN,
         }
@@ -131,12 +156,16 @@ pub struct ParseStats {
     /// Rules dropped on purpose, per type.
     pub warnings: TypeCounts,
     /// Rules dropped on purpose, per reason (`UnknownModifier`, `TooWide`, `AdguardOnly`,
-    /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`).
+    /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`, `BareIp`).
     pub warning_reasons: std::collections::BTreeMap<String, u64>,
     /// Entries emitted, per type (before modes and `rule_policy`).
     pub entries: TypeCounts,
     /// The first parse errors.
     pub error_samples: Vec<ErrorSample>,
+    /// The names [`DomainsAs`] applies to.
+    pub bare_names: BareNames,
+    /// The lines [`BareIps`] applies to, kept or not.
+    pub bare_ips: u64,
     /// Rules kept that are worth a look, per reason (`BroadBrowser`): counted, never dropped.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub notices: std::collections::BTreeMap<String, u64>,
@@ -148,6 +177,39 @@ pub struct ParseStats {
     /// comments before the first rule; `None` without one or when it can't be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_secs: Option<u64>,
+}
+
+/// How many bare names of each kind a [`BareNames`] keeps as samples.
+pub const MAX_NAME_SAMPLES: usize = 5;
+
+/// The bare names of a file and what [`DomainsAs::Subdomains`] makes of them, whichever setting
+/// read it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BareNames {
+    /// Names that cover their subdomains with `subdomains`.
+    pub names: u64,
+    /// Single labels and public suffixes, exact with either setting.
+    pub suffixes: u64,
+    /// The first few of `names`.
+    pub samples: Vec<String>,
+    /// The first few of `suffixes`.
+    pub suffix_samples: Vec<String>,
+}
+
+impl BareNames {
+    fn add(&mut self, key: &str) {
+        let name = crate::name::reverse_dotted(key);
+        let (count, samples) = if crate::name::covers_subdomains(&name) {
+            (&mut self.names, &mut self.samples)
+        } else {
+            (&mut self.suffixes, &mut self.suffix_samples)
+        };
+        *count = count.saturating_add(1);
+        if samples.len() < MAX_NAME_SAMPLES {
+            samples.push(name);
+        }
+    }
 }
 
 impl ParseStats {
@@ -302,13 +364,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             }
             continue;
         }
-        let line = parse_line_with(
-            cfg.format,
-            cfg.domains_as,
-            text,
-            if_depth > 0,
-            cfg.strict_hostnames,
-        );
+        let line = parse_line_with(cfg.format, cfg.read, text, if_depth > 0);
         let items = match line {
             Line::Skipped => {
                 stats.skipped = stats.skipped.saturating_add(1);
@@ -317,6 +373,9 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             Line::Items(items) => items,
         };
         stats.rule_lines = stats.rule_lines.saturating_add(1);
+        if is_bare_ip(cfg.format, text) {
+            stats.bare_ips = stats.bare_ips.saturating_add(1);
+        }
         let mut line_error = None;
         // A notice is about the line's rule, which comes before it.
         let notice = items.iter().find_map(|i| match i {
@@ -340,6 +399,9 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
             match item {
                 Item::Rule(rule) => {
                     stats.entries.add(Some(rule.rule_type));
+                    if is_bare_name(cfg.format, text, &rule) {
+                        stats.bare_names.add(&rule.key);
+                    }
                     sink(Entry {
                         rule,
                         raw: own_line.unwrap_or_else(|| text.to_string()),
@@ -392,50 +454,96 @@ pub fn parse_expires_header(comment: &str) -> Option<u64> {
 pub fn comment_body(format: Format, text: &str) -> Option<&str> {
     match format {
         Format::Adblock => text.strip_prefix('!'),
-        Format::Hosts | Format::Suricata => text.strip_prefix('#'),
+        Format::Suricata => text.strip_prefix('#'),
+        Format::Hosts => text.strip_prefix('#').or_else(|| slash_comment(text)),
         Format::Plain => text
             .strip_prefix('!')
             .or_else(|| text.strip_prefix('#'))
-            .or_else(|| text.strip_prefix(';')),
+            .or_else(|| text.strip_prefix(';'))
+            .or_else(|| slash_comment(text)),
         Format::MispWarninglist => None,
     }
+}
+
+/// The text of a `//` comment line of a `plain` or `hosts` list. Network rules and regexes start so
+/// too (`//t100.ru^$third-party`, `//b.*/iframe/*`), and stay parse errors there: a list of them is
+/// in another format. An Adblock list has no such comments.
+pub(crate) fn slash_comment(text: &str) -> Option<&str> {
+    let body = text.strip_prefix("//")?;
+    // A rule follows its slashes at once; what comes after its first word proves nothing, since
+    // rules may have a comment or an option with a space.
+    let word = body.split_whitespace().next().unwrap_or("");
+    let is_rule = body.starts_with(word)
+        && word.contains(|c: char| c.is_alphanumeric())
+        && (word.contains(['^', '|', '\\'])
+            || ["$~", ".*", "*.", "/*", "*/"].iter().any(|m| word.contains(m))
+            || word
+                .split_once('$')
+                .is_some_and(|(_, options)| options.starts_with(|c: char| c.is_ascii_alphabetic()))
+            || (word.ends_with('/') && !word.contains("://")));
+    (!is_rule).then_some(body)
+}
+
+/// True for a line that is only an address or a CIDR block, where [`BareIps`] applies.
+fn is_bare_ip(format: Format, text: &str) -> bool {
+    match format {
+        Format::Adblock => classify::bare_ip(text).is_some(),
+        Format::Plain => text
+            .split_whitespace()
+            .next()
+            .is_some_and(|t| plain_ip(t).is_some()),
+        _ => false,
+    }
+}
+
+/// True for a name rule of a line that gives no coverage itself, where [`DomainsAs`] applies.
+fn is_bare_name(format: Format, text: &str, rule: &Rule) -> bool {
+    let by_format = match format {
+        Format::Plain | Format::Hosts => true,
+        // Its hosts lines stay exact.
+        Format::Adblock => classify::hosts_line_names(text).is_none(),
+        _ => false,
+    };
+    by_format
+        && rule.kind == Kind::Name
+        // A network rule keeps its pattern; `*.name` has no exact flag.
+        && rule.spec.pattern.is_none()
+        && rule.flags.contains(Flags::B_EXACT)
 }
 
 /// Classifies one non-comment line of a line format. Core also uses it to re-classify a stored
 /// `raw` line (feeds.md §8 "classified from raw").
 pub fn parse_line(format: Format, domains_as: DomainsAs, text: &str, in_conditional: bool) -> Line {
-    parse_line_with(format, domains_as, text, in_conditional, false)
+    let read = ReadOptions {
+        domains_as,
+        ..ReadOptions::default()
+    };
+    parse_line_with(format, read, text, in_conditional)
 }
 
-pub fn parse_line_with(
-    format: Format,
-    domains_as: DomainsAs,
-    text: &str,
-    in_conditional: bool,
-    strict: bool,
-) -> Line {
+pub fn parse_line_with(format: Format, read: ReadOptions, text: &str, in_conditional: bool) -> Line {
     match format {
-        Format::Adblock => classify::classify_adblock_with(text, in_conditional, strict),
-        Format::Hosts => hosts_line(text, strict),
-        Format::Plain => plain_line(text, domains_as, strict),
-        Format::Suricata => crate::suricata::suricata_line(text, strict),
+        Format::Adblock => classify::classify_adblock_with(text, in_conditional, read),
+        Format::Hosts => hosts_line(text, read),
+        Format::Plain => plain_line(text, read),
+        Format::Suricata => crate::suricata::suricata_line(text, read.strict_hostnames),
         Format::MispWarninglist => Line::Items(vec![Item::Error(ErrorReason::Syntax)]),
     }
 }
 
 /// A `hosts` line: `address name…`, or a single host name, read as AdGuard reads host rules.
-fn hosts_line(text: &str, strict: bool) -> Line {
-    if text.starts_with('#') {
+fn hosts_line(text: &str, read: ReadOptions) -> Line {
+    if comment_body(Format::Hosts, text).is_some() {
         return Line::Skipped;
     }
-    match classify::host_rule_items(text, strict) {
+    match classify::host_rule_items(text, read, read.domains_as) {
         Some(items) => Line::Items(items),
         None => Line::Items(vec![Item::Error(ErrorReason::Syntax)]),
     }
 }
 
 /// A `plain` line: one name, address or CIDR, maybe followed by a comment.
-fn plain_line(text: &str, domains_as: DomainsAs, strict: bool) -> Line {
+fn plain_line(text: &str, read: ReadOptions) -> Line {
     let mut tokens = text.split_whitespace();
     let Some(token) = tokens.next() else {
         return Line::Skipped;
@@ -445,19 +553,30 @@ fn plain_line(text: &str, domains_as: DomainsAs, strict: bool) -> Line {
     {
         return Line::Items(vec![Item::Error(ErrorReason::Syntax)]);
     }
-    Line::Items(vec![plain_token(token, domains_as, strict)])
+    let item = match plain_token(token, DomainsAs::Exact, read.strict_hostnames) {
+        Item::Rule(r) if r.kind == Kind::IpRange => classify::bare_ip_item(r, read.bare_ips),
+        Item::Rule(r) if r.flags == Flags::B_EXACT => classify::bare_name_item(r, read.domains_as),
+        item => item,
+    };
+    Line::Items(vec![item])
+}
+
+/// The addresses of a `plain` value that is an address or a CIDR block.
+fn plain_ip(token: &str) -> Option<IpRange> {
+    let may_be = token.contains(':') || token.bytes().next().is_some_and(|b| b.is_ascii_digit());
+    may_be.then(|| IpRange::parse(token)).flatten()
 }
 
 /// One `plain` (or MISP) value: an address or CIDR → an `ip` indicator; `*.name` or `.name` →
 /// subdomains only (as `*.d^` and `.d^`); a name → exact or name and subdomains per `domains_as`.
 pub(crate) fn plain_token(token: &str, domains_as: DomainsAs, strict: bool) -> Item {
-    if token.contains(':') || token.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-        if let Some(range) = IpRange::parse(token) {
-            return Item::Rule(ip_indicator(range));
-        }
-        if token.contains('/') || token.contains(':') {
-            return Item::Error(ErrorReason::BadAddress);
-        }
+    if let Some(range) = plain_ip(token) {
+        return Item::Rule(ip_indicator(range));
+    }
+    if token.contains(':')
+        || (token.contains('/') && token.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+    {
+        return Item::Error(ErrorReason::BadAddress);
     }
     let (subs_only, name) = match token.strip_prefix("*.").or_else(|| token.strip_prefix('.')) {
         Some(n) => (true, n),
@@ -590,6 +709,204 @@ mod tests {
         assert_eq!(s.entries.ip, 4);
         let (e, _) = run(Format::Plain, DomainsAs::Subdomains, "example.com\n");
         assert_eq!(e[0].rule.flags, Flags::B_EXACT | Flags::B_SUBS);
+    }
+
+    fn read(format: Format, read: ReadOptions, text: &str) -> (Vec<Entry>, ParseStats) {
+        let cfg = ParseConfig {
+            read,
+            ..ParseConfig::new(format, DomainsAs::Exact, utc(2026, 11, 21, 0, 0))
+        };
+        let mut out = Vec::new();
+        let stats = parse_lines(text.as_bytes(), &cfg, |e| out.push(e)).unwrap();
+        (out, stats)
+    }
+
+    /// The parser version covers what the bundled Public Suffix List decides: refreshing it needs a
+    /// new version here too.
+    #[test]
+    fn the_parser_version_goes_with_its_suffix_list() {
+        let list = crate::psl::BUNDLED_TEXT
+            .lines()
+            .find_map(|l| l.strip_prefix("// VERSION: "));
+        assert_eq!((PARSER_VERSION, list), (2, Some("2026-11-19_08-30-20_UTC")));
+    }
+
+    #[test]
+    fn bare_names_cover_what_the_feed_says() {
+        const EXACT: Flags = Flags::B_EXACT;
+        let both = Flags::B_EXACT | Flags::B_SUBS;
+        for (format, line, subdomains) in [
+            (Format::Plain, "0-0-1.xyz", both),
+            (Format::Plain, "x.0-0-1.xyz", both),
+            (Format::Plain, "gihub.com # typo", both),
+            (Format::Plain, "someone.github.io", both),
+            (Format::Plain, "printer.lan", both),
+            (Format::Plain, "com", EXACT),
+            (Format::Plain, "lan", EXACT),
+            (Format::Plain, "co.uk", EXACT),
+            (Format::Plain, "GitHub.io", EXACT),
+            (Format::Plain, "foo.ck", EXACT),
+            (Format::Hosts, "0.0.0.0 0-0-1.xyz", both),
+            (Format::Hosts, "single.example.com", both),
+            (Format::Hosts, "0.0.0.0 github.io", EXACT),
+            (Format::Adblock, "gihub.com", both),
+            (Format::Adblock, "www.gihub.com", both),
+            (Format::Adblock, "github.io", EXACT),
+            // A hosts line in an Adblock list says which names.
+            (Format::Adblock, "0.0.0.0 gihub.com", EXACT),
+        ] {
+            for (domains_as, want) in [(DomainsAs::Exact, EXACT), (DomainsAs::Subdomains, subdomains)] {
+                let (e, s) = run(format, domains_as, line);
+                assert_eq!(e[0].rule.flags, want, "{line} {domains_as:?}");
+                let row = format == Format::Adblock && line.contains(' ');
+                let (names, suffixes) = (u64::from(subdomains == both), u64::from(subdomains != both));
+                let counted = if row { (0, 0) } else { (names, suffixes) };
+                assert_eq!((s.bare_names.names, s.bare_names.suffixes), counted, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_rule_that_says_its_coverage_keeps_it() {
+        for (format, line) in [
+            (Format::Plain, "*.0-0-1.xyz"),
+            (Format::Plain, ".github.io"),
+            (Format::Hosts, "192.0.2.10 mapped.example.com"),
+            (Format::Adblock, "||github.io^"),
+            (Format::Adblock, "|gihub.com^"),
+            (Format::Adblock, "@@||gihub.com^"),
+            (Format::Adblock, "||gihub.com^$important"),
+            (Format::Adblock, "gihub.com^"),
+            (Format::Adblock, "ads*.example.com"),
+        ] {
+            let rules = [DomainsAs::Exact, DomainsAs::Subdomains].map(|d| {
+                let (e, s) = run(format, d, line);
+                assert_eq!((s.bare_names, s.bare_ips), Default::default(), "{line}");
+                e[0].rule.clone()
+            });
+            assert_eq!(rules[0], rules[1], "{line}");
+        }
+    }
+
+    #[test]
+    fn dns_names_no_host_name_check_takes_are_names() {
+        for line in [
+            "-access-logs-1.net.daraz.com",
+            "access-logs-.net.daraz.com",
+            "ad_server.example.com",
+            "_dmarc.example.co.uk",
+            "my_site.github.io",
+        ] {
+            for format in [Format::Plain, Format::Adblock] {
+                let (e, s) = run(format, DomainsAs::Exact, line);
+                let rule = &e[0].rule;
+                assert_eq!(
+                    (rule.kind, rule.key.as_str(), rule.flags),
+                    (
+                        Kind::Name,
+                        crate::name::reverse_dotted(line).as_str(),
+                        Flags::B_EXACT
+                    ),
+                    "{line}"
+                );
+                assert_eq!(s.bare_names.names, 1, "{line}");
+            }
+        }
+        // Parts of a URL, and names nobody can register.
+        for line in [
+            "-728x90-",
+            "banner_ad",
+            "_ad.png",
+            "-ads.js",
+            "-banner.",
+            ".ads_",
+            "_ad.py",
+            "-ads.com",
+            "ad_box.html",
+        ] {
+            let (e, _) = run(Format::Adblock, DomainsAs::Subdomains, line);
+            assert_eq!((e[0].rule.kind, e[0].rule.key.as_str()), (Kind::Pattern, line));
+        }
+        let strict = ReadOptions {
+            strict_hostnames: true,
+            ..ReadOptions::default()
+        };
+        for format in [Format::Plain, Format::Adblock] {
+            let (_, s) = read(format, strict, "-access-logs-1.net.daraz.com\n_sip.example.com\n");
+            assert_eq!((s.errors, s.entries.dns), (1, 1));
+        }
+    }
+
+    #[test]
+    fn bare_addresses_are_ranges_or_nothing() {
+        let bare = "77.83.39.188\n10.0.0.0/8 # note\n2001:db8::1\n2001:db8::/32\n";
+        let keys = ["77.83.39.188", "10.0.0.0/8", "2001:db8::1", "2001:db8::/32"];
+        let ignore = ReadOptions {
+            bare_ips: BareIps::Ignore,
+            ..ReadOptions::default()
+        };
+        for format in [Format::Plain, Format::Adblock] {
+            let (e, s) = read(format, ReadOptions::default(), bare);
+            assert!(e.iter().all(|e| e.rule.kind == Kind::IpRange));
+            assert_eq!(e.iter().map(|e| e.rule.key.as_str()).collect::<Vec<_>>(), keys);
+            assert_eq!((s.errors, s.bare_ips, s.warnings.total()), (0, 4, 0));
+            let (e, s) = read(format, ignore, &format!("{bare}a.example.com\n"));
+            assert_eq!(e.len(), 1);
+            assert_eq!((s.errors, s.bare_ips, s.warnings.ip, s.rule_lines), (0, 4, 4, 5));
+            assert_eq!(s.warning_reasons["BareIp"], 4);
+        }
+        // Addresses in rules, and sinkholes, are not bare.
+        let rules = "||77.83.39.188^\n|77.83.39.188^\n77.83.39.188^\n10.10.34.*\n0.0.0.0 ads.example.com\n0.0.0.0 2001:db8::1\n";
+        let (kept, s) = read(Format::Adblock, ignore, rules);
+        assert_eq!((kept.len(), s.bare_ips), (6, 0));
+        assert_eq!(kept, read(Format::Adblock, ReadOptions::default(), rules).0);
+        // A hosts list has addresses with names only.
+        let (_, s) = read(Format::Hosts, ignore, "77.83.39.188\n");
+        assert_eq!((s.errors, s.bare_ips), (1, 0));
+    }
+
+    #[test]
+    fn slash_comments_in_plain_and_hosts_lists() {
+        for line in [
+            "//Format: AdGuard Home / AdGuard DNS blocklist",
+            "//https://example.com/lists/dns.txt",
+            "//https://example.com/lists/",
+            "// ||ads.example.com^ is in the other list",
+            "//ads.example.com",
+            "//",
+            "//////////",
+            "//***",
+            "//Prices from $5",
+        ] {
+            assert!(slash_comment(line).is_some(), "{line}");
+            for format in [Format::Plain, Format::Hosts] {
+                let (e, s) = run(format, DomainsAs::Exact, line);
+                assert_eq!((e.len(), s.skipped, s.errors), (0, 1, 0), "{line}");
+            }
+        }
+        for line in [
+            "//t100.ru^$third-party",
+            "//t100.ru$third-party # note",
+            "//b.*/iframe/*",
+            "//ads[0-9]+\\.example/",
+            "//banner/",
+        ] {
+            assert_eq!(slash_comment(line), None, "{line}");
+            for format in [Format::Plain, Format::Hosts] {
+                let (_, s) = run(format, DomainsAs::Exact, line);
+                assert_eq!((s.skipped, s.errors), (0, 1), "{line}");
+            }
+        }
+        // An Adblock list reads all of them as before.
+        for line in [
+            "//t100.ru^$third-party",
+            "//b.*/iframe/*",
+            "//ads.example.com$script",
+        ] {
+            let (e, _) = run(Format::Adblock, DomainsAs::Exact, line);
+            let rule = &e[0].rule;
+            assert_eq!((rule.kind, rule.key.as_str()), (Kind::Network, line));
+        }
     }
 
     #[test]

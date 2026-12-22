@@ -154,7 +154,9 @@ fn walk<R: BufRead, F: FnMut(Entry)>(
                             let value = j.string()?;
                             if let Some(t) = &emit_as {
                                 match value {
-                                    Some(v) => map_value(t, &v, index, cfg.strict_hostnames, stats, sink),
+                                    Some(v) => {
+                                        map_value(t, &v, index, cfg.read.strict_hostnames, stats, sink)
+                                    }
                                     None => stats.error(index, ErrorReason::TooLong, ""),
                                 }
                             }

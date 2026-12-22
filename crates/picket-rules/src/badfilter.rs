@@ -1541,7 +1541,7 @@ mod tests {
             assert!(c.sampled(1, 0), "{block}: {:?}", c.cancellers);
         }
         // Nor the other way round: a block pattern and an exception at its text reversed.
-        let r = rules(&["1.2.0.192", "@@|192.0.2.1^"]);
+        let r = rules(&["1.2.0.192^", "@@|192.0.2.1^"]);
         assert_eq!(r.len(), 2);
         assert_eq!(r[0].kind, Kind::Pattern);
         assert_eq!(outcome(&r, "1.2.0.192"), Outcome::Block);

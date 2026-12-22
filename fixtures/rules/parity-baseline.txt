@@ -20,6 +20,6 @@ golang.org/x/exp v0.0.0-20261109185158-a52e3aef5920
 golang.org/x/net v0.64.0
 golang.org/x/sys v0.50.0
 golang.org/x/text v0.44.0
-table fixtures/rules/urlfilter-expectations.tsv 146aa6bcd3880592d1181c123964e4e0d552ef9c7147b7417ae2b5888eea4583
-table fixtures/rules/response-expectations.tsv 1969f74a989cc65aa47cad8e95a30ea93d31c2135cf5f0e3069bc94561e37ade
+table fixtures/rules/urlfilter-expectations.tsv a7d824b5bd1dbb201ba03971871dd46a05f189881d908e4eee12fbda388626f7
+table fixtures/rules/response-expectations.tsv 7d3a9e0647b4aff91a1e2baf6e020f0ef0a4fc32078d142d19e1f4d2e020bf76
 table fixtures/rules/go-regex-expectations.tsv ff839303afde40b70a79250d0c9f8b207cf5e90b549aef09270ab55c42735192

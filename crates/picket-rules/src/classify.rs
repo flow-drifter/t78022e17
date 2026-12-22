@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use crate::adguard::{self, MatchTarget};
 use crate::browser::{self, CosmeticParse};
 use crate::flags::Flags;
+use crate::formats::{BareIps, DomainsAs, ReadOptions, ip_indicator};
 use crate::ip::{IpRange, go_ip_string, parse_go_ip};
 use crate::modifiers::{ClientCond, DenyallowError, DnsTypeCond, TagCond, parse_denyallow_with};
 use crate::name::{MAX_NAME_LEN, NameError, RuleName, is_adguard_host_name};
@@ -32,6 +33,9 @@ pub enum WarnReason {
     /// A Suricata rule with conditions a name or address rule can't express: it stays in the
     /// bundle's rules file only ([`crate::suricata`]).
     Unconverted,
+    /// A line that is only an address or a CIDR block, in a feed that ignores those
+    /// ([`BareIps::Ignore`]).
+    BareIp,
 }
 
 /// Something worth knowing about a rule that is kept (it doesn't drop the rule).
@@ -195,10 +199,11 @@ const ADGUARD_ONLY_MODIFIERS: &[&str] = &[
 /// Classifies one line of an `adblock` feed. `in_conditional` is true between `!#if` and its
 /// `!#endif`; directives themselves are skipped here and tracked by the caller.
 pub fn classify_adblock_line(line: &str, in_conditional: bool) -> Line {
-    classify_adblock_with(line, in_conditional, false)
+    classify_adblock_with(line, in_conditional, ReadOptions::default())
 }
 
-pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, strict: bool) -> Line {
+pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: ReadOptions) -> Line {
+    let strict = read.strict_hostnames;
     let line = line.trim();
     if line.is_empty() {
         return Line::Skipped;
@@ -233,11 +238,16 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, strict: bo
         };
         return Line::Items(vec![item]);
     }
-    // 2. Host rule (hosts line or a single valid host name).
-    if let Some(items) = host_rule_items(line, strict) {
+    // 2. An address or a CIDR block by itself: as text it would match inside other addresses and
+    // names.
+    if let Some(range) = bare_ip(line) {
+        return Line::Items(vec![bare_ip_item(ip_indicator(range), read.bare_ips)]);
+    }
+    // 3. Host rule (hosts line or a single valid host name).
+    if let Some(items) = host_rule_items(line, read, DomainsAs::Exact) {
         return Line::Items(items);
     }
-    // 3. Network rule, without an end-of-line comment.
+    // 4. Network rule, without an end-of-line comment.
     let line = strip_end_comment(line);
     let (item, notice) = classify_network_noting(line, in_conditional, false, strict);
     Line::Items(match notice {
@@ -392,8 +402,39 @@ pub(crate) fn hosts_line_names(line: &str) -> Option<(&str, impl Iterator<Item =
     Some((address, tokens))
 }
 
-/// urlfilter `NewHostRule`. `None` when the line isn't a host rule.
-pub(crate) fn host_rule_items(line: &str, strict: bool) -> Option<Vec<Item>> {
+/// The addresses of a line that is only an address or a CIDR block. `1.2.3.4^`, `10.10.34.*` and
+/// an address with a zone are patterns.
+pub(crate) fn bare_ip(line: &str) -> Option<IpRange> {
+    let mut tokens = host_rule_tokens(line);
+    let first = tokens.next().filter(|t| !t.contains('%'))?;
+    tokens.next().is_none().then(|| IpRange::parse(first)).flatten()
+}
+
+/// The rule of a bare address, unless the feed ignores those.
+pub(crate) fn bare_ip_item(rule: Rule, bare_ips: BareIps) -> Item {
+    match bare_ips {
+        BareIps::Keep => Item::Rule(rule),
+        BareIps::Ignore => Item::Warning {
+            rule_type: Some(RuleType::Ip),
+            reason: WarnReason::BareIp,
+        },
+    }
+}
+
+/// The rule of a bare name, an exact one, with the coverage the feed gives those.
+pub(crate) fn bare_name_item(mut rule: Rule, domains_as: DomainsAs) -> Item {
+    if domains_as == DomainsAs::Subdomains
+        && crate::name::covers_subdomains(&crate::name::reverse_dotted(&rule.key))
+    {
+        rule.flags |= Flags::B_SUBS;
+    }
+    Item::Rule(rule)
+}
+
+/// urlfilter `NewHostRule`. `None` when the line isn't a host rule. `rows`: how the blocked names
+/// of a line with an address match.
+pub(crate) fn host_rule_items(line: &str, read: ReadOptions, rows: DomainsAs) -> Option<Vec<Item>> {
+    let strict = read.strict_hostnames;
     let mut tokens = host_rule_tokens(line);
     let first = tokens.next()?;
     let rest: Vec<&str> = tokens.collect();
@@ -407,7 +448,11 @@ pub(crate) fn host_rule_items(line: &str, strict: bool) -> Option<Vec<Item>> {
         if !crate::name::literal_shape(first) {
             return None;
         }
-        if strict && !bare_hostname_candidate(first) {
+        // urlfilter reads a name with an `_` or an outer `-` as text to find anywhere in a name.
+        let literal = first.is_ascii()
+            && !is_adguard_host_name(first)
+            && crate::name::is_dns_literal(&first.to_ascii_lowercase());
+        if strict && !literal && !bare_hostname_candidate(first) {
             return None;
         }
         let name = match RuleName::parse_with(first, strict) {
@@ -417,17 +462,18 @@ pub(crate) fn host_rule_items(line: &str, strict: bool) -> Option<Vec<Item>> {
             }
             Err(_) => return None,
         };
-        if !is_adguard_host_name(name.as_str()) {
+        if !literal && !is_adguard_host_name(name.as_str()) {
             return None;
         }
-        return Some(vec![Item::Rule(name_rule(
-            &name,
-            Flags::B_EXACT,
-            RuleSpec::default(),
-        ))]);
+        let rule = name_rule(&name, Flags::B_EXACT, RuleSpec::default());
+        return Some(vec![bare_name_item(rule, read.domains_as)]);
     }
     let ip = parse_go_ip(first)?;
-    Some(rest.iter().map(|n| hosts_name(ip, n, strict)).collect())
+    let item = |n: &&str| match hosts_name(ip, n, strict) {
+        Item::Rule(r) if r.kind == Kind::Name => bare_name_item(r, rows),
+        item => item,
+    };
+    Some(rest.iter().map(item).collect())
 }
 
 /// One name of a hosts line.
@@ -1380,7 +1426,8 @@ mod tests {
         assert_eq!(r.flags, Flags::B_EXACT | Flags::B_SUBS);
         assert_eq!(rule("|1.2.3.4^").flags, Flags::B_EXACT);
         assert_eq!(kind("||2001:db8::1^"), (RuleType::Ip, Kind::Pattern));
-        assert_eq!(kind("1.2.3.4"), (RuleType::Ip, Kind::Pattern));
+        assert_eq!(kind("1.2.3.4^"), (RuleType::Ip, Kind::Pattern));
+        assert_eq!(kind("1.2.3.4"), (RuleType::Ip, Kind::IpRange));
         assert_eq!(kind("||10.0.0^"), (RuleType::Dns, Kind::Name));
     }
 

@@ -17,6 +17,24 @@ Urlfilter’s eight-byte minimum misclassifies short valid labels such as `xn--9
 classifies valid short literals as names and reports invalid literal encodings as line errors.
 The per-feed strict hostname option adds RFC 5891–5893 validation. Both choices apply at ingestion.
 
+urlfilter reads a line that is neither a rule nor a host name as text to find anywhere in a name or
+an address. Picket reads two kinds of such lines as what they name, since the text form blocks
+others (the corpus groups marked `(picket)` check both):
+
+- An address or a CIDR block by itself (`77.83.39.188`, `198.51.100.0/24`) is an IP rule for exactly
+  those addresses, as in a Plain list: not `177.83.39.188`, nor a name that has the text. With
+  `format_options.bare_ips: ignore`, the setting new downloaded lists start with, it is no rule and is counted. `||1.2.3.4^`,
+  `|1.2.3.4^`, `1.2.3.4^`, `10.10.34.*` and hosts lines are read as before.
+- A DNS name that only an underscore or an outer hyphen keeps from being a host name
+  (`-access-logs-1.net.daraz.com`, `ad_server.example.com`) is that name. It has to end in a known
+  public suffix below which its registrable domain is a host name, so parts of URLs (`_ad.png`,
+  `-ads.js`, `-728x90-`) stay text.
+
+`format_options.domains_as: subdomains` makes a bare name of an Adblock or Plain list, or a blocked
+name of a Hosts list, cover its subdomains too, where urlfilter reads the name alone. It never does
+that for a single label or a public suffix (`com`, `github.io`). Rules that give their own coverage
+keep it. The default, `exact`, is AdGuard's reading, and the comparisons below use it.
+
 ## 1. The differential test (`tests/urlfilter_parity.rs`)
 
 build-and-test.md §4–§5 "AdGuard parity": at least **99.99 %** decision agreement with urlfilter on
@@ -261,6 +279,12 @@ On 2026-12-04, `live-parity.sh` with golibs v0.35.21 matched all 92,213 decision
 metric. The response comparison passed and the 40,000 Go regexes produced zero mismatches.
 All 55,852 queries across the five lists in snapshot `d4f2d526833303df` agreed. Regenerating
 all three expectation tables produced the same SHA-256 digests.
+
+Live run on 2026-12-22 (parser version 2, top-lists snapshot `ce2b5ca20e5f705a`): main 92,215 /
+92,215, normalisation 69 of 108 with exactly the listed deviations, the response phase and the Go
+regexes without a mismatch, and every top list at 100.0000 % (56,055 queries; FireHOL's addresses
+compared written as `|1.2.3.4^`). Both rule tables were regenerated: a bare address left the corpus
+they record.
 
 Live run on 2026-11-29 (`live-parity.sh`, baseline AdGuard Home v1.0.0 as recorded in
 `parity-baseline.txt`, top-lists snapshot `a646c1db2926ce4c`): main 92,213 / 92,213 (100.0000 %; the

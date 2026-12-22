@@ -178,10 +178,10 @@ fn names_for(lines: &[String]) -> Vec<Vec<Vec<u8>>> {
 }
 
 /// Addresses: the corpus's, plus each sampled IP or range start of the list.
-fn ips_for(lines: &[String]) -> Vec<IpAddr> {
+fn ips_for(list: &str) -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = common::IP_CHECKS.iter().map(|s| s.parse().unwrap()).collect();
-    let found: Vec<IpAddr> = lines
-        .iter()
+    let found: Vec<IpAddr> = list
+        .lines()
         .filter_map(|l| {
             let t = l.trim().trim_start_matches("||").trim_end_matches('^');
             let t = t.split('/').next()?;
@@ -191,6 +191,19 @@ fn ips_for(lines: &[String]) -> Vec<IpAddr> {
     let step = (found.len() / 2_000).max(1);
     out.extend(found.iter().step_by(step).copied());
     out
+}
+
+/// A line both sides read as an AdGuard rule. Picket reads an address by itself as that address, not
+/// as text to find (PARITY.md), so it is compared written as a rule; a bare CIDR block has none.
+fn adguard_line(line: &str) -> Option<String> {
+    let bare = line.trim();
+    if bare.parse::<IpAddr>().is_ok() {
+        return Some(format!("|{bare}^"));
+    }
+    let block = bare
+        .split_once('/')
+        .is_some_and(|(a, len)| a.parse::<IpAddr>().is_ok() && len.parse::<u8>().is_ok());
+    (!block).then(|| line.to_string())
 }
 
 fn queries(names: &[Vec<Vec<u8>>], ips: &[IpAddr]) -> Vec<Query> {
@@ -256,10 +269,10 @@ fn top_lists_differential() {
     let mut failures = Vec::new();
     for list in LISTS {
         let text = read_list(&dir, &manifest, list).unwrap_or_else(|e| panic!("{e}"));
-        let lines: Vec<String> = text.lines().map(String::from).collect();
+        let ips = ips_for(&text);
+        let lines: Vec<String> = text.lines().filter_map(adguard_line).collect();
         drop(text);
         let names = names_for(&lines);
-        let ips = ips_for(&lines);
         let case = Case {
             id: format!("top-{list}"),
             group: Group::Main,

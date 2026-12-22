@@ -18,6 +18,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::mem::{alloc_bytes, string_bytes, vec_bytes};
 
+/// The Public Suffix List every release bundles (refreshed by `scripts/refresh-dns-snapshots.py`).
+pub const BUNDLED_TEXT: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../apps/picket-core/data/public_suffix_list.dat"
+));
+
+/// [`BUNDLED_TEXT`] parsed, once.
+pub fn bundled() -> &'static PublicSuffixList {
+    static LIST: std::sync::OnceLock<PublicSuffixList> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| PublicSuffixList::parse(BUNDLED_TEXT))
+}
+
 /// One rule of the list: its text as listed (A-labels, `*.` and `!` prefixes kept) and section.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SuffixRule {
