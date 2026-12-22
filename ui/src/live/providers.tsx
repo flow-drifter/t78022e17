@@ -2002,9 +2002,7 @@ function ProviderFilesBatchPanel({
 function buildApplyFilesBody(
   chosen: readonly ProviderFile[],
   action: FileBatchAction,
-  manualFormats: ReadonlyMap<string, FeedFormat>,
-  formatChoices: BatchFormatOptions,
-  targetBundle: string,
+  { manualFormats, formatChoices, targetBundle }: Pick<ProviderFilesState, "manualFormats" | "formatChoices" | "targetBundle">,
   bundles: readonly BundleDef[],
   feeds: readonly FeedDef[],
   sourceVersion?: string | null,
@@ -2615,9 +2613,7 @@ function ProviderFilesTab({
     const body = buildApplyFilesBody(
       chosen,
       action,
-      manualFormats,
-      formatChoices,
-      targetBundle,
+      { manualFormats, formatChoices, targetBundle },
       bundles,
       feeds,
       boundSourceVersion,
