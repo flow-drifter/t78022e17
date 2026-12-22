@@ -29,7 +29,8 @@
 //!
 //! Every end of a wait is recorded on the run's row ([`Resolution`]), and a waiting run that is
 //! applied moves to a new id with `source_run` naming the old one, which `GET
-//! /feeds/{id}/runs/{old}` still finds.
+//! /feeds/{id}/runs/{old}` still finds. So does one held from then on for what a new parser lets
+//! through ([`super::review`]): that is another update to review.
 
 use axum::http::StatusCode;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -430,7 +431,8 @@ pub async fn accept(s: &SharedState, feed: &str, run: i64, blob: String) -> ApiR
     };
     // A retried accept of content already applied: its outcome.
     if let Some(m) = moved {
-        if m.blob.as_deref() == Some(blob.as_str()) {
+        // Moved, but it waits again: for what a new parser lets through, which was not reviewed.
+        if m.blob.as_deref() == Some(blob.as_str()) && m.status != Some(RunStatus::Held) {
             return Ok(done(&m, "accepted"));
         }
         return Err(superseded(run, Some(m.id)));

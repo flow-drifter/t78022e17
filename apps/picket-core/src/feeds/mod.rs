@@ -1592,6 +1592,11 @@ impl Feeds {
     /// downloads of applied runs: a manual feed's saved file runs if no run has read it, and a
     /// provider feed's provider is due at once.
     pub(crate) fn after_rebuild(&self, feed: &str) {
+        self.ask_again(feed);
+    }
+
+    /// Asks the feed's source again once the feed is free, or reads a manual feed's saved file.
+    pub(crate) fn ask_again(&self, feed: &str) {
         self.with(|i| {
             if let Some(f) = i.feeds.get_mut(feed)
                 && let Some(def) = &f.def
@@ -1632,8 +1637,9 @@ impl Feeds {
         }
     }
 
-    /// Queues a run of a feed the caller holds busy. A job the heavy lane refuses frees it.
-    pub(crate) fn submit(&self, state: &SharedState, feed: &str, work: Work) {
+    /// Queues a run of a feed the caller holds busy. A job the heavy lane refuses frees it:
+    /// false.
+    pub(crate) fn submit(&self, state: &SharedState, feed: &str, work: Work) -> bool {
         let import = match &work {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
             _ => None,
@@ -1645,7 +1651,7 @@ impl Feeds {
             if state.scheduler.heavy.is_closed() {
                 // Shutting down, not full: no retry, and an import's refusal is no attempt (its
                 // run starts again with the next start).
-                return;
+                return false;
             }
             tracing::warn!(feed = %feed, "the heavy lane is full; the feed's run waits for its next check");
             if replay {
@@ -1725,7 +1731,9 @@ impl Feeds {
                     }
                 });
             }
+            return false;
         }
+        true
     }
 
     /// When a manual feed's run that couldn't start or failed runs again, if one waits.
@@ -1880,8 +1888,8 @@ impl Feeds {
         }
     }
 
-    /// Queues a parser replay of an idle feed, whose bundles then wait for it. A busy feed is
-    /// looked at again when its job ends: false.
+    /// Queues a parser replay of an idle feed, whose bundles then wait for it: false for a busy
+    /// feed, which is looked at again when its job ends, and when the heavy lane is full.
     fn submit_replay(&self, state: &SharedState, feed: &str, work: Work, bundles: &[String]) -> bool {
         let start = self.with(|i| {
             let f = i.feeds.get_mut(feed)?;
@@ -1894,8 +1902,7 @@ impl Feeds {
             return false;
         }
         state.compiler.wait_for_feed(feed, bundles);
-        self.submit(state, feed, work);
-        true
+        self.submit(state, feed, work)
     }
 
     /// Starts the held replay an admin approved; false while the feed is busy.

@@ -790,6 +790,10 @@ async fn a_replay_that_allows_more_waits_for_approval() {
         (&json!("held"), &json!("parser_scope")),
         "{held}"
     );
+    assert_eq!(
+        (&held["added"]["dns"], &held["removed"]["dns"]),
+        (&json!(1), &json!(0))
+    );
     assert_eq!(open(&c, "allowed"), before);
     let status = parser_status(&c, "allowed").await;
     assert_eq!(
@@ -917,25 +921,29 @@ async fn accepting_a_large_download_approves_no_parser_change() {
     // still when the admin accepts.
     replayed(&c, "f").await;
     outdate(&c, "f", 0).await;
-    let accept = || async {
-        let r = ui(&c, Method::POST, &format!("/feeds/f/runs/{}/accept", held["id"]))
+    let accept = |run: Value| {
+        let sent = ui(&c, Method::POST, &format!("/feeds/f/runs/{run}/accept"))
             .json(&json!({"blob": held["blob"]}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        wait_until("the accept", || async { !c.state.feeds.is_busy("f") }).await;
+            .send();
+        let c = &c;
+        async move {
+            let status = sent.await.unwrap().status();
+            wait_until("the accept", || async { !c.state.feeds.is_busy("f") }).await;
+            status
+        }
     };
-    accept().await;
+    assert_eq!(accept(held["id"].clone()).await, StatusCode::OK);
     let waiting = get_json(&c, "/feeds/f/status").await["pending_update"].clone();
+    assert_eq!(waiting["gate"], "parser_scope", "{waiting}");
+    assert_ne!(waiting["run"], held["id"]);
     assert_eq!(
-        (&waiting["run"], &waiting["gate"]),
-        (&held["id"], &json!("parser_scope")),
-        "{waiting}"
+        accept(held["id"].clone()).await,
+        StatusCode::CONFLICT,
+        "the same request again approves nothing it has not seen"
     );
     assert_eq!(waiting["parse"]["replay"]["widened"], 50);
     assert!(open(&c, "f").values().all(|r| r.key.starts_with("example.a")));
-    accept().await;
+    assert_eq!(accept(waiting["run"].clone()).await, StatusCode::OK);
     assert!(open(&c, "f").values().all(|r| r.key.starts_with("example.b")));
 }
 
@@ -1072,4 +1080,70 @@ async fn a_rejected_replay_is_tried_again_on_request() {
         alert_state(&c, "feed_parser_replay:f").await.as_deref(),
         Some("resolved")
     );
+    let (code, _) = parser_replay(&c, "f", json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "what failed before is settled");
+}
+
+/// An import while a replay waits changes what the approval would do, so the replay is judged
+/// again, and only the new one can be approved.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_renews_a_wait_for_approval() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "once-ignored.example\nkept.example\n".into();
+    create_feed(&c, aggregate("f")).await;
+    first_run(&c, "f").await;
+    put_bundle(&c, "passes", "allow", &["f"]).await;
+    common::settled(&c).await;
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let c = start_again(c, Some(&srv), None).await;
+    let first = replayed(&c, "f").await;
+    assert_eq!(first["status"], "held");
+    merge(&c, "f", "imported.example\n").await;
+    wait_until("the replay judged again", || async {
+        let run = newest_run(&c, "f").await;
+        run["kind"] == "replay" && run["id"] != first["id"] && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    let second = newest_run(&c, "f").await;
+    assert_eq!(second["status"], "held");
+    let (code, _) = parser_replay(&c, "f", json!({"approve": first["id"]})).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let (code, body) = parser_replay(&c, "f", json!({"approve": second["id"]})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    wait_until("the approved replay", || async {
+        open(&c, "f").len() == 3 && !c.state.feeds.is_busy("f")
+    })
+    .await;
+}
+
+/// A rebuild gives nothing back from a file only another parser has read: what the current one
+/// makes of it was never judged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_reads_no_unjudged_file() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "ag", "name": "AG", "provider": "manual", "format": "plain",
+               "modes": {"dns": {"mode": "aggregate"}}}),
+    )
+    .await;
+    save_and_run(&c, "ag", 1, "once-ignored.example\nmonday.example\n".into()).await;
+    misread(&c, "ag").await;
+    save_and_run(&c, "ag", 2, "tuesday.example\n".into()).await;
+    outdate(&c, "ag", 0).await;
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "ag").await["status"], "accepted");
+    let before = open(&c, "ag");
+    assert_eq!(before.len(), 2);
+    let dir = testkit::view(&c.state, "ag").unwrap().dir;
+    assert!(c.state.entries.registry().mark_damaged(dir, "a test damaged it"));
+    wait_until("the rebuild", || async {
+        newest_run(&c, "ag").await["kind"] == "rebuild" && !c.state.feeds.is_busy("ag")
+    })
+    .await;
+    assert_eq!(open(&c, "ag"), before);
+    let run = newest_run(&c, "ag").await;
+    assert_eq!(run["parse"]["rebuild"]["downloads_skipped"], 1, "{run}");
 }
