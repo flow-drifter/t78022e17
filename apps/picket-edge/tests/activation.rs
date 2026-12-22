@@ -7617,6 +7617,411 @@ async fn a_union_cold_blocks_retained_version_stays_readable_while_a_query_holds
     r.shutdown().await;
 }
 
+/// The leftover of a degraded attempt whose revert can't finish, for a rollback of its cold block
+/// bundle. T moves `b` (cold, and excluded by a lookup scope, so it swaps part by part in union
+/// mode) and `s` to new heads, then fails at `z`'s hot shard. The revert undoes `z`'s step and
+/// stops for good at `s`'s: O's shard is gone from the store and from core. So `b` keeps serving
+/// T's settled cold part, with O's version retained.
+struct ColdLeftover {
+    up: FakeUpstream,
+    core: MockCore,
+    r: Running,
+    _d: Dirs,
+    /// `b`'s and `z`'s heads in O, `s`'s in T.
+    ids: [String; 3],
+    /// The page files only T's version of `b` reads.
+    new_pages: std::collections::BTreeSet<String>,
+    /// O's file of `s` the revert needs, and its bytes.
+    gone: (String, Vec<u8>),
+}
+
+impl ColdLeftover {
+    fn config(up: &FakeUpstream, [b, z, s]: [&str; 3]) -> Value {
+        let mut c = excluding_config(up, "b", b);
+        c["bundles"] = json!({"b": b, "s": s, "z": z});
+        c["profiles"]["default"]["block"] = json!(["b", "s", "z"]);
+        c
+    }
+
+    /// Runs until `recovery_unavailable`: from then on a new target activates from the leftover.
+    async fn start(wait_freed: Duration) -> Self {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let cold = |name: &str| {
+            build_bundle(
+                "b",
+                &["||hot.example^", &format!("||{name}.example^")],
+                Some(&cold_if(&["cold"])),
+            )
+        };
+        let hot = |b: &str, name: &str| build_bundle(b, &[&format!("||{name}.example^")], None);
+        let (b1, b2) = (cold("cold1"), cold("cold2"));
+        let (s1, s2) = (hot("s", "s1"), hot("s", "s2"));
+        let (z1, z2) = (hot("z", "z1"), hot("z", "z2"));
+        let put = |b: &picket_bundle::compile::BuiltBundle| publish(&core, &b.head, &b.blobs);
+        let (b1_id, s1_id, z1_id) = (put(&b1), put(&s1), put(&z1));
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        t.bundles.split_staged = true;
+        t.bundles.wait_freed = wait_freed;
+        // T isn't tried again by itself: only the next config runs the revert again.
+        t.convergence.retry_min = Duration::from_secs(600);
+        t.convergence.retry_max = Duration::from_secs(600);
+        let c1 = core.set_config(&Self::config(&up, [&b1_id, &z1_id, &s1_id]));
+        let r = start(&d, t).await;
+        wait_live(&r, &c1).await;
+        for (b, id) in [("b", &b1_id), ("s", &s1_id), ("z", &z1_id)] {
+            wait_head(&r, b, id).await;
+        }
+
+        let (b2_id, s2_id, z2_id) = (put(&b2), put(&s2), put(&z2));
+        let m = picket_bundle::head::Manifest::from_bytes(&s1.blobs[&s1.head.shards[0].base]).unwrap();
+        let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+        assert!(remove_named(&d.data, std::slice::from_ref(&file)) > 0);
+        let gone = format!("blobs/{file}");
+        let bytes = core.with(|c| {
+            c.unavailable.insert(format!("blobs/{}", z2.head.shards[0].base));
+            c.objects.remove(&gone).unwrap()
+        });
+        let c2 = core.set_config(&Self::config(&up, [&b2_id, &z2_id, &s2_id]));
+        core.changed(&c2);
+        assert!(
+            wait_until(T, || !events(&core, "recovery_unavailable").is_empty()).await,
+            "the revert stops: {:#?}",
+            r.edge.bundles.executed()
+        );
+        ColdLeftover {
+            up,
+            core,
+            r,
+            _d: d,
+            ids: [b1_id, z1_id, s2_id],
+            new_pages: page_files(&b2.head, &b2.blobs).into_iter().collect(),
+            gone: (gone, bytes),
+        }
+    }
+
+    /// A query's snapshot of the leftover: `b` serves T's cold part, settled, and retains O's.
+    fn hold(&self) -> Arc<picket_edge::edge::ActiveState> {
+        let held = self.r.edge.active();
+        let b = &held.bundles.bundles["b"];
+        assert_eq!(cold_pages(b), self.new_pages, "T's cold part, settled");
+        let prev = b.previous().expect("O's version retained");
+        assert!(cold_pages(prev).is_disjoint(&self.new_pages), "O's page files");
+        assert!(self.readable(&held), "read before the rollback");
+        held
+    }
+
+    /// The cold stage of the leftover's `b` finds the name only T's page file holds.
+    fn readable(&self, held: &picket_edge::edge::ActiveState) -> bool {
+        let pages = held.bundles.pages.as_deref().expect("a page reader");
+        let x = held.bundles.bundles["b"]
+            .lookup_cold_labels(&[b"cold2".as_slice(), b"example".as_slice()], pages);
+        x.matched.is_some() && !x.failed
+    }
+
+    fn registered(&self) -> bool {
+        self.new_pages
+            .iter()
+            .any(|f| self.r.edge.bundles.pages.get(f).is_some())
+    }
+
+    /// Offers the rollback with O's file of `s` back in core, while a query holds only the
+    /// leftover's `b`, until the revert's undo has replaced that version of it.
+    async fn undone_under_a_query(&self) -> (String, picket_edge::edge::ActiveState) {
+        let mut held = picket_edge::edge::ActiveState::clone(&self.hold());
+        Arc::make_mut(&mut held.bundles)
+            .bundles
+            .retain(|k, _| &**k == "b");
+        self.core
+            .with(|c| c.objects.insert(self.gone.0.clone(), self.gone.1.clone()));
+        let c = self.roll_back();
+        let edge = &self.r.edge;
+        assert!(
+            wait_until(T, || !Arc::ptr_eq(
+                &edge.active().bundles.bundles["b"],
+                &held.bundles.bundles["b"]
+            ))
+            .await,
+            "b is undone: {:#?}",
+            edge.bundles.executed()
+        );
+        (c, held)
+    }
+
+    /// The rollback is live, after the pending revert completed.
+    async fn assert_reverted_first(&self, c: &str) {
+        wait_live(&self.r, c).await;
+        wait_head(&self.r, "b", &self.ids[0]).await;
+        let counts = self.r.edge.bundles.counts();
+        assert_eq!(
+            (counts.reverts.failed, counts.reverts.completed),
+            (1, 1),
+            "{counts:?}"
+        );
+    }
+
+    /// Offers a config with `b` back at O's head, and `s` and `z` as the leftover serves them.
+    fn roll_back(&self) -> String {
+        let [b, z, s] = &self.ids;
+        let c = self.core.set_config(&Self::config(&self.up, [b, z, s]));
+        self.core.changed(&c);
+        c
+    }
+
+    /// The rollback is live, from the leftover: the pending revert was tried again and failed, and
+    /// `b`'s cold part went back in publications before the config swap's.
+    async fn assert_rolled_back(&self, c: &str) {
+        wait_live(&self.r, c).await;
+        wait_head(&self.r, "b", &self.ids[0]).await;
+        let x = self.r.edge.bundles.executed();
+        assert!(x.outcome.starts_with("degraded"), "{x:#?}");
+        assert_eq!(x.modes.get("b").map(String::as_str), Some("Union"), "{x:#?}");
+        let (swap, before) = x.ran.split_last().unwrap();
+        assert!(!swap.iter().any(|s| s.starts_with("tier2 b")), "{x:#?}");
+        assert!(
+            before.iter().flatten().any(|s| s == "tier2 b cold settle"),
+            "{x:#?}"
+        );
+        let counts = self.r.edge.bundles.counts();
+        assert_eq!(
+            (counts.reverts.failed, counts.reverts.completed),
+            (2, 0),
+            "{counts:?}"
+        );
+        assert!(events(&self.core, "activation_reverted").is_empty());
+    }
+}
+
+/// A query holding the version a stopped revert left serving keeps reading its cold page file
+/// through a rollback from it: the rollback's steps replace the leftover's cold part
+/// before the config swap, whose own version and retained version read only O's files. The swap
+/// waits for the query before the garbage unregisters the leftover's. (It unregistered them at
+/// once, so the query's cold reads failed as "page file not held".)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_leftover_stays_readable_through_a_rollback_while_a_query_holds_it() {
+    // Longer than the test: only the reader letting go ends the wait.
+    let l = ColdLeftover::start(Duration::from_secs(600)).await;
+    let held = l.hold();
+    let c = l.roll_back();
+    l.assert_rolled_back(&c).await;
+    assert!(
+        !wait_until(Duration::from_millis(500), || !l.readable(&held)).await,
+        "the leftover's cold reads go on"
+    );
+    drop(held);
+    assert!(wait_until(T, || !l.registered()).await, "unregistered once freed");
+    assert!(
+        wait_until(T, || l.r.edge.bundles.accounted(&l.r.edge).1 == 0).await,
+        "nothing lingers"
+    );
+    assert!(blocked(&l.r, "cold1.example").await);
+    assert!(!blocked(&l.r, "cold2.example").await);
+    l.r.shutdown().await;
+}
+
+/// As in [`a_cold_leftover_stays_readable_through_a_rollback_while_a_query_holds_it`], with a query
+/// that outlasts `wait_freed`: it is taken to be stuck, so the garbage goes, and what it holds
+/// counts as lingering, each allocation once, until it lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_leftover_held_past_its_deadline_counts_until_freed() {
+    use picket_bundle::matcher::Bundle;
+    let l = ColdLeftover::start(Duration::from_millis(300)).await;
+    let held = l.hold();
+    let c = l.roll_back();
+    l.assert_rolled_back(&c).await;
+    assert!(
+        wait_until(T, || !l.registered()).await,
+        "the garbage goes past the deadline"
+    );
+    let serving = l.r.edge.active();
+    let now = || serving.bundles.bundles.values().map(|b| &**b);
+    let live = Bundle::memory_of(now());
+    let with_held = Bundle::memory_of(now().chain([&*held.bundles.bundles["b"]]));
+    assert!(with_held > live, "the query holds parts nothing else does");
+    assert_eq!(
+        l.r.edge.bundles.accounted(&l.r.edge),
+        (with_held, with_held - live),
+        "counted once beside what serves"
+    );
+    drop(held);
+    assert!(
+        wait_until(T, || l.r.edge.bundles.accounted(&l.r.edge) == (live, 0)).await,
+        "freed once let go"
+    );
+    drop(serving);
+    l.r.shutdown().await;
+}
+
+/// The control for
+/// [`a_cold_leftover_stays_readable_through_a_rollback_while_a_query_holds_it`]: core serves O's
+/// file again, so the revert the rollback's config tries first completes. The undo that replaces
+/// the leftover's `b` waits for the query holding it before it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_leftover_stays_readable_through_a_revert_that_completes() {
+    let l = ColdLeftover::start(Duration::from_secs(600)).await;
+    let (c, held) = l.undone_under_a_query().await;
+    assert!(
+        !wait_until(Duration::from_millis(500), || !l.readable(&held)).await,
+        "the leftover's cold reads go on"
+    );
+    assert_ne!(
+        l.r.edge.active().object_id.as_deref(),
+        Some(c.as_str()),
+        "it waits"
+    );
+    drop(held);
+    l.assert_reverted_first(&c).await;
+    assert!(wait_until(T, || !l.registered()).await, "unregistered once freed");
+    assert!(blocked(&l.r, "cold1.example").await);
+    l.r.shutdown().await;
+}
+
+/// As in [`a_cold_leftover_stays_readable_through_a_revert_that_completes`], with a query that
+/// outlasts the undo's wait: it is taken to be stuck, and the config swap after the revert doesn't
+/// wait for it a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_leftover_a_revert_waited_for_is_not_waited_for_again() {
+    let l = ColdLeftover::start(STUCK_WAIT).await;
+    let (c, held) = l.undone_under_a_query().await;
+    l.assert_reverted_first(&c).await;
+    assert!(
+        wait_until(STUCK_WAIT / 2, || !l.registered()).await,
+        "the garbage goes without another deadline"
+    );
+    assert!(
+        l.r.edge.bundles.accounted(&l.r.edge).1 > 0,
+        "lingering while held"
+    );
+    drop(held);
+    assert!(
+        wait_until(T, || l.r.edge.bundles.accounted(&l.r.edge).1 == 0).await,
+        "freed once let go"
+    );
+    l.r.shutdown().await;
+}
+
+/// A query holding the version a cold step replaces outlasts the settle's wait for the cold part it
+/// reads: it is taken to be stuck, and the config swap doesn't wait for it a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_part_the_settle_waited_for_is_not_waited_for_again() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let cold = |name: &str| {
+        build_bundle(
+            "b",
+            &["||hot.example^", &format!("||{name}.example^")],
+            Some(&cold_if(&["cold"])),
+        )
+    };
+    let (b1, b2) = (cold("cold1"), cold("cold2"));
+    let mut t = tuning(&d, true);
+    t.bundles.wait_freed = STUCK_WAIT;
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let c1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, t).await;
+    wait_live(&r, &c1).await;
+    wait_head(&r, "b", &id1).await;
+    let held = r.edge.active();
+    let old = cold_pages(&held.bundles.bundles["b"]);
+    assert_eq!(old.len(), 1, "one cold shard: {old:?}");
+
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let c2 = core.set_config(&config(&up, json!({"b": id2})));
+    let offered = std::time::Instant::now();
+    core.changed(&c2);
+    wait_live(&r, &c2).await;
+    assert!(offered.elapsed() >= STUCK_WAIT, "the settle waited its deadline");
+    assert!(
+        wait_until(STUCK_WAIT / 2, || old.iter().all(|f| r
+            .edge
+            .bundles
+            .pages
+            .get(f)
+            .is_none()))
+        .await,
+        "the garbage goes without another deadline"
+    );
+    assert!(r.edge.bundles.accounted(&r.edge).1 > 0, "lingering while held");
+    drop(held);
+    assert!(
+        wait_until(T, || r.edge.bundles.accounted(&r.edge).1 == 0).await,
+        "freed once let go"
+    );
+    r.shutdown().await;
+}
+
+/// A query holding the version a head's first step replaces keeps reading a cold shard a later
+/// step of the same attempt splits: the config swap waits for every version its publications
+/// replaced whose page files go, not only the last. (The head step moves the other cold shards to
+/// the new head, in a cold part of its own, which is all the settle waited for.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_before_its_head() {
+    use picket_bundle::hash::KeyHash;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let lines = cold_lines(0..48);
+    let b1 = build_sharded("b", &str_refs(&lines), Some(&cold_if(&["cold"])), 8);
+    assert!(b1.head.cold_shards.len() >= 3, "{:?}", b1.head.cold_shard_dir);
+    let n = b1.head.cold_shards[0].shard;
+    let (h2, s2) = split_cold(&b1, n);
+    let dir = picket_bundle::shard_dir::ShardDir::new(b1.head.cold_shard_dir.clone()).unwrap();
+    // A name of the shard that splits.
+    let label = (0..48)
+        .map(|i| format!("c{i}"))
+        .find(|c| {
+            let key = picket_rules::name::reverse_dotted(&format!("{c}.cold.demo"));
+            dir.shard_of(KeyHash::of(b1.head.hash_seed, key.as_bytes())) == n
+        })
+        .expect("a key in the shard");
+    let mut t = tuning(&d, true);
+    // Longer than the test: only the reader letting go ends the wait.
+    t.bundles.wait_freed = Duration::from_secs(600);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let c1 = core.set_config(&config(&up, json!({"b": id1})));
+    let r = start(&d, t).await;
+    wait_live(&r, &c1).await;
+    wait_head(&r, "b", &id1).await;
+
+    let held = r.edge.active();
+    let old: Vec<String> = cold_pages(&held.bundles.bundles["b"])
+        .difference(&page_files(&h2, &s2).into_iter().collect())
+        .cloned()
+        .collect();
+    assert_eq!(old.len(), 1, "only the split shard's page file goes: {old:?}");
+    let readable = || {
+        let pages = held.bundles.pages.as_deref().expect("a page reader");
+        let x = held.bundles.bundles["b"]
+            .lookup_cold_labels(&[label.as_bytes(), b"cold".as_slice(), b"demo".as_slice()], pages);
+        x.matched.is_some() && !x.failed
+    };
+    assert!(readable(), "read before the split");
+    let id2 = publish(&core, &h2, &s2);
+    let c2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&c2);
+    wait_live(&r, &c2).await;
+    wait_head(&r, "b", &id2).await;
+    let x = r.edge.bundles.executed();
+    assert!(x.ran.len() > 2, "part by part: {x:#?}");
+    assert!(
+        !wait_until(Duration::from_millis(500), || !readable()).await,
+        "the held version's cold reads go on"
+    );
+    drop(held);
+    assert!(
+        wait_until(T, || r.edge.bundles.pages.get(&old[0]).is_none()).await,
+        "unregistered once freed"
+    );
+    assert!(blocked(&r, &format!("{label}.cold.demo")).await);
+    r.shutdown().await;
+}
+
 /// Boundary events (`activation_started`, `activation_completed`, `activation_failed` with window
 /// fields), per-query snapshot ids (`attempt_id`, `publication_id`), fast-path config swaps,
 /// failed-before-publish vs failed-after-publish retries, and `start_from_disk` emitting no

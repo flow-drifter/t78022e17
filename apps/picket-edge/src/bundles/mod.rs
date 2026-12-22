@@ -378,6 +378,10 @@ pub struct BundleManager {
     /// Replaced parts still held past their `wait_freed` deadline: counted as resident until the
     /// queries holding them end (#153 §5.2).
     lingering: Mutex<Vec<Lingering>>,
+    /// The versions with a cold part that publications before the config swap replaced (an
+    /// attempt's steps, its revert's, those that take a leftover apart), while queries hold them,
+    /// with when: the swap waits for those whose page files go ([`Self::cold_readers`]).
+    replaced_cold: Mutex<Vec<(tokio::time::Instant, Weak<Bundle>)>>,
     /// The verdict directories the attempt under way moves to, by provider (its plan): the
     /// steady state the per-step checks count in place of the running directories.
     target_dirs: Mutex<HashMap<String, usize>>,
@@ -1169,6 +1173,7 @@ impl BundleManager {
             follow_failed: Mutex::new(BTreeMap::new()),
             not_loaded: ArcSwap::from_pointee(Vec::new()),
             lingering: Mutex::new(Vec::new()),
+            replaced_cold: Mutex::new(Vec::new()),
             target_dirs: Mutex::new(HashMap::new()),
             attempt: Mutex::new(None),
             recent_attempts: Mutex::new(VecDeque::new()),
@@ -1457,6 +1462,7 @@ impl BundleManager {
         // Only an eviction preserves the attempt id: it isn't the batch's publication.
         let batch = !matches!(mode, SwapAttempt::Preserve);
         self.journal_swap(&prev.bundles, &ab, replaced, batch);
+        self.note_replaced_cold(&prev.bundles, &ab);
         let mut next = ActiveState::clone(&prev);
         let ab = Arc::new(ab);
         next.bundles = Arc::clone(&ab);
@@ -1501,6 +1507,54 @@ impl BundleManager {
         next.publication_id = Some(edge.next_publication_id());
         self.store_active(edge, next);
         sync_cold(edge, &ab);
+    }
+
+    /// Keeps track of the versions with a cold part that `next` replaces or drops, and forgets
+    /// those no query holds any more.
+    fn note_replaced_cold(&self, prev: &ActiveBundles, next: &ActiveBundles) {
+        let mut g = self.replaced_cold.lock().unwrap_or_else(PoisonError::into_inner);
+        g.retain(|(_, w)| w.strong_count() > 0);
+        for (k, b) in &prev.bundles {
+            let stays = next.bundles.get(k).is_some_and(|n| Arc::ptr_eq(n, b));
+            if !stays && matches!(b.cold(), Cold::Loaded(_)) {
+                g.push((tokio::time::Instant::now(), Arc::downgrade(b)));
+            }
+        }
+    }
+
+    /// The versions earlier publications replaced ([`Self::note_replaced_cold`]) that a query
+    /// still holds and whose cold part, or their retained version's, reads page files no bundle of
+    /// `next` does: the config swap to `next` waits for them before the garbage unregisters those
+    /// files. One a union of `serving` retains is left to [`held_versions`] and
+    /// [`retained_cold_of`]. One replaced a whole `wait_freed` ago is taken to be held by a stuck
+    /// query, whether or not a step waited for it: it counts as lingering, without another wait.
+    fn cold_readers(&self, serving: &ActiveBundles, next: &ActiveBundles) -> Vec<Held> {
+        let mut kept = HashSet::new();
+        for b in next.bundles.values() {
+            cold_files(b, &mut kept);
+        }
+        let (mut held, mut stuck) = (Vec::new(), Vec::new());
+        let mut g = self.replaced_cold.lock().unwrap_or_else(PoisonError::into_inner);
+        g.retain(|(at, w)| {
+            let Some(v) = w.upgrade() else { return false };
+            let mut reads = HashSet::new();
+            for x in std::iter::once(&v).chain(v.previous()) {
+                cold_files(x, &mut reads);
+            }
+            if reads.is_subset(&kept) {
+                return true;
+            }
+            let mut retained = serving.bundles.values().filter_map(|b| b.previous());
+            if !retained.any(|p| Arc::ptr_eq(p, &v)) {
+                let late = at.elapsed() >= self.tuning.wait_freed;
+                let to = if late { &mut stuck } else { &mut held };
+                to.push(Held::of(w.clone()));
+            }
+            false
+        });
+        drop(g);
+        self.linger(stuck);
+        held
     }
 
     fn lock_journal(&self) -> std::sync::MutexGuard<'_, journal::Journal> {
@@ -1637,20 +1691,25 @@ impl BundleManager {
                     start.elapsed().as_secs(),
                     bytes.div_ceil(MIB)
                 );
-                let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
-                for h in still_held {
-                    let weak = h.weak;
-                    g.push(Lingering {
-                        held: Box::new(move || weak.strong_count() > 0),
-                        collect: h.collect,
-                    });
-                }
+                self.linger(still_held);
                 return bytes;
             }
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_millis(100));
         }
         0
+    }
+
+    /// Counts `parts` as lingering until they are freed.
+    fn linger(&self, parts: Vec<Held>) {
+        let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
+        g.extend(parts.into_iter().map(|h| {
+            let weak = h.weak;
+            Lingering {
+                held: Box::new(move || weak.strong_count() > 0),
+                collect: h.collect,
+            }
+        }));
     }
 
     /// [`Self::wait_all_freed`] for parts already counted while held: verdict directories (as
@@ -3329,6 +3388,9 @@ impl BundleManager {
             })
             .collect();
         unlayered.extend(restaged);
+        // The steps before the swap may have replaced a version whose page files go now: one this
+        // attempt started from, or a leftover's.
+        replaced.extend(self.cold_readers(&prev.bundles, &ab));
         // The verdict sets this config names, now that it goes live (`not_loaded`; the follower
         // loads the ones waiting for the SSD).
         self.wanted_sets.store(Arc::new(cfg.verdict_sets.clone()));
@@ -3489,7 +3551,7 @@ impl BundleManager {
             },
             async {
                 if !replaced.is_empty() {
-                    self.wait_all_freed(edge, replaced, "the versions the config swap replaced or removed")
+                    self.wait_all_freed(edge, replaced, "the versions the activation replaced or removed")
                         .await;
                 }
             },
