@@ -623,9 +623,7 @@ pub fn stored_of_feed(f: &FeedDef) -> Value {
     // What a missing option meant, set here too; one the format doesn't have stays as held, for
     // validation to refuse.
     let mut format_options = f.format_options.spelled_out(f.format);
-    if let Ok(Value::Object(held)) = serde_json::to_value(f.format_options) {
-        format_options.extend(held);
-    }
+    format_options.extend(f.format_options.set());
     json!({
         "update_gates": serde_json::to_value(&f.update_gates).unwrap_or(Value::Null),
         "format_options": format_options,
@@ -679,18 +677,16 @@ pub fn refreshed_feed(f: FeedDef) -> FeedDef {
     }
 }
 
-/// Sets the options a new feed of `format` starts with where `stored` has none, so a default that
-/// changes later, or differs from what new feeds get, never changes how the feed reads its file.
-pub fn with_starting_options(stored: &mut Value, format: FeedFormat, start: &FormatOptions) {
+/// Sets the options `start` sets where `stored` has none: what a new feed starts with, so a default
+/// that changes later, or differs from what new feeds get, never changes how the feed reads its
+/// file.
+pub fn with_starting_options(stored: &mut Value, start: &FormatOptions) {
     let Some(stored) = stored.as_object_mut() else {
         return;
     };
     let options = stored.entry("format_options").or_insert_with(|| json!({}));
-    let mut start = start.spelled_out(format);
-    // Its default is what every feed had, and has: nothing to keep.
-    start.remove("strict_hostnames");
     if let Some(options) = options.as_object_mut() {
-        for (k, v) in start {
+        for (k, v) in start.set() {
             options.entry(k).or_insert(v);
         }
     }
@@ -718,7 +714,7 @@ pub fn new_provider_feed(
     }
     let format = feed_kind(&managed).0;
     let mut stored = Value::Object(stored);
-    with_starting_options(&mut stored, format, &start(format));
+    with_starting_options(&mut stored, &start(format));
     resolve_feed(&managed, &stored).map(|(f, _)| f)
 }
 
@@ -1114,9 +1110,7 @@ mod tests {
 
     #[test]
     fn a_download_starts_with_the_options_of_its_format() {
-        let start = |format, addresses_only| {
-            Value::Object(FormatOptions::for_download(format, addresses_only).spelled_out(format))
-        };
+        let start = |format, only| Value::Object(FormatOptions::for_download(format, only).set());
         for (format, want) in [
             (
                 FeedFormat::Plain,
@@ -1130,11 +1124,14 @@ mod tests {
             (FeedFormat::Suricata, json!({})),
             (FeedFormat::MispWarninglist, json!({})),
         ] {
-            let mut want = want;
-            want["strict_hostnames"] = json!(false);
-            assert_eq!(start(format, false), want, "{format:?}");
+            assert_eq!(start(format, Some(false)), want, "{format:?}");
         }
-        assert_eq!(start(FeedFormat::Plain, true)["bare_ips"], "keep");
+        assert_eq!(start(FeedFormat::Plain, Some(true))["bare_ips"], "keep");
+        // Nobody has seen the file yet.
+        assert_eq!(
+            start(FeedFormat::Plain, None),
+            json!({"domains_as": "subdomains"})
+        );
         // An existing feed that sets neither reads as it always did.
         assert_eq!(
             feed_defaults(FeedFormat::Plain, false)["format_options"],
@@ -1147,7 +1144,7 @@ mod tests {
         let f = new_provider_feed(
             managed(json!({"id": "p", "name": "P", "provider": "p", "file": "community-threat-1000"})),
             Some(&json!({"format": "plain", "category": "security", "modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}}, "format_options": {"bare_ips": "keep"}})),
-            |format| FormatOptions::for_download(format, false),
+            |format| FormatOptions::for_download(format, Some(false)),
         )
         .unwrap();
         assert_eq!(f.category, crate::config::model::Category::Security);

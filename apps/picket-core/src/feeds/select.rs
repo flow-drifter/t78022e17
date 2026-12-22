@@ -377,7 +377,11 @@ pub fn new_feed(
 
 /// The format options a new feed of `m` starts with, read as `format`: the module's own, as it knows
 /// what it writes, then what a download starts with ([`FormatOptions::for_download`]).
-pub fn starting_options(m: &dyn DownloadModule, format: FeedFormat, addresses_only: bool) -> FormatOptions {
+pub fn starting_options(
+    m: &dyn DownloadModule,
+    format: FeedFormat,
+    addresses_only: Option<bool>,
+) -> FormatOptions {
     let start = FormatOptions::for_download(format, addresses_only);
     let own = m.default_feed();
     if own.get("format").and_then(Value::as_str) != Some(format.as_str()) {
@@ -391,6 +395,18 @@ pub fn starting_options(m: &dyn DownloadModule, format: FeedFormat, addresses_on
         domains_as: own.domains_as.or(start.domains_as),
         bare_ips: own.bare_ips.or(start.bare_ips),
         strict_hostnames: own.strict_hostnames,
+    }
+}
+
+/// Drops the format options a template sets that its format, once detected, does not have: the entry
+/// is for files of any format.
+fn drop_foreign_options(template: &mut serde_json::Map<String, Value>) {
+    let format = template
+        .get("format")
+        .and_then(|f| serde_json::from_value::<FeedFormat>(f.clone()).ok());
+    if let (Some(format), Some(Value::Object(options))) = (format, template.get_mut("format_options")) {
+        let has = FormatOptions::default().spelled_out(format);
+        options.retain(|k, _| has.contains_key(k));
     }
 }
 
@@ -415,7 +431,7 @@ pub fn check_template(t: Option<&Value>) -> Result<(), String> {
     }
     let mut probe_obj = o.clone();
     probe_obj.entry("format").or_insert_with(|| json!("adblock"));
-    let start = |format| FormatOptions::for_download(format, false);
+    let start = |format| FormatOptions::for_download(format, None);
     new_feed("x-y", "x", "y", "y", Some(&Value::Object(probe_obj)), start).map(|_| ())
 }
 
@@ -615,6 +631,7 @@ fn apply_selection(
                 .cloned()
                 .unwrap_or_default();
             obj.insert("format".into(), Value::String(fmt.to_string()));
+            drop_foreign_options(&mut obj);
             (Some(Value::Object(obj)), Some(fmt.to_string()))
         };
         if count >= cap {
@@ -632,7 +649,9 @@ fn apply_selection(
             tracing::warn!(provider = %provider, "no feed for the provider's one file: another feed has its id");
             continue;
         };
-        let addresses_only = file_formats.get(&s.file).is_some_and(|f| f.addresses_only);
+        // An error or an empty file tells nothing about the one that comes.
+        let probed = file_formats.get(&s.file).filter(|f| !f.candidates.is_empty());
+        let addresses_only = probed.map(|f| f.addresses_only);
         let start = |format| starting_options(m.as_ref(), format, addresses_only);
         let f = match new_feed(&id, provider, &s.file, &name, effective_template.as_ref(), start) {
             Ok(f) => f,
@@ -1186,7 +1205,7 @@ mod tests {
         t: Option<&Value>,
     ) -> Result<FeedDef, String> {
         super::new_feed(id, provider, file, name, t, |f| {
-            FormatOptions::for_download(f, false)
+            FormatOptions::for_download(f, None)
         })
     }
 
@@ -1359,6 +1378,22 @@ mod tests {
         assert_eq!(blank.name, "a.txt");
         assert_eq!(f.provider.as_deref(), Some("p"));
         assert_eq!(f.category, crate::config::model::Category::Security);
+    }
+
+    #[test]
+    fn a_template_for_any_format_gives_the_detected_one_its_options() {
+        let template = |format: &str| {
+            let options = json!({"domains_as": "exact", "bare_ips": "keep", "strict_hostnames": true});
+            let mut t = json!({"format": format, "format_options": options});
+            drop_foreign_options(t.as_object_mut().unwrap());
+            t["format_options"].clone()
+        };
+        assert_eq!(template("plain")["bare_ips"], "keep");
+        assert_eq!(
+            template("hosts"),
+            json!({"domains_as": "exact", "strict_hostnames": true})
+        );
+        assert_eq!(template("suricata"), json!({"strict_hostnames": true}));
     }
 
     /// The listing page (`GET feed-providers/{id}/listing`): the listing and the provider's feeds'

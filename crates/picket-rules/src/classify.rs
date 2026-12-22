@@ -405,9 +405,11 @@ pub(crate) fn hosts_line_names(line: &str) -> Option<(&str, impl Iterator<Item =
 /// The addresses of a line that is only an address or a CIDR block. `1.2.3.4^`, `10.10.34.*` and
 /// an address with a zone are patterns.
 pub(crate) fn bare_ip(line: &str) -> Option<IpRange> {
-    let mut tokens = host_rule_tokens(line);
-    let first = tokens.next().filter(|t| !t.contains('%'))?;
-    tokens.next().is_none().then(|| IpRange::parse(first)).flatten()
+    // Not as a hosts line is cut (one byte before its `#`): that takes a digit off the address.
+    let text = strip_end_comment(line);
+    (!text.contains([' ', '\t', '%']))
+        .then(|| IpRange::parse(text))
+        .flatten()
 }
 
 /// The rule of a bare address, unless the feed ignores those.

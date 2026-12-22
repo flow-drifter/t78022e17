@@ -1264,9 +1264,7 @@ fn new_manual_def(
     let mut fo = format_options.spelled_out(format);
     // One the format doesn't read (a `domains_as` on a Suricata list) is kept, for the save to
     // refuse.
-    if let Value::Object(given) = serde_json::to_value(format_options).map_err(anyhow::Error::from)? {
-        fo.extend(given);
-    }
+    fo.extend(format_options.set());
     let stored = serde_json::json!({
         "format_options": fo,
         "rule_policy": serde_json::to_value(&rule_policy).map_err(anyhow::Error::from)?,

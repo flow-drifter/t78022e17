@@ -1497,6 +1497,11 @@ function fileAutoFormat(file: ProviderFile): FeedFormat | null {
   return null;
 }
 
+/** The format a file without a feed is added with: the one chosen here, else the detected one. */
+function addedFormat(file: ProviderFile, chosen: ReadonlyMap<string, FeedFormat>): FeedFormat | null {
+  return chosen.get(file.file) ?? fileAutoFormat(file);
+}
+
 function fileFormatBadge(file: ProviderFile): string {
   if (file.confirmed_format) return `${feedFormatLabel(file.confirmed_format)} (confirmed)`;
   if (file.detect_outcome === "detected" && file.detected_format) {
@@ -1776,10 +1781,11 @@ function ProviderFilesBatchPanel({
   const actionUnavailableReason = batchActionUnavailableReason(chosen, action);
   const missingChosen = chosen.filter((f) => missingFiles.has(f.file));
   const missingBlocksAction = missingChosen.length > 0 && (action === "add" || action === "ignore");
-  const needsManualFormat = chosen.filter(
-    (f) => !f.feed && !missingFiles.has(f.file) && !fileAutoFormat(f),
+  // Without a detected format one has to be chosen; a file several formats read can take another.
+  const offersFormat = chosen.filter(
+    (f) => !f.feed && !missingFiles.has(f.file) && (!fileAutoFormat(f) || f.detect_candidates.length > 1),
   );
-  const unresolved = action === "add" && needsManualFormat.some((f) => !manualFormats.has(f.file));
+  const unresolved = action === "add" && offersFormat.some((f) => !addedFormat(f, manualFormats));
 
   const globExclusionsOnChosen = Array.from(
     new Set(
@@ -1789,7 +1795,7 @@ function ProviderFilesBatchPanel({
 
   const resolvedFormatFor = (f: ProviderFile): FeedFormat | null => {
     if (f.feed) return feeds.find((item) => item.id === f.feed)?.format ?? null;
-    return fileAutoFormat(f) ?? manualFormats.get(f.file) ?? null;
+    return addedFormat(f, manualFormats);
   };
   const compatibleBundles = bundles.filter(
     (b) => !b.trial_profile && chosen.every((f) => bundleAcceptsFormat(b.purpose, resolvedFormatFor(f))),
@@ -1889,7 +1895,7 @@ function ProviderFilesBatchPanel({
         </p>
       )}
       {action === "add" &&
-        needsManualFormat.map((f) => (
+        offersFormat.map((f) => (
           <div key={f.file} className="field">
             <span>
               {escapeControl(f.file)} · <small>{fileFormatBadge(f)}</small>
@@ -1898,7 +1904,7 @@ function ProviderFilesBatchPanel({
               label={`Format for ${f.file}`}
               inherited="Choose format…"
               options={formatOptions}
-              value={manualFormats.get(f.file) ?? ""}
+              value={addedFormat(f, manualFormats) ?? ""}
               onChange={(val) => onManualFormatChange(f.file, val as FeedFormat)}
             />
           </div>
@@ -2011,7 +2017,7 @@ function buildApplyFilesBody(
   }
   const resolvedFmt = (f: ProviderFile): FeedFormat | null => {
     if (f.feed) return feeds.find((item) => item.id === f.feed)?.format ?? null;
-    return fileAutoFormat(f) ?? manualFormats.get(f.file) ?? null;
+    return addedFormat(f, manualFormats);
   };
   const bundleObj = bundles.find((b) => b.id === targetBundle);
   const bundleCompatible =
