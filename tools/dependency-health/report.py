@@ -118,13 +118,17 @@ def cargo_lock_sync():
 
 def inconsistent(versions):
     yield from workflow_pins(versions)
+    pinned = tuple(map(int, versions["Node"].split(".")))
     for directory in APPS:
-        expected = ">=" + versions["Node"]
         manifest = read_json(f"{directory}/package.json")
         root = read_json(Path(directory) / NPM_LOCK)["packages"][""]
-        for file, data in [("package.json", manifest), (NPM_LOCK, root)]:
-            if data.get("engines", {}).get("node") != expected:
-                yield f"{directory}/{file} should require Node {expected}"
+        # The supported minimum may trail the CI pin: a patch update of the pin need not raise it.
+        supported = manifest.get("engines", {}).get("node", "")
+        minimum = re.fullmatch(r">=(\d+)\.(\d+)\.(\d+)", str(supported))
+        if not minimum or tuple(map(int, minimum.groups())) > pinned:
+            yield f"{directory}/package.json should require Node >= a version no newer than {versions['Node']}"
+        if root.get("engines", {}).get("node", "") != supported:
+            yield f"{directory}/package.json and {NPM_LOCK} disagree on the Node minimum"
     docker = Path("packaging/docker/provider-run/Dockerfile").read_text()
     images = re.findall(r"^FROM (?:\S+/)?rust:([^\s-]+)", docker, re.M)
     if images != [versions["Rust"]]:
