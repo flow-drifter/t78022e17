@@ -156,10 +156,11 @@ pub struct TouchedKeys {
 /// staged apart from the head until its commit swaps them in, so a reader never sees a partial
 /// key set.
 pub trait BuildKeys {
-    /// Adds keys to the build's changed keys; returns how many were new.
+    /// Adds keys to the build's changed keys; returns how many were new, counting a key again when
+    /// it had already been spilled to disk.
     fn add_changed(&self, keys: &[String]) -> Result<usize>;
 
-    /// Adds keys of the head to the changed keys; returns how many were new.
+    /// Adds keys of the head to the changed keys; returns as [`BuildKeys::add_changed`].
     fn seed(&self, what: Seed<'_>) -> Result<usize>;
 
     /// Up to `limit` changed keys after `after`, in key order.

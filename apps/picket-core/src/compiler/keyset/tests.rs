@@ -320,18 +320,17 @@ impl World {
             side.write(&ops).unwrap();
             side.stage_ip_runs(&staged).unwrap();
         }
-        // Seeds: the same keys join the changed keys on both sides.
-        match kind {
-            Kind::Full => assert_eq!(oracle.seed(Seed::All).unwrap(), kv.seed(Seed::All).unwrap()),
+        // Seeds: the same keys join the changed keys on both sides (`compare_build` reads them).
+        let seeds = match kind {
+            Kind::Full => vec![Seed::All],
             Kind::Incremental if self.rng.chance(3) => {
-                assert_eq!(oracle.seed(Seed::Auto).unwrap(), kv.seed(Seed::Auto).unwrap());
-                let since = *self.rng.pick(&TIMES);
-                assert_eq!(
-                    oracle.seed(Seed::ColdHitAfter(since)).unwrap(),
-                    kv.seed(Seed::ColdHitAfter(since)).unwrap()
-                );
+                vec![Seed::Auto, Seed::ColdHitAfter(self.rng.pick(&TIMES))]
             }
-            _ => {}
+            _ => Vec::new(),
+        };
+        for seed in seeds {
+            oracle.seed(seed).unwrap();
+            kv.seed(seed).unwrap();
         }
         if fresh {
             for part in [Part::Hot, Part::Cold] {
@@ -1543,9 +1542,9 @@ fn stage3_fresh_dup_after_flush_verify_and_rich_overflow() {
 }
 
 /// Verifies spilled-run key-range pruning and bounded resident Bloom filter RAM:
-/// 1. Strictly sorted `add_changed` across spilled runs loads zero Bloom filters.
-/// 2. Interleaved probes under a tight filter budget keep resident filter RAM within the budget
-///    via eviction, and a zero budget falls back to unfiltered index lookups with exact answers.
+/// 1. `add_changed` across spilled runs loads zero Bloom filters.
+/// 2. Probes under a tight filter budget keep resident filter RAM within the budget, and a zero
+///    budget falls back to unfiltered index lookups with exact answers.
 #[test]
 fn spilled_runs_bound_resident_filter_memory() {
     let mem = MemFs::new();
@@ -1558,7 +1557,7 @@ fn spilled_runs_bound_resident_filter_memory() {
     keys.set_spill_limits(small(256, SpillLimits::default().ip_runs));
     let seed = bundle_hash_seed(B);
 
-    // 1. Strictly sorted changed keys across spilled runs never load a single Bloom filter.
+    // 1. Changed keys across spilled runs never load a single Bloom filter.
     {
         let kv = keys.build(&core, B, false);
         let sorted: Vec<String> = (0..400usize).map(|i| format!("com.sorted.{i:04}")).collect();
@@ -1568,10 +1567,10 @@ fn spilled_runs_bound_resident_filter_memory() {
         assert_eq!(
             keys.scratch.work_of(B).loaded_filter_bytes().0,
             0,
-            "sorted add_changed must skip out-of-range runs without loading filters"
+            "add_changed must not load filters"
         );
         // Tight filter budget (128 bytes = 2 filter blocks): probing every key across all runs
-        // must evict filters to stay <= 128 bytes and still answer every lookup accurately.
+        // must stay <= 128 bytes and still answer every lookup accurately.
         keys.scratch.work_of(B).set_filter_budget(128);
         for k in &sorted {
             assert!(kv.is_changed(k).unwrap());
@@ -1611,4 +1610,75 @@ fn spilled_runs_bound_resident_filter_memory() {
         );
     }
     keys.end_build(B);
+}
+
+/// Changed keys repeated across spilled runs whose key ranges overlap (#1727): every read gives each
+/// key once, as the tables do, whether the runs' filters fit the budget together, only one does, or
+/// none does. Asking for the same keys again reads nothing from disk: no run's filter is evicted
+/// and reloaded for another's.
+#[test]
+fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
+    use crate::store::fs::Op as FsOp;
+
+    let all: Vec<String> = (0..600usize).map(|i| format!("com.over.{i:04}")).collect();
+    let absent: Vec<String> = (0..600usize).map(|i| format!("com.over.{i:04}-")).collect();
+    // Lists that each span the whole range, share a third of their keys with the next one, and
+    // come twice.
+    let lists: Vec<Vec<String>> = (0..12usize)
+        .map(|l| {
+            let of = |(i, k): (usize, &String)| (i % 6 == l % 6 || i % 6 == (l + 1) % 6).then(|| k.clone());
+            all.iter().enumerate().filter_map(of).collect()
+        })
+        .collect();
+    for budget in [0u64, 512, 4 << 20] {
+        let mem = MemFs::new();
+        mem.create_dir_all(Path::new("/d/staging")).unwrap();
+        let fs: FsRef = Arc::new(mem.clone());
+        let work_dir = tempfile::tempdir().unwrap();
+        let core = crate::store::control::tests::db();
+        let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
+        keys.set_spill_limits(small(5_000, SpillLimits::default().ip_runs));
+        let work = keys.scratch.work_of(B);
+        work.set_filter_budget(budget);
+        let oracle_conn = sql::oracle_db();
+        let oracle = SqlKeys::new(&oracle_conn, B, false);
+        let kv = keys.build(&core, B, false);
+        for list in &lists {
+            oracle.add_changed(list).unwrap();
+            kv.add_changed(list).unwrap();
+        }
+        assert_eq!(work.loaded_filter_bytes().0, 0, "adding keys looks nothing up");
+
+        for page in [1usize, 7, 10_000] {
+            let mut after = String::new();
+            loop {
+                let got = kv.changed_after(&after, page).unwrap();
+                assert_eq!(got, oracle.changed_after(&after, page).unwrap());
+                let Some(last) = got.last() else { break };
+                after.clone_from(last);
+            }
+        }
+        assert_eq!(keys.work_rows(B, "bundle_build_keys").unwrap(), all.len() as i64);
+
+        let probe = |k: &String| {
+            assert_eq!(kv.is_changed(k).unwrap(), oracle.is_changed(k).unwrap(), "{k}");
+            assert!(work.loaded_filter_bytes().0 <= budget);
+        };
+        all.iter().chain(&absent).for_each(probe);
+        assert_eq!(work.loaded_filter_bytes().0 > 0, budget > 0);
+        let reads = || mem.log().iter().filter(|(op, _)| *op == FsOp::Read).count();
+        let before = reads();
+        all.iter().chain(&absent).for_each(probe);
+        assert_eq!(
+            reads(),
+            before,
+            "budget {budget}: the same lookups read the runs again"
+        );
+
+        // Keys added again after the runs were read come once too.
+        kv.add_changed(&lists[0]).unwrap();
+        assert_eq!(kv.changed_after("", 10_000).unwrap(), all);
+        drop(kv);
+        keys.end_build(B);
+    }
 }
