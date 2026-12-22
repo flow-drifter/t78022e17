@@ -190,7 +190,8 @@ pub const MAX_NAME_SAMPLES: usize = 5;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BareNames {
-    /// Names that cover their subdomains with `subdomains`.
+    /// Names that cover their subdomains with `subdomains`, hostname globs, and each `*.name`
+    /// that covers its name too.
     pub names: u64,
     /// Single labels and public suffixes, exact with either setting.
     pub suffixes: u64,
@@ -513,11 +514,18 @@ fn bare_name(format: Format, text: &str, rule: &Rule) -> Option<(String, bool)> 
             let glob = Glob::parse(text.split_whitespace().next()?, false)?;
             Some((glob.text(), glob.covers_subdomains()))
         }
+        // `*.name` gains the name, unless that is a public suffix: then the setting does nothing.
+        (Format::Plain | Format::Adblock, Kind::Name)
+            if text.starts_with("*.") && rule.spec.pattern.as_ref().is_none_or(|p| !p.ends_with('^')) =>
+        {
+            let name = crate::name::reverse_dotted(&rule.key);
+            crate::name::covers_subdomains(&name).then(|| (format!("*.{name}"), true))
+        }
         (Format::Plain | Format::Hosts | Format::Adblock, Kind::Name)
             // An Adblock list's hosts lines stay exact, and its network rules keep their pattern.
             if rule.spec.pattern.is_none()
                 && !(format == Format::Adblock && classify::hosts_line_names(text).is_some())
-                // `*.name`, `.name` and a domain's regex say what is below the name.
+                // `.name` and a domain's regex say what is below the name.
                 && !text.starts_with(['*', '.', '^', '(']) =>
         {
             let name = crate::name::reverse_dotted(&rule.key);
@@ -839,7 +847,9 @@ mod tests {
                         (Kind::Name, key, want),
                         "{line}"
                     );
-                    assert_eq!((s.errors, s.bare_names), (0, BareNames::default()), "{line}");
+                    let gains = u64::from(subdomains == both);
+                    let counted = (s.bare_names.names, s.bare_names.suffixes);
+                    assert_eq!((s.errors, counted), (0, (gains, 0)), "{line}");
                 }
             }
         }
@@ -877,7 +887,7 @@ mod tests {
     #[test]
     fn regexes_without_slashes_are_domains_or_reported() {
         let domains = "(^|\\.)gvgmall\\.com$\n(^|\\.)gameforge\\.com$ # note\n";
-        let others = "^ad[0-9]+\\.example\\.com$\n(^|\\.)gvgmall.com\\b$\n\\.zip$\n";
+        let others = "^ad[0-9]+\\.example\\.com$\n(^|\\.)gvgmall.com\\b$\n\\.zip$\n^ads[0-9]+[.]example[.]com$\nad[0-9]+\\.example\\.com$\n";
         for format in [Format::Plain, Format::Adblock] {
             let (e, s) = run(format, DomainsAs::Exact, domains);
             let keys: Vec<_> = e.iter().map(|e| (e.rule.key.as_str(), e.rule.flags)).collect();
@@ -887,15 +897,20 @@ mod tests {
             let (e, s) = run(format, DomainsAs::Exact, others);
             assert!(e.is_empty());
             if format == Format::Plain {
-                assert_eq!((s.errors, s.error_samples[0].line_no), (3, 1));
+                assert_eq!((s.errors, s.error_samples[0].line_no), (5, 1));
             } else {
-                assert_eq!((s.errors, s.warning_reasons["BareRegex"]), (0, 3));
+                assert_eq!((s.errors, s.warning_reasons["BareRegex"]), (0, 5));
             }
         }
-        // The escape is in an option of an Adblock rule.
-        let ruled = "^banner^$script,domain=/^www\\.site/";
-        let (e, _) = run(Format::Adblock, DomainsAs::Exact, ruled);
-        assert_eq!((e[0].rule.kind, e[0].rule.key.as_str()), (Kind::Network, ruled));
+        // Adblock rules with an escape in an option, or of a literal `$`.
+        for line in [
+            r"^banner^$script,domain=/^www\.site/",
+            r"^banner\$foo^$script",
+            r"\$ads$script",
+        ] {
+            let (e, _) = run(Format::Adblock, DomainsAs::Exact, line);
+            assert_eq!((e[0].rule.kind, e[0].rule.key.as_str()), (Kind::Network, line));
+        }
         let (e, _) = run(Format::Adblock, DomainsAs::Exact, "/(^|\\.)gvgmall\\.com$/");
         assert_eq!(
             (e[0].rule.kind, e[0].rule.key.as_str()),
