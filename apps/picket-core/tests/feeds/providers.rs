@@ -1117,7 +1117,7 @@ async fn adding_feeds_by_url() {
     let (st, v) = post(
         &c,
         "/feed-providers-add-url",
-        json!({"url": "https://x.example/a.txt"}),
+        json!({"url": "https://x.example/a.txt", "feed": {"format": "adblock"}}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
