@@ -1615,6 +1615,14 @@ async fn cancel_before_delivery_race_reconciles_views_preserves_revoke_and_survi
         .unwrap()
         .to_string();
     let rid_ack_first = revoke_grant(&g_ack_first).await;
+    // Publication is asynchronous. An older manifest also lacks this grant, so observe
+    // the revoke request before acknowledging it and waiting for its removal.
+    until("rid_ack_first published with the cancelled grant", || async {
+        let m = manifest().await;
+        let revokes = &m["requests"]["revoked_allows"];
+        revokes["id"] == rid_ack_first.as_str() && revokes["allows"] == json!([g_ack_first])
+    })
+    .await;
     let mut hb_ack2 = heartbeat("b1", time.now(), 9000, 0);
     hb_ack2["applied"] = json!({"revoked_allows": rid_ack_first});
     send(&mut ws, json!({"type": "heartbeat", "data": hb_ack2})).await;
