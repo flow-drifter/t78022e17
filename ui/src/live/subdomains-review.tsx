@@ -12,6 +12,14 @@ function placeText(place: WidePlace, name: (kind: "bundles" | "providers" | "pro
   return `Not looked up by ${name("providers", place.provider)}${where} (excludes bundle ${bundle})`;
 }
 
+function namesText(names: SubdomainsReview["feeds"][number]["names"]) {
+  if (!names) return "Its list has not been read yet.";
+  const count = `${fmt(names.names)} names`;
+  if (!names.samples[0]) return count;
+  const sample = escapeControl(names.samples[0]);
+  return `${count}, such as ${sample} with anything.${sample}`;
+}
+
 /**
  * Asks before a save lets the subdomains of a feed's names through: one dialog for every form whose
  * save can put a feed in an allow bundle or a lookup exclusion.
@@ -76,9 +84,7 @@ export function SubdomainsReviewDialog() {
                     </span>
                   ))}
                   <small>
-                    {f.names
-                      ? `${fmt(f.names.names)} names${f.names.samples[0] ? `, such as ${escapeControl(f.names.samples[0])} with anything.${escapeControl(f.names.samples[0])}` : ""}`
-                      : "Its list has not been read yet."}
+                    {namesText(f.names)}
                   </small>
                 </li>
               ))}
