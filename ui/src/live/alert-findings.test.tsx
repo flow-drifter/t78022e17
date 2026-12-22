@@ -44,7 +44,7 @@ function makeDetail(overrides: Partial<AlertDetail["alert"]>): AlertDetail {
 }
 
 describe("Alert catalogue fixture sync (#1332 check 2)", () => {
-  it("matches the OpenAPI alert kind enum with all 92 kinds", () => {
+  it("matches the OpenAPI alert kind enum with all 93 kinds", () => {
     const params = openapi.paths["/api/ui/v1/alerts"].get.parameters;
     const kindParam = params.find((p) => "name" in p && p.name === "kind");
     const enumKinds =
@@ -53,7 +53,7 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
         : [];
     const fixtureKinds = alertKindsFixture.map((k) => k.kind).sort((a, b) => a.localeCompare(b));
     expect(fixtureKinds).toEqual(enumKinds);
-    expect(fixtureKinds).toHaveLength(92);
+    expect(fixtureKinds).toHaveLength(93);
     for (const expected of [
       "guard_missing",
       "network_cleanup_failed",

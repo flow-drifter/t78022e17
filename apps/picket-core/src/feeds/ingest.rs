@@ -92,8 +92,12 @@ use picket_rules::formats::PARSER_VERSION;
 
 use super::gates::{self, Changes, Verdict};
 use super::replay::{self, Due, Survey};
+use super::review::Review;
 use super::store::{self, RunRow};
-use super::types::{IngestParams, ParseSummary, PolicyCounts, RunKind, RunStatus, TypeCounts, option_name};
+use super::types::{
+    IngestParams, ParseSummary, PolicyCounts, ReplayScope as Scope, RunKind, RunStatus, TypeCounts,
+    option_name,
+};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
 use crate::config::model::{FeedDef, FeedFormat, FormatOptions, Mode};
 use crate::modules::download::LastRun;
@@ -133,6 +137,9 @@ pub const MAX_DROPS_PER_FEED: i64 = 2 * MAX_DROPS_PER_RUN as i64;
 pub const STEP_BYTES: u64 = 2 * 1024 * 1024;
 /// How many bytes the parser reads between two progress reports.
 const PROGRESS_BYTES: u64 = 256 * 1024;
+/// The gate that holds a run whose new parse would let more through
+/// (docs/decisions/0300-parser-replay.md, Approval).
+pub(super) const PARSER_SCOPE: &str = "parser_scope";
 /// The most bytes of a line an entry keeps.
 pub(super) const MAX_RAW: usize = 64 * 1024;
 /// Runs a pending import may start before it is rejected (README §2: every retry is bounded).
@@ -245,8 +252,9 @@ pub enum Work {
     /// (feeds.md §3 "Editing a feed", §8).
     Reingest,
     /// The latest applied blob, read again because another parser version read the feed's
-    /// entries ([`super::replay`]).
-    Replay,
+    /// entries ([`super::replay`]). `approve`: the held replay an admin approved, whose changes
+    /// let more through.
+    Replay { approve: Option<i64> },
     /// A held run confirmed by a check (feeds.md §5): applied without the change-ratio gate, but
     /// still counted for the drop gate (an extreme drop is never confirmed). `source_gen`: the source generation the confirming check observed for.
     Confirm {
@@ -272,7 +280,7 @@ impl Work {
         match self {
             Self::Download(_) => "feed_ingest",
             Self::Reingest => "feed_reingest",
-            Self::Replay => "feed_replay",
+            Self::Replay { .. } => "feed_replay",
             Self::Confirm { .. } => "feed_confirm",
             Self::Regate { .. } => "feed_regate",
             Self::Accept { .. } => "feed_accept",
@@ -288,7 +296,7 @@ impl Work {
             Self::Download(d) => Some(d.source_gen),
             Self::Confirm { source_gen, .. } => Some(*source_gen),
             Self::Reingest
-            | Self::Replay
+            | Self::Replay { .. }
             | Self::Regate { .. }
             | Self::Accept { .. }
             | Self::Expire
@@ -884,6 +892,10 @@ struct Run {
     outside: u64,
     /// The feed's entries that may be another parser version's, before the run.
     unreprocessed: TypeCounts,
+    /// What the feed's rules could let through when the run was decided.
+    scope: Option<Scope>,
+    /// The gate a held run waits at.
+    gate: &'static str,
     /// The parser version of the feed's entries before the run (`None` for a feed without any).
     entries_version: Option<Option<i64>>,
 }
@@ -901,12 +913,13 @@ struct Inputs {
 }
 
 impl Inputs {
-    /// `reingest`, `replay`: the settings of such a run.
+    /// `reingest`, `replay`: the settings of such a run, and the replay an admin approved.
     fn read(
         c: &rusqlite::Connection,
+        modules: &crate::modules::Catalogues,
         feed: &str,
         reingest: Option<&IngestParams>,
-        replay: Option<&IngestParams>,
+        replay: Option<&(IngestParams, Option<i64>)>,
     ) -> Result<Self> {
         let totals = store::open_totals(c, feed)?;
         let mut out = Self {
@@ -919,8 +932,13 @@ impl Inputs {
         if let Some(want) = reingest {
             out.blob_again = store::blob_to_reingest(c, feed, want)?;
         }
-        if let Some(want) = replay {
-            out.due = replay::due(c, feed, want)?;
+        if let Some((want, approve)) = replay {
+            out.due = match approve {
+                Some(approved) => replay::held(c, modules, feed, want)?
+                    .filter(|(run, _)| run == approved)
+                    .map(|(_, due)| due),
+                None => replay::due(c, modules, feed, want)?,
+            };
             out.blob_again = out
                 .due
                 .as_ref()
@@ -956,6 +974,8 @@ enum Phase {
     CollapseHeld(Box<Collapse>),
     /// The change counts against the held run's entries.
     DiffHeld(Box<Diff>),
+    /// What the run changes, when it reads the feed with another parser than its entries.
+    Review(Box<Review>),
     /// The delta segment.
     Write(Box<Writing>),
     Finalize,
@@ -1101,10 +1121,14 @@ impl IngestJob {
             work => {
                 let feed = feed.clone();
                 let reingest = matches!(work, Work::Reingest).then(|| params.clone());
-                let replay = matches!(work, Work::Replay).then(|| params.clone());
+                let replay = match work {
+                    Work::Replay { approve } => Some((params.clone(), *approve)),
+                    _ => None,
+                };
+                let modules = self.state.config.modules.clone();
                 self.state
                     .db
-                    .read(move |c| Inputs::read(c, &feed, reingest.as_ref(), replay.as_ref()))
+                    .read(move |c| Inputs::read(c, &modules, &feed, reingest.as_ref(), replay.as_ref()))
                     .await?
             }
         };
@@ -1115,7 +1139,7 @@ impl IngestJob {
         let (blob, existing, held) = match &self.work {
             Work::Download(d) => (Some(d.blob.clone()), None, held),
             Work::Import { .. } => (import_blob, None, held),
-            Work::Reingest | Work::Replay => (blob_again, None, None),
+            Work::Reingest | Work::Replay { .. } => (blob_again, None, None),
             Work::Confirm { run_id, .. } | Work::Regate { run_id } | Work::Accept { run_id, .. } => {
                 let existing = newest.filter(|r| r.id == *run_id);
                 (existing.as_ref().and_then(|r| r.blob.clone()), existing, None)
@@ -1124,7 +1148,7 @@ impl IngestJob {
         };
         match &self.work {
             Work::Reingest if blob.is_none() => return Ok(false),
-            Work::Replay if due.is_none() => return Ok(false),
+            Work::Replay { .. } if due.is_none() => return Ok(false),
             Work::Confirm { .. }
                 if existing
                     .as_ref()
@@ -1323,9 +1347,11 @@ impl IngestJob {
             replay,
             outside: 0,
             unreprocessed: TypeCounts::default(),
+            scope: None,
+            gate: "change_ratio",
             entries_version: None,
         });
-        if matches!(self.work, Work::Replay) {
+        if matches!(self.work, Work::Replay { .. }) {
             self.plan_replay().await?;
         }
         Ok(true)
@@ -1353,7 +1379,7 @@ impl IngestJob {
         let judged = matches!(
             self.work,
             Work::Download(_)
-                | Work::Replay
+                | Work::Replay { .. }
                 | Work::Confirm { .. }
                 | Work::Regate { .. }
                 | Work::Accept { .. }
@@ -1472,7 +1498,7 @@ impl IngestJob {
                         && matches!(
                             self.work,
                             Work::Download(_)
-                                | Work::Replay
+                                | Work::Replay { .. }
                                 | Work::Regate { .. }
                                 | Work::Confirm { .. }
                                 | Work::Accept { .. }
@@ -1630,7 +1656,7 @@ impl IngestJob {
         }
         if matches!(
             self.work,
-            Work::Confirm { .. } | Work::Accept { .. } | Work::Replay
+            Work::Confirm { .. } | Work::Accept { .. } | Work::Replay { .. }
         ) {
             self.decided(run, Outcome::Applied);
             return self.after_gates(run).await;
@@ -1750,8 +1776,24 @@ impl IngestJob {
     }
 
     /// The phase after the gates: the delta of an applied run, else the final transaction (the
-    /// join's records go: a run that is held or rejected publishes nothing).
+    /// join's records go: a run that is held or rejected publishes nothing). A run that reads the
+    /// feed with another parser than its entries is reviewed first.
     async fn after_gates(&mut self, run: &mut Run) -> Result<Phase> {
+        if run.scope.is_none()
+            && let Some(joined) = &run.joined
+        {
+            let model = self.state.config.model().await?;
+            let scope = Scope::of(&model, &self.feed);
+            let source_run = !matches!(self.work, Work::Import { .. } | Work::Expire);
+            let outdated = run.entries_version.is_some_and(|v| v != Some(PARSER_VERSION));
+            let applied = run.outcome == Some(Outcome::Applied);
+            let review = matches!(self.work, Work::Replay { .. })
+                || (source_run && outdated && applied && scope.any());
+            run.scope = Some(scope.clone());
+            if review {
+                return Ok(Phase::Review(Box::new(Review::start(joined, scope)?)));
+            }
+        }
         // The staged sets have been read for the last time.
         run.held_staged = None;
         if run.outcome == Some(Outcome::Applied) {
@@ -1761,6 +1803,36 @@ impl IngestJob {
             run.joined = None;
             Ok(Phase::Finalize)
         }
+    }
+
+    /// The run's changes are reviewed: one that would let more through than the feed's accepted
+    /// entries do waits for an admin, unless one has approved it.
+    async fn reviewed(&mut self, changes: super::types::ReplaySummary) -> Result<Phase> {
+        let mut run = self.run.take().context("no run")?;
+        let approved = match self.work {
+            // `held` has just compared what was reviewed, and the publication compares it again.
+            Work::Replay { approve } => approve.is_some(),
+            // A download held for another reason, or by another version, was not reviewed for this.
+            Work::Accept { .. } => run.existing.as_ref().is_some_and(|r| {
+                r.gate.as_deref() == Some(PARSER_SCOPE)
+                    && !replay::outdated(r)
+                    && r.judged_scope() == run.scope.as_ref()
+            }),
+            _ => false,
+        };
+        if changes.widened > 0 && !approved && run.outcome == Some(Outcome::Applied) {
+            run.gate = PARSER_SCOPE;
+            run.new_held_since = run.held_since.or(Some(self.state.clock.now()));
+            run.outcome = Some(Outcome::Held(format!(
+                "Picket reads this feed's lines differently since it was last applied, and {} of the changes would let more through or skip more lookups ({})",
+                changes.widened,
+                changes.scope.bundles.join(", "),
+            )));
+        }
+        run.parse.replay = Some(changes);
+        let next = self.after_gates(&mut run).await;
+        self.run = Some(run);
+        next
     }
 
     /// Starts the delta of an applied run: the id range of its new entries, reserved now that
@@ -1907,7 +1979,7 @@ impl IngestJob {
         let (status, gate, error) = match (&outcome, &self.work) {
             (Outcome::Applied, Work::Expire) => (RunStatus::EntriesExpired, None, None),
             (Outcome::Applied, _) => (RunStatus::Accepted, None, None),
-            (Outcome::Held(r), _) => (RunStatus::Held, Some("change_ratio"), Some(r.clone())),
+            (Outcome::Held(r), _) => (RunStatus::Held, Some(run.gate), Some(r.clone())),
             (Outcome::Rejected { gate, reason }, _) => {
                 (RunStatus::Rejected, Some(*gate), Some(reason.clone()))
             }
@@ -1963,7 +2035,7 @@ impl IngestJob {
             Work::Download(_) if run.def.is_manual() => RunKind::Save,
             Work::Download(_) => RunKind::Download,
             Work::Reingest => RunKind::Reingest,
-            Work::Replay => RunKind::Replay,
+            Work::Replay { .. } => RunKind::Replay,
             Work::Expire => RunKind::Expire,
             Work::Import { .. } => RunKind::Import,
             Work::Confirm { .. } | Work::Regate { .. } | Work::Accept { .. } => run
@@ -1992,7 +2064,7 @@ impl IngestJob {
             // recovery restores the exact `last_seen_at`.
             Work::Import { .. } => (None, None, Some(ts(&run.run_time)), None, None),
             // Nothing here is newer for having been read again: the times are the source run's.
-            Work::Replay => {
+            Work::Replay { .. } => {
                 let due = run.replay.as_ref().map(|r| &r.due);
                 let r = due.map(|d| d.source.clone().unwrap_or_else(|| d.head.clone()));
                 r.map(|r| (r.version, r.updated_at, r.downloaded_at, r.confirmed_at, None))
@@ -2083,6 +2155,13 @@ impl IngestJob {
             }
         }
         let set_up_for = run.def.clone();
+        let scope = run.scope.take();
+        let approved = match &self.work {
+            Work::Replay { approve } => *approve,
+            _ => None,
+        };
+        let replay_changes = parse.replay.clone();
+        let modules = state.config.modules.clone();
         let params_json = serde_json::to_string(&run.params)?;
         let parse_json = serde_json::to_string(&parse)?;
         let policy_json = serde_json::to_string(&run.policy_counts)?;
@@ -2128,7 +2207,7 @@ impl IngestJob {
         );
         let confirms_format = accepts_version
             || matches!(self.work, Work::Reingest)
-            || (matches!(self.work, Work::Replay) && run.blob.is_some());
+            || (matches!(self.work, Work::Replay { .. }) && run.blob.is_some());
         let judged_waiting = matches!(
             self.work,
             Work::Confirm { .. } | Work::Regate { .. } | Work::Accept { .. }
@@ -2200,6 +2279,7 @@ impl IngestJob {
                     if head != Some(r.due.head.id)
                         || store::source_gen(tx, &feed)? != r.source_gen
                         || def.map(|d| IngestParams::of(&d)) != Some(IngestParams::of(&set_up_for))
+                        || (scope.is_some() && scope != Some(Scope::read(tx, &modules, &feed)?))
                     {
                         return Err(anyhow::Error::new(StaleReplay));
                     }
@@ -2391,6 +2471,16 @@ impl IngestJob {
                         ],
                     )?;
                 }
+                if replayed.is_some() || (applied && source_run) {
+                    let (how, by) = match (approved, applied) {
+                        (Some(_), true) => ("accepted", "admin"),
+                        (Some(_), false) => ("rejected", "admin"),
+                        (None, _) if replayed.is_some() => ("superseded", "replay"),
+                        (None, _) => ("superseded", "download"),
+                    };
+                    let end = store::Resolution::new(how, by, run_id, None, clock.now_ts());
+                    replay::end_wait(tx, &feed, &end)?;
+                }
                 if applied && left.total() + before.total() > 0 {
                     store::set_unreprocessed(tx, &feed, &left, &unaccounted_samples)?;
                 }
@@ -2459,6 +2549,10 @@ impl IngestJob {
                 let held_key = format!("feed_held:{feed}");
                 match status {
                     RunStatus::Accepted => {
+                        if source_run {
+                            let key = replay::alert_key(&feed);
+                            alerts.resolve_in(tx, &key, Some(&json!({"run": run_id})), &mut ch)?;
+                        }
                         if accepts_version {
                             store::set_held_since(tx, &feed, None)?;
                             alerts.resolve_in(tx, &held_key, Some(&json!({"run": run_id})), &mut ch)?;
@@ -2494,7 +2588,13 @@ impl IngestJob {
                     }
                     RunStatus::EntriesExpired => {}
                     // The feed's own updates have not been refused, and a waiting one still waits.
-                    RunStatus::Held | RunStatus::Rejected if replayed.is_some() => {}
+                    RunStatus::Held | RunStatus::Rejected if replayed.is_some() => {
+                        let details = json!({
+                            "run": run_id, "status": status.as_str(), "gate": gate, "reason": error,
+                            "added": added, "removed": removed, "changes": replay_changes,
+                        });
+                        alerts.raise_in(tx, &replay::alert(&feed, &feed_name, status, details), &mut ch)?;
+                    }
                     RunStatus::Held | RunStatus::Rejected => {
                         if status == RunStatus::Held {
                             store::set_held_since(tx, &feed, held_since)?;
@@ -2811,7 +2911,7 @@ impl IngestJob {
     /// Stores a parser replay whose job failed, so it does not start again by itself. One that
     /// met a damaged store waits for the rebuild instead.
     async fn replay_failed(&mut self, error: &anyhow::Error) {
-        let (Work::Replay, Some(run)) = (&self.work, self.guard.run()) else {
+        let (Work::Replay { .. }, Some(run)) = (&self.work, self.guard.run()) else {
             return;
         };
         let state = &self.state;
@@ -2824,15 +2924,21 @@ impl IngestJob {
         let Some(want) = self.replays_with.take() else {
             return;
         };
-        let (feed, now) = (self.feed.clone(), state.clock.now_ts());
+        let Some(def) = state.feeds.def(&self.feed) else {
+            return;
+        };
+        let (alerts, now) = (state.alerts.clone(), state.clock.now_ts());
         let error = crate::util::sanitize_for_message(&format!("{error:#}"), 1000);
         let stored = state
             .db
-            .write(move |c| replay::record_failure(c, &feed, run, &want, &error, &now))
+            .write(move |c| replay::record_failure(c, &alerts, &def, run, &want, &error, &now))
             .await;
         match stored {
-            Ok(true) => self.guard.finished(),
-            Ok(false) => {}
+            Ok(Some(ch)) => {
+                self.guard.finished();
+                state.alerts.announce(ch);
+            }
+            Ok(None) => {}
             Err(e) => tracing::warn!(feed = %self.feed, run, error = %format!("{e:#}"),
                 "cannot store why a parser replay failed; the next start tries it again"),
         }
@@ -2907,7 +3013,7 @@ impl IngestJob {
                 Ok(Step::More)
             }
             Phase::Parse(mut p) => {
-                let replay = matches!(self.work, Work::Replay);
+                let replay = matches!(self.work, Work::Replay { .. });
                 self.phase = match parse_step(&mut p).await {
                     Ok(None) => Phase::Parse(p),
                     Ok(Some(parsed)) => self.finish_parse(parsed).await?,
@@ -2990,6 +3096,14 @@ impl IngestJob {
                     self.after_count_held(Some(ch)).await?
                 } else {
                     Phase::DiffHeld(d)
+                };
+                Ok(Step::More)
+            }
+            Phase::Review(r) => {
+                let (r, changes) = off(r, |r| r.step(ENTRIES_PER_STEP)).await?;
+                self.phase = match changes? {
+                    None => Phase::Review(r),
+                    Some(changes) => self.reviewed(changes).await?,
                 };
                 Ok(Step::More)
             }

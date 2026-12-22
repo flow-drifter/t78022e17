@@ -12,26 +12,37 @@
 //! - **Entries outside the file** (dropped since, or imported) are checked by the line each
 //!   keeps ([`stored_line`]); one whose line cannot tell stays, and is counted on the feed
 //!   (`feed_state.unreprocessed_*`).
+//! - **Approval:** a replay that would let more through waits as a held run ([`super::review`])
+//!   until an admin approves it ([`act`]), its bundles change or a relevant change replaces it.
 //! - **Failures:** a replay that cannot be applied leaves the accepted entries and stores why, as
 //!   a rejected run. The same file, settings and parser version are not tried again until
 //!   [`forget_failure`].
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use anyhow::Result;
+use axum::http::StatusCode;
 use picket_rules::classify::{Item, Line};
 use picket_rules::formats::PARSER_VERSION;
 use picket_rules::{Kind, RuleType};
 use rusqlite::{Connection, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::ingest::{MAX_RAW, ParseFailed, STEP_BYTES};
 use super::store::{self, RunRow};
-use super::types::{IngestParams, RunKind, RunStatus, TypeCounts};
-use crate::config::model::{FeedFormat, Mode};
+use super::types::{IngestParams, ReplayScope as Scope, RunKind, RunStatus, TypeCounts};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
+use crate::config::model::{FeedDef, FeedFormat, Mode};
+use crate::modules::Catalogues;
+use crate::state::SharedState;
 use crate::store::feed::{FeedView, type_index};
 use crate::store::record::{Rec, Sect, Seen};
 use crate::store::run::{LineCheck, Listing, Observed, Replay, Stage, StoredLine};
 use crate::store::view::Merge;
+use crate::web::error::{ApiError, ApiResult};
 
 /// Entries of the store between two progress reports of [`Survey::stage`].
 const SURVEY_ENTRIES: u64 = 4096;
@@ -50,35 +61,109 @@ impl Due {
     pub fn observed(&self) -> Option<i64> {
         self.source.as_ref().map(|r| r.observed_run.unwrap_or(r.id))
     }
+
+    /// True when replay `last` read this with settings `want` and the current parser.
+    fn tried_by(&self, last: &RunRow, want: &IngestParams) -> bool {
+        let rebuilt_since = self.head.kind == Some(RunKind::Rebuild) && self.head.id > last.id;
+        !outdated(last)
+            && last.observed_run == self.observed()
+            && last
+                .params
+                .as_ref()
+                .is_some_and(|p| !p.reads_differently(want) && p.update_gates == want.update_gates)
+            && !rebuilt_since
+    }
 }
 
 /// The parser replay the feed waits for with settings `want`: `None` when the current parser
-/// read its entries, or when this replay has failed before.
-pub(super) fn due(c: &Connection, feed: &str, want: &IngestParams) -> Result<Option<Due>> {
+/// read its entries, or when this replay has failed before or waits for approval ([`held`]).
+pub(super) fn due(
+    c: &Connection,
+    modules: &Catalogues,
+    feed: &str,
+    want: &IngestParams,
+) -> Result<Option<Due>> {
+    let Some(due) = outstanding(c, feed)? else {
+        return Ok(None);
+    };
+    let tried = match store::newest_replay(c, feed)? {
+        Some(last) if last.status == Some(RunStatus::Rejected) => {
+            last.gate.as_deref() != Some("superseded") && due.tried_by(&last, want)
+        }
+        _ => held(c, modules, feed, want)?.is_some(),
+    };
+    Ok((!tried).then_some(due))
+}
+
+/// The replay that waits for approval (its run), while it is what a replay would read and judge
+/// now.
+pub(super) fn held(
+    c: &Connection,
+    modules: &Catalogues,
+    feed: &str,
+    want: &IngestParams,
+) -> Result<Option<(i64, Due)>> {
+    let last = store::newest_replay(c, feed)?.filter(|r| r.status == Some(RunStatus::Held));
+    let (Some(last), Some(due)) = (last, outstanding(c, feed)?) else {
+        return Ok(None);
+    };
+    let same = due.tried_by(&last, want) && last.judged_scope() == Some(&Scope::read(c, modules, feed)?);
+    Ok(same.then_some((last.id, due)))
+}
+
+/// Ends what a replay left when none is needed any more, as after a rollback to the version that
+/// read the entries: a wait for approval, and the alert.
+pub(super) async fn settle(state: &SharedState, feed: &str) -> Result<()> {
+    let (f, alerts, clock) = (feed.to_string(), state.alerts.clone(), state.clock.clone());
+    let left = state
+        .db
+        .read(move |c| {
+            Ok::<_, anyhow::Error>(c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND kind = 'replay' AND status = 'held')
+                     OR EXISTS (SELECT 1 FROM alerts WHERE dedupe_key = ?2 AND state = 'open')",
+                params![f, alert_key(&f)],
+                |r| r.get::<_, bool>(0),
+            )?)
+        })
+        .await?;
+    if !left {
+        return Ok(());
+    }
+    let f = feed.to_string();
+    let ch = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let mut ch = Changes::default();
+            // Something may have run since the read.
+            let head = store::latest_applied(&tx, &f)?.filter(|head| !outdated(head));
+            if let Some(head) = head {
+                let end = store::Resolution::new("superseded", "replay", head.id, None, clock.now_ts());
+                end_wait(&tx, &f, &end)?;
+                alerts.resolve_in(&tx, &alert_key(&f), Some(&json!({"run": head.id})), &mut ch)?;
+            }
+            tx.commit()?;
+            alerts.committed(&ch);
+            Ok::<_, anyhow::Error>(ch)
+        })
+        .await?;
+    state.alerts.announce(ch);
+    Ok(())
+}
+
+/// What a replay would read, whatever became of earlier ones: `None` when the current parser read
+/// the feed's entries.
+fn outstanding(c: &Connection, feed: &str) -> Result<Option<Due>> {
     let Some(head) = store::latest_applied(c, feed)? else {
         return Ok(None);
     };
     if !outdated(&head) {
         return Ok(None);
     }
-    // A rebuild since a failure may have changed what it failed on.
-    let rebuilt = head.kind == Some(RunKind::Rebuild);
-    let due = Due {
+    Ok(Some(Due {
         source: store::latest_applied_source(c, feed)?,
         head,
-    };
-    let failed = store::newest_replay(c, feed)?.is_some_and(|last| {
-        last.status == Some(RunStatus::Rejected)
-            && last.gate.as_deref() != Some("superseded")
-            && !outdated(&last)
-            && last.observed_run == due.observed()
-            && last
-                .params
-                .as_ref()
-                .is_some_and(|p| !p.reads_differently(want) && p.update_gates == want.update_gates)
-            && !(rebuilt && due.head.id > last.id)
-    });
-    Ok((!failed).then_some(due))
+    }))
 }
 
 /// True when another parser version read the entries accepted run `head` left.
@@ -89,28 +174,82 @@ pub(super) fn outdated(head: &RunRow) -> bool {
 /// Lets a replay that failed run again: its reason may be gone. The row stays as history.
 pub(super) fn forget_failure(c: &Connection, feed: &str) -> rusqlite::Result<bool> {
     let n = c.execute(
-        "UPDATE feed_runs SET gate = 'superseded' WHERE feed_id = ?1 AND kind = 'replay' AND status = 'rejected'",
+        "UPDATE feed_runs SET gate = 'superseded'
+         WHERE feed_id = ?1 AND kind = 'replay' AND status = 'rejected' AND gate IS NOT 'superseded'",
         [feed],
     )?;
     Ok(n > 0)
 }
 
+/// Ends the wait of the feed's held replay, by the run `end` names.
+pub(super) fn end_wait(c: &Connection, feed: &str, end: &store::Resolution) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE feed_runs SET status = 'rejected', gate = 'superseded', resolution_json = ?3
+         WHERE feed_id = ?1 AND kind = 'replay' AND status = 'held' AND id <> ?2",
+        params![feed, end.run, end.json()],
+    )?;
+    Ok(())
+}
+
+/// The kind of the alert a replay raises that was not applied.
+pub(super) const ALERT: &str = "feed_parser_replay";
+
+pub(super) fn alert_key(feed: &str) -> String {
+    format!("{ALERT}:{feed}")
+}
+
+/// The alert of a replay that was not applied.
+pub(super) fn alert(feed: &str, name: &str, status: RunStatus, details: serde_json::Value) -> RaiseSpec {
+    let what = match status {
+        RunStatus::Held => "waits for approval",
+        _ => "could not be applied",
+    };
+    RaiseSpec::new(
+        ALERT,
+        Severity::Warning,
+        alert_key(feed),
+        format!("Feed {name}: reading its file with the new parser {what}"),
+        details,
+    )
+    .feed(feed.to_string())
+}
+
+/// The feeds with a replay that waits for approval.
+pub(super) async fn held_feeds(state: &SharedState) -> Vec<String> {
+    let held = state
+        .db
+        .read(|c| {
+            let mut st = c.prepare(
+                "SELECT DISTINCT feed_id FROM feed_runs WHERE kind = 'replay' AND status = 'held'",
+            )?;
+            let feeds = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok::<_, anyhow::Error>(feeds)
+        })
+        .await;
+    held.unwrap_or_else(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "cannot read the parser replays that wait for approval");
+        vec![]
+    })
+}
+
 /// Stores a replay whose job failed, as run `run`: its attempt, so the same one does not start
-/// again at once or at the next start. False when the feed is gone or the run was stored.
+/// again at once or at the next start. `None` when the feed is gone or the run was stored.
 pub(super) fn record_failure(
     c: &mut Connection,
-    feed: &str,
+    alerts: &Alerts,
+    def: &FeedDef,
     run: i64,
     want: &IngestParams,
     error: &str,
     now: &str,
-) -> Result<bool> {
+) -> Result<Option<Changes>> {
+    let feed = def.id.as_str();
     let tx = c.transaction()?;
     if !store::run_open(&tx, run)? || store::purge_pending(&tx, feed)? {
-        return Ok(false);
+        return Ok(None);
     }
-    let Some(due) = due(&tx, feed, want)? else {
-        return Ok(false);
+    let Some(due) = outstanding(&tx, feed)? else {
+        return Ok(None);
     };
     let zero = serde_json::to_string(&TypeCounts::default())?;
     tx.execute(
@@ -131,8 +270,142 @@ pub(super) fn record_failure(
     )?;
     tx.execute("DELETE FROM feed_runs_open WHERE run_id = ?1", [run])?;
     tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [run])?;
+    let end = store::Resolution::new("superseded", "replay", run, None, now.to_string());
+    end_wait(&tx, feed, &end)?;
+    let mut ch = Changes::default();
+    let details = json!({"run": run, "status": "rejected", "gate": "replay_failed", "reason": error});
+    alerts.raise_in(
+        &tx,
+        &alert(feed, &def.name, RunStatus::Rejected, details),
+        &mut ch,
+    )?;
     tx.commit()?;
-    Ok(true)
+    alerts.committed(&ch);
+    Ok(Some(ch))
+}
+
+/// The feeds with entries an earlier or later parser version made: read by another version, or
+/// with some that no replay could check.
+pub fn unlike_parser_feeds(c: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let mut st = c.prepare(
+        "SELECT f.id FROM feeds f LEFT JOIN feed_state s ON s.feed_id = f.id
+         WHERE coalesce(s.unreprocessed_dns + s.unreprocessed_ip + s.unreprocessed_browser, 0) > 0
+            OR (SELECT r.parser_version IS NOT ?1 FROM feed_runs r
+                WHERE r.feed_id = f.id AND r.status = 'accepted' ORDER BY r.id DESC LIMIT 1)",
+    )?;
+    st.query_map([PARSER_VERSION], |r| r.get(0))?.collect()
+}
+
+/// How a feed's entries stand to core's current parser.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct ParserStatus {
+    /// `current`: the current parser read them. Otherwise another version read some, and reading
+    /// the accepted file again is `waiting` (it starts by itself), `running`, `held` (it would let
+    /// more through and waits for approval) or `rejected` (it failed; tried again after a relevant
+    /// change or on request).
+    pub state: String,
+    /// The replay that is `held` or was `rejected`, with what it would change (`parse.replay`).
+    pub replay: Option<RunRow>,
+    /// Entries that may still be what an earlier parser made, though the feed is `current`:
+    /// neither its file nor their own line accounts for them.
+    pub unreprocessed: Option<Unreprocessed>,
+}
+
+/// Entries of a feed that may still be what another parser version made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Unreprocessed {
+    pub count: TypeCounts,
+    /// The lines of a few of them.
+    pub samples: Vec<String>,
+    /// Some are of a rule type the feed keeps without an expiry, so they stay until the source
+    /// lists them again or the feed's format or mode changes.
+    pub never_expire: bool,
+}
+
+/// `FeedStatus.parser`: `None` when the current parser accounts for every entry.
+pub(super) async fn status(s: &SharedState, def: &FeedDef) -> Result<Option<ParserStatus>> {
+    let status = current(s, def).await?;
+    Ok((status.state != "current" || status.unreprocessed.is_some()).then_some(status))
+}
+
+async fn current(s: &SharedState, def: &FeedDef) -> Result<ParserStatus> {
+    let (feed, want) = (def.id.clone(), IngestParams::of(def));
+    let running = s.feeds.is_replaying(&feed);
+    s.db.read(move |c| {
+        let due = outstanding(c, &feed)?;
+        let replay = match &due {
+            Some(due) => store::newest_replay(c, &feed)?.filter(|last| {
+                last.gate.as_deref() != Some("superseded")
+                    && last.status != Some(RunStatus::Accepted)
+                    && due.tried_by(last, &want)
+            }),
+            None => None,
+        };
+        let state = match (&due, replay.as_ref().and_then(|r| r.status)) {
+            _ if running => "running",
+            (None, _) => "current",
+            (_, Some(RunStatus::Held)) => "held",
+            (_, Some(_)) => "rejected",
+            _ => "waiting",
+        };
+        let count = store::unreprocessed(c, &feed)?;
+        let unreprocessed = (count.total() > 0).then_some(Unreprocessed {
+            count,
+            samples: store::unreprocessed_samples(c, &feed)?,
+            never_expire: RuleType::ALL
+                .iter()
+                .any(|t| count.get(*t) > 0 && want.expire_after(*t).is_none()),
+        });
+        Ok(ParserStatus {
+            state: state.into(),
+            replay,
+            unreprocessed,
+        })
+    })
+    .await
+}
+
+/// The body of `POST /feeds/{id}/parser-replay`.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayBody {
+    /// The held replay whose changes were reviewed: apply them. Without it, a rejected replay is
+    /// tried again.
+    pub approve: Option<i64>,
+}
+
+/// `POST /feeds/{id}/parser-replay`: approves a held replay, or tries a rejected one again.
+pub(super) async fn act(s: &SharedState, def: &FeedDef, body: ReplayBody) -> ApiResult<ParserStatus> {
+    let (feed, want) = (def.id.clone(), IngestParams::of(def));
+    let refused = |code, message: &str| Err(ApiError::new(StatusCode::CONFLICT, code, message));
+    match body.approve {
+        Some(run) => {
+            let f = feed.clone();
+            let modules = s.config.modules.clone();
+            let waits = s.db.read(move |c| held(c, &modules, &f, &want)).await?;
+            if waits.is_none_or(|(id, _)| id != run) {
+                return refused("not_waiting", "this parser replay no longer waits for approval");
+            }
+            if !s.feeds.start_replay(s, &feed, Some(run)).await? {
+                return refused(
+                    "busy",
+                    "the feed has a run in progress or queued; try again when it ends",
+                );
+            }
+        }
+        None => {
+            let f = feed.clone();
+            if !s
+                .db
+                .write(move |c| Ok::<_, anyhow::Error>(forget_failure(c, &f)?))
+                .await?
+            {
+                return refused("not_waiting", "no parser replay of this feed was rejected");
+            }
+            s.feeds.maybe_reingest(s, &feed).await;
+        }
+    }
+    Ok(current(s, def).await?)
 }
 
 /// The check of a stored entry by its own line with settings `params`. `known`: every entry of

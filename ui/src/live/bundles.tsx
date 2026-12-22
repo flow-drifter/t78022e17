@@ -1453,6 +1453,7 @@ function BundleOverviewTab({
   const storage = computeBundleStorage(detail);
   const dryRunInfo = detail?.dry_run ? formatDryRunSummary(detail.dry_run) : null;
   const behindFeeds = effectiveStatus?.behind_feeds ?? [];
+  const earlierParserFeeds = effectiveStatus?.earlier_parser_feeds ?? [];
   const memberFeeds = (bundle.feeds ?? [])
     .filter((m): m is typeof m & { feed: string } => Boolean(m.feed))
     .map((m) => ({
@@ -1532,6 +1533,22 @@ function BundleOverviewTab({
       {behindFeeds.length > 0 && (
         <Note severity="warning" title="Rebuild pending">
           <p>Newer entries waiting from: {behindFeeds.map(escapeControl).join(", ")}.</p>
+        </Note>
+      )}
+
+      {earlierParserFeeds.length > 0 && (
+        <Note title="Some feeds are as an earlier Picket version read them">
+          <p>
+            {earlierParserFeeds.map((id, i) => (
+              <span key={id}>
+                {i > 0 && ", "}
+                <a className="text-link" {...go.link("feeds", id)}>
+                  {escapeControl(id)}
+                </a>
+              </span>
+            ))}
+            . Each feed&apos;s page says what it waits for.
+          </p>
         </Note>
       )}
 

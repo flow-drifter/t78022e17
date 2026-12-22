@@ -1716,6 +1716,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "feed_parser_replay",
+  "title": "Feed not re-read",
+  "description": "After an update, Picket reads a feed's lines differently. Reading its current file again would let more through and waits for approval, or could not be applied. The feed keeps its entries as they were.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when the file is read again, or a later update of the feed is applied."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "feed_rebuilt",
   "title": "Feed entries rebuilt",
   "description": "A feed's stored entries were damaged on disk. They were rebuilt from what could still be read and the feed's kept downloads.",

@@ -55,10 +55,34 @@ removed and 100 % added. Nor does a replay become what the next download is judg
 counts imports too. The publishing transaction checks again that the accepted run, the source
 generation and the settings are the ones it was set up for.
 
+**Approval.** A changed parser can let more through: a rule more in an allow bundle allows, one more
+in a lookup exclusion (a scope or block bundle) skips a check, and one more exception (`@@`) in a
+block bundle unblocks. So does one cancellation (`$badfilter`) of such a rule less or, in an
+exclusion, one exception less. Browser rules count too, since the exported lists carry them. A run that reads the
+feed with another parser than its entries is reviewed for that (`feeds/review.rs`), given the
+bundles that hold the feed. A changed rule does not count if the same rule with at least its
+coverage goes in the same run, so an exact rule made of a wider one passes. Other rules that may
+cover it already are not looked for: a needless hold costs a click.
+
+- A replay with such a change is stored as a held run (gate `parser_scope`) and the feed keeps its
+  entries. `POST /feeds/{id}/parser-replay` with the run approves it. The file is then read again,
+  through every other gate, and the settings, source, accepted run and bundles are checked again
+  as it is published. It is judged anew when what the feed's bundles do with its rules changes,
+  and ends when no replay is needed any more, as after a rollback.
+- A new download or settings edit gets the same review while the feed still has another version's
+  entries, since the change cannot be told from the parser's. An admin accepts one held for this
+  like any other, but waiting does not confirm it. Accepting one held for another reason is no
+  approval: it is held again, now with the changes shown.
+- Other feeds, and bundles without the feed, go on. A bundle with it builds from the entries the
+  feed has; `BundleStatus.earlier_parser_feeds` names it.
+
+A replay that is not applied raises `feed_parser_replay`, apart from `feed_held`. Its run has the
+counts per rule type and examples of the DNS and IP rules it would add and remove.
+
 **Failure.** A replay that is refused or fails leaves the accepted entries and is stored as a
 rejected run. A missing or damaged file is one: no older file, waiting download or import stands in
 for it. The same file, settings, gates and version are not tried again, at a start either, until
-one of them changes, the store is rebuilt, or a check restores the file. A waiting download is not
+one of them changes, the store is rebuilt, a check restores the file, or an admin asks. A waiting download is not
 touched. A run that a stop interrupts has stored nothing, and the next start runs it.
 
 **Damaged stores.** The rebuild (0060 §5) runs first. While the version differs it reads no file, so

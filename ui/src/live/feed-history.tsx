@@ -1,7 +1,14 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight, Check } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { useAcceptFeedRun, useDiscardFeedRun, useFeedRun, useFeedRuns, useFeedSummaries } from "@/api/queries/lists";
+import {
+  useAcceptFeedRun,
+  useDiscardFeedRun,
+  useFeedRun,
+  useFeedRuns,
+  useFeedSummaries,
+  useReplayFeedParser,
+} from "@/api/queries/lists";
 import type {
   ErrorSample,
   FeedStatus,
@@ -194,11 +201,134 @@ function parseDetailRows(parse: ParseSummary): FactRow[] {
   return rows;
 }
 
+type ParserStatus = NonNullable<FeedStatus["parser"]>;
+type ReplaySummary = NonNullable<ParseSummary["replay"]>;
+type RuleChange = NonNullable<ReplaySummary["added"]>[number];
+
+const RULE_MATCHES: Record<string, string> = {
+  name: "this name",
+  subdomains: "its subdomains",
+  name_and_subdomains: "this name and its subdomains",
+};
+
+function RuleChangeList({ title, rules }: Readonly<{ title: string; rules: readonly RuleChange[] }>) {
+  if (rules.length === 0) return null;
+  return (
+    <div className="run-detail-block">
+      <strong>{title}</strong>
+      <ul className="sample-list">
+        {rules.map((r) => (
+          <li key={`${r.rule_type}-${r.matches}-${r.value}-${r.line}`}>
+            <span className="sample-meta">
+              {ruleTypeLabel(r.rule_type)} · {escapeControl(r.value)} · {RULE_MATCHES[r.matches] ?? escapeControl(r.matches)}
+            </span>
+            <code>{escapeControl(r.line)}</code>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** What reading a feed with a changed parser adds and removes, by example. */
+function ReplayChanges({ replay }: Readonly<{ replay: ReplaySummary }>) {
+  return (
+    <>
+      <RuleChangeList title="Would let more through (examples)" rules={replay.widened_samples ?? []} />
+      <RuleChangeList title="Rules added (examples)" rules={replay.added ?? []} />
+      <RuleChangeList title="Rules removed (examples)" rules={replay.removed ?? []} />
+    </>
+  );
+}
+
+/** Approves a held replay or tries a rejected one again; nothing while none is stopped. */
+export function FeedParserAction({ feedId, parser }: Readonly<{ feedId: string; parser: ParserStatus }>) {
+  const { notify } = useLiveSession();
+  const replay = useReplayFeedParser();
+  const held = parser.state === "held";
+  const run = parser.replay;
+  if (!held && parser.state !== "rejected") return null;
+
+  async function apply() {
+    try {
+      await replay.mutateAsync({ id: feedId, ...(held && run ? { approve: run.id } : {}) });
+      notify(held ? "The feed is being read again with these changes" : "The feed is being read again");
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  return held ? (
+    <Action label="Approve changes" title="Approve these changes?" submit="Approve changes" icon={<Check size={15} />} apply={apply}>
+      <p>Picket reads the feed&apos;s current file again and applies every change listed, including those that let more through.</p>
+    </Action>
+  ) : (
+    <Action label="Try again" title="Read the feed again?" submit="Try again" apply={apply}>
+      <p>Picket reads its copy of the feed&apos;s current file again. The provider is not asked.</p>
+    </Action>
+  );
+}
+
+/** What Picket's current parser has not read of a feed's entries, and what that waits for. */
+export function FeedParserNote({
+  parser,
+  onInspectRun,
+}: Readonly<{ parser: ParserStatus; onInspectRun: (runId: number) => void }>) {
+  const run = parser.replay;
+  const left = parser.unreprocessed;
+  const stopped = parser.state === "held" || parser.state === "rejected";
+  return (
+    <>
+      {(parser.state === "running" || parser.state === "waiting") && (
+        <Note title="Reading the feed again">
+          <p>A Picket update reads lists differently. Picket is applying that to its copy of this feed&apos;s current file.</p>
+        </Note>
+      )}
+      {stopped && run && (
+        <Note
+          severity="warning"
+          title={parser.state === "held" ? "A Picket update needs your approval" : "Could not read the feed again"}
+          action={
+            <button type="button" className="text-link" onClick={() => onInspectRun(run.id)}>
+              View run #{run.id} details
+            </button>
+          }
+        >
+          <p>{escapeControl(run.error || UPDATE_GATE[run.gate ?? ""]?.help || "")}</p>
+          <p className="under">
+            The feed keeps its entries as an earlier version read them. DNS +{fmt(run.added.dns ?? 0)} / -
+            {fmt(run.removed.dns ?? 0)} · IP +{fmt(run.added.ip ?? 0)} / -{fmt(run.removed.ip ?? 0)}
+          </p>
+          {run.parse?.replay && <ReplayChanges replay={run.parse.replay} />}
+        </Note>
+      )}
+      {left && (
+        <Note title={`${fmt(sum(left.count))} entries may be out of date`}>
+          <p>
+            An earlier Picket version read them, and neither the feed&apos;s current file nor their own lines show what they
+            would be now.{" "}
+            {left.never_expire
+              ? "They stay until the provider lists them again or the feed's format or entry handling changes."
+              : "They stay until the provider lists them again or they expire."}
+          </p>
+          <ul className="sample-list">
+            {[...new Set(left.samples)].map((line) => (
+              <li key={line}>
+                <code>{escapeControl(line)}</code>
+              </li>
+            ))}
+          </ul>
+        </Note>
+      )}
+    </>
+  );
+}
+
 function ParseDetailsBlock({ parse }: Readonly<{ parse: ParseSummary }>) {
   const rows = parseDetailRows(parse);
   const errorSamples = parse.error_samples ?? [];
   const noticeSamples = parse.notice_samples ?? [];
-  if (rows.length === 0 && errorSamples.length === 0 && noticeSamples.length === 0) return null;
+  if (rows.length === 0 && errorSamples.length === 0 && noticeSamples.length === 0 && !parse.replay) return null;
 
   return (
     <div className="run-detail-block">
@@ -206,6 +336,7 @@ function ParseDetailsBlock({ parse }: Readonly<{ parse: ParseSummary }>) {
       {rows.length > 0 && <FactList rows={rows} />}
       <SampleList title={`Unreadable line samples (${fmt(errorSamples.length)})`} samples={errorSamples} />
       <SampleList title={`Parse notice samples (${fmt(noticeSamples.length)})`} samples={noticeSamples} />
+      {parse.replay && <ReplayChanges replay={parse.replay} />}
     </div>
   );
 }
@@ -390,6 +521,7 @@ export function FeedPendingUpdateBanner({
       )}
       <SampleList title={`Unreadable line samples (${fmt(errorSamples.length)})`} samples={errorSamples} />
       <SampleList title={`Parse notice samples (${fmt(noticeSamples.length)})`} samples={noticeSamples} />
+      {pending.parse?.replay && <ReplayChanges replay={pending.parse.replay} />}
     </Note>
   );
 }
@@ -476,6 +608,7 @@ function runMetaRows(run: RunRow): FactRow[] {
   if (run.updated_at) rows.push({ label: "Source updated", value: timestamp(run.updated_at) });
   if (run.downloaded_at) rows.push({ label: "Downloaded / read", value: timestamp(run.downloaded_at) });
   if (run.confirmed_at) rows.push({ label: "Applied / confirmed", value: timestamp(run.confirmed_at) });
+  if (run.replayed_at) rows.push({ label: "Read again", value: timestamp(run.replayed_at) });
   if (run.version) rows.push({ label: "Version", value: <code>{escapeControl(run.version.slice(0, 16))}</code> });
   return rows;
 }

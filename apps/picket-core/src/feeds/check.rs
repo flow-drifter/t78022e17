@@ -201,6 +201,8 @@ pub(crate) struct FeedBefore {
     pub newest_blob: Option<String>,
     pub mean_unchanged_bytes: Option<f64>,
     pub source: Option<store::StoredSource>,
+    /// Another parser version read the feed's entries ([`super::replay`]).
+    pub outdated: bool,
 }
 
 pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
@@ -214,12 +216,14 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp
         |r| r.get(0),
     )?;
     let source = store::stored_source(c, f)?;
+    let outdated = store::latest_applied(c, f)?.is_some_and(|r| super::replay::outdated(&r));
     Ok(FeedBefore {
         st,
         newest_download,
         newest_blob,
         mean_unchanged_bytes,
         source,
+        outdated,
     })
 }
 
@@ -2243,10 +2247,23 @@ async fn on_unchanged(
         .as_ref()
         .filter(|r| r.status == Some(RunStatus::Held));
     // A held run is confirmed only if it is the run the source still serves, it has waited
-    // `confirm_after`, and this wasn't the `http` Range rung (feeds.md §5).
+    // `confirm_after`, and this wasn't the `http` Range rung. No wait confirms one held because the
+    // new parser lets more through, while the feed's entries are an earlier parser's and the
+    // bundles that need it are the ones it was judged by.
+    let parser_held = match matched
+        .as_ref()
+        .filter(|m| m.gate.as_deref() == Some(super::ingest::PARSER_SCOPE))
+    {
+        Some(m) if before.outdated => {
+            let model = state.config.model().await?;
+            m.judged_scope() == Some(&super::types::ReplayScope::of(&model, &feed))
+        }
+        _ => false,
+    };
     let confirm = matched
         .as_ref()
         .filter(|m| m.status == Some(RunStatus::Held))
+        .filter(|_| !parser_held)
         .and_then(|m| {
             let since = before
                 .st

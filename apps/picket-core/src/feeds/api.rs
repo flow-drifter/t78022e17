@@ -15,6 +15,7 @@
 //! | `GET feeds/{id}/resolved`, `POST feed-drafts/resolve` | the same for a feed |
 //! | `GET feed-status`, `GET feeds/{id}/status` | every feed's status; one feed's status, metrics and learned schedule |
 //! | `GET feeds/{id}/runs`, `GET feeds/{id}/runs/{run}` | run history, a run's result (counts, parse errors, policy drops) |
+//! | `POST feeds/{id}/parser-replay` | approve or retry reading the accepted file with a new parser |
 //! | `GET feeds/{id}/checks` | check history |
 //! | `GET feeds/{id}/entries` | the feed's current entries |
 //! | `GET feeds/{id}/policy-drops` | rules `rule_policy` dropped |
@@ -129,6 +130,9 @@ pub struct FeedStatus {
     /// The held or rejected update and what can be done about it (#126); null when nothing
     /// waits.
     pub pending_update: Option<super::pending::PendingUpdate>,
+    /// What core's current parser has not read of the feed's entries, and what reading them again
+    /// waits for; null when it accounts for all of them.
+    pub parser: Option<super::replay::ParserStatus>,
     pub latest_run: Option<RunRow>,
     /// The learned pattern in words.
     pub pattern: Option<String>,
@@ -283,6 +287,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
         active_by_kind,
         original_signatures: orig_sigs,
         pending_update: super::pending::current(s, &id).await?,
+        parser: super::replay::status(s, def).await?,
         latest_run: latest,
         pattern: learner
             .as_ref()
@@ -594,6 +599,15 @@ async fn accept_run(
 ) -> ApiResult<Json<super::pending::AcceptOutcome>> {
     def_of(&s, &id).await?;
     super::pending::accept(&s, &id, run, body.blob).await.map(Json)
+}
+
+async fn parser_replay(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiJson(body): ApiJson<super::replay::ReplayBody>,
+) -> ApiResult<Json<super::replay::ParserStatus>> {
+    let def = def_of(&s, &id).await?;
+    super::replay::act(&s, &def, body).await.map(Json)
 }
 
 async fn discard_run(
@@ -1682,6 +1696,18 @@ pub fn routes() -> Routes {
                 "busy (before the discard commits, once it no longer stands, or when it can't be confirmed), superseded or not_waiting",
             ),
             discard_run,
+        )
+        .route(
+            Op::post(
+                "/feeds/{id}/parser-replay",
+                "replayFeedParser",
+                "Reading the feed's accepted file again after core's parser changed: approve a held replay, whose changes let more through (approve: its run, as reviewed), or try a rejected one again. Runs as a job; answers where it stands",
+                "feeds",
+            )
+            .body::<super::replay::ReplayBody>()
+            .ok::<super::replay::ParserStatus>()
+            .err("409", "not_waiting or busy"),
+            parser_replay,
         )
         .route(
             Op::get("/feeds/{id}/checks", "listFeedChecks", "The feed's checks, newest first", "feeds")

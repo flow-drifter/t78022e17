@@ -567,7 +567,7 @@ async fn an_interrupted_replay_starts_over() {
     let n = runs(&c, "f").await;
     let job = || {
         let guard = picket_core::feeds::JobGuard::new(c.state.clone(), "f");
-        let work = picket_core::feeds::ingest::Work::Replay;
+        let work = picket_core::feeds::ingest::Work::Replay { approve: None };
         picket_core::feeds::ingest::IngestJob::new(c.state.clone(), "f", work, guard)
     };
     let mut stale = job();
@@ -736,5 +736,340 @@ async fn a_bundle_builds_once_after_its_feeds_settle() {
     assert_eq!(
         (Some(read["one"]), Some(read["two"])),
         (one["id"].as_i64(), two["id"].as_i64())
+    );
+}
+
+async fn put_bundle(c: &Core, id: &str, purpose: &str, feeds: &[&str]) {
+    let members: Vec<Value> = feeds.iter().map(|f| json!({"feed": f})).collect();
+    let body = json!({"id": id, "name": id, "purpose": purpose, "feeds": members});
+    common::bundles::put_entity(c, "bundles", id, body).await;
+}
+
+async fn parser_replay(c: &Core, feed: &str, body: Value) -> (StatusCode, Value) {
+    let r = ui(c, Method::POST, &format!("/feeds/{feed}/parser-replay"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.json().await.unwrap())
+}
+
+async fn parser_status(c: &Core, feed: &str) -> Value {
+    get_json(c, &format!("/feeds/{feed}/status")).await["parser"].clone()
+}
+
+/// A feed in an allow bundle whose file gives a rule more with the new parser keeps its entries
+/// until an admin approves the change; a feed in a block bundle beside it is read again at once.
+/// A start asks nothing twice, and an approval of a replay that no longer waits is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_that_allows_more_waits_for_approval() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    for f in ["allowed", "blocked"] {
+        create_feed(
+            &c,
+            json!({"id": f, "name": f, "provider": "manual", "format": "plain"}),
+        )
+        .await;
+        save_and_run(&c, f, 1, "once-ignored.example\nkept.example\n".into()).await;
+    }
+    put_bundle(&c, "passes", "allow", &["allowed"]).await;
+    put_bundle(&c, "stops", "block", &["blocked"]).await;
+    common::settled(&c).await;
+    for f in ["allowed", "blocked"] {
+        misread(&c, f).await;
+        outdate(&c, f, 0).await;
+    }
+    let before = open(&c, "allowed");
+
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "blocked").await["status"], "accepted");
+    assert_eq!(parser_status(&c, "blocked").await, Value::Null);
+    let held = replayed(&c, "allowed").await;
+    assert_eq!(
+        (&held["status"], &held["gate"]),
+        (&json!("held"), &json!("parser_scope")),
+        "{held}"
+    );
+    assert_eq!(open(&c, "allowed"), before);
+    let status = parser_status(&c, "allowed").await;
+    assert_eq!(
+        (&status["state"], &status["replay"]["id"]),
+        (&json!("held"), &held["id"])
+    );
+    let changes = &status["replay"]["parse"]["replay"];
+    assert_eq!(changes["widened"], 1, "{changes}");
+    assert_eq!(
+        changes["scope"],
+        json!({"allows": ["browser", "dns", "ip"], "blocks": [], "excludes": false, "bundles": ["passes"]})
+    );
+    assert_eq!(
+        changes["widened_samples"],
+        json!([{"rule_type": "dns", "line": "once-ignored.example", "value": "once-ignored.example", "matches": "name"}])
+    );
+    let of = |id: &'static str| get_json(&c, id);
+    assert_eq!(
+        of("/bundles/passes/status").await["earlier_parser_feeds"],
+        json!(["allowed"])
+    );
+    assert_eq!(
+        of("/bundles/stops/status").await["earlier_parser_feeds"],
+        Value::Null
+    );
+    assert_eq!(
+        alert_state(&c, "feed_parser_replay:allowed").await.as_deref(),
+        Some("open")
+    );
+    assert_eq!(alert_state(&c, "feed_held:allowed").await, None);
+
+    let n = runs(&c, "allowed").await;
+    let c = start_again(c, None, None).await;
+    assert_eq!(runs(&c, "allowed").await, n, "a start judges it no second time");
+    let other = held["id"].as_i64().unwrap() - 1;
+    let (code, body) = parser_replay(&c, "allowed", json!({"approve": other})).await;
+    assert_eq!(
+        (code, &body["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("not_waiting")),
+        "{body}"
+    );
+    let (code, body) = parser_replay(&c, "allowed", json!({"approve": held["id"]})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    wait_until("the approved replay", || async {
+        open(&c, "allowed").len() == 2 && !c.state.feeds.is_busy("allowed")
+    })
+    .await;
+    let run = newest_run(&c, "allowed").await;
+    assert_eq!(
+        (&run["kind"], &run["status"]),
+        (&json!("replay"), &json!("accepted")),
+        "{run}"
+    );
+    assert_eq!(parser_status(&c, "allowed").await, Value::Null);
+    assert_eq!(
+        alert_state(&c, "feed_parser_replay:allowed").await.as_deref(),
+        Some("resolved")
+    );
+    let was = get_json(&c, "/feeds/allowed/runs?limit=2").await["items"][1].clone();
+    assert_eq!(
+        (&was["id"], &was["resolution"]["how"]),
+        (&held["id"], &json!("accepted")),
+        "{was}"
+    );
+    for again in [json!({"approve": held["id"]}), json!({})] {
+        let (code, _) = parser_replay(&c, "allowed", again).await;
+        assert_eq!(code, StatusCode::CONFLICT, "nothing waits any more");
+    }
+}
+
+/// Going back to the parser that read the entries ends a wait for approval, and its alert.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_ends_a_wait_for_approval() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "f", "name": "F", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    save_and_run(&c, "f", 1, "once-ignored.example\nkept.example\n".into()).await;
+    put_bundle(&c, "passes", "allow", &["f"]).await;
+    common::settled(&c).await;
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "f").await["status"], "held");
+    exec(
+        &c,
+        &format!("UPDATE feed_runs SET parser_version = {PARSER_VERSION} WHERE status = 'accepted'"),
+    )
+    .await;
+    let c = start_again(c, None, None).await;
+    assert_eq!(
+        alert_state(&c, "feed_parser_replay:f").await.as_deref(),
+        Some("resolved")
+    );
+    let run = newest_run(&c, "f").await;
+    assert_eq!(
+        (&run["status"], &run["gate"]),
+        (&json!("rejected"), &json!("superseded")),
+        "{run}"
+    );
+    assert_eq!(parser_status(&c, "f").await, Value::Null);
+    assert_eq!(open(&c, "f").len(), 1);
+}
+
+/// Accepting a download held for its size is no approval of what a new parser lets through: it is
+/// held again for that, with the changes, and then accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_a_large_download_approves_no_parser_change() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(&c, feed_def("f", "exact")).await;
+    first_run(&c, "f").await;
+    put_bundle(&c, "passes", "allow", &["f"]).await;
+    common::settled(&c).await;
+    *body.lock().unwrap() = names("b", 50);
+    check_now(&c, "f").await;
+    let held = newest_run(&c, "f").await;
+    assert_eq!(held["gate"], "change_ratio");
+    outdate(&c, "f", 0).await;
+    let c = start_again(c, Some(&srv), None).await;
+    // The replay of the same lines changes nothing and is applied: the feed must look outdated
+    // still when the admin accepts.
+    replayed(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let accept = || async {
+        let r = ui(&c, Method::POST, &format!("/feeds/f/runs/{}/accept", held["id"]))
+            .json(&json!({"blob": held["blob"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        wait_until("the accept", || async { !c.state.feeds.is_busy("f") }).await;
+    };
+    accept().await;
+    let waiting = get_json(&c, "/feeds/f/status").await["pending_update"].clone();
+    assert_eq!(
+        (&waiting["run"], &waiting["gate"]),
+        (&held["id"], &json!("parser_scope")),
+        "{waiting}"
+    );
+    assert_eq!(waiting["parse"]["replay"]["widened"], 50);
+    assert!(open(&c, "f").values().all(|r| r.key.starts_with("example.a")));
+    accept().await;
+    assert!(open(&c, "f").values().all(|r| r.key.starts_with("example.b")));
+}
+
+/// The hold follows the bundles: taking the feed out of the allow bundle ends its need, and a
+/// narrower rule of the same name never needs one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_ends_with_the_bundle_that_needs_it() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    for f in ["wider", "narrower"] {
+        create_feed(
+            &c,
+            json!({"id": f, "name": f, "provider": "manual", "format": "plain"}),
+        )
+        .await;
+    }
+    save_and_run(&c, "wider", 1, "once-ignored.example\nkept.example\n".into()).await;
+    save_and_run(&c, "narrower", 1, "a.example\n".into()).await;
+    put_bundle(&c, "passes", "allow", &["wider", "narrower"]).await;
+    common::settled(&c).await;
+    misread(&c, "wider").await;
+    testkit::edit(&c.state, "narrower", |r| r.flags = 3)
+        .await
+        .unwrap();
+    for f in ["wider", "narrower"] {
+        outdate(&c, f, 0).await;
+    }
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "wider").await["status"], "held");
+    assert_eq!(replayed(&c, "narrower").await["status"], "accepted");
+    assert!(open(&c, "narrower").values().all(|r| r.flags == 1));
+    put_bundle(&c, "passes", "allow", &["narrower"]).await;
+    wait_until("the replay without the bundle", || async {
+        open(&c, "wider").len() == 2 && !c.state.feeds.is_busy("wider")
+    })
+    .await;
+    let was = run_list(&c, "wider").await;
+    let ended: Vec<&str> = was.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(ended, ["accepted", "rejected", "accepted"], "{was:?}");
+}
+
+/// While a replay waits, a download is read by the new parser too: one that allows more waits for
+/// an admin as well, however long its source keeps serving it, and accepting it settles both.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_download_cannot_pass_a_waiting_approval() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let mut def = feed_def("f", "exact");
+    def["update_gates"] = json!({"max_change_ratio": 100.0, "confirm_after": "1s"});
+    *body.lock().unwrap() = "once-ignored.example\nkept.example\n".into();
+    create_feed(&c, def).await;
+    first_run(&c, "f").await;
+    put_bundle(&c, "passes", "allow", &["f"]).await;
+    common::settled(&c).await;
+    misread(&c, "f").await;
+    outdate(&c, "f", 0).await;
+    let c = start_again(c, Some(&srv), None).await;
+    let replay = replayed(&c, "f").await;
+    assert_eq!(replay["status"], "held");
+
+    *body.lock().unwrap() = "once-ignored.example\nkept.example\nnew.example\n".into();
+    check_now(&c, "f").await;
+    let held = newest_run(&c, "f").await;
+    assert_eq!(
+        (&held["kind"], &held["status"], &held["gate"]),
+        (&json!("download"), &json!("held"), &json!("parser_scope")),
+        "{held}"
+    );
+    let waiting = get_json(&c, "/feeds/f/status").await["pending_update"].clone();
+    assert_eq!(
+        (&waiting["run"], &waiting["next"]["kind"]),
+        (&held["id"], &json!("none"))
+    );
+    age_hold(&c, "f").await;
+    check_now(&c, "f").await;
+    assert_eq!(newest_run(&c, "f").await["id"], held["id"], "no wait confirms it");
+    assert_eq!(open(&c, "f").len(), 1);
+    let r = ui(&c, Method::POST, &format!("/feeds/f/runs/{}/accept", held["id"]))
+        .json(&json!({"blob": held["blob"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the accepted download", || async {
+        open(&c, "f").len() == 3 && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    assert_eq!(parser_status(&c, "f").await, Value::Null);
+    assert_eq!(
+        alert_state(&c, "feed_parser_replay:f").await.as_deref(),
+        Some("resolved")
+    );
+    assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("resolved"));
+}
+
+/// An admin tries a rejected replay again once its reason is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_replay_is_tried_again_on_request() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    create_feed(
+        &c,
+        json!({"id": "f", "name": "F", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    save_and_run(&c, "f", 1, "*.exaapi.com\n".into()).await;
+    let blob = newest_run(&c, "f").await["blob"].as_str().unwrap().to_string();
+    misread(&c, "f").await;
+    let (code, _) = parser_replay(&c, "f", json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "nothing was rejected");
+    outdate(&c, "f", 0).await;
+    let path = picket_core::blobs::path(&c.state.data_dir, &blob).unwrap();
+    let stored = [path.with_extension("gz"), path]
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap();
+    let aside = stored.with_extension("aside");
+    std::fs::rename(&stored, &aside).unwrap();
+    let name = stored.strip_prefix(c.dir.path()).unwrap().to_path_buf();
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "f").await["gate"], "source_missing");
+    assert_eq!(parser_status(&c, "f").await["state"], "rejected");
+    assert_eq!(
+        alert_state(&c, "feed_parser_replay:f").await.as_deref(),
+        Some("open")
+    );
+    let back = c.dir.path().join(name);
+    std::fs::rename(back.with_extension("aside"), &back).unwrap();
+    let (code, body) = parser_replay(&c, "f", json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    wait_until("the replay asked for", || async {
+        open(&c, "f").contains_key("name:com.exaapi") && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    assert_eq!(
+        alert_state(&c, "feed_parser_replay:f").await.as_deref(),
+        Some("resolved")
     );
 }

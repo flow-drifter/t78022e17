@@ -1246,6 +1246,11 @@ export type BundleDetail = {
      */
     dry_run?: DryRun | null;
     /**
+     * Member feeds with entries another version of core's parser made (`FeedStatus.parser` says
+     * why). Left out when there are none.
+     */
+    earlier_parser_feeds?: Array<string>;
+    /**
      * Per edge whose config names the bundle: the head core names (`published`), what the
      * edge reports running (`applied`), the state and why not yet (UI need A-3; the same item
      * as `GET /rollout`).
@@ -1431,6 +1436,11 @@ export type BundleStatus = {
      * rules, and original Suricata signatures.
      */
     compiled_totals: CompiledTotals;
+    /**
+     * Member feeds with entries another version of core's parser made (`FeedStatus.parser` says
+     * why). Left out when there are none.
+     */
+    earlier_parser_feeds?: Array<string>;
     error?: string | null;
     /**
      * When the last build failed (null unless `status` is `failed`).
@@ -4313,6 +4323,11 @@ export type FeedStatus = {
      */
     original_signatures: number;
     /**
+     * What core's current parser has not read of the feed's entries, and what reading them again
+     * waits for; null when it accounts for all of them.
+     */
+    parser?: ParserStatus | null;
+    /**
      * The learned pattern in words.
      */
     pattern?: string | null;
@@ -7177,6 +7192,10 @@ export type ParseSummary = {
      */
     rebuild?: RebuildSummary | null;
     /**
+     * A run that read the feed with another parser version than its entries: what changes.
+     */
+    replay?: ReplaySummary | null;
+    /**
      * IANA root snapshot used for public delegation diagnostics.
      */
     root_snapshot?: string | null;
@@ -7188,6 +7207,28 @@ export type ParseSummary = {
     warnings?: {
         [key: string]: number;
     };
+};
+
+/**
+ * How a feed's entries stand to core's current parser.
+ */
+export type ParserStatus = {
+    /**
+     * The replay that is `held` or was `rejected`, with what it would change (`parse.replay`).
+     */
+    replay?: RunRow | null;
+    /**
+     * `current`: the current parser read them. Otherwise another version read some, and reading
+     * the accepted file again is `waiting` (it starts by itself), `running`, `held` (it would let
+     * more through and waits for approval) or `rejected` (it failed; tried again after a relevant
+     * change or on request).
+     */
+    state: string;
+    /**
+     * Entries that may still be what an earlier parser made, though the feed is `current`:
+     * neither its file nor their own line accounts for them.
+     */
+    unreprocessed?: Unreprocessed | null;
 };
 
 export type PasswordChange = {
@@ -8877,6 +8918,58 @@ export type ReleaseState = {
 };
 
 /**
+ * The body of `POST /feeds/{id}/parser-replay`.
+ */
+export type ReplayBody = {
+    /**
+     * The held replay whose changes were reviewed: apply them. Without it, a rejected replay is
+     * tried again.
+     */
+    approve?: number | null;
+};
+
+/**
+ * Where the rules of a feed can let something through that Picket would block or check, by the
+ * bundles that hold it. A rule type is `dns`, `ip` or `browser`.
+ */
+export type ReplayScope = {
+    /**
+     * The rule types an allow bundle takes: each rule lets what it matches pass.
+     */
+    allows?: Array<string>;
+    /**
+     * The rule types a block bundle takes: an exception does.
+     */
+    blocks?: Array<string>;
+    /**
+     * The allow bundles and lookup exclusions, then the block bundles.
+     */
+    bundles?: Array<string>;
+    /**
+     * A lookup exclusion holds the feed: a name its rules match is not looked up.
+     */
+    excludes?: boolean;
+};
+
+/**
+ * What reading a feed with a new parser changes (`ParseSummary::replay`): a few of the DNS and
+ * IP rules it adds and removes (the run has the counts), and those that let more through.
+ */
+export type ReplaySummary = {
+    added?: Array<RuleChange>;
+    removed?: Array<RuleChange>;
+    /**
+     * What `widened` was judged by.
+     */
+    scope?: ReplayScope;
+    /**
+     * Changes that let more pass or skip a lookup, given the bundles that hold the feed.
+     */
+    widened?: number;
+    widened_samples?: Array<RuleChange>;
+};
+
+/**
  * The reply a client got.
  */
 export type Reply = {
@@ -9000,8 +9093,8 @@ export type Resolution = {
     at: string;
     /**
      * What judged it: `check` (a check found the same content once `confirm_after` had passed),
-     * `download` (a newer download), `admin` (accepted or discarded) or `gates_changed` (judged
-     * again after an `update_gates` edit).
+     * `download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or
+     * discarded) or `gates_changed` (judged again after an `update_gates` edit).
      */
     by: string;
     /**
@@ -9307,6 +9400,29 @@ export type RotateLanca = {
      * Optional permitted DNS zones for the new root; omit to keep the current zones.
      */
     zones?: Array<string> | null;
+};
+
+/**
+ * A rule a new parser adds or removes.
+ */
+export type RuleChange = {
+    /**
+     * The line as written (cut).
+     */
+    line: string;
+    /**
+     * How: `name`, `subdomains`, `name_and_subdomains`, or the rule's kind (`pattern`, `regex`,
+     * `ip_range`, …).
+     */
+    matches: string;
+    /**
+     * `dns` or `ip`.
+     */
+    rule_type: string;
+    /**
+     * The name, pattern or address the rule matches (cut).
+     */
+    value: string;
 };
 
 /**
@@ -11152,6 +11268,22 @@ export type UnifiSettings = {
 };
 
 /**
+ * Entries of a feed that may still be what another parser version made.
+ */
+export type Unreprocessed = {
+    count: TypeCounts;
+    /**
+     * Some are of a rule type the feed keeps without an expiry, so they stay until the source
+     * lists them again or the feed's format or mode changes.
+     */
+    never_expire: boolean;
+    /**
+     * The lines of a few of them.
+     */
+    samples: Array<string>;
+};
+
+/**
  * The provider's feeds' updates in one bucket.
  */
 export type UpdateBucket = {
@@ -12041,7 +12173,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -16522,6 +16654,52 @@ export type ImportIntoFeedResponses = {
 };
 
 export type ImportIntoFeedResponse = ImportIntoFeedResponses[keyof ImportIntoFeedResponses];
+
+export type ReplayFeedParserData = {
+    body: ReplayBody;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/feeds/{id}/parser-replay';
+};
+
+export type ReplayFeedParserErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * not_waiting or busy `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ReplayFeedParserError = ReplayFeedParserErrors[keyof ReplayFeedParserErrors];
+
+export type ReplayFeedParserResponses = {
+    /**
+     * Success
+     */
+    200: ParserStatus;
+};
+
+export type ReplayFeedParserResponse = ReplayFeedParserResponses[keyof ReplayFeedParserResponses];
 
 export type ListFeedPolicyDropsData = {
     body?: never;
@@ -21981,6 +22159,7 @@ export interface components {
     OverriddenBy: OverriddenBy;
     Page: Page;
     ParseSummary: ParseSummary;
+    ParserStatus: ParserStatus;
     PasswordChange: PasswordChange;
     PatternNotice: PatternNotice;
     Pending: Pending;
@@ -22078,6 +22257,9 @@ export interface components {
     ReleaseNext: ReleaseNext;
     ReleaseRelation: ReleaseRelation;
     ReleaseState: ReleaseState;
+    ReplayBody: ReplayBody;
+    ReplayScope: ReplayScope;
+    ReplaySummary: ReplaySummary;
     Reply: Reply;
     ReplyDelivery: ReplyDelivery;
     Represents: Represents;
@@ -22106,6 +22288,7 @@ export interface components {
     Rollout: Rollout;
     RolloutItem: RolloutItem;
     RotateLanca: RotateLanca;
+    RuleChange: RuleChange;
     RulePolicy: RulePolicy;
     RuleType: RuleType;
     RunDetail: RunDetail;
@@ -22187,6 +22370,7 @@ export interface components {
     UiTheme: UiTheme;
     UnavailableView: UnavailableView;
     UnifiSettings: UnifiSettings;
+    Unreprocessed: Unreprocessed;
     UpdateBucket: UpdateBucket;
     UpdateGates: UpdateGates;
     UpdateRecord: UpdateRecord;
@@ -22334,6 +22518,7 @@ export interface operations {
   putFeedFile: { method: "PUT"; data: PutFeedFileData; response: PutFeedFileResponse };
   appendFeedLines: { method: "POST"; data: AppendFeedLinesData; response: AppendFeedLinesResponse };
   importIntoFeed: { method: "POST"; data: ImportIntoFeedData; response: ImportIntoFeedResponse };
+  replayFeedParser: { method: "POST"; data: ReplayFeedParserData; response: ReplayFeedParserResponse };
   listFeedPolicyDrops: { method: "GET"; data: ListFeedPolicyDropsData; response: ListFeedPolicyDropsResponse };
   getFeedResolved: { method: "GET"; data: GetFeedResolvedData; response: GetFeedResolvedResponse };
   listFeedRuns: { method: "GET"; data: ListFeedRunsData; response: ListFeedRunsResponse };

@@ -533,6 +533,26 @@ export function useAcceptFeedRun() {
   });
 }
 
+/** Approves the held replay `approve`, or without one tries a rejected replay again. */
+export function useReplayFeedParser() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, approve }: { id: string; approve?: number }) =>
+      unwrap(
+        client.POST("/api/ui/v1/feeds/{id}/parser-replay", {
+          params: { path: { id } },
+          body: approve === undefined ? {} : { approve },
+        }),
+      ),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["feeds"] });
+      void qc.invalidateQueries({ queryKey: ["bundles"] });
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
+    },
+  });
+}
+
 export function useDiscardFeedRun() {
   const qc = useQueryClient();
   return useMutation({

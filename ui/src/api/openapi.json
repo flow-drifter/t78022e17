@@ -2487,6 +2487,13 @@
             ],
             "description": "A block bundle's last tiering dry run: how many blocks of the log window would have\ncome from cold under its proposed split."
           },
+          "earlier_parser_feeds": {
+            "description": "Member feeds with entries another version of core's parser made (`FeedStatus.parser` says\nwhy). Left out when there are none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "edges": {
             "additionalProperties": {
               "$ref": "#/components/schemas/RolloutItem"
@@ -2822,6 +2829,13 @@
           "compiled_totals": {
             "$ref": "#/components/schemas/CompiledTotals",
             "description": "Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser\nrules, and original Suricata signatures."
+          },
+          "earlier_parser_feeds": {
+            "description": "Member feeds with entries another version of core's parser made (`FeedStatus.parser` says\nwhy). Left out when there are none.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "error": {
             "type": [
@@ -8460,6 +8474,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "parser": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ParserStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What core's current parser has not read of the feed's entries, and what reading them again\nwaits for; null when it accounts for all of them."
           },
           "pattern": {
             "description": "The learned pattern in words.",
@@ -15469,6 +15494,17 @@
             ],
             "description": "A `rebuild` run: what the damaged files still gave. The other fields are then the parse\nof the feed's newest kept download, which the rebuild applied again."
           },
+          "replay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplaySummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A run that read the feed with another parser version than its entries: what changes."
+          },
           "root_snapshot": {
             "description": "IANA root snapshot used for public delegation diagnostics.",
             "type": [
@@ -15499,6 +15535,41 @@
             "type": "object"
           }
         },
+        "type": "object"
+      },
+      "ParserStatus": {
+        "description": "How a feed's entries stand to core's current parser.",
+        "properties": {
+          "replay": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunRow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The replay that is `held` or was `rejected`, with what it would change (`parse.replay`)."
+          },
+          "state": {
+            "description": "`current`: the current parser read them. Otherwise another version read some, and reading\nthe accepted file again is `waiting` (it starts by itself), `running`, `held` (it would let\nmore through and waits for approval) or `rejected` (it failed; tried again after a relevant\nchange or on request).",
+            "type": "string"
+          },
+          "unreprocessed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unreprocessed"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Entries that may still be what an earlier parser made, though the feed is `current`:\nneither its file nor their own line accounts for them."
+          }
+        },
+        "required": [
+          "state"
+        ],
         "type": "object"
       },
       "PasswordChange": {
@@ -19274,6 +19345,100 @@
         ],
         "type": "object"
       },
+      "ReplayBody": {
+        "additionalProperties": false,
+        "description": "The body of `POST /feeds/{id}/parser-replay`.",
+        "properties": {
+          "approve": {
+            "description": "The held replay whose changes were reviewed: apply them. Without it, a rejected replay is\ntried again.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ReplayScope": {
+        "description": "Where the rules of a feed can let something through that Picket would block or check, by the\nbundles that hold it. A rule type is `dns`, `ip` or `browser`.",
+        "properties": {
+          "allows": {
+            "default": [],
+            "description": "The rule types an allow bundle takes: each rule lets what it matches pass.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "blocks": {
+            "default": [],
+            "description": "The rule types a block bundle takes: an exception does.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bundles": {
+            "default": [],
+            "description": "The allow bundles and lookup exclusions, then the block bundles.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "excludes": {
+            "default": false,
+            "description": "A lookup exclusion holds the feed: a name its rules match is not looked up.",
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "ReplaySummary": {
+        "description": "What reading a feed with a new parser changes (`ParseSummary::replay`): a few of the DNS and\nIP rules it adds and removes (the run has the counts), and those that let more through.",
+        "properties": {
+          "added": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RuleChange"
+            },
+            "type": "array"
+          },
+          "removed": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RuleChange"
+            },
+            "type": "array"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ReplayScope",
+            "default": {
+              "allows": [],
+              "blocks": [],
+              "bundles": [],
+              "excludes": false
+            },
+            "description": "What `widened` was judged by."
+          },
+          "widened": {
+            "default": 0,
+            "description": "Changes that let more pass or skip a lookup, given the bundles that hold the feed.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "widened_samples": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RuleChange"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "Reply": {
         "description": "The reply a client got.",
         "properties": {
@@ -19508,7 +19673,7 @@
             "type": "string"
           },
           "by": {
-            "description": "What judged it: `check` (a check found the same content once `confirm_after` had passed),\n`download` (a newer download), `admin` (accepted or discarded) or `gates_changed` (judged\nagain after an `update_gates` edit).",
+            "description": "What judged it: `check` (a check found the same content once `confirm_after` had passed),\n`download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or\ndiscarded) or `gates_changed` (judged again after an `update_gates` edit).",
             "type": "string"
           },
           "gate": {
@@ -20203,6 +20368,34 @@
         },
         "required": [
           "rotate_from"
+        ],
+        "type": "object"
+      },
+      "RuleChange": {
+        "description": "A rule a new parser adds or removes.",
+        "properties": {
+          "line": {
+            "description": "The line as written (cut).",
+            "type": "string"
+          },
+          "matches": {
+            "description": "How: `name`, `subdomains`, `name_and_subdomains`, or the rule's kind (`pattern`, `regex`,\n`ip_range`, …).",
+            "type": "string"
+          },
+          "rule_type": {
+            "description": "`dns` or `ip`.",
+            "type": "string"
+          },
+          "value": {
+            "description": "The name, pattern or address the rule matches (cut).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "rule_type",
+          "line",
+          "value",
+          "matches"
         ],
         "type": "object"
       },
@@ -24442,6 +24635,31 @@
         },
         "type": "object"
       },
+      "Unreprocessed": {
+        "description": "Entries of a feed that may still be what another parser version made.",
+        "properties": {
+          "count": {
+            "$ref": "#/components/schemas/TypeCounts"
+          },
+          "never_expire": {
+            "description": "Some are of a rule type the feed keeps without an expiry, so they stay until the source\nlists them again or the feed's format or mode changes.",
+            "type": "boolean"
+          },
+          "samples": {
+            "description": "The lines of a few of them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "count",
+          "samples",
+          "never_expire"
+        ],
+        "type": "object"
+      },
       "UpdateBucket": {
         "description": "The provider's feeds' updates in one bucket.",
         "properties": {
@@ -26464,6 +26682,7 @@
                 "feed_provider_listing_incomplete",
                 "feed_limit_reached",
                 "feed_held",
+                "feed_parser_replay",
                 "feed_rebuilt",
                 "bundle_build_failed",
                 "bundle_over_budget",
@@ -33815,6 +34034,89 @@
           }
         ],
         "summary": "Import a feed export (application/json) or a file as it is (text/plain or application/octet-stream) into a manual feed (replace or merge, with base_version) or a provider feed (merge only, an import run); 404 or 409 when the feed is deleted or created again before the import is stored, 409 on a stale base_version, 415 for another media type; 422 for another format, format_options or MISP type (a MISP export included), a feed setting in the query, or replace on a provider feed",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feeds/{id}/parser-replay": {
+      "post": {
+        "operationId": "replayFeedParser",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplayBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ParserStatus"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "not_waiting or busy `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Reading the feed's accepted file again after core's parser changed: approve a held replay, whose changes let more through (approve: its run, as reviewed), or try a rejected one again. Runs as a job; answers where it stands",
         "tags": [
           "feeds"
         ]
