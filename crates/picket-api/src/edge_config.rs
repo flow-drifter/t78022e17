@@ -518,6 +518,17 @@ pub enum ResponseChecks {
     All,
 }
 
+impl ResponseChecks {
+    /// Whether the answer of a query that no block, rewrite or host mapping decided is checked.
+    /// `allowed`: an allow bundle allowed the query name. A blocklist's exception isn't such an
+    /// allow: it only cancels that list's own block of the name, and the answer's names and
+    /// addresses are still checked. (A temporary allow of the query name skips the checks under
+    /// either policy; the edge decides that.)
+    pub fn apply(self, allowed: bool) -> bool {
+        !allowed || self == Self::All
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FwGranularity {

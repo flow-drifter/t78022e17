@@ -389,7 +389,7 @@ export const PRIVATE_REVERSE: Terms = {
 };
 
 export const RESPONSE_CHECKS: Terms = {
-  skip_after_allow: { label: "Skip when an allow rule matched" },
+  skip_after_allow: { label: "Skip when an allow bundle matched" },
   all: { label: "Check every answer" },
 };
 

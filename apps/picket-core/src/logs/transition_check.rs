@@ -52,7 +52,6 @@ use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
 use jiff::Timestamp;
 use picket_api::edge_config::{
     BlockResponseType, FailMode, LookupAttachment, LookupTiming, Manifest, PrivateReverse, Profile,
-    ResponseChecks,
 };
 use picket_api::logs::{
     BundleVersion, Decision, EventRecord, LookupItem, LookupVerdict, MatchKind, Stage, Versions, event_kind,
@@ -3756,7 +3755,6 @@ fn replay_endpoint(
     }
 
     // 4. Step 3: block bundles (query stage), if not allowed at step 2.
-    let mut exception = false;
     if !allowed {
         let mut step3_indet: Option<&'static str> = None;
         for (head_id, at) in &block_bundles {
@@ -3811,10 +3809,7 @@ fn replay_endpoint(
                     }
                     return Ok(EndpointOutcome::Block);
                 }
-                Outcome::Exception => {
-                    exception = true;
-                }
-                Outcome::None | Outcome::Allow | Outcome::InScope => {}
+                Outcome::Exception | Outcome::None | Outcome::Allow | Outcome::InScope => {}
             }
         }
         if let Some(why) = step3_indet {
@@ -4029,11 +4024,7 @@ fn replay_endpoint(
     }
 
     // 6. Step 5: response checks.
-    let run_step5 = match profile.response_checks {
-        ResponseChecks::All => true,
-        ResponseChecks::SkipAfterAllow => !allowed && !exception,
-    };
-    if !run_step5 || block_bundles.is_empty() {
+    if !profile.response_checks.apply(allowed) || block_bundles.is_empty() {
         if let Some(why) = step4_indet {
             return Ok(EndpointOutcome::IndeterminateLate(why));
         }

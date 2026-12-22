@@ -1339,7 +1339,7 @@ export function ProfileDnsPolicySections({
 
         <InheritedField
           label="Answer checks"
-          help="Choose whether CNAME targets and answer IP addresses are checked against block lists even after an allow rule matched."
+          help="Choose whether CNAME targets and answer IP addresses are checked against block lists even after an allow bundle matched. They are always checked after a blocklist exception."
           baseline={termLabel(RESPONSE_CHECKS, defaults.response_checks)}
           reset={isSet("response_checks", values) ? () => onReset("response_checks") : undefined}
         >

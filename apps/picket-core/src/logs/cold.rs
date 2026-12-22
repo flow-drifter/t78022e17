@@ -14,9 +14,9 @@
 //! next bundle without its cold stage, a rewrite ends the ladder, and otherwise the bundle's cold
 //! stage was reached (a block the edge didn't make, or a host-IP mapping, then ends it, but for a
 //! block by cold keys alone while they move: the new head may have taken the key back). The
-//! response checks ran on an allowed answer unless the profile skips them after an allow at steps
-//! 1–2 or an exception (`skip_after_allow`, the record's `reason` or the replay saying so) or the
-//! query was temporarily allowed (`all`), and on a step-5 block up to its deciding value. The
+//! response checks ran on an allowed answer (after a block bundle's exception too) unless the
+//! profile skips them after an allow at steps 1–2 (`skip_after_allow`, the record's `reason` or the
+//! replay saying so) or the query was temporarily allowed (`all`), and on a step-5 block up to its deciding value. The
 //! record's deciding bundle and everything after a decision weren't reached. Not replayed: a
 //! temporary allow of a response-check name (core keeps no `subdomains` for them); such a name is
 //! checked.
@@ -40,7 +40,6 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use picket_api::edge_config::ResponseChecks;
 use picket_api::logs::{BundleVersion, ColdShardVersion, Decision, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::{COLD_BF8, COLD_IDX, COLD_PAGES, Head, Manifest};
@@ -286,8 +285,8 @@ enum Ladder {
     /// A block bundle decided (a block, rewrite or host-IP mapping), or the record's deciding
     /// bundle was reached.
     Ended,
-    /// No step decided; `exception`: a block bundle's exception let it through.
-    Passed { exception: bool },
+    /// No step decided (a block bundle's exception decides nothing).
+    Passed,
 }
 
 /// Replays the record's profile ladder (at its published config and `versions`) for one name, to
@@ -317,7 +316,6 @@ impl Walk<'_> {
         stop_at: Option<&str>,
         reached: &mut Vec<String>,
     ) -> anyhow::Result<Ladder> {
-        let mut exception = false;
         for (step, at) in &self.ladder {
             if *step == 3 && stop_at == Some(at.bundle.as_str()) {
                 return Ok(Ladder::Ended);
@@ -335,7 +333,7 @@ impl Walk<'_> {
             match (*step, &res.outcome) {
                 (2, Outcome::Allow) => return Ok(Ladder::Allowed),
                 (2, _) => {}
-                (_, Outcome::Exception) => exception = true,
+                (_, Outcome::Exception) => {}
                 (_, Outcome::Rewrite(_)) => return Ok(Ladder::Ended),
                 // Replay has both heads' rules, so mid-move a cold key's block may be one the new
                 // head took back: the shards tell, and the ladder goes on without one.
@@ -353,7 +351,7 @@ impl Walk<'_> {
                 _ => reached.push(at.bundle.clone()),
             }
         }
-        Ok(Ladder::Passed { exception })
+        Ok(Ladder::Passed)
     }
 
     /// True when `replayed`, a block of `at`, comes from cold keys alone, as attribution tells it:
@@ -638,14 +636,14 @@ pub fn check(
     // The values in the edge's order.
     let mut checked: Vec<Step<Reached>> = Vec::new();
     let with_outside = |mut reached: Vec<String>, l: Ladder| {
-        if matches!(l, Ladder::Passed { .. }) {
+        if l == Ladder::Passed {
             reached.extend(outside.iter().cloned());
         }
         reached
     };
     // The query name: no ladder for a forwarded or temporarily allowed query (steps 0–1); a
     // block or rewrite at step 3 stopped at its bundle.
-    let mut q_ladder = Ladder::Passed { exception: false };
+    let mut q_ladder = Ladder::Passed;
     if let Some(q) = r.qname_value()
         && let Value::Name(labels) = &q
         && step >= 2
@@ -658,18 +656,13 @@ pub fn check(
         q_ladder = walk.walk(walk.qtype, &q, stop, &mut reached)?;
         checked.push(Step::Certain((labels.clone(), with_outside(reached, q_ladder))));
     }
-    // The response checks (rules.md §5 step 5): run on an allowed answer, unless the profile
-    // skips them after an allow at steps 1–2 or an exception (`skip_after_allow`), or on every
-    // answer but a temporary allow's (`all`); a step-5 block ran them up to its deciding value.
-    let allowed = matches!(step, 1 | 2) || q_ladder == Ladder::Allowed;
-    let exception = matches!(q_ladder, Ladder::Passed { exception: true })
-        || (step == 3 && decision == Some(Decision::Allow) && deciding_bundle.is_some());
+    // The response checks: run on an allowed answer, unless the profile skips them after an allow
+    // at steps 1–2 (`skip_after_allow`), or on every answer but a temporary allow's (`all`); a
+    // step-5 block ran them up to its deciding value.
+    let allowed = step == 2 || q_ladder == Ladder::Allowed;
     let checks = match decision {
         Some(Decision::Block) => step == 5,
-        Some(Decision::Allow) if step >= 1 => match profile.response_checks {
-            ResponseChecks::All => step != 1,
-            ResponseChecks::SkipAfterAllow => !allowed && !exception,
-        },
+        Some(Decision::Allow) if step >= 2 => profile.response_checks.apply(allowed),
         _ => false,
     };
     if checks {

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use futures_util::FutureExt as _;
 
-use picket_api::edge_config::{BlockResponseType, FailMode, QueryLog, ResponseChecks};
+use picket_api::edge_config::{BlockResponseType, FailMode, QueryLog};
 use picket_api::logs::{
     CheckRecord, Decision, LookupItem, MatchKind, Proto, QueryRecord, Reason as LogReason, Stage, Timings,
     UpstreamInfo,
@@ -1106,10 +1106,10 @@ impl<'a> Ctx<'a> {
             Verdict::Rewrite(..) => "rewrite",
             Verdict::HostMapping(..) => "host_mapping",
             Verdict::TempAllow(_) | Verdict::Allow(_) => "allow",
-            Verdict::Pass { .. } => "pass",
+            Verdict::Pass(_) => "pass",
         });
         self.note_cold(log, &lad);
-        let (allowed, temp_allowed, mut temp_allow_cap, exception) = match lad.verdict {
+        let (allowed, temp_allowed, mut temp_allow_cap) = match lad.verdict {
             Verdict::Block(h) => return self.bundle_block(log, &h, 3, Stage::Query, None, None),
             Verdict::Rewrite(h, ans) => return self.rewrite(log, &who, &h, ans).await,
             Verdict::HostMapping(h, ips) => return self.host_mapping(log, &who, &h, &ips).await,
@@ -1117,17 +1117,15 @@ impl<'a> Ctx<'a> {
             Verdict::TempAllow(h) => {
                 let cap = h.remaining_s;
                 log.pass = Some(PassReason::TempAllow(h));
-                (true, true, cap, false)
+                (true, true, cap)
             }
             Verdict::Allow(h) => {
                 log.pass = Some(PassReason::Allow(h));
-                (true, false, None, false)
+                (true, false, None)
             }
-            Verdict::Pass { exception, by } => {
-                if let Some(h) = by {
-                    log.pass = Some(PassReason::Exception(h));
-                }
-                (false, false, None, exception)
+            Verdict::Pass(exception) => {
+                log.pass = exception.map(PassReason::Exception);
+                (false, false, None)
             }
         };
 
@@ -1151,11 +1149,8 @@ impl<'a> Ctx<'a> {
         }
         self.log_lookups(log, &looks);
         // [5] response checks.
-        let check = match profile.cfg.response_checks {
-            ResponseChecks::All => !temp_allowed,
-            ResponseChecks::SkipAfterAllow => !allowed && !exception,
-        };
-        if check
+        if !temp_allowed
+            && profile.cfg.response_checks.apply(allowed)
             && let Got::Answer { entry, age, .. } = &got
             && let Some(out) = self
                 .response_checks(log, &who, entry, *age, &mut temp_allow_cap)
@@ -2142,7 +2137,7 @@ impl<'a> Ctx<'a> {
                     log.rec.temp_allowed = true;
                     tighten(temp_allow_cap, h.remaining_s);
                 }
-                Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass { .. } => {}
+                Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass(_) => {}
             }
         }
         for a in &facts.addrs {
@@ -2180,7 +2175,7 @@ impl<'a> Ctx<'a> {
                     log.rec.temp_allowed = true;
                     tighten(temp_allow_cap, h.remaining_s);
                 }
-                Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass { .. } => {}
+                Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass(_) => {}
             }
         }
         for t in &facts.targets {
@@ -2215,7 +2210,7 @@ impl<'a> Ctx<'a> {
                     log.rec.temp_allowed = true;
                     tighten(temp_allow_cap, h.remaining_s);
                 }
-                Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass { .. } => {}
+                Verdict::Allow(_) | Verdict::Rewrite(_, _) | Verdict::Pass(_) => {}
             }
         }
         span.end("pass");

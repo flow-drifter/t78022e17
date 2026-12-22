@@ -90,7 +90,9 @@ silently ignored. It is encoded in memory and passed to the edge's own
 `picket_wire::answer::check_answer` scrub/facts path. Unrelated owners are removed;
 invalid or cyclic chains and RRsets exceeding the selected edge's configured
 limit yield SERVFAIL. CNAME names are checked before addresses,
-with the same query types and skip-after-allow behavior as the edge. Host mapping
+with the same query types and skip-after-allow behavior as the edge: an allow bundle's
+allow of the query name skips the checks unless the profile checks every answer; a
+blocklist's exception never does. Host mapping
 rewrites and ordinary rewrite addresses get the same clamped answer TTL. HTTPS/SVCB
 rewrite hints use the shared wire encoder and validated RDATA facts, including
 its AliasMode behavior; records the edge cannot encode create no grants. Conditional

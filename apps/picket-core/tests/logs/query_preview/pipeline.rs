@@ -32,6 +32,37 @@ fn upstream_records(owner: &Name) -> Vec<Record> {
             RData::A(A("192.0.2.88".parse().unwrap())),
         )];
     }
+    // Six hops, the fourth one listed.
+    if *owner == name("six.safe.tree.preview.demo") {
+        let hops = [
+            "h1.example",
+            "h2.example",
+            "h3.example",
+            "alias-target.preview.demo",
+            "h5.example",
+            "h6.example",
+        ];
+        let mut from = owner.clone();
+        let mut out = vec![];
+        for hop in hops.map(name) {
+            out.push(Record::from_rdata(from, 60, RData::CNAME(CNAME(hop.clone()))));
+            from = hop;
+        }
+        out.push(Record::from_rdata(
+            from,
+            60,
+            RData::A(A("192.0.2.44".parse().unwrap())),
+        ));
+        return out;
+    }
+    // An alias the list excepts, then a clean answer.
+    if *owner == name("fine.safe.tree.preview.demo") {
+        let alias = name("alias.safe.tree.preview.demo");
+        return vec![
+            Record::from_rdata(owner.clone(), 60, RData::CNAME(CNAME(alias.clone()))),
+            Record::from_rdata(alias, 60, RData::A(A("192.0.2.44".parse().unwrap()))),
+        ];
+    }
     vec![
         Record::from_rdata(owner.clone(), 40, RData::CNAME(CNAME(target.clone()))),
         Record::from_rdata(target, 60, RData::A(A("192.0.2.44".parse().unwrap()))),
@@ -175,6 +206,31 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
             "sample_or_upstream",
         ),
         ("check-everything", "allowed.preview.demo", RecordType::A, "block"),
+        // A list's exception on the query name leaves the answer checked under either policy.
+        (
+            "preview-profile",
+            "safe.tree.preview.demo",
+            RecordType::A,
+            "block",
+        ),
+        (
+            "check-everything",
+            "safe.tree.preview.demo",
+            RecordType::A,
+            "block",
+        ),
+        (
+            "preview-profile",
+            "six.safe.tree.preview.demo",
+            RecordType::A,
+            "block",
+        ),
+        (
+            "preview-profile",
+            "fine.safe.tree.preview.demo",
+            RecordType::A,
+            "sample_or_upstream",
+        ),
         (
             "no-filter",
             "clean.preview.demo",
