@@ -52,6 +52,9 @@ pub enum BadfilterEffect {
 
 #[derive(Hash, PartialEq, Eq)]
 struct Identity<'a> {
+    /// A hostname by itself (`*.name`, `ad*.name`) has another key than the same text with options,
+    /// and the compiler meets only rules of one key.
+    key: &'a str,
     exception: bool,
     important: bool,
     pattern: &'a str,
@@ -62,6 +65,7 @@ struct Identity<'a> {
 
 fn identity(r: &Rule) -> Option<Identity<'_>> {
     Some(Identity {
+        key: &r.key,
         exception: r.is_exception(),
         important: r.is_important(),
         pattern: r.adguard_pattern()?,
@@ -2043,6 +2047,13 @@ mod tests {
             );
             assert!(cancels(&cancel, &block), "{line}");
             assert!(!cancels(&cancel, &rule("||bigmir.net^")), "{line}");
+            // With other options the text is a pattern, which only a `$badfilter` with options meets.
+            let (narrow, both) = (
+                rule(&format!("{line}$dnstype=A")),
+                rule(&format!("{line}$dnstype=A,badfilter")),
+            );
+            assert!(cancels(&both, &narrow), "{line}");
+            assert!(!cancels(&cancel, &narrow) && !cancels(&both, &block), "{line}");
             let stored = Rule::from_stored(
                 "dns",
                 "badfilter",

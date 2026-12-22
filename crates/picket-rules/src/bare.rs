@@ -83,8 +83,9 @@ impl Glob {
 fn glob_label(label: &str, strict: bool) -> Option<String> {
     if label.contains('*') {
         let label = label.to_ascii_lowercase();
-        let ok =
-            label.len() <= crate::name::MAX_LABEL_LEN && label.bytes().all(|b| b == b'*' || is_key_byte(b));
+        let ok = label.len() <= crate::name::MAX_LABEL_LEN && label.bytes().all(|b| b == b'*' || is_key_byte(b))
+            // Strict names check what is written around a star too.
+            && (!strict || RuleName::parse_with(&label.replace('*', "a"), true).is_ok());
         return ok.then_some(label);
     }
     // One label by itself: a Unicode full stop would make two.
@@ -133,9 +134,11 @@ pub(crate) fn rule(token: &str, read: ReadOptions) -> Option<Rule> {
 }
 
 /// True for text that is meant as a regex and has no `/…/` around it: anchored or grouped, with an
-/// escape, which no name or Adblock pattern has.
+/// escape, which no name or Adblock pattern has. The options of an Adblock rule may have one
+/// (`^banner^$domain=/^www\./`).
 pub(crate) fn is_undelimited_regex(text: &str) -> bool {
-    text.starts_with(['^', '(', '\\']) && text.contains('\\')
+    let pattern = text.split('$').next().unwrap_or(text);
+    pattern.starts_with(['^', '(', '\\']) && pattern.contains('\\')
 }
 
 #[cfg(test)]
@@ -256,6 +259,14 @@ mod tests {
             assert_eq!(rule(text, WIDE), None, "{text}");
         }
         assert_eq!(rule(&format!("a*.{}example.com", "x.".repeat(130)), WIDE), None);
+        for (text, strict) in [
+            ("ad*.example.com", true),
+            ("ad_*.example.com", false),
+            ("-ad*.example.com", false),
+        ] {
+            assert!(Glob::parse(text, false).is_some(), "{text}");
+            assert_eq!(Glob::parse(text, true).is_some(), strict, "{text}");
+        }
     }
 
     #[test]
