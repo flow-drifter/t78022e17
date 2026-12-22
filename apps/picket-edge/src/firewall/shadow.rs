@@ -446,14 +446,29 @@ impl Shadow {
     }
 
     /// The `ensure` carrying `tag` was acked: when it is the last one queued for `k`, the
-    /// kernel holds what the map says.
-    pub fn settle(&mut self, k: &FwKey, tag: u16) {
+    /// kernel holds what it carried. Returns whether it is.
+    pub fn settle(&mut self, k: &FwKey, tag: u16) -> bool {
         if tag != 0
             && tag != REFUSED
             && let Some(e) = self.map.get_mut(k)
             && e.ext == tag
         {
             e.ext = 0;
+            return true;
+        }
+        false
+    }
+
+    /// The last `ensure` queued for `k` ([`Shadow::settle`]) was acked at `now` and expires at
+    /// `until`. While that is still the map's expiry (a replay may have lowered it), an entry left
+    /// to be compared ([`Shadow::mark_seeded`], a shortening queued earlier was lost, say) counts
+    /// as changed now, so a dump begun before doesn't judge it.
+    pub fn landed(&mut self, k: &FwKey, until: u64, now: u64) {
+        if let Some(e) = self.map.get_mut(k)
+            && e.changed == 0
+            && e.exp() == until
+        {
+            e.changed = stamp(now);
         }
     }
 

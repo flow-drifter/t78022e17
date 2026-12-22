@@ -378,3 +378,264 @@ async fn a_forced_re_send_after_an_address_move_that_fails_is_compared_by_a_reco
     let shortened: Vec<FwKey> = d.shortenings.iter().map(|(k, _)| *k).collect();
     assert_eq!(shortened, [k]);
 }
+
+/// An address leaves device a, whose answer's `ensure` (720 s) for a key the map doesn't hold is
+/// out, for device b. b holds a grant of `left` seconds for the key's destination (`None`: none)
+/// and one for another destination, whose key nothing is out for.
+struct Move {
+    c: Arc<FwClient>,
+    rx: mpsc::Receiver<Op>,
+    _d: tempfile::TempDir,
+    k: FwKey,
+    unrelated: FwKey,
+    /// The ops queued, in order: a's `ensure` first.
+    ops: Vec<Op>,
+}
+
+const B: Mac = [0x02, 0, 0, 0, 0, 2];
+
+/// `retaken`: b's own answer takes a's flight over before the neighbour event.
+fn moved(left: Option<u64>, retaken: bool) -> Move {
+    let (c, mut rx, d) = super::confirm::manual();
+    let k = pkey("192.168.1.50", "100.64.1.9");
+    let unrelated = pkey("192.168.1.50", "100.64.1.10");
+    let ip = k.src.unwrap();
+    c.neighbours.replace(&[(ip, MAC)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: MAC, ip });
+    let answer = ensure_mac(&c, ip, MAC, k.dst, 600).now_or_never();
+    assert!(answer.is_none(), "a's answer waits");
+    assert!(c.shadow().get(&k).is_none(), "the map holds no entry for the key");
+    let now = c.now_s();
+    if let Some(left) = left {
+        assert!(c.shadow().grant(B, k.set, k.dst, now + left));
+    }
+    assert!(c.shadow().grant(B, k.set, unrelated.dst, now + 60));
+    c.neighbours.replace(&[(ip, B)]);
+    if retaken {
+        let answer = ensure_mac(&c, ip, B, k.dst, 30).now_or_never();
+        assert!(answer.is_none(), "b's answer waits on the flight");
+    }
+    c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+    let ops: Vec<Op> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(ops[0].key == k && ops[0].record.is_some() && ops[0].timeout_s >= 700);
+    Move {
+        c,
+        rx,
+        _d: d,
+        k,
+        unrelated,
+        ops,
+    }
+}
+
+impl Move {
+    /// The connection drops with every op queued so far.
+    fn lose(&mut self) {
+        let mut ops = std::mem::take(&mut self.ops);
+        ops.extend(std::iter::from_fn(|| self.rx.try_recv().ok()));
+        for op in ops {
+            self.c.complete(op, &OpResult::Unreachable);
+        }
+        assert!(self.rx.try_recv().is_err(), "nothing follows a lost op");
+    }
+
+    /// The second the map last changed the key.
+    fn changed(&self) -> u64 {
+        u64::from(self.c.shadow().get(&self.k).unwrap().changed)
+    }
+
+    /// What a reconcile whose dump began at `start` finds with `kernel` left on the key.
+    fn diff(&self, start: u64, kernel: u32) -> Diff {
+        let flights = self.c.inflight().keys().copied().collect();
+        let dump = [(SetId::P4, vec![(self.k, kernel)])];
+        reconcile_diff(&self.c.shadow(), &dump, self.c.now_s(), start, &flights)
+    }
+}
+
+/// An address moves while the previous owner's `ensure` for a key the map doesn't hold is out,
+/// and the new owner's shorter grant is backfilled behind it. The helper applies the first
+/// `ensure` and the connection drops before any reply: the kernel holds the previous owner's
+/// longer expiry, and a reconcile that starts within the second the backfill changed the key
+/// brings it back to the new owner's. An unrelated key backfilled with it is left alone.
+#[tokio::test]
+async fn a_backfill_lost_behind_the_previous_owners_ensure_is_compared_by_a_reconcile_at_once() {
+    for retaken in [false, true] {
+        let mut m = moved(Some(60), retaken);
+        let exp = m.c.live_exp(&m.k).expect("b's grant is backfilled");
+        let start = m.changed();
+        assert_eq!(m.ops.len(), if retaken { 3 } else { 4 }, "{retaken}");
+        let unrelated = m.ops.iter().find(|op| op.key == m.unrelated).unwrap();
+        assert!(!unrelated.shortening, "nothing was out for the unrelated key");
+        m.lose();
+        assert!(m.c.inflight().is_empty());
+        let d = m.diff(start, 720);
+        assert_eq!(d.shortenings, [(m.k, exp)], "retaken: {retaken}");
+        assert_eq!((d.longer, d.unknown, d.missing), (1, 0, 0), "{d:?}");
+    }
+}
+
+/// Controls for the same move: a backfill the helper takes leaves nothing to compare, and with
+/// no grant to replace it the previous owner's entry is deleted as unknown.
+#[tokio::test]
+async fn a_landed_backfill_and_a_move_without_a_grant_need_no_shortening() {
+    let mut m = moved(Some(60), false);
+    let mut ops: VecDeque<Op> = std::mem::take(&mut m.ops).into();
+    while let Some(op) = ops.pop_front().or_else(|| m.rx.try_recv().ok()) {
+        m.c.complete(op, &OpResult::Ok);
+    }
+    let now = m.c.now_s();
+    assert!(m.c.shadow().get(&m.k).is_some_and(|e| e.held(now + 1)));
+    m.c.shadow().remove(&m.unrelated);
+    assert_eq!(m.diff(now + 1, 60), Diff::default());
+
+    let mut m = moved(None, false);
+    let start = m.c.now_s();
+    m.lose();
+    assert!(m.c.shadow().get(&m.k).is_none());
+    let d = m.diff(start, 720);
+    assert_eq!((d.deletes, d.shortenings), (vec![m.k], vec![]));
+}
+
+/// What the new owner is granted, or loses, after the lost backfill decides: neither the
+/// reconcile nor a shortening it already queued goes back to the backfill's expiry.
+#[tokio::test]
+async fn a_later_change_outranks_a_lost_backfills_cleanup() {
+    // b asks again: the key is its answer's while that is out, and changed since the dump began
+    // once it is acked.
+    let mut m = moved(Some(60), false);
+    let ip = m.k.src.unwrap();
+    let max_exp = m.c.live_exp(&m.k).unwrap();
+    let start = m.changed();
+    m.lose();
+    let answer = ensure_mac(&m.c, ip, B, m.k.dst, 1200).now_or_never();
+    assert!(answer.is_none(), "b's answer waits");
+    assert_eq!(m.diff(start, 720), Diff::default(), "in flight");
+    let op = m.rx.try_recv().unwrap();
+    m.c.complete(op, &OpResult::Ok);
+    assert!(m.c.live_exp(&m.k).is_some_and(|e| e > start + 1200));
+    assert_eq!(m.diff(start, 720), Diff::default(), "changed since");
+    let stale = BulkOp::Shorten { key: m.k, max_exp };
+    let now = m.c.now_s();
+    let (op, _reply) =
+        m.c.build_bulk_op(&mut m.c.shadow(), &m.c.inflight(), stale, now)
+            .unwrap();
+    assert!(op.kind == OpKind::Ensure && op.timeout_s > 1200 && !op.shortening);
+
+    // The address moves on to a device with no grant: the key goes.
+    let mut m = moved(Some(60), false);
+    m.lose();
+    let start = m.c.now_s();
+    let next = [0x02, 0, 0, 0, 0, 3];
+    m.c.neighbours.replace(&[(ip, next)]);
+    m.c.neighbour_event(NeighbourEvent::Gained { mac: next, ip });
+    m.lose();
+    assert!(m.c.shadow().get(&m.k).is_none());
+    let d = m.diff(start, 720);
+    assert_eq!((d.deletes, d.shortenings), (vec![m.k], vec![]));
+}
+
+/// A change made while the backfill is still queued, and lost with it: the reconcile compares the
+/// key although the change is newer, since the kernel may hold more or less than it, and sends
+/// what the change wants, never the backfill's expiry.
+#[tokio::test]
+async fn a_change_lost_with_the_backfill_it_replaced_is_what_a_reconcile_sends() {
+    for (secs, longer) in [(300, 1), (1200, 0)] {
+        let mut m = moved(Some(60), false);
+        let start = m.changed();
+        m.c.set_allow(&[m.k], Some(secs));
+        let exp = m.c.live_exp(&m.k).unwrap();
+        assert!(exp >= start + secs);
+        m.lose();
+        let d = m.diff(start, 720);
+        assert_eq!((d.longer, d.missing, d.unknown), (longer, 1 - longer, 0), "{d:?}");
+        let sent: Vec<FwKey> = d.ensures.iter().map(|(k, _)| *k).collect();
+        assert_eq!(sent, [m.k]);
+        assert!(u64::from(d.ensures[0].1) > secs - 30, "{secs}: {d:?}");
+        assert_eq!(m.c.live_exp(&m.k), Some(exp));
+    }
+}
+
+/// The backfill is lost, and a longer grant queued behind it then lands: a reconcile whose dump
+/// began before that, and shows the key as it was, leaves the confirmed key alone. One that
+/// begins later compares it as usual.
+#[tokio::test]
+async fn a_grant_acked_after_a_lost_backfill_is_not_judged_by_an_older_dump() {
+    let mut m = moved(Some(60), false);
+    let start = m.changed();
+    m.c.set_allow(&[m.k], Some(1200));
+    let grant = m.rx.try_recv().unwrap();
+    assert!(grant.key == m.k && !grant.shortening);
+    m.lose();
+    assert_eq!(m.changed(), 0, "the lost backfill leaves the key to be compared");
+    m.c.complete(grant, &OpResult::Ok);
+    let e = *m.c.shadow().get(&m.k).unwrap();
+    assert!(e.held(start + 1200), "{e:?}");
+    assert_eq!(m.diff(start, 720), Diff::default());
+    assert!(m.diff(m.c.now_s() + 1, 720).short.contains(&m.k));
+}
+
+/// Only an ack for the expiry the map still records settles a key left to be compared: a replay
+/// that lowers the allow while a reconcile's longer shortening is out sends nothing and leaves
+/// the key to the reconcile after it, which the shortening's ack doesn't keep from comparing it.
+#[tokio::test]
+async fn an_ack_for_more_than_a_replayed_allow_leaves_the_key_to_the_reconcile() {
+    let (c, mut rx, _d) = super::confirm::manual();
+    let k = pkey("192.168.1.50", "100.64.1.11");
+    let ip = k.src.unwrap();
+    c.neighbours.replace(&[(ip, MAC)]);
+    c.neighbour_event(NeighbourEvent::Gained { mac: MAC, ip });
+    c.interfaces.set(crate::dns::interfaces::Table::default());
+    let now = c.now_s();
+    let max_exp = now + 420;
+    let (op, _reply) = {
+        let mut sh = c.shadow();
+        sh.upsert(k, 0, Some(max_exp), owner_of(&device()), now);
+        sh.mark_seeded(&k);
+        c.build_bulk_op(&mut sh, &c.inflight(), BulkOp::Shorten { key: k, max_exp }, now)
+            .unwrap()
+    };
+    assert!(op.shortening && op.until == max_exp);
+    let mut stored = crate::allows::tests::allow("a-1", picket_api::logs::AllowKind::Ip, 60);
+    stored.device = device();
+    stored.source_addr = ip.to_string();
+    stored.target = k.dst.to_string();
+    stored.addresses = vec![ip.to_string()];
+    c.allows.upsert(stored).unwrap();
+    assert!(c.replay_allows());
+    let exp = c.live_exp(&k).unwrap();
+    assert!(exp <= now + 90, "the replay lowers the allow");
+    assert!(rx.try_recv().is_err(), "and sends nothing");
+    let start = c.now_s();
+    c.complete(op, &OpResult::Ok);
+    let dump = [(SetId::P4, vec![(k, 420)])];
+    let d = reconcile_diff(&c.shadow(), &dump, c.now_s(), start, &Default::default());
+    assert_eq!(d.shortenings, [(k, exp)]);
+}
+
+/// Nor does the ack of an `ensure` queued before the key was removed: the entry made again since
+/// (from a start-up dump, say) is compared even when it has the same expiry, as the removal's
+/// `delete` reaches the kernel after that `ensure`.
+#[tokio::test]
+async fn an_ack_from_before_a_removal_leaves_the_entry_made_since_to_the_reconcile() {
+    let (c, mut rx, _d) = super::confirm::manual();
+    let k = pkey("192.168.1.50", "100.64.1.12");
+    let now = c.now_s();
+    let seed = |allow_exp| {
+        let mut sh = c.shadow();
+        sh.upsert(k, 0, Some(allow_exp), 1, now);
+        sh.mark_seeded(&k);
+    };
+    seed(now + 60);
+    c.set_allow(&[k], Some(300));
+    let exp = c.live_exp(&k).unwrap();
+    c.set_allow(&[k], None);
+    seed(exp);
+    let (ensure, delete) = (rx.try_recv().unwrap(), rx.try_recv().unwrap());
+    assert!(ensure.until == exp && delete.kind == OpKind::Delete);
+    let start = c.now_s();
+    c.complete(ensure, &OpResult::Ok);
+    c.complete(delete, &OpResult::Ok);
+    let dump = [(SetId::P4, vec![])];
+    let d = reconcile_diff(&c.shadow(), &dump, c.now_s(), start, &Default::default());
+    assert_eq!(d.short, [k], "the kernel lacks it");
+}
