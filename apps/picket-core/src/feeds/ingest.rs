@@ -2775,8 +2775,9 @@ impl IngestJob {
             let newest = state
                 .db
                 .read(move |c| Ok::<_, anyhow::Error>(store::newest_replay(c, &f)?))
-                .await?;
-            again = newest.is_some_and(|r| r.status == Some(RunStatus::Held));
+                .await;
+            // The run is stored: a failed read only means another look.
+            again = newest.map_or(true, |r| r.is_some_and(|r| r.status == Some(RunStatus::Held)));
         }
         if applied && !replaying && again {
             state.feeds.recheck_when_free(&self.feed);
