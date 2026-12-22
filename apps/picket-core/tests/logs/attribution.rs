@@ -10,7 +10,7 @@
 use crate::common;
 
 use common::bundles::{build, manual_feed, put_entity, save, wait};
-use common::logs::{Setup, short};
+use common::logs::{Setup, service_response, short};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 
@@ -1141,10 +1141,7 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
 /// hint given as an IPv4-mapped address is still the logged IPv4 address (#1671).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hint_and_a_target_with_the_same_text_are_told_apart() {
-    use base64::Engine as _;
-    use hickory_proto::op::{Message, MessageType, OpCode, Query};
-    use hickory_proto::rr::rdata::NULL;
-    use hickory_proto::rr::{Name, RData, Record, RecordType};
+    use hickory_proto::rr::RecordType;
 
     let time = picket_core::clock::ManualTime::new();
     let s = Setup::new_at(None, &time).await;
@@ -1205,21 +1202,8 @@ async fn a_hint_and_a_target_with_the_same_text_are_told_apart() {
                 r["qtype"] = json!(qtype.to_string());
                 r["cold_unchecked"] = json!(["b-cold"]);
                 if let Some((param, value)) = hints {
-                    let name = Name::from_ascii(format!("{qname}.")).unwrap();
                     let params = [(param.to_string(), value.to_string())];
-                    let raw = picket_wire::svcb::rewrite_rdata(1, "1.2.3.4.", &params).unwrap();
-                    let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
-                    msg.add_query(Query::query(name.clone(), qtype));
-                    msg.add_answer(Record::from_rdata(
-                        name,
-                        60,
-                        RData::Unknown {
-                            code: qtype,
-                            rdata: NULL::with(raw),
-                        },
-                    ));
-                    r["response"] =
-                        json!(base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap()));
+                    r["response"] = service_response(&qname, qtype, "1.2.3.4.", &params);
                 } else {
                     r["answers"] = json!(["1.2.3.4", "198.51.100.7"]);
                     r["targets"] = json!(["1.2.3.4"]);

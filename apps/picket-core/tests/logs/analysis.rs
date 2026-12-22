@@ -11,7 +11,7 @@ use crate::common;
 
 use base64::Engine;
 use common::bundles::{build, get, manual_feed, put_entity, save, ui, wait};
-use common::logs::{Setup, answer_record, answer_wire, run_retention, short, ts};
+use common::logs::{Setup, answer_record, answer_wire, run_retention, service_response, short, ts};
 use common::unifi::list_clients;
 use jiff::Timestamp;
 use reqwest::Method;
@@ -1987,6 +1987,88 @@ async fn retro_match_alerts_each_device_on_its_edge() {
             assert_eq!(ctx["source_addr"], json!("192.0.2.12"), "{v}");
         }
     }
+}
+
+/// A trial's match on a hint or the target of a rewritten HTTPS/SVCB answer, logged only for the
+/// trial, is replayed at the stage the edge matched: the hint before the target, and the target too
+/// when the reply was cut off and the record holds only its preview. A hint left out of a cut
+/// preview stays the match, not the target after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trials_match_the_hints_and_targets_of_a_rewritten_service_answer() {
+    use hickory_proto::rr::RecordType;
+
+    let s = Setup::new(None).await;
+    let (_, status) = get(&s.c, "/bundles/trial-b/status").await;
+    let head = status["head"].as_str().unwrap();
+    let (_, mut p1) = get(&s.c, "/profiles/p1").await;
+    p1["query_log"] = json!("none");
+    put_entity(&s.c, "profiles", "p1", p1).await;
+
+    let now = Timestamp::now();
+    let target = "x.trial.example";
+    let hint = [("ipv4hint".to_string(), "203.0.113.9".to_string())];
+    let mut lines = Vec::new();
+    let cut = ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"];
+    for (base, qtype) in [(0, RecordType::HTTPS), (10, RecordType::SVCB)] {
+        for (seq, stage, key, params) in [
+            (1, "svcb", "trial.example", Some(&[][..])),
+            (2, "svcb_hint", "203.0.113.9", Some(&hint[..])),
+            (3, "svcb", "trial.example", None),
+            (4, "svcb_hint", "203.0.113.9", None),
+        ] {
+            let qname = format!("rw{seq}.example");
+            let reason = json!({"step": 3, "bundle": "b1", "key": qname, "kind": "subs", "stage": "query"});
+            let mut r = s.q("b-svc", base + seq, now, &qname, "rewrite", reason);
+            r["qtype"] = json!(qtype.to_string());
+            r["targets"] = json!([target]);
+            r["trial_only"] = json!(true);
+            r["trials"] = json!([{"bundle": "trial-b", "head": head, "stage": stage, "key": key}]);
+            if let Some(params) = params {
+                r["response"] = service_response(&qname, qtype, target, params);
+                r["answers"] = params.iter().map(|(_, ip)| json!(ip)).collect();
+            } else {
+                r["tc"] = json!(true);
+                if seq == 4 {
+                    r["answers"] = json!(cut);
+                    r["truncated"] = json!(true);
+                }
+            }
+            lines.push(r);
+        }
+    }
+    s.post(lines).await;
+    s.drain().await;
+
+    for base in [0, 10] {
+        for (seq, stage, status) in [
+            (1, "svcb", "complete"),
+            (2, "svcb_hint", "complete"),
+            (3, "svcb", "complete"),
+            (4, "svcb_hint", "incomplete"),
+        ] {
+            let seq = base + seq;
+            let column = |c: &str| {
+                let sql = format!("SELECT {c} FROM would_blocks WHERE bundle_id = 'trial-b' AND seq = {seq}");
+                s.part::<String>(now, &sql)
+            };
+            assert_eq!(column("stage"), stage, "{seq}");
+            // The edge's match alone, without core's own, would be `incomplete`.
+            assert_eq!(column("status"), status, "{seq}");
+            let key = if stage == "svcb" {
+                "trial.example"
+            } else {
+                "203.0.113.9"
+            };
+            assert_eq!(column("key"), key, "{seq}");
+            let decision: String = s.part(now, &format!("SELECT decision FROM events WHERE seq = {seq}"));
+            assert_eq!(decision, "rewrite", "{seq}");
+        }
+    }
+    assert_eq!(
+        s.metric_total("trial_would_block", "\"bundle\":\"trial-b\"")
+            .await,
+        8.0
+    );
 }
 
 /// Trial-only records sent by an edge under restricted logging carry their overlapping trial IDs

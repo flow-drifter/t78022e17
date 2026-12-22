@@ -662,6 +662,14 @@ pub fn check_bundles(
             m.role = "would_block".into();
         }
         if let Some((_, key, stage)) = first {
+            // A cut preview can leave out the hint the edge matched but hold a target, checked after
+            // every hint: the edge's match came first.
+            let (key, stage) = match edge_match {
+                Some(em) if r.incomplete() && (em.stage, stage) == (Stage::SvcbHint, Stage::Svcb) => {
+                    (em.key.clone(), em.stage)
+                }
+                _ => (key, stage),
+            };
             out.would_blocks.push(WouldBlock {
                 bundle: bundle.clone(),
                 head: head.clone(),

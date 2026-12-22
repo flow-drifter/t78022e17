@@ -290,6 +290,32 @@ pub fn answer_wire(qname: &str, chain: &[&str], addrs: &[[u8; 4]]) -> Vec<u8> {
     m
 }
 
+/// The `response` of a record: a reply with one HTTPS or SVCB record, encoded as a rewrite's.
+pub fn service_response(
+    qname: &str,
+    qtype: hickory_proto::rr::RecordType,
+    target: &str,
+    params: &[(String, String)],
+) -> Value {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::rdata::NULL;
+    use hickory_proto::rr::{Name, RData, Record};
+
+    let name = Name::from_ascii(format!("{qname}.")).unwrap();
+    let raw = picket_wire::svcb::rewrite_rdata(1, target, params).unwrap();
+    let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+    msg.add_query(Query::query(name.clone(), qtype));
+    msg.add_answer(Record::from_rdata(
+        name,
+        60,
+        RData::Unknown {
+            code: qtype,
+            rdata: NULL::with(raw),
+        },
+    ));
+    json!(base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap()))
+}
+
 pub fn answer_record(boot: &str, seq: u64, at: Timestamp, wire: &[u8]) -> (String, Value) {
     let id: String = blake3::hash(wire).to_hex().chars().take(16).collect();
     let rec = json!({"t": "answer", "ts": ts(at), "boot": boot, "seq": seq, "id": id,
