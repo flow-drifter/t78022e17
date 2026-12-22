@@ -401,9 +401,9 @@ impl std::fmt::Display for StaleAtPublication {
 
 impl std::error::Error for StaleAtPublication {}
 
-/// The transaction that would publish a parser replay found another accepted run, source or
-/// settings than the ones it was set up for: it published nothing, and the feed is looked at
-/// again.
+/// The transaction that would publish a run with a new parser found another accepted run, source,
+/// settings or use of the feed than the ones it was set up for or reviewed by: it published
+/// nothing, and the feed is looked at again.
 #[derive(Debug)]
 struct StaleReplay;
 
@@ -892,7 +892,9 @@ struct Run {
     outside: u64,
     /// The feed's entries that may be another parser version's, before the run.
     unreprocessed: TypeCounts,
-    /// What the feed's rules could let through when the run was decided.
+    /// The newest run that changed the feed's entries, before this one.
+    latest_change: Option<i64>,
+    /// What the feed's rules could let through when the run was reviewed.
     scope: Option<Scope>,
     /// The gate a held run waits at.
     gate: &'static str,
@@ -910,6 +912,7 @@ struct Inputs {
     /// The accepted file a re-ingest or a replay reads.
     blob_again: Option<String>,
     due: Option<Due>,
+    latest_change: Option<i64>,
 }
 
 impl Inputs {
@@ -926,6 +929,7 @@ impl Inputs {
             newest: store::newest_download(c, feed)?,
             held_since: store::load_state(c, feed)?.held_since,
             first_run: !store::has_applied(c, feed)?,
+            latest_change: store::latest_change(c, feed)?.map(|r| r.id),
             ratio_base: store::latest_provider_source(c, feed)?.map_or(totals, |r| r.total),
             ..Self::default()
         };
@@ -1115,6 +1119,7 @@ impl IngestJob {
             ratio_base,
             blob_again,
             due,
+            latest_change,
         } = match &self.work {
             // Imports add entries; they never evaluate the source download's change or drop gates.
             Work::Import { .. } => Inputs::default(),
@@ -1347,6 +1352,7 @@ impl IngestJob {
             replay,
             outside: 0,
             unreprocessed: TypeCounts::default(),
+            latest_change,
             scope: None,
             gate: "change_ratio",
             entries_version: None,
@@ -1779,20 +1785,17 @@ impl IngestJob {
     /// join's records go: a run that is held or rejected publishes nothing). A run that reads the
     /// feed with another parser than its entries is reviewed first.
     async fn after_gates(&mut self, run: &mut Run) -> Result<Phase> {
-        if run.scope.is_none()
+        let new_parser = matches!(self.work, Work::Replay { .. })
+            || (!matches!(self.work, Work::Import { .. } | Work::Expire)
+                && run.outdated()
+                && run.outcome == Some(Outcome::Applied));
+        if new_parser
+            && run.scope.is_none()
             && let Some(joined) = &run.joined
         {
-            let model = self.state.config.model().await?;
-            let scope = Scope::of(&model, &self.feed);
-            let source_run = !matches!(self.work, Work::Import { .. } | Work::Expire);
-            let outdated = run.entries_version.is_some_and(|v| v != Some(PARSER_VERSION));
-            let applied = run.outcome == Some(Outcome::Applied);
-            let review = matches!(self.work, Work::Replay { .. })
-                || (source_run && outdated && applied && scope.any());
+            let scope = Scope::of(&self.state.config.model().await?, &self.feed);
             run.scope = Some(scope.clone());
-            if review {
-                return Ok(Phase::Review(Box::new(Review::start(joined, scope)?)));
-            }
+            return Ok(Phase::Review(Box::new(Review::start(joined, scope)?)));
         }
         // The staged sets have been read for the last time.
         run.held_staged = None;
@@ -1809,19 +1812,32 @@ impl IngestJob {
     /// entries do waits for an admin, unless one has approved it.
     async fn reviewed(&mut self, changes: super::types::ReplaySummary) -> Result<Phase> {
         let mut run = self.run.take().context("no run")?;
-        let approved = match self.work {
-            // `held` has just compared what was reviewed, and the publication compares it again.
-            Work::Replay { approve } => approve.is_some(),
-            // A download held for another reason, or by another version, was not reviewed for this.
+        // Approved: the same changes, judged by the same use of the feed.
+        let approved = match &self.work {
+            Work::Replay { approve: Some(_) } => {
+                let due = run.replay.as_ref().map(|r| &r.due);
+                due.is_some_and(|d| d.reviewed.is_some() && d.reviewed == run.scope)
+            }
             Work::Accept { .. } => run.existing.as_ref().is_some_and(|r| {
                 r.gate.as_deref() == Some(PARSER_SCOPE)
                     && !replay::outdated(r)
                     && r.judged_scope() == run.scope.as_ref()
+                    && r.params
+                        .as_ref()
+                        .is_some_and(|p| !p.reads_differently(&run.params))
+                    && run.latest_change.is_none_or(|id| id < r.id)
             }),
             _ => false,
         };
         if changes.widened > 0 && !approved && run.outcome == Some(Outcome::Applied) {
             run.gate = PARSER_SCOPE;
+            if let Some(joined) = &run.joined {
+                // A run no gate counts (a manual feed's) has not counted these.
+                run.vs_applied = Changes {
+                    added: counts_of(joined.changes.added),
+                    removed: counts_of(joined.changes.removed),
+                };
+            }
             run.new_held_since = run.held_since.or(Some(self.state.clock.now()));
             run.outcome = Some(Outcome::Held(format!(
                 "Picket reads this feed's lines differently since it was last applied, and {} of the changes would let more through or skip more lookups ({})",
@@ -2076,7 +2092,10 @@ impl IngestJob {
             }
         };
         // The row the event names: the new id, unless a waiting run judged again stays where it is.
-        let event_run = match (&run.existing, applied) {
+        // A waiting run that waits for its new parser's changes from now on is another update to
+        // review, so it moves to a new id too: an accept of the old one does not reach it.
+        let moves = applied || gate == Some(PARSER_SCOPE);
+        let event_run = match (&run.existing, moves) {
             (Some(r), false) => r.id,
             _ => run.run_id,
         };
@@ -2154,6 +2173,7 @@ impl IngestJob {
                 *left.get_mut(t) = left.get(t).min(before.get(t));
             }
         }
+        let replaying = replayed.is_some();
         let set_up_for = run.def.clone();
         let scope = run.scope.take();
         let approved = match &self.work {
@@ -2279,10 +2299,14 @@ impl IngestJob {
                     if head != Some(r.due.head.id)
                         || store::source_gen(tx, &feed)? != r.source_gen
                         || def.map(|d| IngestParams::of(&d)) != Some(IngestParams::of(&set_up_for))
-                        || (scope.is_some() && scope != Some(Scope::read(tx, &modules, &feed)?))
                     {
                         return Err(anyhow::Error::new(StaleReplay));
                     }
+                }
+                if let Some(judged) = &scope
+                    && *judged != Scope::read(tx, &modules, &feed)?
+                {
+                    return Err(anyhow::Error::new(StaleReplay));
                 }
                 // The store (docs/decisions/0003-feed-storage.md, A feed run, step 7): the delta
                 // after the feed's segments and the new head. A store closed with its feed, or
@@ -2362,7 +2386,7 @@ impl IngestJob {
                 };
                 let mut ch = AlertChanges::default();
                 let reported_id = match source {
-                    Some(old) if !applied => old,
+                    Some(old) if !moves => old,
                     _ => run_id,
                 };
                 if let Some(old) = source {
@@ -2375,7 +2399,7 @@ impl IngestJob {
                         _ => None,
                     }
                     .map(|r| r.json());
-                    let n = if applied {
+                    let n = if moves {
                         tx.execute(
                             "UPDATE feed_runs SET id = ?2, source_run = ?1, status = ?3, confirmed_at = coalesce(?4, confirmed_at),
                                 added_json = ?5, removed_json = ?6, total_json = ?7, policy_dropped_json = ?8, error = ?9,
@@ -2387,7 +2411,7 @@ impl IngestJob {
                                 old,
                                 run_id,
                                 status.as_str(),
-                                confirmed_at,
+                                confirmed_at.filter(|_| applied),
                                 serde_json::to_string(&added)?,
                                 serde_json::to_string(&removed)?,
                                 serde_json::to_string(&totals)?,
@@ -2673,8 +2697,12 @@ impl IngestJob {
                 }
                 Err(e) if e.downcast_ref::<StaleReplay>().is_some() => {
                     tracing::info!(feed = %self.feed, run = run.run_id,
-                        "the feed changed while its file was read again; it is looked at again");
-                    state.feeds.recheck_when_free(&self.feed);
+                        "the feed changed while its file was read with a new parser; it is looked at again");
+                    match replaying {
+                        true => state.feeds.recheck_when_free(&self.feed),
+                        // Its source is asked, or its saved file read, again.
+                        false => state.feeds.ask_again(&self.feed),
+                    }
                     // The guard forgets the run, which published nothing.
                     return Ok(());
                 }
@@ -2682,7 +2710,9 @@ impl IngestJob {
             },
         };
         self.guard.finished();
-        if applied && source_run && mixed {
+        // A replay checks what a listing leaves, and one that waits for approval is judged again
+        // for the entries as they are now.
+        if applied && !replaying && (mixed || (outdated && !source_run)) {
             state.feeds.recheck_when_free(&self.feed);
         }
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {

@@ -54,6 +54,8 @@ pub(super) struct Due {
     pub head: RunRow,
     /// The accepted run whose file is read again. `None` for a feed that has only imports.
     pub source: Option<RunRow>,
+    /// What an approved replay was reviewed by.
+    pub reviewed: Option<Scope>,
 }
 
 impl Due {
@@ -95,8 +97,8 @@ pub(super) fn due(
     Ok((!tried).then_some(due))
 }
 
-/// The replay that waits for approval (its run), while it is what a replay would read and judge
-/// now.
+/// The replay that waits for approval (its run), while a replay would read, judge and change the
+/// same now: nothing has changed the feed's entries since.
 pub(super) fn held(
     c: &Connection,
     modules: &Catalogues,
@@ -104,11 +106,15 @@ pub(super) fn held(
     want: &IngestParams,
 ) -> Result<Option<(i64, Due)>> {
     let last = store::newest_replay(c, feed)?.filter(|r| r.status == Some(RunStatus::Held));
-    let (Some(last), Some(due)) = (last, outstanding(c, feed)?) else {
+    let (Some(last), Some(mut due)) = (last, outstanding(c, feed)?) else {
         return Ok(None);
     };
-    let same = due.tried_by(&last, want) && last.judged_scope() == Some(&Scope::read(c, modules, feed)?);
-    Ok(same.then_some((last.id, due)))
+    let changed = store::latest_change(c, feed)?.is_some_and(|r| r.id > last.id);
+    if changed || !due.tried_by(&last, want) || last.judged_scope() != Some(&Scope::read(c, modules, feed)?) {
+        return Ok(None);
+    }
+    due.reviewed = last.judged_scope().cloned();
+    Ok(Some((last.id, due)))
 }
 
 /// Ends what a replay left when none is needed any more, as after a rollback to the version that
@@ -163,6 +169,7 @@ fn outstanding(c: &Connection, feed: &str) -> Result<Option<Due>> {
     Ok(Some(Due {
         source: store::latest_applied_source(c, feed)?,
         head,
+        reviewed: None,
     }))
 }
 
@@ -331,22 +338,20 @@ pub(super) async fn status(s: &SharedState, def: &FeedDef) -> Result<Option<Pars
 async fn current(s: &SharedState, def: &FeedDef) -> Result<ParserStatus> {
     let (feed, want) = (def.id.clone(), IngestParams::of(def));
     let running = s.feeds.is_replaying(&feed);
+    let modules = s.config.modules.clone();
     s.db.read(move |c| {
-        let due = outstanding(c, &feed)?;
-        let replay = match &due {
-            Some(due) => store::newest_replay(c, &feed)?.filter(|last| {
-                last.gate.as_deref() != Some("superseded")
-                    && last.status != Some(RunStatus::Accepted)
-                    && due.tried_by(last, &want)
-            }),
-            None => None,
+        let waits = outstanding(c, &feed)?.is_some();
+        let stopped = waits && due(c, &modules, &feed, &want)?.is_none();
+        let replay = match stopped && !running {
+            true => store::newest_replay(c, &feed)?,
+            false => None,
         };
-        let state = match (&due, replay.as_ref().and_then(|r| r.status)) {
+        let state = match replay.as_ref().and_then(|r| r.status) {
             _ if running => "running",
-            (None, _) => "current",
-            (_, Some(RunStatus::Held)) => "held",
-            (_, Some(_)) => "rejected",
-            _ => "waiting",
+            Some(RunStatus::Held) => "held",
+            Some(_) => "rejected",
+            None if waits => "waiting",
+            None => "current",
         };
         let count = store::unreprocessed(c, &feed)?;
         let unreprocessed = (count.total() > 0).then_some(Unreprocessed {
@@ -387,21 +392,16 @@ pub(super) async fn act(s: &SharedState, def: &FeedDef, body: ReplayBody) -> Api
                 return refused("not_waiting", "this parser replay no longer waits for approval");
             }
             if !s.feeds.start_replay(s, &feed, Some(run)).await? {
-                return refused(
-                    "busy",
-                    "the feed has a run in progress or queued; try again when it ends",
-                );
+                return refused("busy", "the feed or the job queue is busy; try again in a while");
             }
         }
         None => {
-            let f = feed.clone();
-            if !s
-                .db
-                .write(move |c| Ok::<_, anyhow::Error>(forget_failure(c, &f)?))
-                .await?
-            {
+            if current(s, def).await?.state != "rejected" {
                 return refused("not_waiting", "no parser replay of this feed was rejected");
             }
+            let f = feed.clone();
+            s.db.write(move |c| Ok::<_, anyhow::Error>(forget_failure(c, &f)?))
+                .await?;
             s.feeds.maybe_reingest(s, &feed).await;
         }
     }

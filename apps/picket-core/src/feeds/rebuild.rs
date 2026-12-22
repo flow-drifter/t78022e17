@@ -239,6 +239,8 @@ struct ImportReplay {
 /// A kept download or import to apply again.
 struct Replay {
     source_run: u64,
+    /// See [`ReplayRow::judged`].
+    judged: bool,
     /// The run whose listing it is ([`ReplayRow::observed`]).
     observed: u64,
     blob: String,
@@ -255,6 +257,8 @@ struct Replay {
 
 struct ReplayRow {
     id: u64,
+    /// The current parser has read this file before, for this feed.
+    judged: bool,
     /// The run that read the file from its source: `id`, or what a parser replay read again.
     observed: u64,
     blob: String,
@@ -305,7 +309,7 @@ fn load_replay_rows(
 ) -> rusqlite::Result<Vec<ReplayRow>> {
     let mut st = c.prepare(&format!(
         "SELECT id, blob, {SOURCE_KINDS_SQL}, params_json, parse_json,
-                coalesce(confirmed_at, downloaded_at, updated_at), observed_run
+                coalesce(confirmed_at, downloaded_at, updated_at), observed_run, parser_version
          FROM feed_runs
          WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
            AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
@@ -332,6 +336,7 @@ fn load_replay_rows(
         let id = r.get(0)?;
         Ok(ReplayRow {
             id,
+            judged: r.get::<_, Option<i64>>(7)? == Some(picket_rules::formats::PARSER_VERSION),
             observed: r.get::<_, Option<u64>>(6)?.unwrap_or(id),
             blob: r.get(1)?,
             source,
@@ -488,6 +493,7 @@ fn kept_replays(
                 .unwrap_or(r.at);
             Replay {
                 source_run: r.id,
+                judged: r.judged,
                 observed: r.observed,
                 blob: r.blob.clone(),
                 parse: parse_of(r, listing),
@@ -524,7 +530,7 @@ struct Run {
     replaying: Option<Replay>,
     replayed: u64,
     /// Kept downloads left out: gone, unreadable (damaged, or failing their hash check), or not
-    /// read while another parser version made the feed's entries.
+    /// read by the current parser before.
     skipped: u64,
     salvaged: Option<Salvaged>,
     pieces: Vec<Piece>,
@@ -653,12 +659,11 @@ impl RebuildJob {
                     &params,
                     now.as_microsecond(),
                 )?;
-                // Only the parser replay that follows judges what a new parser makes of a file.
-                let outdated = prev.as_ref().is_some_and(super::replay::outdated);
-                let (replays, unread) = match outdated {
-                    true => (VecDeque::new(), replays.len() as u64),
-                    false => (replays, 0),
-                };
+                // What a new parser makes of a file is judged by a run of its own, a parser replay's
+                // for the newest file.
+                let (replays, unread): (VecDeque<_>, VecDeque<_>) =
+                    replays.into_iter().partition(|r| r.judged);
+                let unread = unread.len() as u64;
                 let version = store::latest_change(&tx, &feed)?
                     .map(|r| (r.version, r.updated_at))
                     .unwrap_or((None, None));

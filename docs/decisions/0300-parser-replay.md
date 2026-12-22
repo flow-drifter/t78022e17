@@ -57,8 +57,8 @@ generation and the settings are the ones it was set up for.
 
 **Approval.** A changed parser can let more through: a rule more in an allow bundle allows, one more
 in a lookup exclusion (a scope or block bundle) skips a check, and one more exception (`@@`) in a
-block bundle unblocks. So does one cancellation (`$badfilter`) of such a rule less or, in an
-exclusion, one exception less. Browser rules count too, since the exported lists carry them. A run that reads the
+block bundle unblocks. So does one cancellation (`$badfilter`) less of such a rule, one more of a
+block rule and, in an exclusion, one exception less. Browser rules count too, since the exported lists carry them. A run that reads the
 feed with another parser than its entries is reviewed for that (`feeds/review.rs`), given the
 bundles that hold the feed. A changed rule does not count if the same rule with at least its
 coverage goes in the same run, so an exact rule made of a wider one passes. Other rules that may
@@ -69,6 +69,9 @@ cover it already are not looked for: a needless hold costs a click.
   through every other gate, and the settings, source, accepted run and bundles are checked again
   as it is published. It is judged anew when what the feed's bundles do with its rules changes,
   and ends when no replay is needed any more, as after a rollback.
+- Only what was reviewed is approved. If an import or the expiry sweep changes the entries, the
+  replay is judged again. A download held for this moves to a new run id, so an accept sent for it
+  before does not reach it.
 - A new download or settings edit gets the same review while the feed still has another version's
   entries, since the change cannot be told from the parser's. An admin accepts one held for this
   like any other, but waiting does not confirm it. Accepting one held for another reason is no
@@ -85,8 +88,9 @@ for it. The same file, settings, gates and version are not tried again, at a sta
 one of them changes, the store is rebuilt, a check restores the file, or an admin asks. A waiting download is not
 touched. A run that a stop interrupts has stored nothing, and the next start runs it.
 
-**Damaged stores.** The rebuild (0060 §5) runs first. While the version differs it reads no file, so
-no unjudged parse is published; the replay after it reads the newest one. If a rebuild loses
+**Damaged stores.** The rebuild (0060 §5) runs first. It reads only files the current parser has read
+in a run of the feed before, so no unjudged parse is published; a replay after it reads the newest
+file. If a rebuild loses
 records, the entries whose lines say something else now are counted as unreprocessed, since a
 salvaged record may be an older state.
 
@@ -96,8 +100,8 @@ build. Other bundles are not held up.
 
 ## Consequences
 
-- Records that damage destroyed while the version differed come back only from the newest accepted
-  file, not from older downloads or imports. The rebuild counts the files it left out.
+- Records that damage destroyed do not come back from older downloads or imports another parser
+  version read. The rebuild counts the files it left out.
 - An aggregate entry that was listed more than once and then dropped is not corrected by its line:
   the entry keeps the line that added it, and a later listing may have had another. The same
   entry can keep a line that a later parser reads as something else while another line of the file

@@ -76,22 +76,32 @@ impl Scope {
 
     /// True when adding (`added`) or closing `rec` lets more through.
     fn widened_by(&self, rec: &Rec, added: bool) -> bool {
-        let holds = |types: &[String]| types.iter().any(|t| t == rec.rule_type.as_str());
-        // One with a rewrite acts as the rewrite.
-        let cancels = rec.kind == Kind::Badfilter && !has_dnsrewrite(&rec.value_json);
-        let exception = match rec.rule_type {
-            RuleType::Browser => match parse_browser(&rec.raw) {
-                BrowserRule::Network(n) => n.exception,
-                BrowserRule::Cosmetic(c) => c.exception,
+        let browser = rec.rule_type == RuleType::Browser;
+        let (exception, cancels) = match (browser, Flags(rec.flags).intersects(Flags::ALL_ALLOW)) {
+            // What an exported list writes is the rule's key.
+            (true, _) => match parse_browser(&rec.key) {
+                BrowserRule::Network(n) => (n.exception, n.is_badfilter()),
+                BrowserRule::Cosmetic(c) => (c.exception, false),
             },
-            _ => Flags(rec.flags).intersects(Flags::ALL_ALLOW),
+            (false, exception) => (exception, rec.kind == Kind::Badfilter),
         };
-        // In an allow bundle an exception allows like any other rule.
-        let allows = holds(&self.allows) && cancels != added;
-        // In an exclusion an exception takes names out, and its cancellation puts them back.
-        let excludes = self.excludes && rec.rule_type == RuleType::Dns && (cancels != exception) != added;
-        let excepts = holds(&self.blocks) && exception && cancels != added;
-        allows || excludes || excepts
+        let holds = |types: &[String]| types.iter().any(|t| t == rec.rule_type.as_str());
+        let lets_through = |cancels: bool| {
+            // An exception, or the cancellation of a rule that is none.
+            let opens = exception != cancels;
+            // Every rule of an allow bundle allows, and its cancellation does not. A browser list
+            // carries a cancellation as it stands, against the rules of every list.
+            let allows = holds(&self.allows)
+                && match browser && cancels {
+                    true => opens == added,
+                    false => cancels != added,
+                };
+            let excludes = self.excludes && rec.rule_type == RuleType::Dns && opens != added;
+            let blocks = holds(&self.blocks) && (exception || cancels) && opens == added;
+            allows || excludes || blocks
+        };
+        // A cancellation with a rewrite is a rewrite too.
+        lets_through(cancels) || (cancels && has_dnsrewrite(&rec.value_json) && lets_through(false))
     }
 }
 
@@ -232,7 +242,7 @@ mod tests {
         );
         assert_eq!(
             widened(&scope(false, true, false)),
-            [never, add, never, close],
+            [never, add, add, close],
             "block bundle"
         );
         assert_eq!(
@@ -244,18 +254,29 @@ mod tests {
             value_json: r#"{"dnsrewrite":{}}"#.into(),
             ..cancel.clone()
         };
-        assert!(scope(true, false, false).widened_by(&rewrite, true));
+        let allow = scope(true, false, false);
+        assert!(allow.widened_by(&rewrite, true), "it allows, as a rewrite");
+        assert!(
+            allow.widened_by(&rewrite, false),
+            "and it cancelled a rule that allows"
+        );
         let page = Rec {
             rule_type: RuleType::Browser,
             kind: Kind::Network,
-            raw: "@@||a.example/x".into(),
+            key: "@@||a.example/x".into(),
             ..block.clone()
         };
         let lists = Scope {
             blocks: vec!["browser".into()],
             ..Scope::default()
         };
-        assert!(lists.widened_by(&page, true));
+        assert!(lists.widened_by(&page, true) && !lists.widened_by(&page, false));
+        let cancel = |key: &str| Rec {
+            key: key.into(),
+            ..page.clone()
+        };
+        assert!(lists.widened_by(&cancel("||a.example/x$script,badfilter"), true));
+        assert!(lists.widened_by(&cancel("@@||a.example/x$badfilter"), false));
         assert_eq!(widened(&Scope::default()), [never; 4]);
     }
 

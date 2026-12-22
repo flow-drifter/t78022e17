@@ -1443,7 +1443,10 @@ function FeedOverviewTab({
             }
           />
         )}
-        {status?.parser && <FeedParserAction feedId={feed.id} parser={status.parser} />}
+        {/* Keyed by run, so an open confirmation never approves another one. */}
+        {status?.parser && (
+          <FeedParserAction key={`${feed.id}-${status.parser.replay?.id ?? ""}`} feedId={feed.id} parser={status.parser} />
+        )}
         <LiveStartTrial feed={feed} go={go} />
       </QuickActions>
 
