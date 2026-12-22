@@ -6,7 +6,7 @@ use std::io::{self, BufRead, Read};
 use serde::{Deserialize, Serialize};
 
 use crate::classify::{self, Item, Line};
-use crate::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, read_bounded_line, slash_comment};
+use crate::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, ReadOptions, read_bounded_line, slash_comment};
 use crate::ip::IpRange;
 use crate::name::RuleName;
 use crate::suricata::parse_original_signature;
@@ -102,9 +102,10 @@ fn is_hosts_mapping_line(line: &str) -> bool {
     RuleName::parse(second).is_ok()
 }
 
-/// One Plain value: an address, a range, or a name (maybe after `*.` or `.`).
+/// One Plain value: an address, a range, a name (maybe after `*.` or `.`), a hostname glob or a
+/// domain's regex.
 fn is_plain_token(token: &str) -> bool {
-    if IpRange::parse(token).is_some() {
+    if IpRange::parse(token).is_some() || crate::bare::rule(token, ReadOptions::default()).is_some() {
         return true;
     }
     let name = token
@@ -125,7 +126,7 @@ fn has_adblock_only_syntax(line: &str) -> bool {
         || line.contains("#@#")
         || line.contains("#?#")
         || line.contains('$')
-        || (line.contains('*') && plain_value(line).is_none())
+        || line.contains('*')
 }
 
 /// The value of a Plain line, as the Plain parser reads it: its first token, when any later token
@@ -138,15 +139,13 @@ fn plain_value(line: &str) -> Option<&str> {
 }
 
 /// [`has_adblock_only_syntax`] on a Hosts or Plain line without the inline comment its parser
-/// drops: a Hosts line ends at its first `#`, a Plain line is its [`plain_value`]. Other lines,
-/// Adblock regex rules among them, are checked whole.
+/// drops: a Hosts line ends at its first `#`, and a line with a [`plain_value`] has none, whatever
+/// its comment holds. Other lines, Adblock regex rules among them, are checked whole.
 fn has_adblock_only_syntax_outside_comments(line: &str) -> bool {
-    let body = if is_hosts_mapping_line(line) {
-        line.split('#').next().unwrap_or("")
-    } else {
-        plain_value(line).unwrap_or(line)
-    };
-    has_adblock_only_syntax(body)
+    if is_hosts_mapping_line(line) {
+        return has_adblock_only_syntax(line.split('#').next().unwrap_or(""));
+    }
+    plain_value(line).is_none() && has_adblock_only_syntax(line)
 }
 
 /// A `####` banner: only `#`s, which no list means as a rule (as a cosmetic rule its selector would
@@ -602,6 +601,28 @@ mod tests {
         assert!(n > MAX_SAMPLE_LINES);
         text.push_str(line);
         text.into_bytes()
+    }
+
+    #[test]
+    fn globs_and_domain_regexes_are_plain_lines() {
+        for line in [
+            "ad*.bigmir.net\n",
+            "ad.*.tbn.ru ! note\n",
+            "*.exaapi.com\n",
+            "(^|\\.)gvgmall\\.com$\n",
+        ] {
+            assert_eq!(detect_format(line.as_bytes()), plain_names(), "{line}");
+            assert_eq!(detect_format(&late(line)), plain_names(), "{line}");
+        }
+        for line in [
+            "*-ad.sm.cn*\n",
+            ".histats.*.js\n",
+            "/ad[0-9]+/\n",
+            "^ad\\.example\\.com$\n",
+        ] {
+            let got = detect_format(&late(line)).detected_format();
+            assert_eq!(got, Some(Format::Adblock), "{line}");
+        }
     }
 
     #[test]

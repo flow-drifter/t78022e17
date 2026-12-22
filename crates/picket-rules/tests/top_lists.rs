@@ -37,6 +37,7 @@ use common::{
     run_oracle,
 };
 use picket_rules::Kind;
+use picket_rules::classify::{Item, Line, classify_adblock_line};
 
 const LISTS: &[&str] = &[
     "adguard-dns.txt",
@@ -194,9 +195,18 @@ fn ips_for(list: &str) -> Vec<IpAddr> {
 }
 
 /// A line both sides read as an AdGuard rule. Picket reads an address by itself as that address, not
-/// as text to find (PARITY.md), so it is compared written as a rule; a bare CIDR block has none.
+/// as text to find (PARITY.md), so it is compared written as a rule; a bare CIDR block has none, and
+/// neither has a hostname with stars by itself.
 fn adguard_line(line: &str) -> Option<String> {
     let bare = line.trim();
+    if let Line::Items(items) = classify_adblock_line(bare, false)
+        && let [Item::Rule(rule)] = &items[..]
+        && matches!(rule.kind, Kind::Name | Kind::Regex)
+        && !rule.spec.extension
+        && rule.spec.pattern.as_ref().is_some_and(|p| !p.ends_with('^'))
+    {
+        return None;
+    }
     if bare.parse::<IpAddr>().is_ok() {
         return Some(format!("|{bare}^"));
     }

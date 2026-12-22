@@ -659,3 +659,40 @@ r _ad_
 r -banner.
 e x_ad_1.example.com block
 e top-banner.example.com block
+
+= a hostname with stars by itself is that hostname, each star inside its label (picket)
+r ad*.bigmir.net
+r tags.*.greylabeldelivery.com
+e ad1.bigmir.net block
+e bad1.bigmir.net none
+e www.ad1.bigmir.net none
+e ad.x.bigmir.net none
+e ad1.bigmir.net.evil.net none
+e tags.eu.greylabeldelivery.com block
+e tags.eu.x.greylabeldelivery.com none
+
+= *.name by itself is what is below that name (picket)
+r *.exaapi.com
+e a.exaapi.com block
+e b.a.exaapi.com block
+e exaapi.com none
+e a.exaapi.com.evil.net none
+
+= a regex for a domain without its slashes is that domain (picket)
+r (^|\.)gvgmall\.com$
+r (^|\.)gameforge\.com$
+e gvgmall.com block
+e www.gameforge.com block
+e notgvgmall.com none
+e gvgmall.com.evil.net none
+
+= other text with a star is found anywhere in a name
+r *norgeskosalg.
+r .histats.*.js
+r lurkmore.*
+r *-ad.sm.cn*
+e www.norgeskosalg.example.com block
+e a.histats.example.js.example.com block
+e x.lurkmore.example.com block
+e a.x-ad.sm.cn.example.com block
+e ad.sm.cn none

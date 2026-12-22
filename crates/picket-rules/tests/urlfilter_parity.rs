@@ -93,6 +93,17 @@ const EXPECTED_DEVIATIONS: &[(&str, &str, &str, u16)] = &[
     (NORMALISATION, "c120", "-access-logs-1.net.daraz.com.evil.net", 1),
     (NORMALISATION, "c120", "bad_server.example.com", 1),
     (NORMALISATION, "c120", "ad_server.example.com.evil.net", 1),
+    // A hostname with stars by itself keeps each star in its label and matches whole names.
+    (NORMALISATION, "c122", "bad1.bigmir.net", 1),
+    (NORMALISATION, "c122", "www.ad1.bigmir.net", 1),
+    (NORMALISATION, "c122", "ad.x.bigmir.net", 1),
+    (NORMALISATION, "c122", "ad1.bigmir.net.evil.net", 1),
+    (NORMALISATION, "c122", "tags.eu.x.greylabeldelivery.com", 1),
+    // `*.name` by itself ends with the name.
+    (NORMALISATION, "c123", "a.exaapi.com.evil.net", 1),
+    // A domain's regex without its slashes is that domain; urlfilter reads it as text.
+    (NORMALISATION, "c124", "gvgmall.com", 1),
+    (NORMALISATION, "c124", "www.gameforge.com", 1),
     // urlfilter's filterNegatedRules keeps a rule unless every $badfilter matching the request
     // negates it; Picket resolves each $badfilter on its own (rules.md §4).
     (MULTI_BADFILTER, "b0", "www.example.com", 1),

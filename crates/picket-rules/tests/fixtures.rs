@@ -447,8 +447,8 @@ fn formats_plain_and_misp() {
     assert_eq!(e[0].rule.flags, Flags::B_EXACT | Flags::B_SUBS);
     assert_eq!(
         e[1].rule.flags,
-        Flags::B_SUBS,
-        "an explicit *. stays subdomains-only"
+        Flags::B_EXACT | Flags::B_SUBS,
+        "*. covers its name too"
     );
     let (m, ms) = parse("misp-list.json", Format::MispWarninglist, DomainsAs::Exact);
     assert_eq!(

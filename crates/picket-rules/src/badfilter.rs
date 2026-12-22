@@ -2022,4 +2022,35 @@ mod tests {
             "a block pattern matching a name below a keyed exception"
         );
     }
+
+    #[test]
+    fn a_bare_form_is_cancelled_as_it_is_written() {
+        use crate::classify::{Item, Line, classify_adblock_line};
+        let rule = |line: &str| match classify_adblock_line(line, false) {
+            Line::Items(items) => match &items[..] {
+                [Item::Rule(r)] => r.clone(),
+                other => panic!("{line}: {other:?}"),
+            },
+            Line::Skipped => panic!("{line}"),
+        };
+        for line in ["ad*.bigmir.net", "*.exaapi.com"] {
+            let (block, cancel) = (rule(line), rule(&format!("{line}$badfilter")));
+            // The compiler meets a rule and its `$badfilter` under one key.
+            assert_eq!(
+                (&cancel.key, cancel.key_kind()),
+                (&block.key, block.kind),
+                "{line}"
+            );
+            assert!(cancels(&cancel, &block), "{line}");
+            assert!(!cancels(&cancel, &rule("||bigmir.net^")), "{line}");
+            let stored = Rule::from_stored(
+                "dns",
+                "badfilter",
+                &cancel.key,
+                cancel.flags.bits(),
+                &cancel.value_json(),
+            );
+            assert_eq!(stored, Ok(cancel));
+        }
+    }
 }
