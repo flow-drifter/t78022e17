@@ -86,17 +86,21 @@ export function useSaveEntity<K extends EntityKind>(kind: K) {
     mutationFn: ({ id, body, base, flags, check, compose }: { id?: string; body: EntityTypes[K]; base?: EntityTypes[K]; flags?: SaveFlags; check?: () => Promise<void>; compose?: () => Promise<Composed<EntityTypes[K]>> }) =>
       id
         ? serialised(entityKey(kind, id), async () => {
-            if (check) await check();
-            else if (base !== undefined && !compose) {
+            const unchanged = async () => {
+              if (check) return check();
+              if (base === undefined) return;
               const current = await getEntity(kind, id);
               if (!deepEqual(current, base)) throw new StaleEntity(current);
-            }
+            };
             // A save whose body depends on what core has now (#71: a profile's intent merged with
             // a change made elsewhere) reads it here, in the entity's turn, and checks it itself;
             // the write is conditional on that read.
-            if (compose) return composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
+            if (compose) {
+              await check?.();
+              return composedWrite(compose, (c) => updateEntity(kind, id, c.body, { ...flags, ...(c.revision ? { base_revision: c.revision } : {}) }));
+            }
             const baseRevision = kind === "bundles" && base !== undefined ? (base as { revision?: string | null }).revision : undefined;
-            return updateEntity(kind, id, body, baseRevision ? { ...flags, base_revision: baseRevision } : flags);
+            return updateEntity(kind, id, body, baseRevision ? { ...flags, base_revision: baseRevision } : flags, unchanged);
           })
         : serialised(entityKey(kind, entityId(body)), () => createEntity(kind, body)),
     // The save ends once the kind is read again (#146): a form that takes its saved values as

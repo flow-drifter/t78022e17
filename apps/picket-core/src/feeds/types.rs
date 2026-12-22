@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::model::{
-    FeedDef, FeedFormat, FormatOptions, Mode, Modes, PolicyOption, RulePolicy, UpdateGates,
+    DomainsAs, FeedDef, FeedFormat, FormatOptions, Mode, Modes, PolicyOption, RulePolicy, UpdateGates,
 };
 
 /// A count per rule type (`added_json`, `removed_json`, `total_json`).
@@ -134,6 +134,12 @@ impl IngestParams {
     /// True when the stored view can hold entries read with other format settings.
     pub(super) fn mixed_settings(&self) -> bool {
         self.mixed_hostname_policies || self.mixed_format_settings
+    }
+
+    /// True when entries that cover the subdomains of a bare name may be among those read: with
+    /// these settings, or with others before an import.
+    pub fn may_cover_subdomains(&self) -> bool {
+        self.mixed_format_settings || self.format_options.domains_as == Some(DomainsAs::Subdomains)
     }
 
     pub fn mode(&self, t: picket_rules::RuleType) -> Mode {

@@ -1180,6 +1180,28 @@ async fn a_settings_edit_that_allows_more_waits_for_approval() {
     .await;
     assert_eq!(open(&c, "allowed")["name:io.github"].flags, 1);
     assert_eq!(newest_run(&c, "allowed").await["kind"], "reingest");
+    // The provider's activity has it when it was applied, not when the file came.
+    exec(
+        &c,
+        "UPDATE feed_runs SET downloaded_at = '2020-01-01T00:00:00.000000Z' WHERE feed_id = 'allowed'",
+    )
+    .await;
+    let provider = get_json(&c, "/feeds/allowed").await["provider"].clone();
+    let now = jiff::Timestamp::now();
+    let at = |t| picket_api::time::format_secs(&t).replace(':', "%3A");
+    let (from, to) = (
+        now - jiff::SignedDuration::from_hours(1),
+        now + jiff::SignedDuration::from_secs(5),
+    );
+    let path = format!(
+        "/feed-providers/{}/activity?from={}&to={}",
+        provider.as_str().unwrap(),
+        at(from),
+        at(to)
+    );
+    let activity = get_json(&c, &path).await;
+    let applied = activity["updates"].as_array().unwrap().iter();
+    assert_eq!(applied.map(|b| b["accepted"].as_u64().unwrap()).sum::<u64>(), 1);
     assert_eq!(parser_status(&c, "allowed").await, Value::Null);
     assert_eq!(
         alert_state(&c, "feed_parser_replay:allowed").await.as_deref(),
@@ -1279,14 +1301,60 @@ async fn a_feed_is_asked_about_as_its_entries_were_read() {
     update_feed(&c, "seeded", def("exact")).await;
     assert_eq!(open(&c, "seeded")["name:com.example.one"].flags, 3);
     let body = json!({"id": "passes", "name": "passes", "purpose": "allow", "feeds": [{"feed": "seeded"}]});
-    let r = ui(&c, Method::POST, "/bundles").json(&body).send().await.unwrap();
-    assert_eq!(r.status(), StatusCode::CONFLICT);
-    let v: Value = r.json().await.unwrap();
-    assert_eq!(v["error"]["code"], "subdomains_review", "{v}");
-    assert_eq!(
-        v["error"]["details"]["feeds"][0]["names"]["samples"],
-        json!(["one.example.com"])
+    // The second import is read exactly; the first one's entry stays as it was.
+    for sample in ["one.example.com", "two.example.com"] {
+        let r = ui(&c, Method::POST, "/bundles").json(&body).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], "subdomains_review", "{v}");
+        assert_eq!(
+            v["error"]["details"]["feeds"][0]["names"]["samples"],
+            json!([sample])
+        );
+        merge(&c, "seeded", "two.example.com\n").await;
+    }
+    assert_eq!(open(&c, "seeded")["name:com.example.one"].flags, 3);
+    assert_eq!(open(&c, "seeded")["name:com.example.two"].flags, 1);
+}
+
+/// A feed added again with a deleted feed's id is judged by itself, not by that feed's entries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_added_again_is_not_asked_about_for_the_deleted_one() {
+    let (srv, _body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    create_feed(&c, feed_def("again", "subdomains")).await;
+    first_run(&c, "again").await;
+    put_bundle(&c, "passes", "allow", &[]).await;
+    let feed = get_json(&c, "/feeds/again").await;
+    let swap = json!({"remove": ["again"], "add": [{"file": feed["file"], "format": "plain", "bundles": ["passes"],
+                      "feed": {"format_options": {"domains_as": "exact"}}}]});
+    let path = format!(
+        "/feed-providers/{}/files/apply",
+        feed["provider"].as_str().unwrap()
     );
+    let r = ui(&c, Method::POST, &path).json(&swap).send().await.unwrap();
+    let (st, v) = (r.status(), r.json::<Value>().await.unwrap());
+    assert_eq!((st, &v["added"]), (StatusCode::OK, &json!(["again"])), "{v}");
+}
+
+/// A held download says it waits for an admin only while the edit that held it still stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_download_is_judged_again_once_the_edit_is_taken_back() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "one.example.com\n".into();
+    create_feed(&c, feed_def("allowed", "exact")).await;
+    first_run(&c, "allowed").await;
+    put_bundle(&c, "passes", "allow", &["allowed"]).await;
+    common::settled(&c).await;
+    update_feed(&c, "allowed", feed_def("allowed", "subdomains")).await;
+    assert_eq!(replayed(&c, "allowed").await["status"], "held");
+    *body.lock().unwrap() = "one.example.com\ntwo.example.com\n".into();
+    check_now(&c, "allowed").await;
+    let next = async || get_json(&c, "/feeds/allowed/status").await["pending_update"]["next"]["kind"].clone();
+    assert_eq!(next().await, "none");
+    update_feed(&c, "allowed", feed_def("allowed", "exact")).await;
+    assert_eq!(next().await, "judged_again");
 }
 
 /// What an edit waits for ends with the bundle that needed it, and with the edit taken back.

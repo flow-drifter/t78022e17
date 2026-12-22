@@ -165,7 +165,8 @@ fn is_hash_heading(line: &str) -> bool {
     let Some(text) = words.strip_prefix(char::is_whitespace).map(str::trim_start) else {
         return false;
     };
-    text.starts_with(char::is_alphanumeric)
+    text.trim_start_matches(['"', '\''])
+        .starts_with(char::is_alphanumeric)
         && (deep || !text.contains(['.', '#', '[', '>', '~', '+', '*', '=']))
 }
 
@@ -879,10 +880,11 @@ mod tests {
             assert_eq!(discovered, detected(Format::Hosts), "{text}");
         }
 
-        let plain: [&[u8]; 4] = [
+        let plain: [&[u8]; 5] = [
             b"192.0.2.0/24 ; $tag\n198.51.100.0/24\n",
             b"192.0.2.0/24 # $actor\n",
             b"####################\n## Bad networks\n192.0.2.0/24\n198.51.100.7\n",
+            b"### \"A quote,    ###\n### in two lines\" - someone ###\n192.0.2.0/24\n",
             b"! format: plain\n## Bad hosts\nbad.example ; $tag\n192.0.2.0/24 # $actor\n",
         ];
         for sample in plain {

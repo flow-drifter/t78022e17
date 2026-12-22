@@ -140,13 +140,16 @@ export async function updateEntity<K extends EntityKind>(
   id: string,
   body: EntityTypes[K],
   flags: SaveFlags = {},
+  /** Throws when the entity is no longer what the body was edited from. Asked before every send: an operator can take long over a review. */
+  check?: () => Promise<void>,
 ): Promise<Outcome> {
-  return withSubdomainsReview((accepted) =>
-    request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
+  return withSubdomainsReview(async (accepted) => {
+    await check?.();
+    return request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
       body,
       query: { ...flags, ...(accepted ? { accept_subdomains: true } : {}) },
-    }),
-  );
+    });
+  });
 }
 
 export async function deleteEntity(kind: EntityKind, id: string): Promise<Outcome> {

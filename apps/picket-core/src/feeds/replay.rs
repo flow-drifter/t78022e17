@@ -32,7 +32,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::ingest::{MAX_RAW, ParseFailed, STEP_BYTES};
+use super::ingest::{MAX_RAW, PARSER_SCOPE, ParseFailed, STEP_BYTES};
 use super::store::{self, RunRow};
 use super::types::{IngestParams, ReplayScope as Scope, RunKind, RunStatus, TypeCounts};
 use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
@@ -197,6 +197,26 @@ pub(super) fn settings_differ(c: &Connection, feed: &str, want: &IngestParams) -
     let head = store::latest_applied(c, feed)?.and_then(|r| r.params);
     let edited = head.is_some_and(|p| p.reads_differently(want));
     Ok(edited || store::blob_to_reingest(c, feed, want)?.is_some())
+}
+
+/// True when only an admin can let held download `run` through: it waits for the review of what a
+/// new parser or new settings let through, they still aren't the ones the feed's entries were read
+/// with, and the bundles that need the review are the ones it was judged by.
+pub(super) fn waits_for_admin(
+    c: &Connection,
+    modules: &Catalogues,
+    feed: &str,
+    run: &RunRow,
+) -> Result<bool> {
+    if run.status != Some(RunStatus::Held) || run.gate.as_deref() != Some(PARSER_SCOPE) {
+        return Ok(false);
+    }
+    let Some(def) = crate::config::store::load_feed(c, feed)? else {
+        return Ok(false);
+    };
+    let parser = store::latest_applied(c, feed)?.is_some_and(|head| outdated(&head));
+    Ok((parser || settings_differ(c, feed, &IngestParams::of(&def))?)
+        && run.judged_scope() == Some(&Scope::read(c, modules, feed, parser)?))
 }
 
 /// True when another parser version read the entries accepted run `head` left.

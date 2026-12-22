@@ -42,6 +42,7 @@ use tracing::Instrument;
 use super::store::{self, Resolution, RunRow};
 use super::types::{RunKind, RunStatus, TypeCounts};
 use crate::config::model::UpdateGates;
+use crate::modules::Catalogues;
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiResult};
 
@@ -221,6 +222,7 @@ fn in_use(c: &Connection, feed: &str) -> rusqlite::Result<Option<InUse>> {
 /// it). `provider_feed`: whether a check can be asked for.
 pub fn read(
     c: &Connection,
+    modules: &Catalogues,
     feed: &str,
     update_gates: &UpdateGates,
     provider_feed: bool,
@@ -258,14 +260,10 @@ pub fn read(
             jiff::SignedDuration::from_secs(crate::util::sat_i64(update_gates.confirm_after.as_secs())),
         )
     });
-    let parser_held = held && run.gate.as_deref() == Some(super::ingest::PARSER_SCOPE) && {
-        let settings = store::run_by_id(c, run.id)?.and_then(|r| r.params);
-        let edited = settings
-            .map(|p| super::replay::settings_differ(c, feed, &p))
-            .transpose()?;
-        edited == Some(true)
-            || store::latest_applied(c, feed)?.is_some_and(|head| super::replay::outdated(&head))
-    };
+    let parser_held = store::run_by_id(c, run.id)?
+        .map(|r| super::replay::waits_for_admin(c, modules, feed, &r))
+        .transpose()?
+        .unwrap_or(false);
     let next = if parser_held {
         Next {
             kind: "none".into(),
@@ -330,8 +328,10 @@ pub async fn current(s: &SharedState, feed: &str) -> ApiResult<Option<PendingUpd
     };
     let f = feed.to_string();
     let provider = def.provider.is_some();
-    let update_gates = def.update_gates.clone();
-    let p = s.db.read(move |c| read(c, &f, &update_gates, provider)).await?;
+    let (update_gates, modules) = (def.update_gates.clone(), s.config.modules.clone());
+    let p =
+        s.db.read(move |c| read(c, &modules, &f, &update_gates, provider))
+            .await?;
     Ok(p.map(|mut p| {
         p.accept = s
             .feeds

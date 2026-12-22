@@ -3409,8 +3409,9 @@ fn attach_apply_bundles_tx(
         }
     }
 
+    // The whole request is reviewed at its end.
     let opts = crate::config::store::SaveOpts {
-        accept_subdomains: ctx.accept_subdomains,
+        accept_subdomains: true,
         ..Default::default()
     };
     let mut bundles_updated = Vec::new();
@@ -3583,6 +3584,12 @@ fn apply_provider_files_tx(
     let bundles_updated = attach_apply_bundles_tx(tx, ctx, &resolved_adds, &mut outcome)?;
     let mut after =
         crate::config::store::load_selected(tx, None, ctx.modules).map_err(crate::error::CoreError::Other)?;
+    if !ctx.accept_subdomains
+        && let Some(found) =
+            super::attach::review(tx, &before, &after).map_err(crate::error::CoreError::Other)?
+    {
+        return Err(crate::error::CoreError::SubdomainsReview(Box::new(found)));
+    }
     if after.count(EntityKind::Feed) < before.count(EntityKind::Feed) {
         let retried =
             super::select::retry_capacity_in(tx, ctx.now, &mut after, before.count(EntityKind::Feed))

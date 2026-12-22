@@ -19,7 +19,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::store;
-use super::types::BareNames;
+use super::types::{BareNames, IngestParams};
 use crate::config::model::{BundleDef, BundlePurpose, DomainsAs, FeedDef, Model, RuleType};
 
 /// Feeds a review names; its total counts them all.
@@ -131,9 +131,13 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
         if now.is_subset(old) && (!is_wide || before.feeds.get(id).is_some_and(wide)) {
             continue;
         }
-        let run = store::latest_applied(c, id)?;
+        // While a deleted feed with this id is purged, the runs are that feed's.
+        let run = match store::purge_pending(c, id)? {
+            true => None,
+            false => store::latest_applied(c, id)?,
+        };
         let read = run.as_ref().and_then(|r| r.params.as_ref());
-        if !is_wide && read.is_none_or(|p| p.format_options.domains_as != Some(DomainsAs::Subdomains)) {
+        if !is_wide && !read.is_some_and(IngestParams::may_cover_subdomains) {
             continue;
         }
         let edited = is_wide && run.is_none() && !before.feeds.get(id).is_some_and(wide);
