@@ -140,9 +140,9 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
             continue;
         }
         // While a deleted feed with this id is purged, the runs are that feed's.
-        let run = match store::purge_pending(c, id)? {
-            true => None,
-            false => store::latest_applied(c, id)?,
+        let (run, has_file) = match store::purge_pending(c, id)? {
+            true => (None, false),
+            false => (store::latest_applied(c, id)?, store::has_applied(c, id)?),
         };
         let mut options = set;
         if let Some(read) = run.as_ref().and_then(|r| r.params.as_ref()) {
@@ -151,7 +151,8 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
         if options.is_empty() {
             continue;
         }
-        let edited = more && run.is_none();
+        // Without a file there is nothing to read again and show, only what comes next.
+        let edited = more && !has_file;
         let new: Vec<Place> = now.into_iter().filter(|p| edited || !old.contains(p)).collect();
         if new.is_empty() {
             continue;

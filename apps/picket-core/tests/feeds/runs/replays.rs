@@ -1315,6 +1315,29 @@ async fn a_feed_is_asked_about_as_its_entries_were_read() {
     }
     assert_eq!(open(&c, "seeded")["name:com.example.one"].flags, 3);
     assert_eq!(open(&c, "seeded")["name:com.example.two"].flags, 1);
+
+    // It has no file that an edit could read again and show, so the edit itself is asked about.
+    let own = |domains_as: &str| {
+        let mut f = aggregate("own");
+        f["format_options"] = json!({"domains_as": domains_as, "bare_ips": "keep"});
+        f
+    };
+    create_feed(&c, own("exact")).await;
+    merge(&c, "own", "one.example.com\n").await;
+    put_bundle(&c, "passes", "allow", &["own"]).await;
+    let mut edit = get_json(&c, "/feeds/own").await;
+    edit["format_options"]["domains_as"] = json!("subdomains");
+    let r = ui(&c, Method::PUT, "/feeds/own")
+        .json(&edit)
+        .send()
+        .await
+        .unwrap();
+    let (st, v) = (r.status(), r.json::<Value>().await.unwrap());
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("subdomains_review")),
+        "{v}"
+    );
 }
 
 /// Every option that lets a list's lines match more waits for approval where that lets more
