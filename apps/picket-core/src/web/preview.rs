@@ -563,7 +563,7 @@ pub async fn preview(
             .proposed_change
             .clone()
             .ok_or_else(|| ApiError::bad_request("proposed_change is required for proposed policy"))?;
-        Some(s.config.preview(change.proposed()?).await?)
+        Some(s.config.preview(change.proposed()?, Default::default()).await?)
     } else {
         None
     };

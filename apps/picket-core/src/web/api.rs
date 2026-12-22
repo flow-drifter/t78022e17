@@ -488,7 +488,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
                 let opts = q.opts()?;
                 if q.review_broad
                     && let Some(found) =
-                        crate::compiler::broad::review_bundle(&s, &id, body.clone()).await?
+                        crate::compiler::broad::review_bundle(&s, &id, body.clone(), opts).await?
                 {
                     return Err(ApiError::broad_blocks(&found));
                 }

@@ -1062,11 +1062,13 @@ impl BuildJob {
         let db = self.cx.db.clone();
         let ctx = self.ctx()?;
         let mut keys: Vec<String> = Vec::new();
-        // `$badfilter` rules that left: what they cancelled may be in force again.
+        let mut hits: Vec<super::guard::Hit> = Vec::new();
+        // `$badfilter` rules of the last build that left: what they cancelled may be in force
+        // again.
         let mut lifted: Vec<picket_rules::Rule> = Vec::new();
         ctx.stats.entries_read += entries.len() as u64;
         for e in &entries {
-            let (rule_type, kind, key, flags, value_json, added) = match e {
+            let (rule_type, kind, key, flags, value_json, added, built) = match e {
                 Entry::Changed(c) => (
                     RuleType::parse(&c.rule_type),
                     c.kind.as_str(),
@@ -1074,6 +1076,7 @@ impl BuildJob {
                     c.flags,
                     c.value_json.as_str(),
                     c.added,
+                    c.built,
                 ),
                 Entry::Current {
                     rule_type,
@@ -1088,6 +1091,7 @@ impl BuildJob {
                     *flags,
                     value_json.as_str(),
                     true,
+                    false,
                 ),
             };
             let Some(rt) = rule_type else { continue };
@@ -1119,28 +1123,25 @@ impl BuildJob {
                 ctx.touched.pattern_exception = true;
             }
             if added {
-                super::guard::check_entry(ctx, m, rt, kind, key, flags, value_json);
-            } else if kind == picket_rules::Kind::Badfilter.as_str()
+                hits.extend(super::guard::check_entry(
+                    &ctx.spec, m, rt, kind, key, flags, value_json,
+                ));
+            } else if built
+                && kind == picket_rules::Kind::Badfilter.as_str()
                 && let Ok(b) = picket_rules::Rule::from_stored(rt.as_str(), kind, key, flags, value_json)
             {
                 lifted.push(b);
             }
         }
-        if !lifted.is_empty() {
+        if !(hits.is_empty() && lifted.is_empty()) {
             let (spec, runs, feed) = (ctx.spec.clone(), ctx.runs.clone(), m.feed.clone());
-            let restored = db
+            let hits = db
                 .read(move |c| {
                     let view = View::new(&entries_store, &spec, &runs);
-                    super::guard::restored(c, &view, &feed, &lifted)
+                    super::guard::in_force(c, &view, &feed, &lifted, hits)
                 })
                 .await?;
-            for r in restored {
-                if let Some(m) = ctx.spec.member(&r.feed).cloned() {
-                    let o = &r.order;
-                    let rt = r.rule.rule_type;
-                    super::guard::check_entry(ctx, &m, rt, o.kind, &o.key, o.flags, &o.value_json);
-                }
-            }
+            ctx.findings.take(hits);
         }
         keys.sort();
         keys.dedup();

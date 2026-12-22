@@ -15,8 +15,8 @@
 //!   release's, or a re-evaluation) is reclassified in place at the next commit: one alert, its
 //!   count and history kept, the change noted in its history.
 //! - **Cancelled rules** raise none of the above: a rule a `$badfilter` removes for every query
-//!   isn't in force ([`cancelled`]). Its alert resolves when the `$badfilter` enters, and is
-//!   raised, reopened if need be, when the last one leaves ([`restored`]). [`super::broad`] shows
+//!   isn't in force ([`in_force`]). Its alert resolves when the `$badfilter` enters, and is
+//!   raised, reopened if need be, when the last one leaves. [`super::broad`] shows
 //!   an operator the same rules before an edit makes them effective.
 //! - **`bundle_guardrail`** for public suffixes (#49): one per (bundle, feed) whose rules block a
 //!   public suffix below the top level (private-section wildcards excluded), keyed
@@ -52,7 +52,7 @@
 //! cheap filters first so a 10M-entry feed costs little: a key is a public-suffix candidate only
 //! when its name is listed in the PSL (or under one of its wildcards).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
@@ -71,7 +71,7 @@ use super::BuildCx;
 use super::build::Ctx;
 use super::keyset::BuildKeys;
 use super::source::{KeyCursor, OrderKey, Row, View, badfilter_effects};
-use super::spec::{Member, Runs, isolates_feeds};
+use super::spec::{Member, Runs, Spec, isolates_feeds};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::BundlePurpose;
 use crate::entries::seg::OrderedEntries;
@@ -244,6 +244,16 @@ impl Findings {
         }
     }
 
+    /// Adds what a build found in force.
+    pub fn take(&mut self, hits: Vec<Hit>) {
+        for h in hits {
+            if let Some(f) = h.broad {
+                self.push(f);
+            }
+            self.psl.extend(h.psl);
+        }
+    }
+
     /// Sets an aggregate condition for `bundle`: raised when `spec` is `Some`, resolved when not.
     pub fn condition(&mut self, key: String, spec: Option<RaiseSpec>) {
         self.conditions.insert(key, spec);
@@ -326,94 +336,143 @@ pub(super) fn breadth(rule: &Rule) -> Option<Breadth> {
     })
 }
 
-/// The rules in force again because the `$badfilter` rules `lifted` left `feed`: those that may be
-/// broad, of the feeds the cancellations reached. A `$badfilter` with conditions kept no rule out
-/// of force. Another one may still cancel a rule, which the commit checks.
-pub(super) fn restored(
+/// The rules `$badfilter` removes for every query, so that the bundle doesn't apply them, resolved
+/// once per key as they are asked for.
+struct Cancelled<'v, 'a> {
+    view: &'v View<'a>,
+    /// By stored key and, where feeds are isolated, feed.
+    removed: HashMap<(String, Option<String>), HashSet<Identity>>,
+}
+
+impl<'v, 'a> Cancelled<'v, 'a> {
+    fn new(view: &'v View<'a>) -> Self {
+        Cancelled {
+            view,
+            removed: HashMap::new(),
+        }
+    }
+
+    fn has(&mut self, c: &rusqlite::Connection, ident: &Identity) -> Result<bool> {
+        let isolated = self.view.spec.isolates_feeds();
+        let at = (ident.key.clone(), isolated.then(|| ident.feed.clone()));
+        if let Some(removed) = self.removed.get(&at) {
+            return Ok(removed.contains(ident));
+        }
+        let mut bad = 0u64;
+        let rows = self.view.stored_at(c, &at.0, at.1.as_deref(), &mut bad)?;
+        let effects = badfilter_effects(isolated, &rows);
+        let removed: HashSet<Identity> = rows
+            .iter()
+            .zip(effects)
+            .filter(|(_, e)| matches!(e, BadfilterEffect::Removed { .. }))
+            .map(|(r, _)| Identity::from_row(r))
+            .collect();
+        let has = removed.contains(ident);
+        self.removed.insert(at, removed);
+        Ok(has)
+    }
+}
+
+/// The hits among `hits` that are in force, and those of the rules in force again because the
+/// `$badfilter` rules `lifted` left `feed`, of the feeds the cancellations reached. A `$badfilter`
+/// with conditions kept no rule out of force.
+pub(super) fn in_force(
     c: &rusqlite::Connection,
     view: &View<'_>,
     feed: &str,
     lifted: &[Rule],
-) -> Result<Vec<Row>> {
-    let mut bad = 0u64;
-    let only = view.spec.isolates_feeds().then_some(feed);
-    let mut out = Vec::new();
+    mut hits: Vec<Hit>,
+) -> Result<Vec<Hit>> {
+    let mut by_key: BTreeMap<&str, Vec<&Rule>> = BTreeMap::new();
     for b in lifted {
         if Suppressor::of(b).is_unconditional()
             && may_be_broad(b.key_kind(), &b.key, b.flags, !b.is_exception())
         {
-            out.extend(
-                view.stored_at(c, &b.key, only, &mut bad)?
-                    .into_iter()
-                    .filter(|r| cancels(b, &r.rule)),
-            );
+            by_key.entry(&b.key).or_default().push(b);
+        }
+    }
+    let mut bad = 0u64;
+    let only = view.spec.isolates_feeds().then_some(feed);
+    for (key, lifted) in by_key {
+        for r in view.stored_at(c, key, only, &mut bad)? {
+            if let Some(m) = view.spec.member(&r.feed)
+                && lifted.iter().any(|b| cancels(b, &r.rule))
+            {
+                let o = &r.order;
+                let rt = r.rule.rule_type;
+                hits.extend(check_entry(
+                    view.spec,
+                    m,
+                    rt,
+                    o.kind,
+                    &o.key,
+                    o.flags,
+                    &o.value_json,
+                ));
+            }
+        }
+    }
+    let mut cancelled = Cancelled::new(view);
+    let mut out = Vec::with_capacity(hits.len());
+    for h in hits {
+        if !cancelled.has(c, &h.identity)? {
+            out.push(h);
         }
     }
     Ok(out)
 }
 
-/// True when a `$badfilter` removes the rule for every query, so the bundle doesn't apply it.
-fn cancelled(c: &rusqlite::Connection, view: &View<'_>, ident: &Identity) -> Result<bool> {
-    let mut bad = 0u64;
-    let isolated = view.spec.isolates_feeds();
-    let rows = view.stored_at(c, &ident.key, isolated.then_some(&ident.feed), &mut bad)?;
-    let effects = badfilter_effects(isolated, &rows);
-    Ok(rows
-        .iter()
-        .zip(effects)
-        .any(|(r, e)| matches!(e, BadfilterEffect::Removed { .. }) && Identity::from_row(r) == *ident))
+/// A broad rule or a blocked public suffix [`check_entry`] found.
+pub struct Hit {
+    identity: Identity,
+    broad: Option<Finding>,
+    psl: Option<PslHit>,
 }
 
-/// Checks one entry a build reads as added, or in force again ([`restored`]).
+/// Checks one entry a build reads as added, or in force again ([`in_force`]).
 pub fn check_entry(
-    ctx: &mut Ctx,
+    spec: &Spec,
     m: &Member,
     rt: RuleType,
     kind: &str,
     key: &str,
     flags: u16,
     value_json: &str,
-) {
+) -> Option<Hit> {
     let f = Flags(flags);
-    let Some(broad) = broad_kind(ctx.spec.purpose, m, f) else {
-        return;
-    };
+    let broad = broad_kind(spec.purpose, m, f)?;
     let is_allow = broad == "broad_allow";
     // Cheap filters before building the rule.
     if !Kind::parse(kind).is_some_and(|k| may_be_broad(k, key, f, !is_allow)) {
-        return;
+        return None;
     }
-    let Ok(rule) = Rule::from_stored(rt.as_str(), kind, key, flags, value_json) else {
-        return;
-    };
-    let ident = Identity::of(&m.feed, rt.as_str(), kind, key, flags, value_json);
-    let bundle = ctx.spec.id.clone();
-    if is_broad(&rule) {
+    let rule = Rule::from_stored(rt.as_str(), kind, key, flags, value_json).ok()?;
+    let identity = Identity::of(&m.feed, rt.as_str(), kind, key, flags, value_json);
+    let broad = is_broad(&rule).then(|| {
         let (kind, severity) = if is_allow {
             ("broad_allow", Severity::Critical)
         } else {
             ("broad_block", broad_block_severity(&rule, m.downloaded))
         };
-        let (title, detail) = broad_text(kind, severity, &bundle, &m.feed);
-        ctx.findings.push(Finding {
+        let (title, detail) = broad_text(kind, severity, &spec.id, &m.feed);
+        Finding {
             kind,
             severity,
-            dedupe_key: format!("{kind}:{bundle}:{}", ident.short()),
+            dedupe_key: format!("{kind}:{}:{}", spec.id, identity.short()),
             title,
-            identity: ident.clone(),
+            identity: identity.clone(),
             detail,
-        });
-    }
-    if !is_allow
-        && let Some(icann) = blocked_suffix(&rule)
-        && let Some(name) = rule.name()
-    {
-        ctx.findings.psl.push(PslHit {
+        }
+    });
+    let psl = (!is_allow)
+        .then(|| blocked_suffix(&rule).zip(rule.name()))
+        .flatten()
+        .map(|(icann, name)| PslHit {
             suffix: name.as_str().to_string(),
             icann,
-            identity: ident,
+            identity: identity.clone(),
         });
-    }
+    (broad.is_some() || psl.is_some()).then_some(Hit { identity, broad, psl })
 }
 
 /// The broad finding a rule with `flags` from member `m` raises, when it is broad, in a bundle
@@ -1560,10 +1619,8 @@ pub fn apply(
 ) -> Result<()> {
     let src = view.entries().open(tx);
     let (purpose, members, runs) = (view.spec.purpose, &view.spec.members, view.runs);
+    let mut cancelled = Cancelled::new(view);
     for f in &findings.items {
-        if cancelled(tx, view, &f.identity)? {
-            continue;
-        }
         if let Some(open) = open_severity(tx, &f.dedupe_key)? {
             // Already open: no new occurrence; only a broad block's severity the policy now puts
             // elsewhere changes, in place (its finding's detail carries the scope wording).
@@ -1615,7 +1672,16 @@ pub fn apply(
             }
         }
     }
-    apply_public_suffix(tx, view, &src, alerts, bundle, psl_members, &findings.psl, ch)?;
+    apply_public_suffix(
+        tx,
+        &mut cancelled,
+        &src,
+        alerts,
+        bundle,
+        psl_members,
+        &findings.psl,
+        ch,
+    )?;
     apply_cancellations(tx, &src, alerts, bundle, purpose, compiled, runs, findings, ch)?;
     // Per-rule alerts whose rule left the bundle or is cancelled in it, or that the bundle as
     // defined now doesn't raise for it (its rule type no longer taken from the feed, or a purpose
@@ -1654,7 +1720,7 @@ pub fn apply(
             alerts.resolve_in(tx, &key, Some(&json!({"no_longer_raised": true})), ch)?;
             continue;
         }
-        if cancelled(tx, view, &ident)? {
+        if cancelled.has(tx, &ident)? {
             alerts.resolve_in(tx, &key, Some(&json!({"cancelled": true})), ch)?;
             continue;
         }
@@ -1722,11 +1788,11 @@ fn open_or_by_hand_with_prefix(
 /// warning is brought in line with its current set ([`psl_summarise_section`]).
 #[expect(
     clippy::too_many_arguments,
-    reason = "one commit's transaction, view, entry store, bundle and hits"
+    reason = "one commit's transaction, cancellations, entry store, bundle and hits"
 )]
 fn apply_public_suffix(
     tx: &rusqlite::Transaction<'_>,
-    view: &View<'_>,
+    cancelled: &mut Cancelled<'_, '_>,
     src: &impl EntrySource,
     alerts: &crate::alerts::Alerts,
     bundle: &str,
@@ -1772,8 +1838,8 @@ fn apply_public_suffix(
                 members
                     .iter()
                     .any(|(f, types)| *f == feed && types.contains(&i.rule_type))
-                    && entry_present(src, view.runs, &i)?
-                    && !cancelled(tx, view, &i)?
+                    && entry_present(src, cancelled.view.runs, &i)?
+                    && !cancelled.has(tx, &i)?
             }
             Err(_) => false,
         };

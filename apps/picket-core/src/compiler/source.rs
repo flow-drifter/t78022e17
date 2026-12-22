@@ -829,6 +829,8 @@ pub struct Changed {
     pub value_json: String,
     /// Open at the snapshot (added in the range), else closed in it (removed).
     pub added: bool,
+    /// Open at the range's start: what the last build read.
+    pub built: bool,
 }
 
 /// A page of changed entries and the cursor after it.
@@ -852,6 +854,7 @@ pub fn changed_page(
         .into_iter()
         .map(|e| Changed {
             added: e.live_at(to),
+            built: e.live_at(from),
             entry_id: e.id,
             feed: e.feed,
             rule_type: e.rule_type.as_str().to_string(),

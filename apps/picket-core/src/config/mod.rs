@@ -559,7 +559,7 @@ impl ConfigStore {
 
     /// Runs a proposed change in a transaction that is rolled back, for a query preview: the
     /// model after it, or the refusal a write would get. Nothing is changed or published.
-    pub async fn preview(&self, proposed: Proposed) -> CoreResult<Model> {
+    pub async fn preview(&self, proposed: Proposed, opts: store::SaveOpts) -> CoreResult<Model> {
         let modules = self.modules.clone();
         let clock = self.clock.clone();
         self.db
@@ -568,7 +568,6 @@ impl ConfigStore {
                 let (now, actor) = (clock.now(), Actor::ui(None));
                 match proposed {
                     Proposed::Entity(kind, op) => {
-                        let opts = store::SaveOpts::default();
                         store::apply_selected(&tx, now, kind, op, &actor, opts, &modules)?;
                     }
                     Proposed::Settings(patch) => {

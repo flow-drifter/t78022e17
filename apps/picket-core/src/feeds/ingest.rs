@@ -791,6 +791,15 @@ fn replaces(prev: Option<&store::AppliedListing>, params: &IngestParams, misp_ty
     format_changed || type_changed || prev.retains_other_parse_settings(params)
 }
 
+/// [`replaces`] for a line-format file of `feed` saved now.
+pub(crate) fn replaces_all(
+    c: &rusqlite::Connection,
+    feed: &str,
+    params: &IngestParams,
+) -> rusqlite::Result<bool> {
+    Ok(replaces(store::applied_listing(c, feed)?.as_ref(), params, None))
+}
+
 /// What an applied run publishes, ready for its final transaction.
 struct Publish {
     /// The delta's row, the file in the feed's directory, and the file opened: none of them

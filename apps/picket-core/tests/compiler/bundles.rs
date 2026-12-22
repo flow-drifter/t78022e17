@@ -1439,7 +1439,13 @@ async fn a_cancelled_rule_is_broad_only_while_in_force() {
     let com = open_alerts(&c, "broad_block", "cr1").await;
     let com = com.iter().find(|a| a.details["rule"] == "||com^").unwrap();
     resolve_by_hand(&c, &com.dedupe_key).await;
-    save(&c, "ca", &format!("{blocks}||*^$badfilter\n")).await;
+    let unconditional = format!("{blocks}||*^$badfilter\n");
+    save(&c, "ca", &unconditional).await;
+    build(&c, "cr1").await.unwrap();
+    assert_eq!(broad().await, ["||net^"]);
+    // So it does when a cancellation came and went between two builds.
+    save(&c, "ca", &cancelled).await;
+    save(&c, "ca", &unconditional).await;
     build(&c, "cr1").await.unwrap();
     assert_eq!(broad().await, ["||net^"]);
     // They return: neither blocks any more.
@@ -1453,6 +1459,30 @@ async fn a_cancelled_rule_is_broad_only_while_in_force() {
     build(&c, "cr1").await.unwrap();
     assert_eq!(broad().await, ["||*^", "||com^", "||net^"]);
     assert!(is_open(&alert_of(&c, &psl_key("cr1", "ca")).await));
+}
+
+/// Cancelled broad rules don't use up the findings a build keeps: one in force after more of them
+/// than that still raises its alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_rules_leave_room_for_the_findings_in_force() {
+    let c = core().await;
+    manual_feed(&c, "cf", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "cf1",
+        json!({"id": "cf1", "name": "cf1", "feeds": [{"feed": "cf"}]}),
+    )
+    .await;
+    let mut rules: String = (0..=picket_core::compiler::guard::MAX_FINDINGS)
+        .map(|i| format!("||a{i:05}^\n||a{i:05}^$badfilter\n"))
+        .collect();
+    rules.push_str("||zip^\n");
+    save(&c, "cf", &rules).await;
+    build(&c, "cf1").await.unwrap();
+    let open = open_alerts(&c, "broad_block", "cf1").await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].details["rule"], "||zip^");
 }
 
 /// A save sent with `review_broad` is refused with the broad blocks it would make effective and
@@ -1541,6 +1571,11 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
     let (st, v) = send("/bundles/rv1?review_broad=true", dns_ip(json!(["dns", "ip"]))).await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(rules(&v), want[..5]);
+    // A draft of an older revision is refused as its save is, not sent for review.
+    let stale = format!("/bundles/rv1?review_broad=true&base_revision={}", "0".repeat(32));
+    let (st, v) = send(&stale, all.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "intent_changed", "{v}");
     let (st, v) = send("/bundles/rv1", all.clone()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let (st, v) = send("/bundles/rv1?review_broad=true", all).await;
@@ -1552,9 +1587,18 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
         .unwrap()
         .to_string();
     let path = format!("/feeds/ra/file?base_version={version}");
-    let (st, v) = send(&format!("{path}&review_broad=true"), json!(restored)).await;
-    assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert_eq!(rules(&v), [row("ra", "||com^", 2, "broad")]);
+    // A repeated rule is one rule, at its first line.
+    let repeated = format!("{restored}{}||net^\n", "||com^\n".repeat(60));
+    for (text, more) in [
+        (restored.to_string(), None),
+        (repeated, Some(row("ra", "||net^", 63, "broad"))),
+    ] {
+        let (st, v) = send(&format!("{path}&review_broad=true"), json!(text)).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{v}");
+        let mut want = vec![row("ra", "||com^", 2, "broad")];
+        want.extend(more);
+        assert_eq!(rules(&v), want);
+    }
     assert_eq!(get(&c, "/feeds/ra/file").await.1["version"], version.as_str());
     let other = format!("{cancelled}||more.example^\n");
     let (st, v) = send(&format!("{path}&review_broad=true"), json!(other)).await;
