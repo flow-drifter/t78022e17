@@ -262,36 +262,10 @@ fn loaded_filter_bytes(runs: &[TempKv]) -> u64 {
         .sum()
 }
 
-/// Ensures loading `need` filter bytes for `runs[target_idx]` stays within `budget`, evicting
-/// other runs' resident Bloom filters when needed. Returns `false` if a single run's filter
-/// exceeds `budget` (caller should fall back to `KvFile::get_after_filter`).
-fn ensure_filter_budget(runs: &[TempKv], target_idx: usize, need: u64, budget: u64) -> bool {
-    if need > budget {
-        return false;
-    }
-    let mut loaded = loaded_filter_bytes(runs);
-    if loaded.saturating_add(need) <= budget {
-        return true;
-    }
-    for (idx, run) in runs.iter().enumerate() {
-        if idx == target_idx {
-            continue;
-        }
-        if let Some(f) = run.file.as_ref()
-            && f.has_filter_loaded()
-        {
-            let bytes = f.filter_ram_bytes();
-            f.clear_filter();
-            loaded = loaded.saturating_sub(bytes);
-            if loaded.saturating_add(need) <= budget {
-                break;
-            }
-        }
-    }
-    loaded.saturating_add(need) <= budget
-}
-
-/// Point-probes spilled runs with O(1) key-range pruning and bounded resident Bloom filter RAM.
+/// Point-probes spilled runs with O(1) key-range pruning and at most `filter_budget` bytes of
+/// resident Bloom filters. A run whose filter doesn't fit beside those already loaded is looked up
+/// without it, through its few cached blocks. No filter is evicted for another: runs with
+/// overlapping ranges would then reload their filters on almost every key (#1727).
 fn probe_runs(
     runs: &[TempKv],
     key: &[u8],
@@ -306,8 +280,8 @@ fn probe_runs(
             continue;
         }
         let f = run.file()?;
-        let use_filter =
-            f.has_filter_loaded() || ensure_filter_budget(runs, idx, f.filter_ram_bytes(), filter_budget);
+        let use_filter = f.has_filter_loaded()
+            || loaded_filter_bytes(runs).saturating_add(f.filter_ram_bytes()) <= filter_budget;
         let hit = if use_filter {
             f.get(key)?
         } else {
@@ -335,6 +309,7 @@ struct ChangedScan {
 
 /// Compact replacement for `bundle_build_keys`: holds up to `mem_limit` bytes in a `BTreeSet`
 /// (zero disk for routine builds) and spills sorted runs to compressed `KvFile`s for large builds.
+/// A key can be in several runs, and in memory again: merges and ordered reads give it once.
 struct ChangedKeys {
     mem: BTreeSet<String>,
     mem_bytes: usize,
@@ -342,7 +317,6 @@ struct ChangedKeys {
     filter_budget: u64,
     runs: Vec<TempKv>,
     scan_cache: Option<ChangedScan>,
-    count: u64,
     #[cfg(test)]
     compacted_bytes: u64,
 }
@@ -356,7 +330,6 @@ impl ChangedKeys {
             filter_budget: DEFAULT_SCRATCH_FILTER_BUDGET,
             runs: Vec::new(),
             scan_cache: None,
-            count: 0,
             #[cfg(test)]
             compacted_bytes: 0,
         }
@@ -366,16 +339,17 @@ impl ChangedKeys {
         Ok(probe_runs(&self.runs, key.as_bytes(), self.filter_budget, false)?.is_some())
     }
 
+    /// Adds `keys`, returning how many were not in memory. The spilled runs aren't asked: that is a
+    /// lookup in every overlapping run for every key, where a repeated key costs one merge step.
     fn add(&mut self, fs: &FsRef, staging: &Path, keys: &[String]) -> Result<usize> {
         let mut added = 0usize;
         for k in keys {
-            if self.mem.contains(k) || self.in_runs(k)? {
+            if self.mem.contains(k) {
                 continue;
             }
             self.scan_cache = None;
             self.mem_bytes = self.mem_bytes.saturating_add(k.len() + 32);
             self.mem.insert(k.clone());
-            self.count += 1;
             added += 1;
             if self.mem_bytes >= self.mem_limit {
                 self.flush_mem(fs, staging)?;
@@ -552,7 +526,6 @@ impl ChangedKeys {
         self.mem.clear();
         self.mem_bytes = 0;
         self.runs.clear();
-        self.count = 0;
     }
 }
 
@@ -2837,10 +2810,10 @@ impl BuildWork {
 
     #[cfg(any(test, feature = "testkit"))]
     pub(crate) fn table_rows(&self, bundle: &str, table: &str) -> Result<i64> {
-        let g = lock(&self.inner);
+        let mut g = lock(&self.inner);
         match table {
             "bundle_build_keys" => Ok(crate::util::sat_i64(
-                usize::try_from(g.changed.count).unwrap_or(usize::MAX),
+                g.changed.changed_after("", usize::MAX)?.len(),
             )),
             "bundle_build_fresh" => Ok(crate::util::sat_i64(
                 usize::try_from(g.fresh.total_rows).unwrap_or(usize::MAX),

@@ -856,11 +856,6 @@ impl KvFile {
         lock(&self.filter).is_some()
     }
 
-    /// Drops any resident Bloom filter so scratch stages can cap filter RAM.
-    pub fn clear_filter(&self) {
-        *lock(&self.filter) = None;
-    }
-
     /// Point lookup for `key` starting at the block index without consulting or loading the key
     /// filter (used both after an external filter check and for filter-capped scratch probes).
     pub fn get_after_filter(&self, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
