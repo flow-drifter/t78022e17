@@ -66,7 +66,7 @@ use super::BuildCx;
 use super::build::Ctx;
 use super::keyset::BuildKeys;
 use super::source::{KeyCursor, OrderKey, Row, View};
-use super::spec::{Member, Runs};
+use super::spec::{Member, Runs, isolates_feeds};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::BundlePurpose;
 use crate::entries::seg::OrderedEntries;
@@ -1533,7 +1533,7 @@ pub fn apply(
         }
     }
     apply_public_suffix(tx, &src, alerts, bundle, psl_members, runs, &findings.psl, ch)?;
-    apply_cancellations(tx, &src, alerts, bundle, compiled, runs, findings, ch)?;
+    apply_cancellations(tx, &src, alerts, bundle, purpose, compiled, runs, findings, ch)?;
     // Per-rule alerts whose rule left the bundle, or that the bundle as defined now doesn't raise
     // for it (its rule type no longer taken from the feed, or a purpose that gives it the other
     // kind or none), open or resolved by hand; open broad blocks of rules still in it take the
@@ -1860,6 +1860,7 @@ fn apply_cancellations(
     src: &impl EntrySource,
     alerts: &crate::alerts::Alerts,
     bundle: &str,
+    purpose: BundlePurpose,
     compiled: &[(String, Vec<String>)],
     runs: &Runs,
     findings: &Findings,
@@ -1913,12 +1914,14 @@ fn apply_cancellations(
             checked
         } else {
             // Kept while the bundle still compiles the rule: its feed is a member the bundle
-            // compiles the rule's type from, and the rule is still in the feed.
+            // compiles the rule's type from, and the rule is still in the feed. A `$badfilter`
+            // rule cancels nothing across feeds once the bundle blocks.
             match serde_json::from_str::<Identity>(&ij) {
                 Ok(i) => {
-                    compiled
-                        .iter()
-                        .any(|(f, types)| *f == feed && types.contains(&i.rule_type))
+                    !(isolates_feeds(purpose) && i.kind == Kind::Badfilter.as_str())
+                        && compiled
+                            .iter()
+                            .any(|(f, types)| *f == feed && types.contains(&i.rule_type))
                         && entry_present(src, runs, &i)?
                 }
                 Err(_) => false,

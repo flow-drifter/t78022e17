@@ -1,8 +1,8 @@
 //! Hot/cold tiering (bundles.md §1 Tiers, §2 Tiering).
 //!
 //! - **Placement** ([`place`]): only plain block keys (`B_EXACT` and/or `B_SUBS` alone, no rich
-//!   rules) may go cold; the key takes the hottest tier of the feeds listing it (hot >
-//!   auto > cold). An auto key is hot without `hot_max_mib`;
+//!   rules) may go cold; the key takes the hottest tier of the feeds whose rules stand there
+//!   once `$badfilter` is resolved ([`super::compile::standing`]; hot > auto > cold). An auto key is hot without `hot_max_mib`;
 //!   with it, the last re-rank's cutoffs decide: a cold key becomes hot when it ranks within
 //!   `hot_max_mib` less 5 % (`enter`), a hot one stays while it ranks within `hot_max_mib`
 //!   (`stay`). Until the first re-rank every auto key is hot.
@@ -94,6 +94,7 @@ pub fn place(
     if !spec.cold_capable() || !kv.flags.is_plain_block() || !kv.rich.is_empty() {
         return Ok((Part::Hot, None, None));
     }
+    let rows = super::compile::standing(spec.isolates_feeds(), rows).rows;
     let hottest = rows
         .iter()
         .filter_map(|r| tiers.get(r.feed.as_str()).copied())
@@ -1281,19 +1282,18 @@ async fn replay_chunk(
                 let rev = labels.join(".");
                 let mut bad = 0u64;
                 let rows = view.key_rules(c, &rev, &mut bad)?;
-                if rows.is_empty() {
+                let standing = super::compile::standing(spec2.isolates_feeds(), &rows);
+                if standing.rows.is_empty() {
                     out.push((name, n, None, false));
                     continue;
                 }
-                let plain = rows.iter().all(|r| {
-                    r.rule.flags.is_plain_block() && r.rule.rich().is_none() && !r.rule.is_badfilter()
-                });
-                let hottest = rows
+                let hottest = standing
+                    .rows
                     .iter()
                     .filter_map(|r| tiers.get(r.feed.as_str()).copied())
                     .max_by_key(|t| tier_rank(*t))
                     .unwrap_or(Tier::Hot);
-                let tier = if plain { hottest } else { Tier::Hot };
+                let tier = if standing.plain { hottest } else { Tier::Hot };
                 let is_cold = match tier {
                     Tier::Hot => false,
                     Tier::Cold => true,

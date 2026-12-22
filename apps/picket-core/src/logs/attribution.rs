@@ -52,7 +52,6 @@ use std::sync::Arc;
 
 use picket_api::edge_config::BlockResponseType;
 use picket_api::logs::{BundleVersion, Decision, MatchKind, Reason, Stage, Versions};
-use picket_rules::compile::KeyValue;
 use picket_rules::matcher::{MatchHow, MatchResult, Outcome, OverriddenBy, Role, host_mapping_rewrites};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -62,7 +61,8 @@ use super::record::Rec;
 use super::replay::{
     self, BundleAt, CandKey, Candidates, ClientCtx, PublishedConfig, ReplayCaches, Unavailable, Value,
 };
-use crate::compiler::source::Row;
+use crate::compiler::compile::standing;
+use crate::compiler::source::{Row, domain_key};
 use crate::compiler::spec::Spec;
 use crate::config::model::{BundlePurpose, Model, Tier};
 
@@ -744,8 +744,8 @@ struct View<'a> {
 
 impl View<'_> {
     /// Where the edge put `key` (a key the value matched), at the record's version: hot unless it
-    /// may be cold (its value, merged over every candidate rule folding into it, is a plain
-    /// block, and the hottest tier of the members listing it isn't `hot`), then the cold shards
+    /// may be cold (the candidate rules standing there merge into a plain block, and the hottest
+    /// tier of their members isn't `hot`, as the compiler places it), then the cold shards
     /// decide. A key they don't hold, of a version with a cold part, is subsumed when its tier is
     /// `cold` (such a key is never hot); an `auto` one is hot unless a cold
     /// ancestor applies to the value, which leaves it unknown.
@@ -758,20 +758,18 @@ impl View<'_> {
         let Some((hot, colds)) = self.at.key_heads(&key.key) else {
             return Ok(UNAVAILABLE);
         };
-        let mut kv = KeyValue::default();
-        let mut feeds: BTreeSet<&str> = BTreeSet::new();
-        for row in &cands.rows {
-            if let Some(f) = row.rule.fold()
-                && f.key == key.key
-            {
-                feeds.insert(row.feed.as_str());
-                kv.add(f);
-            }
-        }
         let spec = &hot.spec;
-        if spec.purpose != BundlePurpose::Block || !kv.flags.is_plain_block() || !kv.rich.is_empty() {
+        let at_key: Vec<Row> = cands
+            .rows
+            .iter()
+            .filter(|r| domain_key(&r.rule).as_deref() == Some(key.key.as_str()))
+            .cloned()
+            .collect();
+        let standing = standing(spec.isolates_feeds(), &at_key);
+        if spec.purpose != BundlePurpose::Block || !standing.plain {
             return Ok(KeyTier::Hot);
         }
+        let feeds: BTreeSet<&str> = standing.rows.iter().map(|r| r.feed.as_str()).collect();
         let hottest = spec
             .members
             .iter()
