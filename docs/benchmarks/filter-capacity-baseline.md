@@ -12,8 +12,8 @@ Everything here was measured at `b98c72097b36fd50eeffa410d4c4bfea32b7e8b5`, befo
 ## Findings
 
 - **The reference mix fits today's 384 MiB edge budget, but not with all its patterns.** At the
-  default 32 MiB pattern budget Core left out 3,203 of 5,106 patterns and showed a critical notice.
-  At 224 MiB it left out none.
+  default 32 MiB pattern budget Core left out 3,203 of 5,106 patterns, showed a critical notice and
+  recommended 108 MiB. At 224 MiB it left out none.
 - **The figures in #1716 hold.** At 224 MiB the bundle takes 262.3 MiB with 19,733,392 names, 32
   name shards, 151 address shards and no cold keys.
 - **Replacing every shard is the hard case.** With a 512 MiB budget, a 256 MiB bundle reached the
@@ -21,10 +21,10 @@ Everything here was measured at `b98c72097b36fd50eeffa410d4c4bfea32b7e8b5`, befo
   once, so a larger budget also raises this peak.
 - **arm64 and x86-64 use about the same memory.** Loaded, first-load and pattern replacement figures
   are within 2% of each other on the hosted runners.
-- **Core cannot build this mix in a practical time without a fix.** Two separate slowdowns are filed
-  as #1727 and #1730.
-- **A larger pattern budget costs Core memory too.** At 224 MiB, eight explain requests at once took
-  Core to 788 MiB. Its service limit is 1 GiB.
+- **Core cannot build this mix in a practical time without a fix for #1727.** The build had not
+  finished after two hours. Rebuilding every name while the bundle is in use is also blocked by #1730.
+- **A larger pattern budget costs Core memory too.** At 224 MiB, running explain requests eight at a
+  time took Core to 788 MiB. Its service limit is 1 GiB.
 
 ## Current defaults
 
@@ -56,6 +56,8 @@ to their publishers, so they are kept outside the repository.
 | Plain, exact | 72 | 24,668,554 | 24,665,347 | 0 | 646 | 0 |
 | Hosts | 9 | 198,016 | 190,778 | 2 | 0 | 0 |
 
+- **Counting:** exceptions are also counted in the rule columns. The Adblock feeds hold another 900,803
+  browser rules, which DNS blocking does not use.
 - **Settings:** the import defaults for a downloaded feed, with exact Plain names and address rules on.
 - **Checksums:** the SHA-256 of the corpus's checksum list is
   `878b29324912a05bb9b1a889c40d0fd2199eb145ee5e5c6923551f6d19818e88`.
@@ -87,7 +89,13 @@ Reference mix, x86-64 development machine. These bundles also hold 50,000 added 
 | 224 | Pattern replacement | 265.2 | 342.9 | 309.4 | 295.7 | 601.4 |
 | 224 | Restart from disk | 265.2 | | 266.9 | 266.9 | 269.8 |
 
-The process keeps 20 to 27 MiB after a pattern replacement that the budget does not count.
+Three seconds after a pattern replacement, the process was still 20 to 27 MiB larger than before it.
+The budget does not count that memory.
+
+An earlier run on the same mix, sampled every 100 ms and without the added names, gave lower process
+peaks for the pattern replacement: 261.6 MiB at the default budget and 292.6 MiB at 224 MiB. **Do not
+read a difference under about 20 MiB in a process peak as a change.** Compare bundle sizes and planned
+peaks instead, which are exact.
 
 Planned peaks for changes that were not run on the reference mix:
 
@@ -113,26 +121,32 @@ The input was identical on all three machines, with a 224 MiB pattern budget, a 
 | Service peak, every shard replaced | 640 | 640 | 640 |
 | Times the 640 MiB threshold was hit | 206 | 758 | 651 |
 
+"Every shard replaced" halves the keys per shard, so 32 shards become 64, after 50,000 names were
+added. The bundle was 255.8 MiB afterwards. These peaks were sampled every 100 ms and may miss short
+ones.
+
 No run reached the 768 MiB limit or was killed. The service peak includes page cache, which the kernel
 can reclaim. How that affects DNS latency was not measured.
 
 ## When a bundle does not fit
 
-Checked with small bundles and small edge budgets. The edge kept answering from its working policy in
+Checked with small bundles and small edge budgets, and with a second full-size generated bundle. The edge kept answering from its working policy in
 every case and never moved lookups to disk.
 
 - **Too large at rest.** Core does not publish the bundle and raises `bundle_over_budget`. On first
   setup the bundle stays inactive.
 - **Fits at rest but not while loading.** Core publishes it, because it checks only the size at rest.
   The edge refuses it and Core raises `edge_activation_failed`. The edge log states the budget needed.
-  An 11 MiB bundle was refused at 24 MiB because loading it would peak at 25 MiB.
+  A second 10.5 MiB bundle was refused at 28 MiB because loading it would peak at 36 MiB. The second
+  generated bundle was refused at 512 MiB because loading it would peak at 574 MiB.
 - **A later update does not fit.** The edge keeps the previous version. Old blocks still applied and
-  the refused names still passed.
+  the refused names still passed. A pattern replacement in the 10.5 MiB bundle was refused at 28 MiB
+  because it would peak at 33 MiB.
 
 ## Core
 
-The full mix did not finish building with the code at `b98c7209`: it was still collecting names after
-25 minutes. To measure the edge, Core was built with `DEFAULT_SCRATCH_FILTER_BUDGET` at 64 MiB instead
+The full mix did not finish building with the code at `b98c7209`. One run was stopped by a two-hour
+limit. It was still collecting names when checked at 25 minutes. To measure the edge, Core was built with `DEFAULT_SCRATCH_FILTER_BUDGET` at 64 MiB instead
 of 4 MiB. A four-feed build gave the same content IDs for all 43 shards with both values.
 
 | Core, with that change | Result |
@@ -145,9 +159,10 @@ of 4 MiB. A four-feed build gave the same content IDs for all 43 shards with bot
 
 Times are approximate: other work was running on the machine.
 
-Explain and preview after a restart, on the full mix:
+Explain and preview after a restart, on the full mix. Each ran 24 times in turn, then 32 times with
+eight at once:
 
-| Pattern budget | Idle RSS | Explain, median | RSS after explains | RSS after 8 at once | Preview, median |
+| Pattern budget | Idle RSS | Explain, median | RSS after explains | RSS after eight at once | Preview, median |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 32 | 65 MiB | 140 ms | 224 MiB | 388 MiB | 43 ms |
 | 224 | 65 MiB | 372 ms | 368 MiB | 788 MiB | 43 ms |
