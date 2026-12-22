@@ -1056,20 +1056,25 @@ function BundleSettingsPanel({
     });
   }
 
-  function buildDraftBody(targetBase: BundleDef & { id: string }): BundleDef {
-    const trimmedCap = hotMaxMib.trim();
-    const parsedCap = trimmedCap === "" ? null : Number(trimmedCap);
+  const parsedCap = hotMaxMib.trim() === "" ? null : Number(hotMaxMib);
+  const parsedBudget = draft?.patternBudget === undefined ? undefined : Number(patternBudget);
+
+  function validateDraft() {
     if (parsedCap !== null && (!Number.isInteger(parsedCap) || parsedCap < 1 || parsedCap > 65536)) {
       throw new Error("Memory cap must be a whole number between 1 and 65536 MiB.");
     }
-    if (draft?.patternBudget !== undefined && (!Number.isInteger(Number(patternBudget)) || Number(patternBudget) < 1 || Number(patternBudget) > 1024)) {
+    if (parsedBudget !== undefined && (!Number.isInteger(parsedBudget) || parsedBudget < 1 || parsedBudget > 1024)) {
       throw new Error("Pattern budget must be a whole number between 1 and 1024 MiB.");
     }
+  }
+
+  function buildDraftBody(): BundleDef {
+    const safeCap = Number.isFinite(parsedCap) ? parsedCap : null;
     return {
-      ...targetBase,
-      ...(draft?.patternBudget !== undefined ? { pattern_budget_mib: Number(patternBudget) } : {}),
+      ...base,
       name: name.trim(),
-      ...(supportsMemoryCap ? { hot_max_mib: parsedCap } : {}),
+      ...(parsedBudget !== undefined ? { pattern_budget_mib: parsedBudget } : {}),
+      ...(supportsMemoryCap ? { hot_max_mib: safeCap } : {}),
       ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
       feeds: currentFeeds,
     };
@@ -1077,7 +1082,8 @@ function BundleSettingsPanel({
 
   async function saveWithBase(reviewedConflict: BundleConflictState | null) {
     setSaveError("");
-    const mine = buildDraftBody(base);
+    validateDraft();
+    const mine = buildDraftBody();
     const effectiveBase = reviewedConflict ? reviewedConflict.current : base;
     const body = reviewedConflict
       ? mergeBundleEdits(base, mine, reviewedConflict.current, supportsMemoryCap, supportsSuricata)
@@ -1123,7 +1129,7 @@ function BundleSettingsPanel({
     (externallyChanged
       ? {
           current: bundle,
-          fields: findBundleConflictFields(base, buildSafePreview(base, name, draft?.patternBudget, hotMaxMib, suricataRules, currentFeeds, supportsMemoryCap, supportsSuricata), bundle, supportsMemoryCap, supportsSuricata),
+          fields: findBundleConflictFields(base, buildDraftBody(), bundle, supportsMemoryCap, supportsSuricata),
           count: 1,
         }
       : null);
@@ -1245,28 +1251,6 @@ function BundleSettingsPanel({
       />
     </>
   );
-}
-
-function buildSafePreview(
-  base: BundleDef,
-  name: string,
-  patternBudget: string | undefined,
-  hotMaxMib: string,
-  suricataRules: boolean,
-  feeds: BundleFeed[],
-  supportsMemoryCap: boolean,
-  supportsSuricata: boolean,
-): BundleDef {
-  const trimmedCap = hotMaxMib.trim();
-  const parsedCap = trimmedCap === "" ? null : Number(trimmedCap);
-  return {
-    ...base,
-    name: name.trim(),
-    ...(patternBudget !== undefined ? { pattern_budget_mib: Number(patternBudget) } : {}),
-    ...(supportsMemoryCap ? { hot_max_mib: Number.isFinite(parsedCap) ? parsedCap : null } : {}),
-    ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
-    feeds,
-  };
 }
 
 function BundleBuildStatusNote({
