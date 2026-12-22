@@ -1615,70 +1615,81 @@ fn spilled_runs_bound_resident_filter_memory() {
 /// Changed keys repeated across spilled runs whose key ranges overlap (#1727): every read gives each
 /// key once, as the tables do, whether the runs' filters fit the budget together, only one does, or
 /// none does. Asking for the same keys again reads nothing from disk: no run's filter is evicted
-/// and reloaded for another's.
+/// and reloaded for another's. Keys added between two pages, spilled ones among them, come in the
+/// pages after.
 #[test]
 fn changed_keys_repeated_across_overlapping_runs_match_the_tables() {
     use crate::store::fs::Op as FsOp;
 
     let all: Vec<String> = (0..600usize).map(|i| format!("com.over.{i:04}")).collect();
-    let absent: Vec<String> = (0..600usize).map(|i| format!("com.over.{i:04}-")).collect();
-    // Lists that each span the whole range, share a third of their keys with the next one, and
-    // come twice.
-    let lists: Vec<Vec<String>> = (0..12usize)
-        .map(|l| {
-            let of = |(i, k): (usize, &String)| (i % 6 == l % 6 || i % 6 == (l + 1) % 6).then(|| k.clone());
-            all.iter().enumerate().filter_map(of).collect()
-        })
-        .collect();
-    for budget in [0u64, 512, 4 << 20] {
-        let mem = MemFs::new();
-        mem.create_dir_all(Path::new("/d/staging")).unwrap();
-        let fs: FsRef = Arc::new(mem.clone());
-        let work_dir = tempfile::tempdir().unwrap();
-        let core = crate::store::control::tests::db();
-        let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
-        keys.set_spill_limits(small(5_000, SpillLimits::default().ip_runs));
-        let work = keys.scratch.work_of(B);
-        work.set_filter_budget(budget);
-        let oracle_conn = sql::oracle_db();
-        let oracle = SqlKeys::new(&oracle_conn, B, false);
-        let kv = keys.build(&core, B, false);
-        for list in &lists {
-            oracle.add_changed(list).unwrap();
-            kv.add_changed(list).unwrap();
-        }
-        assert_eq!(work.loaded_filter_bytes().0, 0, "adding keys looks nothing up");
-
-        for page in [1usize, 7, 10_000] {
-            let mut after = String::new();
-            loop {
-                let got = kv.changed_after(&after, page).unwrap();
-                assert_eq!(got, oracle.changed_after(&after, page).unwrap());
-                let Some(last) = got.last() else { break };
-                after.clone_from(last);
+    let absent: Vec<String> = all.iter().map(|k| format!("{k}-")).collect();
+    // Lists of 200 keys that each span the whole range and share half with the next one.
+    let list = |l: usize| -> Vec<String> {
+        let of = |(i, k): (usize, &String)| (i % 6 == l % 6 || i % 6 == (l + 1) % 6).then(|| k.clone());
+        all.iter().enumerate().filter_map(of).collect()
+    };
+    // Three runs of one list each (45 bytes a key), then runs merged from lists that come twice.
+    for (lists, changed_bytes) in [(3usize, 200 * 45), (12, 5_000)] {
+        // A list's filter is 256 bytes: the second budget holds one of the three.
+        for budget in [0u64, 400, 4 << 20] {
+            let mem = MemFs::new();
+            mem.create_dir_all(Path::new("/d/staging")).unwrap();
+            let fs: FsRef = Arc::new(mem.clone());
+            let work_dir = tempfile::tempdir().unwrap();
+            let core = crate::store::control::tests::db();
+            let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
+            keys.set_spill_limits(small(changed_bytes, SpillLimits::default().ip_runs));
+            let work = keys.scratch.work_of(B);
+            work.set_filter_budget(budget);
+            let oracle_conn = sql::oracle_db();
+            let oracle = SqlKeys::new(&oracle_conn, B, false);
+            let kv = keys.build(&core, B, false);
+            let add = |new: &[String]| {
+                oracle.add_changed(new).unwrap();
+                kv.add_changed(new).unwrap();
+            };
+            // Pages through the changed keys, adding `new` after the third page.
+            let read = |page: usize, new: &[String]| {
+                let mut after = String::new();
+                for n in 0.. {
+                    if n == 3 {
+                        add(new);
+                    }
+                    let got = kv.changed_after(&after, page).unwrap();
+                    assert_eq!(got, oracle.changed_after(&after, page).unwrap());
+                    let Some(last) = got.last() else { break };
+                    after.clone_from(last);
+                }
+            };
+            for l in 0..lists {
+                add(&list(l));
             }
+            assert_eq!(work.loaded_filter_bytes().0, 0, "adding keys looks nothing up");
+            for page in [1, 7, 10_000] {
+                read(page, &[]);
+            }
+            assert_eq!(
+                keys.work_rows(B, "bundle_build_keys").unwrap(),
+                oracle.changed_after("", 10_000).unwrap().len() as i64
+            );
+
+            let probe = |k: &String| {
+                assert_eq!(kv.is_changed(k).unwrap(), oracle.is_changed(k).unwrap(), "{k}");
+                assert!(work.loaded_filter_bytes().0 <= budget);
+            };
+            all.iter().chain(&absent).for_each(probe);
+            assert_eq!(work.loaded_filter_bytes().0 > 0, budget > 0);
+            let reads = || mem.log().iter().filter(|(op, _)| *op == FsOp::Read).count();
+            let before = reads();
+            all.iter().chain(&absent).for_each(probe);
+            assert_eq!(reads(), before, "budget {budget}: the runs were read again");
+
+            // New keys and spilled ones, enough to spill while the pages are read.
+            let more: Vec<String> = all.iter().chain(&absent).cloned().collect();
+            read(7, &more);
+            assert_eq!(kv.changed_after("", 10_000).unwrap(), sorted(more));
+            drop(kv);
+            keys.end_build(B);
         }
-        assert_eq!(keys.work_rows(B, "bundle_build_keys").unwrap(), all.len() as i64);
-
-        let probe = |k: &String| {
-            assert_eq!(kv.is_changed(k).unwrap(), oracle.is_changed(k).unwrap(), "{k}");
-            assert!(work.loaded_filter_bytes().0 <= budget);
-        };
-        all.iter().chain(&absent).for_each(probe);
-        assert_eq!(work.loaded_filter_bytes().0 > 0, budget > 0);
-        let reads = || mem.log().iter().filter(|(op, _)| *op == FsOp::Read).count();
-        let before = reads();
-        all.iter().chain(&absent).for_each(probe);
-        assert_eq!(
-            reads(),
-            before,
-            "budget {budget}: the same lookups read the runs again"
-        );
-
-        // Keys added again after the runs were read come once too.
-        kv.add_changed(&lists[0]).unwrap();
-        assert_eq!(kv.changed_after("", 10_000).unwrap(), all);
-        drop(kv);
-        keys.end_build(B);
     }
 }
