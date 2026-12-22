@@ -104,14 +104,16 @@ blocked by the bundle exactly when some list alone blocks it.
 | Lists | Checked | Blocked by a list only | Blocked by the bundle only |
 | --- | --- | ---: | ---: |
 | All 114, both settings | 399,198 names from the lists | 0 | 0 |
-| All 114, both settings | 3,078 names built from every exception | 0 | 0 |
+| All 114, both settings | 4,948 names built from exceptions | 0 | 0 |
 | All 114, both settings | 403 names and 2,790 addresses, see below | 0 | 0 |
 | The seven with exceptions | 62,259 names | 0 | 3 |
-| AdGuard DNS filter alone | 62,259 names | 0 | 246 |
+| AdGuard DNS filter alone | 4,948 names built from exceptions | 0 | 256 |
 
 - **Names from the lists:** up to 2,500 of each list, and a name below each.
 - **Names from exceptions:** each exception's own name, fillings of each `*`, and names below, above and
-  beside it. The two smaller setups use these and the baseline's names.
+  beside it. They cover 311 of the 334 exceptions. The other 23 need characters that a hostname cannot
+  have, such as `?`, `&` or `/`. The seven lists were checked with the baseline's names and an earlier set
+  for 274 exceptions. Their correction test below uses the full set.
 - **Addresses and answers:** addresses in and next to every address rule, and every alias and address in the
   recorded answers described below. A final answer blocks when any of its targets does, so these decide
   whole answers too.
@@ -131,8 +133,8 @@ Core lists **all 334 exceptions** of the mix as not applied to some block of the
 | The exception is a regex | 2 |
 
 For almost all of them this only concerns invented names. AdGuard's `||direct-specific.com` has no end
-marker, so it also blocks `direct-specific.com.` in front of any exempted name. That accounts for 232 of
-the 246 extra blocks with AdGuard alone.
+marker, so it also blocks `direct-specific.com.` in front of any exempted name. That accounts for 242 of
+the 256 extra blocks with AdGuard alone.
 
 **Three leave a name blocked that they name themselves:** `@@||proto2ad.durasite.net^|`,
 `@@||sax.sina.com.cn^|` and `@@||smartpixel.tv`. In the full mix other lists block these names anyway.
@@ -142,7 +144,7 @@ Core does not mark the third as meeting a block at its own name (#1754).
 
 | Effect | Full mix, new defaults | AdGuard alone |
 | --- | ---: | ---: |
-| Exceptions not applied: extra blocks | 0 of 3,078 names from exceptions | 246 of 62,259 names |
+| Exceptions not applied: extra blocks | 0 of 4,948 names from exceptions | 256 of 4,948 names from exceptions |
 | Pattern budget at 32 MiB: blocks lost | 17 of 59,475 names | Not measured |
 | Checking the whole answer: extra blocks | 0 of 239 names | 40 of 239 names |
 
@@ -155,17 +157,18 @@ nothing about ordinary traffic.
 
 ## A correction, incremental and fresh
 
-In AdGuard's list, 60 exceptions were removed, and 60 cancellations, 60 exceptions and 20 blocks added.
-Another list changed too, near the same names. Core took both in one incremental build. A new bundle was
-then built fresh from the same lists.
+Several rounds of edits were made, each from the original lists. In each, AdGuard's list lost 60 exceptions
+and gained 60 cancellations, 60 exceptions and 20 blocks, and another list changed near the same names. The
+next round therefore also took back the edits before it. Core took both lists in one incremental build. A
+new bundle was then built fresh from the same lists.
 
-| Lists | Names compared | Around the edits | Different decisions |
+| Lists | Names compared | Around the edits, including those taken back | Different decisions |
 | --- | ---: | ---: | ---: |
-| The seven with exceptions | 403,737 | 2,149 | 0 |
-| All 114 | 407,179 | 5,356 | 0 |
+| The seven with exceptions | 409,053 | 6,392 | 0 |
+| All 114 | 418,286 | 14,768 | 0 |
 
-Both bundles also agreed with each edited list on its own, apart from the three known names in the smaller
-setup.
+Both bundles also agreed with each edited list on its own. The only extra blocks were at `smartpixel.tv` in
+the smaller setup.
 
 ## Cold storage
 
@@ -180,6 +183,7 @@ The other had no cold shards and kept all of them in memory. Both blocked as exp
   (`gateway_uses_the_published_pattern_budget_without_raising_the_layer_limit`).
 - A first build with cold storage while its dry run is pending, a restart with cold storage and drive
   failure (#1755).
-- Lookup scopes and historical attribution in Core at this scale.
+- Core's safety checks, regex recompilation, lookup scopes and historical attribution at this scale
+  (#1756, with rollback).
 - Everything else that needs a gateway (#1755).
 - Two full-size bundles do not fit reliably in the edge's memory (#1752).
