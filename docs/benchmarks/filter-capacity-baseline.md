@@ -7,22 +7,23 @@ This is phase 1 of #1716. It changes no defaults.
 Cloud Gateway Fiber results.** See [what only a gateway can prove](#not-measured).
 
 Everything here was measured at `b98c72097b36fd50eeffa410d4c4bfea32b7e8b5`, before #1707, #1708 and
-#1712 merged.
+#1712 merged. **The full-scale edge figures used one local change to Core**, because the unmodified build
+did not finish: see [Core](#core). Identical output with that change was checked only on a smaller build.
 
 ## Findings
 
-- **The reference mix fits today's 384 MiB edge budget, but not with all its patterns.** At the
-  default 32 MiB pattern budget Core left out 3,203 of 5,106 patterns, showed a critical notice and
-  recommended 108 MiB. At 224 MiB it left out none.
+- **The reference mix fits today's 384 MiB edge budget, but the default pattern budget drops most of
+  its patterns.** At 32 MiB, Core left out 3,203 of 5,106 patterns for lack of budget, showed a critical
+  notice and recommended 108 MiB. At 224 MiB it left out none, and the bundle still fits 384 MiB.
 - **The figures in #1716 hold.** At 224 MiB the bundle takes 262.3 MiB with 19,733,392 names, 32
-  name shards, 151 address shards and no cold keys.
+  name shards, 151 address shards and no cold keys. At 32 MiB it takes 245.2 MiB.
 - **Replacing every shard is the hard case.** With a 512 MiB budget, a 256 MiB bundle reached the
   640 MiB service threshold on every machine tested. The planner uses spare budget to do more at
   once, so a larger budget also raises this peak.
 - **arm64 and x86-64 use about the same memory.** Loaded, first-load and pattern replacement figures
   are within 2% of each other on the hosted runners.
-- **Core cannot build this mix in a practical time without a fix for #1727.** The build had not
-  finished after two hours. Rebuilding every name while the bundle is in use is also blocked by #1730.
+- **Unmodified Core did not finish building this mix in two hours** (#1727). Rebuilding every name while
+  the bundle is in use hits a second problem (#1730).
 - **A larger pattern budget costs Core memory too.** At 224 MiB, running explain requests eight at a
   time took Core to 788 MiB. Its service limit is 1 GiB.
 
@@ -72,13 +73,26 @@ For the old and new parser comparison, each feed's parsed rules are saved, along
 identical files. The names come from each feed's rules, exceptions and broad blocks, plus the controls
 in #1706.
 
+## Pattern cost
+
+Admission cost decides which patterns fit. It is not the memory the loaded patterns take.
+
+| Pattern budget | Admits | Admission cost | Patterns loaded | Left out for budget | Loaded memory |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 MiB (default) | 24 MiB | 23.99 MiB | 1,903 | 3,203 | 11.3 MiB |
+| 224 MiB | 168 MiB | 64.4 MiB | 5,104 | 0 | 28.4 MiB |
+
+Core counts 5,106 patterns, two more than the edge can load. Two regexes repeat up to 1,200 times, over
+the limit of 1,000, so neither budget admits them.
+
 ## Edge memory
 
 All values are MiB. *Bundle* is what counts against the edge budget. *Process* is the edge's anonymous
 memory. *Service* is the whole cgroup and includes page cache from writing downloaded files. The edge
 ran with the UniFi service limits and answered no other queries.
 
-Reference mix, x86-64 development machine. These bundles also hold 50,000 added names (2.9 MiB):
+Reference mix, x86-64 development machine. These bundles also hold one added wildcard and
+50,000 added names. The names take 2.9 MiB, so 248.1 and 265.2 here are the 245.2 and 262.3 above:
 
 | Pattern budget | Step | Bundle | Planned peak | Process peak | Process after | Service peak |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -95,9 +109,11 @@ The budget does not count that memory.
 An earlier run on the same mix, sampled every 100 ms and without the added names, gave lower process
 peaks for the pattern replacement: 261.6 MiB at the default budget and 292.6 MiB at 224 MiB. **Do not
 read a difference under about 20 MiB in a process peak as a change.** Compare bundle sizes and planned
-peaks instead, which are exact.
+peaks instead. They are repeatable for the same bundle. Planned peaks are estimates on the high side:
+they add upper bounds for temporary memory and a tolerance for each part.
 
-Planned peaks for changes that were not run on the reference mix:
+Planned peaks for changes that were not run on the reference mix. The planner was given new part
+identities with the same sizes:
 
 | Change | Pattern budget | Edge budget 384 | Edge budget 512 |
 | --- | ---: | --- | --- |
@@ -137,7 +153,8 @@ edge kept answering from its working policy in every case and never moved lookup
   setup the bundle stays inactive.
 - **Fits at rest but not while loading.** Core publishes it, because it checks only the size at rest.
   The edge refuses it and Core raises `edge_activation_failed`. The edge log states the budget needed.
-  A second 10.5 MiB bundle was refused at 28 MiB because loading it would peak at 36 MiB. The second
+  A second small bundle (10.6 MiB) was refused at 28 MiB, together with a waiting update to the first,
+  because the change would peak at 36 MiB. The second
   generated bundle was refused at 512 MiB because loading it would peak at 574 MiB.
 - **A later update does not fit.** The edge keeps the previous version. Old blocks still applied and
   the refused names still passed. A pattern replacement in the 10.5 MiB bundle was refused at 28 MiB
@@ -146,19 +163,26 @@ edge kept answering from its working policy in every case and never moved lookup
 ## Core
 
 The full mix did not finish building with the code at `b98c7209`. One run was stopped by a two-hour
-limit. It was still collecting names when checked at 25 minutes. To measure the edge, Core was built
-with `DEFAULT_SCRATCH_FILTER_BUDGET` at 64 MiB instead of 4 MiB. A four-feed build gave the same
-content IDs for all 43 shards with both values.
+limit. It was still collecting names when checked at 25 minutes.
 
-| Core, with that change | Result |
-| --- | --- |
-| Import of 114 feeds | 195 s, highest RSS 193 MiB |
-| Fresh build | 363 s, highest RSS 306 MiB |
-| One wildcard added | 4 s build |
-| 50,000 names added | 24 s build, highest RSS 362 MiB |
-| Every name rebuilt, bundle in use | Stopped unfinished after about 95 minutes (#1730) |
+To measure the edge, Core was built with `DEFAULT_SCRATCH_FILTER_BUDGET` at 64 MiB instead of 4 MiB. A
+four-feed build of 2.8 million names gave the same content IDs for all 43 shards with both values. That
+build is too small to reach the slowdown, so **identical output at full scale is not verified**. The
+bundle size, name count and shard counts do match the separate test in #1716.
 
-Times are approximate: other work was running on the machine.
+| Core, with that change | 32 MiB pattern budget | 224 MiB pattern budget |
+| --- | ---: | ---: |
+| Import of 114 feeds | 195 s, 193 MiB | 198 s, 193 MiB |
+| Fresh build | 363 s, 304 MiB | 365 s, 306 MiB |
+| One wildcard added | 4 s, 302 MiB | 4 s, 308 MiB |
+| 50,000 names added | 24 s, 355 MiB | 24 s, 362 MiB |
+| Whole service, highest, with page cache | 1,174 MiB | 1,197 MiB |
+| Every name rebuilt, bundle in use | Unfinished after 89 minutes | Unfinished after 89 minutes |
+
+Memory is the highest sampled RSS. Core ran without its 1 GiB service limit. The whole-service figure is
+mostly page cache, which the kernel can reclaim: anonymous memory peaked at 303 and 309 MiB. Behaviour
+under the limit was not tested. The last row is #1730. Times are approximate, because other work was
+running on the machine.
 
 Explain and preview after a restart, on the full mix. Each ran 24 times in turn, then 32 times with
 eight at once:
@@ -170,11 +194,23 @@ eight at once:
 
 ## Method
 
-- Release builds of `picket-core` and `picket-test-edge`, driven through Core's API. One block bundle
-  held all feeds, attached to the default profile.
+To repeat this on a later build, keep these steps and their order:
+
+1. Use release builds of `picket-core` and `picket-test-edge`, driven through Core's API.
+2. Add each list as a manual feed with redirects and client rules dropped, as for a downloaded feed. Leave
+   every other setting at its default.
+3. Once all feeds are imported, create one block bundle over them in list order. Let it build before any
+   profile uses it.
+4. Start the edge on the default policy, then add the bundle to the default profile.
+5. Add one wildcard to the first list, then 50,000 names to the largest plain list.
+6. Clear the edge's stored bundles and start it again for the first-load figures. Add another wildcard for
+   the replacement figures, then restart it.
+
 - The edge ran in a systemd scope with the service's memory limits and four allocator arenas. Memory
   was sampled every 20 ms on the reference mix and every 100 ms on the generated one.
 - Planned peaks come from the edge's whole-object planner, run on the bundles Core had built.
+- Per-feed decisions use the reference matcher with a 1 GiB regex budget, so they show parsing and not
+  pattern admission. The public suffix list and the probe names are saved with the corpus. Reuse both.
 - Each figure is from one run. The three machines agree closely on the generated workload, but this
   is not a statistical comparison.
 
@@ -182,6 +218,7 @@ eight at once:
 
 Left for the final validation, on development machines or hosted runners:
 
+- The same full-scale figures from an unmodified Core, once #1727 is fixed.
 - A complete rebuild of the reference mix, two overlapping bundles, a profile and bundle changing
   together, rollback and degraded activation at full scale.
 - A temporary exception layer over its own limit.
