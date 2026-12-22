@@ -4048,13 +4048,25 @@ async function installRecordTableFixtures(page) {
     suricata_rules: false,
     feeds: [],
   };
+  // An allow destination: a feed only an allow bundle takes.
+  const allowFeed = { ...manualFeed, id: "manual-allow", name: "Manual Allow" };
+  const allowBundle = {
+    id: "allow-own",
+    name: "Allow Own",
+    purpose: "allow",
+    suricata_rules: false,
+    feeds: [{ feed: "manual-allow" }],
+  };
   const live = await installLiveCoreStub(page, {
     startSignedIn: true,
     fixtures: {
-      feeds: [...base.feeds, manualFeed],
-      feedStatuses: [...base.feedStatuses, manualStatus],
-      bundles: [blockBundle, refBundle],
-      profiles: [{ ...base.profiles[0], block: ["core-block"], allow: [], trial_bundles: [] }, ...base.profiles.slice(1)],
+      feeds: [...base.feeds, manualFeed, allowFeed],
+      feedStatuses: [...base.feedStatuses, manualStatus, { ...manualStatus, feed: "manual-allow", name: "Manual Allow" }],
+      bundles: [blockBundle, refBundle, allowBundle],
+      profiles: [
+        { ...base.profiles[0], block: ["core-block"], allow: ["allow-own"], trial_bundles: [] },
+        ...base.profiles.slice(1),
+      ],
     },
   });
   await page.route("**/api/ui/v1/feed-providers/gh-lists/listing*", (route) => {
@@ -4091,7 +4103,7 @@ async function installRecordTableFixtures(page) {
     }));
     return route.fulfill({ json: { items, next_cursor: null } });
   });
-  await page.route("**/api/ui/v1/feeds/manual-block/file*", (route) => {
+  await page.route("**/api/ui/v1/feeds/manual-*/file*", (route) => {
     const content = Array.from({ length: 40 }, (_, i) => `||line-${i + 1}.example^`).join("\n") + "\n";
     return route.fulfill({ json: { content, version: "v1" } });
   });

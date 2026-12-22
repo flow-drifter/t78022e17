@@ -187,15 +187,25 @@ try {
   await open("bundles/block-kids/settings");
   await multi("Source feeds", "Manual allow");
   await apply();
-  await open("feeds/kids-social/records");
-  await panel.locator("tr").filter({ hasText: "messages.example.social" }).locator(".record-info-trigger").click();
+  // Kids has no allow bundle now, and an exception in Manual allow lifts none of kids-social's blocks.
+  const record = async () => {
+    await open("feeds/kids-social/records");
+    await panel.locator("tr").filter({ hasText: "messages.example.social" }).locator(".record-info-trigger").click();
+    await p.locator(".record-info").waitFor();
+  };
+  await record();
+  assert.equal(await p.getByRole("button", { name: "Allow permanently…", exact: true }).count(), 0);
+  await open("profiles/kids/settings");
+  await multi("Allow bundles", "Common allows");
+  await apply();
+  await record();
   await click("Allow permanently…");
   const scope = await p.getByRole("dialog").last().innerText();
-  assert.match(scope, /Allow bundle.*Common allows.*Used by.*Default/s);
-  assert.match(scope, /Exception in.*Kids: video and social only.*Used by.*Kids/s);
+  assert.match(scope, /Allow bundle.*Common allows.*Used by.*Default.*Kids/s);
+  assert.match(scope, /Lifts this feed's own blocks in.*Kids: video and social.*Used by.*Kids/s);
   assert.doesNotMatch(scope, /Not covered/);
   await click("Cancel");
-  console.log("Exception within the blocking bundle passed");
+  console.log("Permanent allow needs an allow bundle passed");
 
   // Discard dialog + browser Back: cancelling preserves the pending dialog, accepting clears it so it cannot navigate elsewhere.
   await open("profiles");

@@ -1,0 +1,376 @@
+//! Manual exceptions a block bundle can't apply are refused where they are written
+//! (`docs/decisions/0310-feed-local-exceptions.md`). A downloaded list's unsupported exception
+//! leaves its block in place and a build warning; the author of a manual one can change it, so a
+//! file, a feed's settings or a bundle's members that would leave one out aren't accepted, and what
+//! was there before stays.
+//!
+//! Refused: an exception of a kind no block can carry that meets a block, one whose own name a
+//! wildcard or regular expression still blocks, and one past what a block or a feed carries. One that misses
+//! only other names (`ads.ok.example` for `@@||ok.example^` beside `/^ads\./`) is accepted: nearly
+//! every list with a wildcard block has some, and the build reports them.
+//!
+//! The check reads the file as its run would, for each block bundle that lists the feed, with the
+//! rule types that bundle takes. It refuses what the scan proves, and a file with exceptions too
+//! large to check. Left to the build's report: a scan its work limit stops, and the rules an
+//! aggregating feed keeps from earlier files.
+
+use std::io::BufRead;
+
+use picket_rules::badfilter::{BadfilterEffect, ScanLimits, left_out_exceptions_within, resolve};
+use picket_rules::exclusion::{LocalExceptions, Reach, Unsupported, is_local_exception, unsupported_cause};
+use picket_rules::{Kind, Rule, RuleType};
+
+use super::types::IngestParams;
+use crate::compiler::source::{MAX_LOCAL_EXCEPTIONS, domain_key};
+use crate::compiler::spec;
+use crate::config::model::{Mode, Model};
+use crate::config::validate::{Issue, Severity};
+
+/// Rules one check holds.
+pub const MAX_CHECKED_RULES: usize = 500_000;
+/// Work of one scan (about half a second of CPU).
+const WORK: u64 = 200_000_000;
+/// Exceptions one refusal names.
+const NAMED: usize = 5;
+/// Bytes of a rule's text a refusal shows.
+const SHOWN: usize = 200;
+
+/// An exception that would be left out, with a block of the file it leaves whole.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeftOut {
+    pub line: u64,
+    pub rule: String,
+    pub cause: Unsupported,
+    pub block_line: u64,
+    pub block: String,
+}
+
+impl LeftOut {
+    fn message(&self) -> String {
+        let why = match self.cause {
+            Unsupported::Conditional => {
+                "an exception with $dnstype, $client, $ctag or $denyallow can't narrow a block"
+            }
+            Unsupported::Regex => "a regular expression can't be used as an exception to a block",
+            Unsupported::Wildcard => {
+                "a wildcard exception must end with a fixed name of at least two labels (@@||ads*.example.com^)"
+            }
+            Unsupported::PatternBlock => "a wildcard or regular expression block can't have exceptions",
+            Unsupported::AddressText => "an exception for part of an address's text can't narrow an IP rule",
+            Unsupported::TooMany => "the block has too many exceptions",
+        };
+        format!(
+            "line {}: {} can't apply to {} (line {}): {why}. Change the block, or put the exception in an allow bundle",
+            self.line, self.rule, self.block, self.block_line
+        )
+    }
+}
+
+/// The exceptions of a file read with `params` that a block bundle taking `types` from the feed
+/// would leave out, at most [`NAMED`]; or why it takes none of them. `open` opens the file's text.
+pub fn left_out<R: BufRead>(
+    open: impl Fn() -> std::io::Result<R>,
+    params: &IngestParams,
+    types: &[RuleType],
+) -> std::io::Result<Result<Vec<LeftOut>, String>> {
+    let cfg = super::ingest::parse_config(params, jiff::Timestamp::UNIX_EPOCH);
+    let policy = params.policy();
+    let takes = |r: &Rule| {
+        r.rule_type != RuleType::Browser
+            && types.contains(&r.rule_type)
+            && params.mode(r.rule_type) != Mode::Drop
+            && policy.dropping(r).is_empty()
+    };
+    // Most manual files hold no exception: nothing is kept for those.
+    let mut any = false;
+    picket_rules::formats::parse_feed(&open, &cfg, |e| {
+        any |= is_local_exception(&e.rule) && takes(&e.rule);
+    })?;
+    if !any {
+        return Ok(Ok(Vec::new()));
+    }
+    let (mut rules, mut lines, mut past) = (Vec::new(), Vec::new(), false);
+    picket_rules::formats::parse_feed(&open, &cfg, |e| {
+        if !takes(&e.rule) {
+            return;
+        }
+        past |= rules.len() >= MAX_CHECKED_RULES;
+        if !past {
+            lines.push((e.line_no, crate::util::sanitize_for_message(&e.raw, SHOWN)));
+            rules.push(e.rule);
+        }
+    })?;
+    if past {
+        return Ok(Err(format!(
+            "the file has exceptions and more than {MAX_CHECKED_RULES} rules, too many to check them. Put them in an allow bundle"
+        )));
+    }
+    // As the compiler counts them ([`crate::compiler::source::View::local_exceptions`]).
+    let exceptions = rules
+        .iter()
+        .filter(|r| r.is_exception() && (is_local_exception(r) || r.is_badfilter()));
+    if exceptions.count() > MAX_LOCAL_EXCEPTIONS {
+        return Ok(Err(format!(
+            "the file has more than {MAX_LOCAL_EXCEPTIONS} exceptions, so none would apply. Put them in an allow bundle"
+        )));
+    }
+    Ok(Ok(find(rules, &lines)))
+}
+
+/// The refusals among `rules`, each at its place in `lines`. The rules are moved, never copied: a
+/// large list's take hundreds of bytes each.
+fn find(rules: Vec<Rule>, lines: &[(u64, String)]) -> Vec<LeftOut> {
+    let effects = resolve(&rules);
+    let index = LocalExceptions::of(rules.iter().zip(&effects));
+    // The rules no `$badfilter` cancels, and the line of each.
+    let (mut kept, mut at) = (Vec::with_capacity(rules.len()), Vec::with_capacity(rules.len()));
+    for (i, (mut r, effect)) in rules.into_iter().zip(&effects).enumerate() {
+        match effect {
+            BadfilterEffect::Removed { .. } => continue,
+            // Cancelled for some queries, an exception applies to none: a kind no block carries.
+            BadfilterEffect::Suppressed { .. } if is_local_exception(&r) => {
+                r.spec.ctag.get_or_insert_default();
+            }
+            _ => {}
+        }
+        kept.push(r);
+        at.push(i);
+    }
+    drop(effects);
+    let pair = |e: usize, b: usize, cause: Unsupported| -> Option<LeftOut> {
+        let line = |i: usize| lines.get(*at.get(i)?).cloned();
+        let ((line, rule), (block_line, block)) = (line(e)?, line(b)?);
+        Some(LeftOut {
+            line,
+            rule,
+            cause,
+            block_line,
+            block,
+        })
+    };
+    let report = left_out_exceptions_within(
+        &kept,
+        &vec![(); kept.len()],
+        ScanLimits {
+            work: WORK,
+            ..ScanLimits::default()
+        },
+    );
+    let mut out: Vec<LeftOut> = report
+        .cancellers
+        .iter()
+        .filter(|c| c.proven)
+        .filter_map(|c| {
+            let exception = kept.get(c.canceller)?;
+            if !c.own_name && Reach::of(exception).is_ok() {
+                return None;
+            }
+            pair(c.canceller, *c.sample.first()?, unsupported_cause(exception))
+        })
+        .collect();
+    // Blocks with more exceptions than they carry: the first one that falls off.
+    let crowded = !index.crowded().is_empty();
+    for (b, r) in kept.iter().enumerate().filter(|_| crowded) {
+        if r.is_exception() || r.kind == Kind::Badfilter {
+            continue;
+        }
+        if let Some(key) = domain_key(r)
+            && let Some((_, _, Some(cut))) = index.apply(r, &key, None)
+            && let Some(e) = kept.iter().position(|e| {
+                let at = Reach::of(e).ok().flatten().map(|r| r.anchor().reversed());
+                at.as_deref() == Some(cut.as_str())
+            })
+        {
+            out.extend(pair(e, b, Unsupported::TooMany));
+        }
+    }
+    out.sort_by_key(|l| l.line);
+    out.truncate(NAMED);
+    out
+}
+
+/// The rule types each block bundle takes from `feed`, once per different set.
+pub fn block_uses(model: &Model, feed: &str) -> Vec<Vec<RuleType>> {
+    let mut out: Vec<Vec<RuleType>> = Vec::new();
+    for def in model.bundles.values().filter(|b| spec::isolates_feeds(b.purpose)) {
+        let s = spec::Spec::of(def, model);
+        for types in s
+            .members
+            .iter()
+            .filter(|m| m.feed == feed)
+            .map(|m| s.compiled_types(m))
+        {
+            if !types.is_empty() && !out.contains(&types) {
+                out.push(types);
+            }
+        }
+    }
+    out
+}
+
+/// The refusals of feed `feed`'s file under `model`; `open` opens its text.
+pub fn issues<R: BufRead>(
+    model: &Model,
+    feed: &str,
+    open: impl Fn() -> std::io::Result<R>,
+) -> std::io::Result<Vec<Issue>> {
+    let Some(def) = model.feeds.get(feed).filter(|f| f.is_manual()) else {
+        return Ok(Vec::new());
+    };
+    let params = IngestParams::of(def);
+    let mut found: Vec<String> = Vec::new();
+    for types in block_uses(model, feed) {
+        let messages = match left_out(&open, &params, &types)? {
+            Ok(rules) => rules.iter().map(LeftOut::message).collect(),
+            Err(none) => vec![none],
+        };
+        for m in messages {
+            if !found.contains(&m) {
+                found.push(m);
+            }
+        }
+    }
+    Ok(found
+        .into_iter()
+        .map(|message| Issue {
+            severity: Severity::Error,
+            entity: "feed".into(),
+            id: feed.into(),
+            field: Some("file".into()),
+            code: "unsupported_exception".into(),
+            message,
+        })
+        .collect())
+}
+
+/// True when both models read manual feed `feed`'s file alike, for bundles that take the same of it.
+pub fn same_uses(a: &Model, b: &Model, feed: &str) -> bool {
+    let params = |m: &Model| m.feeds.get(feed).map(IngestParams::of);
+    let alike = match (params(a), params(b)) {
+        (Some(x), Some(y)) => !x.reads_differently(&y),
+        (None, None) => true,
+        _ => false,
+    };
+    alike && block_uses(a, feed) == block_uses(b, feed)
+}
+
+/// The refusals a change from `before` to `after` brings: of each manual feed that a block bundle
+/// now takes other rules from, or whose settings now read its file otherwise.
+pub fn change_issues(
+    c: &rusqlite::Connection,
+    data_dir: &std::path::Path,
+    before: &Model,
+    after: &Model,
+) -> anyhow::Result<Vec<Issue>> {
+    let mut out = Vec::new();
+    for id in after.feeds.values().filter(|f| f.is_manual()).map(|f| &f.id) {
+        if same_uses(before, after, id) || block_uses(after, id).is_empty() {
+            continue;
+        }
+        // A file whose text is missing makes no run either.
+        if let Some((blob, ..)) = super::store::manual_file(c, id)?
+            && crate::blobs::try_has_text(data_dir, &blob)?
+        {
+            out.extend(issues(after, id, || {
+                crate::blobs::open_text(data_dir, &blob).map(std::io::BufReader::new)
+            })?);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::{FeedDef, FeedFormat};
+
+    fn check(text: &str) -> Vec<LeftOut> {
+        checked(text).unwrap()
+    }
+
+    fn checked(text: &str) -> Result<Vec<LeftOut>, String> {
+        let def = FeedDef {
+            format: FeedFormat::Adblock,
+            ..FeedDef::default()
+        };
+        let params = IngestParams::of(&def);
+        left_out(|| Ok(text.as_bytes()), &params, &[RuleType::Dns, RuleType::Ip]).unwrap()
+    }
+
+    #[test]
+    fn names_the_line_and_the_block_it_leaves() {
+        for (text, cause) in [
+            (
+                "||a.example.com^\n@@||a.example.com^$dnstype=A\n",
+                Unsupported::Conditional,
+            ),
+            ("||a.example.com^\n@@/^x\\.a\\.example/\n", Unsupported::Regex),
+            ("||a.example.com^\n@@||x*\n", Unsupported::Wildcard),
+            (
+                "||ads*.example.com^\n@@||ads1.example.com^\n",
+                Unsupported::PatternBlock,
+            ),
+            ("/ads1.\n@@||ads1.example.com\n", Unsupported::Wildcard),
+            (
+                "||example.com^\n@@||ok.example.com^\n@@||ok.example.com^$dnstype=A,badfilter\n",
+                Unsupported::Conditional,
+            ),
+            ("||192.0.2.1^\n@@||2.1^\n", Unsupported::AddressText),
+            ("||192.0.2.1^\n@@||1*.2.1^|\n", Unsupported::AddressText),
+            (
+                "||example.com^$dnstype=AAAA\n@@||ok.example.com^\n@@||ok.example.com^$dnstype=A,badfilter\n",
+                Unsupported::Conditional,
+            ),
+            ("||ads.example.com\n@@||example.com^\n", Unsupported::PatternBlock),
+        ] {
+            let l = check(text);
+            assert_eq!(l.len(), 1, "{text}: {l:?}");
+            assert_eq!((l[0].line, l[0].block_line, l[0].cause), (2, 1, cause), "{text}");
+            assert!(l[0].message().starts_with("line 2: @@"), "{}", l[0].message());
+        }
+    }
+
+    #[test]
+    fn accepts_what_a_block_can_carry_and_what_meets_no_block() {
+        for text in [
+            "||example.com^\n@@||ok.example.com^\n@@|x.example.com^|\n@@||api*.example.com^|\n",
+            "||example.com^$important\n@@||ok.example.com^$dnstype=A\n",
+            "||ads*.example.com^\n@@||other.example.org^\n",
+            "||ads*.example.com^\n||ads*.example.com^$badfilter\n@@||ads1.example.com^\n",
+            "||192.0.2.1^\n@@||192.0.2.1^\n",
+            "||a.example.com^$dnstype=AAAA\n@@||a.example.com^$dnstype=A\n",
+            "@@/^anything/\n@@||x.example.com^$client=kid\n",
+            "||direct.example\n/^ads[0-9]+\\./\n@@||ok.example.com^|\n@@||ok.example.org^\n",
+        ] {
+            assert_eq!(check(text), [], "{text}");
+        }
+    }
+
+    #[test]
+    fn refuses_more_exceptions_than_a_feed_applies() {
+        let mut text = String::from("||example.com^\n@@||ok.example.com^\n");
+        for i in 0..MAX_LOCAL_EXCEPTIONS {
+            text.push_str(&format!("@@||n{i}.other.org^\n"));
+        }
+        assert!(checked(&text).unwrap_err().contains("exceptions"));
+    }
+
+    #[test]
+    fn names_the_first_exception_past_the_cap() {
+        let mut text = String::from("||example.com^\n");
+        for i in 0..=picket_rules::exclusion::MAX_EXCLUSIONS {
+            text.push_str(&format!("@@||n{i:05}.example.com^\n"));
+        }
+        let l = check(&text);
+        assert_eq!(l.len(), 1);
+        assert_eq!((l[0].line, l[0].cause), (1026, Unsupported::TooMany));
+        // A block below the name they all share.
+        let globs = |i| format!("@@||x{i:05}*.example.com^|\n");
+        let text: String = (0..=picket_rules::exclusion::MAX_EXCLUSIONS).map(globs).collect();
+        let l = check(&format!("||www.example.com^\n{text}"));
+        assert_eq!(
+            l.iter().map(|l| l.cause).collect::<Vec<_>>(),
+            [Unsupported::TooMany]
+        );
+    }
+}

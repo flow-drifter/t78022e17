@@ -408,12 +408,12 @@ describe("rewrite precedence in query Block action", () => {
     expect(screen.getByRole("tooltip")).toHaveTextContent("No compatible manual feed covers this profile.");
   });
 
-  it("excludes an earlier bundle bypassed by an exception and rechecks on submit when bundle order changes", () => {
+  it("excludes a feed whose own exception would cancel the rule and rechecks on submit when bundle order changes", () => {
     const demo = session();
     const data = demo.read();
     const rewriteLog = data.queries.find((q) => q.profile === "kids" && q.qname === "search.example.com" && q.decision === "rewrite")!;
 
-    // An exception in block-common bypasses it so block-kids's rewrite still wins.
+    // manual-block's own exception would cancel a block added to it; another feed's block stands.
     const bypassedDemo = session();
     bypassedDemo.addRule("manual-block", "@@||search.example.com^");
     const bypassedResolved = resolvePermanentRuleDestinations(
@@ -423,9 +423,9 @@ describe("rewrite precedence in query Block action", () => {
       "search.example.com",
       rewriteLog,
     );
-    expect(bypassedResolved.choices).toEqual([]);
+    expect(bypassedResolved.choices.map((c) => c.feed.id)).toEqual(["canaries"]);
     expect(bypassedResolved.overridden.map((c) => c.feed.id)).toEqual(
-      expect.arrayContaining(["manual-block", "canaries", "kids-video", "kids-social"]),
+      expect.arrayContaining(["manual-block", "kids-video", "kids-social"]),
     );
 
     // Open Block while block-common precedes block-kids, then reorder Kids before submitting.

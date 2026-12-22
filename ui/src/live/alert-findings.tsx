@@ -23,7 +23,7 @@ import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
-import { CrossFeedCancellations } from "./alert-cancellations";
+import { BundleCancellations } from "./alert-cancellations";
 import { PublicSuffixGuardrail } from "./alert-public-suffixes";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
 import {
@@ -1323,6 +1323,22 @@ function crossFeedCancellationFacts(d: Record<string, unknown>): FactRow[] {
   return rows;
 }
 
+function unsupportedExceptionFacts(d: Record<string, unknown>): FactRow[] {
+  const rows: FactRow[] = [{ label: "Finding", value: "Exceptions this block bundle can't fully apply" }];
+  const exceptions = numVal(d, "cancellers");
+  const blocks = numVal(d, "cancellations");
+  const own = numVal(d, "own_name");
+  if (exceptions !== undefined) rows.push({ label: "Exceptions", value: fmt(exceptions) });
+  if (own !== undefined) rows.push({ label: "Whose own name stays blocked", value: fmt(own) });
+  if (blocks !== undefined) {
+    rows.push({
+      label: "Blocks left in place",
+      value: boolVal(d, "exhaustive") === false ? `At least ${fmt(blocks)}` : fmt(blocks),
+    });
+  }
+  return rows;
+}
+
 function publicSuffixGuardrailFacts(d: Record<string, unknown>): FactRow[] {
   const rows: FactRow[] = [{ label: "Finding", value: "Public suffix rules blocked" }];
   const section = strVal(d, "section");
@@ -1388,14 +1404,15 @@ function buildGuardrailFacts(
   if (warning === "cancel_scan_skipped") {
     const limit = numVal(d, "limit");
     return [
-      { label: "Check", value: "Cross-feed cancellation scan skipped" },
+      { label: "Check", value: "Exception scan skipped" },
       ...(limit !== undefined ? [{ label: "Exception limit", value: fmt(limit) }] : []),
     ];
   }
   if (warning === "cancel_scan_incomplete") {
-    return [{ label: "Check", value: "Cross-feed cancellation scan incomplete" }];
+    return [{ label: "Check", value: "Exception scan incomplete" }];
   }
   if (warning === "cross_feed_cancellation") return crossFeedCancellationFacts(d);
+  if (warning === "unsupported_exception") return unsupportedExceptionFacts(d);
   if (warning === "public_suffix") return publicSuffixGuardrailFacts(d);
   return genericGuardrailFacts(warning, d, flagged);
 }
@@ -1421,6 +1438,7 @@ export function BundleGuardrailSection({
   const added = strArray(d, "added");
   const addedCount = numVal(d, "added_count");
   const isCrossFeedCancellation = warning === "cross_feed_cancellation";
+  const isUnsupportedException = warning === "unsupported_exception";
   const isPublicSuffix = warning === "public_suffix";
   const facts = buildGuardrailFacts(warning, d, flagged);
   const moreSuffixesNoun = more === 1 ? "suffix" : "suffixes";
@@ -1428,7 +1446,9 @@ export function BundleGuardrailSection({
 
   return (
     <>
-      {isCrossFeedCancellation && <CrossFeedCancellations key={alert.id} alert={alert} />}
+      {(isCrossFeedCancellation || isUnsupportedException) && (
+        <BundleCancellations key={alert.id} alert={alert} unsupported={isUnsupportedException} />
+      )}
       {isPublicSuffix && <PublicSuffixGuardrail key={alert.id} alert={alert} flagged={flagged} />}
       <Section
         title={warning === "patterns_over_budget" ? "Pattern admission" : "Bundle guardrail"}
@@ -1443,7 +1463,7 @@ export function BundleGuardrailSection({
           <p className="under">The matcher reserves 25% for cache growth. Admission cost determines which patterns fit and can exceed the memory used on a gateway. Gateway memory limits still apply.</p>
         )}
         <BoundedSamples title="Scan gaps" items={reasons} />
-        {!isCrossFeedCancellation && (
+        {!isCrossFeedCancellation && !isUnsupportedException && (
           <BoundedSamples title="Dropped pattern samples" items={sample} total={numVal(d, "count")} flagged={flagged} />
         )}
         {showMorePublicSuffixes && (

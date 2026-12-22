@@ -128,6 +128,8 @@ pub struct ConfigStore {
     refs_retry: Arc<RefsRetry>,
     /// Runs on the writer after every commit, before the generation moves on ([`Self::on_commit`]).
     on_commit: Arc<std::sync::OnceLock<CommitHook>>,
+    /// Refuses a change for what the model alone can't tell ([`Self::check_changes`]).
+    change_check: Arc<std::sync::OnceLock<ChangeCheck>>,
     /// Dials through core's named proxies (#66, [`routes`]).
     dialer: Arc<routes::ProxyDialer>,
     /// Sender-specific kernel route checker for Core's own outbound traffic.
@@ -140,6 +142,29 @@ pub struct ConfigStore {
 /// again on the writer, from the connection that just committed, before anything sees the new
 /// generation ([`ConfigStore::on_commit`]).
 pub type CommitHook = Arc<dyn Fn(&rusqlite::Connection) + Send + Sync>;
+
+/// The errors a change from the first model to the second brings, read in its transaction
+/// ([`ConfigStore::check_changes`]).
+pub type ChangeCheck =
+    Arc<dyn Fn(&rusqlite::Connection, &Model, &Model) -> anyhow::Result<Vec<Issue>> + Send + Sync>;
+
+/// Refuses a change the installed check finds errors in.
+fn run_check(
+    check: &std::sync::OnceLock<ChangeCheck>,
+    c: &rusqlite::Connection,
+    before: &Model,
+    after: &Model,
+) -> CoreResult<()> {
+    let issues = match check.get() {
+        Some(check) => check(c, before, after).map_err(CoreError::Other)?,
+        None => Vec::new(),
+    };
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(CoreError::Validation(issues))
+    }
+}
 
 /// Reading the shared references again, in the background, after a commit's publication failed
 /// to read them: until a read succeeds, core's resolver and the cross-check stay stopped (fail
@@ -290,8 +315,16 @@ impl ConfigStore {
                 settings,
             }),
             on_commit: Default::default(),
+            change_check: Default::default(),
             edge_key_locks: EdgeKeyLocks::default(),
         }
+    }
+
+    /// Installs the check every later entity change runs before it commits, for refusals that need
+    /// stored data. One per store; a second install is ignored (false).
+    #[must_use = "a check that isn't installed never runs"]
+    pub fn check_changes(&self, check: ChangeCheck) -> bool {
+        self.change_check.set(check).is_ok()
     }
 
     /// Per-edge locks shared with the log writer to order partition commits with key changes.
@@ -525,6 +558,7 @@ impl ConfigStore {
         let modules = self.modules.clone();
         let clock = self.clock.clone();
         let edge_key_locks = self.edge_key_locks.clone();
+        let check = self.change_check.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
@@ -547,6 +581,7 @@ impl ConfigStore {
                     .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
                 let mut out = store::apply_selected(&tx, clock.now(), kind, op, &actor, opts, &modules)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                run_check(&check, &tx, &before, &after)?;
                 let read = read(&tx, &out)?;
                 tx.commit()?;
                 drop(edge_key_guard);
@@ -562,9 +597,11 @@ impl ConfigStore {
     pub async fn preview(&self, proposed: Proposed, opts: store::SaveOpts) -> CoreResult<Model> {
         let modules = self.modules.clone();
         let clock = self.clock.clone();
+        let check = self.change_check.clone();
         self.db
             .write(move |c| {
                 let tx = c.transaction()?;
+                let before = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let (now, actor) = (clock.now(), Actor::ui(None));
                 match proposed {
                     Proposed::Entity(kind, op) => {
@@ -575,7 +612,9 @@ impl ConfigStore {
                     }
                 }
                 // Dropped, so rolled back.
-                store::load_selected(&tx, None, &modules).map_err(CoreError::Other)
+                let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
+                run_check(&check, &tx, &before, &after)?;
+                Ok(after)
             })
             .await
     }
@@ -596,6 +635,23 @@ impl ConfigStore {
                 Ok::<_, CoreError>(out)
             })
             .await
+    }
+
+    /// [`Self::change`] for one a reader asked for: refused as an entity change is
+    /// ([`Self::check_changes`]).
+    pub async fn change_checked<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> CoreResult<T> + Send + 'static,
+    ) -> CoreResult<T> {
+        let (modules, check) = (self.modules.clone(), self.change_check.clone());
+        self.change(move |tx| {
+            let load = || store::load_selected(tx, None, &modules).map_err(CoreError::Other);
+            let before = load()?;
+            let out = f(tx)?;
+            run_check(&check, tx, &before, &load()?)?;
+            Ok(out)
+        })
+        .await
     }
 
     /// [`Self::change`] for a transaction that may find nothing to change: the change is

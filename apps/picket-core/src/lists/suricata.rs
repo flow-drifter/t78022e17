@@ -41,10 +41,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use flate2::{Compression, GzBuilder};
-use picket_bundle::head::{Head, verify_blob};
+use picket_bundle::Value;
+use picket_bundle::head::{Head, RICH, verify_blob};
 use picket_bundle::ips::{IpShardId, Run};
 use picket_bundle::patterns::PatternSegment;
+use picket_bundle::reader::load_rich;
+use picket_bundle::rich::RichSegment;
 use picket_rules::compile::decide_keys;
+use picket_rules::rule::RichRule;
 use picket_rules::{Flags, RuleName};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -383,6 +387,63 @@ fn is_proper_descendant(child: &str, parent: &str) -> bool {
         && child.as_bytes().get(parent.len()) == Some(&b'.')
 }
 
+/// The blocks of a key that their own feed's exceptions exempt names below it from
+/// ([`picket_rules::exclusion`]).
+#[derive(Clone, Debug, Default)]
+struct Narrowed {
+    /// Their forms.
+    flags: Flags,
+    /// The first exempt names, reversed.
+    names: Vec<String>,
+}
+
+impl Narrowed {
+    /// Those of set `idx`, when no rule of the set has any other condition.
+    fn of(rich: &RichSegment, idx: u32) -> Option<Narrowed> {
+        let mut out = Narrowed::default();
+        for &r in rich.set(idx) {
+            let rule = rich.rule(r)?.to_rich_rule();
+            let (flags, except) = (rule.flags, rule.except.clone());
+            let only = RichRule {
+                flags,
+                except: except.clone(),
+                ..RichRule::default()
+            };
+            if except.is_empty() || rule != only {
+                return None;
+            }
+            out.flags |= flags;
+            let named = [&except.exact, &except.below, &except.subtree, &except.ordinary];
+            let globs = except.globs.iter().map(|g| picket_rules::name::reverse_dotted(g));
+            out.names
+                .extend(named.into_iter().flatten().map(RuleName::reversed).chain(globs));
+        }
+        out.names.truncate(MAX_INTERFERING);
+        Some(out)
+    }
+}
+
+/// Exempt names, or keys below one, that a narrowed key's report names.
+const MAX_INTERFERING: usize = 16;
+
+/// Whether a key's plain rules cover its exact name, and its subtree, below ancestors with `up`;
+/// `narrowed`: its blocks with holes in their subtree, which hold for the name alone.
+fn plain_emits(purpose: BundlePurpose, flags: Flags, narrowed: Flags, up: Flags) -> (bool, bool) {
+    match purpose {
+        BundlePurpose::Block => {
+            let exact = decide_keys(flags.union(narrowed), up).is_some_and(|d| !d.level.is_allow());
+            let subs = decide_keys(Flags::NONE, flags.union(up)).is_some_and(|d| !d.level.is_allow());
+            (exact, subs)
+        }
+        BundlePurpose::Allow => {
+            let exact = !flags.exact().is_empty() || !up.subs().is_empty();
+            let subs = !flags.subs().is_empty() || !up.subs().is_empty();
+            (exact, subs)
+        }
+        _ => (false, false),
+    }
+}
+
 struct PendingKey {
     rev_key: String,
     /// Exclusive upper bound of every descendant (`format!("{rev_key}/")`, since `'/' == '.' + 1`).
@@ -405,6 +466,7 @@ struct DomainEmitter {
     stack: Vec<PendingKey>,
     has_override_patterns: bool,
     patterns: Option<Arc<PatternSegment>>,
+    rich: Option<Arc<RichSegment>>,
     stats: SuricataStats,
     coverage: CoverageCandidates,
 }
@@ -413,6 +475,7 @@ impl DomainEmitter {
     fn new(
         purpose: BundlePurpose,
         patterns: Option<Arc<PatternSegment>>,
+        rich: Option<Arc<RichSegment>>,
         has_override_patterns: bool,
         omitted_patterns: u64,
     ) -> Self {
@@ -425,12 +488,24 @@ impl DomainEmitter {
             stack: Vec::new(),
             has_override_patterns,
             patterns,
+            rich,
             stats,
             coverage: CoverageCandidates::default(),
         }
     }
 
-    fn push(&mut self, rev_key: String, flags: Flags, sink: &mut dyn DomainSink) -> Result<()> {
+    fn push(&mut self, rev_key: String, value: Value, sink: &mut dyn DomainSink) -> Result<()> {
+        let mut flags = value.flags();
+        // A dataset can't hold a subtree with holes: such a block keeps its exact name.
+        let narrowed = self
+            .rich
+            .as_ref()
+            .zip(value.rich_idx())
+            .and_then(|(rich, idx)| Narrowed::of(rich, idx))
+            .unwrap_or_default();
+        if !narrowed.flags.is_empty() {
+            flags = flags.without(Flags::HAS_RICH);
+        }
         while self
             .stack
             .last()
@@ -450,7 +525,7 @@ impl DomainEmitter {
                 ancestor_rich |= entry.rich_affected;
                 if interferes {
                     entry.descendant_interfered = true;
-                    if entry.interfering_descendants.len() < 16 {
+                    if entry.interfering_descendants.len() < MAX_INTERFERING {
                         entry.interfering_descendants.push(rev_key.clone());
                     }
                 }
@@ -472,30 +547,20 @@ impl DomainEmitter {
             }
             (false, false)
         } else {
-            match self.purpose {
-                BundlePurpose::Block => {
-                    let exact = decide_keys(flags, up).is_some_and(|d| !d.level.is_allow());
-                    let subs = decide_keys(Flags::NONE, flags.union(up)).is_some_and(|d| !d.level.is_allow());
-                    (exact, subs)
-                }
-                BundlePurpose::Allow => {
-                    let exact = !flags.exact().is_empty() || !up.subs().is_empty();
-                    let subs = !flags.subs().is_empty() || !up.subs().is_empty();
-                    (exact, subs)
-                }
-                _ => (false, false),
-            }
+            plain_emits(self.purpose, flags, narrowed.flags, up)
         };
+        // The subtree goes unless another block covers it, and the report says why.
+        let holes = !emit_subs && !rich_affected && narrowed.flags.intersects(Flags::ALL_SUBS);
         let hi = format!("{rev_key}/");
         self.stack.push(PendingKey {
             rev_key,
             hi,
             flags,
             rich_affected,
-            descendant_interfered: false,
-            interfering_descendants: Vec::new(),
+            descendant_interfered: holes,
+            interfering_descendants: if holes { narrowed.names } else { Vec::new() },
             emit_exact,
-            emit_subs,
+            emit_subs: emit_subs || holes,
         });
         Ok(())
     }
@@ -1598,10 +1663,23 @@ impl SuricataJob {
             patterns = Some(Arc::new(parsed));
         }
 
+        let rich = match head.segment(RICH) {
+            Some(id) if self.purpose == BundlePurpose::Block => {
+                let (dd, id) = (self.state.data_dir.clone(), id.to_string());
+                let parsed = tokio::task::spawn_blocking(move || -> Result<Arc<RichSegment>> {
+                    let bytes = fs::read(crate::blobs::path(&dd, &id)?).context("read rich.json")?;
+                    load_rich(&id, &bytes).map_err(|e| anyhow!("rich.json: {e:?}"))
+                })
+                .await??;
+                Some(parsed)
+            }
+            _ => None,
+        };
+
         // Pin one immutable key-set view for the entire walk.
         let reg = self.state.keys.registry().clone();
         let view = reg.view(&self.bundle);
-        let emitter = DomainEmitter::new(self.purpose, patterns, has_override, omitted_patterns);
+        let emitter = DomainEmitter::new(self.purpose, patterns, rich, has_override, omitted_patterns);
         let datasets = TempDatasets::new(super::dir(&self.state.data_dir), &self.bundle);
 
         if has_key_shards {
@@ -1649,8 +1727,7 @@ impl SuricataJob {
             while n < KEYS_PER_STEP {
                 match map_store_res(&reg, &view, walk.pull())? {
                     Some((rev_key, rec)) => {
-                        let flags = picket_bundle::Value::from_stored(rec.value).flags();
-                        emitter.push(rev_key, flags, &mut datasets)?;
+                        emitter.push(rev_key, Value::from_stored(rec.value), &mut datasets)?;
                         n += 1;
                     }
                     None => {
@@ -2131,7 +2208,7 @@ mod tests {
 
     #[test]
     fn laminar_stack_handles_hyphens_exceptions_subdomains_and_rich() {
-        let mut emitter = DomainEmitter::new(BundlePurpose::Block, None, false, 0);
+        let mut emitter = DomainEmitter::new(BundlePurpose::Block, None, None, false, 0);
         let mut sink = MemSink::default();
         // Input in strict ASCII reversed-domain order (note '-' (45) < '.' (46)).
         let keys = [
@@ -2147,7 +2224,7 @@ mod tests {
             ("4.3.2.1", Flags::B_EXACT),
         ];
         for (k, f) in keys {
-            emitter.push(k.to_string(), f, &mut sink).unwrap();
+            emitter.push(k.to_string(), Value::new(f, 0), &mut sink).unwrap();
         }
         emitter.finish(&mut sink).unwrap();
 
@@ -2163,7 +2240,7 @@ mod tests {
 
     #[test]
     fn allow_bundle_emits_any_level_flags() {
-        let mut emitter = DomainEmitter::new(BundlePurpose::Allow, None, false, 0);
+        let mut emitter = DomainEmitter::new(BundlePurpose::Allow, None, None, false, 0);
         let mut sink = MemSink::default();
         for (k, f) in [
             ("com.both", Flags::B_EXACT | Flags::B_SUBS),
@@ -2171,7 +2248,7 @@ mod tests {
             ("com.rich", Flags::B_EXACT | Flags::HAS_RICH),
             ("com.subs", Flags::B_SUBS),
         ] {
-            emitter.push(k.to_string(), f, &mut sink).unwrap();
+            emitter.push(k.to_string(), Value::new(f, 0), &mut sink).unwrap();
         }
         emitter.finish(&mut sink).unwrap();
         assert_eq!(sink.exact, vec!["exact.com"]);

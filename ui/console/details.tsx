@@ -573,7 +573,7 @@ export function formatBundleCheckResult(
   const outcome = outcomeName(result.outcome);
   if (outcome === "none") return noMatchResult(result.matches.length);
   if (outcome === "exception") {
-    return ["Exception", source ? `Exception in ${source} passes over this bundle.` : "An exception in this bundle passes over this name."];
+    return ["Exception", source ? `Exception in ${source} cancels that feed's block.` : "An exception cancels its own feed's block of this name."];
   }
   if (outcome === "rewrite" || outcome === "host_mapping") return formatRewriteBundleCheck(result, source);
   if (outcome === "block") {

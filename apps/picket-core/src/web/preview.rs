@@ -16,11 +16,12 @@ use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::error::{ApiError, ApiJson, ApiResult};
-use crate::compiler::source::{OrderKey, PreviewSpecials, Row, View, reference_matcher};
+use crate::compiler::source::{LocalByFeed, OrderKey, PreviewSpecials, Row, View, cuts, reference_matcher};
 use crate::compiler::spec::{self, Spec};
 use crate::config::Model;
 use crate::logs::{protection, replay};
 use crate::state::SharedState;
+use picket_rules::exclusion::is_local_exception;
 
 const MAX_RECORDS: usize = 64;
 const MAX_SAMPLE_BYTES: usize = 16 * 1024;
@@ -136,6 +137,8 @@ struct Evaluator<'a> {
     specials: BTreeMap<String, PreviewSpecials>,
     /// Changed bundles' matchers, by bundle, reused while a stage loads the same rows.
     matchers: BTreeMap<String, Vec<BuiltMatcher>>,
+    /// Each changed bundle's feeds' own exceptions ([`View::local_exceptions`]).
+    locals: BTreeMap<String, Option<Rc<LocalByFeed>>>,
     /// Decisions by (bundle, value, type): provider scopes and repeated values reuse them.
     decided: HashMap<(String, replay::Value, u16), BundleDecision>,
     /// Changed-bundle matchers built in this evaluation.
@@ -171,6 +174,7 @@ impl<'a> Evaluator<'a> {
             proposed_specs: BTreeMap::new(),
             specials: BTreeMap::new(),
             matchers: BTreeMap::new(),
+            locals: BTreeMap::new(),
             decided: HashMap::new(),
             #[cfg(test)]
             matcher_builds: 0,
@@ -256,6 +260,7 @@ impl Evaluator<'_> {
         bundle: &str,
         spec: &Spec,
         rows: &[Row],
+        cuts: HashMap<usize, String>,
     ) -> Rc<picket_rules::BundleMatcher> {
         let built = self.matchers.entry(bundle.into()).or_default();
         if let Some(i) = built.iter().position(|b| b.holds(rows)) {
@@ -266,6 +271,7 @@ impl Evaluator<'_> {
         }
         let matcher = Rc::new(
             reference_matcher(spec.purpose, rows)
+                .with_cuts(cuts)
                 .with_regex_budget(spec.pattern_budget)
                 .with_public_suffix_list(crate::psl::rules_list()),
         );
@@ -324,6 +330,31 @@ impl Evaluator<'_> {
         Ok((out, detail))
     }
 
+    /// The blocks among a changed bundle's `rows` past the cap on exceptions, only where an exception
+    /// could decide.
+    fn proposed_cuts(
+        &mut self,
+        bundle: &str,
+        view: &View<'_>,
+        rows: &[Row],
+    ) -> ApiResult<HashMap<usize, String>> {
+        if !rows.iter().any(|r| is_local_exception(&r.rule)) {
+            return Ok(HashMap::new());
+        }
+        let local = match self.locals.get(bundle) {
+            Some(l) => l.clone(),
+            None => {
+                let l = view
+                    .local_exceptions(self.c, &mut 0)
+                    .map_err(anyhow::Error::from)?
+                    .map(|(l, _)| Rc::new(l));
+                self.locals.insert(bundle.into(), l.clone());
+                l
+            }
+        };
+        Ok(local.map(|l| cuts(&l, rows)).unwrap_or_default())
+    }
+
     fn decide(
         &mut self,
         bundle: &str,
@@ -380,7 +411,8 @@ impl Evaluator<'_> {
             if bad > 0 {
                 self.incomplete("Proposed rule inputs include unreadable rules");
             }
-            let matcher = self.proposed_matcher(bundle, &spec, &rows);
+            let cut = self.proposed_cuts(bundle, &view, &rows)?;
+            let matcher = self.proposed_matcher(bundle, &spec, &rows, cut);
             let r = self.ctx.eval_with(&matcher, value, qt);
             if let Some(row) = self
                 .ctx

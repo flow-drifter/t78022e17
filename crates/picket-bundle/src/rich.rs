@@ -1,5 +1,6 @@
 //! `rich.json` (bundles.md §4): the bundle's modifier rules (`$dnstype`, `$client`, `$ctag`,
-//! `$denyallow`, `$dnsrewrite`, conditionally `$badfilter`ed rules) and host-IP mappings.
+//! `$denyallow`, `$dnsrewrite`, conditionally `$badfilter`ed rules), host-IP mappings and the blocks
+//! their own feed exempts names from (`except`).
 //!
 //! ```jsonc
 //! {"format": 1,
@@ -220,6 +221,15 @@ fn rich_rule_heap_bytes(r: &RichRule) -> usize {
     if let Some(rw) = &r.dnsrewrite {
         total = total.saturating_add(rewrite_bytes(rw));
     }
+    for names in [
+        &r.except.exact,
+        &r.except.below,
+        &r.except.subtree,
+        &r.except.ordinary,
+    ] {
+        total = total.saturating_add(denyallow_bytes(names, names.capacity()));
+    }
+    total = total.saturating_add(str_vec_bytes(&r.except.globs, r.except.globs.capacity()));
     total = total.saturating_add(vec_bytes::<Suppressor>(r.unless.capacity()));
     for s in &r.unless {
         if let Some(c) = &s.dnstype {
@@ -1187,6 +1197,16 @@ mod tests {
                 denyallow: vec![RuleName::parse("allow.example").unwrap()],
                 denyallow_entities: vec![EntityExpansion::unexpanded("google")],
             }],
+            except: picket_rules::exclusion::Exclusions {
+                exact: vec![RuleName::parse("a.example").unwrap()],
+                below: vec![
+                    RuleName::parse("b.example").unwrap(),
+                    RuleName::parse("c.example").unwrap(),
+                ],
+                subtree: vec![RuleName::parse("d.example").unwrap()],
+                ordinary: vec![RuleName::parse("e.example").unwrap()],
+                globs: vec!["f*.g.example".into()],
+            },
         };
         let v4_rule = RichRule {
             flags: Flags::B_EXACT,

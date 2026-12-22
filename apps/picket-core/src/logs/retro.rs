@@ -689,6 +689,7 @@ impl<'a> StepMatch<'a> {
             matcher,
             partial: false,
             left_out: Vec::new(),
+            cuts: HashMap::new(),
         });
         self.evals.insert(entry.entry, c.clone());
         c

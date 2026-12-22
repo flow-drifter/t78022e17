@@ -66,13 +66,13 @@ describe("the order the edge consults a profile's lists in", () => {
     const p = run({ block: ["b1", "b2"] }, { b1: exception, b2: block });
     expect(p.decision).toEqual({ kind: "block", bundle: "b2" });
     expect(results(p)).toEqual(["block_bundle:b1=exception", "block_bundle:b2=decides"]);
-    expect(p.steps[0]!.note).toMatch(/passes over this bundle only/);
+    expect(p.steps[0]!.note).toMatch(/cancelled its own feed's block/);
   });
 
   it("an exception with no later match is 'no rule that blocks', named with the bundle of the exception", () => {
     const p = run({ block: ["b1", "b2"] }, { b1: exception, b2: none });
     expect(p.decision).toEqual({ kind: "none", exception: "b1" });
-    expect(headline(p, "ads.example", "Kids")).toBe("With today's list content, the lists of profile Kids have no rule that blocks ads.example: an exception in b1 passes over that bundle, and no other block bundle matches.");
+    expect(headline(p, "ads.example", "Kids")).toBe("With today's list content, the lists of profile Kids have no rule that blocks ads.example: an exception in b1 cancelled its own feed's block, and nothing else blocks it.");
   });
 
   it("no match anywhere is 'no rule', with the caveats that keep it from reading as 'allowed'", () => {

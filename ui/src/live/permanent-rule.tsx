@@ -37,7 +37,8 @@ export interface ActiveLiveRewrite {
   bundleName: string;
   index: number;
   kind: "rewrite" | "host_mapping";
-  bypassed: ReadonlySet<string>;
+  /** Per bundle, the feeds with an exception for the name, which cancels a block they'd add. */
+  exempt: ReadonlyMap<string, ReadonlySet<string>>;
   feedName?: string;
 }
 
@@ -135,6 +136,7 @@ function feedAcceptsRuleType(feed: FeedDef, ruleType: PermanentRuleType): boolea
   return ruleType === "ip" ? feed.modes?.ip?.mode !== "drop" : feed.modes?.dns?.mode !== "drop";
 }
 
+/** An allow line also lifts its own feed's blocks in the block bundles that hold the feed. */
 function addAllowElsewhereReach(
   elsewhere: RuleReach["elsewhere"],
   bundles: Set<string>,
@@ -166,43 +168,28 @@ function effectiveReachBundleAndProfileIds(action: Action, reach: RuleReach): {
   };
 }
 
+/**
+ * Whether a rule in a destination reaching `reach` changes the answer asked about. For an allow only
+ * an allow bundle does: an exception in a block bundle lifts blocks of its own feed alone, and the
+ * name is blocked by another one.
+ */
 function destinationMatchesContext(
-  action: Action,
   reach: RuleReach,
-  profiles: readonly ProfileDef[],
   log?: PermanentRuleLogContext,
   blockingReach?: RuleReach,
 ): { matches: boolean; uncovered: RuleReach["profiles"] } {
   const direct = new Set(reach.profiles.map(({ profile }) => profile.id));
-  const exceptions = new Set(
-    reach.elsewhere
-      .filter(({ bundle }) => action === "allow" && (bundle.purpose ?? "block") === "block")
-      .map(({ bundle }) => bundle.id),
-  );
-  if (log) {
-    const blockedBy = (log.reason as { bundle?: string } | null | undefined)?.bundle;
-    const local =
-      Boolean(blockedBy) &&
-      exceptions.has(blockedBy) &&
-      profiles.some((p) => p.id === log.profile && (p.block ?? []).includes(blockedBy ?? ""));
-    return { matches: local || direct.has(log.profile ?? ""), uncovered: [] };
-  }
+  if (log) return { matches: direct.has(log.profile ?? ""), uncovered: [] };
   if (blockingReach) {
     const coversProfile = blockingReach.profiles.some(({ profile }) => direct.has(profile.id));
-    const coversBundle = blockingReach.bundles.some((b) => exceptions.has(b.id));
-    if (!coversProfile && !coversBundle) return { matches: false, uncovered: [] };
+    if (!coversProfile) return { matches: false, uncovered: [] };
     const uncovered = blockingReach.profiles.filter(
       ({ profile }) =>
-        !direct.has(profile.id) &&
-        blockingReach.bundles.some((b) => (profile.block ?? []).includes(b.id ?? "") && !exceptions.has(b.id)),
+        !direct.has(profile.id) && blockingReach.bundles.some((b) => (profile.block ?? []).includes(b.id ?? "")),
     );
     return { matches: true, uncovered };
   }
-  const hasEffectiveReach =
-    reach.profiles.length > 0 ||
-    (action === "allow" &&
-      reach.elsewhere.some(({ bundle, profiles: bp }) => (bundle.purpose ?? "block") === "block" && bp.length > 0));
-  return { matches: hasEffectiveReach, uncovered: [] };
+  return { matches: reach.profiles.length > 0, uncovered: [] };
 }
 
 function activeRewriteKind(
@@ -227,14 +214,11 @@ function findActiveLiveRewrite(
 ): ActiveLiveRewrite | null {
   const blockOrder = profile?.block ?? [];
   const blockResponseType = profile?.block_response?.type ?? "null_ip";
-  const bypassed = new Set<string>();
+  const exempt = new Map<string, ReadonlySet<string>>();
   for (const [index, bundleId] of blockOrder.entries()) {
     const res = Object.hasOwn(explanations, bundleId) ? explanations[bundleId] : undefined;
     if (!res) continue;
-    if (outcomeName(res.outcome) === "exception") {
-      bypassed.add(bundleId);
-      continue;
-    }
+    exempt.set(bundleId, new Set(res.matches.filter((m) => m.rule.startsWith("@@")).map((m) => m.feed)));
     // Keep scanning past `block` outcomes so destinations in a later rewriting bundle stay
     // excluded (matching `ui/console/query.tsx`).
     const rewriteKind = activeRewriteKind(blockResponseType, qtype, res.outcome);
@@ -246,7 +230,7 @@ function findActiveLiveRewrite(
       bundleName: bundles.find((b) => b.id === bundleId)?.name || bundleId,
       index,
       kind: rewriteKind,
-      bypassed,
+      exempt,
       feedName: feedId ? (feeds.find((f) => f.id === feedId)?.name || feedId) : undefined,
     };
   }
@@ -261,7 +245,7 @@ function beatsActiveRewrite(
   return choice.reach.bundles.some((b) => {
     if (!b.id) return false;
     const idx = blockOrder.indexOf(b.id);
-    if (idx < 0 || rewrite.bypassed.has(b.id)) return false;
+    if (idx < 0 || rewrite.exempt.get(b.id)?.has(choice.feed.id)) return false;
     // Inside a single bundle, `$dnsrewrite` runs before network block rules, whereas network
     // block rules run before host-IP mappings (crates/picket-rules/src/matcher.rs).
     return rewrite.kind === "host_mapping" ? idx <= rewrite.index : idx < rewrite.index;
@@ -293,7 +277,7 @@ export function eligibleLiveManualFeeds(
 
     const effectiveBundles = policyBundles.filter((b) => bundleTakesFeedRuleType(b, feed, feedId, ruleType));
     const reach = ruleReach(action, feedId, effectiveBundles, [...profiles]);
-    const check = destinationMatchesContext(action, reach, profiles, log, blockingReach);
+    const check = destinationMatchesContext(reach, log, blockingReach);
     if (!check.matches) continue;
 
     const ids = effectiveReachBundleAndProfileIds(action, reach);
@@ -533,7 +517,7 @@ function RuleReachSummary({
           <FactList
             key={bundle.id}
             rows={[
-              { label: "Exception in", value: `${escapeControl(bundle.name || bundle.id || "")} only` },
+              { label: "Lifts this feed's own blocks in", value: escapeControl(bundle.name || bundle.id || "") },
               { label: "Used by", value: profiles.length ? profileListText(profiles) : "No profiles" },
             ]}
           />

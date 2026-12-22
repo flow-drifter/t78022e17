@@ -765,7 +765,8 @@ impl View<'_> {
             .filter(|r| domain_key(&r.rule).as_deref() == Some(key.key.as_str()))
             .cloned()
             .collect();
-        let standing = standing(spec.isolates_feeds(), &at_key);
+        let local = self.env.caches.local(self.env.c, hot)?;
+        let standing = standing(local.as_deref(), &at_key);
         if spec.purpose != BundlePurpose::Block || !standing.plain {
             return Ok(KeyTier::Hot);
         }

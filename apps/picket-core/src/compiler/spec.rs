@@ -26,7 +26,7 @@ use crate::entries::{Entries, Snapshot};
 
 /// Included in every definition hash. Version 4 resolves `$badfilter` within each feed of a block
 /// bundle. The shard and segment codecs are unchanged.
-pub const COMPILER_VERSION: u32 = 4;
+pub const COMPILER_VERSION: u32 = 5;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

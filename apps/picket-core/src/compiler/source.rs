@@ -15,6 +15,8 @@ use std::hash::Hash;
 use std::ops::ControlFlow;
 
 use picket_rules::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
+use picket_rules::exclusion::{LocalExceptions, Reach, is_local_exception};
+use picket_rules::flags::Level;
 use picket_rules::name::reverse_dotted;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
 use rusqlite::Connection;
@@ -366,6 +368,16 @@ impl<'a> View<'a> {
         Ok(out)
     }
 
+    /// The members' `$badfilter` rules, or the cap when there are more.
+    pub fn badfilters(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        self.select(c, Special::Badfilters, cap, bad, Rule::is_badfilter)
+    }
+
     /// The entries `sel` takes, of every feed, as the rows `keep` accepts, in bundle order;
     /// `Err(cap)` when there are more than `cap`.
     fn select(
@@ -473,9 +485,9 @@ impl<'a> View<'a> {
         })
     }
 
-    /// The rules that can cancel rules of other feeds, for the cross-feed guardrail: every
-    /// exception (any `@@` level) and, unless the bundle isolates its feeds
-    /// ([`Spec::isolates_feeds`]), every `$badfilter` rule.
+    /// The rules the cancellation guardrail scans: every exception (any `@@` level) and
+    /// `$badfilter` rule; in a bundle that isolates its feeds ([`Spec::isolates_feeds`]), the
+    /// exceptions its feeds' `$badfilter` rules leave, for some queries at least.
     pub fn cancellers(
         &self,
         c: &Connection,
@@ -484,13 +496,17 @@ impl<'a> View<'a> {
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         let isolated = self.spec.isolates_feeds();
         let mut a = match self.select(c, Special::Exceptions, cap, bad, |r| {
-            !r.kind.is_browser() && !(isolated && r.is_badfilter())
+            !r.kind.is_browser() && (!isolated || is_local_exception(r) || r.is_badfilter())
         })? {
-            Ok(v) if isolated => return Ok(Ok(v)),
+            Ok(v) if isolated => {
+                let mut v = standing_rows(true, v);
+                v.retain(|r| is_local_exception(&r.rule));
+                return Ok(Ok(v));
+            }
             Ok(v) => v,
             Err(n) => return Ok(Err(n)),
         };
-        let b = match self.select(c, Special::Badfilters, cap, bad, Rule::is_badfilter)? {
+        let b = match self.badfilters(c, cap, bad)? {
             Ok(v) => v,
             Err(n) => return Ok(Err(n)),
         };
@@ -501,6 +517,72 @@ impl<'a> View<'a> {
             return Ok(Err(cap));
         }
         Ok(Ok(a))
+    }
+
+    /// The exceptions of each member feed that has any, and what of them is left out for their
+    /// number. `None` for a bundle whose feeds act as one list.
+    pub fn local_exceptions(
+        &self,
+        c: &Connection,
+        bad: &mut u64,
+    ) -> entries::Result<Option<(LocalByFeed, LeftOutExceptions)>> {
+        if !self.spec.isolates_feeds() {
+            return Ok(None);
+        }
+        let src = self.entries.open(c);
+        let (mut out, mut too_many) = (LocalByFeed::new(), LeftOutExceptions::default());
+        let mut read = 0usize;
+        for &feed in &self.pairs {
+            let mut rows: Vec<Row> = Vec::new();
+            let mut past = false;
+            // The `$badfilter` rules on exceptions are among them.
+            src.special(feed, Special::Exceptions, &mut |e| {
+                if let Some(row) = self.row(e, bad)
+                    && (is_local_exception(&row.rule) || row.rule.is_badfilter())
+                {
+                    if rows.len() >= MAX_LOCAL_EXCEPTIONS {
+                        past = true;
+                        return ControlFlow::Break(());
+                    }
+                    rows.push(row);
+                }
+                ControlFlow::Continue(())
+            })?;
+            if past {
+                too_many.feeds.push(feed.0.to_string());
+            } else if !rows.is_empty() {
+                let effects = badfilter_effects(false, &rows);
+                read = read.saturating_add(rows.len());
+                for (r, e) in rows.iter().zip(&effects) {
+                    // The scan reports one of a kind no block carries.
+                    if matches!(e, BadfilterEffect::Suppressed { .. })
+                        && let Ok(Some(reach)) = Reach::of(&r.rule)
+                    {
+                        let at = reach.anchor().reversed();
+                        too_many.conditional.push((r.feed.clone(), at));
+                    }
+                }
+                let own = rows.iter().map(|r| &r.rule).zip(&effects);
+                out.insert(feed.0.to_string(), LocalExceptions::of(own));
+            }
+        }
+        for (feed, e) in &out {
+            for key in e.crowded() {
+                let rows = self.key_rules_from(&src, &key, bad)?;
+                let own: Vec<Row> = rows.into_iter().filter(|r| r.feed == *feed).collect();
+                // Any block below a name that has too many itself carries only part of them.
+                if !cuts(&out, &own).is_empty()
+                    || e.restrict(&format!("{key}.x"), Level::Block, picket_rules::Flags::B_SUBS)
+                        .cut
+                        .is_some()
+                {
+                    too_many.blocks.push((feed.clone(), key));
+                }
+            }
+        }
+        too_many.blocks.sort();
+        too_many.unchecked = read > super::guard::MAX_CANCELLERS;
+        Ok(Some((out, too_many)))
     }
 
     /// Keyed rules whose key starts with a digit: the ones that may match an address's text
@@ -710,6 +792,59 @@ impl<'a> View<'a> {
     }
 }
 
+/// Each member feed's exceptions, for a bundle whose feeds keep them to themselves.
+pub type LocalByFeed = HashMap<String, LocalExceptions>;
+
+/// The most exceptions one feed's index holds. None of a feed with more apply: its blocks stay
+/// whole, and the build reports it.
+pub const MAX_LOCAL_EXCEPTIONS: usize = 100_000;
+
+/// The exceptions of a bundle left out for their number or a `$badfilter`, which its build reports.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOutExceptions {
+    /// Feeds with more than [`MAX_LOCAL_EXCEPTIONS`]: none of theirs applies.
+    pub feeds: Vec<String>,
+    /// Blocks (feed, reversed name) with more than [`picket_rules::exclusion::MAX_EXCLUSIONS`].
+    pub blocks: Vec<(String, String)>,
+    /// Exceptions (feed, reversed name) a conditional `$badfilter` cancels for some queries: they
+    /// apply to none.
+    pub conditional: Vec<(String, String)>,
+    /// More exceptions than the scan for unsupported ones takes: some may be.
+    pub unchecked: bool,
+}
+
+impl LeftOutExceptions {
+    pub fn count(&self) -> usize {
+        self.feeds
+            .len()
+            .saturating_add(self.blocks.len())
+            .saturating_add(self.conditional.len())
+            .saturating_add(usize::from(self.unchecked))
+    }
+}
+
+/// What is left of each block among `rows` that carries only part of its feed's exceptions
+/// ([`picket_rules::exclusion::Restricted::cut`]), for [`BundleMatcher::with_cuts`].
+pub fn cuts(local: &LocalByFeed, rows: &[Row]) -> HashMap<usize, String> {
+    let mut out = HashMap::new();
+    for (i, row) in rows.iter().enumerate() {
+        if is_local_exception(&row.rule) || row.rule.is_badfilter() {
+            continue;
+        }
+        let Some(e) = local.get(&row.feed) else {
+            // Its feed has no exception, or too many: none applies.
+            out.insert(i, String::new());
+            continue;
+        };
+        if let Some(key) = domain_key(&row.rule)
+            && let Some((_, _, Some(cut))) = e.apply(&row.rule, &key, None)
+        {
+            out.insert(i, cut);
+        }
+    }
+    out
+}
+
 /// What the `$badfilter` rules among `rows` do to each row, `isolate_feeds` as
 /// [`Spec::isolates_feeds`] gives it: only those of a row's own feed, or any member's.
 pub fn badfilter_effects(isolate_feeds: bool, rows: &[Row]) -> Vec<BadfilterEffect> {
@@ -723,6 +858,16 @@ pub fn badfilter_effects(isolate_feeds: bool, rows: &[Row]) -> Vec<BadfilterEffe
     } else {
         resolve(&rules)
     }
+}
+
+/// `rows` without those `$badfilter` rules among them remove for every query.
+pub fn standing_rows(isolate_feeds: bool, rows: Vec<Row>) -> Vec<Row> {
+    let effects = badfilter_effects(isolate_feeds, &rows);
+    rows.into_iter()
+        .zip(effects)
+        .filter(|(_, e)| !matches!(e, BadfilterEffect::Removed { .. }))
+        .map(|(r, _)| r)
+        .collect()
 }
 
 fn row_feeds(rows: &[Row]) -> Vec<&str> {

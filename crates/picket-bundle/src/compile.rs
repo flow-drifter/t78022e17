@@ -6,6 +6,8 @@
 //! picket-rules' helpers:
 //! - `$badfilter`, within each feed of a block bundle ([`CompileOptions::feeds`]): removed rules
 //!   are left out; conditionally removed ones become rich rules carrying their suppressors;
+//! - exceptions, within each feed of a block bundle: they narrow, remove or put exclusions on that
+//!   feed's blocks and are not in the bundle themselves ([`picket_rules::exclusion`]);
 //! - folding rule forms into key flags ([`picket_rules::compile::KeyValue`]); rules with
 //!   conditions or answers become rich rules, `$dnsrewrite` ones with urlfilter's matched-rule
 //!   order ([`picket_rules::order::urlfilter_order`]);
@@ -23,15 +25,16 @@
 //! writes every base, the segments and `head.json`. Core's incremental build uses the same pieces
 //! through [`crate::writer`]; this path is its from-scratch equivalent (and the parity tests').
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use picket_rules::Flags;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, effective_rich, resolve, resolve_by_feed};
 use picket_rules::compile::{KeyValue, Part, can_match_ip_text, covering_subs, is_subsumed};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
+use picket_rules::exclusion::{LocalExceptions, is_local_exception};
 use picket_rules::flags::Level;
-use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission};
+use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission_of};
 use picket_rules::name::reverse_dotted;
 use picket_rules::order::{MatchOrder, urlfilter_order};
 use picket_rules::psl::PublicSuffixList;
@@ -64,8 +67,8 @@ pub struct CompileOptions<'a> {
     /// The pattern budget: the reference matcher's ([`crate::patterns::DEFAULT_BUDGET`]); the edge
     /// loads `patterns.bin` with the same budget.
     pub pattern_budget: usize,
-    /// Each rule's feed, for a block bundle: a `$badfilter` rule cancels only rules of its own
-    /// feed. `None`: the rules are one list.
+    /// Each rule's feed, for a block bundle: a `$badfilter` rule or an exception cancels only rules
+    /// of its own feed. `None`: the rules are one list.
     pub feeds: Option<&'a [&'a str]>,
 }
 
@@ -108,6 +111,8 @@ pub struct Compiled {
     pub ip_pattern_classes: Vec<IpPatternClass>,
     /// Rules refused because their entities didn't fit the cap.
     pub refused: Vec<usize>,
+    /// Blocks with more exclusions than they carry ([`picket_rules::exclusion::Restricted::cut`]).
+    pub cuts: HashMap<usize, String>,
 }
 
 impl Default for Compiled {
@@ -121,6 +126,7 @@ impl Default for Compiled {
             entities: EntityTable::default(),
             ip_pattern_classes: Vec::new(),
             refused: Vec::new(),
+            cuts: HashMap::new(),
         }
     }
 }
@@ -150,6 +156,17 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
         Some(feeds) => resolve_by_feed(rules, feeds),
         None => resolve(rules),
     };
+    // Each feed's exceptions, when the feeds keep them to themselves.
+    let mut by_feed: HashMap<&str, Vec<(&Rule, &BadfilterEffect)>> = HashMap::new();
+    for ((r, effect), feed) in rules.iter().zip(&effects).zip(opts.feeds.unwrap_or(&[])) {
+        if is_local_exception(r) {
+            by_feed.entry(feed).or_default().push((r, effect));
+        }
+    }
+    let local: HashMap<&str, LocalExceptions> = by_feed
+        .into_iter()
+        .map(|(f, v)| (f, LocalExceptions::of(v)))
+        .collect();
     let orders = answer_orders(rules);
     let mut expander = opts.psl.map(|l| EntityExpander::new(l, opts.max_entities));
     let mut out = Compiled::default();
@@ -167,6 +184,10 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
         if opts.purpose == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
             continue;
         }
+        if opts.feeds.is_some() && is_local_exception(r) {
+            continue;
+        }
+        let exceptions = opts.feeds.and_then(|f| f.get(i)).and_then(|f| local.get(f));
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
         // A `$badfilter` rule takes part only as a rewrite (AdGuard computes rewrites without it).
         let rich = if r.is_badfilter() {
@@ -203,24 +224,23 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
                 } else {
                     r.key.clone()
                 };
-                let folded = match &rich {
-                    Some(rr) => Folded {
-                        key: key.clone(),
-                        flags: Flags::HAS_RICH,
-                        rich: Some(rr.clone()),
-                    },
-                    None => Folded {
-                        key: key.clone(),
-                        flags: r.flags.and(Flags::ALL_LEVELS),
-                        rich: None,
-                    },
+                let left = match exceptions {
+                    Some(e) => e.apply(r, &key, rich.clone()),
+                    None => Some((r.flags.and(Flags::ALL_LEVELS), rich.clone(), None)),
                 };
-                out.keys.entry(key).or_default().add(folded);
+                if let Some((flags, rich, cut)) = left {
+                    out.cuts.extend(cut.map(|c| (i, c)));
+                    out.keys.entry(key.clone()).or_default().add(Folded {
+                        key,
+                        flags: if rich.is_some() { Flags::HAS_RICH } else { flags },
+                        rich,
+                    });
+                }
                 if r.key_kind() == Kind::IpLiteral {
-                    push_ip(&mut out, i, r, rich.as_ref());
+                    push_ip(&mut out, i, r, rich.as_ref(), exceptions);
                 }
             }
-            Kind::IpRange => push_ip(&mut out, i, r, rich.as_ref()),
+            Kind::IpRange => push_ip(&mut out, i, r, rich.as_ref(), exceptions),
             Kind::Pattern | Kind::Regex => {
                 let Some(mut spec) = r.pattern_spec() else {
                     continue;
@@ -246,13 +266,14 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
             _ => {}
         }
     }
+    out.keys.values_mut().for_each(KeyValue::settle);
     if let Some(x) = &expander {
         out.entities = x.table();
     }
     out.ip_pattern_classes = classes.into_iter().collect();
     // The reference's admission, over its own pattern list (badfiltered and entity-refused rules
     // included, as it holds them), applied to the patterns kept here.
-    let adm = pattern_admission(opts.purpose, rules, opts.pattern_budget);
+    let adm = pattern_admission_of(opts.purpose, rules, opts.feeds.is_some(), opts.pattern_budget);
     let resident: BTreeMap<usize, usize> = adm.resident.iter().copied().collect();
     let over: BTreeSet<usize> = adm.over_budget.iter().copied().collect();
     let large: BTreeSet<usize> = adm.too_large.iter().copied().collect();
@@ -293,26 +314,31 @@ pub fn answer_orders(rules: &[Rule]) -> BTreeMap<usize, MatchOrder> {
         .collect()
 }
 
-fn push_ip(out: &mut Compiled, i: usize, r: &Rule, rich: Option<&RichRule>) {
+fn push_ip(
+    out: &mut Compiled,
+    i: usize,
+    r: &Rule,
+    rich: Option<&RichRule>,
+    exceptions: Option<&LocalExceptions>,
+) {
     let Some(range) = r.ip_range() else { return };
+    let ranges = match (exceptions, r.level()) {
+        (Some(e), Some(level)) if !r.is_rewrite() => e.ranges_left(range, level),
+        _ => vec![range],
+    };
     let exact = r.flags.exact().union(r.flags.subs_as_exact());
-    let input = match rich {
+    let (flags, rich) = match rich {
         Some(rr) => {
             let mut rr = rr.clone();
             rr.flags = exact;
-            IpRuleInput {
-                range,
-                flags: Flags::NONE,
-                rich: Some(rr),
-            }
+            (Flags::NONE, Some(rr))
         }
-        None => IpRuleInput {
-            range,
-            flags: exact,
-            rich: None,
-        },
+        None => (exact, None),
     };
-    out.ip_rules.push((i, input));
+    out.ip_rules.extend(ranges.into_iter().map(|range| {
+        let rich = rich.clone();
+        (i, IpRuleInput { range, flags, rich })
+    }));
 }
 
 /// Which part a key goes in, given its reversed name and flags (core's tiering).

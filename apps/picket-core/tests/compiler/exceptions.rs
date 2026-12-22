@@ -1,0 +1,353 @@
+//! Exceptions of a block bundle act on their own feed only (`docs/decisions/0300`): downloaded
+//! lists and manual feeds through the real ingest, compiler, blob store and reader.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::common::Core;
+use crate::common::bundles::*;
+use picket_core::compiler::guard::unsupported_key;
+
+/// The bundle's decisions for `names`, from its published head read as an edge reads it, checked
+/// against core's own reference matcher.
+async fn blocked(c: &Core, bundle: &str, names: &[&str]) -> Vec<bool> {
+    let head = build(c, bundle).await.unwrap();
+    let (b, pages, _) = load(c, &head);
+    let reference = reference(c, bundle).await;
+    names
+        .iter()
+        .map(|n| {
+            let q = n
+                .parse::<std::net::IpAddr>()
+                .map_or_else(|_| Q::name(n), |_| Q::ip(n));
+            let got = decide(&b, &pages, &q);
+            assert_eq!(got, decide_ref(&reference, &q), "{bundle}: {n}");
+            got == "block"
+        })
+        .collect()
+}
+
+async fn bundle(c: &Core, id: &str, feeds: &[(&str, &str)]) {
+    let feeds: Vec<Value> = feeds
+        .iter()
+        .map(|(f, tier)| json!({"feed": f, "tier": tier}))
+        .collect();
+    put_entity(c, "bundles", id, json!({"id": id, "name": id, "feeds": feeds})).await;
+}
+
+const A: &str = "||nero.com^\n@@||webstatic.nero.com^\n||trbo.com^\n@@||api-v*.trbo.com^|\n\
+                 ||evergage.com^\n@@||bcicl.*.evergage.com^|\n||guard.example^\n@@||ok.guard.example^|\n\
+                 ||3.4^\n@@||x.3.4^|\n||192.0.2.9^\n@@||192.0.2.9^\n||imp.example^$important\n\
+                 @@||sub.imp.example^\n@@|sub.imp.example^$important\n";
+
+/// A's exceptions exempt names from A's blocks in either feed order, hot and cold, and B's own
+/// blocks of the same name, a parent or a child stand. When B removes them A's exceptions work again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exception_leaves_other_feeds_blocks() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "la", A).await;
+    lists.set(&c, "lb", "||b.example^\n").await;
+    for (id, feeds) in [
+        ("ab", [("la", "hot"), ("lb", "hot")]),
+        ("ba", [("lb", "hot"), ("la", "hot")]),
+        ("cold", [("la", "cold"), ("lb", "cold")]),
+    ] {
+        bundle(&c, id, &feeds).await;
+    }
+    let names = [
+        ("webstatic.nero.com", false),
+        ("x!.webstatic.nero.com", false),
+        ("www.nero.com", true),
+        ("::1%x.other.nero.com", true),
+        ("api-v1.trbo.com", false),
+        ("api-vfoo.bar.trbo.com", false),
+        ("x!.api-v1.trbo.com", true),
+        ("ad.trbo.com", true),
+        ("bcicl.x.y.evergage.com", false),
+        ("ok.guard.example", false),
+        ("x.ok.guard.example", false),
+        ("x!.ok.guard.example", true),
+        ("x.3.4", false),
+        ("192.0.2.9", false),
+        ("sub.imp.example", false),
+        ("x.sub.imp.example", true),
+    ];
+    let ask: Vec<&str> = names.iter().map(|n| n.0).collect();
+    let alone: Vec<bool> = names.iter().map(|n| n.1).collect();
+    for id in ["ab", "ba", "cold"] {
+        assert_eq!(blocked(&c, id, &ask).await, alone, "{id}");
+    }
+    for text in [
+        "||webstatic.nero.com^\n||api-v1.trbo.com^\n||192.0.2.9^\n",
+        "||nero.com^\n||trbo.com^\n||192.0.2.9^\n",
+        "|webstatic.nero.com^\n|api-v1.trbo.com^\n||192.0.2.9^\n",
+    ] {
+        lists.set(&c, "lb", text).await;
+        for id in ["ab", "ba", "cold"] {
+            let got = blocked(&c, id, &["webstatic.nero.com", "api-v1.trbo.com", "192.0.2.9"]).await;
+            assert_eq!(got, [true; 3], "{id}: {text}");
+        }
+    }
+    // B's blocks go as A's cancellation changes: both at once.
+    lists.set(&c, "lb", "||b.example^\n").await;
+    lists
+        .set(&c, "la", &A.replace("@@||webstatic.nero.com^\n", ""))
+        .await;
+    let mut changed = alone.clone();
+    changed[0] = true;
+    changed[1] = true;
+    for id in ["ab", "ba", "cold"] {
+        assert_eq!(blocked(&c, id, &ask).await, changed, "{id}");
+    }
+    assert!(open_alerts(&c, "bundle_guardrail", "ab").await.is_empty());
+}
+
+/// The rules of a bundle's unsupported exceptions, with their causes.
+async fn left_out(c: &Core, bundle: &str) -> BTreeMap<String, Value> {
+    let (_, v) = get(c, &format!("/bundles/{bundle}/cancellations")).await;
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["rule"].as_str().unwrap().to_string(), i.clone()))
+        .collect()
+}
+
+/// A downloaded exception no indexed block can carry leaves its block in place, with a warning that
+/// names it, the cause and the block; a build that no longer has one clears it. It never lets
+/// another feed's name through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_exceptions_keep_the_block_and_are_reported() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let wild = "*ad.durasite.net^\n@@||proto2ad.durasite.net^|\n||sax*.sina.\n@@||sax.sina.com.cn^|\n";
+    lists
+        .set(
+            &c,
+            "lw",
+            &format!(
+                "{wild}||cond.example^\n@@||cond.example^$dnstype=A\n||re.example^\n@@/^x[0-9]\\.re\\./\n\
+                 @@||fine.example^\n||carried.example^\n@@||ok.carried.example^\n"
+            ),
+        )
+        .await;
+    bundle(&c, "uw", &[("lw", "hot")]).await;
+    let names = [
+        "proto2ad.durasite.net",
+        "proto2ad.durasite.net!",
+        "proto2ad.durasite.net/",
+        "proto2ad.durasite.net:",
+        "proto2ad.durasite.net!x",
+        "proto2ad.durasite.net!!",
+        "sax.sina.com.cn",
+        "cond.example",
+        "x1.re.example",
+        "ok.carried.example",
+    ];
+    let mut want = vec![true; names.len()];
+    want[9] = false;
+    let got = blocked(&c, "uw", &names).await;
+    assert_eq!(got, want, "{names:?}");
+    let found = left_out(&c, "uw").await;
+    let causes: BTreeMap<&str, (&str, bool)> = found
+        .iter()
+        .map(|(r, v)| {
+            let own = v["own_name"].as_bool().unwrap();
+            (r.as_str(), (v["cause"].as_str().unwrap(), own))
+        })
+        .collect();
+    // `||sax*.sina.` also meets every other exception, at names like `sax.sina.fine.example`.
+    assert_eq!(
+        causes,
+        BTreeMap::from([
+            ("@@||proto2ad.durasite.net^|", ("pattern_block", true)),
+            ("@@||sax.sina.com.cn^|", ("pattern_block", true)),
+            ("@@||cond.example^$dnstype=A", ("conditional", true)),
+            ("@@/^x[0-9]\\.re\\./", ("regex", false)),
+            ("@@||fine.example^", ("pattern_block", false)),
+            ("@@||ok.carried.example^", ("pattern_block", false)),
+        ])
+    );
+    let w = &found["@@||proto2ad.durasite.net^|"];
+    assert_eq!(w["sample"][0], "*ad.durasite.net^ (lw)", "{w}");
+    let key = unsupported_key("uw", "lw");
+    let open = open_alerts(&c, "bundle_guardrail", "uw").await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].dedupe_key, key);
+    assert_eq!(
+        open[0].title,
+        "3 exceptions in feed lw can't fully apply in bundle uw: the blocks stay; \
+         3 more can't exempt every name they match"
+    );
+    assert_eq!(open[0].severity, picket_core::alerts::Severity::Warning);
+    // An unrelated edit keeps the list; one that takes the blocks away clears it.
+    lists.set(&c, "lw", &format!("{wild}||more.example^\n")).await;
+    build(&c, "uw").await.unwrap();
+    assert_eq!(left_out(&c, "uw").await.len(), 2);
+    // Only odd names left: no warning, but still reported.
+    lists
+        .set(&c, "lw", "||sax*.sina.\n||more.example^\n@@||fine.example^\n")
+        .await;
+    build(&c, "uw").await.unwrap();
+    assert_eq!(left_out(&c, "uw").await.len(), 1);
+    let open = open_alerts(&c, "bundle_guardrail", "uw").await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].severity, picket_core::alerts::Severity::Info);
+    lists
+        .set(&c, "lw", "||more.example^\n@@||sax.sina.com.cn^|\n")
+        .await;
+    build(&c, "uw").await.unwrap();
+    assert!(left_out(&c, "uw").await.is_empty());
+    assert!(open_alerts(&c, "bundle_guardrail", "uw").await.is_empty());
+    // An address by part of its text, and an exception cancelled for some queries.
+    let partial =
+        "||192.0.2.1^\n@@||2.1^\n||a.example^\n@@||ok.a.example^\n@@||ok.a.example^$dnstype=A,badfilter\n";
+    lists.set(&c, "lw", partial).await;
+    let head = build(&c, "uw").await.unwrap();
+    assert_eq!(blocked(&c, "uw", &["192.0.2.1", "ok.a.example"]).await, [true; 2]);
+    assert_eq!(left_out(&c, "uw").await["@@||2.1^"]["cause"], "address_text");
+    let open = open_alerts(&c, "bundle_guardrail", "uw").await;
+    assert!(open.iter().any(|a| a.title.contains("$badfilter")), "{open:?}");
+    let sql = format!("SELECT left_out FROM bundle_versions WHERE head_id = '{head}'");
+    assert_eq!(count(&c, sql).await, 2);
+    // A wildcard exception ending in octets meets the address too; one that meets only a block its
+    // own feed cancels leaves nothing out.
+    let octets =
+        "||192.0.2.1^\n@@||1*.2.1^|\n||gone.example^\n||gone.example^$badfilter\n@@/^gone\\.example$/\n";
+    lists.set(&c, "lw", octets).await;
+    build(&c, "uw").await.unwrap();
+    let found = left_out(&c, "uw").await;
+    assert_eq!(found.keys().collect::<Vec<_>>(), ["@@||1*.2.1^|"]);
+}
+
+async fn count(c: &Core, sql: String) -> i64 {
+    c.state
+        .db
+        .read(move |db| Ok::<_, anyhow::Error>(db.query_row(&sql, [], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+/// Puts `body` and returns the status and answer.
+async fn try_put(c: &Core, path: &str, body: Value) -> (u16, Value) {
+    let r = ui(c, reqwest::Method::PUT, path)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+/// A manual feed's exception its block bundle can't apply is refused where it is written, with its
+/// line: on a save, on lines added, when the feed joins the bundle, and when a setting would take
+/// new rules from the file. What was there stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manual_exceptions_are_refused_at_their_source() {
+    let c = crate::common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "mf", json!({})).await;
+    manual_feed(&c, "mg", json!({})).await;
+    bundle(&c, "mb", &[("mf", "hot")]).await;
+    // The exception misses only names such as `ads.carried.example`, which the build reports.
+    save(&c, "mf", "||ads*.example^\n@@||carried.example^\n").await;
+    let (_, file) = get(&c, "/feeds/mf/file").await;
+    let version = file["version"].clone();
+    let refused = |st: u16, v: &Value, line: &str| {
+        assert_eq!(st, 422, "{v}");
+        let text = v.to_string();
+        assert!(
+            text.contains("unsupported_exception") && text.contains(line),
+            "{v}"
+        );
+    };
+    // Lines added.
+    let r = ui(&c, reqwest::Method::POST, "/feeds/mf/file/lines")
+        .json(&json!({"lines": ["||x.example^", "@@||ads1.example^"]}))
+        .send()
+        .await
+        .unwrap();
+    let st = r.status().as_u16();
+    refused(st, &r.json().await.unwrap(), "line 4: @@||ads1.example^");
+    // A whole file.
+    let r = ui(
+        &c,
+        reqwest::Method::PUT,
+        &format!("/feeds/mf/file?base_version={}", version.as_str().unwrap()),
+    )
+    .header("content-type", "text/plain")
+    .body("||a.example^\n@@||a.example^$client=kid\n")
+    .send()
+    .await
+    .unwrap();
+    let st = r.status().as_u16();
+    refused(st, &r.json().await.unwrap(), "line 2: @@||a.example^$client=kid");
+    assert_eq!(
+        get(&c, "/feeds/mf/file").await.1["version"],
+        version,
+        "nothing stored"
+    );
+    // Fine in a feed no block bundle lists, until one does.
+    save(&c, "mg", "||ads*.example^\n@@||ads1.example^\n").await;
+    let feeds = json!([{"feed": "mf"}, {"feed": "mg"}]);
+    let joined = |purpose: &str| json!({"id": "mb", "name": "mb", "purpose": purpose, "feeds": feeds});
+    let (st, v) = try_put(&c, "/bundles/mb", joined("block")).await;
+    refused(st, &v, "line 2: @@||ads1.example^");
+    // A trial takes the feed into a block bundle of its own.
+    let r = ui(&c, reqwest::Method::POST, "/profiles/default/trials")
+        .json(&json!({"feed": "mg"}))
+        .send()
+        .await
+        .unwrap();
+    let st = r.status().as_u16();
+    refused(st, &r.json().await.unwrap(), "line 2: @@||ads1.example^");
+    let (st, v) = try_put(&c, "/bundles/mb", joined("allow")).await;
+    assert_eq!(st, 200, "{v}");
+    let (st, v) = try_put(&c, "/bundles/mb", joined("block")).await;
+    refused(st, &v, "line 2: @@||ads1.example^");
+}
+
+/// A block bundle that leaves exceptions out blocks names its feeds don't: it can't become a lookup
+/// exclusion, and one that is an exclusion keeps its version when a list would make it so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let lossy = "||ads*.example^\n@@||ads1.example^\n";
+    lists.set(&c, "lx", lossy).await;
+    bundle(&c, "xb", &[("lx", "hot")]).await;
+    build(&c, "xb").await.unwrap();
+    let provider = json!({
+        "id": "lp", "name": "LP", "module": "http_json", "recheck": {"enabled": false},
+        "scope": {"exclude_bundles": ["xb"]},
+        "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+    });
+    let post = async |body: &Value| {
+        let r = ui(&c, reqwest::Method::POST, "/lookup-providers")
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        (
+            r.status().as_u16(),
+            r.json::<Value>().await.unwrap_or(Value::Null),
+        )
+    };
+    let (st, v) = post(&provider).await;
+    assert_eq!(st, 422, "{v}");
+    assert!(v.to_string().contains("scope_unsupported_exceptions"), "{v}");
+    lists.set(&c, "lx", "||plain.example^\n").await;
+    let good = build(&c, "xb").await.unwrap();
+    let (st, v) = post(&provider).await;
+    assert_eq!(st, 201, "{v}");
+    // The list turns lossy again: its build is refused, and the version stays.
+    lists.set(&c, "lx", lossy).await;
+    wait("the build to be refused", || async {
+        build_row(&c, "xb").await.is_some_and(|r| r.0 == "failed")
+    })
+    .await;
+    assert_eq!(
+        build_row(&c, "xb").await.unwrap().1.as_deref(),
+        Some(good.as_str())
+    );
+}

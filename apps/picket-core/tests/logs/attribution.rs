@@ -75,6 +75,8 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
         "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n@@||ok.ads.example^\n",
     )
     .await;
+    // Another feed's block of the name would stand.
+    save(&s.c, "f-priv", "|tracker.example^\n").await;
     let b1 = build(&s.c, "b1").await.expect("b1 head");
     manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
     save(&s.c, "f-allow", "||allowed-target.example^\n").await;
@@ -90,7 +92,7 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
     save(
         &s.c,
         "f-cold",
-        "||coldhit.example^\n||allowed-target.example^\n@@||safe.coldhit.example^\n",
+        "||coldhit.example^\n||allowed-target.example^\n||guard.example^\n@@||safe.guard.example^\n",
     )
     .await;
     put_entity(
@@ -191,7 +193,7 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
             ),
             "allowed-target.example",
         ),
-        // 6: a target the cold bundle's own (hot) exception lets through neither.
+        // 6: a target the cold bundle's own exception lets through neither.
         with_cname(
             rec(
                 &s,
@@ -202,7 +204,7 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
                 Value::Null,
                 ("p3", &versions),
             ),
-            "safe.coldhit.example",
+            "safe.guard.example",
         ),
     ];
     s.post(lines).await;
@@ -1203,7 +1205,6 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
         .map(|(n, t)| {
             format!(
                 "||svc.{n}.example^$dnstype={t}\n||chain.{n}.example^$dnstype=CNAME\n||any.{n}.example^\n\
-                 ||exc.{n}.example^\n@@||exc.{n}.example^$dnstype=CNAME\n\
                  ||rw.{n}.example^\n||rw.{n}.example^$dnstype=CNAME,dnsrewrite=NXDOMAIN;;\n\
                  ||tie.{n}.example^\n||tie.{n}.example^$dnstype=CNAME,dnsrewrite=NXDOMAIN;;\n\
                  ||tie.{n}.example^$dnstype={t},important\n"
@@ -1299,14 +1300,13 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
             json!({"step": 5, "bundle": "b-stage", "key": value, "kind": kind, "stage": stage,
                    "value": value})
         };
-        let [svc, chain, any, exc] = ["svc", "chain", "any", "exc"].map(|n| format!("{n}.{label}.example"));
+        let [svc, chain, any] = ["svc", "chain", "any"].map(|n| format!("{n}.{label}.example"));
         // Attribution: 1. a rule for the query's type blocks the target, after the same name passed
         // in the chain; 2. a CNAME rule blocks the chain name; 3. a rule for any type blocks at the
-        // chain, though it matches the target too; 4. an exception lets the chain name through.
+        // chain, though it matches the target too.
         add(1, "p-stage", step5("svcb", &svc, "rich"), &svc, &svc);
         add(2, "p-stage", step5("cname", &chain, "rich"), &chain, &chain);
         add(3, "p-stage", step5("cname", &any, "exact"), &any, &any);
-        add(4, "p-stage", step5("svcb", &exc, "exact"), &exc, &exc);
         // 5. Logged at the stage where the rule can't match: not explained by the target's match.
         add(5, "p-stage", step5("cname", &svc, "rich"), &svc, &svc);
         // 6. A chain name that reads as an address is still a name.
@@ -1317,7 +1317,6 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
         add(11, "p-trial", Value::Null, &svc, &svc);
         add(12, "p-trial", Value::Null, &chain, &chain);
         add(13, "p-trial", Value::Null, &any, &any);
-        add(14, "p-trial", Value::Null, &exc, &exc);
         // 15. Two names under one rule, each its own match.
         add(
             15,
@@ -1360,12 +1359,11 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
             .collect()
     };
     for (base, label, qtype) in [(0, "https", "HTTPS"), (100, "svcb", "SVCB")] {
-        let [svc, chain, any, exc] = ["svc", "chain", "any", "exc"].map(|n| format!("{n}.{label}.example"));
+        let [svc, chain, any] = ["svc", "chain", "any"].map(|n| format!("{n}.{label}.example"));
         let cases = [
             (1, "svcb", &svc, format!("||{svc}^$dnstype={qtype}")),
             (2, "cname", &chain, format!("||{chain}^$dnstype=CNAME")),
             (3, "cname", &any, format!("||{any}^")),
-            (4, "svcb", &exc, format!("||{exc}^")),
         ];
         for (seq, stage, value, text) in &cases {
             let (status, m) = attribution(&s, now, base + seq);
@@ -1448,7 +1446,7 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
     assert_eq!(
         s.metric_total("trial_would_block", "\"bundle\":\"b-stage\"")
             .await,
-        14.0,
+        12.0,
         "one for each record"
     );
 }
@@ -1829,6 +1827,8 @@ async fn the_self_check_compares_what_the_edge_could_evaluate() {
         "||ads.example^\n@@||ok.ads.example^\n||sub.ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n",
     )
     .await;
+    // Another feed's block of the name would stand.
+    save(&s.c, "f-priv", "|tracker.example^\n").await;
     let b1 = build(&s.c, "b1").await.expect("b1 head");
     manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
     save(
@@ -2217,157 +2217,6 @@ async fn a_key_moved_mid_activation_is_judged_at_its_hot_shards_head() {
         assert_eq!(status, "complete", "record {seq}: {m}");
         let got = (m["self_check"].as_str(), m["self_check_reason"].as_str());
         assert_eq!(got, (Some(want), why), "record {seq}: {m}");
-    }
-}
-
-/// #153 step 5 (§3.2, §6.8): mid-activation the bundle's layer holds the overrides of the heads
-/// its parts came from, so an exception the new head dropped still allows while the parts swap.
-/// The record lists those heads under `transition`: replay counts their allow items, so the
-/// layer-decided exception is attributed and passes the self-check. Without the layer (the same
-/// parts, no `transition`), the same record is a mismatch: the parts alone block.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_layer_decided_exception_is_replayed_from_its_transition_heads() {
-    let s = Setup::new(None).await;
-    manual_feed(&s.c, "f-ly", json!({"category": "security"})).await;
-    save(
-        &s.c,
-        "f-ly",
-        "||ads.example^\n@@||ok.ads.example^\n||other.example^\n",
-    )
-    .await;
-    put_entity(
-        &s.c,
-        "bundles",
-        "b-ly",
-        json!({"id": "b-ly", "name": "b-ly", "feeds": [{"feed": "f-ly"}]}),
-    )
-    .await;
-    let first = build(&s.c, "b-ly").await.expect("first head");
-    put_entity(
-        &s.c,
-        "profiles",
-        "ply",
-        json!({"id": "ply", "name": "ply", "block": ["b-ly"]}),
-    )
-    .await;
-    // The exception goes in the second head.
-    save(&s.c, "f-ly", "||ads.example^\n||other.example^\n").await;
-    let second = build(&s.c, "b-ly").await.expect("second head");
-    let config = publish(&s, "ply").await;
-    let (_, _, h2) = common::bundles::load(&s.c, &second);
-    let shards: Value = h2
-        .shard_dir
-        .iter()
-        .map(|e| (e.shard.to_string(), json!(short(&second))))
-        .collect::<serde_json::Map<_, _>>()
-        .into();
-    let parts = |transition: Value| {
-        json!({"config": short(&config), "bundles": {"b-ly": {
-            "head": short(&second), "shards": shards.clone(), "ip_shards": {}, "segments": {},
-            "transition": transition}}})
-    };
-    let layered = parts(json!([short(&first), short(&second)]));
-    let bare = parts(json!([]));
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
-    let reason =
-        json!({"step": 3, "bundle": "b-ly", "key": "ok.ads.example", "kind": "subs", "stage": "query"});
-    let lines = vec![
-        rec(
-            &s,
-            1,
-            now,
-            "www.ok.ads.example",
-            "allow",
-            reason.clone(),
-            ("ply", &layered),
-        ),
-        rec(&s, 2, now, "www.ok.ads.example", "allow", reason, ("ply", &bare)),
-    ];
-    s.post(lines).await;
-    s.drain().await;
-    let (status, m) = attribution(&s, now, 1);
-    assert_eq!(status, "complete", "{m}");
-    assert_eq!(
-        (m["self_check"].as_str(), m["self_check_reason"].as_str()),
-        (Some("ok"), None),
-        "{m}"
-    );
-    assert_eq!(m["decisive"], json!([3, "b-ly"]), "{m}");
-    let (_, m) = attribution(&s, now, 2);
-    assert_eq!(m["self_check"].as_str(), Some("mismatch"), "{m}");
-}
-
-/// Mid-activation a new head's `$badfilter` cancels an exception in its own parts only: the layer
-/// still holds the old head's exception, keyed or a pattern, so the record that names both heads
-/// passes the self-check as allowed, and one whose layer holds the new head alone as blocked.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_new_heads_badfilter_leaves_the_layers_exception() {
-    let s = Setup::new(None).await;
-    manual_feed(&s.c, "f-lb", json!({"category": "security"})).await;
-    let rules = "||ads.example^\n@@||ok.ads.example^\n@@||ad*.ads.example^\n";
-    save(&s.c, "f-lb", rules).await;
-    put_entity(
-        &s.c,
-        "bundles",
-        "b-lb",
-        json!({"id": "b-lb", "name": "b-lb", "feeds": [{"feed": "f-lb"}]}),
-    )
-    .await;
-    let first = build(&s.c, "b-lb").await.expect("first head");
-    put_entity(
-        &s.c,
-        "profiles",
-        "plb",
-        json!({"id": "plb", "name": "plb", "block": ["b-lb"]}),
-    )
-    .await;
-    let cancels = "@@||ok.ads.example^$badfilter\n@@||ad*.ads.example^$badfilter\n";
-    save(&s.c, "f-lb", &format!("{rules}{cancels}")).await;
-    let second = build(&s.c, "b-lb").await.expect("second head");
-    let config = publish(&s, "plb").await;
-    let (_, _, h2) = common::bundles::load(&s.c, &second);
-    let shards: serde_json::Map<String, Value> = h2
-        .shard_dir
-        .iter()
-        .map(|e| (e.shard.to_string(), json!(short(&second))))
-        .collect();
-    let parts = |transition: Value| {
-        json!({"config": short(&config), "bundles": {"b-lb": {
-            "head": short(&second), "shards": shards.clone(), "ip_shards": {},
-            "segments": {"patterns.bin": short(&second), "rich.json": short(&second)},
-            "transition": transition}}})
-    };
-    let layered = parts(json!([short(&first), short(&second)]));
-    let new_only = parts(json!([short(&second)]));
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
-    let allow = |key: &str, kind: &str| json!({"step": 3, "bundle": "b-lb", "key": key, "kind": kind, "stage": "query"});
-    let block = json!({"step": 3, "bundle": "b-lb", "key": "ads.example", "kind": "subs", "stage": "query"});
-    let mut lines = Vec::new();
-    for (i, (name, reason)) in [
-        ("ok.ads.example", allow("ok.ads.example", "subs")),
-        ("ad1.ads.example", allow("||ad*.ads.example^", "pattern")),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let seq = 2 * i as u64 + 1;
-        lines.push(rec(&s, seq, now, name, "allow", reason, ("plb", &layered)));
-        lines.push(rec(
-            &s,
-            seq + 1,
-            now,
-            name,
-            "block",
-            block.clone(),
-            ("plb", &new_only),
-        ));
-    }
-    s.post(lines).await;
-    s.drain().await;
-    for seq in 1..=4 {
-        let (status, m) = attribution(&s, now, seq);
-        assert_eq!(status, "complete", "record {seq}: {m}");
-        assert_eq!(m["self_check"].as_str(), Some("ok"), "record {seq}: {m}");
     }
 }
 

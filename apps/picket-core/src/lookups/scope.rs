@@ -24,6 +24,7 @@ use crate::compiler::source::{View, matcher_by_feed};
 use crate::compiler::spec::{self, Spec};
 use crate::config::Model;
 use crate::config::model::{LookupProviderDef, ProfileDef};
+use crate::config::validate::{Issue, Severity};
 use crate::entries::Entries;
 
 /// Pattern rules read per bundle at most (README §2 Bounded).
@@ -170,6 +171,93 @@ pub fn in_bundle(
         r.outcome,
         Outcome::Block | Outcome::Rewrite(_) | Outcome::HostMapping(_) | Outcome::Allow | Outcome::InScope
     ))
+}
+
+/// Each exclusion of a block bundle: the entity (`lookup_provider` or `profile`), its id, the field
+/// and the bundle.
+fn block_exclusions(m: &Model) -> Vec<(&'static str, &str, &'static str, &str)> {
+    let providers = m.lookup_providers.values().flat_map(|p| {
+        let list = &p.settings.scope.exclude_bundles;
+        list.iter().map(move |b| {
+            (
+                "lookup_provider",
+                p.id.as_str(),
+                "scope.exclude_bundles",
+                b.as_str(),
+            )
+        })
+    });
+    let profiles = m.profiles.values().flat_map(|p| {
+        p.edge.lookup_providers.iter().flat_map(move |a| {
+            a.exclude_bundles.iter().map(move |b| {
+                (
+                    "profile",
+                    p.id.as_str(),
+                    "lookup_providers.exclude_bundles",
+                    b.as_str(),
+                )
+            })
+        })
+    });
+    providers
+        .chain(profiles)
+        .filter(|(.., b)| m.bundles.get(*b).is_some_and(|d| spec::isolates_feeds(d.purpose)))
+        .collect()
+}
+
+/// True when a lookup exclusion names block bundle `bundle`.
+pub fn excludes(c: &rusqlite::Connection, bundle: &str) -> anyhow::Result<bool> {
+    let m = crate::config::store::load_selected(c, None, &Default::default())?;
+    Ok(block_exclusions(&m).iter().any(|(.., b)| *b == bundle))
+}
+
+/// The errors of a change from `before` to `after` that excludes from lookups the names of a block
+/// bundle whose current version, or one an edge still runs, couldn't apply an exception
+/// (`docs/decisions/0310-feed-local-exceptions.md`): it blocks names its feeds don't, and those
+/// would go unchecked. Later versions are the build's to refuse.
+pub fn exclusion_issues(
+    c: &rusqlite::Connection,
+    before: &Model,
+    after: &Model,
+) -> anyhow::Result<Vec<Issue>> {
+    let had = block_exclusions(before);
+    let added: Vec<_> = block_exclusions(after)
+        .into_iter()
+        .filter(|x| !had.contains(x))
+        .collect();
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    let running = crate::compiler::retention::reported_heads(c)?;
+    let mut st = c.prepare(
+        "SELECT v.head_id, EXISTS (SELECT 1 FROM bundle_builds b
+             WHERE b.bundle_id = v.bundle_id AND b.head_id = v.head_id)
+         FROM bundle_versions v WHERE v.bundle_id = ?1 AND v.left_out > 0",
+    )?;
+    let mut out = Vec::new();
+    for (entity, id, field, bundle) in added {
+        let lossy: Vec<(String, bool)> = st
+            .query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let in_use = |head: &str| {
+            running
+                .get(bundle)
+                .is_some_and(|hs| hs.iter().any(|h| !h.is_empty() && head.starts_with(h.as_str())))
+        };
+        if lossy.iter().any(|(head, current)| *current || in_use(head)) {
+            out.push(Issue {
+                severity: Severity::Error,
+                entity: entity.into(),
+                id: id.into(),
+                field: Some(field.into()),
+                code: "scope_unsupported_exceptions".into(),
+                message: format!(
+                    "{bundle:?} has exceptions it can't fully apply, so it blocks names its feeds don't, and those would never be looked up; use a lookup scope bundle of the same feeds"
+                ),
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// True when `name` is in the provider's and the attachment's scope (module docs).

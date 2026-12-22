@@ -88,13 +88,14 @@ pub fn place(
     kv: &KeyValue,
     rows: &[Row],
     tiers: &HashMap<&str, Tier>,
+    local: Option<&super::source::LocalByFeed>,
     old: Option<&KeyState>,
     hash: KeyHash,
 ) -> Result<(Part, Option<String>, Option<String>)> {
     if !spec.cold_capable() || !kv.flags.is_plain_block() || !kv.rich.is_empty() {
         return Ok((Part::Hot, None, None));
     }
-    let rows = super::compile::standing(spec.isolates_feeds(), rows).rows;
+    let rows = super::compile::standing(local, rows).rows;
     let hottest = rows
         .iter()
         .filter_map(|r| tiers.get(r.feed.as_str()).copied())
@@ -1275,6 +1276,7 @@ async fn replay_chunk(
             let crate::entries::Snapshot { runs, pin: _pin, .. } = super::spec::snapshot(&entries, &spec2);
             let seed = picket_bundle::hash::bundle_hash_seed(&spec2.id);
             let view = super::source::View::new(&entries, &spec2, &runs);
+            let local = view.local_exceptions(c, &mut 0)?.map(|(l, _)| l);
             let mut out = Vec::with_capacity(keys.len());
             for (name, n) in keys {
                 let mut labels: Vec<&str> = name.trim_end_matches('.').split('.').collect();
@@ -1282,7 +1284,7 @@ async fn replay_chunk(
                 let rev = labels.join(".");
                 let mut bad = 0u64;
                 let rows = view.key_rules(c, &rev, &mut bad)?;
-                let standing = super::compile::standing(spec2.isolates_feeds(), &rows);
+                let standing = super::compile::standing(local.as_ref(), &rows);
                 if standing.rows.is_empty() {
                     out.push((name, n, None, false));
                     continue;

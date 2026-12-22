@@ -262,7 +262,7 @@ impl BundleRetention {
 }
 
 /// Short ids edges report active or previous, per bundle.
-fn reported_heads(tx: &rusqlite::Transaction<'_>) -> Result<BTreeMap<String, BTreeSet<String>>> {
+pub(crate) fn reported_heads(tx: &rusqlite::Connection) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let mut reported: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut st = tx.prepare("SELECT versions_json, previous_versions_json FROM edge_status")?;
     let mut rows = st.query([])?;

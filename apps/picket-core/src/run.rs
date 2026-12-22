@@ -295,6 +295,16 @@ async fn open_after_recovery(
         clock.clone(),
         Arc::clone(&routes),
     );
+    let dd = data_dir.to_path_buf();
+    if !config.check_changes(Arc::new(move |c, before, after| {
+        let mut issues = crate::feeds::exceptions::change_issues(c, &dd, before, after)?;
+        issues.extend(crate::lookups::scope::exclusion_issues(c, before, after)?);
+        Ok(issues)
+    })) {
+        return Err(failed(
+            "the configuration store already has a change check".into(),
+        ));
+    }
     let metrics = Arc::new(crate::metrics::Metrics::default());
     let mut feed_http = opts.feed_http.clone();
     feed_http.routes = Some(Arc::clone(&routes));

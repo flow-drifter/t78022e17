@@ -335,6 +335,9 @@ FireHOL level 1 2,465 queries).
   Suricata `pcre` and MISP `regex` rules aren't AdGuard's: unless the shortcut is a literal
   every match holds, their `/re/` starts `(?:)`, which leaves it none (`suricata::regex_pattern`).
 - A bare `^` pattern matches nothing, whatever its modifiers; `/*` (normalised to `^`) matches all.
+- Parity is with one list. Each feed of a block bundle is read as AdGuard reads that list alone, so
+  an exception cancels no other feed's block. An exception the compiled bundle can't carry leaves its
+  block in place and is reported (`docs/decisions/0310-feed-local-exceptions.md`).
 - `$badfilter` and `@@…$dnsrewrite` compare text as written: `||Example.org^$badfilter` doesn't
   remove `||example.org^`, and a rewrite's CNAME keeps its case (`Self.EXAMPLE` isn't the name).
 - Among a block bundle's compiled `dns` and `ip` rules a `$badfilter` cancels rules of its own feed

@@ -95,6 +95,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let mode = ctx.mode;
     let prev_head = ctx.prev.as_ref().map(|p| p.head_id.clone());
     let findings = ctx.findings.clone();
+    let (purpose, too_many) = (ctx.spec.purpose, ctx.wide.too_many.clone());
     let ips = ctx.ips.clone().unwrap_or_default();
     let mut st = ctx.state.clone();
     st.last_build_at = Some(now.clone());
@@ -347,7 +348,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     }
                     tx.execute(
                         "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash,
-                            published_at, stats_json, last_used_at, definition_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?8)",
+                            published_at, stats_json, last_used_at, definition_json, compiler)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?6, ?8, ?9)",
                         params![
                             b,
                             hb.id,
@@ -356,7 +358,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                             def_hash,
                             now,
                             stats_s,
-                            def_json
+                            def_json,
+                            super::spec::COMPILER_VERSION
                         ],
                     )?;
                     if let Some(p) = &prev_head {
@@ -390,6 +393,17 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 &findings,
                 &clock.now_ts(),
                 &mut ch,
+            )?;
+            let left_out = super::guard::left_out(tx, &b, purpose, &too_many)?;
+            if left_out > 0 && crate::lookups::scope::excludes(tx, &b)? {
+                return Err(anyhow!(
+                    "{left_out} exceptions can't fully apply, so the bundle would keep names from lookups that its feeds don't block; it is in a lookup exclusion, and its previous version stays"
+                ));
+            }
+            // The same head built again carries the reading that built it last.
+            tx.execute(
+                "UPDATE bundle_versions SET compiler = ?3, left_out = ?4 WHERE bundle_id = ?1 AND head_id = ?2",
+                params![b, head_id2, super::spec::COMPILER_VERSION, left_out],
             )?;
             alerts.resolve_in(
                 tx,

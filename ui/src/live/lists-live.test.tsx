@@ -87,12 +87,13 @@ describe("live download URL validation and permanent-rule eligibility (#1002, #1
     ];
 
     // Queries context: profile "default", blocked by "block-shared" -> excludes allow-kids and
-    // browser-only allow-browser-only (DNS target), includes allow-all & block-shared exception.
+    // browser-only allow-browser-only (DNS target). An exception in block-shared's manual feed wouldn't
+    // lift the provider feed's block, so that feed is never offered.
     const fromQuery = eligibleLiveManualFeeds(feeds, bundles, profiles, "allow", {
       profile: "default",
       reason: { bundle: "block-shared" },
     });
-    expect(fromQuery.map((c) => c.feed.id)).toEqual(["manual-allow-all", "manual-block-exc"]);
+    expect(fromQuery.map((c) => c.feed.id)).toEqual(["manual-allow-all"]);
 
     // Records context: provider-adblock blocks both Default and Kids -> prefers feed covering all profiles (0 uncovered).
     const blockingReach = {
@@ -106,11 +107,10 @@ describe("live download URL validation and permanent-rule eligibility (#1002, #1
     const fromRecord = eligibleLiveManualFeeds(feeds, bundles, profiles, "allow", undefined, blockingReach);
     expect(fromRecord.map((c) => c.feed.id)).toEqual([
       "manual-allow-all",
-      "manual-block-exc",
       "manual-allow-one",
     ]);
     expect(fromRecord[0]?.uncovered).toHaveLength(0);
-    expect(fromRecord[2]?.uncovered.map((u) => u.profile.id)).toEqual(["default"]);
+    expect(fromRecord[1]?.uncovered.map((u) => u.profile.id)).toEqual(["default"]);
   });
 
   it("writes a literal permanent allow rule from a Query context via POST /feeds/{id}/file/lines", async () => {

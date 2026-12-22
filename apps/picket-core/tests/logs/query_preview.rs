@@ -940,7 +940,7 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
     );
     assert!(!r["before"]["notes"].as_array().unwrap().is_empty());
     // Both bundles except the query. The edge attributes the pass to the first one.
-    let exceptions = rules.replace("||cap.", "@@||pass.");
+    let exceptions = "||pass.preview.demo^\n@@||pass.preview.demo^\n";
     save(&c, &format!("{rules}{exceptions}")).await;
     put_entity(&c, "bundles", "second-exception", json!({"id":"second-exception","name":"Second exception","purpose":"block","feeds":[{"feed":"preview-feed"}]})).await;
     common::bundles::build(&c, "second-exception").await.unwrap();

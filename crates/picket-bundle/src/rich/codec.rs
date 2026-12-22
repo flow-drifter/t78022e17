@@ -5,7 +5,7 @@
 //! - 2-byte LE `present` bitmask (which optional fields follow, plus precomputed unexpanded-entity
 //!   bits for O(1) fail-safe checks)
 //! - present fields only, in fixed order: `hosts_ip`, `order`, `dnstype`, `ctag`, `client`,
-//!   `denyallow`, `denyallow_entities`, `unless`, `dnsrewrite`.
+//!   `denyallow`, `except`, `denyallow_entities`, `unless`, `dnsrewrite`.
 //!
 //! Linked `$denyallow` entities are stored as 2-byte indices into `RichSegment::entities` rather
 //! than per-rule `String` + `Arc` allocations; unlinked entities keep their prefix inline so
@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use picket_rules::Flags;
 use picket_rules::entity::{EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, entity_covers_trie};
+use picket_rules::exclusion::{self, Exclusions};
 use picket_rules::ip::{canonical_ip, is_go_ip_string};
 use picket_rules::mem::{string_bytes, vec_bytes};
 use picket_rules::modifiers::{
@@ -42,6 +43,10 @@ pub(super) const BIT_ORDER: u16 = 1 << 8;
 pub(super) const BIT_UNLESS: u16 = 1 << 9;
 pub(super) const BIT_UNEXPANDED_OWN: u16 = 1 << 10;
 pub(super) const BIT_UNEXPANDED_UNLESS: u16 = 1 << 11;
+pub(super) const BIT_EXCEPT: u16 = 1 << 12;
+
+/// The lists `except` holds, in order: exact, below, subtree, ordinary, globs.
+pub(super) const EXCEPT_LISTS: usize = 5;
 
 pub(super) const SUPP_DNSTYPE: u8 = 1 << 0;
 pub(super) const SUPP_DENYALLOW: u8 = 1 << 1;
@@ -280,6 +285,14 @@ impl<'a> Cursor<'a> {
         self.skip_str_list(n)
     }
 
+    fn skip_except(&mut self) -> Option<()> {
+        for _ in 0..EXCEPT_LISTS {
+            let n = self.varint()?;
+            self.skip_str_list(n)?;
+        }
+        Some(())
+    }
+
     fn skip_entities(&mut self) -> Option<()> {
         let n = self.varint()?;
         for _ in 0..n {
@@ -469,6 +482,9 @@ fn cursor_at_entities(bytes: &[u8], present: u16) -> Option<Cursor<'_>> {
     if present & BIT_DENYALLOW != 0 {
         c.skip_denyallow()?;
     }
+    if present & BIT_EXCEPT != 0 {
+        c.skip_except()?;
+    }
     Some(c)
 }
 
@@ -504,6 +520,25 @@ fn eval_denyallow_names(
         }
     }
     Some(blocked)
+}
+
+/// True when the rule's own feed exempts the name.
+fn eval_except(c: &mut Cursor<'_>, labels: &[&[u8]], text: &str) -> Option<bool> {
+    let mut covered = false;
+    for list in 0..EXCEPT_LISTS {
+        for _ in 0..c.varint()? {
+            let s = c.str()?;
+            covered = covered
+                || match list {
+                    0 => exclusion::is_name(labels, s),
+                    1 => exclusion::is_below(labels, s),
+                    2 => labels_within_str(labels, s),
+                    3 => exclusion::is_ordinary_within(labels, s),
+                    _ => exclusion::is_glob_match(s, labels, text),
+                };
+        }
+    }
+    Some(covered)
 }
 
 fn eval_denyallow_entities(
@@ -610,11 +645,14 @@ pub(super) fn conditions_match(
         {
             return false;
         }
-        if present & BIT_ENTITIES != 0
-            && eval_denyallow_entities(&mut c, entities, labels, text, sem, true).unwrap_or(true)
-        {
-            return false;
-        }
+    }
+    if present & BIT_EXCEPT != 0 && eval_except(&mut c, labels, text).unwrap_or(true) {
+        return false;
+    }
+    if present & BIT_ENTITIES != 0
+        && eval_denyallow_entities(&mut c, entities, labels, text, sem, true).unwrap_or(true)
+    {
+        return false;
     }
     if present & BIT_UNLESS != 0 {
         let Some(n) = c.varint() else {
@@ -874,6 +912,16 @@ fn decoded_denyallow_bytes(c: &mut Cursor<'_>) -> Option<usize> {
     Some(total)
 }
 
+fn decoded_except_bytes(c: &mut Cursor<'_>) -> Option<usize> {
+    let mut total = 0usize;
+    for _ in 0..EXCEPT_LISTS {
+        let n = c.varint()?;
+        // `RuleName` is a `String`.
+        total = total.saturating_add(decoded_str_vec_bytes(c, n)?);
+    }
+    Some(total)
+}
+
 fn decoded_entities_bytes(c: &mut Cursor<'_>, entities: &[EntitySlot]) -> Option<usize> {
     let n = c.varint()?;
     let mut total = vec_bytes::<EntityExpansion>(n);
@@ -988,6 +1036,9 @@ pub(super) fn decoded_rich_rule_heap_bytes(bytes: &[u8], entities: &[EntitySlot]
     }
     if present & BIT_DENYALLOW != 0 {
         total = total.saturating_add(decoded_denyallow_bytes(&mut c)?);
+    }
+    if present & BIT_EXCEPT != 0 {
+        total = total.saturating_add(decoded_except_bytes(&mut c)?);
     }
     if present & BIT_ENTITIES != 0 {
         total = total.saturating_add(decoded_entities_bytes(&mut c, entities)?);
@@ -1110,6 +1161,20 @@ pub(super) fn decode_rich_rule(
     } else {
         Vec::new()
     };
+    let except = if present & BIT_EXCEPT != 0 {
+        Exclusions {
+            exact: decode_denyallow(&mut c)?,
+            below: decode_denyallow(&mut c)?,
+            subtree: decode_denyallow(&mut c)?,
+            ordinary: decode_denyallow(&mut c)?,
+            globs: {
+                let n = c.varint()?;
+                decode_str_vec(&mut c, n)?
+            },
+        }
+    } else {
+        Exclusions::default()
+    };
     let denyallow_entities = if present & BIT_ENTITIES != 0 {
         decode_entities(&mut c, entities, table)?
     } else {
@@ -1161,6 +1226,7 @@ pub(super) fn decode_rich_rule(
         hosts_ip,
         order,
         unless,
+        except,
     })
 }
 

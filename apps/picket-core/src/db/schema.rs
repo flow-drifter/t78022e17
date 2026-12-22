@@ -226,9 +226,11 @@ pub struct Schema {
 /// parser replay, the run whose file it read again and when (`feed_runs.parser_version`,
 /// `observed_run`, `replayed_at`); a feed counts the entries no replay could check
 /// (`feed_state.unreprocessed_*`).
+/// Version 87: `bundle_versions.compiler` and `left_out` say how a version read its feeds' rules
+/// and how many exceptions it couldn't apply.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 86,
+    version: 87,
     sql: CORE_SQL,
 };
 
@@ -1253,6 +1255,12 @@ CREATE TABLE bundle_versions (
     -- with the rule types and tier taken from each, so replay reads each feed as that version took
     -- it.
     definition_json TEXT,
+    -- compiler: the compiler version that read the feeds' rules (compiler::spec). Another may read
+    -- the same rows otherwise, so replay takes only versions of its own.
+    compiler INTEGER NOT NULL,
+    -- left_out: the exceptions a block bundle's version couldn't apply (docs/decisions/0310), so it
+    -- blocks more than its feeds alone would; such a version excludes no name from lookups.
+    left_out INTEGER NOT NULL DEFAULT 0,
     -- last_used_at: when retention last saw the version in use (current, pinned, or active or
     -- previous on an edge); a version no edge ran ages from when it stopped being current.
     last_used_at TEXT,
@@ -2494,7 +2502,10 @@ CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, icann
 -- may cancel some); sample_json: the first of them as `raw (feed)` strings, at most 5. A scan of
 -- the whole bundle that checked everything replaces the bundle's rows; another adds and updates
 -- them. A row goes when its rule leaves the bundle (or the feed, or the bundle, goes). alerted:
--- the warning has shown this rule; a row not alerted reopens a warning resolved by hand.
+-- the warning has shown this rule; a row not alerted reopens a warning resolved by hand. In a block
+-- bundle the rows are instead the exceptions that leave blocks of their own feed in place, cancelled
+-- and sample_json being those blocks. own_name: the two rules meet at a name one of them names, not
+-- only at names both patterns reach.
 CREATE TABLE bundle_cancellers (
     bundle_id TEXT NOT NULL,
     feed_id TEXT NOT NULL,
@@ -2504,10 +2515,12 @@ CREATE TABLE bundle_cancellers (
     proven INTEGER NOT NULL,
     exhaustive INTEGER NOT NULL,
     sample_json TEXT NOT NULL,
+    own_name INTEGER NOT NULL,
     alerted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bundle_id, feed_id, rule_hash)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX bundle_cancellers_cancelled ON bundle_cancellers(bundle_id, feed_id, cancelled DESC, rule_hash);
+CREATE INDEX bundle_cancellers_cancelled
+    ON bundle_cancellers(bundle_id, feed_id, own_name DESC, cancelled DESC, rule_hash);
 
 -- preset_pending (feeds::presets, #76): a preset install whose feeds a listing adds later (for
 -- example a GitHub or Emerging Threats provider whose files exist only once it has listed them).
