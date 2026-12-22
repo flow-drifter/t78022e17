@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::common::*;
-use picket_rules::matcher::{BundleMatcher, BundlePurpose};
+use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 
 fn corpus_tokens(s: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -203,7 +203,11 @@ fn check_rules(
             c.patterns += loaded.bundle.patterns().patterns.len();
         });
         for q in queries {
-            let want = decision(&reference_outcome(&reference, q));
+            let want = match reference_outcome(&reference, q) {
+                // The edge has no exception to name: the blocks it cancels aren't there.
+                Outcome::Exception if feeds.is_some() => decision(&Outcome::None),
+                o => decision(&o),
+            };
             let d = compiled_decision(&loaded, q);
             let got = decision(&d.outcome);
             COVERAGE.with(|c| {
@@ -352,9 +356,11 @@ const IP_RULES: &[&str] = &[
     "0.0.0.0 1.2.3.6",
     "||2001:db8::1^",
     "@@||10.0.0.1^",
+    "@@||3.4^",
 ];
 
 const NAMES: &[&str] = &[
+    "1.2.3.4",
     "example.com",
     "www.example.com",
     "ads.example.com",
@@ -479,6 +485,62 @@ fn parity_randomized() {
     );
 }
 
+/// An exception for an address's last octets reaches the name that reads as the address, and not
+/// the address: the compiled bundle and the reference agree, and the scan reports it.
+#[test]
+fn part_of_an_address_exempts_only_the_name() {
+    let rules = ["||1.2.3.4^".to_string(), "@@||3.4^".to_string()];
+    let (parsed, feeds) = (parse_rules(&rules), ["a", "a"]);
+    let queries = [Query::name("1.2.3.4"), Query::ip("1.2.3.4".parse().unwrap())];
+    let mut failures = Vec::new();
+    let purpose = BundlePurpose::Block;
+    check_rules(
+        "octets",
+        purpose,
+        &rules,
+        &parsed,
+        Some(&feeds),
+        &queries,
+        &mut failures,
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let m = BundleMatcher::by_feed(purpose, parsed.clone(), &feeds);
+    let got = queries.map(|q| reference_outcome(&m, &q));
+    assert_eq!(got, [Outcome::Exception, Outcome::Block]);
+    let limits = picket_rules::badfilter::ScanLimits::default();
+    let report = picket_rules::badfilter::left_out_exceptions_within(&parsed, &feeds, limits);
+    assert_eq!(report.cancellers.len(), 1);
+}
+
+/// A dot inside a label is not a label boundary: a wildcard exception's fixed ending is met by whole
+/// labels, by the compiled bundle and the reference alike.
+#[test]
+fn a_glob_ends_at_whole_labels() {
+    let rules = [
+        "||foo.test^".to_string(),
+        "@@||api*.example.foo.test^|".to_string(),
+    ];
+    let (parsed, feeds) = (parse_rules(&rules), ["a", "a"]);
+    let mut dotted = Query::name("x");
+    dotted.target = Target::Name(vec![b"api.example".to_vec(), b"foo".to_vec(), b"test".to_vec()]);
+    let queries = [Query::name("api1.example.foo.test"), dotted];
+    let mut failures = Vec::new();
+    let purpose = BundlePurpose::Block;
+    check_rules(
+        "dots",
+        purpose,
+        &rules,
+        &parsed,
+        Some(&feeds),
+        &queries,
+        &mut failures,
+    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let m = BundleMatcher::by_feed(purpose, parsed, &feeds);
+    let got = queries.map(|q| reference_outcome(&m, &q));
+    assert_eq!(got, [Outcome::Exception, Outcome::Block]);
+}
+
 /// Rules of two feeds with cancellations isolated: the compiled bundle decides as the reference,
 /// and some decisions differ from the same rules as one list.
 #[test]
@@ -506,6 +568,21 @@ fn parity_randomized_by_feed() {
         );
         let isolated = BundleMatcher::by_feed(BundlePurpose::Block, parsed.clone(), &feeds)
             .with_public_suffix_list(psl());
+        // What a feed blocks alone, the bundle blocks or rewrites.
+        let alone: Vec<BundleMatcher> = ["a", "b"]
+            .iter()
+            .map(|f| {
+                let own = parsed.iter().zip(&feeds).filter(|(_, g)| *g == f);
+                reference(BundlePurpose::Block, own.map(|(r, _)| r.clone()).collect())
+            })
+            .collect();
+        for q in &queries {
+            let blocks = alone.iter().any(|m| reference_outcome(m, q) == Outcome::Block);
+            let got = reference_outcome(&isolated, q);
+            if blocks && !matches!(got, Outcome::Block | Outcome::Rewrite(_)) {
+                failures.push(format!("feeds {i} {feeds:?} {rules:?} {:?}: {got:?}", q.target));
+            }
+        }
         let one_list = reference(BundlePurpose::Block, parsed);
         differ += queries
             .iter()

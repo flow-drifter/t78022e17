@@ -646,11 +646,14 @@ pub async fn save(
     .map_err(|e| anyhow::anyhow!("the save failed: {e}"))??;
     let (current, base) = observe(state, feed, accepted.source_gen, Needs::File).await?;
     check_base(current.as_ref(), base_version.as_deref())?;
-    if review_broad
-        && let Some(found) =
+    if review_broad {
+        // First what no review can accept.
+        refuse_exceptions(state, feed, file.path().to_path_buf()).await?;
+        if let Some(found) =
             crate::compiler::broad::review_feed(state, feed, file.path().to_path_buf()).await?
-    {
-        return Err(SaveError::Broad(found));
+        {
+            return Err(SaveError::Broad(found));
+        }
     }
     store_and_check(state, feed, file, current, base, actor).await
 }
@@ -1419,6 +1422,33 @@ async fn unchanged(
         .await?
 }
 
+/// Refuses the staged text at `path` when a block bundle listing `feed` couldn't apply one of its
+/// exceptions ([`super::exceptions`]). Returns the configuration it was checked for.
+async fn refuse_exceptions(
+    state: &SharedState,
+    feed: &str,
+    path: std::path::PathBuf,
+) -> Result<(Arc<crate::config::Model>, i64), SaveError> {
+    let (model, revision) = state
+        .config
+        .model_at_revision()
+        .await
+        .map_err(anyhow::Error::from)?;
+    let model = Arc::new(model);
+    let (m, f) = (model.clone(), feed.to_string());
+    let issues = tokio::task::spawn_blocking(move || {
+        super::exceptions::issues(&m, &f, || std::fs::File::open(&path).map(std::io::BufReader::new))
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("the file's check failed: {e}"))?
+    .map_err(anyhow::Error::from)?;
+    if issues.is_empty() {
+        Ok((model, revision))
+    } else {
+        Err(SaveError::Issues(issues))
+    }
+}
+
 /// Stores a new file (unless identical), replaces `manual_files`, and starts its run, unless
 /// the publishing transaction finds the write's `base` no longer current ([`still_current`]):
 /// then nothing is stored, and the staged file goes. An identical file is confirmed the same
@@ -1435,6 +1465,7 @@ pub(crate) async fn store_and_check(
         // The same text: Unchanged, no run (providers.md §3).
         return unchanged(state, feed, base, true).await;
     }
+    let (model, revision) = refuse_exceptions(state, feed, file.path().to_path_buf()).await?;
     let mut file = file.compressed().await.map_err(anyhow::Error::from)?;
     let b3 = file.blake3().to_string();
     let size = file.size();
@@ -1449,6 +1480,15 @@ pub(crate) async fn store_and_check(
             let tx = c.transaction()?;
             if let Err(e) = still_current(&tx, &f, &base)? {
                 return Ok(Err(e));
+            }
+            // The file was checked for the bundles that listed the feed then.
+            if crate::config::store::revision(&tx)? != revision {
+                let now = crate::config::store::load_selected(&tx, None, &Default::default())?;
+                if !super::exceptions::same_uses(&model, &now, &f) {
+                    return Ok(Err(SaveError::Edited(
+                        "a block bundle took it in, or its settings changed",
+                    )));
+                }
             }
             let now = clock.now();
             crate::blobs::store_staged(&data_dir, &mut file)?;

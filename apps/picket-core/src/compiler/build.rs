@@ -109,6 +109,9 @@ pub struct Touched {
     pub pattern_exception: bool,
     pub ip: bool,
     pub browser: bool,
+    /// An exception of a bundle whose feeds keep theirs to themselves changed, or a `$badfilter`
+    /// rule on one: it can change the feed's blocks at, above and below its name.
+    pub local_exception: bool,
     /// The member feeds that lost a compiled rule: the cross-feed scan's counts of what they
     /// held may have dropped.
     pub removed_from: BTreeSet<String>,
@@ -698,13 +701,12 @@ impl BuildJob {
         tracing::info!(bundle = %self.bundle, mode = mode.as_str(), reasons = ?request.reasons, "bundle build started");
         let now = self.cx.compiler.now(&self.cx.clock);
         let purpose = Action(spec.rules_action());
-        let isolate_feeds = spec.isolates_feeds();
         self.ctx = Some(Box::new(Ctx {
             incarnation,
             last_digest,
             order: None,
             rerank,
-            wide_pass: Some(WidePass::new(purpose, isolate_feeds)),
+            wide_pass: Some(WidePass::new(purpose)),
             spec,
             runs,
             pin,
@@ -715,7 +717,6 @@ impl BuildJob {
             now,
             wide: Arc::new(BundleWide {
                 purpose,
-                isolate_feeds,
                 ..BundleWide::default()
             }),
             wide_digest: String::new(),
@@ -956,6 +957,12 @@ impl BuildJob {
             return Ok(Phase::Collect(at));
         }
         let ctx = self.ctx()?;
+        if ctx.mode == Mode::Incremental && ctx.touched.local_exception {
+            // The keys it concerns aren't bounded yet: every key is compared, and only those that
+            // differ are published.
+            ctx.mode = Mode::Full;
+            return Ok(Phase::Collect(CollectAt::start()));
+        }
         let Some(m) = ctx.spec.members.get(at.member).cloned() else {
             return Ok(match ctx.mode {
                 Mode::Incremental => Phase::Expand(ExpandAt::default()),
@@ -1107,6 +1114,8 @@ impl BuildJob {
             if !added && !ctx.touched.removed_from.contains(&m.feed) {
                 ctx.touched.removed_from.insert(m.feed.clone());
             }
+            ctx.touched.local_exception |=
+                ctx.spec.isolates_feeds() && Flags(flags).intersects(Flags::ALL_ALLOW);
             let t = source::touch(kind, key, rt.as_str(), flags, value_json);
             if let Some(k) = t.key {
                 keys.push(k);
@@ -1503,6 +1512,8 @@ pub const WIDE_KEYS_PER_STEP: usize = 2_000;
 
 /// Where the bundle-wide pass stands.
 enum WideAt {
+    /// Each feed's own exceptions ([`View::local_exceptions`]).
+    Exceptions,
     /// The `$dnsrewrite` rules (at most [`MAX_WIDE_RULES`]).
     Rewrites,
     /// The `$denyallow` entity rules (at most [`MAX_WIDE_RULES`]).
@@ -1524,7 +1535,8 @@ enum WideAt {
 pub struct WidePass {
     at: WideAt,
     purpose: Action,
-    isolate_feeds: bool,
+    local: Option<Arc<source::LocalByFeed>>,
+    too_many: source::LeftOutExceptions,
     exact: bool,
     orders: HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
     wanted: HashSet<source::OrderKey>,
@@ -1539,11 +1551,12 @@ pub struct WidePass {
 }
 
 impl WidePass {
-    pub fn new(purpose: Action, isolate_feeds: bool) -> WidePass {
+    pub fn new(purpose: Action) -> WidePass {
         WidePass {
-            at: WideAt::Rewrites,
+            at: WideAt::Exceptions,
             purpose,
-            isolate_feeds,
+            local: None,
+            too_many: Default::default(),
             exact: false,
             orders: HashMap::new(),
             wanted: HashSet::new(),
@@ -1564,8 +1577,24 @@ impl WidePass {
     ) -> Result<Option<(BundleWide, HashSet<source::OrderKey>)>> {
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
-        let (purpose, isolate) = (self.purpose.0, self.isolate_feeds);
+        let (purpose, isolate) = (self.purpose.0, spec.isolates_feeds());
         match std::mem::replace(&mut self.at, WideAt::Done) {
+            WideAt::Exceptions => {
+                let (local, bad) = cx
+                    .db
+                    .read(move |c| {
+                        let mut bad = 0u64;
+                        let l = View::new(&entries, &spec, &runs).local_exceptions(c, &mut bad)?;
+                        Ok::<_, anyhow::Error>((l, bad))
+                    })
+                    .await?;
+                ctx.bad_rows += bad;
+                if let Some((local, too_many)) = local {
+                    self.local = Some(Arc::new(local));
+                    self.too_many = too_many;
+                }
+                self.at = WideAt::Rewrites;
+            }
             WideAt::Rewrites => {
                 let (rewrites, bad) = cx
                     .db
@@ -1752,7 +1781,8 @@ impl WidePass {
         (
             BundleWide {
                 purpose: self.purpose,
-                isolate_feeds: self.isolate_feeds,
+                local: self.local.take(),
+                too_many: std::mem::take(&mut self.too_many),
                 orders: std::mem::take(&mut self.orders),
                 exact_orders: self.exact,
                 entities,
@@ -1894,6 +1924,7 @@ fn key_pass(
                     kv,
                     &rows,
                     &tiers,
+                    p.wide.local.as_deref(),
                     old.as_ref(),
                     hash,
                 )?;

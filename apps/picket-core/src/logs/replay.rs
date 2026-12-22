@@ -41,6 +41,7 @@ use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
 use picket_rules::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
 use picket_rules::badfilter::cancels;
+use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider};
 use picket_rules::name::OwnedName;
 use picket_rules::rule::PatternSpec;
@@ -48,7 +49,7 @@ use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::source::{OrderKey, Row, View, badfilter_effects, reference_matcher};
+use crate::compiler::source::{LocalByFeed, OrderKey, Row, View, badfilter_effects, cuts, reference_matcher};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
 use crate::entries::{Entries, EntrySource, HEAD};
@@ -68,6 +69,8 @@ pub const CANDIDATE_BYTES: usize = 64 * 1024 * 1024;
 /// compiled regexes are in [`PATTERN_BUDGET`]).
 pub const PATTERN_RUNS: usize = 4096;
 pub const PATTERN_ROW_BYTES: usize = 64 * 1024 * 1024;
+/// Versions whose feeds' own exceptions the cache keeps.
+const LOCAL_ENTRIES: usize = 32;
 /// Published configs and versions kept; re-read after [`META_TTL`] so retention is seen.
 const META_ENTRIES: usize = 512;
 const META_TTL: Duration = Duration::from_secs(300);
@@ -471,17 +474,23 @@ pub fn load_version(
         return Ok(Err(unavailable("not a head id")));
     }
     let short_l = short.to_ascii_lowercase();
-    let row: Option<(String, String, String, String, Option<String>)> = c
+    let row: Option<(String, String, String, String, Option<String>, u32)> = c
         .query_row(
-            "SELECT head_id, heads_json, feed_runs_json, definition_hash, definition_json FROM bundle_versions
+            "SELECT head_id, heads_json, feed_runs_json, definition_hash, definition_json, compiler
+             FROM bundle_versions
              WHERE bundle_id = ?1 AND head_id >= ?2 AND head_id < ?2 || 'g' LIMIT 1",
             params![bundle, short_l],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?;
-    let Some((head_id, head_json, runs_json, def_hash, def_json)) = row else {
+    let Some((head_id, head_json, runs_json, def_hash, def_json, compiler)) = row else {
         return Ok(Err(unavailable("the bundle version is gone")));
     };
+    if compiler != spec::COMPILER_VERSION {
+        return Ok(Err(unavailable(
+            "another compiler version read the bundle's rules",
+        )));
+    }
     let Ok(head) = Head::from_bytes(head_json.as_bytes()) else {
         return Ok(Err(unavailable("the version's head doesn't parse")));
     };
@@ -824,6 +833,8 @@ pub struct Candidates {
     /// The rows (indices) whose pattern the version's compile left out, which match nothing
     /// ([`ReplayCaches::admission_cut`]).
     pub left_out: Vec<usize>,
+    /// The blocks (indices) that carry only part of their feed's exceptions ([`cuts`]).
+    pub cuts: HashMap<usize, String>,
 }
 
 impl Candidates {
@@ -839,6 +850,7 @@ impl Candidates {
         let mut rows = Vec::new();
         let mut formats = Vec::new();
         let mut left_out = Vec::new();
+        let mut cuts = HashMap::new();
         for (i, r) in self.rows.iter().enumerate() {
             if drop(r) {
                 continue;
@@ -846,18 +858,23 @@ impl Candidates {
             if self.left_out.contains(&i) {
                 left_out.push(rows.len());
             }
+            if let Some(cut) = self.cuts.get(&i) {
+                cuts.insert(rows.len(), cut.clone());
+            }
             rows.push(r.clone());
             formats.push(self.formats.get(i).cloned().flatten());
         }
         let matcher = caches
             .matcher(purpose, &rows)
-            .with_patterns_dropped(left_out.iter().copied());
+            .with_patterns_dropped(left_out.iter().copied())
+            .with_cuts(cuts.clone());
         Candidates {
             rows,
             formats,
             matcher,
             partial: self.partial,
             left_out,
+            cuts,
         }
     }
 
@@ -904,6 +921,9 @@ impl CandKey {
     }
 }
 
+/// A version's exceptions by feed; `None`: its feeds act as one list.
+type CachedLocal = Option<Arc<LocalByFeed>>;
+
 /// Replay's caches, shared by every analysis batch, with the entry store its rules come from.
 pub struct ReplayCaches {
     /// The feed entries replay and retro-match read.
@@ -917,6 +937,8 @@ pub struct ReplayCaches {
     /// Per pattern version (bundle, head), the first pattern its compile left out
     /// ([`ReplayCaches::admission_cut`]).
     admissions: Mutex<Lru<(String, String), Option<AdmissionCut>>>,
+    /// Per version (bundle, head), each feed's own exceptions ([`ReplayCaches::local`]).
+    locals: Mutex<Lru<(String, String), CachedLocal>>,
     /// Each pattern source's resident cost ([`picket_rules::matcher::pattern_cost`]; `None`: it
     /// doesn't build), for the admissions.
     costs: Mutex<Lru<String, Option<usize>>>,
@@ -948,6 +970,7 @@ impl ReplayCaches {
             budget: Arc::new(PatternBudget::new(budget)),
             candidates: Mutex::new(Lru::new(CANDIDATE_ENTRIES, CANDIDATE_BYTES)),
             admissions: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
+            locals: Mutex::new(Lru::new(LOCAL_ENTRIES, usize::MAX)),
             costs: Mutex::new(Lru::new(COST_ENTRIES, COST_BYTES)),
             hits: Default::default(),
             misses: Default::default(),
@@ -977,10 +1000,31 @@ impl ReplayCaches {
         if let Ok(mut m) = self.admissions.lock() {
             m.clear();
         }
+        if let Ok(mut m) = self.locals.lock() {
+            m.clear();
+        }
         if let Ok(mut m) = self.costs.lock() {
             m.clear();
         }
         self.budget.clear();
+    }
+
+    /// The exceptions version `v`'s compile applied within each feed; `None` for a bundle whose
+    /// feeds act as one list.
+    pub fn local(&self, c: &Connection, v: &VersionInfo) -> Result<Option<Arc<LocalByFeed>>> {
+        let k = (v.bundle.clone(), v.head_id.clone());
+        if let Ok(mut m) = self.locals.lock()
+            && let Some(l) = m.get(&k)
+        {
+            return Ok(l);
+        }
+        let l = View::new(&self.entries, &v.spec, &v.runs)
+            .local_exceptions(c, &mut 0)?
+            .map(|(l, _)| Arc::new(l));
+        if let Ok(mut m) = self.locals.lock() {
+            m.insert(k, l.clone(), 1);
+        }
+        Ok(l)
     }
 
     /// The resident cost of pattern regex `source` (remembered; `None`: it doesn't build).
@@ -1031,6 +1075,9 @@ impl ReplayCaches {
         'rounds: for exceptions in [true, false] {
             for (position, fp) in &runs {
                 for (row, p) in &fp.rows {
+                    if v.spec.isolates_feeds() && is_local_exception(&row.rule) {
+                        continue;
+                    }
                     if row.rule.is_exception() != exceptions || !admission_costed(purpose, &row.rule, p) {
                         continue;
                     }
@@ -1592,7 +1639,8 @@ pub fn gather(
         {
             let purpose = spec::rules_action(v.spec.purpose);
             for r in &hit {
-                if cut.drops(&r.rule, &r.order)
+                if !(v.spec.isolates_feeds() && is_local_exception(&r.rule))
+                    && cut.drops(&r.rule, &r.order)
                     && r.rule
                         .pattern_spec()
                         .is_some_and(|p| admission_costed(purpose, &r.rule, &p))
@@ -1607,19 +1655,19 @@ pub fn gather(
     }
     // The allow items of the heads an activation layer held (#153 §3.2, §6.8).
     for v in at.transition.iter().filter_map(BundleAt::ok) {
+        // A bundle whose feeds keep their exceptions to themselves publishes none.
+        if v.spec.isolates_feeds() {
+            continue;
+        }
         let layer = layer_rows(c, caches, v, value, &mut bad)?;
         partial |= layer.cut;
         // The layer's file isn't cancelled by the parts: a `$badfilter` its head doesn't have
         // leaves its exception standing.
-        let isolated = v.spec.isolates_feeds();
         rows.retain(|(b, _)| {
             !b.rule.is_badfilter()
                 || b.rule.is_rewrite()
                 || layer.badfilters.contains(&b.entry_id)
-                || !layer
-                    .allows
-                    .iter()
-                    .any(|r| (!isolated || r.feed == b.feed) && cancels(&b.rule, &r.rule))
+                || !layer.allows.iter().any(|r| cancels(&b.rule, &r.rule))
         });
         for r in layer.allows {
             push(&mut rows, r, v);
@@ -1837,15 +1885,24 @@ pub fn candidates(
         .filter(|(_, r)| dropped.contains(&r.entry_id))
         .map(|(i, _)| i)
         .collect();
-    let matcher = caches
+    let mut matcher = caches
         .matcher(purpose, &rows)
         .with_patterns_dropped(left_out.iter().copied());
+    let mut cut = HashMap::new();
+    if rows.iter().any(|r| is_local_exception(&r.rule))
+        && let Some(v) = BundleAt::ok(&at.head)
+        && let Some(local) = caches.local(c, v)?
+    {
+        cut = cuts(&local, &rows);
+        matcher = matcher.with_cuts(cut.clone());
+    }
     let cands = Arc::new(Candidates {
         rows,
         formats,
         matcher,
         partial,
         left_out,
+        cuts: cut,
     });
     if let Ok(mut l) = caches.candidates.lock() {
         let w = cands.weight().saturating_add(key.weight());
@@ -2341,8 +2398,9 @@ mod tests {
         assert_eq!(client.eval(&name_cands, &name, 1).outcome, Outcome::None);
         assert_eq!(caches.candidate_stats(), (0, 2));
 
-        // Split-head bundle whose IP shard carries `@@||1.2.3.4^` absent from the domain shard
-        // (`||3.4^`): address-first lookup must not suppress the name's block outcome.
+        // Split-head bundle whose IP shard's head has `@@||1.2.3.4^`, absent from the domain
+        // shard's (`||3.4^`), which has no exception: its block stands for the address too, and
+        // the address-first lookup must not give the name the IP shard's rules.
         let mut ip_shards = HashMap::new();
         ip_shards.insert("v4/1".into(), version_at("b-split", "head2", "f-split", 2));
         let at_split = BundleAt {
@@ -2359,8 +2417,9 @@ mod tests {
         };
         let caches = ReplayCaches::new(entries);
         let ip_cands = candidates(&c, &caches, &at_split, key_for("b-split", &ip)).unwrap();
-        assert_eq!(client.eval(&ip_cands, &ip, 1).outcome, Outcome::Exception);
+        assert_eq!(client.eval(&ip_cands, &ip, 1).outcome, Outcome::Block);
         let name_cands = candidates(&c, &caches, &at_split, key_for("b-split", &name)).unwrap();
+        assert_eq!((ip_cands.rows.len(), name_cands.rows.len()), (2, 1));
         assert_eq!(
             client.eval(&name_cands, &name, 1).outcome,
             Outcome::Block,

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adguard::{self, MatchTarget};
 use crate::entity::EntityExpansion;
+use crate::exclusion::Exclusions;
 use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
 use crate::modifiers::{ClientCond, DnsTypeCond, NameSemantics, QueryCtx, TagCond, denyallow_permits};
@@ -472,6 +473,7 @@ impl Rule {
             hosts_ip: self.spec.hosts_ip,
             order: None,
             unless: Vec::new(),
+            except: Exclusions::default(),
         })
     }
 
@@ -642,6 +644,9 @@ pub struct RichRule {
     /// request); see [`crate::badfilter`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unless: Vec<Suppressor>,
+    /// The names the exceptions of the rule's own feed exempt from it ([`crate::exclusion`]).
+    #[serde(default, skip_serializing_if = "Exclusions::is_empty")]
+    pub except: Exclusions,
 }
 
 impl RichRule {
@@ -689,7 +694,7 @@ impl RichRule {
         if !denyallow_permits(&self.denyallow, &self.denyallow_entities, labels, text, sem) {
             return false;
         }
-        !self.unless.iter().any(|s| s.suppresses(labels, text, ctx, sem))
+        !self.unless.iter().any(|s| s.suppresses(labels, text, ctx, sem)) && !self.except.covers(labels, text)
     }
 
     /// True when the rule names a `$denyallow` entity that wasn't expanded (no public suffix
@@ -725,6 +730,7 @@ impl RichRule {
                 .unless
                 .iter()
                 .any(|s| s.dnstype.is_none() && s.suppresses(labels, text, &ctx, sem))
+            && !self.except.covers(labels, text)
     }
 }
 

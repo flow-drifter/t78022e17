@@ -4,6 +4,7 @@
 mod browser_lists;
 mod builds;
 mod bundles;
+mod exceptions;
 mod lifecycle;
 mod publication;
 mod stale_alerts;

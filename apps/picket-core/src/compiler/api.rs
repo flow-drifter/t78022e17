@@ -270,10 +270,18 @@ pub struct CancellerView {
     pub exhaustive: bool,
     /// The first rules found cancelled, each `raw (feed)`, at most 5.
     pub sample: Vec<String>,
+    /// It meets one of them at a name one of the two rules names, and not only at other names that
+    /// both reach, such as `ads.ok.example` for `@@||ok.example^` and `/^ads\./`.
+    pub own_name: bool,
+    /// Set in a block bundle, whose exceptions act on their own feed only: the rule is an
+    /// exception that no block of the bundle can carry, `cancelled` and `sample` are the blocks of
+    /// its feed that stay, and this is why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cause: Option<picket_rules::exclusion::Unsupported>,
 }
 
 /// The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by
-/// feed, then most cancelled first.
+/// feed, then those that meet a rule at an own name, then most cancelled first.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Cancellations {
     /// Cancelling rules in all, over every page.
@@ -865,20 +873,25 @@ async fn cancellations(
         crate::web::api::DEFAULT_LIMIT,
         crate::web::api::MAX_LIMIT,
     )?;
-    // The last row of the previous page: feed, count, rule hash.
-    let after: Option<(String, i64, String)> = match &q.cursor {
+    // The last row of the previous page: feed, own name, count, rule hash.
+    let after: Option<(String, i64, i64, String)> = match &q.cursor {
         Some(c) => Some(
             decode_cursor(c)
                 .and_then(|s| {
-                    let mut p = s.splitn(3, '\n');
-                    let (f, n, h) = (p.next()?, p.next()?.parse().ok()?, p.next()?);
-                    Some((f.to_string(), n, h.to_string()))
+                    let mut p = s.splitn(4, '\n');
+                    let (f, o) = (p.next()?, p.next()?.parse().ok()?);
+                    let (n, h) = (p.next()?.parse().ok()?, p.next()?);
+                    Some((f.to_string(), o, n, h.to_string()))
                 })
                 .ok_or_else(|| ApiError::bad_request("bad cursor"))?,
         ),
         None => None,
     };
     let feed = q.feed.clone();
+    let isolated = model
+        .bundles
+        .get(&id)
+        .is_some_and(|b| spec::isolates_feeds(b.purpose));
     let entries = s.entries.clone();
     let (total, items, next_cursor, scanned) = s
         .db
@@ -892,32 +905,42 @@ async fn cancellations(
                 rusqlite::params![id, feed],
                 |r| r.get(0),
             )?;
-            let (af, an, ah) = match &after {
-                Some((f, n, h)) => (Some(f.as_str()), *n, h.as_str()),
-                None => (None, 0, ""),
+            let (af, ao, an, ah) = match &after {
+                Some((f, o, n, h)) => (Some(f.as_str()), *o, *n, h.as_str()),
+                None => (None, 0, 0, ""),
             };
             let mut st = c.prepare(
-                "SELECT feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json
+                "SELECT feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json, own_name
                    FROM bundle_cancellers
                   WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)
                     AND (?3 IS NULL OR feed_id > ?3 OR (feed_id = ?3
-                         AND (cancelled < ?4 OR (cancelled = ?4 AND rule_hash > ?5))))
-                  ORDER BY feed_id, cancelled DESC, rule_hash LIMIT ?6",
+                         AND (own_name < ?7 OR (own_name = ?7
+                              AND (cancelled < ?4 OR (cancelled = ?4 AND rule_hash > ?5))))))
+                  ORDER BY feed_id, own_name DESC, cancelled DESC, rule_hash LIMIT ?6",
             )?;
-            type CancellerRow = (String, String, String, i64, bool, bool, String);
+            type CancellerRow = (String, String, String, i64, bool, bool, String, bool);
             let mut rows: Vec<CancellerRow> = st
-                .query_map(rusqlite::params![id, feed, af, an, ah, limit + 1], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                .query_map(rusqlite::params![id, feed, af, an, ah, limit + 1, ao], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
             let more = rows.len() > limit;
             rows.truncate(limit);
             let next_cursor = more
-                .then(|| rows.last().map(|r| encode_cursor(&format!("{}\n{}\n{}", r.0, r.3, r.1))))
+                .then(|| rows.last().map(|r| encode_cursor(&format!("{}\n{}\n{}\n{}", r.0, i64::from(r.7), r.3, r.1))))
                 .flatten();
             let src = entries.open(c);
             let mut items = Vec::with_capacity(rows.len());
-            for (feed, id, ij, cancelled, proven, exhaustive, sample) in rows {
+            for (feed, id, ij, cancelled, proven, exhaustive, sample, own_name) in rows {
                 let (rule, line) = listed_now(&src, &ij)?.unwrap_or_default();
                 items.push(CancellerView {
                     id,
@@ -928,6 +951,8 @@ async fn cancellations(
                     proven,
                     exhaustive,
                     sample: serde_json::from_str(&sample).unwrap_or_default(),
+                    own_name,
+                    cause: isolated.then(|| super::guard::cause_of(&ij)).flatten(),
                 });
             }
             Ok::<_, anyhow::Error>((total, items, next_cursor, scanned))
@@ -1156,7 +1181,12 @@ async fn explain(
             }
             rows.sort_by(|a, b| a.order.cmp(&b.order));
             rows.dedup_by(|a, b| a.order == b.order);
+            let cuts = view
+                .local_exceptions(c, &mut bad)?
+                .map(|(l, _)| super::source::cuts(&l, &rows))
+                .unwrap_or_default();
             let matcher = super::source::reference_matcher(spec.purpose, &rows)
+                .with_cuts(cuts)
                 .with_regex_budget(spec.pattern_budget)
                 .with_public_suffix_list(crate::psl::rules_list());
             let tags: Vec<String> = q

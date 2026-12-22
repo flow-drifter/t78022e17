@@ -31,8 +31,10 @@
 //!   (one that left and came back included), recording which.
 //! - **`bundle_guardrail`** for cross-feed cancellations (#1345): one per (bundle, feed) whose
 //!   `@@` / `$badfilter` rules cancel rules of other feeds of the bundle, keyed
-//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. A block bundle's `$badfilter`
-//!   rules cancel only rules of their own feed, so there only `@@` rules count. Each such rule is kept in
+//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. In a block bundle these rules act on
+//!   their own feed only: there the same scan, rows and alert (`unsupported_exception:{feed}`) list
+//!   the exceptions that leave a block of their feed whole because no compiled block can carry them
+//!   ([`picket_rules::exclusion::carries`]). Each such rule is kept in
 //!   `bundle_cancellers` with what it was found to cancel ("at least" that when the scan's
 //!   candidates were cut), or as "may cancel" when the bounded scan couldn't prove it
 //!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]). The alert shows how many
@@ -58,9 +60,11 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use picket_rules::badfilter::{
     BadfilterEffect, CANCELLATION_SAMPLE, CrossFeedReport, ScanLimits, cancels,
-    cross_feed_cancellations_within, is_pattern_exception, keyed_equivalent_key, meets_ip_ranges,
+    cross_feed_cancellations_within, is_pattern_exception, keyed_equivalent_key, left_out_exceptions_within,
+    meets_ip_ranges,
 };
 use picket_rules::compile::{has_scoped_audience, is_broad, public_suffix_below_tld_section};
+use picket_rules::exclusion::{Reach, Unsupported, unsupported_cause};
 use picket_rules::name::reverse_dotted;
 use picket_rules::rule::Suppressor;
 use picket_rules::{Flags, Kind, Rule, RuleType};
@@ -135,6 +139,18 @@ impl Identity {
         )
     }
 
+    /// The rule itself.
+    fn rule(&self) -> Option<Rule> {
+        Rule::from_stored(
+            &self.rule_type,
+            &self.kind,
+            &self.key,
+            self.flags,
+            &self.value_json,
+        )
+        .ok()
+    }
+
     /// The identity as the entry source looks it up in the feed.
     pub fn ident(&self) -> Ident<'_> {
         Ident {
@@ -196,6 +212,25 @@ const PREVIEW_RULE_BYTES: usize = 512;
 /// The grouped cross-feed cancellation warning of `feed`'s rules in `bundle` (#1345).
 pub fn cancel_key(bundle: &str, feed: &str) -> String {
     format!("bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}")
+}
+
+/// The grouped warning of `feed`'s exceptions that block bundle `bundle` can't carry.
+pub fn unsupported_key(bundle: &str, feed: &str) -> String {
+    format!("bundle_guardrail:{bundle}:unsupported_exception:{feed}")
+}
+
+/// The scan of a bundle's exceptions: in one that isolates its feeds, for those left out within
+/// their feed; else for cancellations across feeds.
+fn scan(isolated: bool, rules: &[Rule], feeds: &[&str], work: u64) -> CrossFeedReport {
+    let limits = ScanLimits {
+        work,
+        ..ScanLimits::default()
+    };
+    if isolated {
+        left_out_exceptions_within(rules, feeds, limits)
+    } else {
+        cross_feed_cancellations_within(rules, feeds, limits)
+    }
 }
 
 /// How much of the bundle a build's cross-feed scan covered.
@@ -595,6 +630,10 @@ pub struct CancelScan {
     ip_rules: Option<Option<Arc<Vec<Row>>>>,
 }
 
+/// What a step found one exception pattern to cancel: how many rules, whether at an own name, and
+/// the first of them.
+type Hits = (u64, bool, Vec<String>);
+
 /// An exception pattern while the scan runs.
 #[derive(Clone, Debug)]
 struct Pending {
@@ -602,18 +641,22 @@ struct Pending {
     count: u64,
     /// Every rule it may cancel was checked so far (among the keys the sweep reads).
     complete: bool,
+    /// [`picket_rules::badfilter::CancellerReport::own_name`].
+    own_name: bool,
     sample: Vec<String>,
 }
 
 impl Pending {
-    fn add(&mut self, count: u64, sample: Vec<String>) {
+    fn add(&mut self, (count, own_name, mut sample): Hits) {
         self.count = self.count.saturating_add(count);
-        for s in sample {
-            if self.sample.len() >= CANCELLATION_SAMPLE {
-                break;
-            }
-            self.sample.push(s);
+        if own_name && !self.own_name {
+            sample.append(&mut self.sample);
+            self.sample = sample;
+        } else {
+            self.sample.append(&mut sample);
         }
+        self.sample.truncate(CANCELLATION_SAMPLE);
+        self.own_name |= own_name;
     }
 
     /// What the scan reports for it: nothing when it was found to cancel nothing in a complete
@@ -629,6 +672,7 @@ impl Pending {
             proven: self.count > 0,
             exhaustive: self.complete && whole,
             merge: false,
+            own_name: self.own_name,
             sample: self.sample,
         })
     }
@@ -676,7 +720,9 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     let skip_key = aggregate_key(&bundle, "cancel_scan");
     let Some(mut scan) = ctx.cancel.take() else {
         // The first step: what to scan.
-        if ctx.spec.members.len() < 2 || !ctx.spec.compiles() {
+        let isolated = ctx.spec.isolates_feeds();
+        left_out_condition(ctx);
+        if (ctx.spec.members.len() < 2 && !isolated) || !ctx.spec.compiles() {
             ctx.findings.condition(skip_key, None);
             ctx.findings.condition(incomplete_key(&bundle), None);
             ctx.findings.cancel_coverage = Coverage::Whole;
@@ -716,9 +762,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                             "bundle_guardrail",
                             Severity::Warning,
                             skip_key,
-                            format!(
-                                "Bundle {bundle}: cross-feed cancellations not checked (more than {n} exceptions)"
-                            ),
+                            format!("Bundle {bundle}: exceptions not checked (more than {n})"),
                             json!({"bundle": bundle, "warning": "cancel_scan_skipped", "limit": n}),
                         )
                         .bundle(bundle.clone()),
@@ -784,6 +828,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                         row: r,
                         count: 0,
                         complete: false,
+                        own_name: false,
                         sample: Vec::new(),
                     });
                 } else {
@@ -828,6 +873,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                 row,
                 count: 0,
                 complete: false,
+                own_name: false,
                 sample: Vec::new(),
             }));
         } else {
@@ -848,7 +894,22 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             scan.ip_rules = ip_rules_back;
             scan.work_left = scan.work_left.saturating_sub(out.spent);
             scan.gaps.extend(out.gaps);
-            scan.pending.extend(out.pending);
+            // One an indexed block can carry only leaves patterns, and addresses it names by their
+            // last octets: else no key is left to meet it.
+            let isolated = ctx.spec.isolates_feeds();
+            let octets = |r: &Reach| r.anchor().labels().all(|l| l.parse::<u8>().is_ok());
+            let (met, pending): (Vec<Pending>, Vec<Pending>) = out
+                .pending
+                .into_iter()
+                .partition(|p| isolated && matches!(Reach::of(&p.row.rule), Ok(Some(r)) if !octets(&r)));
+            scan.pending.extend(pending);
+            for p in met {
+                let ident = Identity::from_row(&p.row);
+                match p.into_found(true) {
+                    Some(f) => ctx.findings.cancellers.push(f),
+                    None => ctx.findings.cleared.push(ident),
+                }
+            }
         }
         ctx.cancel = Some(scan);
         return Ok(false);
@@ -929,8 +990,8 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                             p.complete = false;
                         }
                     }
-                    for (p, (count, sample)) in scan.pending.iter_mut().zip(hits) {
-                        p.add(count, sample);
+                    for (p, found) in scan.pending.iter_mut().zip(hits) {
+                        p.add(found);
                     }
                     next.map(|at| Sweep {
                         at,
@@ -955,7 +1016,12 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let ident = Identity::from_row(&p.row);
         // Met only the changed keys: added rules can't lower what it was counted to cancel
         // before, but ones of other feeds that left may have been what it counted.
-        let left = ctx.touched.removed_from.iter().any(|f| *f != ident.feed);
+        let isolated = ctx.spec.isolates_feeds();
+        let left = ctx
+            .touched
+            .removed_from
+            .iter()
+            .any(|f| (*f == ident.feed) == isolated);
         match p.into_found(whole) {
             Some(f) => ctx.findings.cancellers.push(Found {
                 merge: !whole && !left,
@@ -977,6 +1043,48 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     Ok(true)
 }
 
+/// Raises or clears the warning on exceptions left out for their number or a `$badfilter`.
+fn left_out_condition(ctx: &mut Ctx) {
+    let bundle = ctx.spec.id.clone();
+    let many = &ctx.wide.too_many;
+    let mut parts = Vec::new();
+    if !many.feeds.is_empty() {
+        parts.push(format!(
+            "none apply in {} feed(s) with more than {}",
+            many.feeds.len(),
+            super::source::MAX_LOCAL_EXCEPTIONS
+        ));
+    }
+    if !many.blocks.is_empty() {
+        parts.push(format!(
+            "only the first {} apply to {} block(s)",
+            picket_rules::exclusion::MAX_EXCLUSIONS,
+            many.blocks.len()
+        ));
+    }
+    if !many.conditional.is_empty() {
+        parts.push(format!(
+            "{} that a conditional $badfilter cancels for some queries apply to none",
+            many.conditional.len()
+        ));
+    }
+    let sample: Vec<String> = many
+        .blocks
+        .iter()
+        .chain(&many.conditional)
+        .take(CANCEL_PREVIEW)
+        .map(|(feed, key)| format!("{} ({feed})", reverse_dotted(key)))
+        .collect();
+    let (key, spec) = aggregate(
+        &bundle,
+        "too_many_exceptions",
+        !parts.is_empty(),
+        format!("Bundle {bundle} leaves out exceptions: {}", parts.join("; ")),
+        json!({"feeds": many.feeds, "blocks": many.blocks.len(), "conditional": many.conditional.len(), "sample": sample}),
+    );
+    ctx.findings.condition(key, spec);
+}
+
 /// The incomplete-scan warning after a scan: raised when something went unchecked, resolved when
 /// a scan covering the whole bundle was complete (`Some(None)`), else left as it stands (`None`:
 /// the keys it didn't meet may still hide what an earlier scan couldn't check).
@@ -996,7 +1104,7 @@ fn incomplete_condition(
             Severity::Warning,
             key,
             format!(
-                "Bundle {bundle}: cross-feed cancellations only partly checked, so some may be unreported ({})",
+                "Bundle {bundle}: exceptions only partly checked, so some may be unreported ({})",
                 words.join("; ")
             ),
             json!({"bundle": bundle, "warning": "cancel_scan_incomplete", "reasons": gaps}),
@@ -1018,6 +1126,8 @@ pub struct Found {
     proven: bool,
     exhaustive: bool,
     merge: bool,
+    /// [`picket_rules::badfilter::CancellerReport::own_name`].
+    own_name: bool,
     sample: Vec<String>,
 }
 
@@ -1030,6 +1140,7 @@ impl Found {
             proven: false,
             exhaustive: false,
             merge: false,
+            own_name: false,
             sample: Vec::new(),
         }
     }
@@ -1223,17 +1334,14 @@ fn scan_chunk(
         for r in keyed {
             rows.insert(r.order.clone(), r);
         }
-        let rows: Vec<Row> = rows.into_values().collect();
+        let isolated = view.spec.isolates_feeds();
+        let mut rows: Vec<Row> = rows.into_values().collect();
+        if isolated {
+            rows = super::source::standing_rows(true, rows);
+        }
         let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
         let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
-        let report = cross_feed_cancellations_within(
-            &rules,
-            &feeds,
-            ScanLimits {
-                work,
-                ..ScanLimits::default()
-            },
-        );
+        let report = scan(isolated, &rules, &feeds, work);
         out.spent = report.work;
         if report.capped {
             out.gaps.insert(gap::WORK);
@@ -1283,6 +1391,7 @@ fn scan_chunk(
                 proven: rep.proven,
                 exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
                 merge: false,
+                own_name: rep.own_name,
                 sample,
             });
         }
@@ -1333,11 +1442,14 @@ fn scan_patterns(
             .map(Arc::new);
         *cached_patterns = Some(loaded);
     }
+    let isolated = view.spec.isolates_feeds();
     let blocks: Option<Vec<Row>> = cached_patterns.as_ref().and_then(Option::as_ref).map(|p| {
-        p.iter()
-            .filter(|r| !r.rule.is_exception() && !r.rule.is_badfilter())
-            .cloned()
-            .collect()
+        let mut rows: Vec<Row> = p.iter().filter(|r| !r.rule.is_exception()).cloned().collect();
+        if isolated {
+            rows = super::source::standing_rows(true, rows);
+        }
+        rows.retain(|r| !r.rule.is_badfilter());
+        rows
     });
     if blocks.is_none() {
         out.gaps.insert(gap::PATTERNS);
@@ -1364,14 +1476,7 @@ fn scan_patterns(
     let report = if no_blocks {
         CrossFeedReport::default()
     } else {
-        cross_feed_cancellations_within(
-            &rules,
-            &feeds,
-            ScanLimits {
-                work,
-                ..ScanLimits::default()
-            },
-        )
+        scan(view.spec.isolates_feeds(), &rules, &feeds, work)
     };
     out.spent = report.work;
     if report.capped {
@@ -1395,9 +1500,10 @@ fn scan_patterns(
     for (i, (row, undecided)) in pats.into_iter().zip(undecided).enumerate() {
         // Undecided (against the IP ranges, or without them): it may cancel more.
         let decided = report.get(i).is_none_or(|r| r.proven) && !undecided;
-        let (count, sample) = match report.get(i) {
+        let (count, own_name, sample) = match report.get(i) {
             Some(rep) => (
                 rep.count,
+                rep.own_name,
                 rep.sample
                     .iter()
                     .filter_map(|j| rows.get(*j))
@@ -1411,40 +1517,32 @@ fn scan_patterns(
                     })
                     .collect(),
             ),
-            None => (0, Vec::new()),
+            None => (0, false, Vec::new()),
         };
         out.pending.push(Pending {
             row,
             count,
             complete: complete && decided,
+            own_name,
             sample,
         });
     }
     Ok(out)
 }
 
-/// The IP ranges (`Kind::IpRange` blocks) an exception pattern step meets: at most two, of distinct
-/// feeds, per address family and level. The scan doesn't prove which addresses a pattern matches,
-/// only that a range of another feed than the pattern's lies below it, which these show.
+/// The IP ranges (`Kind::IpRange` blocks) an exception pattern step meets: one per feed, address
+/// family and level. The scan doesn't prove which addresses a pattern matches, only that a range
+/// it is concerned with lies below it, which these show.
 fn range_samples(ips: &[Row]) -> Vec<Row> {
-    let class = |x: &Row| x.rule.ip_range().map(|g| g.v4).zip(x.rule.level());
-    let mut out: Vec<Row> = Vec::new();
-    for r in ips {
-        let block = r.rule.kind == Kind::IpRange && !r.rule.is_exception() && !r.rule.is_rewrite();
-        let Some(key) = class(r).filter(|_| block) else {
-            continue;
-        };
-        let mut same = out.iter().filter(|&o| class(o) == Some(key));
-        let keep = match (same.next(), same.next()) {
-            (None, _) => true,
-            (Some(o), None) => o.feed != r.feed,
-            (Some(_), Some(_)) => false,
-        };
-        if keep {
-            out.push(r.clone());
-        }
-    }
-    out
+    let mut seen = HashSet::new();
+    ips.iter()
+        .filter(|r| r.rule.kind == Kind::IpRange && !r.rule.is_exception() && !r.rule.is_rewrite())
+        .filter(|r| {
+            let class = r.rule.ip_range().map(|g| g.v4).zip(r.rule.level());
+            class.is_some_and(|c| seen.insert((r.feed.as_str(), c)))
+        })
+        .cloned()
+        .collect()
 }
 
 /// What a sweep step came to.
@@ -1452,15 +1550,12 @@ enum SweepOutcome {
     /// The page didn't fit the step's work: read it again at half what it held (`fetched` keys or
     /// rows), no smaller than [`SWEEP_KEYS_MIN`] (what it proved before running out, per
     /// exception pattern, stands only when no retry can run).
-    Retry {
-        hits: Vec<(u64, Vec<String>)>,
-        fetched: usize,
-    },
+    Retry { hits: Vec<Hits>, fetched: usize },
     /// The page was scanned: per exception pattern, the blocks found and a sample of them;
     /// whether the work ran out in it (at the smallest page); and where the sweep goes on
     /// (`None`: done).
     Done {
-        hits: Vec<(u64, Vec<String>)>,
+        hits: Vec<Hits>,
         capped: bool,
         next: Option<SweepAt>,
     },
@@ -1516,8 +1611,10 @@ fn sweep_step(
             cursor,
         } => {
             let feeds: Vec<(&str, i64)> = view.feeds().collect();
-            // A feed whose own exception patterns are all there are cancels nothing of its own.
-            let skip = |f: &str| pats.iter().all(|(_, pf)| pf == f);
+            // The feeds whose blocks no exception pattern can meet: across feeds, the only one with
+            // any; within each feed, those without.
+            let isolated = view.spec.isolates_feeds();
+            let skip = |f: &str| pats.iter().all(|(_, pf)| (pf == f) != isolated);
             let (mut fi, mut ti, mut cur) = (*feed, *rule_type, cursor.clone());
             loop {
                 let Some(&(f, _)) = feeds.get(fi) else {
@@ -1549,6 +1646,15 @@ fn sweep_step(
             }
         }
     };
+    let mut blocks = blocks;
+    if view.spec.isolates_feeds() && !blocks.is_empty() {
+        // A block its own feed cancels isn't left whole.
+        if let Ok(cancels) = view.badfilters(c, MAX_CANCELLERS, &mut bad)? {
+            blocks.extend(cancels);
+            blocks = super::source::standing_rows(true, blocks);
+            blocks.retain(is_block);
+        }
+    }
     let n = pats.len();
     let mut rules: Vec<Rule> = pats.iter().map(|(r, _)| r.clone()).collect();
     let mut feeds: Vec<&str> = pats.iter().map(|(_, f)| f.as_str()).collect();
@@ -1557,16 +1663,9 @@ fn sweep_step(
     let report = if blocks.is_empty() {
         CrossFeedReport::default()
     } else {
-        cross_feed_cancellations_within(
-            &rules,
-            &feeds,
-            ScanLimits {
-                work,
-                ..ScanLimits::default()
-            },
-        )
+        scan(view.spec.isolates_feeds(), &rules, &feeds, work)
     };
-    let mut hits = vec![(0u64, Vec::new()); n];
+    let mut hits = vec![(0u64, false, Vec::new()); n];
     for rep in &report.cancellers {
         let Some(h) = hits.get_mut(rep.canceller) else {
             continue;
@@ -1576,7 +1675,7 @@ fn sweep_step(
             .iter()
             .filter_map(|i| i.checked_sub(n).and_then(|b| blocks.get(b)))
             .collect();
-        *h = (rep.count, render_sample(c, view, &sample)?);
+        *h = (rep.count, rep.own_name, render_sample(c, view, &sample)?);
     }
     // A smaller read of a page that held fewer than the page asked for must hold fewer still.
     if report.capped && fetched > SWEEP_KEYS_MIN {
@@ -1985,17 +2084,18 @@ pub fn retire_public_suffix(
 
 /// Stores a cancelling rule the scan found, replacing what its row said.
 const CANCELLER_UPSERT: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
-       cancelled, proven, exhaustive, sample_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+       cancelled, proven, exhaustive, sample_json, own_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET cancelled = excluded.cancelled,
-       proven = excluded.proven, exhaustive = excluded.exhaustive, sample_json = excluded.sample_json";
+       own_name = excluded.own_name, proven = excluded.proven, exhaustive = excluded.exhaustive, sample_json = excluded.sample_json";
 
 /// Adds what a sweep of the changed keys found to a row whose count still holds (no rule of
 /// another feed left): the larger count, as a lower bound, proven once either read proved it.
 const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
-       cancelled, proven, exhaustive, sample_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+       cancelled, proven, exhaustive, sample_json, own_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET exhaustive = 0,
        proven = proven OR excluded.proven, cancelled = max(cancelled, excluded.cancelled),
-       sample_json = CASE WHEN proven = 0 OR sample_json = '[]' THEN excluded.sample_json
+       own_name = own_name OR excluded.own_name,
+       sample_json = CASE WHEN proven = 0 OR sample_json = '[]' OR excluded.own_name > own_name THEN excluded.sample_json
                      ELSE sample_json END";
 
 /// The cross-feed cancellation step of a build's commit (#1345): the cancelling rules the scan
@@ -2030,7 +2130,7 @@ fn apply_cancellations(
     }
     for i in &findings.unproven {
         tx.prepare_cached(
-            "UPDATE bundle_cancellers SET proven = 0, cancelled = 0, exhaustive = 0, sample_json = '[]'
+            "UPDATE bundle_cancellers SET proven = 0, cancelled = 0, exhaustive = 0, own_name = 0, sample_json = '[]'
               WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
         )?
         .execute(rusqlite::params![bundle, i.feed, i.short()])?;
@@ -2052,6 +2152,7 @@ fn apply_cancellations(
             f.proven,
             f.exhaustive,
             serde_json::to_string(&f.sample).unwrap_or_else(|_| "[]".into()),
+            f.own_name,
         ])?;
         found.insert((f.ident.feed.clone(), hash));
     }
@@ -2068,14 +2169,12 @@ fn apply_cancellations(
             checked
         } else {
             // Kept while the bundle still compiles the rule: its feed is a member the bundle
-            // compiles the rule's type from, and the rule is still in the feed. A `$badfilter`
-            // rule cancels nothing across feeds once the bundle blocks.
+            // compiles the rule's type from, and the rule is still in the feed.
             match serde_json::from_str::<Identity>(&ij) {
                 Ok(i) => {
-                    !(isolates_feeds(purpose) && i.kind == Kind::Badfilter.as_str())
-                        && compiled
-                            .iter()
-                            .any(|(f, types)| *f == feed && types.contains(&i.rule_type))
+                    compiled
+                        .iter()
+                        .any(|(f, types)| *f == feed && types.contains(&i.rule_type))
                         && entry_present(src, runs, &i)?
                 }
                 Err(_) => false,
@@ -2096,11 +2195,21 @@ fn apply_cancellations(
         }
         feeds.insert(feed);
     }
-    for (_, feed) in open_or_by_hand_with_prefix(tx, bundle, &cancel_key(bundle, ""))? {
+    // A purpose that changes what the rows say ends the other kind's warnings.
+    let isolated = isolates_feeds(purpose);
+    let (key, other) = if isolated {
+        (unsupported_key(bundle, ""), cancel_key(bundle, ""))
+    } else {
+        (cancel_key(bundle, ""), unsupported_key(bundle, ""))
+    };
+    for (_, feed) in open_or_by_hand_with_prefix(tx, bundle, &key)? {
         feeds.extend(feed);
     }
+    for (key, _) in open_or_by_hand_with_prefix(tx, bundle, &other)? {
+        alerts.resolve_in(tx, &key, Some(&json!({"no_longer_raised": true})), ch)?;
+    }
     for feed in feeds {
-        cancel_summarise(tx, src, alerts, bundle, &feed, runs, ch)?;
+        cancel_summarise(tx, src, alerts, bundle, isolated, &feed, runs, ch)?;
     }
     Ok(())
 }
@@ -2109,24 +2218,34 @@ fn apply_cancellations(
 /// the public-suffix warnings are ([`psl_summarise_section`]): open, its summary follows them;
 /// resolved by hand, it stays resolved until a rule it hasn't shown enters, which reopens it; no
 /// rows left, it resolves.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one commit's transaction, entry store, bundle, feed and runs"
+)]
 fn cancel_summarise(
     tx: &rusqlite::Transaction<'_>,
     src: &impl EntrySource,
     alerts: &crate::alerts::Alerts,
     bundle: &str,
+    isolated: bool,
     feed: &str,
     runs: &Runs,
     ch: &mut Changes,
 ) -> Result<()> {
-    let key = cancel_key(bundle, feed);
-    // identity, cancelled, proven, exhaustive, shown by the alert already; most cancelled first
-    let rows: Vec<(String, i64, bool, bool, bool)> = {
+    let key = if isolated {
+        unsupported_key(bundle, feed)
+    } else {
+        cancel_key(bundle, feed)
+    };
+    // identity, cancelled, proven, exhaustive, shown by the alert already, at an own name; those at
+    // an own name first, then most cancelled
+    let rows: Vec<(String, i64, bool, bool, bool, bool)> = {
         let mut st = tx.prepare(
-            "SELECT identity_json, cancelled, proven, exhaustive, alerted FROM bundle_cancellers
-              WHERE bundle_id = ?1 AND feed_id = ?2 ORDER BY cancelled DESC, rule_hash",
+            "SELECT identity_json, cancelled, proven, exhaustive, alerted, own_name FROM bundle_cancellers
+              WHERE bundle_id = ?1 AND feed_id = ?2 ORDER BY own_name DESC, cancelled DESC, rule_hash",
         )?;
         st.query_map(rusqlite::params![bundle, feed], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?
         .collect::<rusqlite::Result<_>>()?
     };
@@ -2141,7 +2260,7 @@ fn cancel_summarise(
     let exhaustive = rows.iter().all(|r| r.2 && r.3);
     let added = rows.iter().any(|r| !r.4);
     let mut preview = Vec::new();
-    for (ij, n, proven, exh, _) in rows.iter().take(CANCEL_PREVIEW) {
+    for (ij, n, proven, exh, ..) in rows.iter().take(CANCEL_PREVIEW) {
         let listed = match serde_json::from_str::<Identity>(ij) {
             Ok(i) => src.identity_at((&i.feed, read_at(runs, &i.feed)), &i.ident())?,
             Err(_) => None,
@@ -2154,17 +2273,30 @@ fn cancel_summarise(
             .push(json!({"rule": rule, "line": line, "cancelled": n, "proven": proven, "exhaustive": exh}));
     }
     let detail = json!({
-        "warning": "cross_feed_cancellation",
+        "warning": if isolated { "unsupported_exception" } else { "cross_feed_cancellation" },
         "bundle": bundle,
         "feed": feed,
         "cancellers": total,
         "cancellations": cancellations,
         "exhaustive": exhaustive,
         "unproven": unproven,
+        "own_name": rows.iter().filter(|r| r.5).count(),
         "preview": preview,
         "more": total.saturating_sub(CANCEL_PREVIEW),
     });
-    let title = cancel_title(bundle, feed, total, unproven, cancellations, exhaustive);
+    // An exception that misses only names nothing in the feed names is worth no warning.
+    let own = rows.iter().filter(|r| r.5 || !r.2).count();
+    let (title, severity) = if isolated {
+        let severity = if own > 0 {
+            Severity::Warning
+        } else {
+            Severity::Info
+        };
+        (unsupported_title(bundle, feed, own, total), severity)
+    } else {
+        let title = cancel_title(bundle, feed, total, unproven, cancellations, exhaustive);
+        (title, Severity::Warning)
+    };
     let current: Option<(String, String)> = tx
         .query_row(
             "SELECT state, details_json FROM alerts WHERE dedupe_key = ?1",
@@ -2175,13 +2307,17 @@ fn cancel_summarise(
     let shown = match current {
         Some((state, old)) if state == "open" || !added => {
             if serde_json::from_str::<Value>(&old).ok().as_ref() != Some(&detail) {
-                alerts.update_summary_in(tx, &key, &title, &detail, ch)?;
+                if open_severity(tx, &key)?.is_some_and(|s| s != severity) {
+                    alerts.reclassify_in(tx, &key, severity, &title, &detail, ch)?;
+                } else {
+                    alerts.update_summary_in(tx, &key, &title, &detail, ch)?;
+                }
             }
             state == "open"
         }
         // New, or resolved and a rule it hasn't shown entered: raised (reopened).
         _ => {
-            let spec = RaiseSpec::new("bundle_guardrail", Severity::Warning, key.clone(), title, detail)
+            let spec = RaiseSpec::new("bundle_guardrail", severity, key.clone(), title, detail)
                 .bundle(bundle.to_string())
                 .feed(feed.to_string());
             alerts.raise_in(tx, &spec, ch)?.is_some()
@@ -2194,6 +2330,53 @@ fn cancel_summarise(
         )?;
     }
     Ok(())
+}
+
+/// The exceptions a build of block bundle `bundle` couldn't fully apply, once its findings are in.
+pub fn left_out(
+    c: &rusqlite::Connection,
+    bundle: &str,
+    purpose: BundlePurpose,
+    too_many: &super::source::LeftOutExceptions,
+) -> rusqlite::Result<i64> {
+    if !isolates_feeds(purpose) {
+        return Ok(0);
+    }
+    let rows: i64 = c.query_row(
+        "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1",
+        [bundle],
+        |r| r.get(0),
+    )?;
+    Ok(rows.saturating_add(i64::try_from(too_many.count()).unwrap_or(i64::MAX)))
+}
+
+/// Why the exception of a stored row leaves blocks of its feed whole.
+pub fn cause_of(identity_json: &str) -> Option<Unsupported> {
+    let i: Identity = serde_json::from_str(identity_json).ok()?;
+    Some(unsupported_cause(&i.rule()?))
+}
+
+/// A grouped unsupported-exception alert's title: `own` of the feed's `total` such exceptions leave
+/// a block of a name one of the rules names, or may; the others miss only names below theirs that a
+/// wildcard or regular expression also reaches.
+fn unsupported_title(bundle: &str, feed: &str, own: usize, total: usize) -> String {
+    let count = |n: usize| format!("{n} exception{}", if n == 1 { "" } else { "s" });
+    let rest = total.saturating_sub(own);
+    let some = "every name they match";
+    match (own, rest) {
+        (0, _) => format!(
+            "{} in feed {feed} can't exempt {some} in bundle {bundle}",
+            count(rest)
+        ),
+        (_, 0) => format!(
+            "{} in feed {feed} can't fully apply in bundle {bundle}: the blocks stay",
+            count(own)
+        ),
+        _ => format!(
+            "{} in feed {feed} can't fully apply in bundle {bundle}: the blocks stay; {rest} more can't exempt {some}",
+            count(own)
+        ),
+    }
 }
 
 /// A grouped cross-feed cancellation warning's title: how many of `feed`'s rules cancel rules of
@@ -2244,8 +2427,10 @@ pub fn retire_cancellations(
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM bundle_cancellers WHERE bundle_id = ?1", [bundle])?;
-    for (key, _) in open_or_by_hand_with_prefix(tx, bundle, &cancel_key(bundle, ""))? {
-        alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
+    for prefix in [cancel_key(bundle, ""), unsupported_key(bundle, "")] {
+        for (key, _) in open_or_by_hand_with_prefix(tx, bundle, &prefix)? {
+            alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
+        }
     }
     Ok(())
 }
@@ -2405,6 +2590,7 @@ mod tests {
             row: row("@@/^ads\\./", "b"),
             count,
             complete,
+            own_name: false,
             sample: Vec::new(),
         };
         assert!(pending(0, true).into_found(true).is_none(), "a complete negative");
@@ -2429,10 +2615,16 @@ mod tests {
         // Samples gather across sweep pages, bounded.
         let mut p = pending(0, true);
         for _ in 0..3 {
-            p.add(2, vec!["x (a)".into(), "y (a)".into()]);
+            p.add((2, false, vec!["x (a)".into(), "y (a)".into()]));
         }
         assert_eq!(p.count, 6);
         assert_eq!(p.sample.len(), CANCELLATION_SAMPLE);
+        // What it meets at an own name leads the sample.
+        p.add((1, true, vec!["own (a)".into()]));
+        assert_eq!(
+            (p.sample.len(), p.sample[0].as_str()),
+            (CANCELLATION_SAMPLE, "own (a)")
+        );
     }
 
     #[test]
@@ -2452,6 +2644,25 @@ mod tests {
         assert!(
             incomplete_condition("b1", &none, false).is_none(),
             "a complete scan of the changed keys only leaves it standing"
+        );
+    }
+
+    #[test]
+    fn the_unsupported_title_leads_with_the_exceptions_whose_own_name_stays() {
+        let some = "every name they match";
+        assert_eq!(
+            unsupported_title("b", "f", 1, 1),
+            "1 exception in feed f can't fully apply in bundle b: the blocks stay"
+        );
+        assert_eq!(
+            unsupported_title("b", "f", 2, 195),
+            format!(
+                "2 exceptions in feed f can't fully apply in bundle b: the blocks stay; 193 more can't exempt {some}"
+            )
+        );
+        assert_eq!(
+            unsupported_title("b", "f", 0, 4),
+            format!("4 exceptions in feed f can't exempt {some} in bundle b")
         );
     }
 

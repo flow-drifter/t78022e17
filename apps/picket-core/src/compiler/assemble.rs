@@ -53,13 +53,14 @@ use picket_bundle::writer::{
 };
 use picket_bundle::{FORMAT, Value};
 use picket_rules::compile::Part;
+use picket_rules::exclusion::is_local_exception;
 use serde_json::json;
 
 use super::BuildCx;
 use super::build::{Ctx, MAX_PATTERN_RULES, Mode, PROVISIONAL};
 use super::keyset::{BuildKeys, KeySet};
 use super::side_index::{self, SideIndex};
-use super::source::View;
+use super::source::{Row, View};
 use super::store::{self, IpShardRow, ShardRow, parse_part, part_kind, part_text};
 
 /// Deltas a shard's chain may hold before its base is rebuilt (bundles.md §5).
@@ -369,9 +370,13 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
                 let mut bad = 0u64;
-                let rows = view
+                let mut rows = view
                     .patterns(c, MAX_PATTERN_RULES, &mut bad)?
                     .map_err(|n| anyhow!("more than {n} pattern rules; the build is refused"))?;
+                // A feed-local exception is no pattern of the bundle: blocks carry it.
+                if spec.isolates_feeds() {
+                    rows.retain(|r| !is_local_exception(&r.rule));
+                }
                 Ok::<_, anyhow::Error>((rows, bad))
             })
             .await?;
@@ -437,8 +442,10 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                 // More numeric keys than the cap: every class counts (over-approximating only
                 // turns the edge's IPv4 fast path off).
                 let numeric = view.numeric_keys(c, MAX_PATTERN_RULES, &mut bad)?;
-                let mut classes =
-                    super::compile::ip_pattern_classes(rows.iter().chain(numeric.iter().flatten()));
+                let acts = |r: &&Row| !(wide.isolates() && is_local_exception(&r.rule));
+                let mut classes = super::compile::ip_pattern_classes(
+                    rows.iter().chain(numeric.iter().flatten().filter(acts)),
+                );
                 if numeric.is_err() {
                     classes = super::compile::all_ip_pattern_classes();
                 }

@@ -28,7 +28,7 @@ describe("bundle rule helpers", () => {
     expect(allowReach.elsewhere).toEqual([
       {
         bundle: bundles[0],
-        what: "the line is an exception there: it passes the name over this block bundle only",
+        what: "the line is an exception there: it lifts only this feed's own blocks of the name, not another feed's",
         profiles: [profiles[0]],
       },
       {

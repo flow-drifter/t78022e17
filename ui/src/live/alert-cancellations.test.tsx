@@ -7,7 +7,7 @@ import type { Alert, CancellerItem } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { alertFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { CrossFeedCancellations, cancelledLabel } from "./alert-cancellations";
+import { BundleCancellations, cancelledLabel, leftOutLabel } from "./alert-cancellations";
 import { LiveApp } from "./app";
 
 const T0 = "2026-12-19T10:00:00Z";
@@ -28,6 +28,7 @@ function canceller(rule: string, line: number, cancelled: number, overrides: Par
     proven: true,
     exhaustive: true,
     sample: [],
+    own_name: true,
     ...overrides,
   };
 }
@@ -63,6 +64,42 @@ const ALERT: Alert = {
 };
 
 describe("grouped cross-feed cancellation alerts (#1345)", () => {
+  it("says why an exception can't apply and which blocks stay", async () => {
+    expect(leftOutLabel({ cancelled: 1, proven: true, exhaustive: true, own_name: true, cause: "pattern_block" })).toBe(
+      "The block is a wildcard or a regular expression. 1 block of this feed stays in place",
+    );
+    expect(leftOutLabel({ cancelled: 2, proven: true, exhaustive: false, own_name: false, cause: "pattern_block" })).toBe(
+      "The block is a wildcard or a regular expression. At least 2 blocks of this feed still block some names it exempts",
+    );
+    expect(leftOutLabel({ cancelled: 0, proven: false, exhaustive: false, own_name: false, cause: "regex" })).toBe(
+      "It is a regular expression. Blocks may stay (not proven within the scan's limits)",
+    );
+    const alert: Alert = {
+      ...ALERT,
+      dedupe_key: "bundle_guardrail:b1:unsupported_exception:adguard",
+      title: "1 exception in feed adguard can't fully apply in bundle b1: the blocks stay",
+      details: { warning: "unsupported_exception", bundle: "b1", feed: "adguard", cancellers: 1, cancellations: 1, exhaustive: true },
+    };
+    const left = canceller("@@||proto2ad.durasite.net^|", 4, 1, {
+      cause: "pattern_block",
+      sample: ["*ad.durasite.net^ (adguard)"],
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/9", body: { alert, history: [], history_dropped: 0 } },
+      {
+        method: "GET",
+        path: "/bundles/b1/cancellations",
+        body: { total: 1, items: [left], next_cursor: null, scanned: true },
+      },
+    ]);
+    renderLive("/alerts/9");
+    expect(await screen.findByText("Unsupported exceptions (1)")).toBeInTheDocument();
+    expect(await screen.findByText("@@||proto2ad.durasite.net^|")).toBeInTheDocument();
+    expect(screen.getByText("*ad.durasite.net^ (adguard)")).toBeInTheDocument();
+    expect(screen.getByText("Blocks left in place")).toBeInTheDocument();
+  });
+
   it("says what each rule was found to cancel, as a lower bound when the scan was cut", () => {
     expect(cancelledLabel({ cancelled: 1, proven: true, exhaustive: true })).toBe("Cancels 1 rule");
     expect(cancelledLabel({ cancelled: 1200, proven: true, exhaustive: false })).toBe("Cancels at least 1,200 rules");
@@ -145,7 +182,7 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
       const qc = makeQueryClient({ retry: false });
       render(
         <QueryClientProvider client={qc}>
-          <CrossFeedCancellations alert={ALERT} />
+          <BundleCancellations alert={ALERT} />
         </QueryClientProvider>,
       );
       fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
@@ -178,7 +215,7 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     const qc = makeQueryClient({ retry: false });
     const view = render(
       <QueryClientProvider client={qc}>
-        <CrossFeedCancellations alert={{ ...ALERT, state: "resolved" }} />
+        <BundleCancellations alert={{ ...ALERT, state: "resolved" }} />
       </QueryClientProvider>,
     );
     expect(await screen.findByText(/has completed since it was created/)).toBeInTheDocument();
@@ -192,7 +229,7 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     qc.clear();
     render(
       <QueryClientProvider client={qc}>
-        <CrossFeedCancellations alert={ALERT} />
+        <BundleCancellations alert={ALERT} />
       </QueryClientProvider>,
     );
     expect(await screen.findByText("No cancelling rules are left.")).toBeInTheDocument();

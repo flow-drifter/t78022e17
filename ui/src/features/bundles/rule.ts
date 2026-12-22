@@ -29,7 +29,7 @@ export interface RuleReach {
 
 function elsewhereReason(action: Action, kind: string) {
   if (action === "allow" && kind === "block") {
-    return "the line is an exception there: it passes the name over this block bundle only";
+    return "the line is an exception there: it lifts only this feed's own blocks of the name, not another feed's";
   }
   if (action === "block" && kind === "allow") {
     return "a block line does nothing in an allow bundle";
@@ -46,9 +46,9 @@ function profilesUsingBundle(kind: string, bundleId: string, profiles: ProfileDe
 /**
  * Whom a rule added to `feed` reaches: the bundles holding the feed whose action is the rule's,
  * and the profiles that list one of them; and every other bundle that holds the feed, where the
- * same line does something else: an allow line (`@@`) in a block bundle is an exception that
- * passes over that bundle only, and in a scope or reference bundle it changes a lookup's scope or
- * the bundle's findings, not what is blocked.
+ * same line does something else: an allow line (`@@`) in a block bundle is an exception to the
+ * blocks of its own feed alone, so it never unblocks a name another feed blocks, and in a scope or
+ * reference bundle it changes a lookup's scope or the bundle's findings, not what is blocked.
  */
 export function ruleReach(action: Action, feed: string, bundles: BundleDef[], profiles: ProfileDef[]): RuleReach {
   const holding = bundles.filter((b) => (b.purpose ?? "block") === action && (b.feeds ?? []).some((f) => f.feed === feed));

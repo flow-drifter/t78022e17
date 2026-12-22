@@ -1132,47 +1132,47 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
         .collect()
 }
 
-/// The format-6 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
+/// The format-7 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
 const ORACLE_HEADS: &[(&str, &str)] = &[
     (
         "block 1",
-        "57b85504ae932a9ac416968809ed1f9c2310c38caf472517497f055166104a52",
+        "52b3d951ac0106020d4c75b4b4eb24c475e4f504670d797ab53aa8ef61ec6aae",
     ),
     (
         "allow 1",
-        "18746b036e099e9e159e1f209bdc06709675c8d3a4b2a115f334558e4feae99b",
+        "51d3a626b45c47a896034c637a59272845e200531fd52dc349b0957ac15559f3",
     ),
     (
         "block 2",
-        "f085cf00dff11126f18d5261fac813e8293cd9859cb20968010d8373b9eceed3",
+        "f0063380fd6dbd6257b4137d0981de9bcc1dd6194bc0ba6c53f0325c6d36dc24",
     ),
     (
         "block 3",
-        "7f3f8df980a6ccafad43572f8143821b51fe7dce17ed1ddf846374fdfd9a5808",
+        "2dd361df8f23b189d1cf1e3eddce97284fad8c5ed5ea15b0f92f33f6e6a1e70d",
     ),
     (
         "block 4",
-        "741a3ea8a7d6e28137322d4cd49741fa2be0e7899b010091a1342220d3398920",
+        "528605e4f7da6520be6f4dc33b332818f0028535f7350ccce0828498d011e48a",
     ),
     (
         "block 5",
-        "c4e135ff052387fe4e454ceb89b08743358cd638e058a99ccccbeeff4476629a",
+        "ae25adef89872213d4e54fd9af6a60228ba35b4b84e26b749e3c9de76c491ec5",
     ),
     (
         "block 6",
-        "36b1bbd019fb6c2d73480acd9937ede8e508f4c4f5c52fbbd8d14552a85b12f8",
+        "5d8057f55add3e64d68fbdd5adcfab9adbb3c2d21aa3284f86b90ff6a4f0bb5c",
     ),
     (
         "block 7",
-        "9afb041367b30b1124b1656cd771416397e5ba9da1221a1220570da571c80944",
+        "6db046bbb3b6ff03417d2e3998a3f62308062e6823d8aa6afa400f474d197aad",
     ),
     (
         "block 8",
-        "679d226c4e208e6a2f2754582349ede84e1563bfb773dee05333c951723eca4e",
+        "eae9a2ea298a5053182f1d1f0775e70ad8a9ad165dd9df16d33337e61c3b1459",
     ),
     (
         "allow 8",
-        "8450ae11536f8c816905d0475282e0ea94127d2c0cedd959219142db85e5f818",
+        "0a13ee619461bfb2a353721c64ac5349f7a93d6bd4b08f5698c2f5ff8a0f2bb3",
     ),
 ];
 
@@ -1192,7 +1192,9 @@ const ORACLE_HEADS: &[(&str, &str)] = &[
 /// (`PKTD\x02\x03`), and then compact flat-arena `RichSegment` / `PublicSuffixList` hints
 /// (#67: `rich.json` and `overrides.bin` `ram`/`scratch` hints only; stored-entry digests and
 /// non-rich heads unchanged). Recording the effective pattern budget in each head
-/// changed all ten ids in #1697, with the stored entries unchanged.
+/// changed all ten ids in #1697, with the stored entries unchanged. The format-7 ids followed
+/// feed-local exceptions (docs/decisions/0310-feed-local-exceptions.md): a block bundle holds
+/// exclusions instead of allows. The stored entries are unchanged.
 ///
 /// A head id does not hold the feeds' entries themselves, so those are compared as well
 /// ([`ORACLE_ENTRIES`]): every entry the feeds have stored at the end, open or closed, is what
@@ -2226,6 +2228,7 @@ async fn below_ordered_skips_ip_only_members_and_preserves_member_priority_at_ca
         json!({
             "id": "cap-cancel",
             "name": "cap-cancel",
+            "purpose": "lookup_scope",
             "feeds": [
                 {"feed": "early-dns", "rule_types": ["dns"]},
                 {"feed": "ip-only", "rule_types": ["ip"]},
@@ -2719,7 +2722,8 @@ async fn paged_ip_fold_preserves_coverage_across_empty_compiled_groups() {
         ipfold_steps >= 10,
         "expected many ipfold steps under step_rows=1, got {ipfold_steps}"
     );
-    assert_eq!(last_build(&paged, "ip-paged").await.1, "incremental");
+    // It adds an exception, whose build compares every key.
+    assert_eq!(last_build(&paged, "ip-paged").await.1, "full");
     assert_eq!(
         h_paged_2, h_unpaged_2,
         "incremental paged build must match unpaged head"

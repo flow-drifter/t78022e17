@@ -292,7 +292,8 @@ type ActiveRewrite = {
   bundleId: string;
   bundleName: string;
   index: number;
-  bypassed: Set<string>;
+  /** Per bundle, the feeds with an exception for the name, which cancels a block they'd add. */
+  exempt: ReadonlyMap<string, ReadonlySet<string>>;
   feedId?: string;
   feedName?: string;
 };
@@ -313,20 +314,17 @@ function findActiveRewrite(
   log: Pick<Log, "profile" | "qtype" | "source_addr">,
 ): ActiveRewrite | null {
   const blockOrder = data.profiles.find((p) => p.id === log.profile)?.block ?? [];
-  const bypassed = new Set<string>();
+  const exempt = new Map<string, ReadonlySet<string>>();
   for (const [index, bundleId] of blockOrder.entries()) {
     const bundle = data.bundles.find((b) => b.id === bundleId);
     if (!bundle) continue;
     const res = demo.explain(bundleId, { qname: name, qtype: log.qtype, source_addr: log.source_addr });
     const kind = outcomeName(res.outcome);
-    if (kind === "exception") {
-      bypassed.add(bundleId);
-      continue;
-    }
+    exempt.set(bundleId, new Set(res.matches.filter((m) => m.rule.startsWith("@@")).map((m) => m.feed)));
     if (kind === "rewrite" || kind === "host_mapping") {
       const decisive = res.matches.find((m) => m.role === "decisive");
       const feedName = decisive ? (data.feeds.find((f) => f.id === decisive.feed)?.name ?? decisive.feed) : undefined;
-      return { bundleId, bundleName: bundle.name, index, bypassed, feedId: decisive?.feed, feedName };
+      return { bundleId, bundleName: bundle.name, index, exempt, feedId: decisive?.feed, feedName };
     }
   }
   return null;
@@ -335,7 +333,7 @@ function findActiveRewrite(
 function beatsRewrite(choice: ManualFeedChoice, blockOrder: readonly string[], rewrite: ActiveRewrite) {
   return choice.reach.bundles.some((b) => {
     const idx = b.id ? blockOrder.indexOf(b.id) : -1;
-    return idx >= 0 && idx < rewrite.index && !rewrite.bypassed.has(b.id ?? "");
+    return idx >= 0 && idx < rewrite.index && !rewrite.exempt.get(b.id ?? "")?.has(choice.feed.id);
   });
 }
 
@@ -345,23 +343,15 @@ function eligibleManualFeeds(
   log?: Log,
   blockingReach?: RuleReach,
 ): ManualFeedChoice[] {
-  const blockedBy = (log?.reason as { bundle?: string } | null)?.bundle;
   return data.feeds.flatMap((feed) => {
     if (manualDnsFeedIssue(feed)) return [];
     const reach = ruleReach(action, feed.id, data.dnsBundles, data.profiles);
     const direct = new Set(reach.profiles.map(({ profile }) => profile.id));
-    // An exception inside a block bundle skips just that bundle. A feed can
-    // contribute to several of the same profile's block bundles.
-    const exceptions = new Set(reach.elsewhere.filter(({ bundle }) =>
-      action === "allow" && (bundle.purpose ?? "block") === "block").map(({ bundle }) => bundle.id));
-    if (log) {
-      const local = blockedBy && exceptions.has(blockedBy) &&
-        data.profiles.some((p) => p.id === log.profile && p.block?.includes(blockedBy));
-      if (!local && !direct.has(log.profile ?? "")) return [];
-    } else if (!blockingReach?.profiles.some(({ profile }) => direct.has(profile.id)) &&
-        !blockingReach?.bundles.some((b) => exceptions.has(b.id))) return [];
+    // An exception inside a block bundle lifts blocks of its own feed alone, so only an allow bundle
+    // unblocks a name.
+    if (log ? !direct.has(log.profile ?? "") : !blockingReach?.profiles.some(({ profile }) => direct.has(profile.id))) return [];
     const uncovered = blockingReach?.profiles.filter(({ profile }) => !direct.has(profile.id) &&
-      blockingReach.bundles.some((b) => profile.block?.includes(b.id ?? "") && !exceptions.has(b.id))) ?? [];
+      blockingReach.bundles.some((b) => profile.block?.includes(b.id ?? ""))) ?? [];
     return [{ feed, reach, uncovered, preferred: preferredFeedRank(feed.id, action) }];
   }).sort((a, b) => a.uncovered.length - b.uncovered.length || a.preferred - b.preferred);
 }
@@ -424,7 +414,7 @@ function RuleReachDetails({
       {reach.elsewhere.map(({ bundle, what, profiles }) =>
         !block && (bundle.purpose ?? "block") === "block" ? (
           <FactList key={bundle.id} rows={[
-            { label: "Exception in", value: <>{bundle.name} only</> },
+            { label: "Lifts this feed's own blocks in", value: bundle.name },
             { label: "Used by", value: <ProfileList data={data} ids={profiles.flatMap((profile) => profile.id ?? [])} label={"Profiles using " + (bundle.name ?? "this bundle")} empty="No profiles" /> },
           ]} />
         ) : <p key={bundle.id}>{bundle.name} · {what}</p>

@@ -566,11 +566,11 @@ async fn lists_follow_their_triggers() {
         full.contains("||blocked.example/x.js\n") && pruned.starts_with("! Title") && !pruned.contains("x.js")
     })
     .await;
-    // An exception pattern: blocked.example resolves again, so the pruned list takes the rule back.
+    // An exception: blocked.example resolves again, so the pruned list takes the rule back.
     save(
         &c,
         "bf3",
-        "||blocked.example^\n||blocked.example/x.js\n@@/blocked\\.example/\n",
+        "||blocked.example^\n||blocked.example/x.js\n@@||blocked.example^|\n",
     )
     .await;
     wait("the DNS-change rebuild", || async {
@@ -2082,12 +2082,12 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
     assert_eq!(code, 410, "{gone}");
     assert_eq!(gone["error"]["code"], "version_not_retained");
 
-    // 3. Multiple unrelated overriding pattern exceptions attribute each omitted domain to the
-    //    exact matching pattern rule and its source feed.
+    // 3. Multiple unrelated overriding patterns attribute each omitted domain to the exact
+    //    matching pattern rule and its source feed.
     manual_feed(&c, "ov-a", json!({})).await;
     manual_feed(&c, "ov-b", json!({})).await;
-    save(&c, "ov-a", "||alpha.example^\n@@||*alpha*^\n").await;
-    save(&c, "ov-b", "||beta.example^\n@@||*beta*^\n").await;
+    save(&c, "ov-a", "||alpha.example^\n||*alpha*^$dnsrewrite=192.0.2.9\n").await;
+    save(&c, "ov-b", "||beta.example^\n||*beta*^$dnsrewrite=192.0.2.9\n").await;
     put_entity(
         &c,
         "bundles",
@@ -2113,7 +2113,7 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
     assert_eq!(code, 200, "{ov_alpha}");
     assert_eq!(ov_alpha["items"][0]["narrowing_feed_id"], "ov-a", "{ov_alpha}");
     assert_eq!(
-        ov_alpha["items"][0]["narrowing_exception"], "@@||*alpha*^",
+        ov_alpha["items"][0]["narrowing_exception"], "||*alpha*^$dnsrewrite=192.0.2.9",
         "{ov_alpha}"
     );
     let (code, ov_beta) = get(
@@ -2124,7 +2124,7 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
     assert_eq!(code, 200, "{ov_beta}");
     assert_eq!(ov_beta["items"][0]["narrowing_feed_id"], "ov-b", "{ov_beta}");
     assert_eq!(
-        ov_beta["items"][0]["narrowing_exception"], "@@||*beta*^",
+        ov_beta["items"][0]["narrowing_exception"], "||*beta*^$dnsrewrite=192.0.2.9",
         "{ov_beta}"
     );
 

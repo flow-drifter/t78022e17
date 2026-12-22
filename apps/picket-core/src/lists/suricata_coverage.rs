@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compiler::source::{Row, View, badfilter_effects};
 use crate::config::model::{BundlePurpose, Model};
+use picket_rules::exclusion::is_local_exception;
 
 /// Maximum coverage detail rows stored per bundle revision so pathological bundles (e.g. 500k
 /// domains narrowed by one overriding pattern) stay bounded in memory and SQLite write time.
@@ -408,7 +409,9 @@ fn collect_pattern_rows(
     };
     let effects = badfilter_effects(v.spec.isolates_feeds(), &pat_rows);
     for (idx, row) in pat_rows.iter().enumerate() {
+        // A block bundle's exceptions are no patterns of it: its blocks carry them.
         if row.rule.is_badfilter()
+            || (v.spec.isolates_feeds() && is_local_exception(&row.rule))
             || matches!(
                 effects.get(idx),
                 Some(picket_rules::badfilter::BadfilterEffect::Removed { .. })

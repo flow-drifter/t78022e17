@@ -154,7 +154,7 @@ async fn run(
     let clock = state.clock.clone();
     let (mut out, committed) = state
         .config
-        .change(move |tx| {
+        .change_checked(move |tx| {
             let now = clock.now();
             let load = || store::load_selected(tx, None, &modules).map_err(CoreError::Other);
             let apply = |kind, op, opts| store::apply_selected(tx, now, kind, op, &actor, opts, &modules);

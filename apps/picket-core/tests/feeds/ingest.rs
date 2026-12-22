@@ -3647,8 +3647,8 @@ async fn retention_keeps_what_bundle_versions_need() {
                  UPDATE blobs SET created_at = '2020-01-01T00:00:00.000000Z';",
             )?;
             db.execute(
-                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
-                 VALUES ('b', 'h', '{}', ?1, 'd', '2020-01-01T00:00:00.000000Z')",
+                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, compiler)
+                 VALUES ('b', 'h', '{}', ?1, 'd', '2020-01-01T00:00:00.000000Z', 1)",
                 [format!("{{\"r\":{run1}}}")],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -3794,8 +3794,8 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
                 [&old],
             )?;
             db.execute(
-                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
-                 VALUES ('b', 'h', '{}', ?1, 'd', ?2)",
+                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, compiler)
+                 VALUES ('b', 'h', '{}', ?1, 'd', ?2, 1)",
                 [format!("{{\"k\":{fourth}}}"), old.clone()],
             )?;
             Ok::<_, anyhow::Error>(())

@@ -83,9 +83,12 @@ impl Sweep {
         }
     }
 
-    /// Adds a rule; rules come by first address (equal ones in any order).
+    /// Adds a rule. Rules are read by first address (equal ones in any order), so one goes at the
+    /// end, except after the parts an exception left of a wide range, which start inside it.
     pub fn push(&mut self, i: Input) {
-        self.buf.push_back(i);
+        let first = i.rule.range.first;
+        let at = self.buf.partition_point(|r| r.rule.range.first <= first);
+        self.buf.insert(at, i);
     }
 
     pub fn buffered(&self) -> usize {

@@ -135,8 +135,8 @@ async fn retention_keeps_recorded_runs_of_feed_ids_with_underscores() {
         &c,
         &format!(
             "UPDATE feed_runs SET downloaded_at = '2020-01-01T00:00:00.000000Z', confirmed_at = '2020-01-01T00:00:00.000000Z' WHERE feed_id = 'my_feed';
-             INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
-               VALUES ('b', 'h', '{{}}', '{{\"my_feed\":{run1}}}', 'd', '2020-01-01T00:00:00.000000Z');"
+             INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, compiler)
+               VALUES ('b', 'h', '{{}}', '{{\"my_feed\":{run1}}}', 'd', '2020-01-01T00:00:00.000000Z', 1);"
         ),
     )
     .await;
@@ -188,8 +188,8 @@ async fn retention_keeps_what_a_recorded_run_needs_and_drops_the_rest() {
     testkit::put(&c.state, "q", Some(12), vec![q]).await.unwrap();
     exec(
         &c,
-        "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
-           VALUES ('b', 'h', '{}', '{\"p\":10}', 'd', '2020-01-01T00:00:00.000000Z');",
+        "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, compiler)
+           VALUES ('b', 'h', '{}', '{\"p\":10}', 'd', '2020-01-01T00:00:00.000000Z', 1);",
     )
     .await;
     retention_pass(&c).await;
@@ -486,8 +486,8 @@ async fn deleted_feeds_retention_is_bounded_and_keeps_a_recorded_sweeps_format()
     sql += &format!(
         "WITH RECURSIVE n(i) AS (SELECT 1000 UNION ALL SELECT i + 1 FROM n WHERE i < 7000)
          INSERT INTO feed_runs(id, feed_id, updated_at, status) SELECT i, 'z#1', '{at}', 'accepted' FROM n;
-         INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
-           VALUES ('b', 'h', '{{}}', '{}', 'd', '{at}');",
+         INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, compiler)
+           VALUES ('b', 'h', '{{}}', '{}', 'd', '{at}', 1);",
         Value::Object(pins)
     );
     let hook = picket_core::feeds::retention::FeedRetention::of(&c.state);

@@ -31,6 +31,24 @@ impl KeyValue {
             }
         }
     }
+
+    /// Drops the blocks with exclusions and no other condition whose forms the key's plain flags
+    /// hold: a plain block, another feed's, decides wherever they would. The key can then go cold
+    /// and prune the keys below it as if it held the plain block alone.
+    pub fn settle(&mut self) {
+        let plain = self.flags;
+        self.rich.retain(|r| {
+            let narrowed = RichRule {
+                flags: r.flags,
+                except: r.except.clone(),
+                ..RichRule::default()
+            };
+            r.except.is_empty() || *r != narrowed || !plain.contains(r.flags)
+        });
+        if self.rich.is_empty() {
+            self.flags = self.flags.without(Flags::HAS_RICH);
+        }
+    }
 }
 
 /// Subsumption (bundles.md §2): a key without `HAS_RICH` is fully covered by its ancestors when

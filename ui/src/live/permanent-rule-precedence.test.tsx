@@ -139,7 +139,7 @@ function makeRewriteLogDetail(id = "2026121915_e-home_boot1_99") {
 }
 
 describe("live permanent-rule rewrite precedence model (#1102)", () => {
-  it("keeps effective earlier-bundle destinations, excludes same/later/bypassed destinations, and honors decisive feed attribution", () => {
+  it("keeps effective earlier-bundle destinations, excludes same/later destinations and a feed whose own exception would cancel the rule, and honors decisive feed attribution", () => {
     const { feeds, bundles, profiles } = makeFixtureEntities();
     const log = {
       profile: "kids",
@@ -175,8 +175,8 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
     expect(res.rewrite?.bundleId).toBe("block-kids");
     expect(res.rewrite?.feedName).toBe("Video sites");
 
-    // An exception in block-common bypasses it so block-kids still wins over every destination.
-    const bypassed = resolveLivePermanentRuleDestinations({
+    // manual-block's own exception would cancel a block added to it; another feed's block stands.
+    const exempt = resolveLivePermanentRuleDestinations({
       feeds,
       bundles,
       profiles,
@@ -184,15 +184,16 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
       log,
       ruleType: "dns",
       explanations: {
-        "block-common": makeExplanation("block-common", "search.example.com", "exception"),
+        "block-common": makeExplanation("block-common", "search.example.com", "none", [
+          { feed: "manual-block", line: 1, role: "also_matched", rule: "@@||search.example.com^" },
+        ]),
         "block-kids": rewriteExplain,
         "block-late": makeExplanation("block-late", "search.example.com", "none"),
       },
     });
-    expect(bypassed.choices).toEqual([]);
-    expect(bypassed.overridden.map((c) => c.feed.id)).toEqual([
+    expect(exempt.choices.map((c) => c.feed.id)).toEqual(["canaries"]);
+    expect(exempt.overridden.map((c) => c.feed.id)).toEqual([
       "manual-block",
-      "canaries",
       "kids-video",
       "kids-social",
       "late-manual",
@@ -511,7 +512,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
   it("rechecks precedence on submit if profile block order or earlier exceptions change, and transitions back to disabled on Cancel", async () => {
     const { feeds, bundles } = makeFixtureEntities();
     let kidsBlockOrder = ["block-common", "block-kids"];
-    let commonOutcome: unknown = "none";
+    let commonMatches: Explanation["matches"] = [];
 
     const api = mockApi([
       { method: "GET", path: "/feeds", body: () => ({ items: feeds, next_cursor: null }) },
@@ -530,7 +531,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "GET",
         path: "/bundles/block-common/explain",
-        body: () => makeExplanation("block-common", "search.example.com", commonOutcome),
+        body: () => makeExplanation("block-common", "search.example.com", "none", commonMatches),
       },
       {
         method: "GET",
@@ -606,14 +607,14 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       /The rewrite rule in Video sites \(Kids: video and social\) takes precedence/,
     );
 
-    // Also verify an exception added to an earlier bundle blocks submit.
+    // Also verify an exception added to the destination itself blocks submit.
     kidsBlockOrder = ["block-common", "block-kids"];
     await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
     await waitFor(() => expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-haspopup", "dialog"));
     fireEvent.click(screen.getByRole("button", { name: "Block" }));
     expect(await screen.findByRole("button", { name: "Add block rule" })).toBeEnabled();
 
-    commonOutcome = "exception";
+    commonMatches = [{ feed: "manual-block", line: 1, role: "also_matched", rule: "@@||search.example.com^" }];
     fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       /The rewrite rule in Video sites \(Kids: video and social\) now takes precedence over Manual block/,

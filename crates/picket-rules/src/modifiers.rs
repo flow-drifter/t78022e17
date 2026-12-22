@@ -69,6 +69,19 @@ impl DnsTypeCond {
         }
         self.permitted.is_empty() || self.permitted.contains(&qtype)
     }
+
+    /// True when some query type meets both conditions.
+    pub fn overlaps(&self, other: &DnsTypeCond) -> bool {
+        match (self.permitted.is_empty(), other.permitted.is_empty()) {
+            // Neither names every type.
+            (true, true) => true,
+            (false, _) => self
+                .permitted
+                .iter()
+                .any(|t| self.matches(*t) && other.matches(*t)),
+            (true, false) => other.overlaps(self),
+        }
+    }
 }
 
 /// One side of `$client`: client names and address ranges (urlfilter `clients`).

@@ -279,7 +279,7 @@ function formatProfileDecision(params: {
         return {
           label: "Allowed",
           tone: "green",
-          reason: `An exception in ${bundleName(decision.exception)} passes over that bundle; no other block bundle matched.`,
+          reason: `An exception in ${bundleName(decision.exception)} cancelled its own feed's block, and nothing else blocks the name.`,
           notes,
         };
       }
@@ -817,7 +817,7 @@ function evalAnswerBlockStep(
       step: {
         ...base,
         result: "exception",
-        note: "An exception rule passes over this bundle only; the next block bundle is still read.",
+        note: "An exception cancelled its own feed's block, and no other feed here blocks it. The next block bundle is still read.",
       },
       decision: null,
       exception: exception ?? id,

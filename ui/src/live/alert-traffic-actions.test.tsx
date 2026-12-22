@@ -264,8 +264,8 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     expect(await screen.findByText("Rule already in this feed")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add allow rule" })).toBeDisabled();
 
-    // When a profile has no allow bundle but the blocking bundle itself includes a manual feed,
-    // inferring the single blocking bundle from details.feeds still enables block-bundle exceptions.
+    // A manual feed beside the blocking one in the same block bundle is no fix: its exception lifts
+    // only its own blocks. Without an allow bundle the profile has no destination.
     cleanup();
     const blockBundleOnlyFeeds = [
       { id: "manual-block", name: "Manual Block", format: "adblock", enabled: true },
@@ -291,15 +291,9 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     ]);
 
     renderLive("/alerts/203");
-    let blockBundleAllowBtn!: HTMLElement;
-    await waitFor(() => {
-      const btn = screen.getByRole("button", { name: /Allow permanently/i });
-      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
-      blockBundleAllowBtn = btn;
-    });
-    fireEvent.click(blockBundleAllowBtn);
-    expect(await screen.findByText("Manual Block")).toBeInTheDocument();
-    expect(screen.getByText("@@||sub.shop.example^")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Allow permanently/i })).toHaveAttribute("aria-disabled", "true"),
+    );
 
     // Unavailable destinations render UnavailableAction instead of failing or hiding silently.
     cleanup();

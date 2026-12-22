@@ -756,7 +756,7 @@ async fn every_phase_bundle(c: &Core) {
     manual_feed(c, "nf", json!({})).await;
     let mut names = String::from(
         "||ads*.example^\n/track[0-9]+/\n||rw.example^$dnsrewrite=1.2.3.4\n||rw.example^$dnsrewrite=NXDOMAIN;;\n\
-         ||denyent.example^$denyallow=tracker.*\n*$denyallow=tracker.*|example.*,dnstype=AAAA\n@@||ok.a.example^\n",
+         ||denyent.example^$denyallow=tracker.*\n*$denyallow=tracker.*|example.*,dnstype=AAAA\n",
     );
     for i in 0..40 {
         names.push_str(&format!(
@@ -765,7 +765,7 @@ async fn every_phase_bundle(c: &Core) {
     }
     save(c, "nf", &names).await;
     manual_feed(c, "itf", json!({})).await;
-    let mut it = String::new();
+    let mut it = String::from("||a.example^\n@@||ok.a.example^\n");
     for i in 0..200 {
         it.push_str(&format!("||it{i}.example^\n"));
     }

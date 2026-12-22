@@ -31,6 +31,7 @@ use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
 use crate::analysis::build_regex;
 use crate::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use crate::entity::EntityExpansion;
+use crate::exclusion::{Reach, carries, is_local_exception};
 use crate::flags::{Flags, Level};
 use crate::ip::{canonical_ip, go_ip_string};
 use crate::modifiers::{NameSemantics, QueryCtx};
@@ -222,9 +223,21 @@ pub struct PatternAdmission {
 /// each resident pattern's cost. picket-bundle's compiler drops exactly the patterns this drops,
 /// so the edge never holds a pattern core doesn't run, nor the reverse.
 pub fn pattern_admission(purpose: BundlePurpose, rules: &[Rule], budget: usize) -> PatternAdmission {
+    pattern_admission_of(purpose, rules, false, budget)
+}
+
+/// [`pattern_admission`]; `by_feed`: of a block bundle's rules as [`BundleMatcher::by_feed`] takes
+/// them, whose exceptions are not among its patterns.
+pub fn pattern_admission_of(
+    purpose: BundlePurpose,
+    rules: &[Rule],
+    by_feed: bool,
+    budget: usize,
+) -> PatternAdmission {
     let patterns: Vec<PatternEntry> = rules
         .iter()
         .enumerate()
+        .filter(|(_, r)| !by_feed || !is_local_exception(r))
         .filter_map(|(i, r)| pattern_entry(purpose, i, r))
         .collect();
     let mut failed = HashSet::new();
@@ -584,6 +597,8 @@ pub struct BundleMatcher {
     keyed: HashMap<String, Vec<usize>>,
     patterns: Vec<PatternEntry>,
     ip_rules: IpIndex,
+    /// A block bundle whose feeds keep their exceptions to themselves ([`BundleMatcher::by_feed`]).
+    local: Option<Local>,
     ac: Option<AhoCorasick>,
     ac_targets: Vec<Vec<usize>>,
     unshortcut: Vec<usize>,
@@ -593,6 +608,16 @@ pub struct BundleMatcher {
     /// Rules (indices) whose pattern matches nothing here: the patterns a compile of the whole
     /// bundle left out ([`BundleMatcher::with_patterns_dropped`]).
     dropped: HashSet<usize>,
+}
+
+/// What [`BundleMatcher::by_feed`] knows of the feeds.
+struct Local {
+    /// Each rule's feed, numbered by first appearance.
+    feeds: Vec<usize>,
+    /// The exception patterns an indexed block can carry, by the reversed name they are held at.
+    patterns: HashMap<String, Vec<(usize, Reach)>>,
+    /// Blocks past [`crate::exclusion::MAX_EXCLUSIONS`] ([`BundleMatcher::with_cuts`]).
+    cuts: HashMap<usize, String>,
 }
 
 /// A candidate before roles.
@@ -620,24 +645,49 @@ impl BundleMatcher {
     /// are in bundle order. Browser rules are ignored; a scope bundle keeps only `dns` rules.
     pub fn new(purpose: BundlePurpose, rules: Vec<Rule>) -> BundleMatcher {
         let effects = resolve(&rules);
-        BundleMatcher::with_effects(purpose, rules, effects)
+        BundleMatcher::with_effects(purpose, rules, effects, None)
     }
 
     /// [`BundleMatcher::new`] over a block bundle's rules: `feeds[i]` is the feed of `rules[i]`,
-    /// and a `$badfilter` rule cancels only rules of its own feed.
+    /// and a `$badfilter` rule or an exception cancels only rules of its own feed. Of the
+    /// exceptions, those the compiled bundle can carry count ([`crate::exclusion::carries`]): a
+    /// block another one would cancel in its feed alone still blocks here, as it does on an edge.
+    /// [`Outcome::Exception`] says an exception cancelled a block and nothing else decided.
     pub fn by_feed<F: Copy + Eq + std::hash::Hash>(
         purpose: BundlePurpose,
         rules: Vec<Rule>,
         feeds: &[F],
     ) -> BundleMatcher {
         let effects = resolve_by_feed(&rules, feeds);
-        BundleMatcher::with_effects(purpose, rules, effects)
+        let mut numbers: HashMap<F, usize> = HashMap::new();
+        let local = Local {
+            feeds: feeds
+                .iter()
+                .map(|f| {
+                    let next = numbers.len();
+                    *numbers.entry(*f).or_insert(next)
+                })
+                .collect(),
+            patterns: HashMap::new(),
+            cuts: HashMap::new(),
+        };
+        BundleMatcher::with_effects(purpose, rules, effects, Some(local))
+    }
+
+    /// Leaves out the exceptions of block `i` whose reversed name sorts at or after `cuts[i]`
+    /// ([`crate::exclusion::Restricted::cut`]); an empty cut leaves out all of them.
+    pub fn with_cuts(mut self, cuts: HashMap<usize, String>) -> BundleMatcher {
+        if let Some(l) = self.local.as_mut() {
+            l.cuts = cuts;
+        }
+        self
     }
 
     fn with_effects(
         purpose: BundlePurpose,
         rules: Vec<Rule>,
         effects: Vec<BadfilterEffect>,
+        mut local: Option<Local>,
     ) -> BundleMatcher {
         let orders = urlfilter_order(&rules);
         let rich: Vec<Option<RichRule>> = rules.iter().map(Rule::rich).collect();
@@ -667,6 +717,18 @@ impl BundleMatcher {
                 }
                 Kind::IpRange => ip_rules.push(i),
                 Kind::Pattern | Kind::Regex => {
+                    // A feed-local exception takes no place among the patterns: a block carries it.
+                    if let Some(l) = local.as_mut()
+                        && is_local_exception(r)
+                    {
+                        if let Ok(Some(reach)) = Reach::of(r) {
+                            l.patterns
+                                .entry(reach.anchor().reversed())
+                                .or_default()
+                                .push((i, reach));
+                        }
+                        continue;
+                    }
                     // The same filter as `pattern_admission`, so both see one pattern list.
                     if let Some(p) = pattern_entry(purpose, i, r) {
                         patterns.push(p);
@@ -712,6 +774,7 @@ impl BundleMatcher {
             keyed,
             patterns,
             ip_rules,
+            local,
             ac,
             ac_targets,
             unshortcut,
@@ -866,7 +929,7 @@ impl BundleMatcher {
         }
         let text = picket_api::names::adguard_text(labels.iter().copied());
         let mut cands = Vec::new();
-        self.keyed_cands(labels, &mut cands);
+        self.keyed_cands(labels, &text, &mut cands);
         self.pattern_cands(&text, &mut cands);
         self.decide(labels, &text, cands, ctx, mode)
     }
@@ -925,7 +988,7 @@ impl BundleMatcher {
         }
         let text = picket_api::names::adguard_text(labels.iter().copied());
         let mut cands = Vec::new();
-        self.keyed_cands(labels, &mut cands);
+        self.keyed_cands(labels, &text, &mut cands);
         self.pattern_cands(&text, &mut cands);
         self.address_dependent(labels, &text, &cands, ctx)
     }
@@ -991,7 +1054,7 @@ impl BundleMatcher {
             });
         }
         let mut keyed = Vec::new();
-        self.keyed_cands(labels, &mut keyed);
+        self.keyed_cands(labels, text, &mut keyed);
         for c in keyed {
             if !cands.iter().any(|x| x.rule == c.rule) {
                 cands.push(c);
@@ -1001,7 +1064,7 @@ impl BundleMatcher {
         cands
     }
 
-    fn keyed_cands(&self, labels: &[&[u8]], out: &mut Vec<Cand>) {
+    fn keyed_cands(&self, labels: &[&[u8]], text: &str, out: &mut Vec<Cand>) {
         if self.keyed.is_empty() || labels.is_empty() {
             return;
         }
@@ -1020,6 +1083,19 @@ impl BundleMatcher {
                 }
                 for &b in l.iter() {
                     key.push(char::from(b.to_ascii_lowercase()));
+                }
+            }
+            // A feed-local exception pattern counts where a key can carry it.
+            let local = self.local.as_ref().and_then(|l| l.patterns.get(&key));
+            for (i, reach) in local.into_iter().flatten() {
+                if let Some(r) = self.rules.get(*i).filter(|_| reach.covers(labels, text)) {
+                    out.push(Cand {
+                        rule: *i,
+                        applying: r.flags.exact().union(r.flags.subs_as_exact()),
+                        how: MatchHow::Pattern,
+                        depth: 0,
+                        removed: None,
+                    });
                 }
             }
             let Some(ids) = self.keyed.get(&key) else { continue };
@@ -1204,7 +1280,32 @@ impl BundleMatcher {
             .filter(|c| c.removed.is_some())
             .map(|c| mk_by(c, Role::Overridden(OverriddenBy::Badfilter), c.removed))
             .collect();
-        let active: Vec<Cand> = live.into_iter().filter(|c| c.removed.is_none()).collect();
+        let mut active: Vec<Cand> = live.into_iter().filter(|c| c.removed.is_none()).collect();
+        // The exception that decides when nothing else does.
+        let mut exempted: Option<Cand> = None;
+        if let Some(local) = &self.local {
+            let (exceptions, others): (Vec<Cand>, Vec<Cand>) = active.into_iter().partition(|c| {
+                rules
+                    .get(c.rule)
+                    .is_some_and(|r| r.is_exception() && !r.is_rewrite())
+            });
+            active = Vec::with_capacity(others.len());
+            for b in others {
+                let by = exceptions
+                    .iter()
+                    .filter(|e| self.exempts(local, e, &b))
+                    .collect::<Vec<_>>();
+                match best_of_refs(&by, &rank_of) {
+                    None => active.push(b),
+                    Some(e) => {
+                        matches.push(mk_by(&b, Role::Overridden(OverriddenBy::Exception), Some(e.rule)));
+                        let best = exempted.as_ref().into_iter().chain([e]).collect::<Vec<_>>();
+                        exempted = best_of_refs(&best, &rank_of).copied();
+                    }
+                }
+            }
+            matches.extend(exceptions.iter().map(|e| mk(e, Role::AlsoMatched)));
+        }
         let is_rewrite = |c: &Cand| rules.get(c.rule).is_some_and(Rule::is_rewrite);
         let is_mapping = |c: &Cand| rules.get(c.rule).is_some_and(Rule::is_mapping);
 
@@ -1388,12 +1489,46 @@ impl BundleMatcher {
                 matches,
             };
         }
+        if let Some(e) = exempted {
+            for m in matches.iter_mut().filter(|m| m.rule == e.rule) {
+                m.role = Role::Decisive;
+            }
+            return MatchResult {
+                outcome: Outcome::Exception,
+                step: Some(Step::Network),
+                level: e.applying.top_level(),
+                matches,
+            };
+        }
         MatchResult {
             outcome: Outcome::None,
             step: None,
             level: None,
             matches,
         }
+    }
+
+    /// True when exception `e` cancels `b`, a rule of the same feed that both met this value.
+    fn exempts(&self, local: &Local, e: &Cand, b: &Cand) -> bool {
+        let (Some(er), Some(br)) = (self.rules.get(e.rule), self.rules.get(b.rule)) else {
+            return false;
+        };
+        local
+            .feeds
+            .get(e.rule)
+            .is_some_and(|f| local.feeds.get(b.rule) == Some(f))
+            && !br.is_rewrite()
+            && self.effects.get(e.rule) == Some(&BadfilterEffect::Kept)
+            && carries(er, br, b.how == MatchHow::IpRange)
+            && local.cuts.get(&b.rule).is_none_or(|cut| {
+                // An address range is cut by every exception there is.
+                !cut.is_empty()
+                    && (b.how == MatchHow::IpRange
+                        || Reach::of(er)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|r| r.anchor().reversed() < *cut))
+            })
     }
 
     /// Maps a block-bundle outcome to a scope bundle's.

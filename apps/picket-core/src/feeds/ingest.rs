@@ -519,7 +519,7 @@ pub(super) fn spawn_parser(
     Parser { rx }
 }
 
-fn parse_config(params: &IngestParams, now: Timestamp) -> picket_rules::formats::ParseConfig {
+pub(super) fn parse_config(params: &IngestParams, now: Timestamp) -> picket_rules::formats::ParseConfig {
     picket_rules::formats::ParseConfig {
         read: params.read(),
         ..picket_rules::formats::ParseConfig::new(params.rules_format(), Default::default(), now)

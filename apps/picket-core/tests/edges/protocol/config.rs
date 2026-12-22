@@ -129,8 +129,8 @@ async fn config_objects_etags_ranges_and_access_rules() {
             let bb = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dd, picket_core::blobs::kind::BUNDLE, b"bundle file bytes")?;
             let head = picket_core::blobs::put(&tx, jiff::Timestamp::now(), &dd, picket_core::blobs::kind::BUNDLE, br#"{"head":1}"#)?;
             tx.execute(
-                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at)
-                 VALUES ('block-common', ?1, '{}', '{}', 'x', '2026-01-01T00:00:00.000000Z')",
+                "INSERT INTO bundle_versions(bundle_id, head_id, heads_json, feed_runs_json, definition_hash, published_at, compiler)
+                 VALUES ('block-common', ?1, '{}', '{}', 'x', '2026-01-01T00:00:00.000000Z', 1)",
                 [&head],
             )?;
             tx.commit()?;

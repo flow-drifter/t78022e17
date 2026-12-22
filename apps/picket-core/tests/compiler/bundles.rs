@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use common::bundles::*;
 use common::{Core, start_core};
-use picket_core::compiler::guard::{cancel_key, psl_private_key};
+use picket_core::compiler::guard::{cancel_key, psl_private_key, unsupported_key};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
@@ -139,12 +139,14 @@ fn widen(qs: &[Q]) -> Vec<Q> {
 /// as a cold-tier bundle in shards of two keys (cold stage, sharding, pruning across parts).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn parity_corpus_end_to_end() {
-    let c = core().await;
+    // Downloaded: a manual feed would refuse the exceptions a block can't carry.
+    let lists = Lists::start().await;
+    let c = lists.core().await;
     let groups = corpus();
     assert!(groups.len() > 50, "the corpus is there");
     for (i, g) in groups.iter().enumerate() {
         let f = format!("p{i}");
-        manual_feed(&c, &f, json!({})).await;
+        lists.set(&c, &f, &format!("{}\n", g.rules.join("\n"))).await;
         put_entity(
             &c,
             "bundles",
@@ -160,7 +162,6 @@ async fn parity_corpus_end_to_end() {
             json!({"id": cold, "name": cold, "feeds": [{"feed": f, "tier": "cold"}], "max_shard_keys": 2}),
         )
         .await;
-        save(&c, &f, &format!("{}\n", g.rules.join("\n"))).await;
     }
     let mut failures = Vec::new();
     let (mut checked, mut cold_parts, mut decided) = (0usize, 0usize, 0usize);
@@ -386,10 +387,14 @@ async fn incremental_builds_equal_builds_from_scratch() {
     assert_eq!(a[&format!("{:?}", Q::name("d.example"))], "none");
     assert_eq!(
         a[&format!("{:?}", Q::name("sub.e.example"))],
-        "allow",
-        "||d^ + @@|d^ + ||sub.d^ + @@|sub.d^ allows sub.d"
+        "none",
+        "||d^ + @@|d^ + ||sub.d^ + @@|sub.d^ exempts sub.d"
     );
-    assert_eq!(a[&format!("{:?}", Q::ip("10.1.0.1"))], "allow");
+    assert_eq!(
+        a[&format!("{:?}", Q::ip("10.1.0.1"))],
+        "block",
+        "another feed's range"
+    );
     // Moves: `back` is hot now, `moved` cold.
     let (bb, pages, _) = load(&c, &h2);
     let detail = |n: &str| {
@@ -512,25 +517,25 @@ fn layer_fields(h: &picket_bundle::Head) -> (Option<picket_bundle::overrides::Ov
     (h.overrides.clone(), h.answers_digest.clone(), h.has_answers)
 }
 
-/// #153 step 5 (§6.6, §6.7): a core head's `overrides.bin`, `answers_digest` and `has_answers`
-/// equal those of picket-bundle's reference compile of the same rules, from the side index in an
-/// incremental build as from every key in a fresh one. A block-only edit (rules added between
-/// overlapping rewrites, whose orders are urlfilter's exact filing) leaves the overrides, the
-/// digest and the rewrites' stored orders; an allow edit moves only the overrides, an answer edit
-/// only the digest. A head without its side index builds fresh, with the same result.
+/// A core head's `overrides.bin`, `answers_digest` and `has_answers` equal those of picket-bundle's
+/// reference compile of the same rules, from the side index in an incremental build as from every
+/// key in a fresh one. A scope bundle holds the overrides, a block bundle over the same rules
+/// without their exceptions the answers. A block-only edit (rules added between overlapping
+/// rewrites, whose orders are urlfilter's exact filing) leaves the overrides, the digest and the
+/// rewrites' stored orders; an allow edit moves only the overrides, an answer edit only the digest.
+/// A head without its side index builds fresh, with the same result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn overrides_and_answers_follow_the_reference_across_builds() {
     let c = core().await;
     c.state.compiler.set_order_rows(Some(7));
     manual_feed(&c, "ovf", json!({})).await;
+    manual_feed(&c, "ovr", json!({})).await;
     manual_feed(&c, "ovp", json!({"format": "plain"})).await;
-    put_entity(
-        &c,
-        "bundles",
-        "ov",
-        json!({"id": "ov", "name": "ov", "feeds": [{"feed": "ovf"}, {"feed": "ovp"}]}),
-    )
-    .await;
+    for (id, purpose, feed) in [("ov", "lookup_scope", "ovf"), ("an", "block", "ovr")] {
+        let feeds = json!([{"feed": feed}, {"feed": "ovp"}]);
+        let def = json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds});
+        put_entity(&c, "bundles", id, def).await;
+    }
     let rules = |blocks: &str, allow: &str, answer: &str| {
         format!(
             "||ads.example^\n@@||ok.ads.example^\n||imp.example^\n@@||imp.example^$important\n\
@@ -539,74 +544,60 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
              {blocks}*.rw.example^$dnsrewrite=5.6.7.8\n||x.example^\n"
         )
     };
-    save(&c, "ovp", "192.0.2.0/24\n198.51.100.7\n").await;
-    let check = |h: &str| {
-        check_hints(&c, h);
-        load(&c, h).2
+    let store = async |text: &str| {
+        save(&c, "ovf", text).await;
+        let blocks: String = text
+            .split_inclusive('\n')
+            .filter(|l| !l.starts_with("@@"))
+            .collect();
+        save(&c, "ovr", &blocks).await;
     };
+    save(&c, "ovp", "192.0.2.0/24\n198.51.100.7\n").await;
+    // Both bundles' heads, each checked against the reference compile.
+    let heads = async |step: &str| {
+        let mut out = Vec::new();
+        for id in ["ov", "an"] {
+            let h = build(&c, id).await.unwrap();
+            check_hints(&c, &h);
+            let h = load(&c, &h).2;
+            let want = layer_fields(&reference_head(&c, id).await);
+            assert_eq!(layer_fields(&h), want, "{step}: {id}");
+            out.push(h);
+        }
+        let an = out.pop().unwrap();
+        (out.pop().unwrap(), an)
+    };
+    let stats = async |id: &str| get(&c, &format!("/bundles/{id}/status")).await.1["stats"].clone();
     // 1. A fresh build.
-    save(&c, "ovf", &rules("", "", "1.2.3.4")).await;
-    let h1 = check(&build(&c, "ov").await.unwrap());
+    store(&rules("", "", "1.2.3.4")).await;
+    let (o1, a1) = heads("fresh").await;
+    assert!(a1.has_answers);
+    assert!(o1.overrides.is_some());
+    assert_eq!(stats("an").await["exact_rewrite_order"], true);
     assert_eq!(
-        layer_fields(&h1),
-        layer_fields(&reference_head(&c, "ov").await),
-        "fresh"
-    );
-    assert!(h1.has_answers);
-    assert!(h1.overrides.is_some());
-    let (_, st) = get(&c, "/bundles/ov/status").await;
-    assert_eq!(st["stats"]["exact_rewrite_order"], true, "{st}");
-    assert_eq!(
-        st["stats"]["overrides_bytes"],
-        h1.overrides.as_ref().unwrap().ram,
-        "{st}"
+        stats("ov").await["overrides_bytes"],
+        o1.overrides.as_ref().unwrap().ram
     );
     // 2. Block-only edits, between the rewrites too.
-    save(
-        &c,
-        "ovf",
-        &format!(
-            "||first.example^\n{}",
-            rules("||b1.example^\n||b2.example^\n", "", "1.2.3.4")
-        ),
-    )
-    .await;
-    let h2 = check(&build(&c, "ov").await.unwrap());
-    assert_eq!(layer_fields(&h2), layer_fields(&h1), "a block-only edit");
-    assert_eq!(answer_orders(&c, &h2), answer_orders(&c, &h1));
-    assert_eq!(layer_fields(&h2), layer_fields(&reference_head(&c, "ov").await));
-    let (_, st) = get(&c, "/bundles/ov/status").await;
-    assert_eq!(st["stats"]["mode"], "incremental", "{st}");
+    let more = rules("||b1.example^\n||b2.example^\n", "", "1.2.3.4");
+    store(&format!("||first.example^\n{more}")).await;
+    let (o2, a2) = heads("a block-only edit").await;
+    assert_eq!(layer_fields(&o2), layer_fields(&o1));
+    assert_eq!(layer_fields(&a2), layer_fields(&a1));
+    assert_eq!(answer_orders(&c, &a2), answer_orders(&c, &a1));
+    for id in ["ov", "an"] {
+        assert_eq!(stats(id).await["mode"], "incremental", "{id}");
+    }
     // 3. An allow edit: only the overrides move.
-    save(
-        &c,
-        "ovf",
-        &rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.4"),
-    )
-    .await;
-    let h3 = check(&build(&c, "ov").await.unwrap());
-    assert_ne!(h3.overrides, h1.overrides);
-    assert_eq!(h3.answers_digest, h1.answers_digest);
-    assert_eq!(
-        layer_fields(&h3),
-        layer_fields(&reference_head(&c, "ov").await),
-        "an allow edit"
-    );
+    store(&rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.4")).await;
+    let (o3, a3) = heads("an allow edit").await;
+    assert_ne!(o3.overrides, o1.overrides);
+    assert_eq!(a3.answers_digest, a1.answers_digest);
     // 4. An answer edit: only the digest moves.
-    save(
-        &c,
-        "ovf",
-        &rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.5"),
-    )
-    .await;
-    let h4 = check(&build(&c, "ov").await.unwrap());
-    assert_eq!(h4.overrides, h3.overrides);
-    assert_ne!(h4.answers_digest, h3.answers_digest);
-    assert_eq!(
-        layer_fields(&h4),
-        layer_fields(&reference_head(&c, "ov").await),
-        "an answer edit"
-    );
+    store(&rules("||b1.example^\n", "@@||ok2.example^\n", "1.2.3.5")).await;
+    let (o4, a4) = heads("an answer edit").await;
+    assert_eq!(o4.overrides, o3.overrides);
+    assert_ne!(a4.answers_digest, a3.answers_digest);
     // 5. Without its side index the next build is a fresh one, with the same result.
     c.state
         .db
@@ -619,31 +610,16 @@ async fn overrides_and_answers_follow_the_reference_across_builds() {
         })
         .await
         .unwrap();
-    save(
-        &c,
-        "ovf",
-        &rules("||b3.example^\n", "@@||ok2.example^\n", "1.2.3.5"),
-    )
-    .await;
-    let h5 = check(&build(&c, "ov").await.unwrap());
-    let (_, st) = get(&c, "/bundles/ov/status").await;
-    assert_eq!(st["stats"]["mode"], "fresh", "{st}");
-    assert_eq!(layer_fields(&h5), layer_fields(&h4));
+    store(&rules("||b3.example^\n", "@@||ok2.example^\n", "1.2.3.5")).await;
+    let (o5, a5) = heads("no side index").await;
+    assert_eq!(stats("ov").await["mode"], "fresh");
+    assert_eq!(layer_fields(&o5), layer_fields(&o4));
+    assert_eq!(layer_fields(&a5), layer_fields(&a4));
     // 6. No answer left: `has_answers` goes; the exceptions stay.
-    save(
-        &c,
-        "ovf",
-        "||ads.example^\n@@||ok.ads.example^\n@@||ok2.example^\n@@||kid.example^$client=kid\n",
-    )
-    .await;
-    let h6 = check(&build(&c, "ov").await.unwrap());
-    assert!(!h6.has_answers);
-    assert!(h6.overrides.is_some());
-    assert_eq!(
-        layer_fields(&h6),
-        layer_fields(&reference_head(&c, "ov").await),
-        "no answer"
-    );
+    store("||ads.example^\n@@||ok.ads.example^\n@@||ok2.example^\n@@||kid.example^$client=kid\n").await;
+    let (o6, a6) = heads("no answer").await;
+    assert!(!a6.has_answers);
+    assert!(o6.overrides.is_some());
 }
 
 /// #1589: a `$badfilter` rule that carries `$dnsrewrite` answers as a rewrite at its target's key,
@@ -713,7 +689,7 @@ async fn badfilter_rewrite_orders_follow_incremental_builds() {
     )
     .await;
     let head = build(&c, "bfr").await.unwrap();
-    check(&head, Some("incremental"), true, "patterns added").await;
+    check(&head, Some("full"), true, "patterns added").await;
     // 3. The patterns removed and a rewrite at another key added before it: its rank moves again.
     save(
         &c,
@@ -722,7 +698,7 @@ async fn badfilter_rewrite_orders_follow_incremental_builds() {
     )
     .await;
     let head = build(&c, "bfr").await.unwrap();
-    check(&head, Some("incremental"), true, "a keyed rewrite").await;
+    check(&head, Some("full"), true, "a keyed rewrite").await;
     // 4. Every other rewrite removed: ranked again, as a build from scratch of the same rules.
     save(&c, "bfa", "||pad.example^\n").await;
     let head = build(&c, "bfr").await.unwrap();
@@ -735,7 +711,7 @@ async fn badfilter_rewrite_orders_follow_incremental_builds() {
     assert_eq!(layer_fields(&h5), layer_fields(&h4));
 }
 
-/// #153 step 5 review, 2: a block bundle with more allow keys than an overlay holds (1 Mi, the cap
+/// #153 step 5 review, 2: a scope bundle with more allow keys than an overlay holds (1 Mi, the cap
 /// `overrides.bin`'s reader no longer applies) still builds. Its head is published with an
 /// `overrides.bin` that an edge's layer loads within its allowance (`check_hints`), and the build
 /// raises the `large_overrides` guardrail (§6.7) instead of failing.
@@ -748,7 +724,7 @@ async fn allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warnin
         &c,
         "bundles",
         "many",
-        json!({"id": "many", "name": "many", "feeds": [{"feed": "manyallow"}]}),
+        json!({"id": "many", "name": "many", "purpose": "lookup_scope", "feeds": [{"feed": "manyallow"}]}),
     )
     .await;
     let n = (1usize << 20) + 1;
@@ -1196,23 +1172,6 @@ async fn alert(c: &Core, key: &str) -> Option<(String, Value)> {
     })
 }
 
-async fn open_alerts(c: &Core, kind: &str, bundle: &str) -> Vec<picket_core::alerts::Alert> {
-    c.state
-        .alerts
-        .list(
-            picket_core::alerts::AlertFilter {
-                kind: Some(kind.into()),
-                bundle: Some(bundle.into()),
-                state: Some(picket_core::alerts::AlertState::Open),
-                ..Default::default()
-            },
-            None,
-            100,
-        )
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn pattern_budget_tracks_builds_and_old_heads() {
     use picket_core::alerts::Severity;
@@ -1313,13 +1272,14 @@ async fn pattern_budget_tracks_builds_and_old_heads() {
 }
 
 /// Compile alerts: `broad_block` once per rule (resolved when it leaves), the public-suffix
-/// guardrail, a cross-feed cancellation (one warning per cancelling feed), and a recorded FireHOL
+/// guardrail, exceptions a block bundle can't carry (one warning per feed), and a recorded FireHOL
 /// level 1 file raising none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guardrails_raise_once_and_resolve() {
-    let c = core().await;
+    let lists = Lists::start().await;
+    let c = lists.core().await;
     manual_feed(&c, "ga", json!({})).await;
-    manual_feed(&c, "gb", json!({})).await;
+    lists.set(&c, "gb", "||ads*.example^\n@@||ads1.example^\n").await;
     put_entity(
         &c,
         "bundles",
@@ -1333,7 +1293,6 @@ async fn guardrails_raise_once_and_resolve() {
         "||com^\n||duckdns.org^\n||ads.example^\n||tracker.example^\n",
     )
     .await;
-    save(&c, "gb", "@@||ads.example^\n").await;
     build(&c, "gb1").await.unwrap();
     let broad = open_alerts(&c, "broad_block", "gb1").await;
     assert_eq!(broad.len(), 1, "{broad:?}");
@@ -1347,14 +1306,14 @@ async fn guardrails_raise_once_and_resolve() {
     assert!(kinds.contains(&"public_suffix"), "{warnings:?}");
     let cancel: Vec<_> = warnings
         .iter()
-        .filter(|a| a.details["warning"] == "cross_feed_cancellation")
+        .filter(|a| a.details["warning"] == "unsupported_exception")
         .collect();
-    assert_eq!(cancel.len(), 1, "one warning per cancelling feed");
-    assert_eq!(cancel[0].dedupe_key, cancel_key("gb1", "gb"));
+    assert_eq!(cancel.len(), 1, "one warning per feed");
+    assert_eq!(cancel[0].dedupe_key, unsupported_key("gb1", "gb"));
     assert_eq!(cancel[0].details["cancellers"], 1, "{}", cancel[0].details);
     assert_eq!(cancel[0].details["cancellations"], 1);
     assert_eq!(cancel[0].details["exhaustive"], true);
-    assert_eq!(cancel[0].details["preview"][0]["rule"], "@@||ads.example^");
+    assert_eq!(cancel[0].details["preview"][0]["rule"], "@@||ads1.example^");
     // A rebuild with the rules still there raises nothing new (count stays 1).
     save(
         &c,
@@ -1366,15 +1325,15 @@ async fn guardrails_raise_once_and_resolve() {
     assert_eq!(open_alerts(&c, "broad_block", "gb1").await[0].count, 1);
     // The rule leaves: resolved.
     save(&c, "ga", "||duckdns.org^\n||ads.example^\n").await;
-    save(&c, "gb", "").await;
+    lists.set(&c, "gb", "||ads.example^\n").await;
     build(&c, "gb1").await.unwrap();
     assert!(open_alerts(&c, "broad_block", "gb1").await.is_empty());
     assert!(
         open_alerts(&c, "bundle_guardrail", "gb1")
             .await
             .iter()
-            .all(|a| a.details["warning"] != "cross_feed_cancellation"),
-        "the canceller left"
+            .all(|a| a.details["warning"] != "unsupported_exception"),
+        "the exception left"
     );
     // FireHOL level 1 raises none (private, reserved and multicast space isn't broad).
     manual_feed(&c, "fh", json!({"format": "plain"})).await;
@@ -1496,13 +1455,13 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
     manual_feed(&c, "rb", json!({})).await;
     manual_feed(&c, "rc", json!({"format": "plain"})).await;
     let restored = "||ads.example^\n||com^\n";
-    let cancelled = format!("{restored}||com^$badfilter\n");
+    let cancelled = format!("{restored}||com^$badfilter\n@@||jp^\n");
     save(&c, "ra", &cancelled).await;
     save(
         &c,
         "rb",
         "||net^\n|org^\n||co.uk^\n||www.co.uk^\n||city.kawasaki.jp^\n||any.kawasaki.jp^\n||github.io^\n\
-         ||*^$dnstype=AAAA\n@@||jp^\n||biz^\n||biz^$badfilter\n",
+         ||*^$dnstype=AAAA\n||biz^\n||biz^$badfilter\n",
     )
     .await;
     save(&c, "rc", "8.0.0.0/8\n192.0.2.0/24\n").await;
@@ -1658,7 +1617,7 @@ async fn the_scan_after_a_skipped_one_meets_every_key() {
         &c,
         "bundles",
         "sk1",
-        json!({"id": "sk1", "name": "sk1", "feeds": [{"feed": "sa"}, {"feed": "sb"}]}),
+        json!({"id": "sk1", "name": "sk1", "purpose": "lookup_scope", "feeds": [{"feed": "sa"}, {"feed": "sb"}]}),
     )
     .await;
     save(&c, "sa", "||zz1.example^\n").await;
@@ -1695,7 +1654,7 @@ async fn exception_patterns_meet_every_key_of_other_feeds() {
         &c,
         "bundles",
         "pk1",
-        json!({"id": "pk1", "name": "pk1", "feeds": [{"feed": "pa"}, {"feed": "pb"}]}),
+        json!({"id": "pk1", "name": "pk1", "purpose": "lookup_scope", "feeds": [{"feed": "pa"}, {"feed": "pb"}]}),
     )
     .await;
     // More changed keys than the old 2000-key sample; the cancelled block sorts after them all.
@@ -1766,7 +1725,7 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
         &c,
         "bundles",
         "qk1",
-        json!({"id": "qk1", "name": "qk1", "feeds": [{"feed": "qa"}, {"feed": "qb"}]}),
+        json!({"id": "qk1", "name": "qk1", "purpose": "lookup_scope", "feeds": [{"feed": "qa"}, {"feed": "qb"}]}),
     )
     .await;
     let blocks: String = (0..1500).map(|i| format!("||k{i:04}.example.org^\n")).collect();
@@ -1795,12 +1754,19 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
         .await
         .unwrap();
     assert_eq!(state, "resolved");
-    // A `$badfilter` rule cancels nothing of another feed in a block bundle. Elsewhere it does,
-    // and meets only its own key: the keys below it aren't read, nor cut.
+    // A `$badfilter` rule meets only its own key: the keys below it aren't read, nor cut. In a
+    // block bundle it cancels nothing of another feed.
     save(&c, "qa", &format!("{blocks}||example.org^\n")).await;
     save(&c, "qb", "||example.org^$badfilter\n").await;
-    build(&c, "qk1").await.unwrap();
-    assert!(cancellations(&c, "qk1").await.is_empty());
+    put_entity(
+        &c,
+        "bundles",
+        "qk3",
+        json!({"id": "qk3", "name": "qk3", "feeds": [{"feed": "qa"}, {"feed": "qb"}]}),
+    )
+    .await;
+    build(&c, "qk3").await.unwrap();
+    assert!(cancellations(&c, "qk3").await.is_empty());
     put_entity(
         &c,
         "bundles",
@@ -1887,26 +1853,26 @@ async fn a_badfilter_cancels_only_its_own_feeds_rules() {
             fb.into(),
             all.clone(),
             [
-                "block", "none", "block", "none", "block", "allow", "block", "block",
+                "block", "none", "block", "none", "block", "none", "block", "block",
             ],
         ),
         (
             "fa's cancellations leave as fb's blocks do",
-            "incremental",
+            "full",
             blocks.into(),
             "||both.example^\n||both.example^$badfilter\n@@||kept.example^$badfilter\n".into(),
             all.clone(),
             [
-                "block", "block", "block", "block", "allow", "allow", "block", "block",
+                "block", "block", "block", "block", "none", "none", "block", "block",
             ],
         ),
         (
             "fa's cancellations return as fb adds a condition's block",
-            "incremental",
+            "full",
             fa.clone(),
             "||cond.example^\n||cond.example^$badfilter,dnstype=A\n".into(),
             all.clone(),
-            ["none", "none", "block", "block", "block", "allow", "none", "none"],
+            ["none", "none", "block", "block", "block", "none", "none", "none"],
         ),
         (
             "fa gives only its address rules",
@@ -1923,7 +1889,7 @@ async fn a_badfilter_cancels_only_its_own_feeds_rules() {
             fb.into(),
             all.clone(),
             [
-                "block", "none", "block", "none", "block", "allow", "block", "block",
+                "block", "none", "block", "none", "block", "none", "block", "block",
             ],
         ),
     ];
@@ -1970,7 +1936,7 @@ async fn exceptions_meet_ip_ranges_of_other_feeds() {
         &c,
         "bundles",
         "rk1",
-        json!({"id": "rk1", "name": "rk1", "feeds": [{"feed": "ra"}, {"feed": "rb"}]}),
+        json!({"id": "rk1", "name": "rk1", "purpose": "reference", "feeds": [{"feed": "ra"}, {"feed": "rb"}]}),
     )
     .await;
     save(&c, "ra", "192.0.2.0/24\n2001:db8::/32\n").await;
@@ -1980,7 +1946,7 @@ async fn exceptions_meet_ip_ranges_of_other_feeds() {
         "@@||192.0.2.1^\n@@||192.0.2.1^|\n@@||2001:db8::1^\n@@||198.51.100.1^\n@@||ads.example^\n",
     )
     .await;
-    build(&c, "rk1").await.unwrap();
+    build(&c, "rk1").await;
     let found = cancellations(&c, "rk1").await;
     assert_eq!(found.len(), 3, "{:?}", found.keys());
     for rule in ["@@||192.0.2.1^", "@@||192.0.2.1^|"] {
@@ -2006,7 +1972,7 @@ async fn exceptions_meet_ip_ranges_of_other_feeds() {
 
     // A range added later holds the address an unchanged exception names.
     save(&c, "ra", "192.0.2.0/24\n2001:db8::/32\n198.51.100.0/24\n").await;
-    build(&c, "rk1").await.unwrap();
+    build(&c, "rk1").await;
     let found = cancellations(&c, "rk1").await;
     assert_eq!(found.len(), 4, "{:?}", found.keys());
     let w = &found["@@||198.51.100.1^"];
@@ -3138,7 +3104,7 @@ async fn cancellations_are_grouped_per_bundle_and_feed() {
         &c,
         "bundles",
         "c1",
-        json!({"id": "c1", "name": "c1", "feeds": [{"feed": "ca"}, {"feed": "cb"}]}),
+        json!({"id": "c1", "name": "c1", "purpose": "lookup_scope", "feeds": [{"feed": "ca"}, {"feed": "cb"}]}),
     )
     .await;
     let blocks =
@@ -3292,7 +3258,7 @@ async fn incremental_scans_drop_what_they_checked_and_keep_lower_bounds() {
         &c,
         "bundles",
         "i1",
-        json!({"id": "i1", "name": "i1", "feeds": [{"feed": "ia"}, {"feed": "ib"}, {"feed": "ic"}]}),
+        json!({"id": "i1", "name": "i1", "purpose": "lookup_scope", "feeds": [{"feed": "ia"}, {"feed": "ib"}, {"feed": "ic"}]}),
     )
     .await;
     save(&c, "ia", "||ads.example^\n||p1.example^\n||p2.example^\n").await;
@@ -3799,13 +3765,14 @@ async fn reused_bundle_id_clears_guardrail_rows_and_survives_late_retirement() {
     use picket_core::config::model::EntityKind;
     use picket_core::config::store::{self as cfg_store, Actor, Op, SaveOpts};
 
-    let c = core().await;
-    for f in ["pa", "ca", "cb", "clean"] {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    for f in ["pa", "ca", "clean"] {
         manual_feed(&c, f, json!({})).await;
     }
     save(&c, "pa", "||co.uk^\n||duckdns.org^\n").await;
     save(&c, "ca", "||ads.example^\n").await;
-    save(&c, "cb", "@@||ads.example^\n").await;
+    lists.set(&c, "cb", "||ads*.example^\n@@||ads1.example^\n").await;
     save(&c, "clean", "||safe.example^\n").await;
 
     let full_body = json!({
@@ -3818,7 +3785,7 @@ async fn reused_bundle_id_clears_guardrail_rows_and_survives_late_retirement() {
 
     let icann_key = psl_key("re1", "pa");
     let private_key = psl_private_key("re1", "pa");
-    let cancel = cancel_key("re1", "cb");
+    let cancel = unsupported_key("re1", "cb");
     assert_eq!(get(&c, "/bundles/re1/public-suffixes").await.1["total"], 2);
     assert_eq!(get(&c, "/bundles/re1/cancellations").await.1["total"], 1);
     for k in [&icann_key, &private_key, &cancel] {
@@ -4009,13 +3976,14 @@ async fn failed_first_build_after_id_reuse_is_not_a_clean_guardrail_scan() {
     use picket_core::config::store::{self as cfg_store, Actor, Op, SaveOpts};
     use picket_core::scheduler::Priority;
 
-    let c = core().await;
-    for f in ["pa", "ca", "cb"] {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    for f in ["pa", "ca"] {
         manual_feed(&c, f, json!({})).await;
     }
     save(&c, "pa", "||co.uk^\n||duckdns.org^\n").await;
     save(&c, "ca", "||ads.example^\n").await;
-    save(&c, "cb", "@@||ads.example^\n").await;
+    lists.set(&c, "cb", "||ads*.example^\n@@||ads1.example^\n").await;
     let body = json!({
         "id": "re2",
         "name": "re2",
@@ -4026,7 +3994,7 @@ async fn failed_first_build_after_id_reuse_is_not_a_clean_guardrail_scan() {
 
     let icann_key = psl_key("re2", "pa");
     let private_key = psl_private_key("re2", "pa");
-    let cancel = cancel_key("re2", "cb");
+    let cancel = unsupported_key("re2", "cb");
     // (scanned, total) of each list.
     async fn read_lists(c: &Core) -> Vec<(Value, Value)> {
         let mut out = Vec::new();

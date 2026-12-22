@@ -67,6 +67,7 @@ pub mod browse;
 pub mod check;
 pub mod dirty;
 pub mod discovery;
+pub mod exceptions;
 pub mod gates;
 pub mod ingest;
 pub mod maintain;

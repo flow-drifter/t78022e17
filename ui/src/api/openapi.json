@@ -3108,7 +3108,7 @@
         "type": "object"
       },
       "Cancellations": {
-        "description": "The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by\nfeed, then most cancelled first.",
+        "description": "The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by\nfeed, then those that meet a rule at an own name, then most cancelled first.",
         "properties": {
           "items": {
             "items": {
@@ -3150,6 +3150,17 @@
             "minimum": 0,
             "type": "integer"
           },
+          "cause": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unsupported"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set in a block bundle, whose exceptions act on their own feed only: the rule is an\nexception that no block of the bundle can carry, `cancelled` and `sample` are the blocks of\nits feed that stay, and this is why."
+          },
           "exhaustive": {
             "description": "`cancelled` counts every rule it cancels, not a lower bound.",
             "type": "boolean"
@@ -3167,6 +3178,10 @@
               "integer",
               "null"
             ]
+          },
+          "own_name": {
+            "description": "It meets one of them at a name one of the two rules names, and not only at other names that\nboth reach, such as `ads.ok.example` for `@@||ok.example^` and `/^ads\\./`.",
+            "type": "boolean"
           },
           "proven": {
             "description": "False when the scan couldn't prove within its limits whether it cancels any: it may.",
@@ -3193,7 +3208,8 @@
           "cancelled",
           "proven",
           "exhaustive",
-          "sample"
+          "sample",
+          "own_name"
         ],
         "type": "object"
       },
@@ -24826,6 +24842,41 @@
           "never_expire"
         ],
         "type": "object"
+      },
+      "Unsupported": {
+        "description": "Why no indexed block can carry an exception, or a block can't carry it.",
+        "oneOf": [
+          {
+            "const": "conditional",
+            "description": "It has `$dnstype`, `$client`, `$ctag` or `$denyallow`, or a `$badfilter` with one of them\ncancels it for some queries.",
+            "type": "string"
+          },
+          {
+            "const": "regex",
+            "description": "A regular expression.",
+            "type": "string"
+          },
+          {
+            "const": "wildcard",
+            "description": "A wildcard pattern that isn't `||…*….name^` with a fixed ending of at least two labels.",
+            "type": "string"
+          },
+          {
+            "const": "pattern_block",
+            "description": "The block is a wildcard or a regular expression.",
+            "type": "string"
+          },
+          {
+            "const": "address_text",
+            "description": "The block is an IP rule and the exception matches the address's text.",
+            "type": "string"
+          },
+          {
+            "const": "too_many",
+            "description": "The block has more exceptions than one block can carry.",
+            "type": "string"
+          }
+        ]
       },
       "UpdateBucket": {
         "description": "The provider's feeds' updates in one bucket.",

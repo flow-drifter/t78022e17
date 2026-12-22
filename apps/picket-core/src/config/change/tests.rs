@@ -952,8 +952,8 @@ fn bundle_delete_recreate_and_trial_cleanup_clear_guardrail_rows() {
         )
         .unwrap();
         c.execute(
-            "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json, alerted)
-             VALUES (?1, 'f1', 'c1', '{}', 1, 1, 1, '[]', 1)",
+            "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json, own_name, alerted)
+             VALUES (?1, 'f1', 'c1', '{}', 1, 1, 1, '[]', 1, 1)",
             [bid],
         )
         .unwrap();

@@ -5,10 +5,10 @@
 //! - **One key** ([`compile_key`]): the rules folding into a domain key, with `$badfilter`
 //!   resolved among them (a `$badfilter` targets rules with its own pattern text, which name the
 //!   same key; in a block bundle only those of its own feed, [`super::source::badfilter_effects`]),
-//!   folded into flags and rich rules ([`KeyValue`]).
+//!   and in a block bundle narrowed by their own feed's exceptions ([`BundleWide::local`]), folded into flags and rich rules ([`KeyValue`]).
 //! - **Patterns** ([`compile_patterns`]) and **IP rules** ([`compile_ips_ordered`]): every one of the
 //!   bundle's, read in full each build that needs them; the pattern admission is the reference
-//!   matcher's ([`pattern_admission`]), so the edge drops exactly what core's reference drops.
+//!   matcher's ([`pattern_admission_of`]), so the edge drops exactly what core's reference drops.
 //! - **Bundle-wide inputs** ([`BundleWide`]): urlfilter's matched-rule order of `$dnsrewrite`
 //!   rules ([`rank_orders`]) and the `$denyallow` entity table within the per-bundle cap
 //!   ([`expand_entities`]), both functions of the current rules alone, so an incremental build
@@ -24,6 +24,7 @@
 //! block-only edit would shift it and change the head's `answers_digest`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use picket_bundle::compile::CompiledPattern;
 use picket_bundle::head::IpPatternClass;
@@ -32,20 +33,24 @@ use picket_bundle::runs::IpRuleInput;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppressors, effective_rich};
 use picket_rules::compile::{KeyValue, can_match_ip_text};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
+use picket_rules::exclusion::{LocalExceptions, is_local_exception};
 use picket_rules::flags::Level;
-use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission};
+use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission_of};
 use picket_rules::order::MatchOrder;
 use picket_rules::rule::{Folded, RichRule};
 use picket_rules::{Flags, Kind, Rule, RuleType};
 
-use super::source::{OrderKey, Row, badfilter_effects, domain_key};
+use super::source::{LeftOutExceptions, LocalByFeed, OrderKey, Row, badfilter_effects, domain_key};
 
 /// What every part of one build compiles against.
 #[derive(Clone, Debug, Default)]
 pub struct BundleWide {
     pub purpose: Action,
-    /// [`super::spec::Spec::isolates_feeds`].
-    pub isolate_feeds: bool,
+    /// Each feed's exceptions, which act on its own blocks; `None`: the feeds act as one list
+    /// ([`super::spec::Spec::isolates_feeds`]).
+    pub local: Option<Arc<LocalByFeed>>,
+    /// The exceptions left out for their number.
+    pub too_many: LeftOutExceptions,
     /// The `$dnsrewrite` rules' orders, by their place in bundle order.
     pub orders: HashMap<OrderKey, MatchOrder>,
     /// True when the orders are urlfilter's exact filing (two rewrites can match one query).
@@ -57,6 +62,18 @@ pub struct BundleWide {
     pub refused: HashSet<OrderKey>,
     /// The domain keys of the entity rules (recomputed by every build).
     pub entity_keys: Vec<String>,
+}
+
+impl BundleWide {
+    /// True when each feed's `$badfilter` rules and exceptions cancel only its own rules.
+    pub fn isolates(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// The exceptions of `row`'s feed.
+    fn exceptions(&self, row: &Row) -> Option<&LocalExceptions> {
+        self.local.as_ref()?.get(&row.feed)
+    }
 }
 
 /// picket-rules' purpose, wrapped so [`BundleWide`] can default.
@@ -103,6 +120,10 @@ fn effective(
     if wide.purpose.0 == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
         return Ok(None);
     }
+    // A feed-local exception acts through the blocks of its feed.
+    if wide.isolates() && is_local_exception(r) {
+        return Ok(None);
+    }
     // A `$badfilter` rule takes part only as a rewrite (AdGuard computes rewrites without it).
     let mut rich = if r.is_badfilter() {
         if !r.is_rewrite() {
@@ -145,7 +166,7 @@ pub fn compile_key(
     rows: &[Row],
     counts: &mut CompileCounts,
 ) -> Result<Option<KeyValue>, TooManySuppressors> {
-    let effects = badfilter_effects(wide.isolate_feeds, rows);
+    let effects = badfilter_effects(wide.isolates(), rows);
     let mut kv = KeyValue::default();
     let mut any = false;
     for (i, row) in rows.iter().enumerate() {
@@ -156,49 +177,61 @@ pub fn compile_key(
         let Some(key) = domain_key(&row.rule) else {
             continue;
         };
-        let folded = match rich {
-            Some(rr) => Folded {
-                key,
-                flags: Flags::HAS_RICH,
-                rich: Some(rr),
-            },
-            None => Folded {
-                key,
-                flags: row.rule.flags.and(Flags::ALL_LEVELS),
-                rich: None,
-            },
+        let left = match wide.exceptions(row) {
+            Some(e) => e.apply(&row.rule, &key, rich),
+            None => Some((row.rule.flags.and(Flags::ALL_LEVELS), rich, None)),
         };
-        kv.add(folded);
+        let Some((flags, rich, _)) = left else { continue };
+        kv.add(Folded {
+            key,
+            flags: if rich.is_some() { Flags::HAS_RICH } else { flags },
+            rich,
+        });
         any = true;
     }
+    kv.settle();
     Ok(any.then_some(kv))
 }
 
 /// The rules at one key that decide its part.
 pub struct Standing<'a> {
-    /// Those `$badfilter` leaves, for some queries at least: neither a removed rule nor the
-    /// `$badfilter` rule itself lists the key for its feed.
+    /// Those `$badfilter` rules and feed-local exceptions leave, for some queries at least: neither a
+    /// removed rule nor the rule that removes it lists the key for its feed.
     pub rows: Vec<&'a Row>,
     /// They merge into a plain block, the only value a cold part holds.
     pub plain: bool,
 }
 
-/// The [`Standing`] rules among one key's `rows`.
-pub fn standing(isolate_feeds: bool, rows: &[Row]) -> Standing<'_> {
+/// The [`Standing`] rules among one key's `rows`; `local`: [`BundleWide::local`].
+pub fn standing<'a>(local: Option<&LocalByFeed>, rows: &'a [Row]) -> Standing<'a> {
     let mut left = Vec::with_capacity(rows.len());
     let mut kv = KeyValue::default();
     let mut conditional = false;
-    for (row, effect) in rows.iter().zip(badfilter_effects(isolate_feeds, rows)) {
+    for (row, effect) in rows.iter().zip(badfilter_effects(local.is_some(), rows)) {
         match effect {
             BadfilterEffect::Removed { .. } => continue,
             BadfilterEffect::Suppressed { .. } => conditional = true,
             BadfilterEffect::Kept => {}
         }
-        if let Some(f) = row.rule.fold() {
-            kv.add(f);
-            left.push(row);
+        if local.is_some() && is_local_exception(&row.rule) {
+            continue;
         }
+        let Some(f) = row.rule.fold() else { continue };
+        let f = match local.and_then(|l| l.get(&row.feed)) {
+            Some(e) => match e.apply(&row.rule, &f.key, f.rich) {
+                Some((flags, rich, _)) => Folded {
+                    key: f.key,
+                    flags: if rich.is_some() { Flags::HAS_RICH } else { flags },
+                    rich,
+                },
+                None => continue,
+            },
+            None => f,
+        };
+        kv.add(f);
+        left.push(row);
     }
+    kv.settle();
     Standing {
         plain: !conditional && kv.flags.is_plain_block() && kv.rich.is_empty(),
         rows: left,
@@ -232,7 +265,7 @@ pub fn compile_patterns(
     counts: &mut CompileCounts,
     cached: Option<PatternAdmission>,
 ) -> Result<Patterns, TooManySuppressors> {
-    let effects = badfilter_effects(wide.isolate_feeds, &rows);
+    let effects = badfilter_effects(wide.isolates(), &rows);
     let mut patterns = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
@@ -268,7 +301,7 @@ pub fn compile_patterns(
     // included, as it holds them).
     let adm = cached.unwrap_or_else(|| {
         let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-        pattern_admission(wide.purpose.0, &rules, budget)
+        pattern_admission_of(wide.purpose.0, &rules, wide.isolates(), budget)
     });
     let resident: HashMap<usize, usize> = adm.resident.iter().copied().collect();
     let over: HashSet<usize> = adm.over_budget.iter().copied().collect();
@@ -300,7 +333,7 @@ pub fn compile_ips_ordered(
     rows: &[Row],
     counts: &mut CompileCounts,
 ) -> Result<Vec<(OrderKey, IpRuleInput)>, TooManySuppressors> {
-    let effects = badfilter_effects(wide.isolate_feeds, rows);
+    let effects = badfilter_effects(wide.isolates(), rows);
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
@@ -313,24 +346,22 @@ pub fn compile_ips_ordered(
         }
         let Some(range) = r.ip_range() else { continue };
         let exact = r.flags.exact().union(r.flags.subs_as_exact());
-        out.push((
-            row.order.clone(),
-            match rich {
-                Some(mut rr) => {
-                    rr.flags = exact;
-                    IpRuleInput {
-                        range,
-                        flags: Flags::NONE,
-                        rich: Some(rr),
-                    }
-                }
-                None => IpRuleInput {
-                    range,
-                    flags: exact,
-                    rich: None,
-                },
-            },
-        ));
+        let (flags, rich) = match rich {
+            Some(mut rr) => {
+                rr.flags = exact;
+                (Flags::NONE, Some(rr))
+            }
+            None => (exact, None),
+        };
+        // The addresses the feed's own exceptions leave.
+        let ranges = match (wide.exceptions(row), r.level()) {
+            (Some(e), Some(level)) if !r.is_rewrite() => e.ranges_left(range, level),
+            _ => vec![range],
+        };
+        for range in ranges {
+            let rich = rich.clone();
+            out.push((row.order.clone(), IpRuleInput { range, flags, rich }));
+        }
     }
     Ok(out)
 }
@@ -468,6 +499,9 @@ pub fn entity_candidates(
         if purpose == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
             continue;
         }
+        if isolate_feeds && is_local_exception(r) {
+            continue;
+        }
         let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
         let rich = if r.is_badfilter() {
             if !r.is_rewrite() {
@@ -493,6 +527,7 @@ pub fn entity_candidates(
 mod tests {
     use super::*;
     use picket_rules::classify::{Item, Line, classify_adblock_line};
+    use picket_rules::matcher::pattern_admission;
 
     fn rows(lines: &[&str]) -> Vec<Row> {
         let mut out = Vec::new();

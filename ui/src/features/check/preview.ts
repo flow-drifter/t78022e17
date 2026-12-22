@@ -14,7 +14,7 @@
 //   step 3              block bundles, profile order:
 //                         `block`                                      -> blocked, by that bundle
 //                         `rewrite` / `host_mapping`                   -> answered with a replaced answer
-//                         `exception`                                  -> passes over THAT bundle only; the next is read
+//                         `exception`                                  -> its own feed's block is cancelled; the next is read
 //                         anything else                                -> the next is read
 //                       none decided                                   -> no rule (with or without an exception)
 //   step 4              lookup providers                               -> skipped after an allow bundle; else asked when in scope
@@ -38,7 +38,7 @@ export interface PreviewStep {
   id: string;
   /**
    * `decides`: the request's fate is settled here. `passes`: nothing here decides. `exception`:
-   * an exception rule passes over this bundle only. `would_block`: a trial bundle's match
+   * an exception cancelled its own feed's block, and no other feed of the bundle blocks. `would_block`: a trial bundle's match
    * (observed only). `skipped`: not consulted, with `note` saying why. `unknown`: could not be read.
    */
   result: "decides" | "passes" | "exception" | "would_block" | "skipped" | "asked" | "unknown";
@@ -312,7 +312,7 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
       steps.push(bundleStep("block_bundle", b, "decides"));
     } else if (o === "exception") {
       exception ??= b;
-      steps.push(bundleStep("block_bundle", b, "exception", "An exception rule passes over this bundle only; the next block bundle is still read."));
+      steps.push(bundleStep("block_bundle", b, "exception", "An exception cancelled its own feed's block, and no other feed here blocks it. The next block bundle is still read."));
     } else steps.push(bundleStep("block_bundle", b, "passes"));
   }
   decision ??= { kind: "none", exception };
@@ -403,7 +403,7 @@ export function headline(p: Preview, name: string, profileName: string): string 
         : `With today's list content, ${lists} refuse ${name}: a rule of ${d.bundle} matches first and answers with an error or an empty answer${first(d.bundle)}.`;
     case "none":
       return d.exception
-        ? `With today's list content, ${lists} have no rule that blocks ${name}: an exception in ${d.exception} passes over that bundle, and no other block bundle matches.`
+        ? `With today's list content, ${lists} have no rule that blocks ${name}: an exception in ${d.exception} cancelled its own feed's block, and nothing else blocks it.`
         : `With today's list content, ${lists} have no rule for ${name}.`;
     case "unknown":
       return `What ${lists} say about ${name} is not known: ${d.bundle} could not be checked, and it comes before any bundle that matches.`;

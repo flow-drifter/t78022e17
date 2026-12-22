@@ -24,8 +24,8 @@ use serde::de::{self, DeserializeSeed, Deserializer, Error as _, MapAccess, SeqA
 use smallvec::SmallVec;
 
 use super::codec::{
-    BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
-    BIT_HOSTS_V6, BIT_ORDER, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, BIT_UNLESS, EntitySlot,
+    BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_EXCEPT, BIT_HOSTS_V4,
+    BIT_HOSTS_V6, BIT_ORDER, BIT_UNEXPANDED_OWN, BIT_UNEXPANDED_UNLESS, BIT_UNLESS, EXCEPT_LISTS, EntitySlot,
     SUPP_DENYALLOW, SUPP_DNSTYPE, SUPP_ENTITIES, UNLINKED_SLOT, encode_dnsrewrite, encoded_dnsrewrite_len,
     put_str, put_varint, relink_out_of_order, remap_entity_slots_in_place, varint_len,
 };
@@ -679,6 +679,13 @@ const SCHEMA_DNSREWRITE: ScratchSchema = ScratchSchema::Obj(&[
     ("value", SCHEMA_REWRITE_VALUE),
     ("cname", ScratchSchema::Any),
 ]);
+const SCHEMA_EXCEPT: ScratchSchema = ScratchSchema::Obj(&[
+    ("exact", ScratchSchema::Any),
+    ("below", ScratchSchema::Any),
+    ("subtree", ScratchSchema::Any),
+    ("ordinary", ScratchSchema::Any),
+    ("globs", ScratchSchema::Any),
+]);
 const SCHEMA_RULE: ScratchSchema = ScratchSchema::Obj(&[
     ("flags", ScratchSchema::Any),
     ("dnstype", SCHEMA_DNSTYPE_SIDE),
@@ -690,6 +697,7 @@ const SCHEMA_RULE: ScratchSchema = ScratchSchema::Obj(&[
     ("hosts_ip", ScratchSchema::Any),
     ("order", SCHEMA_ORDER),
     ("unless", SCHEMA_UNLESS),
+    ("except", SCHEMA_EXCEPT),
 ]);
 const SCHEMA_RULES: ScratchSchema = ScratchSchema::Seq(&SCHEMA_RULE);
 const SCHEMA_FILE: ScratchSchema = ScratchSchema::Obj(&[
@@ -1867,6 +1875,8 @@ struct RuleDraft {
     client_rest_names: StrListBuf,
     client_rest_nets: StrListBuf,
     denyallow: StrListBuf,
+    /// In the encoding's order ([`EXCEPT_LISTS`]).
+    except: [StrListBuf; EXCEPT_LISTS],
     entities_count: usize,
     entities_bytes: Vec<u8>,
     unless_count: usize,
@@ -1889,6 +1899,7 @@ impl RuleDraft {
         self.client_rest_names.clear();
         self.client_rest_nets.clear();
         self.denyallow.clear();
+        self.except.iter_mut().for_each(StrListBuf::clear);
         self.entities_count = 0;
         self.entities_bytes.clear();
         self.unless_count = 0;
@@ -1906,6 +1917,7 @@ impl RuleDraft {
         self.client_rest_names.trim(b);
         self.client_rest_nets.trim(b);
         self.denyallow.trim(b);
+        self.except.iter_mut().for_each(|l| l.trim(b));
         trim_vec(&mut self.entities_bytes, DRAFT_RETAIN_CAP, b);
         trim_vec(&mut self.unless_bytes, DRAFT_RETAIN_CAP, b);
         trim_vec(&mut self.dnsrewrite_bytes, DRAFT_RETAIN_CAP, b);
@@ -1921,6 +1933,7 @@ impl RuleDraft {
             .saturating_add(self.client_rest_names.mem())
             .saturating_add(self.client_rest_nets.mem())
             .saturating_add(self.denyallow.mem())
+            .saturating_add(self.except.iter().map(StrListBuf::mem).sum())
             .saturating_add(vec_bytes::<u8>(self.entities_bytes.capacity()))
             .saturating_add(vec_bytes::<u8>(self.unless_bytes.capacity()))
             .saturating_add(vec_bytes::<u8>(self.dnsrewrite_bytes.capacity()))
@@ -1939,6 +1952,9 @@ impl RuleDraft {
         }
         if self.denyallow.count > 0 {
             present |= BIT_DENYALLOW;
+        }
+        if self.except.iter().any(|l| l.count > 0) {
+            present |= BIT_EXCEPT;
         }
         if self.entities_count > 0 {
             present |= BIT_ENTITIES;
@@ -1992,6 +2008,12 @@ impl RuleDraft {
             exact = exact
                 .saturating_add(varint_len(self.denyallow.count))
                 .saturating_add(self.denyallow.bytes.len());
+        }
+        if present & BIT_EXCEPT != 0 {
+            exact = self.except.iter().fold(exact, |n, l| {
+                n.saturating_add(varint_len(l.count))
+                    .saturating_add(l.bytes.len())
+            });
         }
         if present & BIT_ENTITIES != 0 {
             exact = exact
@@ -2063,6 +2085,12 @@ impl RuleDraft {
         if present & BIT_DENYALLOW != 0 {
             put_varint(out, self.denyallow.count);
             out.extend_from_slice(&self.denyallow.bytes);
+        }
+        if present & BIT_EXCEPT != 0 {
+            for l in &self.except {
+                put_varint(out, l.count);
+                out.extend_from_slice(&l.bytes);
+            }
         }
         if present & BIT_ENTITIES != 0 {
             put_varint(out, self.entities_count);
@@ -2163,6 +2191,7 @@ enum RuleField {
     HostsIp,
     Order,
     Unless,
+    Except,
     #[serde(other)]
     Other,
 }
@@ -2199,6 +2228,7 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
         let mut seen_hosts_ip = false;
         let mut seen_order = false;
         let mut seen_unless = false;
+        let mut seen_except = false;
 
         while let Some(k) = map.next_key::<RuleField>()? {
             match k {
@@ -2307,6 +2337,13 @@ impl<'de> Visitor<'de> for RuleItemSeed<'_, '_> {
                     if unexp {
                         self.draft.present |= BIT_UNEXPANDED_UNLESS;
                     }
+                }
+                RuleField::Except if !seen_except => {
+                    seen_except = true;
+                    map.next_value_seed(ExceptSeed {
+                        budget: b,
+                        lists: &mut self.draft.except,
+                    })?;
                 }
                 RuleField::Other => {
                     let _ = map.next_value::<de::IgnoredAny>()?;
@@ -2658,6 +2695,63 @@ impl<'de> Visitor<'de> for DenyallowSeed<'_, '_> {
             })?
             .is_some()
         {}
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
+enum ExceptField {
+    Exact,
+    Below,
+    Subtree,
+    Ordinary,
+    Globs,
+}
+
+struct ExceptSeed<'a, 'b> {
+    budget: &'b Budget,
+    lists: &'a mut [StrListBuf; EXCEPT_LISTS],
+}
+
+impl<'de> DeserializeSeed<'de> for ExceptSeed<'_, '_> {
+    type Value = ();
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ExceptSeed<'_, '_> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a rule's exclusions")
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let budget = self.budget;
+        let [exact, below, subtree, ordinary, globs] = self.lists;
+        while let Some(k) = map.next_key::<ExceptField>()? {
+            let out = match k {
+                ExceptField::Exact => &mut *exact,
+                ExceptField::Below => &mut *below,
+                ExceptField::Subtree => &mut *subtree,
+                ExceptField::Ordinary => &mut *ordinary,
+                ExceptField::Globs => &mut *globs,
+            };
+            if out.count > 0 {
+                return Err(de::Error::custom("exclusions repeat a field"));
+            }
+            if matches!(k, ExceptField::Globs) {
+                map.next_value_seed(StrListSeed { budget, out })?;
+            } else {
+                map.next_value_seed(DenyallowSeed { budget, out })?;
+            }
+        }
+        let count = [exact, below, subtree, ordinary, globs]
+            .iter()
+            .fold(0usize, |n, l| n.saturating_add(l.count));
+        if count > picket_rules::exclusion::MAX_EXCLUSIONS {
+            return Err(de::Error::custom("a rule has too many exclusions"));
+        }
         Ok(())
     }
 }

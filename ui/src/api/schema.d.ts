@@ -1589,7 +1589,7 @@ export type CacheSettings = {
 
 /**
  * The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by
- * feed, then most cancelled first.
+ * feed, then those that meet a rule at an own name, then most cancelled first.
  */
 export type Cancellations = {
     items: Array<CancellerView>;
@@ -1620,6 +1620,12 @@ export type CancellerView = {
      */
     cancelled: number;
     /**
+     * Set in a block bundle, whose exceptions act on their own feed only: the rule is an
+     * exception that no block of the bundle can carry, `cancelled` and `sample` are the blocks of
+     * its feed that stay, and this is why.
+     */
+    cause?: Unsupported | null;
+    /**
      * `cancelled` counts every rule it cancels, not a lower bound.
      */
     exhaustive: boolean;
@@ -1629,6 +1635,11 @@ export type CancellerView = {
      */
     id: string;
     line?: number | null;
+    /**
+     * It meets one of them at a name one of the two rules names, and not only at other names that
+     * both reach, such as `ads.ok.example` for `@@||ok.example^` and `/^ads\./`.
+     */
+    own_name: boolean;
     /**
      * False when the scan couldn't prove within its limits whether it cancels any: it may.
      */
@@ -11391,6 +11402,11 @@ export type Unreprocessed = {
      */
     samples: Array<string>;
 };
+
+/**
+ * Why no indexed block can carry an exception, or a block can't carry it.
+ */
+export type Unsupported = 'conditional' | 'regex' | 'wildcard' | 'pattern_block' | 'address_text' | 'too_many';
 
 /**
  * The provider's feeds' updates in one bucket.
@@ -22514,6 +22530,7 @@ export interface components {
     UnavailableView: UnavailableView;
     UnifiSettings: UnifiSettings;
     Unreprocessed: Unreprocessed;
+    Unsupported: Unsupported;
     UpdateBucket: UpdateBucket;
     UpdateGates: UpdateGates;
     UpdateRecord: UpdateRecord;

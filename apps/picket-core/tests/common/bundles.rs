@@ -57,6 +57,88 @@ pub async fn manual_feed(c: &Core, id: &str, extra: Value) {
     put_entity(c, "feeds", id, body).await;
 }
 
+/// Downloaded lists: a server whose files tests set, and the feeds that download them.
+pub struct Lists {
+    srv: picket_provider_sdk::testkit::TestServer,
+    files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+}
+
+const LISTS_HOST: &str = "lists.test";
+
+impl Lists {
+    pub async fn start() -> Lists {
+        use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
+        let files = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let served: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+            files.clone();
+        let srv = TestServer::start(&[LISTS_HOST], move |s: &Seen| {
+            match served.lock().unwrap().get(s.path.trim_start_matches('/')) {
+                Some(text) => Reply::ok(text.clone().into_bytes()),
+                None => Reply::status(404),
+            }
+        })
+        .await;
+        Lists { srv, files }
+    }
+
+    /// Core, downloading from this server.
+    pub async fn core(&self) -> Core {
+        super::start_core_with(
+            Some(json!({"web": {"tls": "off"}})),
+            picket_core::run::StartOptions {
+                release_dir: PathBuf::from("/nonexistent/picket-core/edge"),
+                feed_http: picket_download::testkit::http_options(&self.srv),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Makes `text` the list feed `id` downloads, creating the feed with its first text, and waits
+    /// for the run.
+    pub async fn set(&self, c: &Core, id: &str, text: &str) {
+        let new = self
+            .files
+            .lock()
+            .unwrap()
+            .insert(id.into(), text.into())
+            .is_none();
+        if new {
+            super::feeds::create_feed(
+                c,
+                json!({"id": id, "name": id, "provider": "http", "format": "adblock",
+                       "provider_config": {"url": format!("https://{LISTS_HOST}/{id}")},
+                       "update_gates": {"max_change_ratio": 1.0, "max_parse_error_ratio": 1.0}}),
+            )
+            .await;
+            wait("the list's first run", || async {
+                runs(c, id).await > 0 && !c.state.feeds.is_busy(id)
+            })
+            .await;
+        } else {
+            super::feeds::check_now(c, id).await;
+        }
+    }
+}
+
+/// The bundle's open alerts of a kind.
+pub async fn open_alerts(c: &Core, kind: &str, bundle: &str) -> Vec<picket_core::alerts::Alert> {
+    c.state
+        .alerts
+        .list(
+            picket_core::alerts::AlertFilter {
+                kind: Some(kind.into()),
+                bundle: Some(bundle.into()),
+                state: Some(picket_core::alerts::AlertState::Open),
+                ..Default::default()
+            },
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+}
+
 /// The number of runs a feed has.
 pub async fn runs(c: &Core, feed: &str) -> i64 {
     let f = feed.to_string();
@@ -423,7 +505,12 @@ pub fn decide_ref(m: &BundleMatcher, q: &Q) -> String {
         (Some(n), None) => m.match_name(&labels(n), ctx).outcome,
         _ => unreachable!(),
     });
-    outcome(&o)
+    match o {
+        // A block bundle publishes no exception: the edge finds nothing where core can name the
+        // one that cancelled its feed's block.
+        Outcome::Exception => outcome(&Outcome::None),
+        o => outcome(&o),
+    }
 }
 
 /// The decision in the parity tables' syntax (records sorted: their order isn't a decision).
