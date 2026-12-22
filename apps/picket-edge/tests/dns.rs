@@ -5522,7 +5522,7 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
                 bundle(
                     "ok",
                     BundlePurpose::Allow,
-                    &["||allowed.ok.example^", "||fine.alias.example^"],
+                    &["||allowed.ok.example^", "||fine.alias.example^", "||192.0.2.1^"],
                 ),
             ),
             (
@@ -5540,7 +5540,11 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
                     ],
                 ),
             ),
-            ("cold", cold_bundle("cold", &["||cold.alias.example^"])),
+            // Its hot exception and the allowed address leave aliases alone to reach its cold part.
+            (
+                "cold",
+                cold_bundle("cold", &["||cold.alias.example^", "@@||ok.example^"]),
+            ),
             (
                 "t",
                 bundle("t", BundlePurpose::Block, &["||tried.alias.example^"]),
@@ -5569,12 +5573,31 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
             assert_eq!(m.ede_codes().contains(&15), blocked, "{name} {policy}");
         }
     }
-    let rec = env.q_record("tried.ok.example").await;
-    assert_eq!(rec["trials"][0]["bundle"], "t", "{rec}");
-    assert_eq!(rec["trials"][0]["stage"], "cname", "{rec}");
-    assert_eq!(rec["reason"]["step"], 3, "{rec}");
-    let rec = env.q_record("cold.ok.example").await;
-    assert_eq!(rec["cold_unchecked"], json!(["cold"]), "{rec}");
+    // One record under each policy, alike.
+    for name in ["tried", "cold", "fine"] {
+        let host = format!("{name}.ok.example");
+        let mut recs = vec![];
+        assert!(
+            wait_until(T, || {
+                recs = env.q_records();
+                recs.retain(|r| r["qname"] == host.as_str());
+                recs.len() == 2
+            })
+            .await,
+            "{host}: {recs:?}"
+        );
+        for r in &recs {
+            assert_eq!(r["reason"]["step"], 3, "{r}");
+            match name {
+                "tried" => {
+                    assert_eq!(r["trials"][0]["bundle"], "t", "{r}");
+                    assert_eq!(r["trials"][0]["stage"], "cname", "{r}");
+                }
+                "cold" => assert_eq!(r["cold_unchecked"], json!(["cold"]), "{r}"),
+                _ => assert!(r["cold_unchecked"].as_array().is_none_or(Vec::is_empty), "{r}"),
+            }
+        }
+    }
     env.shutdown().await;
 }
 
