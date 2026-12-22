@@ -201,7 +201,8 @@ To repeat this on a later build, keep these steps and their order:
 2. Add each list as a manual feed with redirects and client rules dropped, as for a downloaded feed. Leave
    every other setting at its default.
 3. Once all feeds are imported, create one block bundle over them in list order. Let it build before any
-   profile uses it.
+   profile uses it. Run everything once at the default pattern budget and once at 224 MiB. The generated
+   workload used 224 MiB with a 512 MiB edge budget.
 4. Start the edge on the default policy, then add the bundle to the default profile.
 5. Add one wildcard to the first list, then 50,000 names to the largest plain list.
 6. Clear the edge's stored bundles and start it again for the first-load figures. Add another wildcard for
