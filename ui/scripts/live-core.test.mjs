@@ -6160,6 +6160,7 @@ test("provider files reject stale source writes across concurrent sessions and r
         detected_format: null,
         detect_outcome: null,
         detect_candidates: [],
+        previews: [],
         confirmed_format: null,
       },
     ];
