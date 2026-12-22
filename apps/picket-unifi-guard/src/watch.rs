@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::config::{GuardConfig, load_config, resolve_uids};
-use crate::iptables::{backstop_snat_coverage, detect_local_gateway_ipv4s, nat_exemption_active};
+use crate::iptables::{
+    BackstopSnatCoverage, backstop_snat_coverage, detect_local_gateway_ipv4s, nat_exemption_active,
+};
 use crate::state::acquire_controller_lock;
 use crate::unifi::{GroupSyncOutcome, HttpUnifiClient, read_api_key, sync_gateway_ip_group};
 
@@ -250,6 +252,19 @@ struct LiveWatchBackend {
 }
 
 impl LiveWatchBackend {
+    /// Whether the controller was already found without a gateway-IP group for this local IP set.
+    /// Any active rule, even one for stale addresses only, means it was provisioned since.
+    fn known_unprovisioned(
+        &mut self,
+        coverage: &BackstopSnatCoverage,
+        local_set: &BTreeSet<Ipv4Addr>,
+    ) -> bool {
+        if coverage.is_active() {
+            self.group_missing_for = None;
+        }
+        self.group_missing_for.as_ref() == Some(local_set)
+    }
+
     fn sync_via_controller(&self, cfg: &GuardConfig, local_ips: &[Ipv4Addr]) -> ControllerSync {
         let key_path = Path::new(&cfg.backstop.api_key_file);
         match key_path.try_exists() {
@@ -367,19 +382,18 @@ impl WatchBackend for LiveWatchBackend {
         let local_set: BTreeSet<Ipv4Addr> = local_ips.iter().copied().collect();
         // The gateway-IP group is shared by every WAN's rule, so any source missing from all of
         // them needs a group sync; a gap on one uplink only is left to `check --repair`.
-        let active_sources = match backstop_snat_coverage(cfg.backstop.blackhole_ipv4) {
-            Ok(coverage) => coverage.all_sources(),
+        let coverage = match backstop_snat_coverage(cfg.backstop.blackhole_ipv4) {
+            Ok(coverage) => coverage,
             Err(err) => {
                 eprintln!("WARNING: watch failed inspecting active Layer 2 SNAT sources: {err:#}");
                 return ReconcileStatus::RetryableError;
             }
         };
-        if !active_sources.is_empty() {
-            self.group_missing_for = None;
-        } else if self.group_missing_for.as_ref() == Some(&local_set) {
+        if self.known_unprovisioned(&coverage, &local_set) {
             return ReconcileStatus::NoChange;
         }
 
+        let active_sources = coverage.covered_somewhere(&local_set);
         if !needs_gateway_group_sync(&local_set, &active_sources, last_synced_local.as_ref()) {
             return ReconcileStatus::NoChange;
         }
@@ -491,6 +505,7 @@ pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::iptables::{backstop_snat_coverage_from_dump, parse_table_save};
 
     #[test]
     fn filters_relevant_ip_monitor_lines() {
@@ -518,6 +533,34 @@ mod tests {
         assert!(!is_relevant_address_event(
             "4: eth4    inet 169.254.10.2/16 scope link eth4"
         ));
+    }
+
+    #[test]
+    fn active_rules_for_stale_addresses_end_the_unprovisioned_state() {
+        let coverage = |rules: &str| {
+            let save = format!(
+                "*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{rules}COMMIT\n"
+            );
+            let dump = parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap();
+            backstop_snat_coverage_from_dump(&dump, Ipv4Addr::new(192, 0, 2, 1)).unwrap()
+        };
+        let local = BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10)]);
+        let mut backend = LiveWatchBackend {
+            config_path: PathBuf::new(),
+            state_path: PathBuf::new(),
+            group_missing_for: Some(local.clone()),
+        };
+        assert!(backend.known_unprovisioned(&coverage(""), &local));
+        let nowhere =
+            "-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 ! -o + -j SNAT --to-source 192.0.2.1\n";
+        assert!(backend.known_unprovisioned(&coverage(nowhere), &local));
+
+        // Provisioned since, but for an address the gateway no longer has.
+        let stale =
+            "-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth8 -j SNAT --to-source 192.0.2.1\n";
+        assert!(coverage(stale).covered_somewhere(&local).is_empty());
+        assert!(!backend.known_unprovisioned(&coverage(stale), &local));
+        assert!(!backend.known_unprovisioned(&coverage(""), &local));
     }
 
     #[test]

@@ -66,6 +66,13 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      and updates only `PicketGuard:Gateway IPs` in place (by tracked `_id`) when local gateway IPv4 addresses
      change—making zero UniFi API calls on unchanged DHCP renewals and never creating NAT rules if
      Layer 2 is unprovisioned.
+   - `watch` and `check` count a source as covered by a kernel SNAT rule only when the source
+     satisfies all its source matches: `-s` addresses or subnets, and positive `src` sets (only
+     their single IPv4 members are read, not subnets). A rule without a source match covers every
+     source. Separate rules add up. A rule that can match no interface (`! -o +`), or with any other
+     match, such as a negated source, a destination or a protocol, covers nothing. Neither does one
+     outside `POSTROUTING` and UniFi's `UBIOS_POSTROUTING_*` chains, or one that translates to a
+     range of addresses.
    - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
      ipset/rules as a periodic fallback: on steady state it makes zero UniFi write calls for
      SNAT refresh (only running a read-only Pass 2 orphan scan into `warnings` when the UniFi
