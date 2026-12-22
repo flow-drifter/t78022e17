@@ -39,7 +39,6 @@ import { asReason, reasonWords, stageText, type Reason } from "@/features/querie
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
 import { formatBytes } from "@/lib/format";
-import { isIpAddress } from "@/lib/ip";
 import { displayValue, escapeControl } from "@/lib/text";
 import {
   ActionHint,
@@ -165,6 +164,7 @@ interface TriggerAlertContext {
     category?: string;
     rule?: string;
     line?: number;
+    stage?: string;
     value?: string;
     run?: number;
   };
@@ -200,10 +200,6 @@ function strField(obj: Record<string, unknown>, key: string): string | undefined
 function numField(obj: Record<string, unknown>, key: string): number | undefined {
   const v = Object.hasOwn(obj, key) ? obj[key] : undefined;
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-}
-
-function normDomain(value: string): string {
-  return value.trim().replace(/\.$/, "").toLowerCase();
 }
 
 function formatRetainedAssignment(selected?: string | null, refusal?: string | null): string {
@@ -271,6 +267,7 @@ function extractTriggerAlertContext(alert: Alert, item: EvidenceRecord): Trigger
           category: strField(details, "category"),
           rule: retroRuleText,
           line: numField(details, "line"),
+          stage: strField(details, "stage"),
           value: strField(details, "value"),
           run: numField(details, "run"),
         }
@@ -285,8 +282,12 @@ function asResponseStage(stage: string | undefined): ResponseStage | null {
 
 function stageQtypeFor(stage: ResponseStage, target: string, originalQtype: string): string {
   if (stage === "cname") return "CNAME";
-  if (stage === "answer_ip") return target.includes(".") ? "A" : "AAAA";
   const upper = originalQtype.trim().toUpperCase();
+  if (stage === "answer_ip") {
+    // An AAAA answer can hold an IPv4-mapped address, checked as AAAA.
+    if (upper === "A" || upper === "AAAA") return upper;
+    return target.includes(".") ? "A" : "AAAA";
+  }
   return upper === "SVCB" || upper === "HTTPS" ? upper : "HTTPS";
 }
 
@@ -306,20 +307,14 @@ function resolveAnswerTarget(alert: Alert, item: EvidenceRecord): AnswerTarget |
     return { stage: reasonStage, value: normalized, qtype: stageQtypeFor(reasonStage, normalized, item.qtype) };
   }
 
-  const triggerCtx = extractTriggerAlertContext(alert, item);
-  const retroVal = triggerCtx.retroRule?.value;
-  if (!retroVal || normDomain(retroVal) === normDomain(item.qname)) return null;
-  const normalized = validateBundleCheckInput(retroVal);
+  // Core records the stage the triggering record's value matched at; a match on the query name
+  // (stage `query`) is what the query check covers.
+  const retro = extractTriggerAlertContext(alert, item).retroRule;
+  const retroStage = asResponseStage(retro?.stage);
+  if (!retroStage || !retro?.value) return null;
+  const normalized = validateBundleCheckInput(retro.value);
   if (!normalized) return null;
-  let stage: ResponseStage = "cname";
-  if (isIpAddress(normalized)) stage = "answer_ip";
-  else if (
-    !item.cname.some((c) => normDomain(c) === normDomain(normalized)) &&
-    item.targets.some((t) => normDomain(t) === normDomain(normalized))
-  ) {
-    stage = "svcb";
-  }
-  return { stage, value: normalized, qtype: stageQtypeFor(stage, normalized, item.qtype) };
+  return { stage: retroStage, value: normalized, qtype: stageQtypeFor(retroStage, normalized, item.qtype) };
 }
 
 function resolveCopyCheckSpec(alert: Alert, item: EvidenceRecord): CopyCheckSpec {
@@ -863,7 +858,6 @@ function buildReasonFactRows(
 }
 
 function buildTriggerFeedRows(
-  item: EvidenceRecord,
   triggerCtx: TriggerAlertContext,
   feeds: readonly FeedDef[],
   flagged: ReadonlySet<string>,
@@ -895,7 +889,7 @@ function buildTriggerFeedRows(
       value: meta ? `${escapeControl(feedName)} (${meta})` : escapeControl(feedName),
     });
   }
-  if (triggerCtx.retroRule?.value && normDomain(triggerCtx.retroRule.value) !== normDomain(item.qname)) {
+  if (triggerCtx.retroRule?.value && triggerCtx.retroRule.stage !== "query") {
     rows.push({ label: "Matched value", value: displayText(triggerCtx.retroRule.value, flagged) });
   }
   return rows;
@@ -1041,7 +1035,7 @@ function buildCopyFactRows(params: {
     { label: "Assignment", value: formatRetainedAssignment(item.selected, item.refusal) },
     ...(item.assignment ? [{ label: "Assignment ID", value: escapeControl(item.assignment) }] : []),
     ...buildReasonFactRows(item, parsedReason, catalog, flagged, go),
-    ...buildTriggerFeedRows(item, triggerCtx, catalog.feeds, flagged),
+    ...buildTriggerFeedRows(triggerCtx, catalog.feeds, flagged),
     ...(item.cname.length > 0
       ? [{ label: "CNAME chain", value: item.cname.map((c) => displayText(c, flagged)).join(" → ") }]
       : []),

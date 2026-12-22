@@ -59,6 +59,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
+use picket_api::logs::Stage;
 use picket_rules::rule::PatternSpec;
 use picket_rules::{Kind, Outcome, Rule};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -66,7 +67,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::analysis::{FailPoint, feed_category};
-use super::attribution::Env;
+use super::attribution::{Env, stage_str};
 use super::evidence::EvidenceRule;
 use super::partition::{Partition, hour_key};
 use super::record::Rec;
@@ -126,14 +127,15 @@ pub struct SeenRun {
     pub at: Timestamp,
 }
 
-/// One `category_answered` key's matches in a step: the first match (shown in the alert, its
-/// device's record), the feed's category, the name the feed marks bad, the device
-/// ([`super::evidence::group_of`] on the record's edge), the matches' count and up to 16 matched
-/// addresses.
+/// One `category_answered` key's matches in a step: the first match (shown in the alert: its
+/// device's record, the rule, and the value with the stage it was checked at), the feed's
+/// category, the name the feed marks bad, the device ([`super::evidence::group_of`] on the
+/// record's edge), the matches' count and up to 16 matched addresses.
 struct Group {
     rec: Arc<Rec>,
     run: SeenRun,
     entry: Arc<Added>,
+    stage: Stage,
     value: String,
     cat: &'static str,
     bad_name: String,
@@ -156,10 +158,18 @@ pub struct Tally {
 }
 
 impl Tally {
-    /// Counts one match of `entry` (added by `run`) at `value` of record `rec`, and groups it
-    /// under its `category_answered` key when the record's profile alerts on the feed's category
-    /// (current model).
-    fn add(&mut self, model: &Model, run: &SeenRun, entry: &Arc<Added>, rec: &Arc<Rec>, value: &str) {
+    /// Counts one match of `entry` (added by `run`) at `value` of record `rec`, checked at
+    /// `stage`, and groups it under its `category_answered` key when the record's profile alerts
+    /// on the feed's category (current model).
+    fn add(
+        &mut self,
+        model: &Model,
+        run: &SeenRun,
+        entry: &Arc<Added>,
+        rec: &Arc<Rec>,
+        stage: Stage,
+        value: &Value,
+    ) {
         self.hits += 1;
         *self
             .per_run
@@ -178,12 +188,10 @@ impl Tally {
             return;
         }
         // The name the feed marks bad: the matched name (the query name or a target in its
-        // answer); for an address, the query name.
-        let ip = value.parse::<std::net::IpAddr>().ok();
-        let bad_name = if ip.is_some() {
-            rec.qname.clone()
-        } else {
-            value.to_string()
+        // answer, which can look like an address); for an address, the query name.
+        let (ip, bad_name) = match value {
+            Value::Ip(ip) => (Some(*ip), rec.qname.clone()),
+            Value::Name(_) => (None, value.text()),
         };
         // Keyed on the device as `category_blocked` is: each device's answers are an alert of
         // their own, with its own record's context and evidence.
@@ -207,7 +215,8 @@ impl Tally {
                 rec: rec.clone(),
                 run: run.clone(),
                 entry: entry.clone(),
-                value: value.to_string(),
+                stage,
+                value: value.text(),
                 cat,
                 bad_name,
                 device,
@@ -220,7 +229,8 @@ impl Tally {
                     g.rec = rec.clone();
                     g.run = run.clone();
                     g.entry = entry.clone();
-                    g.value = value.to_string();
+                    g.stage = stage;
+                    g.value = value.text();
                     g.bad_name = bad_name;
                 }
                 g
@@ -751,10 +761,11 @@ impl<'a> StepMatch<'a> {
         if !self.m.runs.values().any(|run| run.at > t) {
             return Ok(());
         }
-        let mut found: Vec<(SeenRun, Arc<Added>, String)> = Vec::new();
-        // An entry counts once per value, however many stages the value is checked at.
+        let mut found: Vec<(SeenRun, Arc<Added>, Stage, Value)> = Vec::new();
+        // An entry counts once per value, at the first stage it matches, however many stages the
+        // value is checked at.
         let mut counted: HashSet<(i64, Value)> = HashSet::new();
-        for (_, v, vt) in r.checked_values(true) {
+        for (stage, v, vt) in r.checked_values(true) {
             if !want(&v) {
                 continue;
             }
@@ -767,12 +778,12 @@ impl<'a> StepMatch<'a> {
                 }
                 self.work = self.work.saturating_add(1);
                 if self.counts(r, a, vt, &v)? && counted.insert((a.entry, v.canonical())) {
-                    found.push((run.clone(), a.clone(), v.text()));
+                    found.push((run.clone(), a.clone(), stage, v.clone()));
                 }
             }
         }
-        for (run, a, v) in found {
-            self.tally.add(self.env.model, &run, &a, r, &v);
+        for (run, a, stage, v) in found {
+            self.tally.add(self.env.model, &run, &a, r, stage, &v);
         }
         Ok(())
     }
@@ -1200,7 +1211,8 @@ fn apply_hits_in(
             crate::unifi::topology::device_display_name(tx, &g.rec)?.unwrap_or_else(|| device.clone());
         let mut details = json!({
             "source": "feed", "feed": g.run.feed, "category": g.cat, "domain": domain,
-            "name": g.rec.qname, "value": g.value, "rule": g.entry.raw, "line": g.entry.line,
+            "name": g.rec.qname, "stage": stage_str(g.stage), "value": g.value,
+            "rule": g.entry.raw, "line": g.entry.line,
             "run": g.run.id, "added_at": crate::util::ts(&g.run.at), "answered_at": g.rec.ts,
             "profile": g.rec.profile, "device": device, "source_addr": g.rec.client_ip,
             "edge": g.rec.edge, "record": super::record::record_id(&g.rec.ts, &g.rec.edge, &g.rec.boot, g.rec.seq),
@@ -1709,7 +1721,7 @@ mod tests {
     }
 
     #[test]
-    fn tally_keeps_earliest_record_entry_and_value_when_out_of_order() {
+    fn tally_keeps_the_earliest_records_match_whole_when_out_of_order() {
         let mut model = Model::default();
         let mut profile = crate::config::model::ProfileDef {
             id: "p1".into(),
@@ -1776,19 +1788,44 @@ mod tests {
         let rec_late = make_rec(2, "2026-12-01T10:05:00.000000Z", "b.shared.example");
         let rec_early = make_rec(1, "2026-12-01T10:01:00.000000Z", "a.shared.example");
 
+        let name = |text: &str| Value::name_from_log(text).unwrap();
         let mut tally = Tally::default();
         // Later record arrives first, earlier second.
-        tally.add(&model, &run_late, &entry_late, &rec_late, "b.shared.example");
-        tally.add(&model, &run_early, &entry_early, &rec_early, "a.shared.example");
+        for (run, entry, rec, stage, value) in [
+            (
+                &run_late,
+                &entry_late,
+                &rec_late,
+                Stage::Query,
+                "b.shared.example",
+            ),
+            (
+                &run_early,
+                &entry_early,
+                &rec_early,
+                Stage::Svcb,
+                "a.shared.example",
+            ),
+            // Another match of the same record: the first stays.
+            (
+                &run_late,
+                &entry_late,
+                &rec_early,
+                Stage::Cname,
+                "b.shared.example",
+            ),
+        ] {
+            tally.add(&model, run, entry, rec, stage, &name(value));
+        }
 
         assert_eq!(tally.groups.len(), 1);
         let g = tally.groups.values().next().unwrap();
-        assert_eq!(g.n, 2);
+        assert_eq!(g.n, 3);
         assert_eq!(g.rec.seq, 1);
         assert_eq!(g.rec.ts, "2026-12-01T10:01:00.000000Z");
         assert_eq!(g.run.id, 1);
         assert_eq!(g.entry.entry, 10);
-        assert_eq!(g.value, "a.shared.example");
+        assert_eq!((g.stage, g.value.as_str()), (Stage::Svcb, "a.shared.example"));
         assert_eq!(g.bad_name, "a.shared.example");
     }
 }

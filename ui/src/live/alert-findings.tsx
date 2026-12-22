@@ -17,6 +17,7 @@ import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef 
 import { ruleFor } from "@/features/bundles/rule";
 import { displayText } from "@/lib/defang";
 import { formatBytes } from "@/lib/format";
+import { isIpAddress } from "@/lib/ip";
 import { UPDATE_GATE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
@@ -1480,6 +1481,8 @@ function buildTrafficTargetChoices(
     !groupedDomain ||
     exactName === "." ||
     groupedDomain === "." ||
+    // A matched target that reads like an address: a rule for it would cover the address too.
+    isIpAddress(groupedDomain) ||
     exactName.toLowerCase() === groupedDomain.toLowerCase()
   ) {
     return undefined;

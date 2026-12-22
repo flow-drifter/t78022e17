@@ -317,6 +317,30 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     expect(unavailableBtn).toHaveAttribute("aria-disabled", "true");
   });
 
+  it("offers only the name asked for when the matched target reads like an address", async () => {
+    const detail = makeTrafficDetail({
+      id: 205,
+      details: { name: "front.example", domain: "10.9.8.7", stage: "svcb", value: "10.9.8.7", profile: "kids" },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/205", body: detail },
+      { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-block/file", body: { content: "", version: "v1" } },
+      { method: "GET", path: "/edges", body: { items: [{ id: "e-home", name: "Home gateway" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/205");
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Block domain/i })).toHaveAttribute("aria-haspopup", "dialog"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Block domain/i }));
+    expect(await screen.findByText("||front.example^")).toBeInTheDocument();
+    expect(screen.queryByText("Rule scope")).not.toBeInTheDocument();
+  });
+
   it("never offers the root zone '.' as a block or allow target", async () => {
     const rootDetail = makeTrafficDetail({
       id: 204,
