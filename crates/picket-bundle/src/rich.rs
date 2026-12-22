@@ -79,8 +79,8 @@ const FORMAT: u32 = 1;
 
 /// Largest `rich.json` the reader accepts.
 pub const MAX_RICH_BYTES: usize = 64 * 1024 * 1024;
-/// Most memory a parsed `rich.json` may hold: 96 MiB, a quarter of the default
-/// `bundle_budget_mib` (edge.md §17). Policy bound (owner to confirm).
+/// Most memory a parsed `rich.json` may hold: 96 MiB, less than a fifth of the default
+/// `bundle_budget_mib`. Policy bound (owner to confirm).
 pub const MAX_RICH_MEMORY: usize = 96 * 1024 * 1024;
 /// Most rules: 128 Ki. bundles.md §2 warns from 10k host-IP mappings. Policy bound (owner to confirm).
 pub const MAX_RULES: usize = 128 * 1024;
