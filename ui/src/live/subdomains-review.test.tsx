@@ -15,7 +15,9 @@ const review = {
         { role: "allow", bundle: "passes" },
         { role: "lookup_exclusion", bundle: "passes", provider: "lp", profile: "kids" },
       ],
+      options: ["domains_as", "all_as_dns"],
       names: { names: 1200, suffixes: 0, samples: ["example.com"], suffix_samples: [] },
+      all_rules: { names: 2, important: 1, samples: ["ads.example"], important_samples: ["cdn.example"] },
     },
   ],
 };
@@ -52,6 +54,8 @@ describe("the review of the subdomains a save lets through", () => {
     expect(await screen.findByText("Wide list")).toBeVisible();
     expect(await screen.findByText("Not looked up by Reputation for profile Kids (excludes bundle Passes)")).toBeVisible();
     expect(screen.getByText(/1,200 names, such as example\.com/)).toBeVisible();
+    expect(screen.getByText("3 $all rules, such as ads.example with anything.ads.example")).toBeVisible();
+    expect(screen.getByText(/leave \$all rules to browsers/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Accept and save" }));
     await expect(saved).resolves.toMatchObject({ revision: 2 });
     expect(sent()).toEqual([["PUT", null, body], ["PUT", "true", body]]);

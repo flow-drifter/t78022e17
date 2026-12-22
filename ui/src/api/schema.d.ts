@@ -12923,7 +12923,7 @@ export type CreateBundlesData = {
     path?: never;
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -12938,7 +12938,7 @@ export type CreateBundlesErrors = {
      */
     401: Error;
     /**
-     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -13053,7 +13053,7 @@ export type PutBundlesData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -14627,7 +14627,7 @@ export type PutEdgeData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -15431,7 +15431,7 @@ export type PutFeedProvidersData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -16384,7 +16384,7 @@ export type PutFeedsData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -18025,7 +18025,7 @@ export type CreateLookupProvidersData = {
     path?: never;
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -18040,7 +18040,7 @@ export type CreateLookupProvidersErrors = {
      */
     401: Error;
     /**
-     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18155,7 +18155,7 @@ export type PutLookupProvidersData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -18592,7 +18592,7 @@ export type CreateProfilesData = {
     path?: never;
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -18607,7 +18607,7 @@ export type CreateProfilesErrors = {
      */
     401: Error;
     /**
-     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18722,7 +18722,7 @@ export type PutProfilesData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -18897,7 +18897,7 @@ export type StartProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -18965,7 +18965,7 @@ export type StopProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -19040,7 +19040,7 @@ export type KeepProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */
@@ -19115,7 +19115,7 @@ export type PromoteProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in. Without it such a save is refused with `409
          * subdomains_review`, `details` naming the feeds, their new places and some of the names.
          */

@@ -1,13 +1,13 @@
 //! Types the feed modules share: per-type counts, the parameters an ingest uses, run kinds and
 //! statuses, and the parse summary a run keeps (storage.md §3 `feed_runs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::model::{
-    DomainsAs, FeedDef, FeedFormat, FormatOptions, Mode, Modes, PolicyOption, RulePolicy, UpdateGates,
+    FeedDef, FeedFormat, FormatOptions, Mode, Modes, PolicyOption, ReachOption, RulePolicy, UpdateGates,
 };
 
 /// A count per rule type (`added_json`, `removed_json`, `total_json`).
@@ -136,10 +136,17 @@ impl IngestParams {
         self.mixed_hostname_policies || self.mixed_format_settings
     }
 
-    /// True when entries that cover the subdomains of a bare name may be among those read: with
-    /// these settings, or with others before an import.
-    pub fn may_cover_subdomains(&self) -> bool {
-        self.mixed_format_settings || self.format_options.domains_as == Some(DomainsAs::Subdomains)
+    /// The options that may have made entries reach below what a line names: those set, or any
+    /// where other settings were in use before an import.
+    pub fn reaching(&self) -> BTreeSet<ReachOption> {
+        let mut out = self.format_options.reaching(self.format);
+        if self.mixed_format_settings {
+            out.insert(ReachOption::DomainsAs);
+            if self.format == FeedFormat::Adblock {
+                out.insert(ReachOption::AllAsDns);
+            }
+        }
+        out
     }
 
     pub fn mode(&self, t: picket_rules::RuleType) -> Mode {

@@ -12,12 +12,24 @@ function placeText(place: WidePlace, name: (kind: "bundles" | "providers" | "pro
   return `Not looked up by ${name("providers", place.provider)}${where} (excludes bundle ${bundle})`;
 }
 
-function namesText(names: SubdomainsReview["feeds"][number]["names"]) {
-  if (!names) return "Its list has not been read yet.";
-  const count = `${fmt(names.names)} names`;
-  if (!names.samples[0]) return count;
-  const sample = escapeControl(names.samples[0]);
-  return `${count}, such as ${sample} with anything.${sample}`;
+type WideFeed = SubdomainsReview["feeds"][number];
+
+function sampleText(count: number, what: string, sample: string | undefined): string {
+  const text = `${fmt(count)} ${what}`;
+  if (!sample) return text;
+  const name = escapeControl(sample);
+  return `${text}, such as ${name} with anything.${name}`;
+}
+
+/** What each of the feed's options makes cover subdomains. */
+function reachTexts({ options, names, all_rules: all }: WideFeed): string[] {
+  if (!names && !all) return ["Its list has not been read yet."];
+  const texts = [];
+  if (options.includes("domains_as") && names) texts.push(sampleText(names.names, "names", names.samples[0]));
+  if (options.includes("all_as_dns") && all) {
+    texts.push(sampleText(all.names + all.important, "$all rules", all.samples[0] ?? all.important_samples[0]));
+  }
+  return texts;
 }
 
 /**
@@ -53,6 +65,7 @@ export function SubdomainsReviewDialog() {
     setReview(null);
   }
 
+  const options = new Set(review?.feeds.flatMap((f) => f.options));
   const lists = { bundles, providers, profiles };
   const name = (kind: keyof typeof lists, id: string) => escapeControl(lists[kind]?.find((x) => x.id === id)?.name ?? id);
 
@@ -83,14 +96,19 @@ export function SubdomainsReviewDialog() {
                       {placeText(p, name)}
                     </span>
                   ))}
-                  <small>
-                    {namesText(f.names)}
-                  </small>
+                  {reachTexts(f).map((text) => (
+                    <small key={text}>{text}</small>
+                  ))}
                 </li>
               ))}
             </ul>
             {review && review.total > review.feeds.length && <p>And {fmt(review.total - review.feeds.length)} more.</p>}
-            <p className="under">To match only the listed names, cancel and set the feed&apos;s domain matching to the name itself.</p>
+            {options.has("domains_as") && (
+              <p className="under">To match only the listed names, cancel and set the feed&apos;s domain matching to the name itself.</p>
+            )}
+            {options.has("all_as_dns") && (
+              <p className="under">To leave $all rules to browsers, cancel and turn off blocking them in DNS in the feed&apos;s settings.</p>
+            )}
             <div className="live-conflict-actions">
               <button type="button" className="action secondary" onClick={() => finish(false)}>
                 Cancel

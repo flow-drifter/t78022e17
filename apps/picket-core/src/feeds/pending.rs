@@ -260,10 +260,12 @@ pub fn read(
             jiff::SignedDuration::from_secs(crate::util::sat_i64(update_gates.confirm_after.as_secs())),
         )
     });
-    let parser_held = store::run_by_id(c, run.id)?
-        .map(|r| super::replay::waits_for_admin(c, modules, feed, &r))
-        .transpose()?
-        .unwrap_or(false);
+    let parser_held = held
+        && run.gate.as_deref() == Some(super::ingest::PARSER_SCOPE)
+        && store::run_by_id(c, run.id)?
+            .map(|r| super::replay::waits_for_admin(c, modules, feed, &r))
+            .transpose()?
+            .unwrap_or(false);
     let next = if parser_held {
         Next {
             kind: "none".into(),

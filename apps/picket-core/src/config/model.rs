@@ -7,7 +7,7 @@
 //! A profile's `trial_bundles`, `traffic_alerts`; an upstream's `operator`; a lookup provider's `category`, `cache_generation`,
 //! `preset`; an edge's budgets.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use picket_api::DurationStr;
@@ -688,6 +688,16 @@ pub struct FormatOptions {
     pub all_as_dns: Option<bool>,
 }
 
+/// An option of [`FormatOptions`] that makes DNS rules reach further than their lines say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReachOption {
+    /// `domains_as: subdomains`: a bare name covers what is below it.
+    DomainsAs,
+    /// `all_as_dns`: `||name^$all`, else a browser rule, covers the name and what is below it.
+    AllAsDns,
+}
+
 impl FormatOptions {
     /// The options as `format` reads a file: the ones it has, with their defaults (`exact` names,
     /// addresses kept, the others off) where they are left out. Two feeds read a file alike when their formats and
@@ -728,6 +738,15 @@ impl FormatOptions {
             bare_ips: start.bare_ips.and(bare_ips),
             ..start
         }
+    }
+
+    /// The options that make a DNS rule of `format` cover the subdomains of a name whose line does
+    /// not say so in DNS.
+    pub fn reaching(&self, format: FeedFormat) -> BTreeSet<ReachOption> {
+        let read = self.effective(format);
+        let domains = (read.domains_as == Some(DomainsAs::Subdomains)).then_some(ReachOption::DomainsAs);
+        let all = (read.all_as_dns == Some(true)).then_some(ReachOption::AllAsDns);
+        domains.into_iter().chain(all).collect()
     }
 
     /// The options that are set, by name.

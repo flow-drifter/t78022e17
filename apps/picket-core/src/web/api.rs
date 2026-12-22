@@ -291,7 +291,7 @@ impl BundleSaveQuery {
 /// The query option of a save that can put a feed in an allow bundle or a lookup exclusion.
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
 pub struct AcceptQuery {
-    /// Feeds that read bare names with their subdomains may let those through in the allow bundles
+    /// Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
     /// and lookup exclusions this save puts them in. Without it such a save is refused with `409
     /// subdomains_review`, `details` naming the feeds, their new places and some of the names.
     #[serde(default, deserialize_with = "query_flag")]
@@ -320,7 +320,7 @@ async fn reconcile_crosscheck_if_needed(state: &SharedState, kind: EntityKind) {
     }
 }
 /// A `409` of a save that puts a feed in a new place ([`crate::feeds::attach`]).
-const SUBDOMAINS_REVIEW: &str = "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed.";
+const SUBDOMAINS_REVIEW: &str = "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed.";
 
 async fn create_entity(
     state: SharedState,

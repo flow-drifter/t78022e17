@@ -128,11 +128,11 @@ The hold ends when the edit is taken back, or when no such bundle holds the feed
 settings apply. An import is read with the new settings, since an admin adds its lines. It ends no
 hold: the feed counts as read with them only once its file is.
 
-**An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`)
-covers names its list never gave. A save that puts one with DNS rules in an allow bundle, or in a
+**An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`), or
+`||name^$all` in DNS too (`all_as_dns`), covers names its list never gave DNS. A save that puts one with DNS rules in an allow bundle, or in a
 bundle that a lookup provider leaves out (in its own scope or in a profile's attachment), is refused
 with `409 subdomains_review`. The answer names the feeds, their new places and some of the names.
-The same save with `accept_subdomains=true` goes through, or the feed can read its names exactly
+The same save with `accept_subdomains=true` goes through, or the feed can do without the option
 (`feeds/attach.rs`).
 
 - The check compares every feed's places before and after the change, in the transaction that saves
@@ -146,5 +146,8 @@ The same save with `accept_subdomains=true` goes through, or the feed can read i
   has accepted no file yet is refused at the save.
 - What nobody is there to accept is refused: a preset install that waits for its provider's listing
   stops and says why.
+- `bare_ips: keep`, `literal_punycode` and `strict_hostnames: false` are not asked about: they add the
+  addresses and names that lines give, and nothing below them. Turning one on for an attached feed
+  is an edit that adds rules, and is held.
 - Rules that give their own coverage are not asked about. What a list says explicitly is what the
   operator adds by attaching it.

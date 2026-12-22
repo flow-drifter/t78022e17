@@ -1,8 +1,9 @@
 //! The review of a change that puts a feed where its rules let something through: an allow bundle,
 //! or a bundle that a lookup provider leaves out. A feed that reads bare names with their
-//! subdomains covers names its list never gave, which blocks too much in a block bundle but allows
-//! or skips a check here. Such a save is refused until it says that this is meant
-//! ([`SaveOpts::accept_subdomains`]), or the feed reads names exactly.
+//! subdomains, or `$all` rules in DNS too, covers names its list never gave DNS, which blocks too
+//! much in a block bundle but allows or skips a check here. Such a save is refused until it says
+//! that this is meant ([`SaveOpts::accept_subdomains`]), or the feed reads lines as they are.
+//! `bare_ips` and `literal_punycode` add only the addresses and names that lines give.
 //!
 //! Compared are the feeds' places before and after the change, whatever kind of entity it edits, so
 //! the order of the edits doesn't matter: the feed into the bundle, the bundle into a provider's or
@@ -19,8 +20,8 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use super::store;
-use super::types::{BareNames, IngestParams};
-use crate::config::model::{BundleDef, BundlePurpose, DomainsAs, FeedDef, Model, RuleType};
+use super::types::{AllRules, BareNames};
+use crate::config::model::{BundleDef, BundlePurpose, Model, ReachOption, RuleType};
 
 /// Feeds a review names; its total counts them all.
 const REVIEW_FEEDS: usize = 20;
@@ -34,13 +35,17 @@ pub struct SubdomainsReview {
     pub feeds: Vec<WideFeed>,
 }
 
-/// A feed that reads bare names with their subdomains, and its new places.
+/// A feed whose rules reach further than their lines, and its new places.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct WideFeed {
     pub feed: String,
     pub places: Vec<Place>,
-    /// The bare names of the file its entries are from; null before its first run.
+    /// The options that make them.
+    pub options: BTreeSet<ReachOption>,
+    /// `domains_as`: the bare names of the file its entries are from; null before its first run.
     pub names: Option<BareNames>,
+    /// `all_as_dns`: that file's `||name^$all` rules; null before its first run.
+    pub all_rules: Option<AllRules>,
 }
 
 /// Where a feed's rules let something through.
@@ -104,11 +109,13 @@ fn places(m: &Model) -> BTreeMap<&str, BTreeSet<Place>> {
     out
 }
 
-fn wide(f: &FeedDef) -> bool {
-    f.format_options.effective(f.format).domains_as == Some(DomainsAs::Subdomains)
+fn reaching(m: &Model, feed: &str) -> BTreeSet<ReachOption> {
+    let def = m.feeds.get(feed);
+    def.map(|f| f.format_options.reaching(f.format))
+        .unwrap_or_default()
 }
 
-/// The feeds that read bare names with their subdomains, by their settings or by those their
+/// The feeds whose rules reach further than their lines, by their settings or by those their
 /// entries still have, and that `after` has in a place `before` doesn't; or whose edit makes them
 /// such feeds before they have any entries.
 pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<Option<SubdomainsReview>> {
@@ -125,10 +132,11 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
         feeds: Vec::new(),
     };
     for (id, now) in places(after) {
-        let is_wide = after.feeds.get(id).is_some_and(wide);
+        let set = reaching(after, id);
+        let more = !set.is_subset(&reaching(before, id));
         let same = BTreeSet::new();
         let old = had.get(id).unwrap_or(&same);
-        if now.is_subset(old) && (!is_wide || before.feeds.get(id).is_some_and(wide)) {
+        if now.is_subset(old) && !more {
             continue;
         }
         // While a deleted feed with this id is purged, the runs are that feed's.
@@ -136,21 +144,28 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
             true => None,
             false => store::latest_applied(c, id)?,
         };
-        let read = run.as_ref().and_then(|r| r.params.as_ref());
-        if !is_wide && !read.is_some_and(IngestParams::may_cover_subdomains) {
+        let mut options = set;
+        if let Some(read) = run.as_ref().and_then(|r| r.params.as_ref()) {
+            options.extend(read.reaching());
+        }
+        if options.is_empty() {
             continue;
         }
-        let edited = is_wide && run.is_none() && !before.feeds.get(id).is_some_and(wide);
+        let edited = more && run.is_none();
         let new: Vec<Place> = now.into_iter().filter(|p| edited || !old.contains(p)).collect();
         if new.is_empty() {
             continue;
         }
         out.total += 1;
         if out.feeds.len() < REVIEW_FEEDS {
+            let parse = run.map(|r| r.parse.unwrap_or_default());
+            let (names, all_rules) = parse.map(|p| (p.bare_names, p.all_rules)).unzip();
             out.feeds.push(WideFeed {
                 feed: id.to_string(),
                 places: new,
-                names: run.map(|r| r.parse.unwrap_or_default().bare_names),
+                names: names.filter(|_| options.contains(&ReachOption::DomainsAs)),
+                all_rules: all_rules.filter(|_| options.contains(&ReachOption::AllAsDns)),
+                options,
             });
         }
     }
