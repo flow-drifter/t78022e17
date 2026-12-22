@@ -24,7 +24,7 @@ bundle cases ran on `main` at `cd45e38e`, unmodified.
   nothing that 512 MiB refused.
 - **600 MiB and more is not safe.** With two full-size bundles, some updates stalled and did not finish
   (#1752).
-- The default budgets are unchanged.
+- The default bundle budget is 512 MiB ([final comparison](filter-capacity-final.md)).
 
 ## Will it fit?
 

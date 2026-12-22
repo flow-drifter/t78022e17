@@ -10,6 +10,8 @@ Everything here was measured at `b98c72097b36fd50eeffa410d4c4bfea32b7e8b5`, befo
 #1712 merged. **The full-scale edge figures used one local change to Core**, because the unmodified build
 did not finish: see [Core](#core). Identical output with that change was checked only on a smaller build.
 
+The comparison after those changes is in [the final report](filter-capacity-final.md).
+
 ## Findings
 
 - **The reference mix fits today's 384 MiB edge budget, but the default pattern budget drops most of
