@@ -183,6 +183,8 @@ export function ManualFileEditorPanel({
   const effectiveText = draft ?? session.snapshot?.content ?? "";
   // Initial load failure blocks editing so an unreadable file never becomes a blank replacement;
   // background refresh failure after a snapshot is loaded keeps the draft editable against its original version.
+  const reviewed = [session.snapshot?.version, effectiveText];
+  const review = broad.reviewOf(reviewed);
   const blocked = !session.loaded || session.loadingOpen || Boolean(session.initialLoadError);
 
   async function handleSave() {
@@ -196,11 +198,10 @@ export function ManualFileEditorPanel({
         id: feed.id,
         content: effectiveText,
         baseVersion: session.snapshot.version,
-        reviewBroad: broad.reviewBroad,
+        reviewBroad: review === null,
       });
       session.closeSession();
       setDraft(null);
-      broad.clear();
       notify("Feed file saved");
       if (result.changed && result.version && result.saved_at) {
         onSaved?.({
@@ -210,7 +211,7 @@ export function ManualFileEditorPanel({
         });
       }
     } catch (e) {
-      if (broad.take(e)) throw new Error("Not saved. Review the broad blocks this change makes effective.", { cause: e });
+      broad.take(e, reviewed);
       if (e instanceof ApiError && e.status === 409) {
         session.markConflict();
       }
@@ -223,12 +224,11 @@ export function ManualFileEditorPanel({
       label="Edit file"
       icon={<FileCode2 size={15} />}
       title={`Edit ${escapeControl(feed.name || feed.id)}`}
-      submit={broad.review ? "Save anyway" : "Save file"}
+      submit={review ? "Save anyway" : "Save file"}
       submitDisabled={blocked || saveFile.isPending}
       onOpenChange={(nextOpen) => {
         setOpened(nextOpen);
         setDraft(null);
-        broad.clear();
         if (nextOpen) session.beginOpen();
         else session.closeSession();
       }}
@@ -287,13 +287,10 @@ export function ManualFileEditorPanel({
           aria-label={isMisp ? "MISP warning list JSON" : "Manual feed rules"}
           disabled={blocked}
           value={effectiveText}
-          onChange={(e) => {
-            setDraft(e.target.value);
-            broad.clear();
-          }}
+          onChange={(e) => setDraft(e.target.value)}
         />
       </label>
-      <BroadReviewNote review={broad.review} feedName={() => feed.name || feed.id} />
+      <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
     </PanelAction>
   );
 }
@@ -449,6 +446,9 @@ export function ManualLinesEditor({
   const rows = editedRows ?? parsed.rows;
   const dirty = editedRows !== null;
 
+  const reviewed = [session.snapshot?.version, editedRows];
+  const review = broad.reviewOf(reviewed);
+
   useEffect(() => {
     onDirtyChange?.(dirty);
     return () => onDirtyChange?.(false);
@@ -467,12 +467,10 @@ export function ManualLinesEditor({
     setEditedRows(null);
     setEditingIndex(null);
     setSaveError("");
-    broad.clear();
   }
 
   function mutateRows(updater: (current: SourceRow[]) => SourceRow[]) {
     setSaveError("");
-    broad.clear();
     setEditedRows((prev) => updater([...(prev ?? parsed.rows)]));
   }
 
@@ -512,7 +510,7 @@ export function ManualLinesEditor({
         id: feed.id,
         content: serialized,
         baseVersion: session.snapshot.version,
-        reviewBroad: broad.reviewBroad,
+        reviewBroad: review === null,
       });
       session.applySavedSnapshot(serialized, result);
       resetDraft();
@@ -525,7 +523,12 @@ export function ManualLinesEditor({
         });
       }
     } catch (e) {
-      if (broad.take(e)) return;
+      try {
+        broad.take(e, reviewed);
+      } catch (review) {
+        setSaveError(errorMessage(review));
+        return;
+      }
       if (e instanceof ApiError && e.status === 409) {
         session.markConflict();
       }
@@ -594,7 +597,7 @@ export function ManualLinesEditor({
           </Note>
         </div>
       )}
-      <BroadReviewNote review={broad.review} feedName={() => feed.name || feed.id} />
+      <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
 
       <div className="record-tools">
         <input
@@ -627,7 +630,7 @@ export function ManualLinesEditor({
               disabled={saveFile.isPending}
               onClick={() => void handleSave()}
             >
-              {saveFile.isPending ? "Saving…" : broad.review ? "Save anyway" : "Save changes"}
+              {saveFile.isPending ? "Saving…" : review ? "Save anyway" : "Save changes"}
             </button>
             <button type="button" className="action secondary" disabled={saveFile.isPending} onClick={resetDraft}>
               Discard changes

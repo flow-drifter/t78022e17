@@ -129,9 +129,13 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(screen.getByText("And 1 more.")).toBeInTheDocument();
     expect(screen.queryByText(/changed elsewhere/)).not.toBeInTheDocument();
 
-    // Another edit asks for a new review.
+    // Another edit asks for a new review, and the edit undone shows this one again.
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed" } });
     expect(screen.queryByText("||pl.ua^")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save anyway" })).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Main Block" } });
+    expect(screen.getByText("||pl.ua^")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     fireEvent.click(await screen.findByRole("button", { name: "Save anyway" }));
     expect(await screen.findByText("Bundle saved")).toBeInTheDocument();

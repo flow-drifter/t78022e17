@@ -235,6 +235,7 @@ const RESOLVED_FLAG_NOTES: ReadonlyArray<readonly [string, string]> = [
   ["edge_deleted", "Deleting the gateway cleared this alert automatically."],
   ["bundle_deleted", "Deleting the bundle cleared this alert automatically."],
   ["rule_left_bundle", "The rule was removed from this bundle."],
+  ["cancelled", "A $badfilter rule now cancels the rule."],
   ["gone", "The referenced target was removed."],
   ["unused", "The referenced item is no longer in use."],
   ["fits", "The compiled output now fits within limits."],

@@ -989,12 +989,10 @@ function BundleSettingsPanel({
     setDraft(null);
     setConflict(null);
     setSaveError("");
-    broad.clear();
   }
 
   function patchDraft(update: (prev: BundleSettingsDraft) => BundleSettingsDraft) {
     setSaveError("");
-    broad.clear();
     setDraft((prev) =>
       update(
         prev ?? {
@@ -1084,27 +1082,32 @@ function BundleSettingsPanel({
     };
   }
 
+  /** What a save sends (over a conflicting change: `over`), and core's review of exactly that. */
+  function composeSave(over: BundleConflictState | null) {
+    const mine = buildDraftBody();
+    const saveBase = over ? over.current : base;
+    const body = over ? mergeBundleEdits(base, mine, over.current, supportsMemoryCap, supportsSuricata) : mine;
+    const reviewed = [saveBase.revision, JSON.stringify(body)];
+    return { saveBase, body, reviewed, review: broad.reviewOf(reviewed) };
+  }
+
   async function saveWithBase(reviewedConflict: BundleConflictState | null) {
     setSaveError("");
     validateDraft();
-    const mine = buildDraftBody();
-    const effectiveBase = reviewedConflict ? reviewedConflict.current : base;
-    const body = reviewedConflict
-      ? mergeBundleEdits(base, mine, reviewedConflict.current, supportsMemoryCap, supportsSuricata)
-      : mine;
+    const { saveBase: effectiveBase, body, reviewed, review } = composeSave(reviewedConflict);
     try {
       const outcome = await saveBundle.mutateAsync({
         id: bundle.id,
         body,
         base: effectiveBase,
-        flags: broad.reviewBroad ? { review_broad: true } : undefined,
+        flags: review ? undefined : { review_broad: true },
       });
       resetDraft();
       const warnIssues = outcome.warnings.filter((w) => w.severity === "warning");
       onWarnings(warnIssues);
       notify(`Bundle saved${warningCountSuffix(warnIssues.length)}`);
     } catch (e) {
-      if (broad.take(e)) return;
+      broad.take(e, reviewed);
       if (e instanceof StaleEntity || isIntentChangedError(e)) {
         const latestRaw =
           e instanceof StaleEntity && e.current && typeof e.current === "object"
@@ -1143,6 +1146,8 @@ function BundleSettingsPanel({
           count: 1,
         }
       : null);
+
+  const review = dirty ? composeSave(effectiveConflict).review : null;
 
   let memberFeedsContent: ReactNode;
   if (feedsError != null) {
@@ -1185,7 +1190,7 @@ function BundleSettingsPanel({
       <BundleWarningsNote warnings={warnings} onDismiss={() => onWarnings([])} />
       <InlineEdit
         dirty={dirty}
-        submit={broad.review ? "Save anyway" : undefined}
+        submit={review ? "Save anyway" : undefined}
         submitDisabled={Boolean(effectiveConflict)}
         error={saveError}
         cancel={resetDraft}
@@ -1193,22 +1198,22 @@ function BundleSettingsPanel({
         footerNote={
           <>
             <BroadReviewNote
-              review={broad.review}
+              review={review}
               feedName={(id) => feeds.find((f) => f.id === id)?.name ?? id}
             />
             {effectiveConflict && (
-            <EntityConflictBanner
-              title={effectiveConflict.count > 1 ? "Bundle changed again elsewhere" : "Bundle changed elsewhere"}
-              message={formatConflictMessage("bundle", effectiveConflict.fields, effectiveConflict.count)}
-              busy={saveBundle.isPending}
-              onReload={() => {
-                resetDraft();
-                void qc.invalidateQueries({ queryKey: qk.config("bundles") });
-              }}
-              onOverwrite={() =>
-                void saveWithBase(effectiveConflict).catch((err: unknown) => setSaveError(errorMessage(err)))
-              }
-            />
+              <EntityConflictBanner
+                title={effectiveConflict.count > 1 ? "Bundle changed again elsewhere" : "Bundle changed elsewhere"}
+                message={formatConflictMessage("bundle", effectiveConflict.fields, effectiveConflict.count)}
+                busy={saveBundle.isPending}
+                onReload={() => {
+                  resetDraft();
+                  void qc.invalidateQueries({ queryKey: qk.config("bundles") });
+                }}
+                onOverwrite={() =>
+                  void saveWithBase(effectiveConflict).catch((err: unknown) => setSaveError(errorMessage(err)))
+                }
+              />
             )}
           </>
         }

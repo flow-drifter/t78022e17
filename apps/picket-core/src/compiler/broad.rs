@@ -8,9 +8,10 @@
 //! Only block bundles are reviewed, whose feeds' cancellations stay in the feed
 //! ([`Spec::isolates_feeds`]), so a member the edit doesn't touch can't gain a rule.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
+use picket_rules::RuleType;
 use picket_rules::badfilter::BadfilterEffect;
 use picket_rules::name::reverse_dotted;
 use rusqlite::Connection;
@@ -20,7 +21,7 @@ use serde::Serialize;
 use super::guard::{Breadth, Identity, breadth, public_suffix_names};
 use super::source::{Row, View, badfilter_effects};
 use super::spec::{self, Member, Spec};
-use crate::config::model::{BundlePurpose, FeedDef, Tier};
+use crate::config::model::{BundlePurpose, FeedDef, Mode, Tier};
 use crate::config::{EntityKind, Op, Proposed};
 use crate::entries::seg::OrderedEntries;
 use crate::state::AppState;
@@ -83,11 +84,15 @@ fn in_force(isolate_feeds: bool, rows: Vec<Row>) -> Vec<Row> {
         .collect()
 }
 
-/// The broad blocks in force in `view`. Names are read at the keys that can be broad alone (the
-/// top-level ones and the public suffixes), so a feed's size hardly counts.
-fn broad_blocks(c: &Connection, view: &View<'_>) -> Result<Vec<Row>> {
+/// True for a broad block and a rule that may cancel one.
+fn matters(r: &Row) -> bool {
+    r.rule.is_badfilter() || breadth(&r.rule).is_some()
+}
+
+/// The rules of `view` that matter to a review. Names are read at the keys that can be broad alone
+/// (the top-level ones and the public suffixes), so a feed's size hardly counts.
+fn candidates(c: &Connection, view: &View<'_>) -> Result<Vec<Row>> {
     let mut bad = 0u64;
-    let matters = |r: &Row| r.rule.is_badfilter() || breadth(&r.rule).is_some();
     let mut rows: Vec<Row> = Vec::new();
     let dns = view.dns_mask();
     if dns.contains(&true) {
@@ -124,7 +129,12 @@ fn broad_blocks(c: &Connection, view: &View<'_>) -> Result<Vec<Row>> {
     // An address rule is read at its key too.
     rows.sort_by(|a, b| a.order.cmp(&b.order));
     rows.dedup_by(|a, b| a.order == b.order);
-    Ok(in_force(view.spec.isolates_feeds(), rows))
+    Ok(rows)
+}
+
+/// The broad blocks in force in `view`.
+fn broad_blocks(c: &Connection, view: &View<'_>) -> Result<Vec<Row>> {
+    Ok(in_force(view.spec.isolates_feeds(), candidates(c, view)?))
 }
 
 /// The blocks of `after` that `before` doesn't have, `text` giving a rule's line.
@@ -236,40 +246,54 @@ pub(crate) async fn review_feed(
         def_hash: String::new(),
     };
     let params = crate::feeds::types::IngestParams::of(def);
+    // An aggregating rule type keeps the rules the file no longer has, cancellations included.
+    let keeps: Vec<RuleType> = types
+        .iter()
+        .copied()
+        .filter(|t| params.mode(*t) == Mode::Aggregate)
+        .collect();
     let (feed, now) = (def.id.clone(), state.clock.now());
-    let after = tokio::task::spawn_blocking(move || -> Result<Vec<(Row, String)>> {
+    let parsed = tokio::task::spawn_blocking(move || -> Result<Vec<(Row, String)>> {
         let mut rows = Vec::new();
         let open = || std::fs::File::open(&file).map(std::io::BufReader::new);
         crate::feeds::ingest::kept_rules(open, &params, now, |e| {
-            if types.contains(&e.rule.rule_type) && (e.rule.is_badfilter() || breadth(&e.rule).is_some()) {
+            if types.contains(&e.rule.rule_type) {
                 let line = i64::try_from(e.line_no).unwrap_or(i64::MAX);
                 let mut row = Row::alone(feed.clone(), e.rule, line);
-                row.order.line_no = line;
-                row.order.value_json = row.rule.value_json();
-                rows.push((row, e.raw));
+                if matters(&row) {
+                    row.order.line_no = line;
+                    row.order.value_json = row.rule.value_json();
+                    rows.push((row, e.raw));
+                }
             }
         })?;
         Ok(rows)
     })
     .await??;
-    let texts: std::collections::HashMap<i64, String> =
-        after.iter().map(|(r, raw)| (r.entry_id, raw.clone())).collect();
-    let after = in_force(true, after.into_iter().map(|(r, _)| r).collect());
-    if after.is_empty() {
+    if !parsed.iter().any(|(r, _)| breadth(&r.rule).is_some()) {
         return Ok(None);
     }
     let entries = state.entries.clone();
-    let before = state
+    let stored = state
         .db
         .read(move |c| {
             let snapshot = spec::snapshot(&entries, &spec);
-            broad_blocks(c, &View::new(&entries, &spec, &snapshot.runs))
+            candidates(c, &View::new(&entries, &spec, &snapshot.runs))
         })
         .await?;
-    review(&before, &after, |r| {
-        Ok((
-            texts.get(&r.entry_id).cloned().unwrap_or_default(),
-            Some(r.order.line_no),
-        ))
+    let texts: HashMap<Identity, String> = parsed
+        .iter()
+        .map(|(r, raw)| (Identity::from_row(r), raw.clone()))
+        .collect();
+    let mut after: Vec<Row> = parsed.into_iter().map(|(r, _)| r).collect();
+    after.extend(
+        stored
+            .iter()
+            .filter(|r| r.rule.is_badfilter() && keeps.contains(&r.rule.rule_type))
+            .cloned(),
+    );
+    review(&in_force(true, stored), &in_force(true, after), |r| {
+        let text = texts.get(&Identity::from_row(r)).cloned();
+        Ok((text.unwrap_or_default(), Some(r.order.line_no)))
     })
 }

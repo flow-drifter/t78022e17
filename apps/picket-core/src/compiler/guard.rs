@@ -62,6 +62,7 @@ use picket_rules::badfilter::{
 };
 use picket_rules::compile::{has_scoped_audience, is_broad, public_suffix_below_tld_section};
 use picket_rules::name::reverse_dotted;
+use picket_rules::rule::Suppressor;
 use picket_rules::{Flags, Kind, Rule, RuleType};
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
@@ -325,9 +326,9 @@ pub(super) fn breadth(rule: &Rule) -> Option<Breadth> {
     })
 }
 
-/// The rules a build reads in force again, at least for some queries, because the `$badfilter`
-/// rules `lifted` left `feed`: those that may be broad, of the feeds the cancellations reached.
-/// Another `$badfilter` may still cancel one, which the commit checks.
+/// The rules in force again because the `$badfilter` rules `lifted` left `feed`: those that may be
+/// broad, of the feeds the cancellations reached. A `$badfilter` with conditions kept no rule out
+/// of force. Another one may still cancel a rule, which the commit checks.
 pub(super) fn restored(
     c: &rusqlite::Connection,
     view: &View<'_>,
@@ -338,7 +339,9 @@ pub(super) fn restored(
     let only = view.spec.isolates_feeds().then_some(feed);
     let mut out = Vec::new();
     for b in lifted {
-        if may_be_broad(b.key_kind(), &b.key, b.flags, !b.is_exception()) {
+        if Suppressor::of(b).is_unconditional()
+            && may_be_broad(b.key_kind(), &b.key, b.flags, !b.is_exception())
+        {
             out.extend(
                 view.stored_at(c, &b.key, only, &mut bad)?
                     .into_iter()
