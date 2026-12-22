@@ -135,16 +135,6 @@ pub(super) fn record_failure(
     Ok(true)
 }
 
-/// The feeds whose entries another parser version read: the ones a bundle still has members of.
-pub fn outdated_feeds(c: &Connection) -> rusqlite::Result<std::collections::BTreeSet<String>> {
-    let mut st = c.prepare(
-        "SELECT f.id FROM feeds f WHERE (
-            SELECT r.parser_version IS NOT ?1 FROM feed_runs r
-            WHERE r.feed_id = f.id AND r.status = 'accepted' ORDER BY r.id DESC LIMIT 1)",
-    )?;
-    st.query_map([PARSER_VERSION], |r| r.get(0))?.collect()
-}
-
 /// The check of a stored entry by its own line with settings `params`. `known`: every entry of
 /// the feed was read with these format settings.
 ///

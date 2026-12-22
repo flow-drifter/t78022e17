@@ -21,7 +21,8 @@ Every change of parsing, classification or normalisation bumps it. A change of w
 makes of stored entries bumps the compiler version instead, and one of how an edge answers bumps
 neither. Each run stores the version its feed's entries were read with
 (`feed_runs.parser_version`). An import or a rebuild reads only some of the entries, so it carries
-the version of the run before it: neither can certify the feed.
+the version of the run before it: neither can certify the feed. Nor can a new download that
+leaves aggregate entries of the other version behind, so a replay of that download follows it.
 
 **Trigger.** At start, and when a feed's settings or gates change, a feed whose newest accepted run
 has another version, older or newer, gets a run of kind `replay` on the feed's re-ingest path
@@ -68,7 +69,9 @@ build. Other bundles are not held up.
 ## Consequences
 
 - An aggregate entry that was listed more than once and then dropped is not corrected by its line:
-  the entry keeps the line that added it, and a later listing may have had another.
+  the entry keeps the line that added it, and a later listing may have had another. The same
+  entry can keep a line that a later parser reads as something else while another line of the file
+  still gives it; the check that the line names the entry's key leaves few such cases.
 - Original Suricata signatures are stored as written. A replay adds the ones the parser now takes
   and, in aggregate mode, changes no stored one.
 - Replays are not new at the source, so retro-match and the provider's activity leave them out.

@@ -1152,8 +1152,7 @@ pub fn newest_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Ru
 
 /// The newest run (a download or a re-ingest, never a sweep) that read what a check observed:
 /// the same blob (a full download identical to a stored one) or the same provider version (an
-/// `Unchanged` reply against `last`). This is the run an unchanged check confirms (feeds.md §3
-/// step 2, §5). A replay that was not applied confirms nothing.
+/// `Unchanged` reply against `last`). This is the run an unchanged check confirms. A replay that was not applied confirms nothing.
 pub fn newest_matching(
     c: &Connection,
     feed: &str,
