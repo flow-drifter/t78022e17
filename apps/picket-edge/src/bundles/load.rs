@@ -1135,7 +1135,7 @@ fn copies_elsewhere(
     roots
         .iter()
         .filter_map(|root| std::fs::read_dir(root).ok())
-        .flat_map(|rd| rd.flatten())
+        .flat_map(Iterator::flatten)
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
         .map(|e| e.path().join("blobs"))
         .filter(|blobs| is_dir(blobs))

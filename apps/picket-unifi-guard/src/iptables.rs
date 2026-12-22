@@ -1197,7 +1197,7 @@ pub fn backstop_snat_gaps(
     if !wan_interfaces.is_empty() {
         uplinks.retain(|iface| listed(iface));
     }
-    uplinks.extend(named_wans.iter().map(|iface| iface.to_string()));
+    uplinks.extend(named_wans.iter().copied().map(str::to_string));
     let mut gaps = BackstopSnatGaps::default();
     for iface in &uplinks {
         let covered = coverage.sources_for(iface);
