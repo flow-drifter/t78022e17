@@ -2363,9 +2363,9 @@ mod tests {
         assert!(r.contains("line 1") && !r.contains("-1"), "{r}");
     }
 
-    /// The peak RSS a worst-case object within the limits adds while it is verified and parsed
-    /// (edge-unifi.md §6: `MemoryMax=768M`, ≈ 130 MB in use). Measured in a child process
-    /// running only [`memory_probe`], so other tests' allocations don't count.
+    /// The peak RSS a worst-case object within the limits adds while it is verified and parsed:
+    /// small beside what the unit's `MemoryMax` leaves over the bundle budget. Measured in a child
+    /// process running only [`memory_probe`], so other tests' allocations don't count.
     #[test]
     fn worst_case_config_objects_parse_in_bounded_memory() {
         let exe = std::env::current_exe().unwrap();

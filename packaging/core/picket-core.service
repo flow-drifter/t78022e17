@@ -22,8 +22,9 @@ RestartPreventExitStatus=78
 TimeoutStopSec=30
 UMask=0027
 LimitNOFILE=65536
-# Above the 512 MB peak (core.md §1).
-MemoryMax=1G
+# A ceiling, not a target: large bundles, and several explain requests on one, need the room
+# (docs/benchmarks/filter-capacity-baseline.md).
+MemoryMax=2G
 
 NoNewPrivileges=yes
 CapabilityBoundingSet=
