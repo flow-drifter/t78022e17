@@ -378,9 +378,9 @@ pub struct BundleManager {
     /// Replaced parts still held past their `wait_freed` deadline: counted as resident until the
     /// queries holding them end (#153 §5.2).
     lingering: Mutex<Vec<Lingering>>,
-    /// The versions with a cold part that publications before the config swap replaced (an
-    /// attempt's steps, its revert's, those that take a leftover apart), while queries hold them,
-    /// with when: the swap waits for those whose page files go ([`Self::cold_readers`]).
+    /// The versions with a cold part that publications replaced (an attempt's steps, its revert's,
+    /// config swaps), while queries hold them, with when: a config swap and a refusal wait for
+    /// those whose page files go ([`Self::cold_readers`]).
     replaced_cold: Mutex<Vec<(tokio::time::Instant, Weak<Bundle>)>>,
     /// The verdict directories the attempt under way moves to, by provider (its plan): the
     /// steady state the per-step checks count in place of the running directories.
@@ -1524,10 +1524,11 @@ impl BundleManager {
 
     /// The versions earlier publications replaced ([`Self::note_replaced_cold`]) that a query
     /// still holds and whose cold part, or their retained version's, reads page files no bundle of
-    /// `next` does: the config swap to `next` waits for them before the garbage unregisters those
-    /// files. One a union of `serving` retains is left to [`held_versions`] and
-    /// [`retained_cold_of`]. One replaced a whole `wait_freed` ago is taken to be held by a stuck
-    /// query, whether or not a step waited for it: it counts as lingering, without another wait.
+    /// `next` does: the config swap to `next`, or a refusal that leaves `next` serving, waits for
+    /// them before the garbage unregisters those files. One a union of `serving` retains is left to
+    /// [`held_versions`] and [`retained_cold_of`]. One replaced a whole `wait_freed` ago is taken to
+    /// be held by a stuck query, whether or not a step waited for it: it counts as lingering,
+    /// without another wait.
     fn cold_readers(&self, serving: &ActiveBundles, next: &ActiveBundles) -> Vec<Held> {
         let mut kept = HashSet::new();
         for b in next.bundles.values() {
@@ -2996,6 +2997,15 @@ impl BundleManager {
         };
         // A cold part loaded for one of them goes too.
         self.unload_bundles(edge, &unused).await;
+        // A query may still hold a version the attempt published and replaced, reading page files
+        // that go now: the undo waited only for the versions it replaced itself.
+        let serving = edge.active().bundles.clone();
+        let held = self.cold_readers(&serving, &serving);
+        drop(serving);
+        if !held.is_empty() {
+            self.wait_all_freed(edge, held, "the versions the refused activation replaced")
+                .await;
+        }
         // Verdict-set files it fetched for heads that never went live: the record names only
         // committed sets, so the sweep deletes them (bundle heads it started stay in the record,
         // their files kept for a later config).
@@ -3429,6 +3439,9 @@ impl BundleManager {
             .ran
             .push(ran);
         let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
+        // A bundle whose layer or retained version the swap drops goes on as a copy that reads the
+        // same page files: a later swap that replaces the copy waits for this version too.
+        self.note_replaced_cold(&prev.bundles, &ab);
         self.store_active(
             edge,
             ActiveState {
