@@ -251,7 +251,7 @@ async fn a_lowered_budget_keeps_the_current_config() {
     assert_eq!(view["kept_bundles"][0]["bundle"], "block-common");
     assert_eq!(view["kept_bundles"][0]["kept"], h.as_str());
     assert_eq!(
-        view["config"]["memory"]["bundle_budget_mib"], 384,
+        view["config"]["memory"]["bundle_budget_mib"], 512,
         "the served object's budget"
     );
     assert_eq!(

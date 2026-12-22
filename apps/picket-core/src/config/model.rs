@@ -12,8 +12,8 @@ use std::net::IpAddr;
 
 use picket_api::DurationStr;
 use picket_api::edge_config::{
-    CacheSettings, FirewallConfig, GroupStrategy, Limits, LoggingConfig, LookupSettings, Profile,
-    UpstreamProtocol, ZoneFallback,
+    CacheSettings, FirewallConfig, GroupStrategy, Limits, LoggingConfig, LookupSettings, MemoryConfig,
+    Profile, UpstreamProtocol, ZoneFallback,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -94,8 +94,8 @@ impl Default for EdgeSettings {
     fn default() -> Self {
         Self {
             auto_update: true,
-            bundle_budget_mib: 384,
-            overlay_budget_mib: 16,
+            bundle_budget_mib: MemoryConfig::default().bundle_budget_mib,
+            overlay_budget_mib: MemoryConfig::default().overlay_budget_mib,
             verdict_budget_mib: 16,
             firewall: EdgeFirewall::default(),
             unifi: UnifiSettings::default(),
@@ -1355,7 +1355,7 @@ impl Default for BundleDef {
             feeds: vec![],
             max_shard_keys: 1_000_000,
             hot_max_mib: None,
-            pattern_budget_mib: 32,
+            pattern_budget_mib: 224,
             suricata_rules: false,
             system: false,
             trial_profile: None,

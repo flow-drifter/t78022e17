@@ -230,7 +230,7 @@ pub struct Schema {
 /// and how many exceptions it couldn't apply.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 87,
+    version: 88,
     sql: CORE_SQL,
 };
 
@@ -817,7 +817,7 @@ CREATE TABLE bundles (
     "purpose" TEXT NOT NULL,
     max_shard_keys INTEGER NOT NULL,
     hot_max_mib INTEGER,
-    pattern_budget_mib INTEGER NOT NULL DEFAULT 32 CHECK(pattern_budget_mib BETWEEN 1 AND 1024),
+    pattern_budget_mib INTEGER NOT NULL DEFAULT 224 CHECK(pattern_budget_mib BETWEEN 1 AND 1024),
     description TEXT NOT NULL DEFAULT '',
     suricata_rules INTEGER NOT NULL DEFAULT 0,
     incarnation INTEGER NOT NULL DEFAULT (random()),
@@ -3152,6 +3152,23 @@ mod tests {
             assert_eq!(av, 2, "{}", s.name);
         }
         check_databases(d.path()).unwrap();
+    }
+
+    /// A bundle row written without a pattern budget gets the one a new bundle gets.
+    #[test]
+    fn the_pattern_budget_defaults_agree() {
+        let d = tempfile::tempdir().unwrap();
+        let (core, _) = fresh(d.path());
+        let sql: String = Connection::open(&core.path)
+            .unwrap()
+            .query_row(
+                "SELECT dflt_value FROM pragma_table_info('bundles') WHERE name = 'pattern_budget_mib'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let def = crate::config::model::BundleDef::default();
+        assert_eq!(sql, def.pattern_budget_mib.to_string());
     }
 
     /// `create` refuses a database that holds a schema already, and changes nothing.
