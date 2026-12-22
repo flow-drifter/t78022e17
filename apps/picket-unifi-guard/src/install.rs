@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -332,6 +333,33 @@ fn run_systemctl_status(args: &[&str]) -> Result<()> {
 fn systemctl_failure_is_benign(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("does not exist") || lower.contains("not loaded")
+}
+
+/// Whether `systemctl` itself could not be found, as opposed to a unit or its file.
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+/// Stops `unit`; one systemd never loaded counts as stopped.
+fn stop_unit(unit: &str, run_systemctl: &mut impl FnMut(&[&str]) -> Result<()>) -> Result<()> {
+    run_systemctl(&["stop", unit]).or_else(|err| {
+        if systemctl_failure_is_benign(&format!("{err:#}")) {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    })
+}
+
+/// Stops and disables `unit`; one systemd never loaded counts as both.
+fn disable_and_stop_unit(unit: &str, run_systemctl: &mut impl FnMut(&[&str]) -> Result<()>) -> Result<()> {
+    match run_systemctl(&["disable", "--now", unit]) {
+        // Without its unit file, `disable` fails before `--now` stops a still-loaded unit, so stop
+        // it explicitly.
+        Err(err) if systemctl_failure_is_benign(&format!("{err:#}")) => stop_unit(unit, run_systemctl),
+        result => result,
+    }
 }
 
 /// Names of the tracked units this install no longer installs whose file is still the installed
@@ -787,20 +815,10 @@ fn disable_retired_units(
     let mut disabled = BTreeSet::new();
     for unit in retiring {
         let result = match systemctl.as_deref_mut() {
-            Some(run) => run(&["disable", "--now", unit.as_str()]).or_else(|err| {
-                // Without its unit file, `disable` fails before `--now` stops a still-loaded unit,
-                // so stop it explicitly ("not loaded" then means nothing runs).
-                if systemctl_failure_is_benign(&format!("{err:#}")) {
-                    run(&["stop", unit.as_str()])
-                } else {
-                    Err(err)
-                }
-            }),
+            Some(run) => disable_and_stop_unit(unit, run),
             None => Err(anyhow::anyhow!("install ran with --no-enable")),
         };
-        if let Err(err) = result
-            && !systemctl_failure_is_benign(&format!("{err:#}"))
-        {
+        if let Err(err) = result {
             errors.push(format!(
                 "kept retired unit {unit} because stopping and disabling it failed: {err:#}"
             ));
@@ -884,7 +902,13 @@ fn keeps_retired_unit(file: &TrackedHostFile, current_units: &[&str], disabled: 
         && !disabled.contains(unit_name)
 }
 
-fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result<Vec<String>> {
+/// Unlinks and forgets the installed units and drop-ins, except the units named in `kept`, and
+/// returns what failed. Externally modified and untracked files stay.
+fn remove_tracked_systemd_files(
+    systemd_dir: &Path,
+    state_path: &Path,
+    kept: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
     let mut errors = Vec::new();
     let abs_systemd = normalize_absolute(systemd_dir)?;
     let _lock = acquire_state_file_lock(state_path)?;
@@ -908,6 +932,10 @@ fn remove_tracked_systemd_files(systemd_dir: &Path, state_path: &Path) -> Result
             candidate_paths.insert(PathBuf::from(&entry.path));
         }
     }
+    candidate_paths.retain(|path| {
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str);
+        name.is_none_or(|name| !kept.contains(name))
+    });
 
     let mut removals = Vec::new();
     for path in candidate_paths {
@@ -982,6 +1010,72 @@ fn cleanup_lock_files_if_ledger_absent(state_path: &Path, prior_errors: &[String
     }
 }
 
+/// Stops, disables and removes the installed units. Returns what failed and the units it kept: one
+/// that may still run keeps its file and ledger entry, so running uninstall again retries it.
+fn uninstall_units(
+    systemd_dir: &Path,
+    state_path: &Path,
+    role: Role,
+    run_systemctl: &mut impl FnMut(&[&str]) -> Result<()>,
+) -> (Vec<String>, BTreeSet<&'static str>) {
+    let mut errors = Vec::new();
+    let mut kept = BTreeSet::new();
+    // Whether any command ran: a `systemctl` that only goes missing later leaves units running.
+    let has_systemctl = Cell::new(false);
+    let mut run_systemctl = |args: &[&str]| {
+        let result = run_systemctl(args);
+        if !result.as_ref().is_err_and(is_not_found) {
+            has_systemctl.set(true);
+        }
+        result
+    };
+    // Each unit on its own, so the gateway-only units a role=ap host never had, or one failure,
+    // cannot keep the others running. The timer goes before the check service it starts, which has
+    // nothing to disable.
+    for unit in [CHECK_TIMER, CHECK_UNIT, WATCH_UNIT, FILES_UNIT, GUARD_UNIT] {
+        // A check that outlives uninstall can provision Layer 2 SNAT again, which UniFi reloads
+        // at every boot. Only the guard unit restores Picket's exemption from it then.
+        if unit == GUARD_UNIT
+            && role == Role::Gateway
+            && (kept.contains(CHECK_TIMER) || kept.contains(CHECK_UNIT))
+        {
+            errors.push(format!(
+                "kept {unit} and its chains because a check may still run"
+            ));
+            kept.insert(unit);
+            continue;
+        }
+        let result = if unit == CHECK_UNIT {
+            stop_unit(unit, &mut run_systemctl)
+        } else {
+            disable_and_stop_unit(unit, &mut run_systemctl)
+        };
+        match result {
+            Ok(()) => {}
+            Err(_) if !has_systemctl.get() => {
+                eprintln!("WARNING: systemctl not found; skipping unit stop/disable.");
+                break;
+            }
+            Err(err) => {
+                errors.push(format!("kept {unit} because it may still run: {err:#}"));
+                kept.insert(unit);
+            }
+        }
+    }
+
+    match remove_tracked_systemd_files(systemd_dir, state_path, &kept) {
+        Ok(unit_errors) => errors.extend(unit_errors),
+        Err(err) => errors.push(format!("{err:#}")),
+    }
+
+    if has_systemctl.get()
+        && let Err(err) = run_systemctl(&["daemon-reload"])
+    {
+        errors.push(format!("{err:#}"));
+    }
+    (errors, kept)
+}
+
 pub fn run_uninstall(
     systemd_dir: &Path,
     status_file: Option<&Path>,
@@ -999,57 +1093,7 @@ pub fn run_uninstall(
         None
     };
 
-    let mut errors = Vec::new();
-
-    // Stop and disable each unit individually so missing gateway-only units on `role=ap`
-    // (where watch/guard services are never installed) cannot abort disabling `check.timer`
-    // or `files.service`.
-    for args in [
-        &["disable", "--now", CHECK_TIMER][..],
-        &["disable", "--now", WATCH_UNIT][..],
-        &["disable", "--now", FILES_UNIT][..],
-        &["disable", "--now", GUARD_UNIT][..],
-        &["stop", CHECK_UNIT][..],
-    ] {
-        match Command::new("systemctl").args(args).output() {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !systemctl_failure_is_benign(&stderr) {
-                    errors.push(format!(
-                        "systemctl {} failed ({}): {}",
-                        args.join(" "),
-                        out.status,
-                        stderr.trim()
-                    ));
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                eprintln!("WARNING: systemctl not found; skipping unit stop/disable.");
-                break;
-            }
-            Err(err) => errors.push(format!("failed running systemctl {}: {err}", args.join(" "))),
-        }
-    }
-
-    match remove_tracked_systemd_files(systemd_dir, state_path) {
-        Ok(unit_errors) => errors.extend(unit_errors),
-        Err(err) => errors.push(format!("{err:#}")),
-    }
-
-    match Command::new("systemctl").arg("daemon-reload").output() {
-        Ok(out) if out.status.success() => {}
-        Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            errors.push(format!(
-                "systemctl daemon-reload failed ({}): {}",
-                out.status,
-                stderr.trim()
-            ));
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => errors.push(format!("failed running systemctl daemon-reload: {err}")),
-    }
+    let (mut errors, kept) = uninstall_units(systemd_dir, state_path, role, &mut run_systemctl_status);
 
     if let Some(status_path) = status_file {
         if is_reserved_state_or_lock_path(status_path, Some(state_path)) {
@@ -1074,7 +1118,11 @@ pub fn run_uninstall(
     }
 
     if let Some((controller_lock, gone)) = removal {
-        if let Err(err) = remove_guard_chains(controller_lock.as_ref(), state_path, &gone) {
+        // The chains go only with the guard unit, which would load them again at boot. Any other
+        // unit kept above does not hold them up. A rerun removes what is left.
+        if !kept.contains(GUARD_UNIT)
+            && let Err(err) = remove_guard_chains(controller_lock.as_ref(), state_path, &gone)
+        {
             errors.push(format!("{err:#}"));
         }
         // Release the controller lock before lock-file cleanup, which leaves a held lock file in place.
@@ -1333,7 +1381,7 @@ mod tests {
         })
         .unwrap();
 
-        let errs = remove_tracked_systemd_files(&sysd, &state_path).unwrap();
+        let errs = remove_tracked_systemd_files(&sysd, &state_path, &BTreeSet::new()).unwrap();
         assert!(errs.is_empty(), "{errs:?}");
         assert!(!dir.try_exists().unwrap());
 
@@ -1353,7 +1401,7 @@ mod tests {
         })
         .unwrap();
 
-        let errs = remove_tracked_systemd_files(&sysd, &state_path).unwrap();
+        let errs = remove_tracked_systemd_files(&sysd, &state_path, &BTreeSet::new()).unwrap();
         assert!(errs.is_empty(), "{errs:?}");
         assert!(!dropin_path.try_exists().unwrap());
         assert!(dir.join("other.conf").try_exists().unwrap());
@@ -1451,7 +1499,7 @@ mod tests {
         // Externally modifying one unit prevents blind deletion while untouched units are removed.
         let modified_unit = sysd_dir.join(GUARD_UNIT);
         fs::write(&modified_unit, "[Unit]\nDescription=Admin customized\n").unwrap();
-        let errs = remove_tracked_systemd_files(&sysd_dir, &state_path).unwrap();
+        let errs = remove_tracked_systemd_files(&sysd_dir, &state_path, &BTreeSet::new()).unwrap();
         assert_eq!(errs.len(), 1);
         assert!(errs[0].contains("externally modified"));
         assert!(modified_unit.try_exists().unwrap());
@@ -1462,7 +1510,7 @@ mod tests {
         // If the ledger is wiped while a fixed guard unit still sits on disk, removal reports an
         // explicit error instead of silently claiming clean uninstall.
         fs::remove_file(&state_path).unwrap();
-        let untracked_errs = remove_tracked_systemd_files(&sysd_dir, &state_path).unwrap();
+        let untracked_errs = remove_tracked_systemd_files(&sysd_dir, &state_path, &BTreeSet::new()).unwrap();
         assert_eq!(untracked_errs.len(), 1);
         assert!(
             untracked_errs[0].contains("untracked systemd file"),
@@ -1536,9 +1584,227 @@ mod tests {
             (result, calls)
         }
 
+        /// Runs the unit part of `uninstall` with a simulated `systemctl` that records each command
+        /// and fails those in `failing` with the stderr given there. Returns the errors, the kept
+        /// units and the commands.
+        fn uninstall(
+            &self,
+            role: Role,
+            failing: &[(&str, &str)],
+        ) -> (Vec<String>, Vec<&'static str>, Vec<String>) {
+            let mut calls = Vec::new();
+            let mut systemctl = |args: &[&str]| {
+                let cmd = args.join(" ");
+                calls.push(cmd.clone());
+                match failing.iter().find(|(target, _)| *target == cmd) {
+                    Some((_, stderr)) => bail!("systemctl {cmd} failed (exit status: 1): {stderr}"),
+                    None => Ok(()),
+                }
+            };
+            let (errors, kept) = uninstall_units(&self.sysd_dir, &self.state_path, role, &mut systemctl);
+            (errors, kept.into_iter().collect(), calls)
+        }
+
         fn tracked(&self, path: &Path) -> bool {
             let ledger = load_ledger(&self.state_path).unwrap();
             ledger.host_files.iter().any(|f| Path::new(&f.path) == path)
+        }
+    }
+
+    const MISSING_FILE: &str = "Failed to disable unit: Unit file does not exist.";
+    const NOT_LOADED: &str = "Failed to stop unit: Unit not loaded.";
+
+    /// The commands uninstall runs when none fails.
+    fn uninstall_commands() -> Vec<String> {
+        vec![
+            format!("disable --now {CHECK_TIMER}"),
+            format!("stop {CHECK_UNIT}"),
+            format!("disable --now {WATCH_UNIT}"),
+            format!("disable --now {FILES_UNIT}"),
+            format!("disable --now {GUARD_UNIT}"),
+            "daemon-reload".to_string(),
+        ]
+    }
+
+    #[test]
+    fn uninstall_stops_a_loaded_unit_whose_file_was_deleted_and_retries_a_failure() {
+        let env = InstallEnv::new();
+        env.install(Role::Gateway, false, None).0.unwrap();
+        let watch = env.sysd_dir.join(WATCH_UNIT);
+        fs::remove_file(&watch).unwrap();
+        let disable = format!("disable --now {WATCH_UNIT}");
+        let stop = format!("stop {WATCH_UNIT}");
+        // `disable` never gets to stop the unit, so an explicit stop follows it.
+        let mut commands = uninstall_commands();
+        commands.insert(3, stop.clone());
+
+        // The loaded unit does not stop: it alone stays tracked.
+        let failing = [(disable.as_str(), MISSING_FILE), (stop.as_str(), "Access denied")];
+        let (errors, kept, calls) = env.uninstall(Role::Gateway, &failing);
+        assert_eq!(calls, commands);
+        assert_eq!(kept, [WATCH_UNIT]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains(WATCH_UNIT) && errors[0].contains("Access denied"),
+            "{errors:?}"
+        );
+        assert!(env.tracked(&watch));
+        assert_eq!(load_ledger(&env.state_path).unwrap().host_files.len(), 1);
+        assert!(!env.sysd_dir.join(GUARD_UNIT).try_exists().unwrap());
+
+        // The rerun stops it and forgets it. The units already gone are harmless.
+        let gone: Vec<(String, &str)> = [CHECK_TIMER, FILES_UNIT, GUARD_UNIT]
+            .iter()
+            .flat_map(|unit| {
+                [
+                    (format!("disable --now {unit}"), MISSING_FILE),
+                    (format!("stop {unit}"), NOT_LOADED),
+                ]
+            })
+            .chain([(format!("stop {CHECK_UNIT}"), NOT_LOADED)])
+            .collect();
+        let mut failing: Vec<(&str, &str)> = gone.iter().map(|(cmd, err)| (cmd.as_str(), *err)).collect();
+        failing.push((disable.as_str(), MISSING_FILE));
+        let (errors, kept, calls) = env.uninstall(Role::Gateway, &failing);
+        assert!(errors.is_empty() && kept.is_empty(), "{errors:?}");
+        assert!(calls.contains(&stop), "{calls:?}");
+        assert!(!env.state_path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn uninstall_keeps_a_unit_that_fails_to_disable_and_edited_files() {
+        let env = InstallEnv::new();
+        env.install(Role::Gateway, false, None).0.unwrap();
+        let [guard, files, watch] = [GUARD_UNIT, FILES_UNIT, WATCH_UNIT].map(|unit| env.sysd_dir.join(unit));
+        fs::write(&files, "[Unit]\n# edited\n").unwrap();
+
+        // The guard unit stays enabled, so it is kept, and its chains with it. No other command
+        // follows for it.
+        let disable_guard = format!("disable --now {GUARD_UNIT}");
+        let (errors, kept, calls) =
+            env.uninstall(Role::Gateway, &[(disable_guard.as_str(), "Access denied")]);
+        assert_eq!(calls, uninstall_commands());
+        assert_eq!(kept, [GUARD_UNIT]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[0].contains(GUARD_UNIT) && errors[0].contains("Access denied"),
+            "{errors:?}"
+        );
+        assert!(errors[1].contains("externally modified"), "{errors:?}");
+        for path in [&guard, &files] {
+            assert!(path.try_exists().unwrap(), "{}", path.display());
+            assert!(env.tracked(path), "{}", path.display());
+        }
+        assert!(!watch.try_exists().unwrap());
+        assert!(!env.sysd_dir.join(UNIFI_CORE_DROPIN_DIR).try_exists().unwrap());
+        assert_eq!(load_ledger(&env.state_path).unwrap().host_files.len(), 2);
+
+        // The rerun finishes it. The edited file stays, and stays reported.
+        let (errors, kept, _) = env.uninstall(Role::Gateway, &[]);
+        assert!(kept.is_empty(), "{kept:?}");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("externally modified"), "{errors:?}");
+        assert!(!guard.try_exists().unwrap());
+        assert_eq!(fs::read_to_string(&files).unwrap(), "[Unit]\n# edited\n");
+        assert_eq!(load_ledger(&env.state_path).unwrap().host_files.len(), 1);
+    }
+
+    #[test]
+    fn uninstall_keeps_the_guard_unit_while_a_check_may_still_run() {
+        let disable_timer = format!("disable --now {CHECK_TIMER}");
+        let stop_check = format!("stop {CHECK_UNIT}");
+        for (command, unit) in [(&disable_timer, CHECK_TIMER), (&stop_check, CHECK_UNIT)] {
+            let failing = [(command.as_str(), "Connection timed out")];
+            let env = InstallEnv::new();
+            env.install(Role::Gateway, false, None).0.unwrap();
+            let (errors, kept, calls) = env.uninstall(Role::Gateway, &failing);
+            // The guard unit is not even disabled: it has to run at the next boot.
+            let mut commands = uninstall_commands();
+            commands.retain(|c| !c.contains(GUARD_UNIT));
+            assert_eq!(calls, commands);
+            assert_eq!(
+                kept,
+                BTreeSet::from([unit, GUARD_UNIT]).into_iter().collect::<Vec<_>>()
+            );
+            assert_eq!(errors.len(), 2, "{errors:?}");
+            assert!(errors[0].contains(unit), "{errors:?}");
+            assert!(errors[1].contains(GUARD_UNIT), "{errors:?}");
+            for name in [unit, GUARD_UNIT] {
+                assert!(env.sysd_dir.join(name).try_exists().unwrap(), "{name}");
+                assert!(env.tracked(&env.sysd_dir.join(name)), "{name}");
+            }
+            assert_eq!(load_ledger(&env.state_path).unwrap().host_files.len(), 2);
+
+            let (errors, kept, _) = env.uninstall(Role::Gateway, &[]);
+            assert!(errors.is_empty() && kept.is_empty(), "{errors:?}");
+            assert!(!env.state_path.try_exists().unwrap());
+
+            // A check on an AP provisions nothing, and there is no guard unit to keep.
+            let env = InstallEnv::new();
+            env.install(Role::Ap, false, None).0.unwrap();
+            let (_, kept, _) = env.uninstall(Role::Ap, &failing);
+            assert_eq!(kept, [unit]);
+        }
+    }
+
+    #[test]
+    fn uninstall_on_an_ap_ignores_the_gateway_only_units() {
+        let env = InstallEnv::new();
+        env.install(Role::Ap, false, None).0.unwrap();
+        let absent: Vec<(String, &str)> = [WATCH_UNIT, GUARD_UNIT]
+            .iter()
+            .flat_map(|unit| {
+                [
+                    (format!("disable --now {unit}"), MISSING_FILE),
+                    (format!("stop {unit}"), NOT_LOADED),
+                ]
+            })
+            .collect();
+        let failing: Vec<(&str, &str)> = absent.iter().map(|(cmd, err)| (cmd.as_str(), *err)).collect();
+        let (errors, kept, calls) = env.uninstall(Role::Ap, &failing);
+        assert!(errors.is_empty() && kept.is_empty(), "{errors:?}");
+        for unit in [CHECK_TIMER, FILES_UNIT] {
+            assert!(calls.contains(&format!("disable --now {unit}")), "{calls:?}");
+            assert!(!env.sysd_dir.join(unit).try_exists().unwrap());
+        }
+        assert!(!env.state_path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn uninstall_without_systemctl_still_removes_the_files() {
+        let env = InstallEnv::new();
+        env.install(Role::Gateway, false, None).0.unwrap();
+        // The error `run_systemctl_status` returns for a missing executable, which must not pass for
+        // a missing unit file.
+        let mut calls = 0;
+        let mut systemctl = |_: &[&str]| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound)).context("failed spawning systemctl")
+        };
+        let (errors, kept) = uninstall_units(&env.sysd_dir, &env.state_path, Role::Gateway, &mut systemctl);
+        assert_eq!(calls, 1);
+        assert!(errors.is_empty() && kept.is_empty(), "{errors:?}");
+        assert!(!env.sysd_dir.join(GUARD_UNIT).try_exists().unwrap());
+        assert!(!env.state_path.try_exists().unwrap());
+
+        // If it only goes missing after the first command, whatever that reported, every unit not
+        // stopped by then may still run.
+        for (first, stopped) in [(None, Some(CHECK_TIMER)), (Some(MISSING_FILE), None)] {
+            let env = InstallEnv::new();
+            env.install(Role::Gateway, false, None).0.unwrap();
+            let mut calls = 0;
+            let mut systemctl = |_: &[&str]| {
+                calls += 1;
+                match first {
+                    None if calls == 1 => Ok(()),
+                    Some(stderr) if calls == 1 => bail!("{stderr}"),
+                    _ => Err(io::Error::from(io::ErrorKind::NotFound)).context("failed spawning systemctl"),
+                }
+            };
+            let (_, kept) = uninstall_units(&env.sysd_dir, &env.state_path, Role::Gateway, &mut systemctl);
+            let mut running: BTreeSet<&str> = installed_units(Role::Gateway).iter().copied().collect();
+            running.retain(|unit| Some(*unit) != stopped);
+            assert_eq!(kept, running);
         }
     }
 

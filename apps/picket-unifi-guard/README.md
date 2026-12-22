@@ -449,3 +449,13 @@ systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service p
 /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp
 /data/picket-unifi-guard/picket-unifi-guard uninstall
 ```
+
+If a unit cannot be stopped or disabled, `uninstall` reports it, keeps that unit's file and ledger
+entry, and still removes the other units and the integration files. The iptables chains stay as long
+as the guard service does. The guard service also stays while the check timer or service may still
+run: such a check can provision Layer 2 again, and at the next boot only the guard service exempts
+Picket from its SNAT rules. To finish, stop the units named in the error, then run `uninstall` again:
+it retries the units it kept and removes whatever was put back. On a gateway, if the timer or the
+check service was kept, repeat all three commands above instead: a check may have run in the meantime
+and changed the UniFi SNAT, WAN SLA and NTP settings again. `systemctl stop` may report units that are
+already gone; that is harmless.
