@@ -18,27 +18,25 @@ const BREADTH_LABELS: Record<Breadth, string> = {
   private_suffix: "suffix shared by many sites",
 };
 
-function broadReviewOf(error: unknown): BroadReview | null {
-  if (!(error instanceof ApiError) || error.code !== "broad_blocks_review" || !error.details) return null;
-  return error.details as unknown as BroadReview;
-}
+/** What a save sends, compared part by part: the version it is based on and its content. */
+type Draft = readonly unknown[];
 
 /**
- * Asks core to refuse a save that makes broad blocks effective until they are reviewed. The
- * first save sends `reviewBroad`; once core has answered with the rules, the next one doesn't.
- * Clear it when the draft changes.
+ * Core's review of the broad blocks a draft would make effective. A save asks for one
+ * (`review_broad`) unless `reviewOf` has it for exactly what is sent, so an edit made meanwhile
+ * or another base is reviewed again.
  */
 export function useBroadReview() {
-  const [review, setReview] = useState<BroadReview | null>(null);
+  const [answer, setAnswer] = useState<{ draft: Draft; review: BroadReview } | null>(null);
   return {
-    review,
-    reviewBroad: review === null,
-    clear: () => setReview(null),
-    /** True when `error` is core's review, now shown; any other error is the caller's. */
-    take(error: unknown): boolean {
-      const found = broadReviewOf(error);
-      if (found) setReview(found);
-      return found !== null;
+    reviewOf(draft: Draft): BroadReview | null {
+      return answer?.draft.every((part, i) => part === draft[i]) ? answer.review : null;
+    },
+    /** Keeps core's review of `draft` and throws that nothing was saved; does nothing for any other error. */
+    take(error: unknown, draft: Draft): void {
+      if (!(error instanceof ApiError) || error.code !== "broad_blocks_review" || !error.details) return;
+      setAnswer({ draft, review: error.details as unknown as BroadReview });
+      throw new Error("Not saved. Review the broad blocks this change makes effective.", { cause: error });
     },
   };
 }
@@ -55,7 +53,7 @@ export function BroadReviewNote({
         severity="warning"
         title={`This change makes ${fmt(review.total)} broad ${review.total === 1 ? "block" : "blocks"} effective`}
       >
-        <p>Many unrelated names can stop resolving. Nothing is saved yet. Save again to make the change anyway.</p>
+        <p>Many unrelated names can stop resolving. Save again to make the change anyway.</p>
         <ul>
           {review.rules.map((r) => (
             <li key={`${r.feed}:${r.line ?? ""}:${r.rule}`}>

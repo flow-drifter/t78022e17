@@ -1801,7 +1801,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "409",
-                "`conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). Nothing is stored.",
+                "`conflict`: the feed was deleted and created again with its id before the file was stored (even with the same text), else base_version isn't the file's current version (checked again when the file is stored). `broad_blocks_review`: with `review_broad`, the broad blocks the file would make effective. Nothing is stored.",
             ),
             put_file,
         )

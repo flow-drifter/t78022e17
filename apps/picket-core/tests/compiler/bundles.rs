@@ -1435,6 +1435,13 @@ async fn a_cancelled_rule_is_broad_only_while_in_force() {
     assert_eq!(broad().await, ["||com^", "||net^"]);
     assert_eq!(suffixes().await, 1);
     assert!(is_open(&alert_of(&c, &psl_key("cr1", "ca")).await));
+    // Resolved by hand, it stays so when the condition leaves: the rule was in force already.
+    let com = open_alerts(&c, "broad_block", "cr1").await;
+    let com = com.iter().find(|a| a.details["rule"] == "||com^").unwrap();
+    resolve_by_hand(&c, &com.dedupe_key).await;
+    save(&c, "ca", &format!("{blocks}||*^$badfilter\n")).await;
+    build(&c, "cr1").await.unwrap();
+    assert_eq!(broad().await, ["||net^"]);
     // They return: neither blocks any more.
     save(&c, "ca", &cancelled).await;
     build(&c, "cr1").await.unwrap();
@@ -1555,6 +1562,21 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
     let path = format!("/feeds/ra/file?base_version={}", v["version"].as_str().unwrap());
     let (st, v) = send(&path, json!(restored)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
+
+    // A feed that keeps the rules its file drops keeps the cancellation too.
+    manual_feed(&c, "re", json!({"modes": {"dns": {"mode": "aggregate"}}})).await;
+    save(&c, "re", &cancelled).await;
+    let feeds = json!([{"feed": "ra"}, {"feed": "rb"}, {"feed": "rc"}, {"feed": "re"}]);
+    let (st, v) = send("/bundles/rv1?review_broad=true", bundle("block", feeds)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let version = get(&c, "/feeds/re/file").await.1["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/feeds/re/file?base_version={version}&review_broad=true");
+    let (st, v) = send(&path, json!(format!("{restored}||info^\n"))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(rules(&v), [row("re", "||info^", 3, "broad")]);
 
     // A feed no block bundle lists isn't reviewed, nor is a bundle that doesn't block.
     manual_feed(&c, "rd", json!({})).await;
