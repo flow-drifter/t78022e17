@@ -1813,8 +1813,20 @@ impl Feeds {
     /// still has the old ones. While the parser version differs, new parameters are applied by a
     /// replay too, which has its gates.
     pub(crate) async fn maybe_reingest(&self, state: &SharedState, feed: &str) {
+        self.reread(state, feed, true).await;
+    }
+
+    /// [`Self::maybe_reingest`]; without `settings`, only for the parser.
+    async fn reread(&self, state: &SharedState, feed: &str, settings: bool) {
         // Leave idle feeds available for their first download during the database read.
-        let want = self.with(|i| i.feeds.get_mut(feed)?.idle_for_reingest().map(IngestParams::of));
+        let want = self.with(|i| {
+            let f = i.feeds.get_mut(feed)?;
+            match settings {
+                true => f.idle_for_reingest().map(IngestParams::of),
+                // A busy feed is looked at again only if it does need the replay.
+                false => f.def.as_ref().map(IngestParams::of),
+            }
+        });
         let Some(want) = want.flatten() else { return };
         let f = feed.to_string();
         let work = state
@@ -1827,7 +1839,10 @@ impl Feeds {
                     // This replay has failed, so nothing reads the file with this parser.
                     return Ok(None);
                 }
-                let blob = store::blob_to_reingest(c, &f, &want)?;
+                let blob = match settings {
+                    true => store::blob_to_reingest(c, &f, &want)?,
+                    false => None,
+                };
                 Ok::<_, anyhow::Error>(blob.map(|_| (Work::Reingest, vec![])))
             })
             .await
@@ -2456,8 +2471,6 @@ impl Feeds {
                             reingest.push(id.clone());
                         }
                         if old.update_gates != def.update_gates {
-                            // A parser replay they rejected is judged again too.
-                            reingest.push(id.clone());
                             regate.push(id.clone());
                         }
                         if !old.enabled && def.enabled && def.is_manual() {
@@ -2566,6 +2579,8 @@ impl Feeds {
             self.maybe_reingest(state, &id).await;
         }
         for id in regate {
+            // A parser replay the old gates rejected is judged again too.
+            self.reread(state, &id, false).await;
             self.maybe_regate(state, &id).await;
         }
         for id in start_manual {

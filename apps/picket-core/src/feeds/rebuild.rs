@@ -359,7 +359,6 @@ fn kept_replays(
     from: Option<u64>,
     fallback: &IngestParams,
     fallback_at: i64,
-    parser_current: bool,
 ) -> rusqlite::Result<VecDeque<Replay>> {
     struct PostEntry {
         first_id: u64,
@@ -384,7 +383,7 @@ fn kept_replays(
         .rev()
         .find(|r| r.source)
         .map(|r| r.id)
-        .filter(|&id| Some(id) == latest_source_id && parser_current);
+        .filter(|&id| Some(id) == latest_source_id);
     // A parser replay is no newer than the file it read again.
     let listed_at = rows
         .iter()
@@ -524,7 +523,8 @@ struct Run {
     replays: VecDeque<Replay>,
     replaying: Option<Replay>,
     replayed: u64,
-    /// Kept downloads left out: gone, or unreadable (damaged, or failing their hash check).
+    /// Kept downloads left out: gone, unreadable (damaged, or failing their hash check), or not
+    /// read while another parser version made the feed's entries.
     skipped: u64,
     salvaged: Option<Salvaged>,
     pieces: Vec<Piece>,
@@ -652,8 +652,13 @@ impl RebuildJob {
                     prev.as_ref().and_then(RunRow::replay_from),
                     &params,
                     now.as_microsecond(),
-                    prev.as_ref().is_none_or(|r| !super::replay::outdated(r)),
                 )?;
+                // Only the parser replay that follows judges what a new parser makes of a file.
+                let outdated = prev.as_ref().is_some_and(super::replay::outdated);
+                let (replays, unread) = match outdated {
+                    true => (VecDeque::new(), replays.len() as u64),
+                    false => (replays, 0),
+                };
                 let version = store::latest_change(&tx, &feed)?
                     .map(|r| (r.version, r.updated_at))
                     .unwrap_or((None, None));
@@ -661,10 +666,19 @@ impl RebuildJob {
                 // From here on the store's rows are the rebuild's to read: a merge or a fold
                 // that finishes now drops its result (`maintain::publish`).
                 reg.mark_damaged(row.dir, &why);
-                Ok::<_, anyhow::Error>(Some((row, why, id, segs, replays, prev, params, version)))
+                Ok::<_, anyhow::Error>(Some((
+                    row,
+                    why,
+                    id,
+                    segs,
+                    (replays, unread),
+                    prev,
+                    params,
+                    version,
+                )))
             })
             .await?;
-        let Some((row, why, run_id, segs, replays, prev, params, version)) = found else {
+        let Some((row, why, run_id, segs, (replays, unread), prev, params, version)) = found else {
             return Ok(false);
         };
         self.guard.set_run(run_id);
@@ -690,7 +704,7 @@ impl RebuildJob {
             replays,
             replaying: None,
             replayed: 0,
-            skipped: 0,
+            skipped: unread,
             salvaged: None,
             pieces: Vec::new(),
             open: [0; 3],
@@ -789,7 +803,9 @@ impl RebuildJob {
             replayed_replacement: run.params.replay_from.filter(|&id| id == replay.source_run),
             replayed_listing: replay.listing.then_some(replay.observed),
             policy_drops: policy_drops_of(&run.params),
-            stored_line: None,
+            stored_line: replay
+                .listing
+                .then(|| super::replay::stored_line(&run.params, !run.params.mixed_settings())),
         };
         let (fs, staging, view) = (reg.fs().clone(), reg.staging(), run.view(&self.feed));
         let (set, join) = blocking(move || {
@@ -945,8 +961,8 @@ impl RebuildJob {
         )
         .feed(feed.clone());
         let params_json = serde_json::to_string(&run.params)?;
-        // Salvaged entries and files read now stand side by side: the feed keeps the version it
-        // had, and entries the listing does not hold may be older than they were.
+        // No file was read with a new parser, so the entries are of the versions they were. A
+        // salvaged record can be older than what was lost, though.
         let parser_version = run
             .prev
             .as_ref()
@@ -1007,7 +1023,7 @@ impl RebuildJob {
                 let mut left = store::unreprocessed(tx, &feed)?;
                 if lost && unaccounted.0.total() > left.total() {
                     left = unaccounted.0;
-                    store::set_unreprocessed(tx, &feed, &left, Some(&unaccounted.1))?;
+                    store::set_unreprocessed(tx, &feed, &left, &unaccounted.1)?;
                 }
                 let mut ch = AlertChanges::default();
                 alerts.raise_in(tx, &spec, &mut ch)?;

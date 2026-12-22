@@ -127,6 +127,11 @@ impl IngestParams {
         !FormatOptions::reads_alike(self.format, &opts(self), other.format, &opts(other))
     }
 
+    /// True when the stored view can hold entries read with other format settings.
+    pub(super) fn mixed_settings(&self) -> bool {
+        self.mixed_hostname_policies || self.mixed_format_settings
+    }
+
     pub fn mode(&self, t: picket_rules::RuleType) -> Mode {
         match t {
             picket_rules::RuleType::Dns => self.modes.dns.mode,
@@ -198,7 +203,7 @@ pub enum RunKind {
     /// The latest applied blob read again after a `format`, `format_options`, `modes` or
     /// `rule_policy` edit.
     Reingest,
-    /// The latest applied blob read again because core's parser changed ([`super::replay`]).
+    /// The latest applied blob read again because core's parser changed.
     Replay,
     /// The hourly sweep that closed expired `aggregate` entries.
     Expire,
@@ -325,7 +330,7 @@ pub struct RebuildSummary {
     /// Kept downloads applied again, the newest among them.
     pub downloads: u64,
     /// Kept downloads left out because they are gone or cannot be read (damaged, or their text
-    /// fails its hash check).
+    /// fails its hash check), or because a parser replay follows, which reads the newest.
     pub downloads_skipped: u64,
 }
 

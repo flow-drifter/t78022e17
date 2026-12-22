@@ -963,8 +963,8 @@ pub struct RunRow {
     pub policy_dropped: PolicyCounts,
     pub error: Option<String>,
     pub gate: Option<String>,
-    /// The parser version the feed's entries were read with as of this run. An import or a
-    /// rebuild reads only some of them, so it keeps the version of the run before it.
+    /// The parser version that read all of the feed's entries as of this run; null when several
+    /// did.
     pub parser_version: Option<i64>,
     /// A `replay` run: the run that read its file from the source (null when the feed has only
     /// imports).
@@ -1209,25 +1209,24 @@ pub fn unreprocessed(c: &Connection, feed: &str) -> rusqlite::Result<TypeCounts>
     .unwrap_or_default())
 }
 
-/// Stores [`unreprocessed`], with the lines of a few of them (`None` keeps the stored ones).
+/// Stores [`unreprocessed`], with the lines of a few of them.
 pub(super) fn set_unreprocessed(
     c: &Connection,
     feed: &str,
     n: &TypeCounts,
-    samples: Option<&[String]>,
+    samples: &[String],
 ) -> anyhow::Result<()> {
-    let samples = samples.map(serde_json::to_string).transpose()?;
     ensure_state(c, feed)?;
     c.execute(
         "UPDATE feed_state SET unreprocessed_dns = ?2, unreprocessed_ip = ?3, unreprocessed_browser = ?4,
-            unreprocessed_json = CASE WHEN ?2 + ?3 + ?4 = 0 THEN NULL ELSE coalesce(?5, unreprocessed_json) END
+            unreprocessed_json = CASE WHEN ?2 + ?3 + ?4 > 0 THEN ?5 END
          WHERE feed_id = ?1",
         params![
             feed,
             crate::util::sat_i64(n.dns),
             crate::util::sat_i64(n.ip),
             crate::util::sat_i64(n.browser),
-            samples
+            serde_json::to_string(samples)?
         ],
     )?;
     Ok(())
@@ -1268,8 +1267,17 @@ pub(super) fn blob_to_reingest(
     }
 }
 
-/// The latest applied source run (feeds.md §5: the change ratio's previous total; never an
-/// import's or a sweep's).
+/// The latest applied run of what the provider served, whose total the update gates compare the
+/// next download with. A replay is none: it also counts what was imported since.
+pub(super) fn latest_provider_source(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
+    one_run(
+        c,
+        &format!("status = 'accepted' AND kind IS NOT 'replay' AND {SOURCE_KINDS_SQL}"),
+        feed,
+    )
+}
+
+/// The latest applied source run (never an import's or a sweep's).
 pub fn latest_applied_source(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
     one_run(c, &format!("status = 'accepted' AND {SOURCE_KINDS_SQL}"), feed)
 }

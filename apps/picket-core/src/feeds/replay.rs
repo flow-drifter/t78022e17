@@ -58,11 +58,11 @@ pub(super) fn due(c: &Connection, feed: &str, want: &IngestParams) -> Result<Opt
     let Some(head) = store::latest_applied(c, feed)? else {
         return Ok(None);
     };
-    // A rebuild may have brought back entries of an earlier parser version.
-    let rebuilt = head.kind == Some(RunKind::Rebuild);
-    if !outdated(&head) && !(rebuilt && store::unreprocessed(c, feed)?.total() > 0) {
+    if !outdated(&head) {
         return Ok(None);
     }
+    // A rebuild since a failure may have changed what it failed on.
+    let rebuilt = head.kind == Some(RunKind::Rebuild);
     let due = Due {
         source: store::latest_applied_source(c, feed)?,
         head,
@@ -201,6 +201,7 @@ pub(super) fn stored_line(params: &IngestParams, known: bool) -> StoredLine {
                 _ => rec.first_run,
             },
             dropped: rec.dropped,
+            in_file: false,
         });
         LineCheck::Superseded(Box::new(staged))
     })
@@ -233,7 +234,11 @@ impl Survey {
 
     /// What the file's own entries carry: its listing.
     pub fn observed(&self) -> Option<Observed> {
-        self.replay.observed.map(|seen| Observed { seen, dropped: None })
+        self.replay.observed.map(|seen| Observed {
+            seen,
+            dropped: None,
+            in_file: true,
+        })
     }
 
     /// Reads the store's open entries into `stage`, reporting progress as reading a file does.
@@ -340,7 +345,8 @@ mod tests {
             s.observed,
             Some(Observed {
                 seen: MON,
-                dropped: Some(TUE)
+                dropped: Some(TUE),
+                in_file: false,
             })
         );
     }

@@ -8699,7 +8699,7 @@ export type RebuildSummary = {
     downloads?: number;
     /**
      * Kept downloads left out because they are gone or cannot be read (damaged, or their text
-     * fails its hash check).
+     * fails its hash check), or because a parser replay follows, which reads the newest.
      */
     downloads_skipped?: number;
     /**
@@ -9389,8 +9389,8 @@ export type RunRow = {
     observed_run?: number | null;
     parse?: ParseSummary | null;
     /**
-     * The parser version the feed's entries were read with as of this run. An import or a
-     * rebuild reads only some of them, so it keeps the version of the run before it.
+     * The parser version that read all of the feed's entries as of this run; null when several
+     * did.
      */
     parser_version?: number | null;
     policy_dropped: {

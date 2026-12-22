@@ -421,8 +421,6 @@ pub(super) struct Parsed {
     /// Original Suricata signatures deduplicated by `(gid, sid)` when `format == suricata` and
     /// `modes.suricata != drop`.
     pub(super) suricata_sigs: BTreeMap<(u32, u32), super::suricata_sigs::StagedSig>,
-    /// Staged entries that are not the file's: what a parser replay makes of stored lines.
-    outside: u64,
 }
 
 /// The file as the parser reads it, reporting the bytes read to the job ([`Msg::Progress`]),
@@ -632,21 +630,22 @@ fn parse_thread(
         }
     }
     let mut suricata_sigs = BTreeMap::new();
-    if params.format == crate::config::model::FeedFormat::Suricata && params.suricata_mode() != Mode::Drop {
+    if file.is_some()
+        && params.format == crate::config::model::FeedFormat::Suricata
+        && params.suricata_mode() != Mode::Drop
+    {
         let max_line_len = cfg.max_line_len;
         let parsed_sigs = open()
             .and_then(|r| super::suricata_sigs::parse_from_reader_with_limit(r, max_line_len, run_time));
         file_failed()?;
         suricata_sigs = parsed_sigs.map_err(|e| ParseFailed::read(&e))?;
     }
-    let of_file = stage.pushed();
     if let Some(survey) = survey {
         survey.stage(&mut stage, |bytes| {
             tx.blocking_send(Msg::Progress(bytes))
                 .map_err(|_| ParseFailed::Other("the ingest stopped".into()))
         })?;
     }
-    let outside = stage.pushed() - of_file;
     let collapse = stage
         .finish()
         .map_err(|e| format!("cannot stage the file's rules: {e}"))?;
@@ -657,7 +656,6 @@ fn parse_thread(
         drops,
         misp_type,
         suricata_sigs,
-        outside,
     })
 }
 
@@ -852,8 +850,10 @@ struct Run {
     refusal: Option<(&'static str, String)>,
     /// What a parser replay reads.
     replay: Option<ReplayRun>,
-    /// Staged entries that are not the file's ([`Parsed::outside`]).
+    /// Staged entries that are not the file's ([`StagedSet::outside`]).
     outside: u64,
+    /// The feed's entries that may be another parser version's, before the run.
+    unreprocessed: TypeCounts,
     /// The parser version of the feed's entries before the run (`None` for a feed without any).
     entries_version: Option<Option<i64>>,
 }
@@ -1039,7 +1039,7 @@ impl IngestJob {
                     let base = match &due {
                         // A replay replaces what is open now, imports among it.
                         Some(_) => totals,
-                        None => store::latest_applied_source(c, &feed)?.map_or(totals, |r| r.total),
+                        None => store::latest_provider_source(c, &feed)?.map_or(totals, |r| r.total),
                     };
                     Ok::<_, anyhow::Error>((newest, st.held_since, !applied, base, blob, due))
                 })
@@ -1300,6 +1300,7 @@ impl IngestJob {
             refusal,
             replay,
             outside: 0,
+            unreprocessed: TypeCounts::default(),
             entries_version: None,
         });
         if matches!(self.work, Work::Replay) {
@@ -1357,7 +1358,7 @@ impl IngestJob {
             Survey::of(
                 run.view.clone()?,
                 r.listing,
-                replay::stored_line(&run.params, r.known(run)),
+                replay::stored_line(&run.params, run.lines_known(r.listing)),
             )
         });
         spawn_parser(
@@ -1427,6 +1428,7 @@ impl IngestJob {
         let mut run = self.run.take().context("no run")?;
         if let Some(set) = &run.staged {
             run.staged_totals = counts_of(set.by_type);
+            run.outside = set.outside;
             // A date of a staged value that can't be read is a parse error of that value.
             run.parse.errors = run.parse.errors.saturating_add(set.bad_dates);
         }
@@ -1467,10 +1469,8 @@ impl IngestJob {
             Some(r) => r.listing,
             None => self.listing(run, live_open).await?,
         };
-        let stored_line = run
-            .replay
-            .as_ref()
-            .map(|r| replay::stored_line(&run.params, r.known(run)));
+        let check_lines = run.replay.is_some() || run.outdated() || run.unreprocessed.total() > 0;
+        let stored_line = check_lines.then(|| replay::stored_line(&run.params, run.lines_known(listing)));
         let plan = Plan {
             run: RunRef {
                 id: u64::try_from(run.run_id)?,
@@ -1776,21 +1776,24 @@ impl IngestJob {
     /// Only a full listing can replace the old set. An import keeps the parse settings of the
     /// surviving entries alongside its own, including across later imports and restarts.
     async fn listing(&mut self, run: &mut Run, live_open: u64) -> Result<Listing> {
+        let feed = self.feed.clone();
+        let (latest, unreprocessed) = self
+            .state
+            .db
+            .read(move |c| {
+                Ok::<_, anyhow::Error>((store::applied_listing(c, &feed)?, store::unreprocessed(c, &feed)?))
+            })
+            .await?;
+        run.unreprocessed = unreprocessed;
+        run.live_open_before = live_open;
+        run.prev_params = latest.as_ref().and_then(|r| r.params.clone());
+        run.prev_misp_type = latest.as_ref().and_then(|r| r.misp_type.clone());
+        run.entries_version = latest.as_ref().map(|r| r.parser_version);
         if matches!(self.work, Work::Expire) {
             return Ok(Listing::Expire {
                 cutoffs: expiry_cutoffs(&run.params, self.state.clock.now()),
             });
         }
-        let feed = self.feed.clone();
-        let latest = self
-            .state
-            .db
-            .read(move |c| Ok::<_, anyhow::Error>(store::applied_listing(c, &feed)?))
-            .await?;
-        run.live_open_before = live_open;
-        run.prev_params = latest.as_ref().and_then(|r| r.params.clone());
-        run.prev_misp_type = latest.as_ref().and_then(|r| r.misp_type.clone());
-        run.entries_version = latest.as_ref().map(|r| r.parser_version);
         run.params.replay_from = run.prev_params.as_ref().and_then(|p| p.replay_from);
         let source = run.replay.as_ref().map(|r| r.due.observed());
         if matches!(self.work, Work::Import { .. }) || source == Some(None) {
@@ -1993,23 +1996,29 @@ impl IngestJob {
         let unaccounted = counts_of(changes.unaccounted);
         let unaccounted_samples = changes.unaccounted_samples.clone();
         let replayed = run.replay.take();
-        let parser_version = match (&self.work, run.entries_version) {
-            (Work::Expire, _) => None,
-            // An import reads only its own lines, so the entries before it still decide the
-            // version. So do the ones a listing leaves behind, until a replay has checked them.
-            (Work::Import { .. }, Some(before)) => before,
-            (_, Some(before)) if replayed.is_none() && unaccounted.total() > 0 => before,
-            _ => Some(PARSER_VERSION),
+        let outdated = run.outdated();
+        let mixed = match &self.work {
+            Work::Import { .. } => outdated,
+            // Until a replay has checked them.
+            _ => outdated && replayed.is_none() && unaccounted.total() > 0,
         };
+        // None: entries of several versions, which no version certifies.
+        let parser_version = (source_run || matches!(self.work, Work::Import { .. }))
+            .then_some(PARSER_VERSION)
+            .filter(|_| !mixed);
         let (observed_run, replayed_at) = match &replayed {
             Some(r) => (r.due.observed(), Some(ts(&now))),
             None => (None, None),
         };
-        // True when `unaccounted` are the entries that may still be what an earlier parser
-        // version made; else the count from before only goes down.
-        let outdated = run.entries_version.is_some_and(|v| v != Some(PARSER_VERSION));
-        let recount = replayed.is_some() || (source_run && outdated);
-        let first_listing = source_run && run.entries_version.is_none();
+        // The entries that may still be what another parser version made. Without one of those
+        // the count from before only goes down: the current parser made every other entry.
+        let before = run.unreprocessed;
+        let mut left = unaccounted;
+        if replayed.is_none() && !outdated {
+            for t in picket_rules::RuleType::ALL {
+                *left.get_mut(t) = left.get(t).min(before.get(t));
+            }
+        }
         let set_up_for = run.def.clone();
         let params_json = serde_json::to_string(&run.params)?;
         let parse_json = serde_json::to_string(&parse)?;
@@ -2162,9 +2171,13 @@ impl IngestJob {
                             let tot = super::suricata_sigs::active_count(tx, &feed)?;
                             (0u64, 0u64, tot, false)
                         }
-                    } else if suricata_format && replayed.is_some() && suricata_mode == Mode::Aggregate {
+                    } else if suricata_format
+                        && replayed.as_ref().is_some_and(|r| {
+                            r.due.source.is_none() || suricata_mode == Mode::Aggregate
+                        })
+                    {
                         // The signatures are stored as written: only ones the parser now takes
-                        // are new.
+                        // are new, and without a file there are none.
                         let (d, changed) =
                             super::suricata_sigs::add_missing_in(tx, &feed, run_id, &observed_ts, &staged_sigs)?;
                         (d.added, d.removed, d.total, changed)
@@ -2315,21 +2328,8 @@ impl IngestJob {
                         ],
                     )?;
                 }
-                if applied && !first_listing {
-                    let before = store::unreprocessed(tx, &feed)?;
-                    let mut left = TypeCounts::default();
-                    for t in picket_rules::RuleType::ALL {
-                        let cap = match (recount, source_run) {
-                            (true, _) => unaccounted.get(t),
-                            (false, true) => before.get(t).min(unaccounted.get(t)),
-                            (false, false) => before.get(t).min(totals.get(t)),
-                        };
-                        left.add(t, cap);
-                    }
-                    if recount || left != before {
-                        let samples = recount.then_some(unaccounted_samples.as_slice());
-                        store::set_unreprocessed(tx, &feed, &left, samples)?;
-                    }
+                if applied && left.total() + before.total() > 0 {
+                    store::set_unreprocessed(tx, &feed, &left, &unaccounted_samples)?;
                 }
                 tx.execute("DELETE FROM feed_runs_open WHERE run_id = ?1", [run_id])?;
                 tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [run_id])?;
@@ -2519,7 +2519,7 @@ impl IngestJob {
             },
         };
         self.guard.finished();
-        if applied && source_run && parser_version != Some(PARSER_VERSION) {
+        if applied && source_run && mixed {
             state.feeds.recheck_when_free(&self.feed);
         }
         if let Some(v) = state.entries.registry().view(dir).filter(|_| applied) {
@@ -2721,19 +2721,26 @@ impl HeavyJob for IngestJob {
     }
 }
 
-impl ReplayRun {
-    /// True when every entry of the feed was read with the run's format settings.
-    fn known(&self, run: &Run) -> bool {
-        let same = run.prev_params.as_ref().is_some_and(|p| {
-            !p.mixed_hostname_policies && !p.mixed_format_settings && !p.format_changed(&run.params)
-        });
-        same && !matches!(
-            self.listing,
+impl Run {
+    /// True when another parser version read the feed's entries, or some of them.
+    fn outdated(&self) -> bool {
+        self.entries_version.is_some_and(|v| v != Some(PARSER_VERSION))
+    }
+
+    /// True when every entry `listing` finds was read with the run's format settings.
+    fn lines_known(&self, listing: Listing) -> bool {
+        let replaced = matches!(
+            listing,
             Listing::Replay(Replay {
                 replace_all: true,
                 ..
             })
-        )
+        );
+        !replaced
+            && self
+                .prev_params
+                .as_ref()
+                .is_some_and(|p| !p.mixed_settings() && !p.format_changed(&self.params))
     }
 }
 
@@ -2772,10 +2779,13 @@ impl IngestJob {
         let mut run = self.run.take().context("no run")?;
         run.parse = ParseSummary::from_stats(&parsed.stats);
         run.parse.misp_type = parsed.misp_type;
+        if run.replay.as_ref().is_some_and(|r| r.due.source.is_none()) {
+            // There is no file to say it; the feed's imports did.
+            run.parse.misp_type.clone_from(&run.prev_misp_type);
+        }
         run.policy_counts = parsed.counts;
         run.drops = parsed.drops;
         run.staged_sigs = parsed.suricata_sigs;
-        run.outside = parsed.outside;
         let reg = self.state.entries.registry();
         let import = matches!(self.work, Work::Import { .. });
         let skip_entry_gates = run.manual || import;

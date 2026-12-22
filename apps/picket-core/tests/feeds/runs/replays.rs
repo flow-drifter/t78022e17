@@ -229,6 +229,7 @@ async fn entries_outside_the_file_are_checked_by_their_lines() {
     // A feed whose source never answered has its imports only.
     let mut seeded = aggregate("seeded");
     seeded["provider_config"]["url"] = json!("https://nowhere.example/list.txt");
+    seeded["modes"]["dns"]["expire_after"] = json!("1h");
     create_feed(&c, seeded).await;
     merge(&c, "seeded", "*.exaapi.com\n").await;
     merge(&c, "seeded", "*.exaapi.com\nlater.example\n").await;
@@ -237,8 +238,8 @@ async fn entries_outside_the_file_are_checked_by_their_lines() {
     merge(&c, "seeded", "last.example\n").await;
     assert_eq!(
         newest_run(&c, "seeded").await["parser_version"],
-        0,
-        "an import does not certify what was there before it"
+        Value::Null,
+        "an import does not certify what was there before it, for either version"
     );
 
     let c = start_again(c, Some(&srv), None).await;
@@ -273,6 +274,20 @@ async fn entries_outside_the_file_are_checked_by_their_lines() {
         1,
         "an import checks nothing older"
     );
+    // The count goes with its entry, whatever else the feed keeps.
+    testkit::edit(&c.state, "seeded", |r| {
+        if r.kind == picket_rules::Kind::Pattern {
+            r.dropped = Some(picket_core::store::record::RunRef { id: 1, at: 1 });
+        }
+    })
+    .await
+    .unwrap();
+    picket_core::feeds::sweep_expired(&c.state);
+    wait_until("the sweep", || async {
+        open(&c, "seeded").len() == 3 && !c.state.feeds.is_busy("seeded")
+    })
+    .await;
+    assert_eq!(unreprocessed(&c, "seeded").await, 0);
 }
 
 /// Reading every rule with other flags is 100 % of removals and additions: the change ratio does
@@ -407,6 +422,81 @@ async fn a_missing_file_is_reported_until_a_check_restores_it() {
     .await;
 }
 
+/// Monday's loose pattern is what Tuesday's `.exaapi.com` is now too: one rule, listed on Tuesday,
+/// and it counts as the file's for the entry gate. The next download is still judged against what
+/// the provider served, not against what a replay counted with an import.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_correction_that_meets_a_file_rule_is_one_rule() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let mut def = aggregate("f");
+    *body.lock().unwrap() = "*.exaapi.com\n".into();
+    create_feed(&c, def.clone()).await;
+    first_run(&c, "f").await;
+    misread(&c, "f").await;
+    *body.lock().unwrap() = ".exaapi.com\n".into();
+    check_now(&c, "f").await;
+    let listing = newest_run(&c, "f").await["id"].as_u64().unwrap();
+    merge(
+        &c,
+        "f",
+        "i0.example\ni1.example\ni2.example\ni3.example\ni4.example\ni5.example\n",
+    )
+    .await;
+    outdate(&c, "f", 0).await;
+    let c = start_again(c, Some(&srv), None).await;
+    let run = replayed(&c, "f").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    let rows = open(&c, "f");
+    assert_eq!(rows.len(), 7, "{rows:?}");
+    let one = &rows["name:com.exaapi"];
+    assert_eq!((one.last_seen_run, &one.dropped_at), (listing, &None));
+
+    def["update_gates"] = json!({"max_change_ratio": 1.0, "min_change_allowance": 1});
+    update_feed(&c, "f", def).await;
+    *body.lock().unwrap() = names("b", 4);
+    check_now(&c, "f").await;
+    assert_eq!(
+        newest_run(&c, "f").await["status"],
+        "held",
+        "four changes to a listing of two"
+    );
+}
+
+/// Feeds that have only imports keep what no file says again: a warninglist its type, a Suricata
+/// feed its signatures.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_without_a_file_keeps_what_the_imports_said() {
+    let c = core_with(None, None).await;
+    let seeded = |id: &str, format: &str| {
+        let mut def = aggregate(id);
+        def["format"] = json!(format);
+        def["provider_config"]["url"] = json!("https://nowhere.example/list.txt");
+        def["modes"] = json!({"dns": {"mode": "aggregate"}, "ip": {"mode": "aggregate"}});
+        def
+    };
+    create_feed(&c, seeded("misp", "misp-warninglist")).await;
+    merge(&c, "misp", r#"{"name":"n","type":"string","list":["a.example"]}"#).await;
+    assert_eq!(newest_run(&c, "misp").await["parse"]["misp_type"], "string");
+    let mut ids = seeded("ids", "suricata");
+    ids["modes"]["suricata"] = json!({"mode": "aggregate"});
+    create_feed(&c, ids).await;
+    let rule = r#"alert dns any any -> any any (msg:"x"; dns.query; content:"b.example"; nocase; endswith; sid:1; rev:1;)"#;
+    merge(&c, "ids", rule).await;
+    let sigs = "SELECT count(*) FROM feed_suricata_signatures WHERE feed_id = ?1";
+    assert_eq!(q_i64(&c, sigs, "ids").await, 1);
+    for f in ["misp", "ids"] {
+        outdate(&c, f, 0).await;
+    }
+    let c = start_again(c, None, None).await;
+    let misp = replayed(&c, "misp").await;
+    assert_eq!(misp["status"], "accepted", "{misp}");
+    assert_eq!(misp["parse"]["misp_type"], "string");
+    let ids = replayed(&c, "ids").await;
+    assert_eq!(ids["status"], "accepted", "{ids}");
+    assert_eq!(q_i64(&c, sigs, "ids").await, 1);
+}
+
 /// A new download applied before any replay could be: it only drops the loose pattern, so it does
 /// not certify the feed, and the replay that follows it corrects the pattern by its line.
 #[tokio::test(flavor = "multi_thread")]
@@ -424,6 +514,12 @@ async fn a_download_that_leaves_old_entries_is_replayed() {
     assert_eq!(run["status"], "accepted", "{run}");
     let kinds: Vec<String> = run_list(&c, "f").await.into_iter().map(|r| r.2).collect();
     assert_eq!(kinds, ["download", "download", "replay"]);
+    let uncertified = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND parser_version IS NULL";
+    assert_eq!(
+        q_i64(&c, uncertified, "f").await,
+        1,
+        "neither version read all of it"
+    );
     let rows = open(&c, "f");
     let keys: Vec<&str> = rows.keys().map(String::as_str).collect();
     assert_eq!(
@@ -576,6 +672,12 @@ async fn a_rebuilt_store_is_replayed_after_it() {
     assert_eq!(run["status"], "accepted", "{run}");
     let kinds: Vec<String> = run_list(&c, "jd").await.into_iter().map(|r| r.2).collect();
     assert_eq!(kinds, ["save", "rebuild", "replay"]);
+    let rebuild = get_json(&c, "/feeds/jd/runs?limit=2").await["items"][1].clone();
+    assert_eq!(
+        (&rebuild["added"]["dns"], &rebuild["removed"]["dns"]),
+        (&json!(0), &json!(0)),
+        "no file was read before the replay's gates: {rebuild}"
+    );
     assert_eq!(
         q_i64(
             &c,
