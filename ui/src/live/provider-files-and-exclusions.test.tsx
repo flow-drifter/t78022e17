@@ -153,7 +153,13 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     });
     const files = [
       makeFile({ file: "mixed.txt", detect_outcome: "detected", detected_format: "adblock", previews: [preview("adblock", "exact", 2)] }),
-      makeFile({ file: "names.txt", detect_outcome: "detected", detected_format: "plain", previews: [preview("plain", "subdomains", 0)] }),
+      makeFile({
+        file: "names.txt",
+        detect_outcome: "detected",
+        detected_format: "plain",
+        detect_candidates: ["plain", "adblock"],
+        previews: [preview("plain", "subdomains", 0), preview("adblock", "exact", 0)],
+      }),
       makeFile({ file: "ids.rules", detect_outcome: "detected", detected_format: "suricata" }),
     ];
     const api = mockApi([
@@ -185,6 +191,11 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("gihub.com and www.gihub.com match");
     expect(screen.queryByRole("region", { name: "Preview of ids.rules" })).toBeNull();
 
+    // A list several formats read can be added as another than the detected one.
+    expect(screen.queryByRole("combobox", { name: "Format for mixed.txt" })).toBeNull();
+    await choose("Format for names.txt", "Adblock");
+    expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("gihub.com matches, www.gihub.com does not");
+
     await choose("Domain matching for new feeds", "The name and its subdomains");
     expect(mixed).toHaveTextContent("gihub.com and www.gihub.com match");
     await choose("Lines with only an address in new feeds", "Block the address");
@@ -197,7 +208,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         source_version: "1",
         add: [
           { file: "mixed.txt", format: "adblock", feed: { format_options: { domains_as: "subdomains" } } },
-          { file: "names.txt", format: "plain", feed: { format_options: { domains_as: "subdomains" } } },
+          { file: "names.txt", format: "adblock", feed: { format_options: { domains_as: "subdomains" } } },
           { file: "ids.rules", format: "suricata" },
         ],
       });

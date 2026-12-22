@@ -465,22 +465,25 @@ pub fn comment_body(format: Format, text: &str) -> Option<&str> {
     }
 }
 
-/// The text of a `//` comment line of a `plain` or `hosts` list. Network rules and regexes start so
-/// too (`//t100.ru^$third-party`, `//b.*/iframe/*`), and stay parse errors there: a list of them is
-/// in another format. An Adblock list has no such comments.
+/// The text of a `//` comment line of a `plain` or `hosts` list, a commented-out URL or name
+/// included. Network rules and regexes start so too (`//t100.ru^$third-party`, `//b.*/iframe/*`,
+/// `//cdn.example.com/ads.js`), and stay parse errors there: a list of them is in another format. An
+/// Adblock list has no such comments.
 pub(crate) fn slash_comment(text: &str) -> Option<&str> {
     let body = text.strip_prefix("//")?;
     // A rule follows its slashes at once; what comes after its first word proves nothing, since
     // rules may have a comment or an option with a space.
     let word = body.split_whitespace().next().unwrap_or("");
     let is_rule = body.starts_with(word)
+        && !word.contains("://")
         && word.contains(|c: char| c.is_alphanumeric())
         && (word.contains(['^', '|', '\\'])
             || ["$~", ".*", "*.", "/*", "*/"].iter().any(|m| word.contains(m))
             || word
                 .split_once('$')
                 .is_some_and(|(_, options)| options.starts_with(|c: char| c.is_ascii_alphabetic()))
-            || (word.ends_with('/') && !word.contains("://")));
+            || word.ends_with('/')
+            || word.split_once('/').is_some_and(|(host, _)| host.contains('.')));
     (!is_rule).then_some(body)
 }
 
@@ -855,6 +858,12 @@ mod tests {
             assert_eq!((s.errors, s.bare_ips, s.warnings.ip, s.rule_lines), (0, 4, 4, 5));
             assert_eq!(s.warning_reasons["BareIp"], 4);
         }
+        // A comment needs a space before it, as after a rule: the address is never cut.
+        for line in ["192.0.2.0/24#note", "1.2.3.44#note", "2001:db8::44#note"] {
+            let (e, s) = read(Format::Adblock, ReadOptions::default(), line);
+            assert!(e.iter().all(|e| e.rule.kind != Kind::IpRange), "{line}: {e:?}");
+            assert_eq!(s.bare_ips, 0, "{line}");
+        }
         // Addresses in rules, and sinkholes, are not bare.
         let rules = "||77.83.39.188^\n|77.83.39.188^\n77.83.39.188^\n10.10.34.*\n0.0.0.0 ads.example.com\n0.0.0.0 2001:db8::1\n";
         let (kept, s) = read(Format::Adblock, ignore, rules);
@@ -871,6 +880,8 @@ mod tests {
             "//Format: AdGuard Home / AdGuard DNS blocklist",
             "//https://example.com/lists/dns.txt",
             "//https://example.com/lists/",
+            "//https://example.com/lists/*.txt",
+            "//with/without ads",
             "// ||ads.example.com^ is in the other list",
             "//ads.example.com",
             "//",
@@ -890,6 +901,7 @@ mod tests {
             "//b.*/iframe/*",
             "//ads[0-9]+\\.example/",
             "//banner/",
+            "//cdn.example.com/ads.js",
         ] {
             assert_eq!(slash_comment(line), None, "{line}");
             for format in [Format::Plain, Format::Hosts] {

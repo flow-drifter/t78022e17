@@ -50,7 +50,7 @@ impl Handler for Feed {
             && let Some(stored) = &mut f.stored
         {
             // The defaults a new manual feed takes are the inherited ones: only their place changes.
-            feed_live::with_starting_options(stored, f.format, &FormatOptions::default());
+            feed_live::with_starting_options(stored, &FormatOptions::default().effective(f.format));
         }
         Ok(f)
     }

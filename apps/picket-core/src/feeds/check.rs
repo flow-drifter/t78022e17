@@ -1125,6 +1125,10 @@ async fn finish_feeds(
                 }
                 match known_formats.get(&s.file) {
                     None => fresh_probe.push(s.file),
+                    // Found by a probe that added no feed: one by hand, or a check that ended early.
+                    _ if super::select::resolved_file_format(&known_formats, &s.file).is_some() => {
+                        probed_detected = true;
+                    }
                     Some(prev)
                         if matches!(prev.outcome.as_str(), "error" | "empty" | "unrecognized")
                             && prev
@@ -1144,7 +1148,7 @@ async fn finish_feeds(
             if !to_probe.is_empty() {
                 match probe_files(state, pdef, &to_probe, provider_gen).await {
                     Ok(probes) => {
-                        probed_detected = probes.iter().any(|p| p.outcome == "detected");
+                        probed_detected |= probes.iter().any(|p| p.outcome == "detected");
                     }
                     Err(e) => {
                         tracing::warn!(provider = %provider, error = %format!("{e:#}"), "auto-probing discovered files failed");
@@ -1910,7 +1914,7 @@ fn preview<R: std::io::BufRead>(
     addresses_only: bool,
     now: Timestamp,
 ) -> Result<FormatPreview> {
-    let format_options = super::select::starting_options(module, format, addresses_only);
+    let format_options = super::select::starting_options(module, format, Some(addresses_only));
     let cfg = picket_rules::formats::ParseConfig {
         read: format_options.read(),
         ..picket_rules::formats::ParseConfig::new(
@@ -2132,6 +2136,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         }
         return on_unchanged(fc, c.bytes, c.method, times, Some(new_last), seen).await;
     }
+    settle_bare_ips(state, fc.def, &c.file).await?;
     let obs = obs_of(now, &times);
     // The new file's `! Expires:` is known once it is parsed: its run applies the floor
     // (feeds.md §5).
@@ -2227,6 +2232,69 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         }),
     );
     Ok(true)
+}
+
+/// Stores whether a new feed keeps bare addresses, where its format was given and no probe has seen
+/// the file: it does if its first file is a list of those ([`FormatOptions::for_download`]). A feed
+/// that has read a file keeps what it does.
+///
+/// [`FormatOptions::for_download`]: crate::config::model::FormatOptions::for_download
+async fn settle_bare_ips(
+    state: &SharedState,
+    def: &FeedDef,
+    file: &crate::modules::download::StagedFile,
+) -> Result<()> {
+    use crate::config::{EntityKind, feed_live, model::FormatOptions, store as config};
+    let unset = |f: &FeedDef| {
+        let options = f.stored.as_ref().and_then(|s| s.get("format_options"));
+        FormatOptions::default().effective(f.format).bare_ips.is_some()
+            && options.and_then(|o| o.get("bare_ips")).is_none()
+    };
+    if !unset(def) {
+        return Ok(());
+    }
+    let id = def.id.clone();
+    let new = state
+        .db
+        .read(move |c| {
+            let sql = "SELECT NOT EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1)";
+            Ok::<_, anyhow::Error>(c.query_row(sql, [&id], |r| r.get::<_, bool>(0))?)
+        })
+        .await?;
+    if !new {
+        return Ok(());
+    }
+    let path = file.path().to_path_buf();
+    let found = tokio::task::spawn_blocking(move || {
+        picket_rules::detect::detect_format_reader(|| std::fs::File::open(&path).map(std::io::BufReader::new))
+    })
+    .await??;
+    let (id, clock) = (def.id.clone(), state.clock.clone());
+    state
+        .config
+        .change(move |tx| {
+            let Some(before) = config::load_feed(tx, &id)?.filter(unset) else {
+                return Ok(());
+            };
+            let mut next = before.clone();
+            let start = FormatOptions {
+                domains_as: None,
+                ..FormatOptions::for_download(next.format, Some(found.addresses_only))
+            };
+            if let Some(stored) = &mut next.stored {
+                feed_live::with_starting_options(stored, &start);
+            }
+            let next = feed_live::resolve_feed_definition(&next).map_err(crate::error::CoreError::Invalid)?;
+            config::write_feed(tx, &next)?;
+            let diff = crate::config::journal::diff(
+                Some(&feed_live::feed_body(&before)),
+                Some(&feed_live::feed_body(&next)),
+            );
+            crate::config::journal::record(tx, clock.now(), None, "system", EntityKind::Feed, &id, &diff)?;
+            Ok(())
+        })
+        .await?;
+    Ok(())
 }
 
 async fn on_unchanged(

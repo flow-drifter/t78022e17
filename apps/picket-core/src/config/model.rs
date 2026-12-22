@@ -693,26 +693,33 @@ impl FormatOptions {
     pub fn spelled_out(&self, format: FeedFormat) -> serde_json::Map<String, Value> {
         let mut out = serde_json::Map::new();
         out.insert("strict_hostnames".into(), self.strict_hostnames.into());
-        if let Ok(Value::Object(set)) = serde_json::to_value(self.effective(format)) {
-            out.extend(set);
-        }
+        out.extend(self.effective(format).set());
         out
     }
 
     /// What a new downloaded feed starts with where nothing says otherwise. A list of domains is
     /// published to block what is below them; a mixed or hosts list is not known to be. Addresses
-    /// among names are often noise, but not in a list of nothing else (`addresses_only`).
-    pub fn for_download(format: FeedFormat, addresses_only: bool) -> FormatOptions {
-        FormatOptions {
+    /// among names are often noise, but not in a list of nothing else (`addresses_only`): left out
+    /// while that is not known.
+    pub fn for_download(format: FeedFormat, addresses_only: Option<bool>) -> FormatOptions {
+        let start = FormatOptions {
             domains_as: (format == FeedFormat::Plain).then_some(DomainsAs::Subdomains),
-            bare_ips: Some(if addresses_only {
-                BareIps::Keep
-            } else {
-                BareIps::Ignore
-            }),
             ..FormatOptions::default()
         }
-        .effective(format)
+        .effective(format);
+        let bare_ips = addresses_only.map(|only| if only { BareIps::Keep } else { BareIps::Ignore });
+        FormatOptions {
+            bare_ips: start.bare_ips.and(bare_ips),
+            ..start
+        }
+    }
+
+    /// The options that are set, by name.
+    pub fn set(&self) -> serde_json::Map<String, Value> {
+        match serde_json::to_value(self) {
+            Ok(Value::Object(set)) => set,
+            _ => serde_json::Map::new(),
+        }
     }
 
     /// The options as the parser takes them.

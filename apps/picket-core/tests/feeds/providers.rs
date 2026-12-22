@@ -2699,6 +2699,25 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
     assert_eq!(file["previews"][0]["format"], "plain", "{file}");
     assert_eq!(file["previews"][0]["parse"]["bare_ips"], 1, "{file}");
 
+    // A format that is given is taken; what the first file shows decides on its addresses.
+    for (id, path, bare_ips) in [("given-ips", "ips", "keep"), ("given-names", "names", "ignore")] {
+        let url = format!("https://lists.example/{path}.txt?{id}");
+        let body = json!({"url": url, "provider": id, "feed": {"format": "plain"}});
+        let (st, v) = post(&c, "/feed-providers-add-url", body).await;
+        assert_eq!((st, v["feed"].as_str()), (StatusCode::OK, Some(id)), "{v}");
+        wait_until("the first run", || async {
+            !newest_run(&c, id).await.is_null() && !c.state.feeds.is_busy(id)
+        })
+        .await;
+        assert_eq!(newest_run(&c, id).await["status"], "accepted");
+        let v = get_json(&c, &format!("/feeds/{id}/resolved")).await;
+        assert_eq!(
+            v["stored"]["format_options"],
+            json!({"domains_as": "subdomains", "bare_ips": bare_ips}),
+            "{id}"
+        );
+    }
+
     wait_until("the probe", || async {
         get_json(&c, "/feed-providers/unclear/listing").await["items"][0]["detect_outcome"] == "ambiguous"
     })
@@ -4222,6 +4241,45 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["added"], json!(["http-tar-mixed"]));
+}
+
+/// A probe by hand stores what it finds and adds no feed: the next check does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_adds_the_feed_of_a_file_probed_before() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let up = Arc::new(AtomicBool::new(false));
+    let serves = up.clone();
+    let srv = TestServer::start(&["lists.example"], move |_: &Seen| {
+        match serves.load(Ordering::Relaxed) {
+            true => Reply::ok("||a.example.com^\n"),
+            false => Reply::status(404),
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let provider = json!({"id": "p", "name": "p", "module": "http",
+                          "config": {"url": "https://lists.example/list.txt"}});
+    assert_eq!(post(&c, "/feed-providers", provider).await.0, StatusCode::CREATED);
+    let outcome =
+        || async { get_json(&c, "/feed-providers/p/listing").await["items"][0]["detect_outcome"].clone() };
+    wait_until("the first check's probe", || async {
+        outcome().await == "error" && !c.state.feeds.is_checking("p")
+    })
+    .await;
+    up.store(true, Ordering::Relaxed);
+    let (st, v) = post(
+        &c,
+        "/feed-providers/p/files/probe",
+        json!({"files": ["response"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(outcome().await, "detected");
+    assert!(c.state.feeds.def("p").is_none());
+    check_provider(&c, "p").await;
+    wait_until("the feed", || async { c.state.feeds.def("p").is_some() }).await;
 }
 
 /// Core exposes provider-specific `lists_files` capability on provider status:
