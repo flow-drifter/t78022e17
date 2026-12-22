@@ -17,7 +17,6 @@ export function makeProviderFile(overrides: Partial<ProviderFile> & { file: stri
     feed: null,
     no_feed: null,
     detected_format: null,
-    previews: [],
     detect_outcome: null,
     detect_candidates: [],
     confirmed_format: null,

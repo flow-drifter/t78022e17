@@ -250,7 +250,7 @@ async fn feeds_inherit_parsing_settings_and_gates() {
         &c,
         Method::PUT,
         "/feeds/m",
-        json!({"id": "m", "name": "Mine", "format": "adblock", "update_gates": {"max_change_ratio": 0.2}}),
+        json!({"id": "m", "name": "Mine", "format": "suricata", "update_gates": {"max_change_ratio": 0.2}}),
     )
     .await;
     let (_, v) = get(&c, "/feeds/m/resolved").await;
@@ -273,7 +273,7 @@ async fn feeds_inherit_parsing_settings_and_gates() {
         let mut body = bad.clone();
         body["id"] = json!("m");
         body["name"] = json!("Mine");
-        body["format"] = json!("adblock");
+        body["format"] = json!("suricata");
         let (st, e) = send(&c, Method::PUT, "/feeds/m", body).await;
         assert!(st.is_client_error(), "{bad}: {st} {e}");
     }
