@@ -79,8 +79,7 @@ in every order, so no safe order of whole parts exists.
 - Replay counts a transition head's allow items, so an exception the layer decided is attributed:
   its key rows, the IP runs covering the address, the admitted pattern hits, minus `$badfilter`
   and rewrites.
-- One approximation is documented in `layer_rows`: a main part's `$badfilter` of an exception a
-  layer head still holds isn't told apart.
+- A main part's `$badfilter` doesn't cancel an exception a layer head without it still holds.
 - Replay's admission cut follows the exception-first order.
 
 **The matcher** (`Bundle`).
