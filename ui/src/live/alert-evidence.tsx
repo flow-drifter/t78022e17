@@ -68,6 +68,7 @@ import {
   projectScopedFeeds,
   responseCheckSkipReason,
   shouldRunResponseChecks,
+  stageValueType,
   useAsyncCheckRunner,
   type AnswerCheckResult,
   type ProfileCurrentCheckResult,
@@ -451,6 +452,7 @@ async function runEvidenceCopyCheck(params: {
   const answer = await evaluateAnswerValueCurrentFeeds({
     target: spec.answerTarget.value,
     qtype: spec.answerTarget.qtype,
+    valueType: stageValueType(spec.answerTarget.stage),
     profile,
     bundles: catalog.bundles,
     feeds: catalog.feeds,

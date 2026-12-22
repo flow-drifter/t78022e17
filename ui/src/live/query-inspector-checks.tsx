@@ -30,6 +30,7 @@ import {
   profileCheckSnapshot,
   responseCheckSkipReason,
   shouldRunResponseChecks,
+  stageValueType,
   useAsyncCheckRunner,
   type AnswerCheckResult,
   type ProfileCurrentCheckResult,
@@ -312,6 +313,7 @@ async function runQueryProfileCheck(params: {
     const result = await evaluateAnswerValueCurrentFeeds({
       target: target.value,
       qtype: target.qtype,
+      valueType: stageValueType(target.stage),
       profile,
       bundles,
       feeds,

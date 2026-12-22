@@ -16,6 +16,7 @@ import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useKnownDevices, useUnifiClients } from "@/api/queries/unifi";
+import type { ExplainValueType } from "@/api/schema";
 import type {
   BundleDef,
   Coverage,
@@ -48,6 +49,7 @@ import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../con
 import { relativeTime, timestamp } from "../../console/time";
 import { DecodedMessageSection } from "./dns-message";
 import { LivePermanentRule } from "./permanent-rule";
+import { stageValueType } from "./profile-check";
 import { QueryCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
 import {
   DnssecQuerySection,
@@ -535,6 +537,7 @@ function LiveQueryTimeline({
 function BundleHeadExplain({
   bundleId,
   name,
+  valueType,
   recordedHead,
   qtype,
   clientMac,
@@ -543,6 +546,7 @@ function BundleHeadExplain({
 }: Readonly<{
   bundleId: string;
   name: string;
+  valueType: ExplainValueType;
   recordedHead: string | null | undefined;
   qtype: string;
   clientMac: string | null | undefined;
@@ -557,6 +561,7 @@ function BundleHeadExplain({
       "bundle-explain",
       bundleId,
       name,
+      valueType,
       headParam ?? "current",
       qtype,
       clientMac ?? "",
@@ -570,6 +575,7 @@ function BundleHeadExplain({
             path: { id: bundleId },
             query: {
               name,
+              value_type: valueType,
               ...(headParam ? { head: headParam } : {}),
               ...(qtype ? { qtype } : {}),
               ...(clientMac ? { client: clientMac } : {}),
@@ -847,6 +853,7 @@ function QueryContextSection({
           <BundleHeadExplain
             bundleId={decidingBundleId}
             name={explainName}
+            valueType={responseHop === null ? "name" : stageValueType(reason.stage)}
             recordedHead={decidingBundle?.head ?? decidingBundle?.recorded}
             qtype={explainQtype}
             clientMac={detail.device}

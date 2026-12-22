@@ -617,9 +617,9 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     ).toBeInTheDocument();
     expect(within(checkSection1).getByText(/Published bundle builds may differ until rebuilt/i)).toBeInTheDocument();
     const explainCalls = api.calls.slice(callsBeforeCheck).filter((c) => c.path === "/bundles/block-sec/explain");
-    expect(explainCalls.map((c) => [c.query.get("name"), c.query.get("qtype")])).toEqual([
-      ["www.site.example", "A"],
-      ["tracker.badcdn.example", "CNAME"],
+    expect(explainCalls.map((c) => [c.query.get("name"), c.query.get("qtype"), c.query.get("value_type")])).toEqual([
+      ["www.site.example", "A", null],
+      ["tracker.badcdn.example", "CNAME", "name"],
     ]);
     expect(factValue(copy1Section, "Recorded decision")).toBe("Allowed");
 
@@ -711,6 +711,25 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       ctag: "picket_strict",
       reason: { step: 5, bundle: "block-ip", key: "bad.svc.example", kind: "subs", stage: "svcb", value: "bad.svc.example" },
     });
+    // A service target spelled like an address, and an address hint with the same text.
+    const copyNumericTarget = makeEvidenceCopy({
+      id: "rec-num-target",
+      seq: 5,
+      qname: "num-target.example",
+      qtype: "HTTPS",
+      profile: "strict",
+      ctag: "picket_strict",
+      reason: { step: 5, bundle: "block-ip", key: "100.77", kind: "subs", stage: "svcb", value: "198.51.100.77" },
+    });
+    const copyNumericHint = makeEvidenceCopy({
+      id: "rec-num-hint",
+      seq: 6,
+      qname: "num-hint.example",
+      qtype: "HTTPS",
+      profile: "strict",
+      ctag: "picket_strict",
+      reason: { step: 5, bundle: "block-ip", key: "198.51.100.77", kind: "ip", stage: "svcb_hint", value: "198.51.100.77" },
+    });
     const copyQueryUnknown = makeEvidenceCopy({
       id: "rec-qerr",
       seq: 4,
@@ -724,6 +743,8 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       ["rec-fwd", copyForwarded],
       ["rec-cname-local", copyLocalCname],
       ["rec-svcb", copySvcbError],
+      ["rec-num-target", copyNumericTarget],
+      ["rec-num-hint", copyNumericHint],
       ["rec-qerr", copyQueryUnknown],
     ]);
 
@@ -778,9 +799,9 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         method: "GET",
         path: "/alerts/503/evidence",
         body: {
-          items: [copyForwarded, copyLocalCname, copySvcbError, copyQueryUnknown],
+          items: [copyForwarded, copyLocalCname, copySvcbError, copyNumericTarget, copyNumericHint, copyQueryUnknown],
           next_cursor: null,
-          total: 4,
+          total: 6,
           examples: [],
           counts: {},
           incomplete: false,
@@ -812,7 +833,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       },
       {
         method: "GET",
-        path: /^\/logs\/rec-(cname-local|svcb|qerr)$/,
+        path: /^\/logs\/rec-(cname-local|svcb|num-target|num-hint|qerr)$/,
         refuses: true,
         body: () => reply(404, { error: { code: "not_found", message: "expired" } }),
       },
@@ -933,6 +954,19 @@ describe("live alert evidence current feed checks and retained context (#1069)",
               matches: [{ feed: "ip-feed", line: 5, role: "decisive", rule: "||tracker.local^" }],
             };
           }
+          // An address range, as Core applies it: to addresses only.
+          if (name === "198.51.100.77" && c.query.get("value_type") !== "name") {
+            return {
+              bundle: "block-ip",
+              name,
+              outcome: "block",
+              step: "query",
+              built: "same",
+              feed_runs: {},
+              represents: { kind: "current_feeds", head: null, built_at: null },
+              matches: [{ feed: "ip-feed", line: 9, role: "decisive", rule: "198.51.100.0/24" }],
+            };
+          }
           if (name === "bad.svc.example" || name === "broken-q.example") {
             return reply(500, { error: { code: "internal", message: "explain unavailable" } });
           }
@@ -999,6 +1033,28 @@ describe("live alert evidence current feed checks and retained context (#1069)",
           c.query.get("qtype") === "HTTPS",
       ),
     ).toBe(true);
+    // Copies with the same text as a service target and as an address hint: a name is not an address.
+    fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
+    await screen.findByRole("heading", { name: /Evidence copy · rec-num-target/i });
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    const targetCheck = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
+    expect(
+      await within(targetCheck).findByRole("heading", { name: /Response check · SVCB\/HTTPS target .+ \(HTTPS\)/i }),
+    ).toBeInTheDocument();
+    expect(within(targetCheck).queryByText("Blocked")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
+    await screen.findByRole("heading", { name: /Evidence copy · rec-num-hint/i });
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    const hintCheck = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
+    expect(await within(hintCheck).findByText("198.51.100.0/24")).toBeInTheDocument();
+    const numericCalls = api.calls.filter(
+      (c) => c.path === "/bundles/block-ip/explain" && c.query.get("name") === "198.51.100.77",
+    );
+    expect(numericCalls.map((c) => [c.query.get("qtype"), c.query.get("value_type")])).toEqual([
+      ["HTTPS", "name"],
+      ["HTTPS", "address"],
+    ]);
+
     // 3b. Copy D: query-name explain 500 -> Unknown and response-skip text explains the query check could not complete.
     fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-qerr/i });

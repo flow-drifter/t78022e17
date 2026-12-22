@@ -3,6 +3,7 @@ import { Search } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { feedRunsOf, type UiEvent } from "@/api/events";
 import { client, unwrap } from "@/api/http";
+import type { ExplainValueType } from "@/api/schema";
 import type {
   BundleDef,
   BundleStatus,
@@ -39,8 +40,15 @@ export interface FormattedProfileDecision {
   notes: string[];
 }
 
+/** What the values of a record's `reason.stage` are: a CNAME or service target can be spelled like an address. */
+export function stageValueType(stage: string | undefined): ExplainValueType {
+  return stage === "answer_ip" || stage === "svcb_hint" ? "address" : "name";
+}
+
 export interface ExplainContext {
   qtype?: string;
+  /** Without it, Core reads text spelled like an address as one. */
+  valueType?: ExplainValueType;
   client?: string | null;
   source_addr?: string | null;
   tags?: string | null;
@@ -341,6 +349,7 @@ async function explainSingleBundle(
           query: {
             name,
             qtype,
+            ...(ctx?.valueType ? { value_type: ctx.valueType } : {}),
             ...(clientMac ? { client: clientMac } : {}),
             ...(sourceAddr && isIpAddress(sourceAddr) ? { source_addr: sourceAddr } : {}),
             ...(tags ? { tags } : {}),
@@ -827,16 +836,17 @@ function evalAnswerBlockStep(
 export async function evaluateAnswerValueCurrentFeeds(params: {
   target: string;
   qtype: string;
+  valueType: ExplainValueType;
   profile: ProfileDef;
   bundles: readonly BundleDef[];
   feeds: readonly FeedDef[];
   signal: AbortSignal;
   isCurrent: () => boolean;
-  ctx?: Omit<ExplainContext, "qtype">;
+  ctx?: Omit<ExplainContext, "qtype" | "valueType">;
 }): Promise<AnswerCheckResult | null> {
-  const { target, qtype, profile, bundles, feeds, signal, isCurrent, ctx } = params;
+  const { target, qtype, valueType, profile, bundles, feeds, signal, isCurrent, ctx } = params;
   const bundleIds = [...new Set([...(profile.allow ?? []), ...(profile.block ?? [])])];
-  const explained = await explainProfileBundles(bundleIds, target, signal, isCurrent, { ...ctx, qtype });
+  const explained = await explainProfileBundles(bundleIds, target, signal, isCurrent, { ...ctx, qtype, valueType });
   if (!explained) return null;
 
   const gone = new Set(explained.missing);

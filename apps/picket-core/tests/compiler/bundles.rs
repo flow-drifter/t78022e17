@@ -2196,6 +2196,73 @@ async fn explain_matches_an_address_by_its_text_too() {
     }
 }
 
+/// A CNAME or service target can be spelled like an address: `value_type` says which it is, for the
+/// feeds as they stand and for a retained version. An IP range rule takes the address only, a rule
+/// keyed at the text's labels both, as on the edge. Without it, such text is an address (#1688).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_tells_a_numeric_name_from_an_address() {
+    let c = core().await;
+    manual_feed(&c, "vf", json!({})).await;
+    manual_feed(&c, "vr", json!({"format": "plain"})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "vb",
+        json!({"id": "vb", "name": "vb", "feeds": [{"feed": "vf"}, {"feed": "vr"}]}),
+    )
+    .await;
+    let range = "198.51.100.0/24";
+    save(&c, "vf", "||113.9^\n").await;
+    save(&c, "vr", &format!("{range}\n")).await;
+    let head = build(&c, "vb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    // Both rules are gone from the feed since: only the retained version still has them.
+    save(&c, "vf", "||other.example^\n").await;
+    save(&c, "vr", "192.0.2.0/24\n").await;
+    let newer = build(&c, "vb").await.unwrap();
+    assert_ne!(newer, head);
+    let at_head = format!("&head={head}");
+    for (text, value_type, query, rule) in [
+        ("198.51.100.7", "", &*at_head, Some(range)),
+        ("198.51.100.7", "&value_type=address", &at_head, Some(range)),
+        ("198.51.100.7", "&value_type=name", &at_head, None),
+        ("198.51.100.7", "&value_type=address", "", None),
+        ("203.0.113.9", "&value_type=address", &at_head, Some("||113.9^")),
+        ("203.0.113.9", "&value_type=name", &at_head, Some("||113.9^")),
+        ("203.0.113.9", "&value_type=name", "", None),
+        ("192.0.2.1", "&value_type=address", "", Some("192.0.2.0/24")),
+        ("192.0.2.1", "&value_type=name", "", None),
+        ("other.example", "&value_type=name", "", Some("||other.example^")),
+    ] {
+        let what = format!("{text}{value_type}{query}");
+        if !query.is_empty() {
+            let q = if value_type == "&value_type=name" {
+                Q::name(text)
+            } else {
+                Q::ip(text)
+            };
+            let want = if rule.is_some() { "block" } else { "none" };
+            assert_eq!(decide(&b, &pages, &q), want, "{what}: the edge");
+        }
+        let (st, e) = get(&c, &format!("/bundles/vb/explain?name={what}")).await;
+        assert!(st.is_success(), "{what}: {e}");
+        assert_eq!(e["name"], text, "{what}: {e}");
+        assert_eq!(e["matches"][0]["rule"].as_str(), rule, "{what}: {e}");
+        assert_eq!(
+            e["outcome"],
+            if rule.is_some() { "block" } else { "none" },
+            "{what}: {e}"
+        );
+    }
+    for query in [
+        "name=a.example&value_type=address",
+        "name=1.2.3.4&value_type=other",
+    ] {
+        let (st, e) = get(&c, &format!("/bundles/vb/explain?{query}")).await;
+        assert_eq!(st, reqwest::StatusCode::BAD_REQUEST, "{query}: {e}");
+    }
+}
+
 /// MISP `regex` entries match what their regex matches (#1478): urlfilter's shortcut, which
 /// `adblock` rules keep, would need `bmalware` and `dtrack` here, in the reference matcher and
 /// explain alike. A MISP feed joins only reference bundles, which publish no version; the
