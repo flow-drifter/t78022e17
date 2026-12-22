@@ -1,3 +1,4 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -376,15 +377,22 @@ pub fn parse_chain_rules(stdout: &str, chain: &str) -> Vec<String> {
         .collect()
 }
 
-pub fn canonicalize_rule_line(line: &str) -> String {
+/// Splits a rule line at whitespace outside double quotes, in which a backslash escapes the next
+/// character. The quotes and backslashes stay in the tokens.
+fn rule_tokens(line: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    for ch in line.chars() {
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
         match ch {
             '"' => {
                 in_quotes = !in_quotes;
                 cur.push(ch);
+            }
+            '\\' if in_quotes => {
+                cur.push(ch);
+                cur.extend(chars.next());
             }
             c if c.is_whitespace() && !in_quotes => {
                 if !cur.is_empty() {
@@ -397,6 +405,11 @@ pub fn canonicalize_rule_line(line: &str) -> String {
     if !cur.is_empty() {
         tokens.push(cur);
     }
+    tokens
+}
+
+pub fn canonicalize_rule_line(line: &str) -> String {
+    let mut tokens = rule_tokens(line);
 
     // iptables -S omits quotes around single-word --comment values (e.g. `--comment wg-peer`
     // instead of `--comment "wg-peer"`), while keeping quotes around values containing spaces.
@@ -716,7 +729,7 @@ pub fn table_has_active_backstop_snat(nat_dump: &TableDump, blackhole_ipv4: Ipv4
 /// with `--to-source` targeting `blackhole_ipv4` (matching exact IP boundary, never a prefix such
 /// as `.10`).
 pub fn line_targets_snat_blackhole(line: &str, blackhole_ipv4: Ipv4Addr) -> bool {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let tokens = rule_tokens(line);
     let has_snat_jump = tokens.windows(2).any(|w| w[0] == "-j" && w[1] == "SNAT");
     if !has_snat_jump {
         return false;
@@ -726,7 +739,7 @@ pub fn line_targets_snat_blackhole(line: &str, blackhole_ipv4: Ipv4Addr) -> bool
         if w[0] != "--to-source" {
             return false;
         }
-        let target = w[1];
+        let target = w[1].as_str();
         target == bh
             || target
                 .strip_prefix(&bh)
@@ -899,63 +912,70 @@ pub fn detect_local_gateway_ipv4s(blackhole_ipv4: Ipv4Addr) -> Result<Vec<Ipv4Ad
     Ok(parse_ip_addr_ipv4(&stdout, blackhole_ipv4))
 }
 
-/// Extracts every positive `/32` source IPv4 address matched by active kernel SNAT backstop
-/// rules targeting `blackhole_ipv4` (ignoring inverted `! -s` rules).
-pub fn parse_backstop_snat_sources<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-    blackhole_ipv4: Ipv4Addr,
-) -> BTreeSet<Ipv4Addr> {
-    let mut covered = BTreeSet::new();
-    for line in lines {
-        if !line_targets_snat_blackhole(line, blackhole_ipv4) {
-            continue;
-        }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        for i in 0..tokens.len().saturating_sub(1) {
-            if tokens[i] == "-s" {
-                if i > 0 && tokens[i - 1] == "!" {
-                    continue;
-                }
-                let raw = tokens[i + 1];
-                if let Ok(net) = raw.parse::<Ipv4Net>() {
-                    if net.prefix_len() == 32 {
-                        covered.insert(net.addr());
-                    }
-                } else if let Ok(ip) = raw.parse::<Ipv4Addr>() {
-                    covered.insert(ip);
-                }
-            }
-        }
-    }
-    covered
+/// The source matches of one kernel SNAT rule. A packet must satisfy all of them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SourceMatches<S> {
+    nets: Vec<Ipv4Net>,
+    sets: Vec<S>,
 }
 
-/// Extracts non-inverted source ipset names (`-m set --match-set <name> src`) from active
-/// kernel SNAT backstop rules targeting `blackhole_ipv4`.
-pub fn extract_backstop_snat_match_sets<'a>(
-    lines: impl IntoIterator<Item = &'a str>,
-    blackhole_ipv4: Ipv4Addr,
-) -> BTreeSet<String> {
-    let mut sets = BTreeSet::new();
-    for line in lines {
-        if !line_targets_snat_blackhole(line, blackhole_ipv4) {
-            continue;
-        }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        for i in 0..tokens.len().saturating_sub(2) {
-            if tokens[i] == "--match-set" {
-                if i > 0 && tokens[i - 1] == "!" {
-                    continue;
-                }
-                let set_name = tokens[i + 1];
-                let dir = tokens[i + 2];
-                if dir.split(',').next() == Some("src") {
-                    sets.insert(set_name.to_string());
+/// Reads the source matches of a kernel SNAT rule, naming its ipsets, or `None` if the rule may
+/// leave out some traffic from those sources.
+///
+/// UniFi writes the guard's rules as `-o WAN -m set --match-set GROUP src`, with a comment. Also
+/// understood are what other source filters of a UniFi rule give (`-s ADDRESS`, or no source match
+/// for any source) and several of these together. Any other match, such as a negated source, a
+/// destination, a protocol or a mark, is unsupported. So is a chain other than POSTROUTING and
+/// UniFi's own postrouting chains, or a range of target addresses. Such a rule covers no source,
+/// since taking it for a full match could hide a gap.
+fn parse_source_matches(line: &str) -> Option<SourceMatches<String>> {
+    let tokens = rule_tokens(line);
+    let mut tokens = tokens.iter().map(String::as_str);
+    let mut matches = SourceMatches::default();
+    loop {
+        match tokens.next()? {
+            "-j" => {
+                // With an address range the kernel may pick another address than the blackhole.
+                tokens.find(|token| *token == "--to-source")?;
+                let target = tokens.next()?.split(':').next()?;
+                return target.parse::<Ipv4Addr>().is_ok().then_some(matches);
+            }
+            // SNAT also works in INPUT, for traffic to the gateway itself, and in chains it calls.
+            "-A" => {
+                let chain = tokens.next()?;
+                if chain != "POSTROUTING" && !chain.starts_with("UBIOS_POSTROUTING_") {
+                    return None;
                 }
             }
+            "-o" => {
+                tokens.next()?;
+            }
+            "!" if tokens.next()? == "-o" => {
+                tokens.next()?;
+            }
+            "-s" => {
+                let source = tokens.next()?;
+                let net = source
+                    .parse::<Ipv4Net>()
+                    .or_else(|_| source.parse::<Ipv4Addr>().map(Ipv4Net::from));
+                matches.nets.push(net.ok()?);
+            }
+            "-m" => match (tokens.next()?, tokens.next()?, tokens.next()?) {
+                ("comment", "--comment", _) => {}
+                ("set", "--match-set", name) if tokens.next()? == "src" => {
+                    matches.sets.push(name.to_string());
+                }
+                _ => return None,
+            },
+            _ => return None,
         }
     }
-    sets
+}
+
+impl SourceMatches<BTreeSet<Ipv4Addr>> {
+    fn cover(&self, source: Ipv4Addr) -> bool {
+        self.nets.iter().all(|net| net.contains(&source)) && self.sets.iter().all(|set| set.contains(&source))
+    }
 }
 
 /// Parses `ipset list <name>` output, returning direct IPv4 host members and (for `Type: list:set`
@@ -1052,39 +1072,54 @@ impl OutIfaceMatch {
             Self::Except(pattern) => !iface_pattern_matches(pattern, iface),
         }
     }
+
+    /// Whether any interface can match: `! -o +` rules out every one.
+    fn applies_somewhere(&self) -> bool {
+        !matches!(self, Self::Except(pattern) if pattern == "+")
+    }
 }
 
-/// Source IPv4 addresses of the active Layer 2 SNAT backstop rules, kept per rule with its `-o`
-/// match: UniFi provisions one rule per WAN, so coverage must be checked per uplink rather than
-/// as one union across uplinks.
+/// The active Layer 2 SNAT backstop rules that can match some interface, each with its `-o` match
+/// and its source matches (`None` when unsupported, see [`parse_source_matches`]): UniFi provisions one rule per WAN, so coverage
+/// must be checked per uplink rather than as one union across uplinks. Separate rules add up.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackstopSnatCoverage {
-    rules: Vec<(OutIfaceMatch, BTreeSet<Ipv4Addr>)>,
+    rules: Vec<(OutIfaceMatch, Option<SourceMatches<BTreeSet<Ipv4Addr>>>)>,
 }
 
 impl BackstopSnatCoverage {
-    /// Sources of every rule, whatever interface it applies to.
-    pub fn all_sources(&self) -> BTreeSet<Ipv4Addr> {
-        self.rules.iter().flat_map(|(_, s)| s.iter().copied()).collect()
-    }
-
-    /// Sources SNATed to the blackhole when traffic leaves through kernel interface `iface`.
-    fn sources_for(&self, iface: &str) -> BTreeSet<Ipv4Addr> {
-        self.rules
+    /// The `desired` sources that no rule whose `-o` match satisfies `applies` SNATs to the
+    /// blackhole.
+    fn missing(
+        &self,
+        desired: &BTreeSet<Ipv4Addr>,
+        applies: impl Fn(&OutIfaceMatch) -> bool,
+    ) -> BTreeSet<Ipv4Addr> {
+        let covered = |source: Ipv4Addr| {
+            self.rules
+                .iter()
+                .any(|(out, sources)| applies(out) && sources.as_ref().is_some_and(|s| s.cover(source)))
+        };
+        desired
             .iter()
-            .filter(|(out, _)| out.applies_to(iface))
-            .flat_map(|(_, s)| s.iter().copied())
+            .copied()
+            .filter(|source| !covered(*source))
             .collect()
     }
 
-    /// Sources of rules without an `-o` match (or with a bare `-o +`), which apply to every
-    /// uplink.
-    fn unrestricted_sources(&self) -> BTreeSet<Ipv4Addr> {
-        self.rules
-            .iter()
-            .filter(|(out, _)| *out == OutIfaceMatch::Any)
-            .flat_map(|(_, s)| s.iter().copied())
-            .collect()
+    /// The `desired` sources SNATed to the blackhole on at least one interface.
+    pub fn covered_somewhere(&self, desired: &BTreeSet<Ipv4Addr>) -> BTreeSet<Ipv4Addr> {
+        desired - &self.missing(desired, |_| true)
+    }
+
+    /// Whether a supported rule is loaded with its source sets filled. That shows Layer 2 was
+    /// provisioned, even if the rule only names addresses the gateway no longer has.
+    pub fn is_active(&self) -> bool {
+        self.rules.iter().any(|(_, sources)| {
+            sources
+                .as_ref()
+                .is_some_and(|s| s.sets.iter().all(|set| !set.is_empty()))
+        })
     }
 
     /// Kernel interfaces named exactly (without a wildcard) by a positive `-o` match.
@@ -1110,16 +1145,28 @@ fn backstop_snat_coverage_from_dump_with(
         if !line_targets_snat_blackhole(line, blackhole_ipv4) {
             continue;
         }
-        let mut sources = parse_backstop_snat_sources([line], blackhole_ipv4);
-        for set_name in extract_backstop_snat_match_sets([line], blackhole_ipv4) {
-            if let std::collections::btree_map::Entry::Vacant(slot) = set_members.entry(set_name.clone()) {
-                slot.insert(read_ipset_ipv4_members_with(&set_name, list_set)?);
-            }
-            if let Some(members) = set_members.get(&set_name) {
-                sources.extend(members.iter().copied());
-            }
+        let out = OutIfaceMatch::from_rule(line);
+        if !out.applies_somewhere() {
+            continue;
         }
-        coverage.rules.push((OutIfaceMatch::from_rule(line), sources));
+        let sources = match parse_source_matches(line) {
+            Some(SourceMatches { nets, sets: names }) => {
+                let mut sets = Vec::new();
+                for name in names {
+                    let members = match set_members.entry(name) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(slot) => {
+                            let members = read_ipset_ipv4_members_with(slot.key(), list_set)?;
+                            slot.insert(members)
+                        }
+                    };
+                    sets.push(members.clone());
+                }
+                Some(SourceMatches { nets, sets })
+            }
+            None => None,
+        };
+        coverage.rules.push((out, sources));
     }
     Ok(coverage)
 }
@@ -1202,22 +1249,23 @@ pub fn backstop_snat_gaps(
     uplinks.extend(named_wans.iter().map(|iface| iface.to_string()));
     let mut gaps = BackstopSnatGaps::default();
     for iface in &uplinks {
-        let covered = coverage.sources_for(iface);
-        let missing: Vec<Ipv4Addr> = desired.difference(&covered).copied().collect();
+        let missing = coverage.missing(desired, |out| out.applies_to(iface));
         if !missing.is_empty() {
-            gaps.missing.insert(Some(iface.clone()), missing);
+            gaps.missing
+                .insert(Some(iface.clone()), missing.into_iter().collect());
         }
     }
     let wans = provisioned_wans.max(1);
     let identified = named_wans.len() >= wans || (wans == 1 && uplinks.len() == 1);
-    if identified || desired.is_subset(&coverage.unrestricted_sources()) {
+    let on_every_iface = |out: &OutIfaceMatch| *out == OutIfaceMatch::Any;
+    if identified || coverage.missing(desired, on_every_iface).is_empty() {
         return gaps;
     }
     // Sources no rule covers anywhere are definitely missing; with an uplink known they are
     // already listed under it.
-    let missing: Vec<Ipv4Addr> = desired.difference(&coverage.all_sources()).copied().collect();
+    let missing = coverage.missing(desired, |_| true);
     if uplinks.is_empty() && !missing.is_empty() {
-        gaps.missing.insert(None, missing);
+        gaps.missing.insert(None, missing.into_iter().collect());
     }
     let named: Vec<&str> = uplinks.iter().map(String::as_str).collect();
     gaps.unknown = Some(format!(
@@ -2177,10 +2225,10 @@ COMMIT
             other => anyhow::bail!("unexpected set {other}"),
         })
         .unwrap();
-        assert_eq!(
-            ok.all_sources(),
-            BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1)])
-        );
+        let members = BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1)]);
+        let mut others = members.clone();
+        others.insert(Ipv4Addr::new(203, 0, 113, 2));
+        assert_eq!(ok.covered_somewhere(&others), members);
     }
 
     #[test]
@@ -2212,7 +2260,7 @@ COMMIT
     }
 
     #[test]
-    fn parses_local_gateway_ipv4s_and_active_snat_sources() {
+    fn parses_local_gateway_ipv4s_snat_targets_and_ipset_members() {
         let addr_out = "\
 1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever preferred_lft forever
 4: eth4    inet 198.51.100.10/24 metric 100 brd 198.51.100.255 scope global dynamic eth4\\       valid_lft 300sec
@@ -2230,13 +2278,6 @@ COMMIT
             ]
         );
 
-        let nat_out = "\
--A UBIOS_POSTROUTING_USER_HOOK -s 198.51.100.10/32 -o eth4 -j SNAT --to-source 192.0.2.1
--A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth4 -j SNAT --to-source 192.0.2.1
--A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.99/32 -o eth4 -j SNAT --to-source 192.0.2.10
--A UBIOS_POSTROUTING_USER_HOOK ! -s 203.0.113.0/24 -o eth4 -j SNAT --to-source 192.0.2.1
--A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.55/32 -o eth4 -j SNAT --to-source 198.51.100.99
-";
         assert!(!line_targets_snat_blackhole(
             "-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.99/32 -o eth4 -j SNAT --to-source 192.0.2.10",
             Ipv4Addr::new(192, 0, 2, 1),
@@ -2245,21 +2286,6 @@ COMMIT
             "-A UBIOS_POSTROUTING_USER_HOOK -s 203.0.113.1/32 -o eth4 -j SNAT --to-source 192.0.2.1:1024-65535",
             Ipv4Addr::new(192, 0, 2, 1),
         ));
-        let covered = parse_backstop_snat_sources(nat_out.lines(), Ipv4Addr::new(192, 0, 2, 1));
-        assert_eq!(
-            covered,
-            BTreeSet::from([Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(203, 0, 113, 1),])
-        );
-
-        let set_nat_out = "\
--A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set --match-set UBIOS_fw_group_1 src -j SNAT --to-source 192.0.2.1 --persistent
--A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set ! --match-set UBIOS_ignored src -j SNAT --to-source 192.0.2.1
--A UBIOS_POSTROUTING_USER_HOOK -o eth4 -m set --match-set UBIOS_dst_only dst -j SNAT --to-source 192.0.2.1
-";
-        assert_eq!(
-            extract_backstop_snat_match_sets(set_nat_out.lines(), Ipv4Addr::new(192, 0, 2, 1)),
-            BTreeSet::from(["UBIOS_fw_group_1".to_string()])
-        );
         let list_set_out = "\
 Name: UBIOS_fw_group_1
 Type: list:set
@@ -2643,6 +2669,156 @@ COMMIT
     }
 
     #[test]
+    fn source_matches_read_only_rules_whose_every_match_is_supported() {
+        let read = |matches: &str| {
+            parse_source_matches(&format!(
+                "-A UBIOS_POSTROUTING_USER_HOOK {matches} -j SNAT --to-source 192.0.2.1 --persistent"
+            ))
+        };
+        let expect = |nets: &[&str], sets: &[&str]| {
+            Some(SourceMatches {
+                nets: nets.iter().map(|net| net.parse().unwrap()).collect(),
+                sets: sets.iter().map(ToString::to_string).collect(),
+            })
+        };
+        // The form UniFi writes for the guard's rules.
+        let group =
+            "-o eth4 -m set --match-set UBIOS_fw_group_1 src -m comment --comment 00000001095216660486";
+        assert_eq!(read(group), expect(&[], &["UBIOS_fw_group_1"]));
+        assert_eq!(read("-o eth4"), expect(&[], &[]));
+        assert_eq!(read("! -o eth4"), expect(&[], &[]));
+        assert_eq!(
+            read("-s 198.51.100.10/32 -o eth4 -m set --match-set A src -m set --match-set B src"),
+            expect(&["198.51.100.10/32"], &["A", "B"])
+        );
+        // A comment is not a match.
+        assert_eq!(
+            read("-m comment --comment \"! -s 198.51.100.10/32 -d x\""),
+            expect(&[], &[])
+        );
+
+        for unsupported in [
+            "! -s 198.51.100.10/32 -o eth4",
+            "-o eth4 -m set ! --match-set A src",
+            "-o eth4 -m set --match-set A dst",
+            "-o eth4 -m set --match-set A src,dst",
+            "-s 198.51.100.10/32 -d 203.0.113.0/24 -o eth4",
+            "-s 198.51.100.10/32 -o eth4 -p udp -m udp --dport 123",
+            "-s 198.51.100.10/32 -o eth4 -m mark --mark 0x1",
+        ] {
+            assert_eq!(read(unsupported), None, "{unsupported}");
+        }
+        for (rule, supported) in [
+            ("-A POSTROUTING -j SNAT --to-source 192.0.2.1:1024-65535", true),
+            ("-A POSTROUTING -j SNAT --to-source 192.0.2.1-192.0.2.10", false),
+            (
+                "-A POSTROUTING -j SNAT --to-source 192.0.2.1-192.0.2.10:1024-65535",
+                false,
+            ),
+            ("-A INPUT -j SNAT --to-source 192.0.2.1", false),
+            // This chain could be called from INPUT only.
+            ("-A LOCAL_SNAT -j SNAT --to-source 192.0.2.1", false),
+        ] {
+            assert_eq!(parse_source_matches(rule).is_some(), supported, "{rule}");
+            // Removing the NAT exemption still counts every one of them.
+            assert!(
+                line_targets_snat_blackhole(rule, Ipv4Addr::new(192, 0, 2, 1)),
+                "{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_quoting_a_snat_rule_is_not_one() {
+        let both = BTreeSet::from([GW_A, GW_B]);
+        for comment in [
+            "was -j SNAT --to-source 192.0.2.1 before",
+            r#"was \"x\" -j SNAT --to-source 192.0.2.1 before"#,
+        ] {
+            for target in ["MASQUERADE", "SNAT --to-source 192.0.2.7"] {
+                let rule = format!(
+                    "-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m comment --comment \"{comment}\" -j {target}\n"
+                );
+                assert!(
+                    !line_targets_snat_blackhole(&rule, Ipv4Addr::new(192, 0, 2, 1)),
+                    "{rule}"
+                );
+                let coverage = snat_coverage(&rule, &[]);
+                assert!(!coverage.is_active(), "{rule}");
+                assert_eq!(
+                    gaps_for(&coverage, &["eth8"], 1).missing,
+                    missing(&[(Some("eth8"), &[GW_A, GW_B])])
+                );
+            }
+            let rule = format!(
+                "-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -m comment --comment \"{comment}\" -j SNAT --to-source 192.0.2.1\n"
+            );
+            assert_eq!(snat_coverage(&rule, &[]).covered_somewhere(&both), both, "{rule}");
+        }
+    }
+
+    #[test]
+    fn backstop_snat_coverage_needs_every_match_of_a_rule_and_adds_rules_up() {
+        let both = BTreeSet::from([GW_A, GW_B]);
+        let covered = |rules: &str| {
+            let sets = [("BOTH", "198.51.100.10\n203.0.113.1"), ("ONLY_B", "203.0.113.1")];
+            let lines: String = rules
+                .lines()
+                .map(|matches| {
+                    format!("-A UBIOS_POSTROUTING_USER_HOOK {matches} -j SNAT --to-source 192.0.2.1\n")
+                })
+                .collect();
+            let coverage = snat_coverage(&lines, &sets);
+            let somewhere = coverage.covered_somewhere(&both);
+            // The per-interface check agrees with the check `watch` uses.
+            let missing = gaps_for(&coverage, &["eth8"], 1).missing;
+            let on_eth8: BTreeSet<Ipv4Addr> = both
+                .iter()
+                .copied()
+                .filter(|ip| !missing.values().flatten().any(|m| m == ip))
+                .collect();
+            assert_eq!(somewhere, on_eth8, "{rules}");
+            somewhere
+        };
+        let only_a = BTreeSet::from([GW_A]);
+
+        // An address and a set in one rule: only sources in both.
+        assert_eq!(
+            covered("-s 198.51.100.10/32 -o eth8 -m set --match-set BOTH src"),
+            only_a
+        );
+        assert!(covered("-s 198.51.100.10/32 -o eth8 -m set --match-set ONLY_B src").is_empty());
+        // The same matches in two rules add up.
+        assert_eq!(
+            covered("-s 198.51.100.10/32 -o eth8\n-o eth8 -m set --match-set ONLY_B src"),
+            both
+        );
+        // No source restriction covers every source, a subnet the ones in it.
+        assert_eq!(covered("-o eth8"), both);
+        assert_eq!(covered("-s 198.51.100.0/24 -o eth8"), only_a);
+        // A rule that leaves some traffic out covers no source.
+        assert!(covered("-o eth8 -m set --match-set BOTH dst").is_empty());
+        assert!(covered("-s 198.51.100.10/32 -o eth8 -p udp").is_empty());
+        // `! -o +` matches no interface, so neither check counts its sources or reads its sets.
+        assert!(covered("! -o + -m set --match-set NOT_LISTED src").is_empty());
+        assert!(covered("! -o + -m set --match-set BOTH src").is_empty());
+        assert!(covered("! -o +").is_empty());
+        assert_eq!(
+            covered("! -o + -m set --match-set BOTH src\n-s 198.51.100.10/32 -o eth8"),
+            only_a
+        );
+        // With no uplink known, its sources are reported missing on every interface.
+        let nowhere = snat_coverage(
+            "-A UBIOS_POSTROUTING_USER_HOOK ! -o + -j SNAT --to-source 192.0.2.1\n",
+            &[],
+        );
+        assert_eq!(
+            gaps_for(&nowhere, &[], 1).missing,
+            missing(&[(None, &[GW_A, GW_B])])
+        );
+    }
+
+    #[test]
     fn backstop_snat_gaps_checks_each_wan_for_direct_rules_and_address_sets() {
         let sets = [
             ("UBIOS4fw_group_1", "198.51.100.10\n203.0.113.1"),
@@ -2667,7 +2843,8 @@ COMMIT
 -A UBIOS_POSTROUTING_USER_HOOK -o eth9 -m set --match-set UBIOS4fw_group_2 src -j SNAT --to-source 192.0.2.1
 ";
         let incomplete = snat_coverage(rules, &sets);
-        assert_eq!(incomplete.all_sources(), BTreeSet::from([GW_A, GW_B]));
+        let both = BTreeSet::from([GW_A, GW_B]);
+        assert_eq!(incomplete.covered_somewhere(&both), both);
         let gaps = gaps_for(&incomplete, &["eth8", "eth9"], 2);
         assert_eq!(gaps.missing, missing(&[(Some("eth9"), &[GW_B])]));
         assert_eq!(gaps.unknown, None);
