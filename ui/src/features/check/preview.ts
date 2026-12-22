@@ -360,7 +360,7 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
 
   // Step 5: checks of the answer.
   if (decision.kind === "allow" && profile.response_checks === "all") could.push("This profile checks every answer: names the answer points to and its addresses are still checked against the block lists, even after an allow.");
-  if (decision.kind === "none" && decision.exception) could.push("The exception covers this name only: names the answer points to and its addresses are still checked against the block lists.");
+  if (decision.kind === "none" && decision.exception) could.push("The exception does not cover the answer: names it points to and its addresses are still checked against the block lists.");
   if (decision.kind === "none" && !decision.exception) could.push("The answer is checked too: a rule can match a name the answer points to, or an address in it.");
   // A pattern rule Explain did not read can be an exception or a block: it can change any of these statements.
   could.push(

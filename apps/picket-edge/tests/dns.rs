@@ -5489,6 +5489,18 @@ async fn answers_are_checked_after_a_blocklist_exception() {
 async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
     let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
         let alias = m.qname.replace("ok.example", "alias.example");
+        // One name has a listed address and nothing else, others a listed hint or service target.
+        if m.qname.starts_with("addr.") {
+            return Act::Answer(Ans::records(vec![a(&m.qname, "198.51.100.7", 60)]));
+        }
+        if m.qtype == 65 {
+            let (target, hint) = if m.qname.starts_with("hint.") {
+                (".", "198.51.100.7")
+            } else {
+                (alias.as_str(), "192.0.2.1")
+            };
+            return Act::Answer(Ans::records(vec![https(&m.qname, 1, target, &[hint], 60)]));
+        }
         Act::Answer(Ans::records(vec![
             cname(&m.qname, &alias, 60),
             a(&alias, "192.0.2.1", 60),
@@ -5522,6 +5534,7 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
                         "||ok.example^",
                         "@@||ok.example^",
                         "||alias.example^",
+                        "||198.51.100.7^",
                         "@@||tried.alias.example^",
                         "@@||cold.alias.example^",
                     ],
@@ -5541,15 +5554,18 @@ async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
     for policy in ["skip_after_allow", "all"] {
         cfg["profiles"]["default"]["response_checks"] = policy.into();
         env.set_config(&cfg).await;
-        for (name, blocked) in [
-            ("excepted", true),
-            ("allowed", policy == "all"),
-            ("temp", false),
-            ("fine", false),
-            ("tried", false),
-            ("cold", false),
+        for (name, qtype, blocked) in [
+            ("excepted", 1, true),
+            ("allowed", 1, policy == "all"),
+            ("addr.allowed", 1, policy == "all"),
+            ("hint.allowed", 65, policy == "all"),
+            ("target.allowed", 65, policy == "all"),
+            ("temp", 1, false),
+            ("fine", 1, false),
+            ("tried", 1, false),
+            ("cold", 1, false),
         ] {
-            let m = udp_q(env.dns(), &Q::new(&format!("{name}.ok.example"), 1)).await;
+            let m = udp_q(env.dns(), &Q::new(&format!("{name}.ok.example"), qtype)).await;
             assert_eq!(m.ede_codes().contains(&15), blocked, "{name} {policy}");
         }
     }
