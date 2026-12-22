@@ -74,7 +74,7 @@ async fn replay_drops_the_patterns_the_compiler_dropped() {
         &s.c,
         "bundles",
         "trial-big",
-        json!({"id": "trial-big", "name": "trial-big", "feeds": [{"feed": "f-big"}]}),
+        json!({"id": "trial-big", "name": "trial-big", "pattern_budget_mib": 32, "feeds": [{"feed": "f-big"}]}),
     )
     .await;
     build(&s.c, "trial-big").await.expect("trial-big head");

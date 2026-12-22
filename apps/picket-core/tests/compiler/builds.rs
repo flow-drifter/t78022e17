@@ -1136,43 +1136,43 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
 const ORACLE_HEADS: &[(&str, &str)] = &[
     (
         "block 1",
-        "52b3d951ac0106020d4c75b4b4eb24c475e4f504670d797ab53aa8ef61ec6aae",
+        "15e427014f5db8f3bc392b5ea569831dc49bd9b240303989a91eab284cc0138d",
     ),
     (
         "allow 1",
-        "51d3a626b45c47a896034c637a59272845e200531fd52dc349b0957ac15559f3",
+        "e8a64b48df0cea7704b07e932e79ef87ccee802a1e246ed17f68e3450b6800ee",
     ),
     (
         "block 2",
-        "f0063380fd6dbd6257b4137d0981de9bcc1dd6194bc0ba6c53f0325c6d36dc24",
+        "e2a98dac71b6e70a885bb7905f27cb4d933a47e8088803bdc0693bf3f549bc8b",
     ),
     (
         "block 3",
-        "2dd361df8f23b189d1cf1e3eddce97284fad8c5ed5ea15b0f92f33f6e6a1e70d",
+        "ac608f42c621fd36cfe748ce3352baf8ae2c061cbdde2f35355492ede29ebf5c",
     ),
     (
         "block 4",
-        "528605e4f7da6520be6f4dc33b332818f0028535f7350ccce0828498d011e48a",
+        "7dbc13036e9f2167915f2b0bc1021459306f0327ecf4f1440b074789a0e1f013",
     ),
     (
         "block 5",
-        "ae25adef89872213d4e54fd9af6a60228ba35b4b84e26b749e3c9de76c491ec5",
+        "06897067d891272768111a92bba5db6363ab6effa7867acff63163157aa6e839",
     ),
     (
         "block 6",
-        "5d8057f55add3e64d68fbdd5adcfab9adbb3c2d21aa3284f86b90ff6a4f0bb5c",
+        "8fe145f0e746a4ee75a8cf0cb13ba868c5fa74ec323aaba94e36f3affc75e789",
     ),
     (
         "block 7",
-        "6db046bbb3b6ff03417d2e3998a3f62308062e6823d8aa6afa400f474d197aad",
+        "9c3eb0be23086fabb8ddcf2671fd0f81c17e08a0251e57c21d6c822d9c75ceef",
     ),
     (
         "block 8",
-        "eae9a2ea298a5053182f1d1f0775e70ad8a9ad165dd9df16d33337e61c3b1459",
+        "cf7df99945f15e416c1e2ea83c11d0154b915d4ebc6d479d3a0cf08bd663bab0",
     ),
     (
         "allow 8",
-        "0a13ee619461bfb2a353721c64ac5349f7a93d6bd4b08f5698c2f5ff8a0f2bb3",
+        "68daa347191ecce8734a1480cd1de058ff877a137a627ee59af194ef1a469268",
     ),
 ];
 
@@ -1194,7 +1194,8 @@ const ORACLE_HEADS: &[(&str, &str)] = &[
 /// non-rich heads unchanged). Recording the effective pattern budget in each head
 /// changed all ten ids in #1697, with the stored entries unchanged. The format-7 ids followed
 /// feed-local exceptions (docs/decisions/0310-feed-local-exceptions.md): a block bundle holds
-/// exclusions instead of allows. The stored entries are unchanged.
+/// exclusions instead of allows. The stored entries are unchanged. All ten changed again when the
+/// default pattern budget, which each head records, became 224 MiB (#1716).
 ///
 /// A head id does not hold the feeds' entries themselves, so those are compared as well
 /// ([`ORACLE_ENTRIES`]): every entry the feeds have stored at the end, open or closed, is what

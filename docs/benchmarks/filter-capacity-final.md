@@ -1,16 +1,17 @@
 # Filter capacity and decisions after the parser and compiler changes
 
 The final comparison for #1706 and the evidence for the default budgets in #1716. It repeats the
-[baseline](filter-capacity-baseline.md) on `main` at `29df0748b41eb52058ab06c76c7e72aed719b8d5`, after #1707 to #1715, #1727 and
-#1730.
+[baseline](filter-capacity-baseline.md) after #1707 to #1715, #1727 and #1730. The capacity figures and the
+bundle checks ran on this pull request's commit `10fe27a2`, with its own defaults and the service limits of
+#1744. The parser comparison, the smaller setups and the correction ran on `main` at `29df0748`.
 
 **These are x86-64 results from a development machine. They are not Cloud Gateway Fiber results.** The
 checks that need a gateway are in #1755.
 
 ## Findings
 
-- **No name passes that a list on its own would block**, and none is blocked by the bundle alone, in the
-  full mix. Checked on 399,198 names at the old settings and at the new defaults.
+- **No name or address passes that a list on its own would block**, and none is blocked by the bundle
+  alone, in the full mix. Checked on 399,198 names and more, at the old settings and at the new defaults.
 - **A correction decides alike** in an incremental and a fresh build.
 - **Core builds the full mix in about four minutes.** The baseline did not finish in two hours.
 - **The bundle is slightly smaller:** 249.7 MiB at the new defaults, against 262.3 MiB.
@@ -28,16 +29,17 @@ checks that need a gateway are in #1755.
 Budgets that are set explicitly are kept. The shared library fallback stays at 32 MiB. The other limits
 are unchanged.
 
-- **512 MiB** keeps the process at 524 MiB or less while every shard is replaced, almost 200 MiB below
-  `MemoryHigh` ([edge memory limits](edge-memory-limits.md)). 384 MiB is too small for the mix with
-  5 million more names. 600 MiB and more is not safe.
+- **512 MiB** keeps the process at 517 MiB or less while every shard is replaced, 200 MiB below
+  `MemoryHigh` ([edge memory limits](edge-memory-limits.md)). The planner refuses the mix with 5 million
+  more names at 384 MiB: its first load needs 387 MiB and a pattern change 411. 600 MiB and more is not
+  safe.
 - **What 512 MiB costs:** when a profile change and a full replacement arrive together, the edge uses its
-  degraded mode, in which answers can briefly differ during the switch. Three runs completed with the
-  process at up to 508 MiB (`cd45e38e`). At 576 MiB the same change ran normally.
-- **224 MiB** holds the mix with room to grow. It admits 168 MiB of pattern cost. The mix needs a budget of
-  97 MiB to stay below the 80% warning, by Core's own estimate. A budget is a limit: only the patterns a
-  bundle has take memory.
-- **Core** reached 737 MiB with explain requests run eight at a time, inside a 2 GiB limit.
+  degraded mode, in which answers can briefly differ during the switch. Three runs on `cd45e38e` completed
+  with the process at up to 508 MiB. One run at 576 MiB used the normal mode.
+- **224 MiB** holds the mix with room to grow. It admits 168 MiB of pattern cost. The mix needs a budget
+  of 97 MiB to stay below the 80% warning, by Core's own estimate. A budget is a limit: only the patterns
+  a bundle has take memory.
+- **Core** reached up to 670 MiB with explain requests run eight at a time, inside its 2 GiB limit.
 
 ## Capacity
 
@@ -50,20 +52,27 @@ The 114-list mix in one block bundle, 224 MiB pattern budget unless stated.
 | Bundle | 262.3 MiB | 260.7 MiB | 249.7 MiB |
 | Bundle at a 32 MiB pattern budget | 245.2 MiB | | 235.4 MiB |
 | Patterns left out at 32 MiB | 3,203 | | 2,523 |
-| Edge process, first load | 265 MiB | 263 MiB | 251 MiB |
-| Edge process, pattern replacement | 293 MiB | 288 MiB | 281 MiB |
-| Core, highest RSS in a fresh build | 306 MiB | 323 MiB | 301 MiB |
-| Import | 198 s | 161 s | 164 s |
-| Fresh build | Over 2 hours, or 365 s with a local change | 248 s | 235 s |
-| One wildcard added | 4 s | 3.4 s | 3.2 s |
-| 50,000 names added | 24 s | 4.1 s | 4.1 s |
-| Every name rebuilt, bundle in use | Unfinished after 89 minutes | 293 s | 277 s |
+| Edge process, first load | 265 MiB | 263 MiB | 252 MiB |
+| Edge process, pattern replacement | 293 MiB | 288 MiB | 275 MiB |
+| Edge process, every shard replaced | 503 MiB | 517 MiB | 501 MiB |
+| Core, highest RSS in a fresh build | 306 MiB | 334 MiB | 310 MiB |
+| Core, explains eight at a time | 788 MiB | 670 MiB | 640 MiB |
+| Import | 198 s | 158 s | 160 s |
+| Fresh build | Over 2 hours, or 365 s with a local change | 242 s | 225 s |
+| One wildcard added | 4 s | 3.3 s | 3.1 s |
+| 50,000 names added | 24 s | 3.8 s | 3.9 s |
+| Every name rebuilt, bundle in use | Unfinished after 89 minutes | 282 s | 268 s |
 
 - **Old settings** read names exactly and keep bare addresses, as the baseline did. **New defaults** are
   what a new import gets: the detected format, subdomains covered for Plain lists, and bare addresses
   ignored in lists of names.
-- Every list was downloaded from a local HTTPS server and imported as a downloaded feed. The baseline
-  used manual feeds with a downloaded feed's rule policy. Its parser read both kinds alike.
+- Every list was downloaded from a local HTTPS server and imported as a downloaded feed. The baseline used
+  manual feeds with a downloaded feed's rule policy. Its parser read both kinds alike.
+- The new runs add one small feed with a single wildcard, used for the pattern changes. It is left out of
+  the pattern counts, except that 2,523 is out of 4,602.
+- A second bundle of the same size was refused at 512 MiB, because the change would peak at 554 MiB. The
+  first kept working.
+- Core ran its explain requests inside a 2 GiB service limit. The builds had no limit.
 - Edge figures are process memory, sampled every 100 ms. Times are approximate, because other work was
   running on the machine.
 
@@ -92,15 +101,23 @@ Each list was matched alone, with its exceptions as plain allows. That uses none
 exceptions into exclusions. The bundle is the one Core published and an edge stored. A name should be
 blocked by the bundle exactly when some list alone blocks it.
 
-| Lists | Names | Blocked by a list only | Blocked by the bundle only |
-| --- | ---: | ---: | ---: |
-| All 114, old settings | 399,198 | 0 | 0 |
-| All 114, new defaults | 399,198 | 0 | 0 |
-| The seven with exceptions | 62,259 | 0 | 3 |
-| AdGuard DNS filter alone | 62,259 | 0 | 246 |
+| Lists | Checked | Blocked by a list only | Blocked by the bundle only |
+| --- | --- | ---: | ---: |
+| All 114, both settings | 399,198 names from the lists | 0 | 0 |
+| All 114, both settings | 3,078 names built from every exception | 0 | 0 |
+| All 114, both settings | 403 names and 2,790 addresses, see below | 0 | 0 |
+| The seven with exceptions | 62,259 names | 0 | 3 |
+| AdGuard DNS filter alone | 62,259 names | 0 | 246 |
 
-- The names include up to 2,500 from each list with a name below each, and names built from every
-  exception. As a control, comparing the bundle with lists read at other settings found 6,550 differences.
+- **Names from the lists:** up to 2,500 of each list, and a name below each.
+- **Names from exceptions:** each exception's own name, fillings of each `*`, and names below, above and
+  beside it. The two smaller setups use these and the baseline's names.
+- **Addresses and answers:** addresses in and next to every address rule, and every alias and address in the
+  recorded answers described below. A final answer blocks when any of its targets does, so these decide
+  whole answers too.
+- **Control:** comparing the bundle with lists read at other settings found 6,550 differences.
+- **Limits of the check:** both sides use the same parser and the same rule matching, so a mistake shared by
+  both would not show. Rules limited to a client or record type were not exercised.
 - **No unintended pass.** Every extra block has an exception that Core reports as not applied.
 
 ### Exceptions that are not applied
@@ -125,7 +142,7 @@ Core does not mark the third as meeting a block at its own name (#1754).
 
 | Effect | Full mix, new defaults | AdGuard alone |
 | --- | ---: | ---: |
-| Exceptions not applied: extra blocks | 0 of 407,179 names | 246 of 62,259 names |
+| Exceptions not applied: extra blocks | 0 of 3,078 names from exceptions | 246 of 62,259 names |
 | Pattern budget at 32 MiB: blocks lost | 17 of 59,475 names | Not measured |
 | Checking the whole answer: extra blocks | 0 of 239 names | 40 of 239 names |
 
@@ -158,6 +175,11 @@ The other had no cold shards and kept all of them in memory. Both blocked as exp
 ## Not covered
 
 - Rollback at this scale. The activation gates in CI cover it with small bundles.
+- A temporary exception layer over its own 32 MiB limit at this scale. A block bundle no longer needs a
+  layer for its exceptions. An edge test covers the limit
+  (`gateway_uses_the_published_pattern_budget_without_raising_the_layer_limit`).
+- A first build with cold storage while its dry run is pending, a restart with cold storage and drive
+  failure (#1755).
 - Lookup scopes and historical attribution in Core at this scale.
-- Drive failure, and everything else that needs a gateway (#1755).
+- Everything else that needs a gateway (#1755).
 - Two full-size bundles do not fit reliably in the edge's memory (#1752).

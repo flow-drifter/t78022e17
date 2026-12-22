@@ -128,7 +128,7 @@ pattern budget took it to 788 MiB. No run here tested Core under either limit.
   lists. The edge started on the first layout and moved to the second. For the threshold table, the first
   layout's files were written inside the service, so their page cache counts against it.
 - The 5 million names are generated and are in none of the lists.
-- Not tested: the default 32 MiB pattern budget, real DNS traffic, large DNS caches, lookup providers and
+- Not tested: real DNS traffic, large DNS caches, lookup providers and
   verdict sets. The two-bundle and single-bundle shard replacements were repeated 3 to 11 times on
   `cd45e38e`. Other cases ran once or twice.
 - Still unverified, because only a gateway can show them: memory pressure and DNS latency on the device,

@@ -1069,7 +1069,7 @@ try {
   await group("Limits per device");
   await byLabel("Queries per second").fill("125");
   await group("Memory");
-  await byLabel("Bundles (MiB)").fill("512");
+  await byLabel("Bundles (MiB)").fill("640");
   await save();
   assert.match(await panel(), /Main edge/);
   assert.doesNotMatch(await panel(), /Per device|Bundle budget/);
@@ -1077,7 +1077,7 @@ try {
   assert.match(await dns.innerText(), /Kids/);
   assert.equal(await alias.inputValue(), "Home gateway");
   assert.equal(await byLabel("Queries per second").inputValue(), "125");
-  assert.equal(await byLabel("Bundles (MiB)").inputValue(), "512");
+  assert.equal(await byLabel("Bundles (MiB)").inputValue(), "640");
 
   await filterOverrides.click();
   assert.equal(await filterOverrides.innerText(), "2 overrides");
