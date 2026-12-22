@@ -2138,8 +2138,8 @@ impl FwClient {
             let now = self.now_s();
             let mut sh = self.shadow();
             let repaired = op.epoch != self.repairs(op.key.set);
-            if *res == OpResult::Ok && !repaired {
-                sh.settle(&op.key, op.tag);
+            if *res == OpResult::Ok && !repaired && sh.settle(&op.key, op.tag) {
+                sh.landed(&op.key, op.until, now);
             }
             // The flight leaves `inflight`, and its ack's owner is decided, under the inflight lock,
             // which every observation of the table holds ([`Self::observe`]): one made meanwhile
@@ -2362,8 +2362,8 @@ impl FwClient {
             // A shortening that didn't land (failed, or lost with the connection) leaves the
             // kernel's longer entry for the reconcile that follows, which skips keys changed
             // since its dump began, in whole seconds: one at once would skip this key, so let it
-            // compare the key. A later change stamps the key again; an op still out for it at
-            // most makes the reconcile send what the map holds once more.
+            // compare the key. A later change stamps the key again, and so does the ack of an
+            // `ensure` queued behind this one ([`Shadow::landed`]).
             if op.shortening && *res != OpResult::Ok {
                 sh.mark_seeded(&op.key);
             }
@@ -4739,7 +4739,14 @@ impl FwClient {
             }
             sh.upsert_dns(k, exp, owner, Some(owner), now);
             sh.unconfirm(&k);
-            out.ensure(sh, k, exp, now);
+            // The previous owner's answer may still have its `ensure` out, and the kernel hold its
+            // longer expiry although the map had no entry: the backfill is cleanup then, as a
+            // forced re-send is ([`Self::reconcile_key`]).
+            if self.inflight().get(&k).is_some_and(Flight::awaits_correction) {
+                out.ensure_shortening(sh, k, exp, now);
+            } else {
+                out.ensure(sh, k, exp, now);
+            }
         }
     }
 
