@@ -1,1 +1,6 @@
 # OSV-Scanner's exceptions (scripts/check-osv.sh). Each needs an id and a reason.
+
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+effectiveUntil = 2027-02-01
+reason = "The UniFi icon importer accepts only JPEG and PNG and never calls Pillow's ImageMath division or modulo. Remove when a patched Pillow is locked."
