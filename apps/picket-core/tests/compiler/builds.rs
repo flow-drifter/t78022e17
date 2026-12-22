@@ -16,7 +16,7 @@ use picket_core::scheduler::HeavyJob;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-async fn core() -> Core {
+pub(super) async fn core() -> Core {
     let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
     c.state
         .compiler
@@ -1605,7 +1605,7 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
 }
 
 /// Builds `bundle` and drives its tiering to a fixed point ([`settle_tiered`]).
-async fn build_tiered(c: &Core, bundle: &str) -> Option<String> {
+pub(super) async fn build_tiered(c: &Core, bundle: &str) -> Option<String> {
     c.state.compiler.request(
         &picket_core::compiler::BuildCx::of(&c.state),
         bundle,
@@ -1945,7 +1945,7 @@ type CanonicalKey = (
 );
 type CanonicalRun = (picket_bundle::ips::IpShardId, u128, u128, u16, Option<String>);
 
-fn canonical_bundle_state(
+pub(super) fn canonical_bundle_state(
     c: &Core,
     bundle: &str,
     head_id: &str,
@@ -2722,8 +2722,7 @@ async fn paged_ip_fold_preserves_coverage_across_empty_compiled_groups() {
         ipfold_steps >= 10,
         "expected many ipfold steps under step_rows=1, got {ipfold_steps}"
     );
-    // It adds an exception, whose build compares every key.
-    assert_eq!(last_build(&paged, "ip-paged").await.1, "full");
+    assert_eq!(last_build(&paged, "ip-paged").await.1, "incremental");
     assert_eq!(
         h_paged_2, h_unpaged_2,
         "incremental paged build must match unpaged head"

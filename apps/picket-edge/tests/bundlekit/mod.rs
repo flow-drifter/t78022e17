@@ -51,6 +51,24 @@ pub fn compile(lines: &[&str]) -> Compiled {
     )
 }
 
+/// The rules of a block bundle with several feeds, each line with its feed's index.
+pub fn compile_feeds(lines: &[(usize, &str)]) -> Compiled {
+    let (feeds, rules) = parse_feeds(lines);
+    let mut o = CompileOptions::new(BundlePurpose::Block, None);
+    let ids: Vec<String> = feeds.iter().map(usize::to_string).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    o.feeds = Some(&ids);
+    compile_rules(&rules, &o)
+}
+
+/// [`parse_rules`] with each rule's feed.
+pub fn parse_feeds(lines: &[(usize, &str)]) -> (Vec<usize>, Vec<Rule>) {
+    lines
+        .iter()
+        .flat_map(|(f, l)| parse_rules(&[l]).into_iter().map(|r| (*f, r)))
+        .unzip()
+}
+
 /// Keys whose reversed name contains one of `cold` go to the cold part.
 pub fn cold_if(cold: &'static [&'static str]) -> impl Fn(&str, Flags) -> Part {
     move |k: &str, _f: Flags| {
@@ -79,11 +97,20 @@ pub fn build_sharded(
     part_of: Option<PartOf<'_>>,
     max_shard_keys: u64,
 ) -> BuiltBundle {
-    let c = compile(lines);
+    build_compiled(name, &compile(lines), part_of, max_shard_keys)
+}
+
+/// [`build_sharded`] of compiled rules.
+pub fn build_compiled(
+    name: &str,
+    c: &Compiled,
+    part_of: Option<PartOf<'_>>,
+    max_shard_keys: u64,
+) -> BuiltBundle {
     let mut o = BuildOptions::new(name, BundlePurpose::Block);
     o.part_of = part_of;
     o.max_shard_keys = max_shard_keys;
-    build(&c, &o).unwrap()
+    build(c, &o).unwrap()
 }
 
 /// The next version as deltas over `prev` (same shard directories; hot and cold keys diffed per
@@ -98,7 +125,27 @@ pub fn incremental(
     part_of: Option<PartOf<'_>>,
     seq: u64,
 ) -> (Head, Store, BTreeMap<String, Value>, BTreeMap<String, Value>) {
-    let c2 = compile(lines);
+    incremental_to(
+        prev_head,
+        prev_blobs,
+        prev_hot,
+        prev_cold,
+        &compile(lines),
+        part_of,
+        seq,
+    )
+}
+
+/// [`incremental`] to compiled rules.
+pub fn incremental_to(
+    prev_head: &Head,
+    prev_blobs: &Store,
+    prev_hot: &BTreeMap<String, Value>,
+    prev_cold: &BTreeMap<String, Value>,
+    c2: &Compiled,
+    part_of: Option<PartOf<'_>>,
+    seq: u64,
+) -> (Head, Store, BTreeMap<String, Value>, BTreeMap<String, Value>) {
     let mut store = prev_blobs.clone();
     let mut rich = RichBuilder::from_previous(&prev_blobs[prev_head.segment(RICH).unwrap()]).unwrap();
     rich.set_entities(c2.entities.clone());

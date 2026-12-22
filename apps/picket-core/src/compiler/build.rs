@@ -6,6 +6,7 @@
 //! | setup | definition, snapshot runs, mode, previous head, bundle-wide inputs (rewrite ranks, entities) |
 //! | order | urlfilter's exact filing when two rewrites can match one query: the bundle in bundle order, a page per step ([`OrderPass`]) |
 //! | collect | the changed entries' keys (or every key) into the build's changed keys ([`super::keyset::BuildKeys`]), guardrail checks |
+//! | above | the keys above the changed exceptions' names, compiled to see which the expand phase takes ([`Above`]) |
 //! | expand | each changed key's listed descendants (a prefix scan of the feeds' keys), bounded keys per step |
 //! | keys | per chunk of changed keys: compile, place (hot/cold), prune, diff → the build's ops |
 //! | ips, ipfold | the IP rules staged a page per step, then folded into runs a page per step ([`super::ipfold`]), when they may have changed |
@@ -40,13 +41,14 @@ use picket_bundle::Head;
 use picket_bundle::hash::{KeyHash, bundle_hash_seed};
 use picket_bundle::rich::RichBuilder;
 use picket_bundle::shard_dir::ShardDir;
-use picket_rules::compile::{Part, covering_subs, is_subsumed};
+use picket_rules::compile::{KeyValue, Part, covering_subs, is_subsumed};
+use picket_rules::exclusion::anchor;
 use picket_rules::{Flags, RuleType};
 
 use super::BuildCx;
 use super::compile::{self, Action, BundleWide, CompileCounts};
 use super::guard::Findings;
-use super::keyset::{BuildKeys, KeySet, Keys, Op, Seed};
+use super::keyset::{BuildKeys, KeySet, KeyState, Keys, Op, Seed};
 use super::source::{self, View};
 use super::spec::{self, Runs, Spec};
 use super::store::{self, BuildState};
@@ -104,14 +106,12 @@ impl Mode {
 #[derive(Clone, Debug, Default)]
 pub struct Touched {
     pub pattern: bool,
-    /// An exception pattern was added ([`picket_rules::badfilter::is_pattern_exception`]): the
-    /// cross-feed scan checks it against every key, not only the changed ones.
+    /// An exception pattern was added ([`picket_rules::badfilter::is_pattern_exception`]), or a
+    /// `$badfilter` rule on one changed: the cross-feed scan checks it against every key, not only
+    /// the changed ones.
     pub pattern_exception: bool,
     pub ip: bool,
     pub browser: bool,
-    /// An exception of a bundle whose feeds keep theirs to themselves changed, or a `$badfilter`
-    /// rule on one: it can change the feed's blocks at, above and below its name.
-    pub local_exception: bool,
     /// The member feeds that lost a compiled rule: the cross-feed scan's counts of what they
     /// held may have dropped.
     pub removed_from: BTreeSet<String>,
@@ -243,6 +243,8 @@ pub struct Ctx {
     pub pattern_pass: Option<super::assemble::PatternPass>,
     pub patterns: Option<super::assemble::PatternOutcome>,
     pub assembly: Option<super::assemble::Assembly>,
+    /// The keys above the names of the changed exceptions (an incremental build).
+    above: Above,
     /// Persistent ordered reader reused across `Phase::Expand` steps (dropped on exit).
     expand_src: Option<OrderedEntries>,
     /// Persistent ordered reader reused across `Phase::Keys` steps (dropped on exit).
@@ -250,6 +252,45 @@ pub struct Ctx {
     /// Committed ancestor kept states cached across `Phase::Keys` steps (bounded by
     /// [`ANCESTOR_CACHE_CAP`], strictly isolated from an uncommitted chunk's `local` map).
     ancestor_cache: HashMap<String, Option<(Part, Flags)>>,
+}
+
+/// The keys above the names of an incremental build's changed exceptions. A feed's exception for
+/// `x.example.com` changes the exclusions its block at `example.com` carries, so each name above
+/// is compiled again. The keys below that block follow only when it no longer covers what it did
+/// (a plain block that gets its first exclusion prunes nothing); otherwise an edit under one name
+/// would read every key of `com` whenever a feed blocks `com`.
+#[derive(Default)]
+struct Above {
+    /// Reversed names still to look at, ancestors first. With a name come all those above it.
+    names: BTreeSet<String>,
+    /// The new kept state of the names looked at.
+    kept: HashMap<String, Option<(Part, Flags)>>,
+    /// The names to compile without the keys below them: changed keys once the expand phase, which
+    /// takes every changed key as a root, is over.
+    alone: Vec<String>,
+    /// More than [`MAX_ABOVE`] names: every key is compared instead.
+    too_many: bool,
+}
+
+/// The most names above changed exceptions a build looks at one by one.
+const MAX_ABOVE: usize = 200_000;
+
+impl Above {
+    /// Adds every name above `key` (a reversed name).
+    fn add(&mut self, key: &str) {
+        self.too_many |= self.names.len() >= MAX_ABOVE;
+        if self.too_many {
+            self.names.clear();
+            return;
+        }
+        let mut s = key;
+        while let Some(i) = s.rfind('.') {
+            s = &s[..i];
+            if !self.names.insert(s.to_string()) {
+                break;
+            }
+        }
+    }
 }
 
 /// Counts a build reports (stats_json).
@@ -272,6 +313,7 @@ enum Phase {
     Wide,
     Order,
     Collect(CollectAt),
+    Above,
     Expand(ExpandAt),
     Keys {
         cursor: String,
@@ -351,6 +393,7 @@ impl BuildJob {
             Phase::Wide => "wide",
             Phase::Order => "order",
             Phase::Collect(_) => "collect",
+            Phase::Above => "above",
             Phase::Expand(_) => "expand",
             Phase::Keys { .. } => "keys",
             Phase::Ips => "ips",
@@ -386,6 +429,7 @@ impl BuildJob {
             Phase::Wide => self.wide().await?,
             Phase::Order => self.order().await?,
             Phase::Collect(at) => self.collect(at).await?,
+            Phase::Above => self.above().await?,
             Phase::Expand(at) => self.expand(at).await?,
             Phase::Keys { cursor } => self.keys(cursor).await?,
             Phase::Ips => {
@@ -743,6 +787,7 @@ impl BuildJob {
             pattern_pass: None,
             patterns: None,
             assembly: None,
+            above: Above::default(),
             expand_src: None,
             keys_src: None,
             ancestor_cache: HashMap::new(),
@@ -798,6 +843,12 @@ impl BuildJob {
         if let Some(r) = ctx.rich.as_mut() {
             r.set_entities(wide.entities.clone());
         }
+        // A feed that comes to have too many exceptions, or no longer has, starts or stops applying
+        // every one of them, not only those that changed: every key is compared.
+        if ctx.mode == Mode::Incremental && ctx.state.exceptions_left_out != wide.too_many.feeds {
+            ctx.mode = Mode::Full;
+        }
+        ctx.state.exceptions_left_out.clone_from(&wide.too_many.feeds);
         ctx.order = wide.exact_orders.then(|| OrderPass {
             filer: picket_rules::order::OrderFiler::default(),
             wanted,
@@ -957,15 +1008,9 @@ impl BuildJob {
             return Ok(Phase::Collect(at));
         }
         let ctx = self.ctx()?;
-        if ctx.mode == Mode::Incremental && ctx.touched.local_exception {
-            // The keys it concerns aren't bounded yet: every key is compared, and only those that
-            // differ are published.
-            ctx.mode = Mode::Full;
-            return Ok(Phase::Collect(CollectAt::start()));
-        }
         let Some(m) = ctx.spec.members.get(at.member).cloned() else {
             return Ok(match ctx.mode {
-                Mode::Incremental => Phase::Expand(ExpandAt::default()),
+                Mode::Incremental => Phase::Above,
                 Mode::Fresh | Mode::Full => Phase::Keys {
                     cursor: String::new(),
                 },
@@ -1114,20 +1159,34 @@ impl BuildJob {
             if !added && !ctx.touched.removed_from.contains(&m.feed) {
                 ctx.touched.removed_from.insert(m.feed.clone());
             }
-            ctx.touched.local_exception |=
-                ctx.spec.isolates_feeds() && Flags(flags).intersects(Flags::ALL_ALLOW);
             let t = source::touch(kind, key, rt.as_str(), flags, value_json);
             if let Some(k) = t.key {
                 keys.push(k);
             }
             ctx.touched.pattern |= t.pattern;
             ctx.touched.ip |= t.ip;
-            if added
-                && t.pattern
+            if ctx.mode == Mode::Incremental
+                && ctx.spec.isolates_feeds()
+                && Flags(flags).intersects(Flags::ALL_ALLOW)
+                && let Some(name) = picket_rules::Rule::from_stored(rt.as_str(), kind, key, flags, value_json)
+                    .ok()
+                    .as_ref()
+                    .and_then(anchor)
+            {
+                // The feed's own blocks at the name, above it and below it.
+                let k = name.reversed();
+                ctx.above.add(&k);
+                keys.push(k);
+                // `@@|192.0.2.1^|` exempts the address from the feed's ranges too.
+                ctx.touched.ip |= name.as_str().parse::<std::net::Ipv4Addr>().is_ok();
+            }
+            // A `$badfilter` rule on an exception pattern puts it in or out of force.
+            if t.pattern
                 && !ctx.touched.pattern_exception
                 && Flags(flags).intersects(Flags::ALL_ALLOW)
-                && picket_rules::Rule::from_stored(rt.as_str(), kind, key, flags, value_json)
-                    .is_ok_and(|r| picket_rules::badfilter::is_pattern_exception(&r))
+                && picket_rules::Rule::from_stored(rt.as_str(), kind, key, flags, value_json).is_ok_and(|r| {
+                    r.is_badfilter() || added && picket_rules::badfilter::is_pattern_exception(&r)
+                })
             {
                 ctx.touched.pattern_exception = true;
             }
@@ -1193,9 +1252,7 @@ impl BuildJob {
         };
         if !dns_mask.iter().any(|&b| b) {
             ctx.expand_src = None;
-            return Ok(Phase::Keys {
-                cursor: String::new(),
-            });
+            return self.expanded().await;
         }
         let mut ordered = match ctx.expand_src.take() {
             Some(src) => src,
@@ -1227,12 +1284,60 @@ impl BuildJob {
         if !added.is_empty() {
             self.insert_descendants(added).await?;
         }
-        Ok(match next {
-            Some(at) => Phase::Expand(at),
-            None => Phase::Keys {
-                cursor: String::new(),
-            },
+        match next {
+            Some(at) => Ok(Phase::Expand(at)),
+            None => self.expanded().await,
+        }
+    }
+
+    /// Ends the expand phase: the keys compiled without those below them join the changed keys.
+    async fn expanded(&mut self) -> Result<Phase> {
+        let alone = std::mem::take(&mut self.ctx()?.above).alone;
+        if !alone.is_empty() {
+            self.insert_descendants(alone).await?;
+        }
+        Ok(Phase::Keys {
+            cursor: String::new(),
         })
+    }
+
+    /// Looks at a page of the keys above the changed exceptions ([`Above`]).
+    async fn above(&mut self) -> Result<Phase> {
+        if std::mem::take(&mut self.ctx()?.above.too_many) {
+            // Every key of the head, and in the expand phase every listed key below one: a key
+            // the head lacks is below the one that covers it, or at or below a changed name.
+            let (bundle, keyset) = (self.bundle.clone(), self.cx.keys.clone());
+            let added = self
+                .cx
+                .db
+                .read(move |c| keyset.build(c, &bundle, false).seed(Seed::All))
+                .await?;
+            self.ctx()?.stats.changed_keys += added as u64;
+        }
+        if self.ctx()?.above.names.is_empty() {
+            return Ok(Phase::Expand(ExpandAt::default()));
+        }
+        let input = self.key_input()?;
+        let limit = self.cx.compiler.step_rows(KEYS_PER_STEP);
+        let ctx = self.ctx()?;
+        let mut above = std::mem::take(&mut ctx.above);
+        let mut ordered = match ctx.keys_src.take() {
+            Some(src) => src,
+            None => View::new(&input.entries, &input.spec, &input.runs).open_ordered()?,
+        };
+        let (above, ordered, added) = self
+            .cx
+            .db
+            .read(move |c| {
+                let added = above_pass(c, &input, &mut above, &mut ordered, limit)?;
+                Ok::<_, anyhow::Error>((above, ordered, added))
+            })
+            .await?;
+        let ctx = self.ctx()?;
+        ctx.stats.changed_keys += added as u64;
+        ctx.above = above;
+        ctx.keys_src = Some(ordered);
+        Ok(Phase::Above)
     }
 
     /// Adds descendants found by an expand step to the changed keys.
@@ -1242,17 +1347,17 @@ impl BuildJob {
         Ok(())
     }
 
-    /// Compiles one chunk of changed keys (bundles.md §2 steps 1–3).
-    async fn keys(&mut self, cursor: String) -> Result<Phase> {
+    /// What compiling and placing a key reads.
+    fn key_input(&mut self) -> Result<KeyPass> {
         let bundle = self.bundle.clone();
         let entries = self.cx.entries.clone();
         let keyset = self.cx.keys.clone();
-        let cache_cap = self.cx.compiler.ancestor_cache_cap();
+        let ancestor_cache_cap = self.cx.compiler.ancestor_cache_cap();
         let ctx = self.ctx()?;
-        let input = KeyPass {
-            bundle: bundle.clone(),
-            entries: entries.clone(),
-            keyset: keyset.clone(),
+        Ok(KeyPass {
+            bundle,
+            entries,
+            keyset,
             spec: ctx.spec.clone(),
             runs: ctx.runs.clone(),
             wide: ctx.wide.clone(),
@@ -1262,9 +1367,19 @@ impl BuildJob {
             cold_dir: ctx.cold_dir.clone(),
             cutoffs: ctx.state.tier.clone(),
             edge: ctx.spec.has_edge_bundle(),
-            ancestor_cache_cap: cache_cap,
+            ancestor_cache_cap,
             suppressors: ctx.counts.suppressors,
-        };
+        })
+    }
+
+    /// Compiles one chunk of changed keys (bundles.md §2 steps 1–3).
+    async fn keys(&mut self, cursor: String) -> Result<Phase> {
+        let bundle = self.bundle.clone();
+        let entries = self.cx.entries.clone();
+        let keyset = self.cx.keys.clone();
+        let input = self.key_input()?;
+        let cache_cap = input.ancestor_cache_cap;
+        let ctx = self.ctx()?;
         let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
         let mut ordered = match ctx.keys_src.take() {
             Some(src) => src,
@@ -1854,12 +1969,13 @@ struct KeyPass {
     suppressors: picket_rules::badfilter::SuppressorCopies,
 }
 
+#[derive(Default)]
 struct KeyPassOut {
     ops: Vec<Op>,
     /// The last key of the chunk (`None`: the pass is done).
     last: Option<String>,
-    /// Kept `(part, flags)` computed for this chunk's keys; merged into `Ctx::ancestor_cache`
-    /// only after `build.write(&ops)` succeeds.
+    /// Kept `(part, flags)` computed for this chunk's keys: their descendants later in the chunk
+    /// read them here. Merged into `Ctx::ancestor_cache` only after `build.write(&ops)` succeeds.
     local: HashMap<String, Option<(Part, Flags)>>,
     counts: CompileCounts,
     bad: u64,
@@ -1880,7 +1996,7 @@ fn key_pass(
     let build = p.keyset.build(c, &p.bundle, p.mode == Mode::Fresh);
     let head = p.keyset.head(c, &p.bundle);
     let keys = build.changed_after(cursor, KEYS_PER_STEP)?;
-    let view = View::new(&p.entries, &p.spec, &p.runs);
+    let placer = Placer::new(c, p, &build);
     let mut out = KeyPassOut {
         ops: Vec::new(),
         last: if keys.len() >= KEYS_PER_STEP {
@@ -1896,67 +2012,27 @@ fn key_pass(
         bad: 0,
         pruned: 0,
     };
-    // Kept (part, flags) of keys this chunk computed: their descendants later in the chunk read
-    // them here. Kept strictly separate from `ancestor_cache` until `build.write(&ops)` commits.
-    let mut local: HashMap<String, Option<(Part, Flags)>> = HashMap::new();
-    let tiers: HashMap<&str, Tier> = p.spec.members.iter().map(|m| (m.feed.as_str(), m.tier)).collect();
     for key in keys {
         if !picket_bundle::delta::valid_key(key.as_bytes()) {
             out.bad += 1;
             continue;
         }
-        let rows = view.key_rules_ordered(ordered, &key, &mut out.bad)?;
-        let kv = compile::compile_key(&p.wide, &rows, &mut out.counts)?;
         let old = if p.mode == Mode::Fresh {
             None
         } else {
             head.get(&key)?
         };
         let hash = KeyHash::of(p.seed, key.as_bytes());
-        let new = match &kv {
-            None => None,
-            Some(kv) => {
-                let (part, tier, rank_at) = super::tier::place(
-                    c,
-                    &p.bundle,
-                    &p.spec,
-                    p.cutoffs.as_ref(),
-                    kv,
-                    &rows,
-                    &tiers,
-                    p.wide.local.as_deref(),
-                    old.as_ref(),
-                    hash,
-                )?;
-                // Ancestors' kept state (bundles.md §2 subsumption pruning).
-                let mut ancestors: Vec<(Flags, Part)> = Vec::new();
-                let mut s: &str = &key;
-                while let Some(i) = s.rfind('.') {
-                    s = &s[..i];
-                    if let Some(st) = ancestor_state(&build, &local, ancestor_cache, p.ancestor_cache_cap, s)?
-                    {
-                        ancestors.push((st.1, st.0));
-                    }
-                }
-                let flags = kv.flags;
-                if is_subsumed(flags, covering_subs(part, &ancestors)) {
-                    out.pruned += 1;
-                    None
+        let new = placer
+            .place(&key, old.as_ref(), hash, ordered, ancestor_cache, &mut out)?
+            .map(|k| {
+                let value = if k.kv.rich.is_empty() {
+                    picket_bundle::Value::flags_only(k.kv.flags)
                 } else {
-                    let value = if kv.rich.is_empty() {
-                        picket_bundle::Value::flags_only(flags)
-                    } else {
-                        picket_bundle::Value::new(flags | Flags::HAS_RICH, rich.set(&kv.rich))
-                    };
-                    Some((part, value.0, tier, rank_at))
-                }
-            }
-        };
-        local.insert(
-            key.clone(),
-            new.as_ref()
-                .map(|(pt, v, _, _)| (*pt, picket_bundle::Value::from_stored(*v).flags())),
-        );
+                    picket_bundle::Value::new(k.kv.flags | Flags::HAS_RICH, rich.set(&k.kv.rich))
+                };
+                (k.part, value.0, k.tier, k.rank_at)
+            });
         let shard_for = |part: Part| -> u32 {
             if !p.edge {
                 0
@@ -1996,8 +2072,138 @@ fn key_pass(
             });
         }
     }
-    out.local = local;
     Ok(out)
+}
+
+/// A key the build keeps: its merged value and its part, with its tier and rank time.
+struct PlacedKey {
+    kv: KeyValue,
+    part: Part,
+    tier: Option<String>,
+    rank_at: Option<String>,
+}
+
+/// Compiles, places and prunes one key at a time.
+struct Placer<'a, B> {
+    c: &'a rusqlite::Connection,
+    p: &'a KeyPass,
+    build: &'a B,
+    view: View<'a>,
+    tiers: HashMap<&'a str, Tier>,
+}
+
+impl<'a, B: BuildKeys> Placer<'a, B> {
+    fn new(c: &'a rusqlite::Connection, p: &'a KeyPass, build: &'a B) -> Self {
+        Placer {
+            c,
+            p,
+            build,
+            view: View::new(&p.entries, &p.spec, &p.runs),
+            tiers: p.spec.members.iter().map(|m| (m.feed.as_str(), m.tier)).collect(),
+        }
+    }
+
+    /// `key` as the build leaves it, noted in `out.local`; `None` when no rule of it takes part or
+    /// its ancestors cover it. They must have been placed before it.
+    fn place(
+        &self,
+        key: &str,
+        old: Option<&KeyState>,
+        hash: KeyHash,
+        ordered: &mut OrderedEntries,
+        ancestor_cache: &mut HashMap<String, Option<(Part, Flags)>>,
+        out: &mut KeyPassOut,
+    ) -> Result<Option<PlacedKey>> {
+        let p = self.p;
+        let rows = self.view.key_rules_ordered(ordered, key, &mut out.bad)?;
+        let mut new = None;
+        if let Some(kv) = compile::compile_key(&p.wide, &rows, &mut out.counts)? {
+            let (part, tier, rank_at) = super::tier::place(
+                self.c,
+                &p.bundle,
+                &p.spec,
+                p.cutoffs.as_ref(),
+                &kv,
+                &rows,
+                &self.tiers,
+                p.wide.local.as_deref(),
+                old,
+                hash,
+            )?;
+            // Ancestors' kept state (bundles.md §2 subsumption pruning).
+            let mut ancestors: Vec<(Flags, Part)> = Vec::new();
+            let mut s = key;
+            while let Some(i) = s.rfind('.') {
+                s = &s[..i];
+                if let Some(st) =
+                    ancestor_state(self.build, &out.local, ancestor_cache, p.ancestor_cache_cap, s)?
+                {
+                    ancestors.push((st.1, st.0));
+                }
+            }
+            if is_subsumed(kv.flags, covering_subs(part, &ancestors)) {
+                out.pruned += 1;
+            } else {
+                new = Some(PlacedKey {
+                    kv,
+                    part,
+                    tier,
+                    rank_at,
+                });
+            }
+        }
+        out.local
+            .insert(key.to_string(), new.as_ref().map(|k| (k.part, k.kv.flags)));
+        Ok(new)
+    }
+}
+
+/// Looks at up to `limit` of the names above the changed exceptions: a key that no longer covers
+/// what it did joins the changed keys, for the expand phase to add those below it; one whose value
+/// alone may change waits in [`Above::alone`]. Returns how many joined.
+fn above_pass(
+    c: &rusqlite::Connection,
+    p: &KeyPass,
+    above: &mut Above,
+    ordered: &mut OrderedEntries,
+    limit: usize,
+) -> Result<usize> {
+    let build = p.keyset.build(c, &p.bundle, false);
+    let head = p.keyset.head(c, &p.bundle);
+    let placer = Placer::new(c, p, &build);
+    // Only the states count: the key pass compiles these keys again, and counts them.
+    let mut out = KeyPassOut {
+        local: std::mem::take(&mut above.kept),
+        ..KeyPassOut::default()
+    };
+    let mut wider: BTreeSet<String> = BTreeSet::new();
+    let mut changed: HashMap<String, bool> = HashMap::new();
+    let covers = |s: Option<(Part, Flags)>| s.map(|(p, f)| (p, f.subs())).filter(|(_, f)| !f.is_empty());
+    for _ in 0..limit {
+        let Some(key) = above.names.pop_first() else { break };
+        // A changed key, or one below a changed key, is compiled with all below it as it is.
+        if build.is_changed(&key)? || ancestor_covered(&key, &wider, &mut changed, &build)? {
+            continue;
+        }
+        let old = head.get(&key)?;
+        let hash = KeyHash::of(p.seed, key.as_bytes());
+        let new = placer
+            .place(&key, old.as_ref(), hash, ordered, &mut HashMap::new(), &mut out)?
+            .map(|k| (k.part, k.kv.flags));
+        let was = old.map(|o| (o.part, picket_bundle::Value::from_stored(o.value).flags()));
+        if covers(was) != covers(new) {
+            wider.insert(key);
+        } else if [was, new]
+            .iter()
+            .flatten()
+            .any(|(_, f)| f.contains(Flags::HAS_RICH))
+        {
+            // A plain block carries no exclusion, so it is as it was.
+            above.alone.push(key);
+        }
+    }
+    above.kept = out.local;
+    build.add_changed(&wider.into_iter().collect::<Vec<_>>())
 }
 
 /// An ancestor's new kept (part, flags): this chunk's result, else the committed ancestor cache,

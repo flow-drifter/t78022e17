@@ -40,7 +40,7 @@ use picket_api::logs::{BundleVersion, ColdShardVersion, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
 use picket_rules::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
-use picket_rules::badfilter::cancels;
+use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider};
 use picket_rules::name::OwnedName;
@@ -49,7 +49,8 @@ use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::source::{LocalByFeed, OrderKey, Row, View, badfilter_effects, cuts, reference_matcher};
+use crate::compiler::compile::standing;
+use crate::compiler::source::{LocalByFeed, OrderKey, Row, View, cuts, matcher_by_feed};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
 use crate::entries::{Entries, EntrySource, HEAD};
@@ -458,9 +459,23 @@ fn version_spec(bundle: &str, def_json: Option<&str>, def_hash: &str, runs: &Run
     }
 }
 
+/// Why a member feed of `v` can no longer be read at the version's run, if one can't. Its
+/// `feed_runs` row may still be there: a rebuild of the feed's store ends what older runs held.
+fn unreadable(entries: &Entries, v: &VersionInfo) -> Option<Unavailable> {
+    let (feed, run) = View::new(entries, &v.spec, &v.runs)
+        .feeds()
+        .find(|m| !entries.readable(*m))?;
+    Some(Unavailable {
+        bundle: v.bundle.clone(),
+        head: v.head_id.clone(),
+        reason: format!("feed {feed} can no longer be read at run {run}"),
+    })
+}
+
 /// The version of `bundle` whose head id starts with `short` (logs show 16 hex characters).
 pub fn load_version(
     c: &Connection,
+    entries: &Entries,
     bundle: &str,
     short: &str,
     model: &Model,
@@ -523,14 +538,18 @@ pub fn load_version(
     }
     let mut spec = version_spec(bundle, def_json.as_deref(), &def_hash, &runs, model);
     spec.pattern_budget = head.pattern_budget;
-    Ok(Ok(VersionInfo {
+    let v = VersionInfo {
         bundle: bundle.to_string(),
         head_id,
         head,
         spec,
         runs,
         formats,
-    }))
+    };
+    Ok(match unreadable(entries, &v) {
+        Some(u) => Err(u),
+        None => Ok(v),
+    })
 }
 
 // Caches ---------------------------------------------------------------------------------------
@@ -835,6 +854,11 @@ pub struct Candidates {
     pub left_out: Vec<usize>,
     /// The blocks (indices) that carry only part of their feed's exceptions ([`cuts`]).
     pub cuts: HashMap<usize, String>,
+    /// Which of `heads` each row was read at.
+    pub versions: Vec<usize>,
+    /// The heads of the versions the rows come from, for a bundle whose feeds keep their
+    /// exceptions to themselves. Another bundle's rows are all of version 0, and this is empty.
+    pub heads: Vec<String>,
 }
 
 impl Candidates {
@@ -851,6 +875,7 @@ impl Candidates {
         let mut formats = Vec::new();
         let mut left_out = Vec::new();
         let mut cuts = HashMap::new();
+        let mut versions = Vec::new();
         for (i, r) in self.rows.iter().enumerate() {
             if drop(r) {
                 continue;
@@ -863,9 +888,10 @@ impl Candidates {
             }
             rows.push(r.clone());
             formats.push(self.formats.get(i).cloned().flatten());
+            versions.push(self.versions.get(i).copied().unwrap_or(0));
         }
         let matcher = caches
-            .matcher(purpose, &rows)
+            .matcher(purpose, &rows, &versions)
             .with_patterns_dropped(left_out.iter().copied())
             .with_cuts(cuts.clone());
         Candidates {
@@ -875,6 +901,8 @@ impl Candidates {
             partial: self.partial,
             left_out,
             cuts,
+            versions,
+            heads: self.heads.clone(),
         }
     }
 
@@ -1027,6 +1055,30 @@ impl ReplayCaches {
         Ok(l)
     }
 
+    /// Where version `v` could place a key with the rules `rows`, by the hottest tier of the
+    /// members listing it, and the key's value: `Hot` in the hot part only (a value that isn't a
+    /// plain block too), `Cold` in the cold one only, `Auto` in either.
+    pub fn placed(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<(Tier, KeyValue)> {
+        let local = self.local(c, v)?;
+        let standing = standing(local.as_deref(), rows);
+        if v.spec.purpose != BundlePurpose::Block || !standing.plain {
+            return Ok((Tier::Hot, standing.value));
+        }
+        let hotness = |t: &Tier| match t {
+            Tier::Cold => 0,
+            Tier::Auto => 1,
+            Tier::Hot => 2,
+        };
+        let hottest = standing
+            .rows
+            .iter()
+            .filter_map(|r| v.spec.member(&r.feed))
+            .map(|m| m.tier)
+            .max_by_key(hotness)
+            .unwrap_or(Tier::Hot);
+        Ok((hottest, standing.value))
+    }
+
     /// The resident cost of pattern regex `source` (remembered; `None`: it doesn't build).
     fn cost_of(&self, source: &str) -> Option<usize> {
         if let Ok(mut m) = self.costs.lock()
@@ -1108,9 +1160,18 @@ impl ReplayCaches {
 
     /// A matcher over `rows` of a bundle of `purpose` for replay's callers: the public suffix list
     /// given, and its pattern regexes from the shared budget (it compiles none of its own).
-    pub fn matcher(&self, purpose: BundlePurpose, rows: &[Row]) -> BundleMatcher {
+    /// `versions`: [`Candidates::versions`]. In a bundle whose feeds keep their exceptions to
+    /// themselves a feed's rules at two versions are two feeds': a block carries the exclusions
+    /// of the version its part was built at.
+    pub fn matcher(&self, purpose: BundlePurpose, rows: &[Row], versions: &[usize]) -> BundleMatcher {
         let provider: Arc<dyn RegexProvider> = self.budget.clone();
-        reference_matcher(purpose, rows)
+        let rules = rows.iter().map(|r| r.rule.clone()).collect();
+        let feeds: Vec<(&str, usize)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.feed.as_str(), versions.get(i).copied().unwrap_or(0)))
+            .collect();
+        matcher_by_feed(purpose, rules, &feeds)
             .with_public_suffix_list(crate::psl::rules_list())
             .with_regex_provider(provider)
     }
@@ -1141,10 +1202,12 @@ impl ReplayCaches {
         if let Ok(mut m) = self.versions.lock()
             && let Some((at, v)) = m.get(&k)
             && at.elapsed() < META_TTL
+            // A rebuild of a member's store since ends the version at once.
+            && !v.as_ref().as_ref().is_ok_and(|v| unreadable(&self.entries, v).is_some())
         {
             return Ok(v);
         }
-        let v = Arc::new(load_version(c, bundle, short, model)?);
+        let v = Arc::new(load_version(c, &self.entries, bundle, short, model)?);
         if let Ok(mut m) = self.versions.lock() {
             m.insert(k, (Instant::now(), v.clone()), 1);
         }
@@ -1269,9 +1332,8 @@ pub struct BundleAt {
     cold: Vec<(u32, Vec<Version>)>,
     ip_shards: HashMap<String, Arc<Result<VersionInfo, Unavailable>>>,
     patterns: Option<Arc<Result<VersionInfo, Unavailable>>>,
-    /// The heads whose overrides the bundle's activation layer held (#153 §6.8): each one's allow
-    /// items decide beside the parts ([`layer_rows`]).
-    transition: Vec<Arc<Result<VersionInfo, Unavailable>>>,
+    /// Every part comes from the head: the record doesn't list them.
+    whole: bool,
     /// The record listed more parts than replay reads ([`MAX_PARTS`]): a value in a part past the
     /// cap is read at the head, so its candidates are `partial`.
     pub truncated: bool,
@@ -1318,7 +1380,7 @@ impl BundleAt {
                 cold: Vec::new(),
                 ip_shards: HashMap::new(),
                 patterns: None,
-                transition: Vec::new(),
+                whole: true,
                 truncated: false,
                 previous: None,
                 retained,
@@ -1354,10 +1416,6 @@ impl BundleAt {
                     Some(h) => Some(caches.version(c, bundle, h, model)?),
                     None => None,
                 };
-                let mut transition = Vec::new();
-                for h in p.transition.iter().take(MAX_PARTS) {
-                    transition.push(caches.version(c, bundle, h, model)?);
-                }
                 let previous = match &p.previous {
                     Some(pv) if !retained => {
                         Some(Box::new(Self::resolve_one(caches, c, model, bundle, pv, true)?))
@@ -1371,8 +1429,8 @@ impl BundleAt {
                     cold,
                     ip_shards,
                     patterns,
-                    transition,
-                    truncated: truncated || p.transition.len() > MAX_PARTS,
+                    whole: false,
+                    truncated,
                     previous,
                     retained,
                 })
@@ -1387,8 +1445,7 @@ impl BundleAt {
             .chain(self.shards.iter().map(|(_, v)| v))
             .chain(self.cold.iter().flat_map(|(_, v)| v.iter()))
             .chain(self.ip_shards.values())
-            .chain(self.patterns.iter())
-            .chain(self.transition.iter());
+            .chain(self.patterns.iter());
         for v in all {
             if let Err(u) = v.as_ref() {
                 return Some(u.clone());
@@ -1414,39 +1471,28 @@ impl BundleAt {
             .is_some_and(|(a, b)| a <= idx && idx < b)
     }
 
-    /// The versions a domain key is read at: its hot shard's head, and the head(s) of the cold
-    /// shard holding its hash, if any (a key is in one part; the union covers both).
-    fn key_versions(&self, key: &str) -> Vec<&VersionInfo> {
+    /// The versions a domain key can be read at: its hot shard's head, and those of the cold shard
+    /// holding its hash, if any, the newer first.
+    fn key_versions(&self, key: &str) -> (Option<&VersionInfo>, Vec<&VersionInfo>) {
         let Some(head) = Self::ok(&self.head) else {
-            return Vec::new();
+            return (None, Vec::new());
         };
-        if self.shards.is_empty() && self.cold.is_empty() {
-            return vec![head];
+        if self.whole {
+            return (Some(head), Vec::new());
         }
         let idx = usize::from(KeyHash::of(head.head.hash_seed, key.as_bytes()).dir_index());
-        let mut out: Vec<&VersionInfo> = Vec::new();
-        for (n, v) in &self.shards {
-            if let Some(v) = Self::ok(v)
-                && Self::covers(v, *n, false, idx)
-            {
-                out.push(v);
-                break;
-            }
-        }
-        for (n, vs) in &self.cold {
-            let hit = vs
-                .iter()
-                .filter_map(Self::ok)
-                .any(|v| Self::covers(v, *n, true, idx));
-            if hit {
-                out.extend(vs.iter().filter_map(Self::ok));
-                break;
-            }
-        }
-        if out.is_empty() {
-            out.push(head);
-        }
-        out
+        let hot = self
+            .shards
+            .iter()
+            .find_map(|(n, v)| Self::ok(v).filter(|v| Self::covers(v, *n, false, idx)));
+        let cold: Vec<&VersionInfo> = self
+            .cold
+            .iter()
+            .map(|(n, vs)| (n, vs.iter().rev().filter_map(Self::ok)))
+            .find(|(n, vs)| vs.clone().any(|v| Self::covers(v, **n, true, idx)))
+            .map(|(_, vs)| vs.collect())
+            .unwrap_or_default();
+        (hot.or_else(|| cold.is_empty().then_some(head)), cold)
     }
 
     /// The heads a domain key's parts came from on the edge: its hot shard's, and its cold
@@ -1482,6 +1528,8 @@ impl BundleAt {
         self.cold.iter().any(|(_, heads)| heads.len() > 1)
     }
 
+    /// The version of the IP shard holding `ip`; `None` when a record that lists its parts names no
+    /// such shard: the edge had none.
     fn ip_version(&self, ip: IpAddr) -> Option<&VersionInfo> {
         let id = match picket_rules::ip::canonical_ip(ip) {
             IpAddr::V4(v4) => format!("v4/{}", v4.octets()[0]),
@@ -1489,8 +1537,8 @@ impl BundleAt {
         };
         self.ip_shards
             .get(&id)
+            .or((self.whole || self.truncated).then_some(&self.head))
             .and_then(Self::ok)
-            .or_else(|| Self::ok(&self.head))
     }
 
     fn pattern_version(&self) -> Option<&VersionInfo> {
@@ -1581,42 +1629,144 @@ impl Value {
     }
 }
 
-/// Candidate rows, each with the format its version's run read ([`VersionInfo::formats`]).
-pub type FormattedRows = Vec<(Row, Option<String>)>;
+/// The candidate rules of one bundle for one value ([`gather`]).
+struct Gathered<'a> {
+    /// The bundle's feeds keep their exceptions to themselves.
+    isolated: bool,
+    /// Each row, the format its version's run read ([`VersionInfo::formats`]) and which of
+    /// `versions` it was read at.
+    rows: Vec<(Row, Option<String>, usize)>,
+    /// The versions rows were read at, of an isolated bundle.
+    versions: Vec<&'a VersionInfo>,
+    seen: HashSet<(usize, i64)>,
+    partial: bool,
+    capped: bool,
+    /// The entry ids of patterns the version's compile left out ([`ReplayCaches::admission_cut`]).
+    dropped: HashSet<i64>,
+}
 
-/// The candidate rules of one bundle for one value (see the module docs), whether they may be
-/// partial, and the entry ids among them of patterns the version's compile left out
-/// ([`ReplayCaches::admission_cut`]).
-pub fn gather(
+impl<'a> Gathered<'a> {
+    fn push(&mut self, r: Row, v: &'a VersionInfo) {
+        let mut n = 0;
+        if self.isolated {
+            let known = self.versions.iter().position(|o| o.head_id == v.head_id);
+            n = known.unwrap_or(self.versions.len());
+            if known.is_none() {
+                self.versions.push(v);
+            }
+        }
+        if !self.seen.insert((n, r.entry_id)) {
+            return;
+        }
+        if self.rows.len() < MAX_CANDIDATES {
+            let format = v.formats.get(&r.feed).cloned();
+            self.rows.push((r, format, n));
+        } else {
+            self.capped = true;
+        }
+    }
+
+    /// The exceptions of version `v` for `value`, wherever they are written, and the `$badfilter`
+    /// rules on them.
+    fn exceptions(
+        &mut self,
+        c: &Connection,
+        caches: &ReplayCaches,
+        v: &'a VersionInfo,
+        value: &Value,
+        text: &str,
+        bad: &mut u64,
+    ) -> Result<()> {
+        let view = View::new(&caches.entries, &v.spec, &v.runs);
+        let (mut own, over_cap) = caches.patterns_matching(c, v, text)?;
+        self.partial |= over_cap;
+        for key in value_keys(value) {
+            own.extend(view.key_rules(c, &key, bad)?);
+        }
+        if let Value::Ip(ip) = value {
+            own.extend(ip_rules_covering(c, &caches.entries, v, *ip, bad)?);
+        }
+        for r in own {
+            if is_local_exception(&r.rule) || (r.rule.is_badfilter() && r.rule.is_exception()) {
+                self.push(r, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules at `key`, each at the version of a part that held it. Mid-activation the key's
+    /// hot shard and its cold shard can be at different versions, and it can have moved between
+    /// the parts: a version counts for a part only if it could place the key there, and the
+    /// previous half of a moving cold shard only for a key the new half lacks, as the edge reads
+    /// them. Whether an `auto` key was in a part can't be told here: when the versions give it
+    /// different values the candidates are partial.
+    fn key(
+        &mut self,
+        c: &Connection,
+        caches: &ReplayCaches,
+        at: &'a BundleAt,
+        key: &str,
+        bad: &mut u64,
+    ) -> Result<()> {
+        let rows = |v: &VersionInfo, bad: &mut u64| {
+            View::new(&caches.entries, &v.spec, &v.runs).key_rules(c, key, bad)
+        };
+        let (hot, cold) = at.key_versions(key);
+        let mut heads = hot.iter().chain(&cold).map(|v| v.head_id.as_str());
+        let first = heads.next();
+        if heads.all(|h| Some(h) == first) {
+            for v in hot.into_iter().chain(cold).take(1) {
+                for r in rows(v, bad)? {
+                    self.push(r, v);
+                }
+            }
+            return Ok(());
+        }
+        let mut values: Vec<(Tier, KeyValue)> = Vec::new();
+        for (v, is_hot) in hot
+            .map(|v| (v, true))
+            .into_iter()
+            .chain(cold.into_iter().map(|v| (v, false)))
+        {
+            let own = rows(v, bad)?;
+            let (tier, value) = caches.placed(c, v, &own)?;
+            values.push((tier, value));
+            if tier == if is_hot { Tier::Cold } else { Tier::Hot } {
+                continue;
+            }
+            for r in own {
+                self.push(r, v);
+            }
+            if tier == Tier::Cold {
+                break;
+            }
+        }
+        self.partial |= values.iter().any(|(t, _)| *t == Tier::Auto)
+            && values.windows(2).any(|w| matches!(w, [a, b] if a.1 != b.1));
+        Ok(())
+    }
+}
+
+/// The candidate rules of one bundle for one value (see the module docs).
+fn gather<'a>(
     c: &Connection,
     caches: &ReplayCaches,
-    at: &BundleAt,
+    at: &'a BundleAt,
     value: &Value,
-) -> Result<(FormattedRows, bool, HashSet<i64>)> {
-    let mut rows: FormattedRows = Vec::new();
-    let mut seen: HashSet<i64> = HashSet::new();
-    let mut partial = false;
-    let mut bad = 0u64;
-    let mut capped = false;
-    // Each row with its feed's format in the version it came from.
-    let mut push = |rows: &mut Vec<(Row, Option<String>)>, r: Row, v: &VersionInfo| {
-        if seen.insert(r.entry_id) {
-            if rows.len() < MAX_CANDIDATES {
-                let format = v.formats.get(&r.feed).cloned();
-                rows.push((r, format));
-            } else {
-                capped = true;
-            }
-        }
+) -> Result<Gathered<'a>> {
+    let mut g = Gathered {
+        isolated: at.spec().is_some_and(Spec::isolates_feeds),
+        rows: Vec::new(),
+        versions: Vec::new(),
+        seen: HashSet::new(),
+        partial: at.truncated,
+        capped: false,
+        dropped: HashSet::new(),
     };
+    let mut bad = 0u64;
     // Keys at each suffix of the name, or of the address's text labels.
     for key in value_keys(value) {
-        for v in at.key_versions(&key) {
-            let view = View::new(&caches.entries, &v.spec, &v.runs);
-            for r in view.key_rules(c, &key, &mut bad)? {
-                push(&mut rows, r, v);
-            }
-        }
+        g.key(c, caches, at, &key, &mut bad)?;
     }
     // An address's IP rules: one index probe per prefix length (rules are CIDRs; ranges hold
     // their network address as `ip_first`).
@@ -1624,63 +1774,48 @@ pub fn gather(
         && let Some(v) = at.ip_version(*ip)
     {
         for r in ip_rules_covering(c, &caches.entries, v, *ip, &mut bad)? {
-            push(&mut rows, r, v);
+            g.push(r, v);
+        }
+    }
+    let text = value_text(value);
+    // A block carries the exclusions of its own part's version, and the exceptions behind them can
+    // be at keys and patterns read at another.
+    if !at.whole {
+        for v in g.versions.clone() {
+            g.exceptions(c, caches, v, value, &text, &mut bad)?;
         }
     }
     // Patterns whose shortcut and regex hit the text form.
-    let text = value_text(value);
-    let mut dropped: HashSet<i64> = HashSet::new();
     if let Some(v) = at.pattern_version() {
         let (hit, over_cap) = caches.patterns_matching(c, v, &text)?;
-        partial |= over_cap;
+        g.partial |= over_cap;
         // The patterns the version's compile left out match nothing (bundles.md §2 Determinism).
         if !hit.is_empty()
             && let Some(cut) = caches.admission_cut(c, v)?
         {
             let purpose = spec::rules_action(v.spec.purpose);
-            for r in &hit {
-                if !(v.spec.isolates_feeds() && is_local_exception(&r.rule))
+            let left_out = |r: &&Row| {
+                !(v.spec.isolates_feeds() && is_local_exception(&r.rule))
                     && cut.drops(&r.rule, &r.order)
                     && r.rule
                         .pattern_spec()
                         .is_some_and(|p| admission_costed(purpose, &r.rule, &p))
-                {
-                    dropped.insert(r.entry_id);
-                }
-            }
+            };
+            g.dropped.extend(hit.iter().filter(left_out).map(|r| r.entry_id));
         }
         for r in hit {
-            push(&mut rows, r, v);
-        }
-    }
-    // The allow items of the heads an activation layer held (#153 §3.2, §6.8).
-    for v in at.transition.iter().filter_map(BundleAt::ok) {
-        // A bundle whose feeds keep their exceptions to themselves publishes none.
-        if v.spec.isolates_feeds() {
-            continue;
-        }
-        let layer = layer_rows(c, caches, v, value, &mut bad)?;
-        partial |= layer.cut;
-        // The layer's file isn't cancelled by the parts: a `$badfilter` its head doesn't have
-        // leaves its exception standing.
-        rows.retain(|(b, _)| {
-            !b.rule.is_badfilter()
-                || b.rule.is_rewrite()
-                || layer.badfilters.contains(&b.entry_id)
-                || !layer.allows.iter().any(|r| cancels(&b.rule, &r.rule))
-        });
-        for r in layer.allows {
-            push(&mut rows, r, v);
+            g.push(r, v);
         }
     }
     if bad > 0 {
         tracing::debug!(bad, bundle = %at.bundle, "replay skipped stored rows that don't make a rule");
     }
-    if capped {
+    if g.capped {
         tracing::debug!(bundle = %at.bundle, cap = MAX_CANDIDATES, "replay cut a value's candidates at the cap");
+        g.partial = true;
     }
-    rows.sort_by(|a, b| a.0.order.cmp(&b.0.order));
-    Ok((rows, partial || capped || at.truncated, dropped))
+    g.rows.sort_by(|a, b| (&a.0.order, a.2).cmp(&(&b.0.order, b.2)));
+    Ok(g)
 }
 
 /// The keys a value is looked up at: each suffix of the name, or of an address's text labels
@@ -1719,73 +1854,6 @@ fn value_text(value: &Value) -> String {
         Value::Name(l) => picket_api::names::adguard_text(l.iter().map(Vec::as_slice)),
         Value::Ip(ip) => picket_rules::ip::go_ip_string(picket_rules::ip::canonical_ip(*ip)),
     }
-}
-
-/// What an activation layer's head holds for one value ([`layer_rows`]).
-struct LayerRows {
-    allows: Vec<Row>,
-    /// The entry ids of the head's own `$badfilter` rules at the value.
-    badfilters: HashSet<i64>,
-    /// A cap cut the rows (the candidates are partial).
-    cut: bool,
-}
-
-/// The allow items head `v`'s `overrides.bin` holds for `value`, as rows: its
-/// exceptions at the value's keys, the IP exceptions covering it and the admitted exception
-/// patterns hitting its text, each kept only when `v`'s own `$badfilter` rules leave it (a
-/// conditional removal keeps it, as its `unless` does), and none that answers. A layer's items
-/// allow beside the parts, so they join the candidates.
-fn layer_rows(
-    c: &Connection,
-    caches: &ReplayCaches,
-    v: &VersionInfo,
-    value: &Value,
-    bad: &mut u64,
-) -> Result<LayerRows> {
-    let view = View::new(&caches.entries, &v.spec, &v.runs);
-    let mut own: Vec<Row> = Vec::new();
-    for key in value_keys(value) {
-        own.extend(view.key_rules(c, &key, bad)?);
-    }
-    if let Value::Ip(ip) = value {
-        own.extend(ip_rules_covering(c, &caches.entries, v, *ip, bad)?);
-    }
-    let text = value_text(value);
-    let (mut hit, cut) = caches.patterns_matching(c, v, &text)?;
-    if !hit.is_empty()
-        && let Some(adm) = caches.admission_cut(c, v)?
-    {
-        let purpose = spec::rules_action(v.spec.purpose);
-        hit.retain(|r| {
-            !(adm.drops(&r.rule, &r.order)
-                && r.rule
-                    .pattern_spec()
-                    .is_some_and(|p| admission_costed(purpose, &r.rule, &p)))
-        });
-    }
-    own.extend(hit);
-    let effects = badfilter_effects(v.spec.isolates_feeds(), &own);
-    let badfilters = own
-        .iter()
-        .filter(|r| r.rule.is_badfilter())
-        .map(|r| r.entry_id)
-        .collect();
-    let allows = own
-        .into_iter()
-        .zip(effects)
-        .filter(|(r, e)| {
-            r.rule.is_exception()
-                && !r.rule.is_badfilter()
-                && !r.rule.is_rewrite()
-                && !matches!(e, picket_rules::badfilter::BadfilterEffect::Removed { .. })
-        })
-        .map(|(r, _)| r)
-        .collect();
-    Ok(LayerRows {
-        allows,
-        badfilters,
-        cut,
-    })
 }
 
 /// The IP rules of `v`'s member feeds (at their runs) whose range covers `ip`, plus the
@@ -1876,33 +1944,54 @@ pub fn candidates(
         return Ok(v);
     }
     caches.misses.fetch_add(1, Relaxed);
-    let (rows, partial, dropped) = gather(c, caches, at, &key.value)?;
-    let (rows, formats): (Vec<Row>, Vec<Option<String>>) = rows.into_iter().unzip();
+    let g = gather(c, caches, at, &key.value)?;
+    let mut rows: Vec<Row> = Vec::with_capacity(g.rows.len());
+    let mut formats = Vec::with_capacity(g.rows.len());
+    let mut versions = Vec::with_capacity(g.rows.len());
+    for (row, format, version) in g.rows {
+        rows.push(row);
+        formats.push(format);
+        versions.push(version);
+    }
     let purpose = at.purpose().unwrap_or(BundlePurpose::Block);
     let left_out: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| dropped.contains(&r.entry_id))
+        .filter(|(_, r)| g.dropped.contains(&r.entry_id))
         .map(|(i, _)| i)
         .collect();
     let mut matcher = caches
-        .matcher(purpose, &rows)
+        .matcher(purpose, &rows, &versions)
         .with_patterns_dropped(left_out.iter().copied());
     let mut cut = HashMap::new();
-    if rows.iter().any(|r| is_local_exception(&r.rule))
-        && let Some(v) = BundleAt::ok(&at.head)
-        && let Some(local) = caches.local(c, v)?
-    {
-        cut = cuts(&local, &rows);
+    if rows.iter().any(|r| is_local_exception(&r.rule)) {
+        for (n, v) in g.versions.iter().enumerate() {
+            let Some(local) = caches.local(c, v)? else {
+                continue;
+            };
+            let (at, own): (Vec<usize>, Vec<Row>) = rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| versions.get(*i) == Some(&n))
+                .map(|(i, r)| (i, r.clone()))
+                .unzip();
+            cut.extend(
+                cuts(&local, &own)
+                    .into_iter()
+                    .filter_map(|(i, text)| Some((*at.get(i)?, text))),
+            );
+        }
         matcher = matcher.with_cuts(cut.clone());
     }
     let cands = Arc::new(Candidates {
         rows,
         formats,
         matcher,
-        partial,
+        partial: g.partial,
         left_out,
         cuts: cut,
+        versions,
+        heads: g.versions.iter().map(|v| v.head_id.clone()).collect(),
     });
     if let Ok(mut l) = caches.candidates.lock() {
         let w = cands.weight().saturating_add(key.weight());
@@ -2152,6 +2241,7 @@ mod tests {
         let m = caches.matcher(
             BundlePurpose::Block,
             &["/^ad[0-9]+\\.example$/", "||plain.example^"].map(|l| Row::alone("f".into(), rule(l), 0)),
+            &[0, 0],
         );
         let r = m.match_dotted("ad1.example", &QueryCtx::default());
         assert_eq!(r.outcome, picket_rules::Outcome::Block);
@@ -2314,7 +2404,7 @@ mod tests {
             cold: Vec::new(),
             ip_shards: HashMap::new(),
             patterns: None,
-            transition: Vec::new(),
+            whole: true,
             truncated: false,
             previous: None,
             retained: false,
@@ -2374,7 +2464,7 @@ mod tests {
             cold: Vec::new(),
             ip_shards: HashMap::new(),
             patterns: None,
-            transition: Vec::new(),
+            whole: true,
             truncated: false,
             previous: None,
             retained: false,
@@ -2410,7 +2500,7 @@ mod tests {
             cold: Vec::new(),
             ip_shards,
             patterns: None,
-            transition: Vec::new(),
+            whole: false,
             truncated: false,
             previous: None,
             retained: false,

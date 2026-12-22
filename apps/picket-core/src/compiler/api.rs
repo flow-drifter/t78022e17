@@ -1028,7 +1028,7 @@ fn load_explain_target(
         }
     });
     match head {
-        Some(h) => match crate::logs::replay::load_version(c, bundle, h, model)? {
+        Some(h) => match crate::logs::replay::load_version(c, entries, bundle, h, model)? {
             Err(u) => Ok(Err(u)),
             Ok(v) => {
                 let built_at: Option<String> = c

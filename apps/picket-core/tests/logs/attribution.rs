@@ -1802,6 +1802,106 @@ async fn a_version_an_edge_keeps_running_past_retention_attributes_completely() 
     assert!(s.alert(&key).await.is_some(), "attribution_unavailable raised");
 }
 
+/// A cold feed's block that loses its only exclusion goes from the hot part to the cold one. With the
+/// cold shards at the new version and the hot ones at the old, the edge blocks the name from the
+/// cold part: a cold read passes, and a hot block is a mismatch. The key the edge logs is judged at
+/// its own version: a hot parent stays hot beside the child it makes redundant, which replay reads
+/// at the cold shard's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_that_lost_its_exclusion_is_read_from_the_cold_part() {
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-lx", json!({"category": "security"})).await;
+    let blocks = "||p.example^\n||anchor.example^\n||k.parent.example^\n";
+    save(&s.c, "f-lx", &format!("{blocks}@@||x.p.example^\n")).await;
+    // A hot block of a parent makes the cold one of its child redundant.
+    manual_feed(&s.c, "f-lh", json!({"category": "security"})).await;
+    save(&s.c, "f-lh", "||parent.example^\n").await;
+    let feeds = json!([{"feed": "f-lh"}, {"feed": "f-lx", "tier": "cold"}]);
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-lx",
+        json!({"id": "b-lx", "name": "b-lx", "feeds": feeds}),
+    )
+    .await;
+    let first = build(&s.c, "b-lx").await.expect("first head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "plx",
+        json!({"id": "plx", "name": "plx", "block": ["b-lx"]}),
+    )
+    .await;
+    save(&s.c, "f-lx", blocks).await;
+    let second = build(&s.c, "b-lx").await.expect("second head");
+    let config = publish(&s, "plx").await;
+    let (_, _, h1) = common::bundles::load(&s.c, &first);
+    let (_, _, h2) = common::bundles::load(&s.c, &second);
+    let at = |dir: &[picket_bundle::shard_dir::ShardEntry], head: &str| -> Value {
+        dir.iter()
+            .map(|e| (e.shard.to_string(), json!(short(head))))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let versions = json!({"config": short(&config), "bundles": {"b-lx": {
+        "head": short(&second), "shards": at(&h1.shard_dir, &first),
+        "cold_shards": at(&h2.cold_shard_dir, &second), "ip_shards": {}, "segments": {}}}});
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let hot = json!({"step": 3, "bundle": "b-lx", "key": "p.example", "kind": "subs", "stage": "query"});
+    let mut cold = hot.clone();
+    cold["cold"] = json!(true);
+    let parent =
+        json!({"step": 3, "bundle": "b-lx", "key": "parent.example", "kind": "subs", "stage": "query"});
+    let line = |seq, name: &str, reason| rec(&s, seq, now, name, "block", reason, ("plx", &versions));
+    s.post(vec![
+        line(1, "x.p.example", cold),
+        line(2, "x.p.example", hot),
+        line(3, "k.parent.example", parent),
+    ])
+    .await;
+    s.drain().await;
+    for (seq, want) in [
+        (1, ("ok", None)),
+        (2, ("mismatch", Some("cold"))),
+        (3, ("ok", None)),
+    ] {
+        let (status, m) = attribution(&s, now, seq);
+        assert_eq!(status, "complete", "record {seq}: {m}");
+        let got = (m["self_check"].as_str().unwrap(), m["self_check_reason"].as_str());
+        assert_eq!(got, want, "record {seq}: {m}");
+    }
+}
+
+/// A rebuild of a member's damaged store ends what its older runs held, though their `feed_runs`
+/// rows and the version stay: a record on that version is `unavailable`, not replayed from what the
+/// feed holds now, also when replay had read the version before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_whose_members_store_was_rebuilt_is_unavailable() {
+    let s = Setup::new(None).await;
+    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    s.post(vec![s.block("b-h", 1, now, "www.ads.example", "ads.example")])
+        .await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+
+    let reg = s.c.state.entries.registry().clone();
+    let view = picket_core::feeds::testkit::view(&s.c.state, "f-sec").unwrap();
+    common::feeds::damage_file(view.segs[0].path());
+    let dir = view.dir;
+    drop(view);
+    reg.mark_damaged(dir, "a test");
+    wait("the rebuild", || async { !reg.is_damaged(dir) }).await;
+
+    s.post(vec![s.block("b-h", 2, now, "x.ads.example", "ads.example")])
+        .await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 2);
+    assert_eq!(status, "unavailable", "{m}");
+    let why = m["unavailable"][0]["reason"].as_str().unwrap_or_default();
+    assert!(why.contains("feed f-sec can no longer be read at run"), "{m}");
+}
+
 /// #187: the self-check compares replay with what the edge could evaluate, and more than the
 /// step and bundle. `b-cold` holds `cold`-tier keys (`ok.ads.example`, subsumed under
 /// `ads.example`; `coldhit.example`) and a key merged from a plain block and a rich rule
