@@ -133,6 +133,24 @@ exclude (
         self.assertTrue(any("ui/package.json" in s for s in findings))
         self.assertTrue(any("Provider image" in s for s in findings))
 
+    def test_node_minimum_may_trail_the_pin_but_not_exceed_it(self):
+        def findings(pin, manifest, lock):
+            def read(path):
+                if str(path).endswith(report.NPM_LOCK):
+                    return {"packages": {"": {"engines": {"node": lock}}}}
+                return {"engines": {"node": manifest}, "devDependencies": {"@playwright/test": "0"}}
+
+            with patch("report.read_json", side_effect=read):
+                return [s for s in report.inconsistent({**report.pins(), "Node": pin}) if s.startswith("ui/")]
+
+        for pin in ("26.9.0", "26.9.1", "26.10.0"):
+            self.assertEqual(findings(pin, ">=26.9.0", ">=26.9.0"), [])
+        above = ["ui/package.json should require Node >= a version no newer than 26.9.1"]
+        for minimum in (">=26.10.0", "^26.9.0", "", 26, None):
+            self.assertEqual(findings("26.9.1", minimum, minimum), above)
+        self.assertEqual(findings("26.9.1", ">=26.9.0", ">=26.9.1"),
+                         ["ui/package.json and package-lock.json disagree on the Node minimum"])
+
     def test_security_release_between_current_and_latest(self):
         releases = [
             {"version": "v27.1.0", "security": True, "date": days_ago(9)[:10]},
