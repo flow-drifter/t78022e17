@@ -892,6 +892,10 @@ mod tests {
                 assert_eq!((s.errors, s.warning_reasons["BareRegex"]), (0, 3));
             }
         }
+        // The escape is in an option of an Adblock rule.
+        let ruled = "^banner^$script,domain=/^www\\.site/";
+        let (e, _) = run(Format::Adblock, DomainsAs::Exact, ruled);
+        assert_eq!((e[0].rule.kind, e[0].rule.key.as_str()), (Kind::Network, ruled));
         let (e, _) = run(Format::Adblock, DomainsAs::Exact, "/(^|\\.)gvgmall\\.com$/");
         assert_eq!(
             (e[0].rule.kind, e[0].rule.key.as_str()),

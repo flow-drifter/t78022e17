@@ -83,7 +83,7 @@ and are no parse errors, however many there are.
   `10.10.34.*`, `cam*.home.lan`.
 - Adblock syntax says something else, and keeps it: `||ad*.bigmir.net^`, `ad*.bigmir.net^` and
   `ad*.bigmir.net$important` are the patterns they were. `ad*.bigmir.net$badfilter` cancels
-  `ad*.bigmir.net`.
+  `ad*.bigmir.net`, and one with other options the pattern with those options.
 - Such a rule is stored and matched as an anchored regex, so it counts against a bundle's pattern
   budget. Rules past the budget are reported there, not as parse errors.
 

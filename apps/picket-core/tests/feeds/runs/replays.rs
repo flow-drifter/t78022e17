@@ -376,34 +376,50 @@ async fn version_3_corrects_what_version_2_accepted() {
     assert_eq!(open(&c, "mixed"), after);
 }
 
-/// A glob that an earlier parser could not read would allow more in an allow bundle, and skip more
-/// lookups in an exclusion: it waits for approval, whichever of the feed and the attachment came
-/// first. The same feed in a block bundle does not wait.
+/// A glob that an earlier parser could not read would allow more in an allow bundle, whether the
+/// bundle had the feed before its first file or got it later, and skip more lookups in an
+/// exclusion: it waits for approval, and the published versions stay. The same feed in a block
+/// bundle does not wait.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_glob_that_allows_more_waits_for_approval() {
+async fn a_glob_that_lets_more_through_waits_for_approval() {
+    const HELD: [(&str, &str); 3] = [("first", "early"), ("second", "late"), ("skipped", "skips")];
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
-    put_bundle(&c, "early", "allow", &[]).await;
-    for f in ["first", "second", "blocked"] {
-        create_feed(
-            &c,
-            json!({"id": f, "name": f, "provider": "manual", "format": "plain"}),
-        )
-        .await;
+    let feeds = ["first", "second", "skipped", "blocked"];
+    for f in feeds {
+        let feed = json!({"id": f, "name": f, "provider": "manual", "format": "plain"});
+        create_feed(&c, feed).await;
+        if f == "first" {
+            put_bundle(&c, "early", "allow", &[f]).await;
+        }
         save_and_run(&c, f, 1, "ad*.bigmir.net\nkept.example\n".into()).await;
     }
-    put_bundle(&c, "early", "allow", &["first"]).await;
     put_bundle(&c, "late", "allow", &["second"]).await;
     put_bundle(&c, "stops", "block", &["blocked"]).await;
+    let skips = json!({"id": "skips", "name": "skips", "purpose": "lookup_scope",
+                       "feeds": [{"feed": "skipped", "rule_types": ["dns"]}]});
+    common::bundles::put_entity(&c, "bundles", "skips", skips).await;
+    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json", "recheck": {"enabled": false},
+                        "config": {"url": "https://lookup.example/{domain}",
+                                   "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+                        "scope": {"exclude_bundles": ["skips"]}});
+    common::bundles::put_entity(&c, "lookup-providers", "lp", lookup).await;
     common::settled(&c).await;
-    for f in ["first", "second", "blocked"] {
+    for f in feeds {
         let mut recs = testkit::records(&c.state, f);
         recs.retain(|r| r.raw == "kept.example");
         testkit::put(&c.state, f, None, recs).await.unwrap();
         outdate(&c, f, 2).await;
     }
+    let sql = "SELECT count(*) FROM bundle_versions WHERE bundle_id = ?1";
+    let mut published = Vec::new();
+    for (_, bundle) in HELD {
+        published.push(q_i64(&c, sql, bundle).await);
+    }
+    assert!(published.iter().all(|n| *n > 0), "{published:?}");
+
     let c = start_again(c, None, None).await;
     assert_eq!(replayed(&c, "blocked").await["status"], "accepted");
-    for f in ["first", "second"] {
+    for ((f, bundle), n) in HELD.into_iter().zip(published) {
         let held = replayed(&c, f).await;
         assert_eq!(
             (&held["status"], &held["gate"]),
@@ -412,10 +428,16 @@ async fn a_glob_that_allows_more_waits_for_approval() {
         );
         let sample = &held["parse"]["replay"]["widened_samples"][0];
         assert_eq!(sample["line"], "ad*.bigmir.net", "{held}");
+        common::settled(&c).await;
         assert_eq!(open(&c, f).len(), 1, "the accepted entries stay");
+        assert_eq!(q_i64(&c, sql, bundle).await, n, "{bundle}");
         let (code, body) = parser_replay(&c, f, json!({"approve": held["id"]})).await;
         assert_eq!(code, StatusCode::OK, "{body}");
         wait_until("the approved replay", || async { open(&c, f).len() == 2 }).await;
+        wait_until("the bundle's next version", || async {
+            q_i64(&c, sql, bundle).await > n
+        })
+        .await;
     }
 }
 
