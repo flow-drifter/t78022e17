@@ -609,7 +609,7 @@ async fn retro_match_raises_category_answered_for_the_enforcing_profile() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||later.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||later.example^\n",
     )
     .await;
     let hits = picket_core::logs::analysis::drain_retro(&s.c.state)
@@ -1151,7 +1151,7 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||sec-only.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||sec-only.example^\n",
     )
     .await;
     build(&s.c, "b1").await.unwrap();
@@ -1892,7 +1892,7 @@ async fn retro_match_alerts_each_device_on_its_edge() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||198.51.100.7^\n||late.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||late.example^\n",
     )
     .await;
     let hits = picket_core::logs::analysis::drain_retro(&s.c.state)

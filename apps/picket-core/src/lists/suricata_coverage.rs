@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::source::{Row, View};
+use crate::compiler::source::{Row, View, badfilter_effects};
 use crate::config::model::{BundlePurpose, Model};
 
 /// Maximum coverage detail rows stored per bundle revision so pathological bundles (e.g. 500k
@@ -265,8 +265,7 @@ fn active_key_rows(view: &View<'_>, c: &Connection, rev_key: &str, bad: &mut u64
     let Ok(rows) = view.key_rules(c, rev_key, bad) else {
         return Vec::new();
     };
-    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-    let effects = picket_rules::badfilter::resolve(&rules);
+    let effects = badfilter_effects(view.spec.isolates_feeds(), &rows);
     rows.into_iter()
         .enumerate()
         .filter(|(idx, row)| {
@@ -407,8 +406,7 @@ fn collect_pattern_rows(
         acc.add_extra("wildcard_pattern", false, omitted_patterns);
         return;
     };
-    let pat_rules: Vec<Rule> = pat_rows.iter().map(|r| r.rule.clone()).collect();
-    let effects = picket_rules::badfilter::resolve(&pat_rules);
+    let effects = badfilter_effects(v.spec.isolates_feeds(), &pat_rows);
     for (idx, row) in pat_rows.iter().enumerate() {
         if row.rule.is_badfilter()
             || matches!(

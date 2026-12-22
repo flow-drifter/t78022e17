@@ -24,9 +24,9 @@ use serde_json::json;
 use crate::config::model::{BundleDef, BundlePurpose, Model, Tier};
 use crate::entries::{Entries, Snapshot};
 
-/// Included in every definition hash. Version 3 records the effective pattern
-/// budget in each published head. The shard and segment codecs are unchanged.
-pub const COMPILER_VERSION: u32 = 3;
+/// Included in every definition hash. Version 4 resolves `$badfilter` within each feed of a block
+/// bundle. The shard and segment codecs are unchanged.
+pub const COMPILER_VERSION: u32 = 4;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +206,18 @@ impl Spec {
     pub fn rules_action(&self) -> picket_rules::BundlePurpose {
         rules_action(self.purpose)
     }
+
+    /// True when each member feed's `$badfilter` rules cancel only its own rules.
+    pub fn isolates_feeds(&self) -> bool {
+        isolates_feeds(self.purpose)
+    }
+}
+
+/// True for a block bundle, whose feeds may come from providers that don't know of each other: a
+/// `$badfilter` rule cancels rules of its own feed only. The feeds of every other bundle act as
+/// one list.
+pub fn isolates_feeds(a: BundlePurpose) -> bool {
+    a == BundlePurpose::Block
 }
 
 /// picket-rules' bundle purpose for a config purpose (warn and scope bundles match like block ones:

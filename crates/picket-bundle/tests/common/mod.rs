@@ -83,7 +83,20 @@ pub fn compile_and_load(
     max_shard_keys: u64,
     tiering: Tiering,
 ) -> Loaded {
-    let compiled = compile_rules(rules, &CompileOptions::new(purpose, Some(psl())));
+    compile_and_load_feeds(purpose, rules, None, max_shard_keys, tiering)
+}
+
+/// [`compile_and_load`] with each rule's feed, for a bundle that isolates its feeds.
+pub fn compile_and_load_feeds(
+    purpose: BundlePurpose,
+    rules: &[Rule],
+    feeds: Option<&[&str]>,
+    max_shard_keys: u64,
+    tiering: Tiering,
+) -> Loaded {
+    let mut copts = CompileOptions::new(purpose, Some(psl()));
+    copts.feeds = feeds;
+    let compiled = compile_rules(rules, &copts);
     let mixed = |k: &str, _f: Flags| {
         if xxhash_rust::xxh3::xxh3_64(k.as_bytes()) & 1 == 1 {
             Part::Cold

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use picket_bundle::page::MemPages;
 use picket_bundle::{Bundle, Head};
-use picket_core::compiler::source::View;
+use picket_core::compiler::source::{Row, View};
 use picket_core::compiler::spec::{self, Spec};
 use picket_rules::matcher::{BundleMatcher, Outcome};
 use picket_rules::{QueryCtx, Rule};
@@ -303,9 +303,9 @@ pub fn check_hints(c: &Core, head_id: &str) {
 /// picket-rules' reference matcher over the bundle's rules as its feeds stand now, in bundle
 /// order.
 pub async fn reference(c: &Core, bundle: &str) -> BundleMatcher {
-    let (action, rules, budget) = reference_rules(c, bundle).await;
-    BundleMatcher::new(action, rules)
-        .with_regex_budget(budget)
+    let (spec, rows) = reference_rows(c, bundle).await;
+    picket_core::compiler::source::reference_matcher(spec.purpose, &rows)
+        .with_regex_budget(spec.pattern_budget)
         .with_public_suffix_list(picket_core::psl::rules_list())
 }
 
@@ -313,9 +313,13 @@ pub async fn reference(c: &Core, bundle: &str) -> BundleMatcher {
 /// now, in bundle order: its `overrides`, `answers_digest` and `has_answers` don't depend on how
 /// core shards and tiers the keys (#153 §6.6), so a core head's equal them.
 pub async fn reference_head(c: &Core, bundle: &str) -> Head {
-    let (action, rules, budget) = reference_rules(c, bundle).await;
+    let (spec, rows) = reference_rows(c, bundle).await;
+    let action = spec.rules_action();
+    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
+    let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
     let mut opts = picket_bundle::compile::CompileOptions::new(action, Some(picket_core::psl::rules_list()));
-    opts.pattern_budget = budget;
+    opts.pattern_budget = spec.pattern_budget;
+    opts.feeds = spec.isolates_feeds().then_some(feeds.as_slice());
     let compiled = picket_bundle::compile::compile_rules(&rules, &opts);
     picket_bundle::compile::build(
         &compiled,
@@ -325,28 +329,25 @@ pub async fn reference_head(c: &Core, bundle: &str) -> Head {
     .head
 }
 
-/// The bundle's action and its rules as its feeds stand now, in bundle order.
-async fn reference_rules(c: &Core, bundle: &str) -> (picket_rules::BundlePurpose, Vec<Rule>, usize) {
+/// The bundle and its rules as its feeds stand now, in bundle order.
+async fn reference_rows(c: &Core, bundle: &str) -> (Spec, Vec<Row>) {
     let model = c.state.config.model().await.unwrap();
     let def = model.bundles.get(bundle).unwrap().clone();
     let spec = Spec::of(&def, &model);
-    let action = spec.rules_action();
-    let budget = spec.pattern_budget;
     let entries = c.state.entries.clone();
-    let rules: Vec<Rule> = c
-        .state
+    c.state
         .db
         .read(move |db| {
             let snapshot = spec::snapshot(&entries, &spec);
             let view = View::new(&entries, &spec, &snapshot.runs);
             let mut out = Vec::new();
             let mut bad = 0u64;
-            view.for_each_in_order(db, &mut bad, |r| out.push(r.rule.clone()))?;
-            Ok::<_, anyhow::Error>(out)
+            view.for_each_in_order(db, &mut bad, |r| out.push(r.clone()))?;
+            drop(view);
+            Ok::<_, anyhow::Error>((spec, out))
         })
         .await
-        .unwrap();
-    (action, rules, budget)
+        .unwrap()
 }
 
 /// A query.

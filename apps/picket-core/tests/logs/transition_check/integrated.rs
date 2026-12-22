@@ -45,7 +45,7 @@ async fn integrated_window_replays_each_records_own_choice_and_tags() {
     save(
         &s.c,
         "f-sec",
-        "||ads.example^\n||tracker.example^\n||extra.example^\n",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||extra.example^\n",
     )
     .await;
     build(&s.c, "b1").await.expect("b1 T");

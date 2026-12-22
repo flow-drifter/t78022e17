@@ -47,7 +47,7 @@ use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::source::{OrderKey, Row, View};
+use crate::compiler::source::{OrderKey, Row, View, badfilter_effects, reference_matcher};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
 use crate::entries::{Entries, EntrySource, HEAD};
@@ -847,10 +847,7 @@ impl Candidates {
             formats.push(self.formats.get(i).cloned().flatten());
         }
         let matcher = caches
-            .matcher(
-                spec::rules_action(purpose),
-                rows.iter().map(|r| r.rule.clone()).collect(),
-            )
+            .matcher(purpose, &rows)
             .with_patterns_dropped(left_out.iter().copied());
         Candidates {
             rows,
@@ -1059,11 +1056,11 @@ impl ReplayCaches {
         self.budget.pattern_hits(p, text)
     }
 
-    /// A matcher over `rules` for replay's callers: the public suffix list given, and its pattern
-    /// regexes from the shared budget (it compiles none of its own).
-    pub fn matcher(&self, purpose: picket_rules::BundlePurpose, rules: Vec<Rule>) -> BundleMatcher {
+    /// A matcher over `rows` of a bundle of `purpose` for replay's callers: the public suffix list
+    /// given, and its pattern regexes from the shared budget (it compiles none of its own).
+    pub fn matcher(&self, purpose: BundlePurpose, rows: &[Row]) -> BundleMatcher {
         let provider: Arc<dyn RegexProvider> = self.budget.clone();
-        BundleMatcher::new(purpose, rules)
+        reference_matcher(purpose, rows)
             .with_public_suffix_list(crate::psl::rules_list())
             .with_regex_provider(provider)
     }
@@ -1680,8 +1677,7 @@ fn layer_rows(
         });
     }
     own.extend(hit);
-    let rules: Vec<Rule> = own.iter().map(|r| r.rule.clone()).collect();
-    let effects = picket_rules::badfilter::resolve(&rules);
+    let effects = badfilter_effects(v.spec.isolates_feeds(), &own);
     let out = own
         .into_iter()
         .zip(effects)
@@ -1794,10 +1790,7 @@ pub fn candidates(
         .map(|(i, _)| i)
         .collect();
     let matcher = caches
-        .matcher(
-            spec::rules_action(purpose),
-            rows.iter().map(|r| r.rule.clone()).collect(),
-        )
+        .matcher(purpose, &rows)
         .with_patterns_dropped(left_out.iter().copied());
     let cands = Arc::new(Candidates {
         rows,
@@ -2052,8 +2045,8 @@ mod tests {
         // N12: a candidate set's matcher takes its regexes from the shared budget.
         let caches = ReplayCaches::with_budget(PATTERN_BUDGET);
         let m = caches.matcher(
-            picket_rules::BundlePurpose::Block,
-            vec![rule("/^ad[0-9]+\\.example$/"), rule("||plain.example^")],
+            BundlePurpose::Block,
+            &["/^ad[0-9]+\\.example$/", "||plain.example^"].map(|l| Row::alone("f".into(), rule(l), 0)),
         );
         let r = m.match_dotted("ad1.example", &QueryCtx::default());
         assert_eq!(r.outcome, picket_rules::Outcome::Block);

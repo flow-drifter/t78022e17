@@ -54,15 +54,10 @@ impl Setup {
         save(
             &c,
             "f-sec",
-            "||ads.example^\n||tracker.example^\n||198.51.100.7^\n",
+            "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n",
         )
         .await;
-        save(
-            &c,
-            "f-priv",
-            "||ads.example^\n||tracker.example^$badfilter\n|tracker.example^\n",
-        )
-        .await;
+        save(&c, "f-priv", "||ads.example^\n|tracker.example^\n").await;
         save(
             &c,
             "f-trial",

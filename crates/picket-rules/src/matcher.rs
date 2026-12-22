@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
 use crate::analysis::build_regex;
-use crate::badfilter::{BadfilterEffect, resolve};
+use crate::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use crate::entity::EntityExpansion;
 use crate::flags::{Flags, Level};
 use crate::ip::{canonical_ip, go_ip_string};
@@ -616,10 +616,29 @@ enum Mode {
 }
 
 impl BundleMatcher {
-    /// Builds a matcher. `rules` are in bundle order. Browser rules are ignored; a scope bundle
-    /// keeps only `dns` rules (bundles.md §1).
+    /// Builds a matcher over one feed's rules, or a bundle's whose feeds act as one list. `rules`
+    /// are in bundle order. Browser rules are ignored; a scope bundle keeps only `dns` rules.
     pub fn new(purpose: BundlePurpose, rules: Vec<Rule>) -> BundleMatcher {
         let effects = resolve(&rules);
+        BundleMatcher::with_effects(purpose, rules, effects)
+    }
+
+    /// [`BundleMatcher::new`] over a block bundle's rules: `feeds[i]` is the feed of `rules[i]`,
+    /// and a `$badfilter` rule cancels only rules of its own feed.
+    pub fn by_feed<F: Copy + Eq + std::hash::Hash>(
+        purpose: BundlePurpose,
+        rules: Vec<Rule>,
+        feeds: &[F],
+    ) -> BundleMatcher {
+        let effects = resolve_by_feed(&rules, feeds);
+        BundleMatcher::with_effects(purpose, rules, effects)
+    }
+
+    fn with_effects(
+        purpose: BundlePurpose,
+        rules: Vec<Rule>,
+        effects: Vec<BadfilterEffect>,
+    ) -> BundleMatcher {
         let orders = urlfilter_order(&rules);
         let rich: Vec<Option<RichRule>> = rules.iter().map(Rule::rich).collect();
         let suppressors: Vec<Option<Suppressor>> = rules
