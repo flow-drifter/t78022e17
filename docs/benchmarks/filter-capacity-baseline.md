@@ -29,6 +29,9 @@ did not finish: see [Core](#core). Identical output with that change was checked
 
 ## Current defaults
 
+These are the values at the measured commit. The service limits have since been raised:
+[edge memory limits](edge-memory-limits.md).
+
 | Limit | Value | Where it is set | Consistent? |
 | --- | ---: | --- | --- |
 | Bundle budget per edge | 384 MiB | Core `EdgeSettings`, edge `MemoryConfig`, API schema | Yes |

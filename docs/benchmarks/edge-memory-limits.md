@@ -6,8 +6,8 @@ Evidence for the edge service's memory limits, and for how large a bundle budget
 **These are x86-64 and arm64 results from a development machine and hosted runners. They are not
 Cloud Gateway Fiber results.** They follow on from the
 [filter capacity baseline](filter-capacity-baseline.md) and use its lists, its generated workload and
-its build: `b98c7209` with one Core scratch limit raised. Later parser and compiler changes are not
-included.
+its build: `b98c7209` with one Core scratch limit raised. The two-bundle cases and the repeats of single
+bundle cases ran on `main` at `cd45e38e`, unmodified.
 
 ## Decision
 
@@ -16,33 +16,36 @@ included.
 | `MemoryHigh`, where the kernel starts to reclaim and slow the service | 640 MiB | 720 MiB |
 | `MemoryMax`, where it is killed | 768 MiB | 810 MiB (about 850 MB) |
 
-- **The largest bundle budget these limits support is 640 MiB.** The process then peaked at up to
-  633 MiB. That leaves about 90 MiB below `MemoryHigh` for DNS caches, lookups and traffic, which
-  these runs did not load.
-- **512 MiB is enough for one full-size bundle**, also with 5 million more names. A larger budget only
-  helps to run two full-size bundles.
-- These are ceilings. The default budgets are unchanged.
+- **512 MiB is a safe bundle budget for one full-size bundle**, also with 5 million more names. The
+  process peaked at up to 524 MiB, which leaves almost 200 MiB below `MemoryHigh` for DNS caches,
+  lookups and traffic. These runs did not load those.
+- **576 MiB is the largest budget the evidence supports.** The process peaked at up to 563 MiB. It gains
+  nothing for one bundle.
+- **600 MiB and more is not safe.** With two full-size bundles, some updates stalled and did not finish
+  (#1752).
+- The default budgets are unchanged.
 
 ## Will it fit?
 
-All bundles have a 224 MiB pattern budget. The budget column is the smallest one tested that worked.
+All bundles have a 224 MiB pattern budget. Values are MiB.
 
 | Workload | Bundles at rest | Bundle budget | Highest process memory | Fits 810 MiB? |
 | --- | ---: | ---: | ---: | --- |
-| The 114-feed mix | 262 to 270 | 384 | 429 | Yes |
+| The 114-feed mix | 258 to 270 | 512 | 524 | Yes |
 | The mix and 5 million more names | 332 | 512 | 515 | Yes |
-| Two full-size bundles | 532 | 640 | 633 | Yes, at the largest budget |
+| Two full-size bundles | 516 to 532 | 600 | above 720 | **No**, not reliably |
 | Twice the workload, generated | 616 to 631 | 1,024 | 774 | **No** |
 
-Values are MiB.
-
-- **Two full-size bundles** were refused at 576 MiB, because loading the second would peak at 585 MiB.
-  With 640 MiB, a pattern change to both at once also worked.
+- **The mix** also worked with a 384 MiB budget, with the process at up to 429 MiB.
+- **Two full-size bundles** load and run. Replacing the patterns or every shard in both needs a budget of
+  583 to 589 MiB, so 576 MiB refuses it. At 600 MiB, one of 8 such updates stalled, and at 640 MiB 2 of
+  11. Without service limits, ten runs at 600 MiB peaked between 634 and 727 MiB. With the margins used
+  here, that needs a service limit of about 910 MiB, or 950 MB.
 - **Twice the workload** (51 million names and two sets of patterns, in one bundle) was refused at
-  704 MiB: its first load alone would peak at 766 MiB. A pattern change did not complete at 768 MiB and
-  did at 1,024 MiB. Budgets in between were not tried. Scaling from the smaller bundles puts the need at
-  about 830 MiB. With the same margins as above, that means a service limit of about 1,010 MiB, or
-  1.06 GB.
+  704 MiB: its first load alone would peak at 766 MiB. A pattern change worked at 1,024 MiB, and no
+  smaller budget was shown to work. Scaling from the smaller bundles puts the need at about 830 MiB, and
+  a service limit of at least 1,010 MiB, or 1.06 GB. The 774 does not include replacing every shard. These
+  runs had no service limits.
 
 ## Why the threshold is 720 MiB
 
@@ -55,30 +58,35 @@ Replacing every shard of the generated workload, 512 MiB budget, development mac
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | None | 868 | 480 | 0 | 13 ms | 0.5 ms |
 | 640 | 640 | 479 | 713 | 2 ms | 0.3 ms |
-| 720 | 720 | 480 | 762 | 2 ms | 0.1 ms |
+| 720 | 720 | 480 | 1,267 and 1,493 | 3 and 5 ms | 0.2 and 0.4 ms |
 | 760 | 760 | 480 | 629 | 1 ms | 0.4 ms |
 
-- **No threshold below 810 MiB avoids being hit**, because the page cache alone can fill it. In these
-  runs that cost a few milliseconds and did not slow DNS.
-- **What matters is that the process stays below it.** At 640 MiB, two full-size bundles would reach the
-  threshold with memory that cannot be reclaimed. At 720 MiB they do not.
+- **No threshold tested avoids being hit**, because the page cache alone can fill it. In these runs that
+  cost a few milliseconds, and DNS p99 stayed under 1 ms.
+- **What matters is that the process stays below it.** Above it, with no page cache left, an update
+  stalls. In one such run the process held 738 MiB and was stalled two thirds of the time. DNS still
+  answered at once.
 - **90 MiB stays below the hard limit**, so a spike is slowed down before the service is killed.
 
 ## Bundle budget and process memory
 
-Highest process memory for the reference mix, over every change tested at that budget:
+Highest process memory for the reference mix. The columns cover different changes: every shard replaced
+and pattern changes for one bundle, and also a second bundle added for two.
 
 | Bundle budget | One bundle | With 5 million more names | Two bundles |
 | ---: | ---: | ---: | ---: |
 | 384 | 429 | | |
 | 512 | 524 | 515 | |
-| 576 | 510 | 563 | Refused |
-| 640 | 511 | 625 | 633 |
+| 576 | 532 | 563 | Refused |
+| 600 | | | 689, and 1 of 8 stalled |
+| 640 | 511 | 625 | 733, and 2 of 11 stalled |
 
-- The process went over the budget by up to 45 MiB at 384 MiB, 12 MiB at 512 MiB and not at all at 640 MiB.
+- **The process can pass the budget**, by up to 45 MiB with one bundle and by more than 90 MiB with two.
+  The amount differs between runs, so a single run says little.
 - **The allocator keeps memory after a large change.** After every shard was replaced at 512 MiB, the
-  process still held about 500 MiB 40 seconds later, with 270 MiB in use. The next update reused it: it
-  peaked at 502 MiB, against 524 MiB for the first.
+  process still held about 500 MiB 40 seconds later, with 270 MiB in use. The next update mostly reused
+  it: it peaked at 502 MiB, against 524 MiB for the first. In three other runs the second peak was up to
+  20 MiB higher than the first.
 - A smaller budget makes the edge work in more steps. It does not stop the change.
 
 ## Hosted runners
@@ -112,6 +120,7 @@ pattern budget took it to 788 MiB. No run here tested Core under either limit.
   layout's files were written inside the service, so their page cache counts against it.
 - The 5 million names are generated and are in none of the lists.
 - Not tested: the default 32 MiB pattern budget, real DNS traffic, large DNS caches, lookup providers and
-  verdict sets. Most cases ran once or twice.
+  verdict sets. The two-bundle and single-bundle shard replacements were repeated 3 to 11 times on
+  `cd45e38e`. Other cases ran once or twice.
 - Still unverified, because only a gateway can show them: memory pressure and DNS latency on the device,
   with UniFi services running.
