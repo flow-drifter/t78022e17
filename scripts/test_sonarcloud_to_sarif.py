@@ -8,9 +8,8 @@ import io
 import json
 import pathlib
 import sys
-import unittest
 from contextlib import redirect_stdout
-from unittest import mock
+from unittest import TestCase, main, mock
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "sonarcloud-to-sarif.py"
 SPEC = importlib.util.spec_from_file_location("sonarcloud_to_sarif", SCRIPT_PATH)
@@ -25,7 +24,7 @@ SAMPLE_SHA = "00968da03031748aa5fc9da16a1c4010de485359"
 PROJECT_KEY = "example-project"
 
 
-class ParseCheckRunUrlTests(unittest.TestCase):
+class ParseCheckRunUrlTests(TestCase):
     def test_parses_branch_url(self) -> None:
         target = mod.parse_check_run_url(
             f"https://sonarcloud.io/dashboard?id={PROJECT_KEY}&branch=main",
@@ -84,7 +83,7 @@ class ParseCheckRunUrlTests(unittest.TestCase):
         )
 
 
-class VerifyTargetShaTests(unittest.TestCase):
+class VerifyTargetShaTests(TestCase):
     def test_retries_until_sha_matches(self) -> None:
         target = mod.SyncTarget(
             project_key=PROJECT_KEY,
@@ -151,7 +150,7 @@ class VerifyTargetShaTests(unittest.TestCase):
         self.assertIn("no analyzed commit SHA", reason)
 
 
-class FetchOpenIssuesTests(unittest.TestCase):
+class FetchOpenIssuesTests(TestCase):
     def test_paginates_and_merges_rules(self) -> None:
         target = mod.SyncTarget(
             project_key=PROJECT_KEY,
@@ -228,7 +227,7 @@ class FetchOpenIssuesTests(unittest.TestCase):
             )
 
 
-class BuildSarifTests(unittest.TestCase):
+class BuildSarifTests(TestCase):
     def test_maps_vulnerabilities_bugs_smells_flows_and_duplicate_hashes(self) -> None:
         target = mod.SyncTarget(
             project_key=PROJECT_KEY,
@@ -543,7 +542,7 @@ class BuildSarifTests(unittest.TestCase):
                 self.assertTrue(text.endswith(mod.build_issue_url(target, "complex")))
 
 
-class MainFlowTests(unittest.TestCase):
+class MainFlowTests(TestCase):
     def test_skips_when_analyzed_sha_changes_during_fetch(self) -> None:
         branch_calls = {"count": 0}
 
@@ -568,7 +567,7 @@ class MainFlowTests(unittest.TestCase):
         self.assertIn("Analysis changed during export", payload["reason"])
 
 
-class TransportHardeningTests(unittest.TestCase):
+class TransportHardeningTests(TestCase):
     def test_retries_resets_during_open_and_read(self) -> None:
         import urllib.error
 
@@ -643,4 +642,4 @@ class TransportHardeningTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()

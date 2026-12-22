@@ -495,7 +495,7 @@ function SecretSettingsTab({
       <div className="field">
         <SettingLabel
           label="Display name"
-          help="Optional label shown across the console. Updating only the display name keeps the stored value, revision and all ${secret:name} references unchanged."
+          help={`Optional label shown across the console. Updating only the display name keeps the stored value, revision and all \${secret:name} references unchanged.`}
         />
         <input
           aria-label="Display name"

@@ -16,10 +16,9 @@ import subprocess
 import sys
 import tempfile
 import threading
-import unittest
 import urllib.error
 import urllib.request
-from unittest import mock
+from unittest import TestCase, main, mock, skipUnless
 
 SCRIPT_PATH = pathlib.Path(__file__).resolve().parent / "package-transitions.py"
 SPEC = importlib.util.spec_from_file_location("package_transitions", SCRIPT_PATH)
@@ -30,7 +29,7 @@ sys.modules["package_transitions"] = mod
 SPEC.loader.exec_module(mod)
 
 
-class LoopbackTransportTests(unittest.TestCase):
+class LoopbackTransportTests(TestCase):
     def test_accepts_https_loopback_origins(self) -> None:
         self.assertEqual(mod._validate_base_url("https://127.0.0.1:8443/"), "https://127.0.0.1:8443")
         self.assertEqual(mod._validate_base_url("https://[::1]:8443"), "https://[::1]:8443")
@@ -87,8 +86,8 @@ def _leaf_ext(sans: str) -> str:
 CORE_CURL = pathlib.Path(__file__).resolve().parent / "core-curl.sh"
 
 
-@unittest.skipUnless(shutil.which("openssl"), "needs the openssl command")
-class CoreCertificateTests(unittest.TestCase):
+@skipUnless(shutil.which("openssl"), "needs the openssl command")
+class CoreCertificateTests(TestCase):
     """A server on loopback with a certificate for a name alone, as core's (#55)."""
 
     @classmethod
@@ -220,18 +219,18 @@ class CoreCertificateTests(unittest.TestCase):
             r = self._core_curl(tls_dir, "--tls-name")
             self.assertEqual((r.returncode, r.stdout.strip()), (code, want), r.stderr)
 
-    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    @skipUnless(shutil.which("curl"), "needs curl")
     def test_core_curl_verifies_on_loopback_with_its_host(self) -> None:
         r = self._core_curl("tls", "-sS", "--max-time", "10", self.url)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["host"], self.url.removeprefix("https://").rstrip("/"))
 
-    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    @skipUnless(shutil.which("curl"), "needs curl")
     def test_core_curl_rejects_another_certificate_from_the_same_root(self) -> None:
         r = self._core_curl("tls-other", "-sS", "--max-time", "10", self.url)
         self.assertEqual(r.returncode, 90, r.stderr)  # CURLE_SSL_PINNEDPUBKEYNOTMATCH
 
-    @unittest.skipUnless(shutil.which("curl"), "needs curl")
+    @skipUnless(shutil.which("curl"), "needs curl")
     def test_core_curl_rejects_another_name(self) -> None:
         # tls-name: other.home.arpa, which the server's certificate doesn't carry.
         r = self._core_curl("tls-name", "-sS", "--max-time", "10", self.url)
@@ -245,4 +244,4 @@ class CoreCertificateTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    main()
