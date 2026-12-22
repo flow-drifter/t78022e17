@@ -665,8 +665,9 @@ pub struct FormatOptions {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub strict_hostnames: bool,
     /// `plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name
-    /// or a blocked name of a hosts list. Single labels and public suffixes (`com`, `github.io`)
-    /// always match exactly, and rules that say what they cover (`||name^`, `*.name`) keep it.
+    /// (maybe with stars, `ad*.example.com`) or a blocked name of a hosts list. Single labels and
+    /// public suffixes (`com`, `github.io`) always match exactly, and rules that say what they
+    /// cover (`||name^`) keep it. `*.name` covers the name too with `subdomains`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domains_as: Option<DomainsAs>,
     /// `plain` and `adblock` formats: what a line that is only an address or a CIDR block does.

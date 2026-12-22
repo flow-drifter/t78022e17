@@ -45,10 +45,14 @@ address may be noise in a list of names. Two format options decide, for each fee
 - `subdomains` never widens a single label or a public suffix. `com`, `co.uk` and `github.io` stay
   exact, since a list that names one does not mean every site below it. The bundled Public Suffix
   List decides, private suffixes included.
-- A rule that says what it covers keeps that with either setting: `||example.com^`, `*.example.com`,
+- A rule that says what it covers keeps that with either setting: `||example.com^`, `*.example.com^`,
   `.example.com`, a hosts line that maps a name to another address, and hosts lines in an Adblock
   list. `||192.0.2.1^` and sinkhole lines are no bare addresses. `modes.ip: drop` still drops every
   IP rule.
+- `*.example.com` by itself covers everything below the name. With `subdomains` it covers the name
+  too, unless that is a single label or a public suffix (`*.github.io`). It ends with the name:
+  `a.example.com.evil.net` does not match. In an Adblock list this takes a name that ends in a known
+  public suffix, since `*.min.js` is part of a URL.
 - A feed that sets neither option reads as `exact` and `keep`. A new feed stores what it starts
   with. A manual feed starts with those two. A downloaded one starts with `subdomains` if it is
   Plain, and ignores bare addresses unless they are at least 80 % of its rule lines. Where the
@@ -59,10 +63,40 @@ address may be noise in a list of names. Two format options decide, for each fee
   part of a URL (`_ad.png`, `-ads.js`) stays text: a name must end in a known public suffix and be
   registrable below it.
 
+## Hostnames with stars, and regexes without slashes
+
+Plain and Adblock lists hold two more kinds of lines that name hosts. Both are read as one rule each
+and are no parse errors, however many there are.
+
+**A hostname with stars** (`ad*.bigmir.net`) matches whole names:
+
+| Star | Stands for | Example |
+|---|---|---|
+| Inside a label | any text of that label, or none | `ad*.bigmir.net` matches `ad.bigmir.net` and `ad1.bigmir.net`, not `bad1.bigmir.net` or `ad.x.bigmir.net` |
+| A whole label | exactly one label | `ad.*.tbn.ru` matches `ad.x.tbn.ru`, not `ad.x.y.tbn.ru` |
+
+- `domains_as` applies as to a bare name: `www.ad1.bigmir.net` matches only with `subdomains`. A glob
+  that may match a public suffix itself (`c*.uk` matches `co.uk`) never covers what is below.
+- It must be a hostname from end to end, start with text, and have a fixed ending in a known public
+  suffix. Other text with a star keeps its Adblock meaning in an Adblock list and is an unreadable
+  line in a Plain one: `*-ad.sm.cn*`, `*-ad.sm.cn`, `*norgeskosalg.`, `.histats.*.js`, `lurkmore.*`,
+  `10.10.34.*`, `cam*.home.lan`.
+- Adblock syntax says something else, and keeps it: `||ad*.bigmir.net^`, `ad*.bigmir.net^` and
+  `ad*.bigmir.net$important` are the patterns they were. `ad*.bigmir.net$badfilter` cancels
+  `ad*.bigmir.net`.
+- Such a rule is stored and matched as an anchored regex, so it counts against a bundle's pattern
+  budget. Rules past the budget are reported there, not as parse errors.
+
+**A regex for a domain** (`(^|\.)gvgmall\.com$`) is that name and everything below it, like
+`||gvgmall.com^`. `(?:^|\.)`, `(\.|^)`, `^(.*\.)?` and `^(.+\.)?` at the start mean the same. Every dot
+of the name must be escaped, or the regex would match other names too. Other regexes need slashes in
+an Adblock list (`/^ad[0-9]+\./`). Without them they are no rule: an Adblock list counts them as
+`BareRegex` warnings, a Plain one as unreadable lines.
+
 ## Which format a list has
 
 A provider file without a `format`, such as a list added by its URL, is read whole before its feed
-is added. Names and addresses alone are Plain, address and name rows are Hosts, and one Adblock rule
+is added. Names, hostnames with stars and addresses alone are Plain, address and name rows are Hosts, and one Adblock rule
 anywhere makes the list Adblock, which reads the others as well. A header (`# Format: domains;
 version=1`) decides only between formats the lines allow. A file whose lines do not agree on a
 format is shown as ambiguous and waits for a choice. The file's page has what each format makes of

@@ -42,26 +42,23 @@ async fn outdate(c: &Core, feed: &str, version: i64) {
     .await;
 }
 
+/// Makes `r` the text pattern `key`, to be found anywhere in a name.
+fn loose(r: &mut picket_core::store::record::Rec, key: &str) {
+    r.kind = picket_rules::Kind::Pattern;
+    r.key = key.into();
+    r.flags = picket_rules::Flags::B_EXACT.0;
+    r.value_json = "{}".into();
+}
+
 /// Makes the entries of `feed` what an earlier parser made of the same lines: `*.exaapi.com` a
 /// loose text pattern, and nothing of `once-ignored.example`.
 async fn misread(c: &Core, feed: &str) {
-    let rule = picket_rules::classify::classify_adblock_line("*.exaapi.com", false);
-    let picket_rules::classify::Line::Items(items) = rule else {
-        unreachable!()
-    };
-    let Some(picket_rules::classify::Item::Rule(loose)) = items.into_iter().next() else {
-        unreachable!()
-    };
-    assert_eq!(loose.kind, picket_rules::Kind::Pattern);
     let recs = testkit::records(&c.state, feed)
         .into_iter()
         .filter(|r| r.raw != "once-ignored.example")
         .map(|mut r| {
             if r.raw == "*.exaapi.com" {
-                r.kind = loose.kind;
-                r.key.clone_from(&loose.key);
-                r.flags = loose.flags.0;
-                r.value_json = loose.value_json();
+                loose(&mut r, "*.exaapi.com");
             }
             r
         })
@@ -271,7 +268,7 @@ async fn version_2_corrects_what_version_1_accepted() {
     let run = replayed(&c, "mixed").await;
     assert_eq!(
         (&run["status"], &run["parser_version"]),
-        (&json!("accepted"), &json!(2))
+        (&json!("accepted"), &json!(PARSER_VERSION))
     );
     assert_eq!(checks(&c, "mixed").await, asked, "the source was not asked");
     let mixed = open(&c, "mixed");
@@ -302,6 +299,124 @@ async fn version_2_corrects_what_version_1_accepted() {
         (plain["name:io.github"].flags, plain["name:com.gihub"].flags),
         (1, 3)
     );
+}
+
+/// Version 3 reads a file that version 2 accepted: the text patterns of a mixed list become the
+/// hostnames they were written for, and a Plain list gains the globs and regexes that were errors,
+/// each with the coverage the feed gives bare names. Dates and listings stay, a second start reads
+/// nothing again, and what is stored decides as the file does.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_3_corrects_what_version_2_accepted() {
+    const LINES: &str =
+        "ad*.bigmir.net\nad.*.tbn.ru\n*.exaapi.com\n(^|\\.)gvgmall\\.com$\nkept.example.com\n";
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    for (id, format, domains_as) in [("mixed", "adblock", "exact"), ("names", "plain", "subdomains")] {
+        let options = json!({"domains_as": domains_as});
+        create_feed(
+            &c,
+            json!({"id": id, "name": id, "provider": "manual", "format": format, "format_options": options}),
+        )
+        .await;
+        save_and_run(&c, id, 1, LINES.into()).await;
+        let run = newest_run(&c, id).await;
+        assert_eq!(run["parse"]["errors"], 0, "{run}");
+    }
+    let adblock = |r: &mut picket_core::store::record::Rec| {
+        if r.raw != "kept.example.com" {
+            let key = r.raw.trim_end_matches('$').to_string();
+            loose(r, &key);
+        }
+    };
+    let mut mixed = testkit::records(&c.state, "mixed");
+    mixed.iter_mut().for_each(adblock);
+    testkit::put(&c.state, "mixed", None, mixed).await.unwrap();
+    let mut names = testkit::records(&c.state, "names");
+    names.retain(|r| r.raw == "kept.example.com" || r.raw.starts_with("*."));
+    for r in names.iter_mut().filter(|r| r.raw.starts_with("*.")) {
+        r.flags = picket_rules::Flags::B_SUBS.0;
+    }
+    testkit::put(&c.state, "names", None, names).await.unwrap();
+    for f in ["mixed", "names"] {
+        outdate(&c, f, 2).await;
+    }
+    let before = open(&c, "mixed");
+    assert!(before.contains_key("pattern:ad*.bigmir.net"), "{before:?}");
+    assert_eq!(open(&c, "names").len(), 2);
+
+    let c = start_again(c, None, None).await;
+    for f in ["mixed", "names"] {
+        let run = replayed(&c, f).await;
+        assert_eq!(
+            (&run["status"], &run["parser_version"]),
+            (&json!("accepted"), &json!(PARSER_VERSION)),
+            "{run}"
+        );
+    }
+    let keys =
+        |f: &str| -> Vec<(String, u16)> { open(&c, f).into_iter().map(|(k, r)| (k, r.flags)).collect() };
+    let want = |anchor: &str, below: u16, name: u16| {
+        [
+            ("name:com.example.kept".to_string(), name),
+            ("name:com.exaapi".to_string(), below),
+            ("name:com.gvgmall".to_string(), 3),
+            (format!("regex:/{anchor}ad[^.]*\\.bigmir\\.net$/"), 1),
+            (format!("regex:/{anchor}ad\\.[^.]+\\.tbn\\.ru$/"), 1),
+        ]
+    };
+    assert_eq!(keys("mixed"), want("^", 2, 1));
+    assert_eq!(keys("names"), want("(^|\\.)", 3, 3));
+    let after = open(&c, "mixed");
+    assert_eq!(
+        history(&after["regex:/^ad[^.]*\\.bigmir\\.net$/"]),
+        history(&before["pattern:ad*.bigmir.net"])
+    );
+    let n = runs(&c, "mixed").await;
+    let c = start_again(c, None, None).await;
+    assert_eq!(runs(&c, "mixed").await, n);
+    assert_eq!(open(&c, "mixed"), after);
+}
+
+/// A glob that an earlier parser could not read would allow more in an allow bundle, and skip more
+/// lookups in an exclusion: it waits for approval, whichever of the feed and the attachment came
+/// first. The same feed in a block bundle does not wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_glob_that_allows_more_waits_for_approval() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    put_bundle(&c, "early", "allow", &[]).await;
+    for f in ["first", "second", "blocked"] {
+        create_feed(
+            &c,
+            json!({"id": f, "name": f, "provider": "manual", "format": "plain"}),
+        )
+        .await;
+        save_and_run(&c, f, 1, "ad*.bigmir.net\nkept.example\n".into()).await;
+    }
+    put_bundle(&c, "early", "allow", &["first"]).await;
+    put_bundle(&c, "late", "allow", &["second"]).await;
+    put_bundle(&c, "stops", "block", &["blocked"]).await;
+    common::settled(&c).await;
+    for f in ["first", "second", "blocked"] {
+        let mut recs = testkit::records(&c.state, f);
+        recs.retain(|r| r.raw == "kept.example");
+        testkit::put(&c.state, f, None, recs).await.unwrap();
+        outdate(&c, f, 2).await;
+    }
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "blocked").await["status"], "accepted");
+    for f in ["first", "second"] {
+        let held = replayed(&c, f).await;
+        assert_eq!(
+            (&held["status"], &held["gate"]),
+            (&json!("held"), &json!("parser_scope")),
+            "{held}"
+        );
+        let sample = &held["parse"]["replay"]["widened_samples"][0];
+        assert_eq!(sample["line"], "ad*.bigmir.net", "{held}");
+        assert_eq!(open(&c, f).len(), 1, "the accepted entries stay");
+        let (code, body) = parser_replay(&c, f, json!({"approve": held["id"]})).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+        wait_until("the approved replay", || async { open(&c, f).len() == 2 }).await;
+    }
 }
 
 /// An entry outside the file is corrected by its own line when that line can tell, with its
