@@ -72,7 +72,7 @@
       "name": "FireHOL level 1",
       "module": "http",
       "config": {"url": "https://iplists.firehol.org/files/firehol_level1.netset"},
-      "files": [{"match": "response", "feed": {"format": "plain", "category": "security"}}]
+      "files": [{"match": "response", "feed": {"format": "plain", "format_options": {"bare_ips": "keep"}, "category": "security"}}]
     }
   },
   {
@@ -95,7 +95,7 @@
         {"match": "rules/emerging-current_events.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open current events"}},
         {"match": "rules/botcc.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open botnet command and control"}},
         {"match": "rules/compromised.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open compromised hosts"}},
-        {"match": "rules/compromised-ips.txt", "feed": {"format": "plain", "category": "security", "name": "ET Open compromised host IPs"}},
+        {"match": "rules/compromised-ips.txt", "feed": {"format": "plain", "format_options": {"bare_ips": "keep"}, "category": "security", "name": "ET Open compromised host IPs"}},
         {"match": "rules/drop.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open Spamhaus DROP"}},
         {"match": "rules/dshield.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open DShield top attackers"}},
         {"match": "rules/threatview_CS_c2.rules", "feed": {"format": "suricata", "category": "security", "name": "ET Open Cobalt Strike C2 (Threatview)"}}

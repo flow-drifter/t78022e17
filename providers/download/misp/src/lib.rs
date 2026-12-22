@@ -359,8 +359,12 @@ impl DownloadModule for Module {
         &[FeedFormat::Plain]
     }
 
+    /// Every address and name of an event is an indicator, written for what it is.
     fn default_feed(&self) -> Value {
-        serde_json::json!({"format": "plain"})
+        serde_json::json!({
+            "format": "plain",
+            "format_options": {"domains_as": "exact", "bare_ips": "keep"}
+        })
     }
 
     fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {

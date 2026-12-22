@@ -403,6 +403,7 @@ const FEED_FIELD_LABELS: Record<string, string> = {
   category: "Category",
   format: "Format",
   "format_options.domains_as": "Domain matching",
+  "format_options.bare_ips": "Lines with only an address",
   "format_options.strict_hostnames": "Strict hostnames",
   "update_gates.max_change_ratio": "Change limit (%)",
   "update_gates.min_change_allowance": "Changes always allowed",

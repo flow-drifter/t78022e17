@@ -26,7 +26,7 @@ import {
   validateEdgeIntField,
   verdictTotal,
 } from "./facts";
-import { bundlesOf, declaredDomainsAs, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
+import { bundlesOf, declaredOption, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { MAX_TTL_S, scopeRefusal } from "@/features/lookup-providers/policy";
 import { withValueAt } from "@/features/lists/value";
 import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, PolicyRow, ProfileDef } from "@/api/types";
@@ -277,10 +277,12 @@ describe("feed state precedence, import mismatches, lookup scope refusals, and n
     ];
     expect(bundlesOf("f1", bundles).map((b) => b.id)).toEqual(["b1"]);
 
-    expect(declaredDomainsAs({ format: "plain" })).toBe("exact");
-    expect(declaredDomainsAs({ format: "plain", format_options: { domains_as: "suffix" } })).toBe("suffix");
-    expect(declaredDomainsAs({ format: "plain", format_options: { domains_as: 42 as never } })).toBe("42");
-    expect(declaredDomainsAs({ format: "adblock" })).toBeUndefined();
+    expect(declaredOption({ format: "plain" }, "domains_as")).toBe("exact");
+    expect(declaredOption({ format: "plain", format_options: { domains_as: "suffix" } }, "domains_as")).toBe("suffix");
+    expect(declaredOption({ format: "plain", format_options: { domains_as: 42 as never } }, "domains_as")).toBe("42");
+    expect(declaredOption({ format: "adblock" }, "domains_as")).toBe("exact");
+    expect(declaredOption({ format: "hosts" }, "bare_ips")).toBeUndefined();
+    expect(declaredOption({ format: "suricata" }, "domains_as")).toBeUndefined();
 
     expect(importMismatch(null, { format: "plain" })).toBeNull();
     expect(importMismatch({ format: "hosts" }, { format: "adblock" })).toMatch(/read as hosts and this feed reads adblock/);

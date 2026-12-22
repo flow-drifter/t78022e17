@@ -131,7 +131,7 @@ pub fn confirmed_format(c: &Connection, feed: &str) -> rusqlite::Result<Option<S
 }
 
 /// Content-based format probe / confirmation state for one file of a feed provider.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct ProviderFileFormat {
     pub detected_format: Option<String>,
     /// `detected`, `empty`, `ambiguous`, `unrecognized`, or `unknown`.
@@ -139,6 +139,10 @@ pub struct ProviderFileFormat {
     pub candidates: Vec<String>,
     pub confirmed_format: Option<String>,
     pub probed_at: Option<String>,
+    /// The file's lines are addresses and CIDR blocks alone, but for a few.
+    pub addresses_only: bool,
+    /// What each of `candidates` makes of the file.
+    pub previews: Vec<super::check::FormatPreview>,
 }
 
 pub fn load_provider_file_formats(
@@ -146,7 +150,8 @@ pub fn load_provider_file_formats(
     provider_id: &str,
 ) -> rusqlite::Result<std::collections::HashMap<String, ProviderFileFormat>> {
     let mut st = c.prepare(
-        "SELECT file, detected_format, outcome, candidates_json, confirmed_format, probed_at
+        "SELECT file, detected_format, outcome, candidates_json, confirmed_format, probed_at,
+                addresses_only, previews_json
          FROM feed_provider_file_formats WHERE provider_id = ?1",
     )?;
     let rows = st.query_map([provider_id], |r| {
@@ -161,6 +166,8 @@ pub fn load_provider_file_formats(
                 candidates,
                 confirmed_format: r.get(4)?,
                 probed_at: r.get(5)?,
+                addresses_only: r.get(6)?,
+                previews: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
             },
         ))
     })?;
@@ -175,23 +182,33 @@ pub fn load_provider_file_formats(
 pub fn upsert_provider_file_probe(
     c: &Connection,
     provider_id: &str,
-    file: &str,
-    detected_format: Option<&str>,
-    outcome: &str,
-    candidates: &[String],
+    probe: &super::check::FileFormatProbe,
     probed_at: &str,
 ) -> rusqlite::Result<()> {
-    let cands_json = serde_json::to_string(candidates).unwrap_or_else(|_| "[]".into());
+    let cands_json = serde_json::to_string(&probe.candidates).unwrap_or_else(|_| "[]".into());
+    let previews_json = serde_json::to_string(&probe.previews).unwrap_or_else(|_| "[]".into());
     c.execute(
         "INSERT INTO feed_provider_file_formats
-             (provider_id, file, detected_format, outcome, candidates_json, probed_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             (provider_id, file, detected_format, outcome, candidates_json, probed_at,
+              addresses_only, previews_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(provider_id, file) DO UPDATE SET
              detected_format = excluded.detected_format,
              outcome = excluded.outcome,
              candidates_json = excluded.candidates_json,
-             probed_at = excluded.probed_at",
-        params![provider_id, file, detected_format, outcome, cands_json, probed_at],
+             probed_at = excluded.probed_at,
+             addresses_only = excluded.addresses_only,
+             previews_json = excluded.previews_json",
+        params![
+            provider_id,
+            probe.file,
+            probe.detected_format,
+            probe.outcome,
+            cands_json,
+            probed_at,
+            probe.addresses_only,
+            previews_json
+        ],
     )?;
     Ok(())
 }
@@ -1022,11 +1039,11 @@ impl AppliedListing {
     pub(super) fn retains_other_hostname_policy(&self, strict: bool) -> bool {
         self.total.total() > 0
             && self.params.as_ref().map_or(strict, |p| {
-                p.mixed_hostname_policies || p.strict_hostnames != strict
+                p.mixed_hostname_policies || p.format_options.strict_hostnames != strict
             })
     }
 
-    /// True when this run left entries from another format or effective `domains_as` setting.
+    /// True when this run left entries from another format or other effective format options.
     /// Pre-release: rows without `params_json` predate only `strict_hostnames`, so `None` is
     /// treated as matching the current format.
     pub(super) fn retains_other_format_settings(&self, want: &IngestParams) -> bool {
@@ -1034,11 +1051,12 @@ impl AppliedListing {
             && self
                 .params
                 .as_ref()
-                .is_some_and(|p| p.mixed_format_settings || p.format_or_domains_changed(want))
+                .is_some_and(|p| p.mixed_format_settings || p.format_or_coverage_changed(want))
     }
 
     pub(super) fn retains_other_parse_settings(&self, want: &IngestParams) -> bool {
-        self.retains_other_hostname_policy(want.strict_hostnames) || self.retains_other_format_settings(want)
+        self.retains_other_hostname_policy(want.format_options.strict_hostnames)
+            || self.retains_other_format_settings(want)
     }
 }
 

@@ -1685,7 +1685,7 @@ fn feed_provider_rules() {
         c.create(EntityKind::FeedProvider, w.clone()),
         "glob_needs_listing",
     );
-    w["files"] = json!([{"match": "response"}]);
+    w["files"] = json!([{"match": "response", "feed": {"category": "nope"}}]);
     refused(c.create(EntityKind::FeedProvider, w.clone()), "bad_feed");
     w["files"] = json!([{"match": "response", "feed": {"format": "hosts"}}]);
     let out = c.create(EntityKind::FeedProvider, w).unwrap();
@@ -2371,6 +2371,7 @@ fn single_file_provider_ids_and_template_names() {
 fn auto_archives_allow_member_patterns_after_discovery_and_tar_allows_them_at_creation() {
     let mut c = Cfg::new();
     let mut provider = fp("auto-list", "http", json!({"url":"https://lists.example/auto"}));
+    provider["files"] = json!([{"match":"response","feed":{"format":"plain"}}]);
     c.ok(EntityKind::FeedProvider, provider.clone());
     // Keep the existing response feed so the edit can add its newly matched members
     // without requiring deletion confirmation.

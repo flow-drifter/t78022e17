@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use super::{Cascade, Decode, Handler, SetOff, bundle_revision, invalid, object, unresolved};
 use crate::config::feed_live;
-use crate::config::model::{EntityKind, FeedDef, Model};
+use crate::config::model::{EntityKind, FeedDef, FormatOptions, Model};
 use crate::config::store::write_feed;
 use crate::config::system;
 use crate::error::CoreResult;
@@ -45,9 +45,14 @@ impl Handler for Feed {
                 }
             }
         }
-        Ok(feed_live::resolve_feed(&managed, &stored)
-            .map_err(|e| unresolved(&e))?
-            .0)
+        let (mut f, _) = feed_live::resolve_feed(&managed, &stored).map_err(|e| unresolved(&e))?;
+        if cx.path_id().is_none()
+            && let Some(stored) = &mut f.stored
+        {
+            // The defaults a new manual feed takes are the inherited ones: only their place changes.
+            feed_live::with_starting_options(stored, f.format, &FormatOptions::default());
+        }
+        Ok(f)
     }
 
     fn id(def: &mut FeedDef) -> &mut String {

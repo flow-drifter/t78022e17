@@ -34,7 +34,7 @@ import {
   useProviderStatus,
   useProviderStatuses,
 } from "@/api/queries/lists";
-import type { FeedFormat, SqsSubscription } from "@/api/schema";
+import type { BareIps, DomainsAs, FeedFormat, FormatPreview, SqsSubscription } from "@/api/schema";
 import { session } from "@/api/session";
 import type {
   ApplyFileAdd,
@@ -53,10 +53,10 @@ import type {
   SkippedCounts,
   SqsQueueDef,
 } from "@/api/types";
-import { FEED_FORMATS, moduleFormats } from "@/lib/feed-formats";
+import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
-import { CHECK_TRIGGER } from "@/lib/terms";
+import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   ActionHint,
@@ -81,6 +81,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
+import { bareNamesText } from "./feed-history";
 import {
   composeProviderSettingsSave,
   fetchProviderResolved,
@@ -1674,6 +1675,53 @@ function extractUnknownFiles(e: unknown, body: ApplyFilesRequest): string[] {
   return Array.from(found);
 }
 
+/** The preview of the format a file would be added with: what core made of the file when probed. */
+function filePreview(file: ProviderFile, format: FeedFormat | null) {
+  return format ? file.previews.find((p) => p.format === format) : undefined;
+}
+
+/** The format options a batch sets instead of what each new feed starts with. */
+interface BatchFormatOptions {
+  domains_as?: DomainsAs;
+  bare_ips?: BareIps;
+}
+
+function FilePreviewFacts({
+  preview,
+  chosen,
+}: Readonly<{ preview: FormatPreview; chosen: BatchFormatOptions }>) {
+  const { parse } = preview;
+  const has = formatOptionKeys(preview.format);
+  const bare = parse.bare_names;
+  const domainsAs = chosen.domains_as ?? preview.format_options.domains_as ?? "exact";
+  const bareIps = chosen.bare_ips ?? preview.format_options.bare_ips ?? "keep";
+  const example = bare?.samples?.[0];
+  const rows: { label: string; value: string }[] = [
+    { label: "Reads as", value: `${feedFormatLabel(preview.format)} · ${fmt(parse.rule_lines ?? 0)} rule lines` },
+  ];
+  if (has.includes("domains_as")) {
+    rows.push({
+      label: DOMAINS_AS[domainsAs]?.label ?? domainsAs,
+      value: bare ? bareNamesText(bare) : "No lines that are only a name",
+    });
+    if (example) {
+      const name = escapeControl(example);
+      rows.push({
+        label: "For example",
+        value: domainsAs === "subdomains" ? `${name} and www.${name} match` : `${name} matches, www.${name} does not`,
+      });
+    }
+  }
+  if (has.includes("bare_ips") && parse.bare_ips) {
+    rows.push({
+      label: "Lines with only an address",
+      value: `${fmt(parse.bare_ips)} ${bareIps === "ignore" ? "ignored" : "blocked"}`,
+    });
+  }
+  if (parse.errors) rows.push({ label: "Unreadable lines", value: fmt(parse.errors) });
+  return <FactList rows={rows} />;
+}
+
 function ProviderFilesBatchPanel({
   chosen,
   missingFiles,
@@ -1686,6 +1734,8 @@ function ProviderFilesBatchPanel({
   onRemoveConfirmedChange,
   manualFormats,
   onManualFormatChange,
+  formatChoices,
+  onFormatChoicesChange,
   targetBundle,
   onTargetBundleChange,
   error,
@@ -1707,6 +1757,8 @@ function ProviderFilesBatchPanel({
   onRemoveConfirmedChange: (next: boolean) => void;
   manualFormats: ReadonlyMap<string, FeedFormat>;
   onManualFormatChange: (file: string, fmt: FeedFormat) => void;
+  formatChoices: BatchFormatOptions;
+  onFormatChoicesChange: (next: BatchFormatOptions) => void;
   targetBundle: string;
   onTargetBundleChange: (id: string) => void;
   error: string;
@@ -1756,6 +1808,12 @@ function ProviderFilesBatchPanel({
   ];
 
   const removeNeedsConfirm = action === "remove" && !removeConfirmed;
+  const added = action === "add" ? chosen.filter((f) => !f.feed && !missingFiles.has(f.file)) : [];
+  const offers = (option: keyof BatchFormatOptions) =>
+    added.some((f) => {
+      const format = resolvedFormatFor(f);
+      return format !== null && formatOptionKeys(format).includes(option);
+    });
 
   return (
     <div className="file-selection">
@@ -1845,6 +1903,47 @@ function ProviderFilesBatchPanel({
             />
           </div>
         ))}
+      {offers("domains_as") && (
+        <div className="field">
+          <span>Domain matching</span>
+          <Choice
+            label="Domain matching for new feeds"
+            value={formatChoices.domains_as ?? ""}
+            options={[
+              { value: "", label: "As suggested for each file" },
+              ...(["exact", "subdomains"] as const).map((v) => ({ value: v, label: DOMAINS_AS[v]?.label ?? v })),
+            ]}
+            onChange={(v) => onFormatChoicesChange({ ...formatChoices, domains_as: (v || undefined) as DomainsAs | undefined })}
+          />
+        </div>
+      )}
+      {offers("bare_ips") && (
+        <div className="field">
+          <span>Lines with only an address</span>
+          <Choice
+            label="Lines with only an address in new feeds"
+            value={formatChoices.bare_ips ?? ""}
+            options={[
+              { value: "", label: "As suggested for each file" },
+              ...(["keep", "ignore"] as const).map((v) => ({ value: v, label: BARE_IPS[v]?.label ?? v })),
+            ]}
+            onChange={(v) => onFormatChoicesChange({ ...formatChoices, bare_ips: (v || undefined) as BareIps | undefined })}
+          />
+        </div>
+      )}
+      {added.map((f) => {
+        const preview = filePreview(f, resolvedFormatFor(f));
+        return (
+          preview && (
+            <section key={f.file} aria-label={`Preview of ${f.file}`}>
+              <strong>
+                <code>{escapeControl(f.file)}</code>
+              </strong>
+              <FilePreviewFacts preview={preview} chosen={formatChoices} />
+            </section>
+          )
+        );
+      })}
       {action === "add" && !unresolved && (
         <Choice
           label="Target bundle"
@@ -1898,6 +1997,7 @@ function buildApplyFilesBody(
   chosen: readonly ProviderFile[],
   action: FileBatchAction,
   manualFormats: ReadonlyMap<string, FeedFormat>,
+  formatChoices: BatchFormatOptions,
   targetBundle: string,
   bundles: readonly BundleDef[],
   feeds: readonly FeedDef[],
@@ -1919,9 +2019,14 @@ function buildApplyFilesBody(
   const adds: ApplyFileAdd[] = chosen.map((f) => {
     // Omit `format` for files that already have a feed so Core keeps the feed's saved format and template.
     const fmtVal = f.feed ? null : resolvedFmt(f);
+    // What is left as suggested is core's to fill in.
+    const picked = Object.entries(formatChoices).filter(
+      ([option, value]) => fmtVal && value && formatOptionKeys(fmtVal).includes(option as keyof BatchFormatOptions),
+    );
     return {
       file: f.file,
       ...(fmtVal ? { format: fmtVal } : {}),
+      ...(picked.length > 0 ? { feed: { format_options: Object.fromEntries(picked) } } : {}),
       ...(bundleCompatible && targetBundle ? { bundles: [targetBundle] } : {}),
     };
   });
@@ -2020,6 +2125,7 @@ interface ProviderFilesState {
   action: FileBatchAction;
   removeConfirmed: boolean;
   manualFormats: Map<string, FeedFormat>;
+  formatChoices: BatchFormatOptions;
   targetBundle: string;
   batchError: string;
   sourceNotice: string;
@@ -2040,6 +2146,7 @@ function initialProviderFilesState(sourceVersion: string | null = null, sourceNo
     action: "add",
     removeConfirmed: false,
     manualFormats: new Map(),
+    formatChoices: {},
     targetBundle: "",
     batchError: "",
     sourceNotice,
@@ -2176,6 +2283,7 @@ function ProviderFilesTab({
     action,
     removeConfirmed,
     manualFormats,
+    formatChoices,
     targetBundle,
     batchError,
     sourceNotice,
@@ -2411,6 +2519,7 @@ function ProviderFilesTab({
             detect_outcome: p.outcome,
             detected_format: p.detected_format ?? null,
             detect_candidates: p.candidates,
+            previews: p.previews,
           });
         }
         return {
@@ -2494,6 +2603,7 @@ function ProviderFilesTab({
       chosen,
       action,
       manualFormats,
+      formatChoices,
       targetBundle,
       bundles,
       feeds,
@@ -2514,6 +2624,7 @@ function ProviderFilesTab({
           removeConfirmed: false,
           targetBundle: "",
           manualFormats: new Map(),
+          formatChoices: {},
           probeNotice: "",
         };
       });
@@ -2785,6 +2896,8 @@ function ProviderFilesTab({
             removeConfirmed={removeConfirmed}
             onRemoveConfirmedChange={(next) => patchFiles({ removeConfirmed: next })}
             manualFormats={manualFormats}
+            formatChoices={formatChoices}
+            onFormatChoicesChange={(next) => patchFiles({ formatChoices: next, batchError: "" })}
             onManualFormatChange={(file, val) => {
               onFilesStateChange((prev) => {
                 const next = new Map(prev.manualFormats);

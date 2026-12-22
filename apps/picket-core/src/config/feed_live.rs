@@ -25,7 +25,8 @@
 //! - **Own fields**: `id`, `name`, `category`, `enabled`, `provider`,
 //!   `file`, `system`, and `format`, which says how the file is read and never inherits.
 //! - **Code defaults**: [`UpdateGates`]' and [`Modes`]' defaults, `format_options` (strict
-//!   hostnames off; for a `plain` feed only, `domains_as: exact`) and the rule policy a manual
+//!   hostnames off; where the format has them, `domains_as: exact` and `bare_ips: keep`; a new
+//!   feed stores those it starts with, [`with_starting_options`]) and the rule policy a manual
 //!   or a downloaded feed takes ([`RulePolicy::resolved`]).
 //! - **Overrides**: `update_gates`, `format_options`, `rule_policy` key by key, and each rule
 //!   type's `modes` entry (`mode` and `expire_after` move together) whole. A feed preset's or
@@ -41,7 +42,9 @@ use serde_json::{Map, Value, json};
 
 use super::layers::{self, Resolved};
 use super::live::{Layer, View};
-use super::model::{FeedDef, FeedFormat, FeedProviderDef, Modes, RulePolicy, Trigger, UpdateGates};
+use super::model::{
+    FeedDef, FeedFormat, FeedProviderDef, FormatOptions, Modes, RulePolicy, Trigger, UpdateGates,
+};
 
 /// A feed provider's own fields: never inherited, never an override.
 pub const PROVIDER_MANAGED: &[&str] = &[
@@ -538,16 +541,12 @@ fn feed_kind(managed: &Map<String, Value>) -> (FeedFormat, bool) {
     (format, manual)
 }
 
-/// A feed's code defaults (layer 1), which follow its format (`domains_as` for `plain` only)
+/// A feed's code defaults (layer 1), which follow its format (the `format_options` it has)
 /// and whether it is manual (its rule policy).
 pub fn feed_defaults(format: FeedFormat, manual: bool) -> Value {
-    let mut format_options = json!({"strict_hostnames": false});
-    if format == FeedFormat::Plain {
-        format_options["domains_as"] = json!("exact");
-    }
     json!({
         "update_gates": serde_json::to_value(UpdateGates::default()).unwrap_or(Value::Null),
-        "format_options": format_options,
+        "format_options": FormatOptions::default().spelled_out(format),
         "rule_policy": serde_json::to_value(RulePolicy::default().resolved(manual)).unwrap_or(Value::Null),
         "modes": serde_json::to_value(Modes::default()).unwrap_or(Value::Null),
     })
@@ -555,9 +554,8 @@ pub fn feed_defaults(format: FeedFormat, manual: bool) -> Value {
 
 /// Every setting a feed's overrides may hold, whatever its format.
 fn feed_known() -> Value {
-    let mut known = feed_defaults(FeedFormat::Plain, false);
-    known["format_options"]["domains_as"] = Value::Null;
-    known
+    // A plain list has every format option.
+    feed_defaults(FeedFormat::Plain, false)
 }
 
 const MODE_KEYS: &[&str] = &["mode", "expire_after"];
@@ -622,15 +620,11 @@ pub fn stored_of_feed(f: &FeedDef) -> Value {
     if let Some(s) = &f.stored {
         return s.clone();
     }
-    let mut format_options = json!({"strict_hostnames": f.format_options.strict_hostnames});
-    // What a plain list's missing `domains_as` meant (`exact`), set here too; another format's
-    // stays as held, for validation to refuse.
-    let domains_as = f
-        .format_options
-        .domains_as
-        .or_else(|| (f.format == FeedFormat::Plain).then_some(super::model::DomainsAs::Exact));
-    if let Some(d) = domains_as {
-        format_options["domains_as"] = serde_json::to_value(d).unwrap_or(Value::Null);
+    // What a missing option meant, set here too; one the format doesn't have stays as held, for
+    // validation to refuse.
+    let mut format_options = f.format_options.spelled_out(f.format);
+    if let Ok(Value::Object(held)) = serde_json::to_value(f.format_options) {
+        format_options.extend(held);
     }
     json!({
         "update_gates": serde_json::to_value(&f.update_gates).unwrap_or(Value::Null),
@@ -685,10 +679,32 @@ pub fn refreshed_feed(f: FeedDef) -> FeedDef {
     }
 }
 
+/// Sets the options a new feed of `format` starts with where `stored` has none, so a default that
+/// changes later, or differs from what new feeds get, never changes how the feed reads its file.
+pub fn with_starting_options(stored: &mut Value, format: FeedFormat, start: &FormatOptions) {
+    let Some(stored) = stored.as_object_mut() else {
+        return;
+    };
+    let options = stored.entry("format_options").or_insert_with(|| json!({}));
+    let mut start = start.spelled_out(format);
+    // Its default is what every feed had, and has: nothing to keep.
+    start.remove("strict_hostnames");
+    if let Some(options) = options.as_object_mut() {
+        for (k, v) in start {
+            options.entry(k).or_insert(v);
+        }
+    }
+}
+
 /// The feed a provider's selection creates from a `files` entry's settings (`template`): its
 /// own fields from the template and core, the template's parsing settings and update gates as
-/// its overrides (copied once: an installation side effect, never inherited).
-pub fn new_provider_feed(managed: Map<String, Value>, template: Option<&Value>) -> Result<FeedDef, String> {
+/// its overrides (copied once: an installation side effect, never inherited), with the `start`
+/// options where the template sets none.
+pub fn new_provider_feed(
+    managed: Map<String, Value>,
+    template: Option<&Value>,
+    start: impl FnOnce(FeedFormat) -> FormatOptions,
+) -> Result<FeedDef, String> {
     let mut managed = managed;
     let mut stored = Map::new();
     if let Some(t) = template.and_then(Value::as_object) {
@@ -700,7 +716,10 @@ pub fn new_provider_feed(managed: Map<String, Value>, template: Option<&Value>) 
             }
         }
     }
-    resolve_feed(&managed, &Value::Object(stored)).map(|(f, _)| f)
+    let format = feed_kind(&managed).0;
+    let mut stored = Value::Object(stored);
+    with_starting_options(&mut stored, format, &start(format));
+    resolve_feed(&managed, &stored).map(|(f, _)| f)
 }
 
 /// `GET feeds/{id}/resolved` and `POST feed-drafts/resolve` (#70): a feed's intent, what it
@@ -880,10 +899,10 @@ mod tests {
         );
         assert_eq!(r.provenance["modes.dns"].source, layers::Source::Override);
         assert_eq!(r.provenance["modes.ip"].source, layers::Source::Default);
-        // A manual adblock list keeps every rule kind, and has no `domains_as`.
+        // A manual adblock list keeps every rule kind, and reads names and addresses as written.
         let (f, _) = resolve_feed(&managed(json!({"id": "m", "format": "adblock"})), &json!({})).unwrap();
         assert_eq!(f.rule_policy.redirects, Some(PolicyOption::Keep));
-        assert_eq!(f.format_options.domains_as, None);
+        assert_eq!(f.format_options, FormatOptions::default().effective(f.format));
     }
 
     #[test]
@@ -1094,16 +1113,51 @@ mod tests {
     }
 
     #[test]
+    fn a_download_starts_with_the_options_of_its_format() {
+        let start = |format, addresses_only| {
+            Value::Object(FormatOptions::for_download(format, addresses_only).spelled_out(format))
+        };
+        for (format, want) in [
+            (
+                FeedFormat::Plain,
+                json!({"domains_as": "subdomains", "bare_ips": "ignore"}),
+            ),
+            (
+                FeedFormat::Adblock,
+                json!({"domains_as": "exact", "bare_ips": "ignore"}),
+            ),
+            (FeedFormat::Hosts, json!({"domains_as": "exact"})),
+            (FeedFormat::Suricata, json!({})),
+            (FeedFormat::MispWarninglist, json!({})),
+        ] {
+            let mut want = want;
+            want["strict_hostnames"] = json!(false);
+            assert_eq!(start(format, false), want, "{format:?}");
+        }
+        assert_eq!(start(FeedFormat::Plain, true)["bare_ips"], "keep");
+        // An existing feed that sets neither reads as it always did.
+        assert_eq!(
+            feed_defaults(FeedFormat::Plain, false)["format_options"],
+            json!({"strict_hostnames": false, "domains_as": "exact", "bare_ips": "keep"})
+        );
+    }
+
+    #[test]
     fn a_files_entrys_settings_become_the_new_feeds_overrides() {
         let f = new_provider_feed(
             managed(json!({"id": "p", "name": "P", "provider": "p", "file": "community-threat-1000"})),
-            Some(&json!({"format": "plain", "category": "security", "modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}}})),
+            Some(&json!({"format": "plain", "category": "security", "modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}}, "format_options": {"bare_ips": "keep"}})),
+            |format| FormatOptions::for_download(format, false),
         )
         .unwrap();
         assert_eq!(f.category, crate::config::model::Category::Security);
         assert_eq!(
             f.stored,
-            Some(json!({"modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}}}))
+            Some(json!({
+                "modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}},
+                // What it starts with is its own, so a later default does not change it.
+                "format_options": {"bare_ips": "keep", "domains_as": "subdomains"},
+            }))
         );
         assert_eq!(f.update_gates, UpdateGates::default());
     }

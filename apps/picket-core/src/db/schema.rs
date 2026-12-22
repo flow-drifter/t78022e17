@@ -219,13 +219,16 @@ pub struct Schema {
 /// Version 83: `alerts_unsettled` indexes the open alerts and those resolved by hand, which the
 /// sweeps settling hand-resolved alerts read on every heartbeat and watcher tick (#1488).
 /// Version 84: each bundle has its own pattern budget.
+/// Version 86: a probed provider file keeps whether it only has addresses and what each format makes
+/// of it (`feed_provider_file_formats`).
+///
 /// Version 85: a feed run records the parser version that read all the feed's entries and, for a
 /// parser replay, the run whose file it read again and when (`feed_runs.parser_version`,
 /// `observed_run`, `replayed_at`); a feed counts the entries no replay could check
 /// (`feed_state.unreprocessed_*`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 85,
+    version: 86,
     sql: CORE_SQL,
 };
 
@@ -1078,6 +1081,8 @@ CREATE TABLE feed_provider_file_formats (
     candidates_json TEXT NOT NULL DEFAULT '[]',
     confirmed_format TEXT,
     probed_at TEXT,
+    addresses_only INTEGER NOT NULL DEFAULT 0,
+    previews_json TEXT NOT NULL DEFAULT '[]',
     PRIMARY KEY (provider_id, file)
 ) STRICT;
 

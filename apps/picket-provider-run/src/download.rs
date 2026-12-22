@@ -160,8 +160,11 @@ fn ids(runner: &Runner) -> String {
 /// The files to check and their formats: `files` as given, else the module's own file or its
 /// default files (those that name one file, not a pattern).
 fn files_of(m: &dyn DownloadModule, stored: &Value, files: &[FileSpec]) -> Result<Vec<(String, FeedFormat)>> {
+    // Without one, core detects it; any line format shows whether the file downloads.
     let default_format = |template: &Value| -> Result<FeedFormat> {
-        serde_json::from_value(template["format"].clone()).context("the module's default feed has no format")
+        template.get("format").map_or(Ok(FeedFormat::Adblock), |f| {
+            serde_json::from_value(f.clone()).context("the module's default feed has an unknown format")
+        })
     };
     let chosen: Vec<(String, Option<FeedFormat>)> = if !files.is_empty() {
         files.iter().map(|f| (f.file.clone(), f.format)).collect()

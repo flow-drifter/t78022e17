@@ -639,7 +639,7 @@ impl Category {
 
 pub use picket_download::FeedFormat;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DomainsAs {
     /// AdGuard semantics: the name itself.
@@ -648,25 +648,86 @@ pub enum DomainsAs {
     Subdomains,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// What a line that is only an address or a CIDR block does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BareIps {
+    /// It is an IP rule for exactly those addresses.
+    Keep,
+    /// It is no rule. The run counts it.
+    Ignore,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct FormatOptions {
     /// Require IDNA2008 hostname literals when parsing this feed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub strict_hostnames: bool,
-    /// `plain` format only: how its names match.
+    /// `plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name
+    /// or a blocked name of a hosts list. Single labels and public suffixes (`com`, `github.io`)
+    /// always match exactly, and rules that say what they cover (`||name^`, `*.name`) keep it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub domains_as: Option<DomainsAs>,
+    /// `plain` and `adblock` formats: what a line that is only an address or a CIDR block does.
+    /// Other rules with an address (`||192.0.2.1^`, hosts lines) are not affected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bare_ips: Option<BareIps>,
 }
 
 impl FormatOptions {
-    /// The options as `format` reads a file: a `plain` feed's `domains_as` defaults to `exact`,
-    /// and other formats take none. Two feeds read a file alike when their formats and effective
-    /// options are equal, so comparisons (an import's, a re-ingest's) use these (#195).
+    /// The options as `format` reads a file: the ones it has, with their defaults (`exact` names,
+    /// addresses kept) where they are left out. Two feeds read a file alike when their formats and
+    /// effective options are equal, so comparisons (an import's, a re-ingest's) use these (#195).
     pub fn effective(&self, format: FeedFormat) -> FormatOptions {
+        use FeedFormat::{Adblock, Hosts, Plain};
         FormatOptions {
             strict_hostnames: self.strict_hostnames,
-            domains_as: (format == FeedFormat::Plain).then(|| self.domains_as.unwrap_or(DomainsAs::Exact)),
+            domains_as: matches!(format, Plain | Adblock | Hosts)
+                .then(|| self.domains_as.unwrap_or(DomainsAs::Exact)),
+            bare_ips: matches!(format, Plain | Adblock).then(|| self.bare_ips.unwrap_or(BareIps::Keep)),
+        }
+    }
+
+    /// [`Self::effective`] as a feed stores its settings: every option `format` has, by name.
+    pub fn spelled_out(&self, format: FeedFormat) -> serde_json::Map<String, Value> {
+        let mut out = serde_json::Map::new();
+        out.insert("strict_hostnames".into(), self.strict_hostnames.into());
+        if let Ok(Value::Object(set)) = serde_json::to_value(self.effective(format)) {
+            out.extend(set);
+        }
+        out
+    }
+
+    /// What a new downloaded feed starts with where nothing says otherwise. A list of domains is
+    /// published to block what is below them; a mixed or hosts list is not known to be. Addresses
+    /// among names are often noise, but not in a list of nothing else (`addresses_only`).
+    pub fn for_download(format: FeedFormat, addresses_only: bool) -> FormatOptions {
+        FormatOptions {
+            domains_as: (format == FeedFormat::Plain).then_some(DomainsAs::Subdomains),
+            bare_ips: Some(if addresses_only {
+                BareIps::Keep
+            } else {
+                BareIps::Ignore
+            }),
+            ..FormatOptions::default()
+        }
+        .effective(format)
+    }
+
+    /// The options as the parser takes them.
+    pub fn read(&self) -> picket_rules::formats::ReadOptions {
+        use picket_rules::formats;
+        formats::ReadOptions {
+            domains_as: match self.domains_as {
+                Some(DomainsAs::Subdomains) => formats::DomainsAs::Subdomains,
+                _ => formats::DomainsAs::Exact,
+            },
+            bare_ips: match self.bare_ips {
+                Some(BareIps::Ignore) => formats::BareIps::Ignore,
+                _ => formats::BareIps::Keep,
+            },
+            strict_hostnames: self.strict_hostnames,
         }
     }
 

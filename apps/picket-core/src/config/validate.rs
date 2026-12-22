@@ -2867,7 +2867,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             {
                 o.err(e, id, Some(&field), "bad_file", msg);
             }
-            if let Err(msg) = crate::feeds::select::check_template(f.feed.as_ref(), lists && is_glob) {
+            if let Err(msg) = crate::feeds::select::check_template(f.feed.as_ref()) {
                 o.err(e, id, Some(&format!("{field}.feed")), "bad_feed", msg);
             }
             // providers.md §3: a module may write its files in some formats only
@@ -2956,14 +2956,28 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
 /// defaults could break in a feed that sets some of them itself).
 fn feed_setting_rules(o: &mut Out, id: &str, f: &FeedDef) {
     let e = "feed";
-    if f.format_options.domains_as.is_some() && f.format != FeedFormat::Plain {
-        o.err(
-            e,
-            id,
-            Some("format_options.domains_as"),
-            "plain_only",
-            "domains_as applies to the plain format only".into(),
-        );
+    let read = f.format_options.effective(f.format);
+    for (option, set, reads) in [
+        (
+            "domains_as",
+            f.format_options.domains_as.is_some(),
+            read.domains_as.is_some(),
+        ),
+        (
+            "bare_ips",
+            f.format_options.bare_ips.is_some(),
+            read.bare_ips.is_some(),
+        ),
+    ] {
+        if set && !reads {
+            o.err(
+                e,
+                id,
+                Some(&format!("format_options.{option}")),
+                "not_in_format",
+                format!("{option} doesn't apply to the {} format", f.format.as_str()),
+            );
+        }
     }
     for (field, spec) in [
         ("modes.dns", &f.modes.dns),

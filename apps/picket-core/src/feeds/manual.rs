@@ -1568,7 +1568,7 @@ mod publish_tests {
         let def = crate::config::store::load_feed(&tx, feed).unwrap().unwrap();
         let reads = Needs::Reads(crate::feeds::store::ImportBinding {
             format: def.format,
-            format_options: def.format_options.clone(),
+            format_options: def.format_options,
             misp_type: None,
         });
         let (save, lines, import) = (read(&tx, Needs::File), read(&tx, Needs::Lines), read(&tx, reads));

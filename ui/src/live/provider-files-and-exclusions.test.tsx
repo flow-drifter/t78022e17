@@ -81,6 +81,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
             outcome: "detected",
             detected_format: "adblock",
             candidates: ["adblock"],
+            addresses_only: false,
+            previews: [],
             error: null,
           }));
         },
@@ -131,6 +133,74 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       expect(probeCalls).toHaveLength(2);
       expect((probeCalls[0]?.body as { files: string[] }).files).toHaveLength(50);
       expect((probeCalls[1]?.body as { files: string[] }).files).toHaveLength(14);
+    });
+  });
+
+  it("previews what new feeds read and sends only the format options that were chosen", async () => {
+    const provider: FeedProviderDef = {
+      id: "gh", name: "GitHub Lists", module: "github", enabled: true,
+      config: { owner: "o", repo: "r" }, files: [], exclude: [],
+    };
+    const preview = (format: "plain" | "adblock", domains_as: "exact" | "subdomains", bare_ips: number) => ({
+      format,
+      format_options: { domains_as, bare_ips: "ignore" as const },
+      parse: {
+        rule_lines: 12,
+        errors: 0,
+        bare_ips,
+        bare_names: { names: 9, suffixes: 1, samples: ["gihub.com"], suffix_samples: ["github.io"] },
+      },
+    });
+    const files = [
+      makeFile({ file: "mixed.txt", detect_outcome: "detected", detected_format: "adblock", previews: [preview("adblock", "exact", 2)] }),
+      makeFile({ file: "names.txt", detect_outcome: "detected", detected_format: "plain", previews: [preview("plain", "subdomains", 0)] }),
+      makeFile({ file: "ids.rules", detect_outcome: "detected", detected_format: "suricata" }),
+    ];
+    const api = mockApi([
+      { path: "/download-modules", body: [{ id: "github", lists_files: true, formats: ["adblock", "plain", "suricata"] }] },
+      { path: "/feed-providers", body: { items: [provider] } },
+      { path: "/feed-provider-status", body: { items: [] } },
+      { path: "/feed-providers/gh/status", body: makeProviderStatus({ provider: "gh", name: "GitHub Lists", feeds: [] }) },
+      {
+        path: "/feed-providers/gh/listing",
+        body: { items: files, prefixes: [], next_cursor: null, listing: { files: 3, whole: true }, source_version: "1" },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/gh/files/apply",
+        body: { added: [], removed: [], ignored: [], unignored: [], bundles_updated: [], outcome: { revision: 2, warnings: [], effects: [] } },
+      },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+    window.history.replaceState(null, "", "/providers/gh/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+    for (const f of files) fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${f.file}` }));
+    fireEvent.click(screen.getByRole("button", { name: /3 selected/ }));
+
+    const mixed = screen.getByRole("region", { name: "Preview of mixed.txt" });
+    expect(mixed).toHaveTextContent("gihub.com matches, www.gihub.com does not");
+    expect(mixed).toHaveTextContent("2 ignored");
+    expect(mixed).toHaveTextContent("1 single labels or public suffixes, always matched exactly (github.io…)");
+    expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("gihub.com and www.gihub.com match");
+    expect(screen.queryByRole("region", { name: "Preview of ids.rules" })).toBeNull();
+
+    await choose("Domain matching for new feeds", "The name and its subdomains");
+    expect(mixed).toHaveTextContent("gihub.com and www.gihub.com match");
+    await choose("Lines with only an address in new feeds", "Block the address");
+    expect(mixed).toHaveTextContent("2 blocked");
+    await choose("Lines with only an address in new feeds", "As suggested for each file");
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    await waitFor(() => {
+      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh/files/apply");
+      expect(apply?.body).toEqual({
+        source_version: "1",
+        add: [
+          { file: "mixed.txt", format: "adblock", feed: { format_options: { domains_as: "subdomains" } } },
+          { file: "names.txt", format: "plain", feed: { format_options: { domains_as: "subdomains" } } },
+          { file: "ids.rules", format: "suricata" },
+        ],
+      });
     });
   });
 

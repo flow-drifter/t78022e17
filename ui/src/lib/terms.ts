@@ -232,10 +232,19 @@ export const FEED_MODE: Terms = {
   drop: { label: "Not stored", help: "Entries of this rule type are not kept." },
 };
 
-/** How the names of a plain-domain list match (`FormatOptions.domains_as`). */
+/** How a line that is only a name matches (`FormatOptions.domains_as`). */
 export const DOMAINS_AS: Terms = {
   exact: { label: "The name itself", help: "Only the listed name matches (AdGuard semantics)." },
-  subdomains: { label: "The name and its subdomains", help: "The listed name and every name under it match." },
+  subdomains: {
+    label: "The name and its subdomains",
+    help: "The listed name and every name under it match. Single labels and public suffixes such as com and github.io still match only themselves.",
+  },
+};
+
+/** What a line that is only an address or a CIDR block does (`FormatOptions.bare_ips`). */
+export const BARE_IPS: Terms = {
+  keep: { label: "Block the address", help: "The line is an IP rule for exactly those addresses." },
+  ignore: { label: "Ignore the line", help: "The line is no rule. Each update counts the lines it ignored." },
 };
 
 /** When a feed provider is checked (`Trigger.kind`). */

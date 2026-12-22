@@ -4,13 +4,14 @@
 //!
 //! - **Formats:** `adblock` holds DNS, IP and browser rules, redirects (`$dnsrewrite` with a
 //!   record) and client rules (`$client`, `$ctag`); `hosts` holds DNS rules and redirects (a line
-//!   mapping a name to an address that isn't a block address); `plain` holds DNS and IP rules
-//!   and reads names `exact` or with their subdomains (`format_options.domains_as`); a MISP
+//!   mapping a name to an address that isn't a block address); `plain` holds DNS and IP rules;
+//!   these three read bare names `exact` or with their subdomains (`format_options.domains_as`),
+//!   and all but `hosts` take or ignore bare addresses (`format_options.bare_ips`); a MISP
 //!   warninglist holds DNS and IP entries and is reference data only; `suricata` holds the DNS
 //!   and IP rules copied from Suricata rules (picket-rules `formats`, `misp`, `suricata`).
 //! - **A feed's settings:** a policy option applies where the format can hold what it governs
 //!   and the rule type it governs isn't dropped; a mode applies where the format produces its
-//!   rule type; `domains_as` applies to `plain` only.
+//!   rule type; a format option applies where the format reads it.
 
 use std::collections::BTreeMap;
 
@@ -49,10 +50,10 @@ pub fn format_info(format: FeedFormat) -> FormatInfo {
         FeedFormat::Adblock => (
             vec![Dns, Ip, Browser],
             &["redirects", "client_rules", "browser_changes"],
-            &[],
+            &["domains_as", "bare_ips"],
         ),
-        FeedFormat::Hosts => (vec![Dns], &["redirects"], &[]),
-        FeedFormat::Plain => (vec![Dns, Ip], &[], &["domains_as"]),
+        FeedFormat::Hosts => (vec![Dns], &["redirects"], &["domains_as"]),
+        FeedFormat::Plain => (vec![Dns, Ip], &[], &["domains_as", "bare_ips"]),
         FeedFormat::MispWarninglist => (vec![Dns, Ip], &[], &[]),
         FeedFormat::Suricata => (vec![Dns, Ip], &[], &[]),
     };
@@ -158,16 +159,25 @@ pub fn feed(f: &FeedDef) -> BTreeMap<String, Applies> {
         "rule_policy.browser_changes".into(),
         policy("browser_changes", RuleType::Browser, "browser rules"),
     );
-    out.insert(
-        "format_options.domains_as".into(),
-        if info.options.iter().any(|o| o == "domains_as") {
-            yes()
-        } else {
-            no(format!(
-                "Only a plain list reads names one way or the other; a {name} list says it per rule"
-            ))
-        },
-    );
+    for (option, why) in [
+        (
+            "domains_as",
+            format!("Each rule of a {name} list says which names it matches"),
+        ),
+        (
+            "bare_ips",
+            format!("A {name} list reads its addresses as its rules say"),
+        ),
+    ] {
+        out.insert(
+            format!("format_options.{option}"),
+            if info.options.iter().any(|o| o == option) {
+                yes()
+            } else {
+                no(why)
+            },
+        );
+    }
     out.insert("format_options.strict_hostnames".into(), yes());
     out
 }

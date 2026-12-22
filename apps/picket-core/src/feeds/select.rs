@@ -36,7 +36,9 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
-use crate::config::model::{EntityKind, FeedDef, FeedProviderDef, FileSelect, Model};
+use crate::config::model::{
+    EntityKind, FeedDef, FeedFormat, FeedProviderDef, FileSelect, FormatOptions, Model,
+};
 use crate::config::validate;
 use crate::modules::download::{DownloadModule, Listing, glob};
 use crate::state::SharedState;
@@ -352,6 +354,7 @@ pub fn new_feed(
     file: &str,
     name: &str,
     template: Option<&Value>,
+    start: impl FnOnce(FeedFormat) -> FormatOptions,
 ) -> Result<FeedDef, String> {
     let named = template
         .and_then(|t| t.get("name"))
@@ -368,26 +371,38 @@ pub fn new_feed(
     own.insert("system".into(), json!(false));
     // The template's parsing settings and gates are the new feed's overrides, copied once
     // (#70, `feed_live`): later changes to the files entry or a preset don't reach the feed.
-    crate::config::feed_live::new_provider_feed(own, template)
+    crate::config::feed_live::new_provider_feed(own, template, start)
         .map_err(|e| format!("the files entry's feed settings are invalid: {e}"))
 }
 
-/// Checks a `files` entry's `feed` template at save time. When `allow_auto_format` is true
-/// (a glob inclusion pattern on a listing provider), `format` may be omitted so content-based
-/// detection chooses it.
-pub fn check_template(t: Option<&Value>, allow_auto_format: bool) -> Result<(), String> {
+/// The format options a new feed of `m` starts with, read as `format`: the module's own, as it knows
+/// what it writes, then what a download starts with ([`FormatOptions::for_download`]).
+pub fn starting_options(m: &dyn DownloadModule, format: FeedFormat, addresses_only: bool) -> FormatOptions {
+    let start = FormatOptions::for_download(format, addresses_only);
+    let own = m.default_feed();
+    if own.get("format").and_then(Value::as_str) != Some(format.as_str()) {
+        return start;
+    }
+    let own: FormatOptions = own
+        .get("format_options")
+        .and_then(|o| serde_json::from_value(o.clone()).ok())
+        .unwrap_or_default();
+    FormatOptions {
+        domains_as: own.domains_as.or(start.domains_as),
+        bare_ips: own.bare_ips.or(start.bare_ips),
+        strict_hostnames: own.strict_hostnames,
+    }
+}
+
+/// Checks a `files` entry's `feed` template at save time. Without a `format`, the feed is added
+/// once the file's content shows one ([`super::check::probe_files`]).
+pub fn check_template(t: Option<&Value>) -> Result<(), String> {
     let Some(t) = t else {
-        if allow_auto_format {
-            return Ok(());
-        }
-        return Err("a files entry needs feed settings with at least a format".into());
+        return Ok(());
     };
     let Some(o) = t.as_object() else {
         return Err("a files entry's feed must be an object of feed settings".into());
     };
-    if !allow_auto_format && !o.contains_key("format") {
-        return Err("a files entry's feed settings need a format".into());
-    }
     for k in ["id", "provider", "file", "system"] {
         if o.contains_key(k) {
             return Err(format!("a files entry's feed can't set {k} (core sets it)"));
@@ -398,13 +413,10 @@ pub fn check_template(t: Option<&Value>, allow_auto_format: bool) -> Result<(), 
     {
         return Err("a files entry's feed name must be 1–128 characters without control characters".into());
     }
-    if o.contains_key("format") {
-        new_feed("x-y", "x", "y", "y", Some(t)).map(|_| ())
-    } else {
-        let mut probe_obj = o.clone();
-        probe_obj.insert("format".into(), json!("adblock"));
-        new_feed("x-y", "x", "y", "y", Some(&Value::Object(probe_obj))).map(|_| ())
-    }
+    let mut probe_obj = o.clone();
+    probe_obj.entry("format").or_insert_with(|| json!("adblock"));
+    let start = |format| FormatOptions::for_download(format, false);
+    new_feed("x-y", "x", "y", "y", Some(&Value::Object(probe_obj)), start).map(|_| ())
 }
 
 /// What applying the selection did.
@@ -620,7 +632,9 @@ fn apply_selection(
             tracing::warn!(provider = %provider, "no feed for the provider's one file: another feed has its id");
             continue;
         };
-        let f = match new_feed(&id, provider, &s.file, &name, effective_template.as_ref()) {
+        let addresses_only = file_formats.get(&s.file).is_some_and(|f| f.addresses_only);
+        let start = |format| starting_options(m.as_ref(), format, addresses_only);
+        let f = match new_feed(&id, provider, &s.file, &name, effective_template.as_ref(), start) {
             Ok(f) => f,
             Err(e) => {
                 tracing::warn!(provider = %provider, file = %s.file, error = %e, "no feed for a selected file: its files entry's settings are invalid");
@@ -1164,6 +1178,18 @@ impl<'a> FilesView<'a> {
 mod tests {
     use super::*;
 
+    fn new_feed(
+        id: &str,
+        provider: &str,
+        file: &str,
+        name: &str,
+        t: Option<&Value>,
+    ) -> Result<FeedDef, String> {
+        super::new_feed(id, provider, file, name, t, |f| {
+            FormatOptions::for_download(f, false)
+        })
+    }
+
     #[test]
     fn feed_ids() {
         let none = |_: &str| false;
@@ -1260,7 +1286,7 @@ mod tests {
         let s = selected(&h, http.as_ref(), None).unwrap();
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].file, "response");
-        assert_eq!(s[0].template, Some(json!({"format": "adblock"})));
+        assert_eq!(s[0].template, Some(json!({})), "its format is detected");
         h.files = vec![FileSelect {
             default_category: None,
             pattern: "response".into(),
@@ -1287,21 +1313,21 @@ mod tests {
 
     #[test]
     fn templates_and_new_feeds() {
-        assert!(check_template(Some(&json!({"format": "adblock", "category": "security"})), false).is_ok());
+        assert!(check_template(Some(&json!({"format": "adblock", "category": "security"}))).is_ok());
         // A template's name is a display name.
-        assert!(check_template(Some(&json!({"format": "plain", "name": "Readable"})), false).is_ok());
+        assert!(check_template(Some(&json!({"format": "plain", "name": "Readable"}))).is_ok());
         for bad in [json!("x".repeat(129)), json!("a\u{1}b"), json!(" "), json!(7)] {
             assert!(
-                check_template(Some(&json!({"format": "plain", "name": bad})), false).is_err(),
+                check_template(Some(&json!({"format": "plain", "name": bad}))).is_err(),
                 "{bad}"
             );
         }
-        assert!(check_template(Some(&json!({"category": "security"})), false).is_err());
-        assert!(check_template(Some(&json!({"category": "security"})), true).is_ok());
-        assert!(check_template(Some(&json!({"format": "nope"})), false).is_err());
-        assert!(check_template(Some(&json!({"format": "plain", "id": "x"})), false).is_err());
-        assert!(check_template(None, false).is_err());
-        assert!(check_template(None, true).is_ok());
+        // Without a format, it is detected.
+        assert!(check_template(Some(&json!({"category": "security"}))).is_ok());
+        assert!(check_template(Some(&json!({"category": "nope"}))).is_err());
+        assert!(check_template(Some(&json!({"format": "nope"}))).is_err());
+        assert!(check_template(Some(&json!({"format": "plain", "id": "x"}))).is_err());
+        assert!(check_template(None).is_ok());
         let f = new_feed(
             "p-a",
             "p",

@@ -1074,11 +1074,15 @@ async fn finish_feeds(
         .as_ref()
         .is_none_or(|new_state| module.as_ref().is_none_or(|m| m.retain_listing(new_state)));
     let singleton = module.as_ref().and_then(|m| m.fixed_file_for(&pdef.config));
-    // Auto-probe newly matched files (or retry-due error/empty/unrecognized files) for glob
-    // patterns that omit `format`, using either the fresh listing or the cached stored listing so
+    // Auto-probe newly matched files (or retry-due error/empty/unrecognized files) for entries
+    // that omit `format`, using either the fresh listing or the cached stored listing so
     // unchanged repositories and >50-file batches never stall discovery.
     let mut probed_detected = false;
-    if has_globs && let Some(m) = &module {
+    if let Some(m) = &module
+        && super::select::entries(pdef, m.as_ref())
+            .iter()
+            .any(|(_, t)| t.as_ref().and_then(|t| t.get("format")).is_none())
+    {
         let effective_listing = match &listing {
             Some(l) => Some(l.clone()),
             None if retain_listing && m.can_list(&pdef.config) => {
@@ -1092,9 +1096,7 @@ async fn finish_feeds(
             }
             None => None,
         };
-        if let Some(l) = effective_listing.as_ref()
-            && let Some(sel) = super::select::selected(pdef, m.as_ref(), Some(l))
-        {
+        if let Some(sel) = super::select::selected(pdef, m.as_ref(), effective_listing.as_ref()) {
             let existing_files: BTreeSet<String> = state
                 .feeds
                 .provider_feeds(&provider)
@@ -1577,14 +1579,43 @@ async fn finish_feeds(
 }
 
 /// Result of probing one file of a feed provider to detect its format from content.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct FileFormatProbe {
     pub file: String,
     /// `detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.
     pub outcome: String,
     pub detected_format: Option<String>,
     pub candidates: Vec<String>,
+    /// The file's lines are addresses and CIDR blocks alone, but for a few: a new feed keeps them.
+    pub addresses_only: bool,
+    /// What each candidate makes of the whole file, the detected format first.
+    pub previews: Vec<FormatPreview>,
     pub error: Option<String>,
+}
+
+/// The parse errors a preview quotes.
+const PREVIEW_ERRORS: usize = 3;
+
+/// What a feed added with `format` starts with, and what it would make of the file now.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct FormatPreview {
+    pub format: crate::config::model::FeedFormat,
+    pub format_options: crate::config::model::FormatOptions,
+    pub parse: super::types::ParseSummary,
+}
+
+impl FileFormatProbe {
+    fn failed(file: &str, error: String) -> Self {
+        Self {
+            file: file.to_owned(),
+            outcome: "error".into(),
+            detected_format: None,
+            candidates: Vec::new(),
+            addresses_only: false,
+            previews: Vec::new(),
+            error: Some(error),
+        }
+    }
 }
 
 /// Cooldown before auto-probing retries a file whose previous probe returned `error`, `empty`, or
@@ -1612,7 +1643,7 @@ pub async fn probe_files(
         .registry()
         .get(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
-    let supported_formats = module.formats();
+    let probed_by = module.clone();
     let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
     if let Some(until) = state.feeds.paused_until(&scope) {
         anyhow::bail!("provider is rate-limited until {}", crate::util::ts(&until));
@@ -1735,12 +1766,12 @@ pub async fn probe_files(
     if let Some(u) = pause_until {
         state.feeds.set_pause(&scope, u);
     }
-    let now_ts = state.clock.now_ts();
+    let (now, now_ts) = (state.clock.now(), state.clock.now_ts());
     let mut results = Vec::with_capacity(files.len());
     let mut to_save = Vec::with_capacity(files.len());
     for file in files {
         let (probe, persist) =
-            classify_probed_file(file, outcomes.remove(file), supported_formats, redact_text).await?;
+            classify_probed_file(file, outcomes.remove(file), &probed_by, now, redact_text).await?;
         if persist {
             to_save.push(probe.clone());
         }
@@ -1795,15 +1826,7 @@ async fn persist_probe_results(state: &SharedState, batch: ProbePersist) -> Resu
             }
             if store::provider_source_current(&tx, &batch.pid, batch.source_gen)? {
                 for p in &batch.to_save {
-                    store::upsert_provider_file_probe(
-                        &tx,
-                        &batch.pid,
-                        &p.file,
-                        p.detected_format.as_deref(),
-                        &p.outcome,
-                        &p.candidates,
-                        &batch.now_ts,
-                    )?;
+                    store::upsert_provider_file_probe(&tx, &batch.pid, p, &batch.now_ts)?;
                 }
             }
             tx.commit()?;
@@ -1816,91 +1839,95 @@ async fn persist_probe_results(state: &SharedState, batch: ProbePersist) -> Resu
 async fn classify_probed_file(
     file: &str,
     outcome: Option<Result<CheckOutcome, CheckError>>,
-    supported_formats: &'static [crate::config::model::FeedFormat],
+    module: &std::sync::Arc<dyn crate::modules::download::DownloadModule>,
+    now: Timestamp,
     redact_text: impl Fn(&str) -> String,
 ) -> Result<(FileFormatProbe, bool)> {
     match outcome {
         Some(Ok(CheckOutcome::Changed { file: staged, .. })) => {
-            let allowed: Vec<picket_rules::formats::Format> = supported_formats
-                .iter()
-                .copied()
-                .map(super::types::to_rules_format)
-                .collect();
-            let det = tokio::task::spawn_blocking(move || -> Result<picket_rules::detect::Detection> {
-                let path = staged.path().to_path_buf();
-                let det = picket_rules::detect::detect_format_reader(|| {
-                    std::fs::File::open(&path).map(std::io::BufReader::new)
-                })?
-                .constrain(&allowed);
-                drop(staged);
-                Ok(det)
+            let module = module.clone();
+            let (det, previews) = tokio::task::spawn_blocking(move || -> Result<_> {
+                let open = || std::fs::File::open(staged.path()).map(std::io::BufReader::new);
+                let allowed: Vec<_> = module
+                    .formats()
+                    .iter()
+                    .copied()
+                    .map(super::types::to_rules_format)
+                    .collect();
+                let det = picket_rules::detect::detect_format_reader(open)?.constrain(&allowed);
+                let previews = det
+                    .candidates
+                    .iter()
+                    .filter_map(|f| serde_json::from_value(Value::String(format_str(*f).into())).ok())
+                    .map(|f| preview(open, module.as_ref(), f, det.addresses_only, now))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok((det, previews))
             })
             .await??;
             let (outcome, detected_format) = match det.outcome {
                 picket_rules::detect::DetectOutcome::Detected(fmt) => {
-                    ("detected".to_string(), Some(format_str(fmt).to_string()))
+                    ("detected", Some(format_str(fmt).to_string()))
                 }
-                picket_rules::detect::DetectOutcome::Empty => ("empty".to_string(), None),
-                picket_rules::detect::DetectOutcome::Ambiguous => ("ambiguous".to_string(), None),
-                picket_rules::detect::DetectOutcome::Unrecognized => ("unrecognized".to_string(), None),
+                picket_rules::detect::DetectOutcome::Empty => ("empty", None),
+                picket_rules::detect::DetectOutcome::Ambiguous => ("ambiguous", None),
+                picket_rules::detect::DetectOutcome::Unrecognized => ("unrecognized", None),
             };
-            let candidates: Vec<String> = det
-                .candidates
-                .into_iter()
-                .map(|f| format_str(f).to_string())
-                .collect();
-            Ok((
-                FileFormatProbe {
-                    file: file.to_owned(),
-                    outcome,
-                    detected_format,
-                    candidates,
-                    error: None,
-                },
-                true,
-            ))
+            let probe = FileFormatProbe {
+                file: file.to_owned(),
+                outcome: outcome.into(),
+                detected_format,
+                candidates: det
+                    .candidates
+                    .iter()
+                    .map(|f| format_str(*f).to_string())
+                    .collect(),
+                addresses_only: det.addresses_only,
+                previews,
+                error: None,
+            };
+            Ok((probe, true))
         }
-        Some(Ok(CheckOutcome::Unchanged { .. })) => Ok((
-            FileFormatProbe {
-                file: file.to_owned(),
-                outcome: "error".into(),
-                detected_format: None,
-                candidates: Vec::new(),
-                error: Some("provider returned unchanged without file content".into()),
-            },
-            true,
-        )),
-        Some(Err(CheckError::RouteUnavailable(why))) => Ok((
-            FileFormatProbe {
-                file: file.to_owned(),
-                outcome: "error".into(),
-                detected_format: None,
-                candidates: Vec::new(),
-                error: Some(redact_text(&why)),
-            },
-            false,
-        )),
-        Some(Err(e)) => Ok((
-            FileFormatProbe {
-                file: file.to_owned(),
-                outcome: "error".into(),
-                detected_format: None,
-                candidates: Vec::new(),
-                error: Some(redact_text(&e.to_string())),
-            },
-            true,
-        )),
-        None => Ok((
-            FileFormatProbe {
-                file: file.to_owned(),
-                outcome: "error".into(),
-                detected_format: None,
-                candidates: Vec::new(),
-                error: Some("file not returned by provider".into()),
-            },
-            true,
-        )),
+        Some(Ok(CheckOutcome::Unchanged { .. })) => {
+            let why = "provider returned unchanged without file content".into();
+            Ok((FileFormatProbe::failed(file, why), true))
+        }
+        Some(Err(CheckError::RouteUnavailable(why))) => {
+            Ok((FileFormatProbe::failed(file, redact_text(&why)), false))
+        }
+        Some(Err(e)) => Ok((FileFormatProbe::failed(file, redact_text(&e.to_string())), true)),
+        None => {
+            let why = "file not returned by provider".into();
+            Ok((FileFormatProbe::failed(file, why), true))
+        }
     }
+}
+
+/// What a feed of `module` added with `format` would make of the file `open` gives.
+fn preview<R: std::io::BufRead>(
+    open: impl FnMut() -> std::io::Result<R>,
+    module: &dyn crate::modules::download::DownloadModule,
+    format: crate::config::model::FeedFormat,
+    addresses_only: bool,
+    now: Timestamp,
+) -> Result<FormatPreview> {
+    let format_options = super::select::starting_options(module, format, addresses_only);
+    let cfg = picket_rules::formats::ParseConfig {
+        read: format_options.read(),
+        ..picket_rules::formats::ParseConfig::new(
+            super::types::to_rules_format(format),
+            Default::default(),
+            now,
+        )
+    };
+    let stats = picket_rules::formats::parse_feed(open, &cfg, |_| {})?;
+    let mut parse = super::types::ParseSummary::from_stats(&stats);
+    // A page of a listing has many of these.
+    parse.error_samples.truncate(PREVIEW_ERRORS);
+    Ok(FormatPreview {
+        format,
+        format_options,
+        parse,
+    })
 }
 
 fn format_str(f: picket_rules::formats::Format) -> &'static str {

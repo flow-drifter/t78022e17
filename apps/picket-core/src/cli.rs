@@ -143,8 +143,14 @@ pub enum Cmd {
     CheckFeed {
         file: PathBuf,
         /// The input format.
-        #[arg(long, default_value = "adblock", value_parser = parse_feed_format)]
+        #[arg(long, default_value = "adblock", value_parser = parse_setting::<picket_rules::formats::Format>)]
         format: picket_rules::formats::Format,
+        /// How bare names match: exact, or subdomains for the name and what is below it.
+        #[arg(long, default_value = "exact", value_parser = parse_setting::<picket_rules::formats::DomainsAs>)]
+        domains_as: picket_rules::formats::DomainsAs,
+        /// What a line that is only an address or a CIDR block does: keep or ignore.
+        #[arg(long, default_value = "keep", value_parser = parse_setting::<picket_rules::formats::BareIps>)]
+        bare_ips: picket_rules::formats::BareIps,
         /// Require IDNA2008 for literal hostnames.
         #[arg(long)]
         strict_hostnames: bool,
@@ -169,7 +175,7 @@ pub enum EdgesCmd {
     },
 }
 
-fn parse_feed_format(name: &str) -> Result<picket_rules::formats::Format, String> {
+fn parse_setting<T: serde::de::DeserializeOwned>(name: &str) -> Result<T, String> {
     serde_json::from_value(serde_json::Value::String(name.into())).map_err(|e| e.to_string())
 }
 
@@ -274,11 +280,19 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
         Cmd::CheckFeed {
             file,
             format,
+            domains_as,
+            bare_ips,
             strict_hostnames,
         } => {
-            use picket_rules::formats::{DomainsAs, ParseConfig, parse_feed};
-            let mut cfg = ParseConfig::new(format, DomainsAs::Exact, crate::clock::host_now());
-            cfg.strict_hostnames = strict_hostnames;
+            use picket_rules::formats::{ParseConfig, ReadOptions, parse_feed};
+            let cfg = ParseConfig {
+                read: ReadOptions {
+                    domains_as,
+                    bare_ips,
+                    strict_hostnames,
+                },
+                ..ParseConfig::new(format, domains_as, crate::clock::host_now())
+            };
             let mut notices = picket_rules::formats::ParseStats::default();
             let mut stats = parse_feed(
                 || std::fs::File::open(&file).map(std::io::BufReader::new),

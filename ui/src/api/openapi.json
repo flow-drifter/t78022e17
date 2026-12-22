@@ -391,7 +391,7 @@
         "properties": {
           "feed": {
             "default": null,
-            "description": "Feed settings. A setting left out takes the module's default (`download-modules`\n`default_feed`: `plain` for `alphamountain_threat_1000` and `misp`, `suricata` for\n`emerging_threats`, else `adblock`)."
+            "description": "Feed settings. A setting left out takes the module's default (`download-modules`\n`default_feed`: `plain` for `alphamountain_threat_1000` and `misp`, `suricata` for\n`emerging_threats`). A module with no default `format` has it detected from the file: the\nfeed is added once that finds one."
           },
           "file": {
             "type": "string"
@@ -415,7 +415,7 @@
         "properties": {
           "feed": {
             "default": null,
-            "description": "The feed's settings (`format` required; default `adblock`)."
+            "description": "The feed's settings. Without a `format` it is detected from the file, and the feed is added\nby the provider's first check that finds one."
           },
           "name": {
             "default": null,
@@ -455,7 +455,7 @@
             "type": "boolean"
           },
           "feed": {
-            "description": "The feed reading it (an existing one when the URL had a feed already).",
+            "description": "The feed reading it (an existing one when the URL had a feed already); null until the\nfile's format is detected.",
             "type": [
               "string",
               "null"
@@ -1830,6 +1830,57 @@
           "files",
           "bytes"
         ],
+        "type": "object"
+      },
+      "BareIps": {
+        "description": "What a line that is only an address or a CIDR block does.",
+        "oneOf": [
+          {
+            "const": "keep",
+            "description": "It is an IP rule for exactly those addresses.",
+            "type": "string"
+          },
+          {
+            "const": "ignore",
+            "description": "It is no rule. The run counts it.",
+            "type": "string"
+          }
+        ]
+      },
+      "BareNames": {
+        "description": "The bare names of a file: what `format_options.domains_as` decides, whichever it is.",
+        "properties": {
+          "names": {
+            "default": 0,
+            "description": "Names that match their subdomains too with `subdomains`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "samples": {
+            "default": [],
+            "description": "The first few of `names`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "suffix_samples": {
+            "default": [],
+            "description": "The first few of `suffixes`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "suffixes": {
+            "default": 0,
+            "description": "Single labels and public suffixes, which match exactly with either setting.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
         "type": "object"
       },
       "BindingBody": {
@@ -8633,6 +8684,10 @@
       "FileFormatProbe": {
         "description": "Result of probing one file of a feed provider to detect its format from content.",
         "properties": {
+          "addresses_only": {
+            "description": "The file's lines are addresses and CIDR blocks alone, but for a few: a new feed keeps them.",
+            "type": "boolean"
+          },
           "candidates": {
             "items": {
               "type": "string"
@@ -8657,12 +8712,21 @@
           "outcome": {
             "description": "`detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.",
             "type": "string"
+          },
+          "previews": {
+            "description": "What each candidate makes of the whole file, the detected format first.",
+            "items": {
+              "$ref": "#/components/schemas/FormatPreview"
+            },
+            "type": "array"
           }
         },
         "required": [
           "file",
           "outcome",
-          "candidates"
+          "candidates",
+          "addresses_only",
+          "previews"
         ],
         "type": "object"
       },
@@ -8829,6 +8893,17 @@
       },
       "FormatOptions": {
         "properties": {
+          "bare_ips": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BareIps"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "`plain` and `adblock` formats: what a line that is only an address or a CIDR block does.\nOther rules with an address (`||192.0.2.1^`, hosts lines) are not affected."
+          },
           "domains_as": {
             "anyOf": [
               {
@@ -8838,13 +8913,33 @@
                 "type": "null"
               }
             ],
-            "description": "`plain` format only: how its names match."
+            "description": "`plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name\nor a blocked name of a hosts list. Single labels and public suffixes (`com`, `github.io`)\nalways match exactly, and rules that say what they cover (`||name^`, `*.name`) keep it."
           },
           "strict_hostnames": {
             "description": "Require IDNA2008 hostname literals when parsing this feed.",
             "type": "boolean"
           }
         },
+        "type": "object"
+      },
+      "FormatPreview": {
+        "description": "What a feed added with `format` starts with, and what it would make of the file now.",
+        "properties": {
+          "format": {
+            "$ref": "#/components/schemas/FeedFormat"
+          },
+          "format_options": {
+            "$ref": "#/components/schemas/FormatOptions"
+          },
+          "parse": {
+            "$ref": "#/components/schemas/ParseSummary"
+          }
+        },
+        "required": [
+          "format",
+          "format_options",
+          "parse"
+        ],
         "type": "object"
       },
       "ForwardZoneDef": {
@@ -15404,6 +15499,16 @@
       "ParseSummary": {
         "description": "What a run's parse found, kept on the run (the UI shows the first parse errors).",
         "properties": {
+          "bare_ips": {
+            "description": "The lines `format_options.bare_ips` applies to, kept or ignored.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "bare_names": {
+            "$ref": "#/components/schemas/BareNames",
+            "description": "The names `format_options.domains_as` applies to."
+          },
           "entries": {
             "$ref": "#/components/schemas/TypeCounts",
             "default": {
@@ -17639,6 +17744,13 @@
               "null"
             ]
           },
+          "previews": {
+            "description": "What each candidate format made of the file when it was probed, with the options a feed\nadded now starts with.",
+            "items": {
+              "$ref": "#/components/schemas/FormatPreview"
+            },
+            "type": "array"
+          },
           "selected": {
             "description": "`files` selects it (minus `exclude`).",
             "type": "boolean"
@@ -17649,7 +17761,8 @@
           "selected",
           "excluded",
           "excluded_by",
-          "detect_candidates"
+          "detect_candidates",
+          "previews"
         ],
         "type": "object"
       },
@@ -32854,6 +32967,19 @@
         "operationId": "importNewFeed",
         "parameters": [
           {
+            "description": "The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an\nexport's, or than the feed's: 422 (field format_options).",
+            "in": "query",
+            "name": "bare_ips",
+            "required": false,
+            "schema": {
+              "enum": [
+                "keep",
+                "ignore"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "rule_policy.browser_changes, drop or keep (default keep). Another than an export's, or\nthan the feed's as it applies: 422 (field rule_policy).",
             "in": "query",
             "name": "browser_changes",
@@ -32894,7 +33020,7 @@
             }
           },
           {
-            "description": "A plain list's format_options.domains_as (exact or subdomains). Another than an\nexport's, or than the feed's: 422 (field format_options).",
+            "description": "The format_options.domains_as of a plain, adblock or hosts list (exact or subdomains).\nAnother than an export's, or than the feed's: 422 (field format_options).",
             "in": "query",
             "name": "domains_as",
             "required": false,
@@ -33836,6 +33962,19 @@
             }
           },
           {
+            "description": "The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an\nexport's, or than the feed's: 422 (field format_options).",
+            "in": "query",
+            "name": "bare_ips",
+            "required": false,
+            "schema": {
+              "enum": [
+                "keep",
+                "ignore"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "The manual feed's file version the import was made against.",
             "in": "query",
             "name": "base_version",
@@ -33885,7 +34024,7 @@
             }
           },
           {
-            "description": "A plain list's format_options.domains_as (exact or subdomains). Another than an\nexport's, or than the feed's: 422 (field format_options).",
+            "description": "The format_options.domains_as of a plain, adblock or hosts list (exact or subdomains).\nAnother than an export's, or than the feed's: 422 (field format_options).",
             "in": "query",
             "name": "domains_as",
             "required": false,

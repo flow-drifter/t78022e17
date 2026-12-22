@@ -59,7 +59,12 @@ pub fn reject_gates(s: &UpdateGates, manual: bool, parse: &ParseSummary, total: 
     {
         return Verdict::Reject {
             gate: "entries",
-            reason: format!("{total} entries, fewer than min_entries {min}"),
+            reason: match parse.warnings.get("BareIp") {
+                Some(ignored) => format!(
+                    "{total} entries, fewer than min_entries {min}; {ignored} lines are only an address, which the feed ignores (format_options.bare_ips)"
+                ),
+                None => format!("{total} entries, fewer than min_entries {min}"),
+            },
         };
     }
     if let Some(max) = s.max_entries

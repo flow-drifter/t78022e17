@@ -221,10 +221,10 @@ async fn feeds_inherit_parsing_settings_and_gates() {
     assert_eq!(prov["update_gates.min_entries"]["source"], "override");
     assert_eq!(prov["update_gates.min_entries"]["inherited"], 1);
     assert_eq!(prov["update_gates.reject_drop_ratio"]["source"], "default");
-    assert_eq!(
-        prov["format_options.domains_as"]["source"], "default",
-        "plain only: {v}"
-    );
+    // How it reads its file is its own from the start.
+    assert_eq!(prov["format_options.domains_as"]["source"], "override", "{v}");
+    assert_eq!(v["effective"]["format_options"]["domains_as"], "exact");
+    assert_eq!(v["effective"]["format_options"]["bare_ips"], "keep");
     assert_eq!(prov["rule_policy.redirects"]["source"], "default");
     assert_eq!(
         v["effective"]["rule_policy"]["redirects"], "keep",

@@ -2323,6 +2323,9 @@ pub struct ProviderFile {
     pub detect_candidates: Vec<String>,
     /// Confirmed format persisted for this file, if any.
     pub confirmed_format: Option<String>,
+    /// What each candidate format made of the file when it was probed, with the options a feed
+    /// added now starts with.
+    pub previews: Vec<super::check::FormatPreview>,
 }
 
 /// A common prefix of a provider's listing (a folder, with `delimiter=/`).
@@ -2406,6 +2409,7 @@ fn file_row(
         detect_outcome: fmt.map(|f| f.outcome.clone()),
         detect_candidates: fmt.map(|f| f.candidates.clone()).unwrap_or_default(),
         confirmed_format: fmt.and_then(|f| f.confirmed_format.clone()),
+        previews: fmt.map(|f| f.previews.clone()).unwrap_or_default(),
     })
 }
 
@@ -2538,7 +2542,8 @@ pub struct AddFile {
     pub file: String,
     /// Feed settings. A setting left out takes the module's default (`download-modules`
     /// `default_feed`: `plain` for `alphamountain_threat_1000` and `misp`, `suricata` for
-    /// `emerging_threats`, else `adblock`).
+    /// `emerging_threats`). A module with no default `format` has it detected from the file: the
+    /// feed is added once that finds one.
     #[serde(default)]
     pub feed: Option<Value>,
     /// Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
@@ -2555,7 +2560,7 @@ fn with_module_defaults(
     module: Option<&dyn crate::modules::download::DownloadModule>,
     given: Option<Value>,
 ) -> Value {
-    let mut out = module.map_or_else(|| serde_json::json!({"format": "adblock"}), |m| m.default_feed());
+    let mut out = module.map_or_else(|| serde_json::json!({}), |m| m.default_feed());
     match given {
         None => out,
         Some(Value::Object(g)) => {
@@ -3819,7 +3824,8 @@ pub struct AddUrl {
     /// Its name (default: the id).
     #[serde(default)]
     pub name: Option<String>,
-    /// The feed's settings (`format` required; default `adblock`).
+    /// The feed's settings. Without a `format` it is detected from the file, and the feed is added
+    /// by the provider's first check that finds one.
     #[serde(default)]
     pub feed: Option<Value>,
 }
@@ -3832,7 +3838,8 @@ pub struct AddedUrl {
     pub created_provider: bool,
     /// The file added to the provider's `files` (an http provider's one file, `response`).
     pub file: String,
-    /// The feed reading it (an existing one when the URL had a feed already).
+    /// The feed reading it (an existing one when the URL had a feed already); null until the
+    /// file's format is detected.
     pub feed: Option<String>,
     /// The URL had its feed already: nothing changed.
     #[serde(default)]
@@ -3869,10 +3876,7 @@ async fn add_by_url(
     crate::web::error::ApiJson(body): crate::web::error::ApiJson<AddUrl>,
 ) -> ApiResult<Json<AddedUrl>> {
     let actor = actor(peer);
-    let template = body
-        .feed
-        .clone()
-        .unwrap_or_else(|| serde_json::json!({"format": "adblock"}));
+    let template = body.feed.clone().unwrap_or_else(|| serde_json::json!({}));
     // A user name or password can't be carried over: refused, not dropped (README §2 Secrets:
     // credentials go in a header with a secret).
     if url::Url::parse(body.url.trim()).is_ok_and(|u| picket_provider_sdk::download::http::has_user_info(&u))
@@ -4041,9 +4045,12 @@ pub struct ImportSettingsQuery {
     /// A plain list file's format (default adblock). Another than an export's, or than the
     /// feed's when importing into one: 422 (field format).
     pub format: Option<crate::config::model::FeedFormat>,
-    /// A plain list's format_options.domains_as (exact or subdomains). Another than an
-    /// export's, or than the feed's: 422 (field format_options).
+    /// The format_options.domains_as of a plain, adblock or hosts list (exact or subdomains).
+    /// Another than an export's, or than the feed's: 422 (field format_options).
     pub domains_as: Option<crate::config::model::DomainsAs>,
+    /// The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an
+    /// export's, or than the feed's: 422 (field format_options).
+    pub bare_ips: Option<crate::config::model::BareIps>,
     /// Apply IDNA2008 validation to the feed’s literal hostnames.
     #[serde(default, deserialize_with = "query_bool")]
     pub strict_hostnames: Option<bool>,
@@ -4074,6 +4081,7 @@ impl ImportSettingsQuery {
         super::transfer::QuerySettings {
             format: self.format,
             domains_as: self.domains_as,
+            bare_ips: self.bare_ips,
             strict_hostnames: self.strict_hostnames,
             category: self.category,
             redirects: self.redirects,
