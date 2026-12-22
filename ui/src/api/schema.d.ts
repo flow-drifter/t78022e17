@@ -193,7 +193,8 @@ export type AddFile = {
     /**
      * Feed settings. A setting left out takes the module's default (`download-modules`
      * `default_feed`: `plain` for `alphamountain_threat_1000` and `misp`, `suricata` for
-     * `emerging_threats`, else `adblock`).
+     * `emerging_threats`). A module with no default `format` has it detected from the file: the
+     * feed is added once that finds one.
      */
     feed?: unknown;
     file: string;
@@ -209,7 +210,8 @@ export type AddFile = {
  */
 export type AddUrl = {
     /**
-     * The feed's settings (`format` required; default `adblock`).
+     * The feed's settings. Without a `format` it is detected from the file, and the feed is added
+     * by the provider's first check that finds one.
      */
     feed?: unknown;
     /**
@@ -236,7 +238,8 @@ export type AddedUrl = {
      */
     existing?: boolean;
     /**
-     * The feed reading it (an existing one when the URL had a feed already).
+     * The feed reading it (an existing one when the URL had a feed already); null until the
+     * file's format is detected.
      */
     feed?: string | null;
     /**
@@ -901,6 +904,33 @@ export type BackupInfo = {
     files: number;
     fingerprint: string;
     instance_id: string;
+};
+
+/**
+ * What a line that is only an address or a CIDR block does.
+ */
+export type BareIps = 'keep' | 'ignore';
+
+/**
+ * The bare names of a file: what `format_options.domains_as` decides, whichever it is.
+ */
+export type BareNames = {
+    /**
+     * Names that match their subdomains too with `subdomains`.
+     */
+    names?: number;
+    /**
+     * The first few of `names`.
+     */
+    samples?: Array<string>;
+    /**
+     * The first few of `suffixes`.
+     */
+    suffix_samples?: Array<string>;
+    /**
+     * Single labels and public suffixes, which match exactly with either setting.
+     */
+    suffixes?: number;
 };
 
 /**
@@ -4410,6 +4440,10 @@ export type FileBody = string;
  * Result of probing one file of a feed provider to detect its format from content.
  */
 export type FileFormatProbe = {
+    /**
+     * The file's lines are addresses and CIDR blocks alone, but for a few: a new feed keeps them.
+     */
+    addresses_only: boolean;
     candidates: Array<string>;
     detected_format?: string | null;
     error?: string | null;
@@ -4418,6 +4452,10 @@ export type FileFormatProbe = {
      * `detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.
      */
     outcome: string;
+    /**
+     * What each candidate makes of the whole file, the detected format first.
+     */
+    previews: Array<FormatPreview>;
 };
 
 export type FileFormatProbeList = Array<FileFormatProbe>;
@@ -4527,13 +4565,29 @@ export type FormatInfoList = Array<FormatInfo>;
 
 export type FormatOptions = {
     /**
-     * `plain` format only: how its names match.
+     * `plain` and `adblock` formats: what a line that is only an address or a CIDR block does.
+     * Other rules with an address (`||192.0.2.1^`, hosts lines) are not affected.
+     */
+    bare_ips?: BareIps | null;
+    /**
+     * `plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name
+     * or a blocked name of a hosts list. Single labels and public suffixes (`com`, `github.io`)
+     * always match exactly, and rules that say what they cover (`||name^`, `*.name`) keep it.
      */
     domains_as?: DomainsAs | null;
     /**
      * Require IDNA2008 hostname literals when parsing this feed.
      */
     strict_hostnames?: boolean;
+};
+
+/**
+ * What a feed added with `format` starts with, and what it would make of the file now.
+ */
+export type FormatPreview = {
+    format: FeedFormat;
+    format_options: FormatOptions;
+    parse: ParseSummary;
 };
 
 export type ForwardZoneDef = {
@@ -7149,6 +7203,14 @@ export type Page = {
  */
 export type ParseSummary = {
     /**
+     * The lines `format_options.bare_ips` applies to, kept or ignored.
+     */
+    bare_ips?: number;
+    /**
+     * The names `format_options.domains_as` applies to.
+     */
+    bare_names?: BareNames;
+    /**
      * Entries the parser emitted per type, before modes and `rule_policy`.
      */
     entries?: TypeCounts;
@@ -8118,6 +8180,11 @@ export type ProviderFile = {
      * otherwise.
      */
     no_feed?: string | null;
+    /**
+     * What each candidate format made of the file when it was probed, with the options a feed
+     * added now starts with.
+     */
+    previews: Array<FormatPreview>;
     /**
      * `files` selects it (minus `exclude`).
      */
@@ -16038,6 +16105,11 @@ export type ImportNewFeedData = {
     path?: never;
     query?: {
         /**
+         * The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an
+         * export's, or than the feed's: 422 (field format_options).
+         */
+        bare_ips?: 'keep' | 'ignore';
+        /**
          * rule_policy.browser_changes, drop or keep (default keep). Another than an export's, or
          * than the feed's as it applies: 422 (field rule_policy).
          */
@@ -16053,8 +16125,8 @@ export type ImportNewFeedData = {
          */
         client_rules?: 'drop' | 'keep';
         /**
-         * A plain list's format_options.domains_as (exact or subdomains). Another than an
-         * export's, or than the feed's: 422 (field format_options).
+         * The format_options.domains_as of a plain, adblock or hosts list (exact or subdomains).
+         * Another than an export's, or than the feed's: 422 (field format_options).
          */
         domains_as?: 'exact' | 'subdomains';
         /**
@@ -16576,6 +16648,11 @@ export type ImportIntoFeedData = {
     };
     query?: {
         /**
+         * The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an
+         * export's, or than the feed's: 422 (field format_options).
+         */
+        bare_ips?: 'keep' | 'ignore';
+        /**
          * The manual feed's file version the import was made against.
          */
         base_version?: string;
@@ -16595,8 +16672,8 @@ export type ImportIntoFeedData = {
          */
         client_rules?: 'drop' | 'keep';
         /**
-         * A plain list's format_options.domains_as (exact or subdomains). Another than an
-         * export's, or than the feed's: 422 (field format_options).
+         * The format_options.domains_as of a plain, adblock or hosts list (exact or subdomains).
+         * Another than an export's, or than the feed's: 422 (field format_options).
          */
         domains_as?: 'exact' | 'subdomains';
         /**
@@ -21861,6 +21938,8 @@ export interface components {
     AttributionView: AttributionView;
     BackupFile: BackupFile;
     BackupInfo: BackupInfo;
+    BareIps: BareIps;
+    BareNames: BareNames;
     BindingBody: BindingBody;
     BindingChanges: BindingChanges;
     BindingState: BindingState;
@@ -22025,6 +22104,7 @@ export interface components {
     FormatInfo: FormatInfo;
     FormatInfoList: FormatInfoList;
     FormatOptions: FormatOptions;
+    FormatPreview: FormatPreview;
     ForwardZoneDef: ForwardZoneDef;
     ForwardZoneDefPage: ForwardZoneDefPage;
     Freshness: Freshness;

@@ -24,7 +24,7 @@
 //!   dates, several times their line), else `413`. Another format, `format_options` or MISP list
 //!   `type`, or `replace` on a provider feed, is `422`; a taken id `409`; a stale `base_version`
 //!   `409`. A new feed's settings come
-//!   from the export; the query's `format`, `domains_as`, `category`, `safety_check_against` and `rule_policy`
+//!   from the export; the query's `format`, `domains_as`, `bare_ips`, `category`, `safety_check_against` and `rule_policy`
 //!   switches are the admin's picks for a plain list file or a bare MISP list, and one that
 //!   differs from what an export declares is `422` naming the field ([`QuerySettings`]). A
 //!   manual target's reply carries the file's `saved_at`. A provider feed holds at most
@@ -45,7 +45,8 @@ use serde_json::{Value, json};
 use super::body::{self, BodyError, ExportEntry};
 use super::manual::{self, SaveError};
 use crate::config::model::{
-    Category, DomainsAs, FeedDef, FeedFormat, FormatOptions, Mode, ModeSpec, Modes, PolicyOption, RulePolicy,
+    BareIps, Category, DomainsAs, FeedDef, FeedFormat, FormatOptions, Mode, ModeSpec, Modes, PolicyOption,
+    RulePolicy,
 };
 use crate::config::{Actor, EntityKind, Op};
 use crate::modules::download::ctx::{SyncStageWriter, stage_sync_in};
@@ -98,14 +99,8 @@ impl ExportSettings {
     fn of(def: &FeedDef, run: Option<&super::store::RunRow>, has_open: bool) -> Self {
         let params = run.and_then(|r| r.params.as_ref());
         let (format, mut format_options) = match params {
-            Some(p) if p.format_changed(&super::types::IngestParams::of(def)) => (
-                p.format,
-                FormatOptions {
-                    domains_as: p.domains_as,
-                    strict_hostnames: p.strict_hostnames,
-                },
-            ),
-            _ => (def.format, def.format_options.clone()),
+            Some(p) if p.format_changed(&super::types::IngestParams::of(def)) => (p.format, p.format_options),
+            _ => (def.format, def.format_options),
         };
         // Compatible mode can read entries accepted by either hostname policy.
         if has_open && params.is_some_and(|p| p.mixed_hostname_policies) {
@@ -476,6 +471,7 @@ pub fn read_header<R: BufRead>(r: R) -> Option<Value> {
 pub struct QuerySettings {
     pub format: Option<FeedFormat>,
     pub domains_as: Option<DomainsAs>,
+    pub bare_ips: Option<BareIps>,
     pub strict_hostnames: Option<bool>,
     pub category: Option<Category>,
     pub redirects: Option<PolicyOption>,
@@ -1026,6 +1022,14 @@ fn same_format(def: &FeedDef, made: &Made, target_type: Option<&str>) -> Result<
             d(&ours)
         )));
     }
+    if theirs.bare_ips != ours.bare_ips {
+        let b = |o: &FormatOptions| o.bare_ips.map(|b| enum_str(&b)).unwrap_or_default();
+        return Err(invalid(format!(
+            "the import's setting for lines that are only an address is {} and the feed's {} (format_options.bare_ips): replacing and merging need the same",
+            b(&theirs),
+            b(&ours)
+        )));
+    }
     // An untyped list stored into a manual feed of a known type would leave it a file the MISP
     // parser reads no rules from.
     if def.format == FeedFormat::MispWarninglist
@@ -1087,12 +1091,21 @@ pub(super) fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), Sav
             strict.to_string(),
         ));
     }
-    let domains_as = def.format_options.domains_as.unwrap_or(DomainsAs::Exact);
+    let options = def.format_options.effective(def.format);
+    let domains_as = options.domains_as.unwrap_or(DomainsAs::Exact);
     if let Some(d) = q.domains_as.filter(|d| *d != domains_as) {
         return Err(refuse(
             "format_options",
             format!("domains_as {}", enum_str(&domains_as)),
             format!("domains_as {}", enum_str(&d)),
+        ));
+    }
+    let bare_ips = options.bare_ips.unwrap_or(BareIps::Keep);
+    if let Some(b) = q.bare_ips.filter(|b| *b != bare_ips) {
+        return Err(refuse(
+            "format_options",
+            format!("bare_ips {}", enum_str(&bare_ips)),
+            format!("bare_ips {}", enum_str(&b)),
         ));
     }
     if let Some(c) = q.category.filter(|c| *c != def.category) {
@@ -1151,7 +1164,7 @@ fn new_manual_def(
             .unwrap_or(FeedFormat::Adblock)
     };
     let mut format_options = if has("format_options") {
-        s.format_options.clone()
+        s.format_options
     } else {
         FormatOptions::default()
     };
@@ -1176,6 +1189,19 @@ fn new_manual_def(
         }
         if !has("format_options") {
             format_options.domains_as = Some(d);
+        }
+    }
+    if let Some(b) = q.bare_ips {
+        let current = format_options.bare_ips.unwrap_or(BareIps::Keep);
+        if has("format_options") && current != b {
+            return Err(refuse(
+                "format_options",
+                format!("bare_ips {}", enum_str(&current)),
+                format!("bare_ips {}", enum_str(&b)),
+            ));
+        }
+        if !has("format_options") {
+            format_options.bare_ips = Some(b);
         }
     }
     let category = match q.category {
@@ -1234,13 +1260,12 @@ fn new_manual_def(
     };
     // The import chose how the file is read (#70, `feed_live`): those settings are the new
     // feed's own; its update gates follow the release's defaults.
-    // Every read-time setting, as the format reads the file (a plain list's `domains_as` too).
-    let read = format_options.effective(format);
-    let mut fo = serde_json::json!({"strict_hostnames": read.strict_hostnames});
-    // One the format doesn't read (a `domains_as` on an adblock list) is kept, for the save to
+    // Every read-time setting, as the format reads the file.
+    let mut fo = format_options.spelled_out(format);
+    // One the format doesn't read (a `domains_as` on a Suricata list) is kept, for the save to
     // refuse.
-    if let Some(d) = read.domains_as.or(format_options.domains_as) {
-        fo["domains_as"] = serde_json::to_value(d).map_err(anyhow::Error::from)?;
+    if let Value::Object(given) = serde_json::to_value(format_options).map_err(anyhow::Error::from)? {
+        fo.extend(given);
     }
     let stored = serde_json::json!({
         "format_options": fo,
@@ -1428,7 +1453,7 @@ pub async fn import(
             if !def.is_manual() {
                 let binding = super::store::ImportBinding {
                     format: def.format,
-                    format_options: def.format_options.clone(),
+                    format_options: def.format_options,
                     misp_type: target_type,
                 };
                 return merge_provider(state, &def, source_gen, binding, made, upload).await;
@@ -1438,7 +1463,7 @@ pub async fn import(
             // as at its acceptance ([`same_format`], [`reads_alike_for_import`]).
             let binding = super::store::ImportBinding {
                 format: def.format,
-                format_options: def.format_options.clone(),
+                format_options: def.format_options,
                 misp_type: made.settings.as_ref().and_then(|s| s.misp_type.clone()),
             };
             let lock = state.feeds.save_lock(&feed);
@@ -1955,6 +1980,7 @@ mod tests {
             format: FeedFormat::Plain,
             format_options: FormatOptions {
                 domains_as: Some(DomainsAs::Subdomains),
+                bare_ips: Some(BareIps::Ignore),
                 strict_hostnames: true,
             },
             category: Category::Security,
@@ -1967,7 +1993,7 @@ mod tests {
         let b = settings_of(&back).unwrap();
         assert_eq!(b.name, "My feed");
         assert_eq!(b.format, FeedFormat::Plain);
-        assert_eq!(b.format_options.domains_as, Some(DomainsAs::Subdomains));
+        assert_eq!(b.format_options, s.format_options);
         assert_eq!(b.category, Category::Security);
         assert!(b.mixed_format_settings);
         assert!(
@@ -1998,7 +2024,7 @@ mod tests {
             source_gen: Some(sgen),
             binding: crate::feeds::store::ImportBinding {
                 format: FeedFormat::MispWarninglist,
-                format_options: options.clone(),
+                format_options: options,
                 misp_type: misp_type.map(Into::into),
             },
         };

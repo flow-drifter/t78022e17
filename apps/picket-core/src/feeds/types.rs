@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::config::model::{
-    DomainsAs, FeedDef, FeedFormat, FormatOptions, Mode, Modes, PolicyOption, RulePolicy, UpdateGates,
+    FeedDef, FeedFormat, FormatOptions, Mode, Modes, PolicyOption, RulePolicy, UpdateGates,
 };
 
 /// A count per rule type (`added_json`, `removed_json`, `total_json`).
@@ -54,14 +54,15 @@ impl TypeCounts {
 /// re-ingests the latest applied blob), plus the gates it was judged by.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct IngestParams {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub strict_hostnames: bool,
+    /// The options the format has, with their defaults filled in.
+    #[serde(flatten)]
+    pub format_options: FormatOptions,
     /// The stored view can still contain entries from another hostname policy after a
     /// partial merge. Carried by the accepted run until a full listing reconciles it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) mixed_hostname_policies: bool,
     /// The stored view can still contain entries from another format or effective
-    /// `domains_as` setting after a partial merge. Carried by the accepted run until
+    /// options after a partial merge. Carried by the accepted run until
     /// a full listing reconciles it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) mixed_format_settings: bool,
@@ -69,8 +70,6 @@ pub struct IngestParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replay_from: Option<u64>,
     pub format: FeedFormat,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub domains_as: Option<DomainsAs>,
     pub modes: Modes,
     /// With every option filled in.
     pub rule_policy: RulePolicy,
@@ -90,12 +89,11 @@ pub fn to_rules_format(format: FeedFormat) -> picket_rules::formats::Format {
 impl IngestParams {
     pub fn of(f: &FeedDef) -> Self {
         Self {
-            strict_hostnames: f.format_options.strict_hostnames,
+            format_options: f.format_options.effective(f.format),
             mixed_hostname_policies: false,
             mixed_format_settings: false,
             replay_from: None,
             format: f.format,
-            domains_as: f.format_options.effective(f.format).domains_as,
             modes: f.modes.clone(),
             rule_policy: f.rule_policy.resolved(f.is_manual()),
             update_gates: f.update_gates.clone(),
@@ -108,21 +106,22 @@ impl IngestParams {
     }
 
     /// True when `other` reads a file in another format or with other effective format options
-    /// (a `plain` feed's omitted `domains_as` is `exact`, #195).
+    /// (one left out is its default, #195).
     pub fn format_changed(&self, other: &IngestParams) -> bool {
-        let opts = |p: &IngestParams| FormatOptions {
-            domains_as: p.domains_as,
-            strict_hostnames: p.strict_hostnames,
-        };
-        !FormatOptions::reads_alike(self.format, &opts(self), other.format, &opts(other))
+        !FormatOptions::reads_alike(
+            self.format,
+            &self.format_options,
+            other.format,
+            &other.format_options,
+        )
     }
 
-    /// True when `other` reads a file in another format or with another effective `domains_as`
-    /// option (ignoring `strict_hostnames`, which is tracked separately for export).
-    pub(super) fn format_or_domains_changed(&self, other: &IngestParams) -> bool {
+    /// [`Self::format_changed`] but for `strict_hostnames`, which is tracked separately for
+    /// export.
+    pub(super) fn format_or_coverage_changed(&self, other: &IngestParams) -> bool {
         let opts = |p: &IngestParams| FormatOptions {
-            domains_as: p.domains_as,
             strict_hostnames: false,
+            ..p.format_options
         };
         !FormatOptions::reads_alike(self.format, &opts(self), other.format, &opts(other))
     }
@@ -182,13 +181,6 @@ impl IngestParams {
 
     pub fn rules_format(&self) -> picket_rules::formats::Format {
         to_rules_format(self.format)
-    }
-
-    pub fn rules_domains_as(&self) -> picket_rules::formats::DomainsAs {
-        match self.domains_as {
-            Some(DomainsAs::Subdomains) => picket_rules::formats::DomainsAs::Subdomains,
-            _ => picket_rules::formats::DomainsAs::Exact,
-        }
     }
 }
 
@@ -292,6 +284,12 @@ pub struct ParseSummary {
     pub kept: u64,
     /// The first parse errors: line, reason, text (cut).
     pub error_samples: Vec<ErrorSample>,
+    /// The names `format_options.domains_as` applies to.
+    #[serde(skip_serializing_if = "BareNames::is_empty")]
+    pub bare_names: BareNames,
+    /// The lines `format_options.bare_ips` applies to, kept or ignored.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub bare_ips: u64,
     /// Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no
     /// restriction whose pattern matches most requests). They are entries like any other.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -316,6 +314,30 @@ pub struct ParseSummary {
     /// A run that read the feed with another parser version than its entries: what changes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replay: Option<ReplaySummary>,
+}
+
+/// The bare names of a file: what `format_options.domains_as` decides, whichever it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct BareNames {
+    /// Names that match their subdomains too with `subdomains`.
+    pub names: u64,
+    /// Single labels and public suffixes, which match exactly with either setting.
+    pub suffixes: u64,
+    /// The first few of `names`.
+    pub samples: Vec<String>,
+    /// The first few of `suffixes`.
+    pub suffix_samples: Vec<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl BareNames {
+    pub fn is_empty(&self) -> bool {
+        self.names == 0 && self.suffixes == 0
+    }
 }
 
 /// What reading a feed with a new parser changes (`ParseSummary::replay`): a few of the DNS and
@@ -411,6 +433,13 @@ impl ParseSummary {
             },
             kept: 0,
             error_samples: s.error_samples.iter().map(ErrorSample::from_parse).collect(),
+            bare_names: BareNames {
+                names: s.bare_names.names,
+                suffixes: s.bare_names.suffixes,
+                samples: s.bare_names.samples.clone(),
+                suffix_samples: s.bare_names.suffix_samples.clone(),
+            },
+            bare_ips: s.bare_ips,
             root_snapshot: s
                 .notices
                 .contains_key("UndelegatedTld")

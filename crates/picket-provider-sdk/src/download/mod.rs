@@ -293,14 +293,14 @@ pub trait DownloadModule: Send + Sync {
         &FeedFormat::ALL
     }
     /// The feed settings a file of this module takes when it is added without any (Add as
-    /// feed, a new provider's `files` entry): the module's default file's template, else
-    /// `adblock` (#194).
+    /// feed, a new provider's `files` entry): the module's default file's template. Core
+    /// detects a `format` it leaves out from the file.
     fn default_feed(&self) -> Value {
         self.default_files()
             .into_iter()
             .next()
             .map(|(_, t)| t)
-            .unwrap_or_else(|| serde_json::json!({"format": "adblock"}))
+            .unwrap_or_else(|| serde_json::json!({}))
     }
     /// The pause scope of a provider with this config (providers.md §2): the endpoint whose
     /// quota a `RateLimited` reply speaks for. After one, no check of any provider in the same

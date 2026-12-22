@@ -209,6 +209,101 @@ async fn a_parser_change_corrects_what_the_accepted_file_stands_for() {
     assert!(dropped.dropped_at.is_some());
 }
 
+/// What parser version 1 made of `line` in an Adblock or Plain list, where version 2 makes another
+/// rule of it: text to find anywhere, or a public suffix with everything below it.
+fn as_version_1(line: &str) -> Option<(picket_rules::RuleType, picket_rules::Kind, picket_rules::Flags)> {
+    use picket_rules::{Flags, Kind, RuleType};
+    match line {
+        "77.83.39.188" => Some((RuleType::Ip, Kind::Pattern, Flags::B_EXACT)),
+        "-access-logs-1.net.daraz.com" => Some((RuleType::Dns, Kind::Pattern, Flags::B_EXACT)),
+        "github.io" => Some((RuleType::Dns, Kind::Name, Flags::B_EXACT | Flags::B_SUBS)),
+        _ => None,
+    }
+}
+
+/// Version 2 reads a file that version 1 accepted, with the settings the feed has: text patterns of
+/// a mixed list become the address and the name they were written for, a public suffix of a Plain
+/// list no longer covers every site below it, and `//` lines are comments. Dates and listings stay,
+/// and what the source does not list any more is corrected by its line.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_2_corrects_what_version_1_accepted() {
+    const LINES: &str =
+        "77.83.39.188\n-access-logs-1.net.daraz.com\ngihub.com\ngithub.io\n||kept.example.com^\n";
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let feed = |id: &str, format: &str, domains_as: &str| {
+        let mut f = aggregate(id);
+        f["format"] = json!(format);
+        f["format_options"] = json!({"domains_as": domains_as, "bare_ips": "keep"});
+        f["modes"]["ip"] = json!({"mode": "aggregate"});
+        f["update_gates"]["max_parse_error_ratio"] = json!(1.0);
+        f
+    };
+    for f in [
+        feed("mixed", "adblock", "exact"),
+        feed("plain", "plain", "subdomains"),
+    ] {
+        let id = f["id"].as_str().unwrap().to_string();
+        *body.lock().unwrap() = LINES.into();
+        create_feed(&c, f).await;
+        first_run(&c, &id).await;
+        // The last file has the first two lines no more.
+        *body.lock().unwrap() = format!("//{id} names\n{}", &LINES[LINES.find("gihub").unwrap()..]);
+        check_now(&c, &id).await;
+        testkit::edit(&c.state, &id, |r| {
+            if let Some((rule_type, kind, flags)) = as_version_1(&r.raw) {
+                r.rule_type = rule_type;
+                r.kind = kind;
+                r.flags = flags.0;
+                if kind == picket_rules::Kind::Pattern {
+                    r.key.clone_from(&r.raw);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        outdate(&c, &id, 1).await;
+    }
+    let before = open(&c, "mixed");
+    let asked = checks(&c, "mixed").await;
+
+    let c = start_again(c, Some(&srv), None).await;
+    let run = replayed(&c, "mixed").await;
+    assert_eq!(
+        (&run["status"], &run["parser_version"]),
+        (&json!("accepted"), &json!(2))
+    );
+    assert_eq!(checks(&c, "mixed").await, asked, "the source was not asked");
+    let mixed = open(&c, "mixed");
+    let keys: Vec<(&str, u16)> = mixed.iter().map(|(k, r)| (k.as_str(), r.flags)).collect();
+    assert_eq!(
+        keys,
+        [
+            ("ip_range:77.83.39.188", 1),
+            ("name:com.daraz.net.-access-logs-1", 1),
+            ("name:com.example.kept", 3),
+            ("name:com.gihub", 1),
+            ("name:io.github", 1),
+        ]
+    );
+    for (now, was) in [
+        ("ip_range:77.83.39.188", "pattern:77.83.39.188"),
+        (
+            "name:com.daraz.net.-access-logs-1",
+            "pattern:-access-logs-1.net.daraz.com",
+        ),
+    ] {
+        assert!(before[was].dropped_at.is_some(), "{was}");
+        assert_eq!(history(&mixed[now]), history(&before[was]), "{now}");
+    }
+    replayed(&c, "plain").await;
+    let plain = open(&c, "plain");
+    assert_eq!(
+        (plain["name:io.github"].flags, plain["name:com.gihub"].flags),
+        (1, 3)
+    );
+}
+
 /// An entry outside the file is corrected by its own line when that line can tell, with its
 /// dropped mark, and counted when it cannot. The same goes for a feed of imports alone.
 #[tokio::test(flavor = "multi_thread")]

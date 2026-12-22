@@ -1354,7 +1354,7 @@ mod tests {
                             f.pattern
                         );
                         assert!(
-                            crate::feeds::select::check_template(f.feed.as_ref(), false).is_ok(),
+                            crate::feeds::select::check_template(f.feed.as_ref()).is_ok(),
                             "{}",
                             x.id
                         );

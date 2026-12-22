@@ -429,10 +429,9 @@ pub(super) fn stored_line(params: &IngestParams, known: bool) -> StoredLine {
         }
         let line = picket_rules::formats::parse_line_with(
             params.rules_format(),
-            params.rules_domains_as(),
+            params.format_options.read(),
             &rec.raw,
             false,
-            params.strict_hostnames,
         );
         let Line::Items(items) = line else {
             return LineCheck::Unknown;
@@ -584,7 +583,8 @@ mod tests {
     /// listed.
     fn entry(format: FeedFormat, line: &str) -> Rec {
         let p = params(format);
-        let parsed = picket_rules::formats::parse_line(p.rules_format(), p.rules_domains_as(), line, false);
+        let parsed =
+            picket_rules::formats::parse_line_with(p.rules_format(), p.format_options.read(), line, false);
         let Line::Items(items) = parsed else {
             panic!("{line} is a comment")
         };

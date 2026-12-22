@@ -35,7 +35,8 @@ describe("manual feed status", () => {
           "modes.browser": { applies: true, reason: null },
           "rule_policy.redirects": { applies: true },
           "rule_policy.browser_changes": { applies: false, reason: "The feed drops its browser rules" },
-          "format_options.domains_as": { applies: false },
+          "format_options.domains_as": { applies: true },
+          "format_options.bare_ips": { applies: true },
         },
       });
       return detail;

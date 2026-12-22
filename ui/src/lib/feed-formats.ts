@@ -56,16 +56,33 @@ export function formatRefusal(module: Partial<Module> | undefined, format: unkno
 
 type Reads = Pick<FeedDef, "format" | "format_options">;
 
+/** The format options besides `strict_hostnames` that `format` has (core's `FormatInfo.options`). */
+export function formatOptionKeys(format: FeedDef["format"]): readonly ("domains_as" | "bare_ips")[] {
+  switch (format ?? "adblock") {
+    case "plain":
+    case "adblock":
+      return ["domains_as", "bare_ips"];
+    case "hosts":
+      return ["domains_as"];
+    default:
+      return [];
+  }
+}
+
 /**
- * The options a format reads with: a plain list's names match `exact` unless it says otherwise,
- * and no other format takes an option. An option left out and its default spelled out are one
- * setting: neither re-reads the feed nor refuses an import.
+ * The options a format reads with: `exact` names and addresses kept unless it says otherwise. An
+ * option left out and its default spelled out are one setting: neither re-reads the feed nor
+ * refuses an import.
  */
-export function effectiveOptions(feed: Reads): { domains_as?: string } {
-  return (feed.format ?? "adblock") === "plain" ? { domains_as: feed.format_options?.domains_as ?? "exact" } : {};
+export function effectiveOptions(feed: Reads): { domains_as?: string; bare_ips?: string } {
+  const has = formatOptionKeys(feed.format);
+  return {
+    ...(has.includes("domains_as") ? { domains_as: feed.format_options?.domains_as ?? "exact" } : {}),
+    ...(has.includes("bare_ips") ? { bare_ips: feed.format_options?.bare_ips ?? "keep" } : {}),
+  };
 }
 
 /** Two settings read a file as the same entries: the same format with the same effective options. */
 export function readsAlike(a: Reads, b: Reads): boolean {
-  return (a.format ?? "adblock") === (b.format ?? "adblock") && !!a.format_options?.strict_hostnames === !!b.format_options?.strict_hostnames && effectiveOptions(a).domains_as === effectiveOptions(b).domains_as;
+  return (a.format ?? "adblock") === (b.format ?? "adblock") && !!a.format_options?.strict_hostnames === !!b.format_options?.strict_hostnames && effectiveOptions(a).domains_as === effectiveOptions(b).domains_as && effectiveOptions(a).bare_ips === effectiveOptions(b).bare_ips;
 }

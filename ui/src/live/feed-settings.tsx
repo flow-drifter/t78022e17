@@ -6,7 +6,7 @@ import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useDownloadModules, useFeedFormats, useFeedResolved } from "@/api/queries/lists";
-import type { Category, DomainsAs, FeedFormat, Mode, PolicyOption, RulePolicy } from "@/api/schema";
+import type { BareIps, Category, DomainsAs, FeedFormat, Mode, PolicyOption, RulePolicy } from "@/api/schema";
 import type {
   FeedDef,
   FeedStatus,
@@ -17,8 +17,8 @@ import type {
   ResolvedView,
   UpdateGates,
 } from "@/api/types";
-import { FEED_FORMATS, formatsNote, moduleFormats } from "@/lib/feed-formats";
-import { CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
+import { FEED_FORMATS, formatOptionKeys, formatsNote, moduleFormats } from "@/lib/feed-formats";
+import { BARE_IPS, CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { parseCoreDuration } from "@/lib/duration";
 import {
@@ -174,6 +174,11 @@ const DOMAINS_AS_OPTIONS: { value: DomainsAs; label: string }[] = [
   { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "The name and its subdomains" },
 ];
 
+const BARE_IPS_OPTIONS: { value: BareIps; label: string }[] = [
+  { value: "keep", label: BARE_IPS.keep?.label ?? "Block the address" },
+  { value: "ignore", label: BARE_IPS.ignore?.label ?? "Ignore the line" },
+];
+
 const MODE_LABELS: Record<FeedModeKey, string> = {
   dns: `${RULE_TYPE.dns?.label ?? "DNS"} rules`,
   ip: `${RULE_TYPE.ip?.label ?? "IP"} rules`,
@@ -279,6 +284,7 @@ export interface FeedSettingsDraft {
   category?: Category;
   format?: FeedFormat;
   domainsAs?: FieldDraft<DomainsAs>;
+  bareIps?: FieldDraft<BareIps>;
   strictHostnames?: FieldDraft<boolean>;
   rulePolicy?: Partial<Record<RulePolicyKey, FieldDraft<PolicyOption>>>;
   gates?: Partial<Record<GateKey, FieldDraft<string>>>;
@@ -343,20 +349,22 @@ export function applicableModesForFeed(
   return out;
 }
 
-export function domainsAsApplies(
+export function formatOptionApplies(
+  option: "domains_as" | "bare_ips",
   format: FeedFormat | undefined,
   applicable: FeedStatus["applicable"] | undefined,
   formatInfo?: FormatInfo,
   savedFormat?: FeedFormat,
 ): boolean {
   const savedApp = savedApplicableFor(format, savedFormat, applicable);
-  if (savedApp && Object.hasOwn(savedApp, "format_options.domains_as")) {
-    return Boolean(savedApp["format_options.domains_as"]?.applies);
+  const path = `format_options.${option}`;
+  if (savedApp && Object.hasOwn(savedApp, path)) {
+    return Boolean(savedApp[path]?.applies);
   }
   if (formatInfo) {
-    return formatInfo.options.includes("domains_as");
+    return formatInfo.options.includes(option);
   }
-  return format === "plain";
+  return formatOptionKeys(format).includes(option);
 }
 
 function formatSupportsPolicy(
@@ -574,21 +582,22 @@ export function validateFeedSettings(
 function applyFormatOptionsDraft(
   stored: FormatOptions | undefined,
   draft: FeedSettingsDraft,
-  allowDomainsAs: boolean,
+  allowed: Readonly<Record<"domains_as" | "bare_ips", boolean>>,
   formatChanged: boolean,
 ): FormatOptions | undefined {
-  const stripDomainsAs = formatChanged && !allowDomainsAs && stored?.domains_as !== undefined;
-  if (draft.domainsAs === undefined && draft.strictHostnames === undefined && !stripDomainsAs) return stored;
   let next: FormatOptions = { ...stored };
-  if (stripDomainsAs) {
-    next = omitKey(next, "domains_as");
-  } else if (allowDomainsAs) {
-    if (draft.domainsAs === RESET_FIELD) next = omitKey(next, "domains_as");
-    else if (draft.domainsAs !== undefined) next.domains_as = draft.domainsAs;
-  }
+  if (!allowed.domains_as) {
+    if (formatChanged) next = omitKey(next, "domains_as");
+  } else if (draft.domainsAs === RESET_FIELD) next = omitKey(next, "domains_as");
+  else if (draft.domainsAs !== undefined) next.domains_as = draft.domainsAs;
+  if (!allowed.bare_ips) {
+    if (formatChanged) next = omitKey(next, "bare_ips");
+  } else if (draft.bareIps === RESET_FIELD) next = omitKey(next, "bare_ips");
+  else if (draft.bareIps !== undefined) next.bare_ips = draft.bareIps;
   if (draft.strictHostnames === RESET_FIELD) next = omitKey(next, "strict_hostnames");
   else if (draft.strictHostnames !== undefined) next.strict_hostnames = draft.strictHostnames;
-  return pruneEmpty(next);
+  const unchanged = JSON.stringify(next) === JSON.stringify(stored ?? {});
+  return unchanged ? stored : pruneEmpty(next);
 }
 
 function applyRulePolicyDraft(
@@ -711,8 +720,10 @@ export function applyFeedSettingsDraft(
   if (draft.format !== undefined) next.format = draft.format;
 
   const effectiveFormat = draft.format ?? options.format;
-  const allowDomainsAs = domainsAsApplies(effectiveFormat, options.applicable, options.formatInfo, options.savedFormat);
-  const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowDomainsAs, formatChanged);
+  const applies = (option: "domains_as" | "bare_ips") =>
+    formatOptionApplies(option, effectiveFormat, options.applicable, options.formatInfo, options.savedFormat);
+  const allowed = { domains_as: applies("domains_as"), bare_ips: applies("bare_ips") };
+  const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowed, formatChanged);
   next = updateOptionalSection(next, "format_options", stored.format_options, nextFormatOptions);
 
   const nextRulePolicy = applyRulePolicyDraft(stored.rule_policy, draft.rulePolicy);
@@ -755,8 +766,15 @@ function isFormatOptionsDirty(
   const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
   const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
   if (
-    domainsAsApplies(options.format, options.applicable, options.formatInfo, options.savedFormat) &&
+    formatOptionApplies("domains_as", options.format, options.applicable, options.formatInfo, options.savedFormat) &&
     isFieldEdited(draft.domainsAs, isStoredOverride(layers.stored, "format_options", "domains_as"), (v) => v === effDomainsAs)
+  ) {
+    return true;
+  }
+  const effBareIps = layers.effective.format_options?.bare_ips ?? layers.inherited.format_options?.bare_ips ?? "keep";
+  if (
+    formatOptionApplies("bare_ips", options.format, options.applicable, options.formatInfo, options.savedFormat) &&
+    isFieldEdited(draft.bareIps, isStoredOverride(layers.stored, "format_options", "bare_ips"), (v) => v === effBareIps)
   ) {
     return true;
   }
@@ -1194,7 +1212,8 @@ function FeedSettingsForm({
     [activeFeed, layers, draft, validationOptions],
   );
 
-  const showDomainsAs = domainsAsApplies(activeFormat, status?.applicable, activeFormatInfo, activeFeed.format);
+  const showDomainsAs = formatOptionApplies("domains_as", activeFormat, status?.applicable, activeFormatInfo, activeFeed.format);
+  const showBareIps = formatOptionApplies("bare_ips", activeFormat, status?.applicable, activeFormatInfo, activeFeed.format);
   const applicableModes = useMemo(
     () => applicableModesForFeed(activeFormat, status?.applicable, activeFormatInfo, activeFeed.format),
     [activeFormat, status?.applicable, activeFormatInfo, activeFeed.format],
@@ -1215,6 +1234,13 @@ function FeedSettingsForm({
   const domainsAsStored = isStoredOverride(layers.stored, "format_options", "domains_as");
   const domainsAsEdited = isFieldEdited(draft.domainsAs, domainsAsStored, (v) => v === effDomainsAs);
   const domainsAsOverridden = fieldIsOverridden(draft.domainsAs, domainsAsStored, domainsAsEdited);
+
+  const inheritedBareIps = layers.inherited.format_options?.bare_ips ?? "keep";
+  const effBareIps = layers.effective.format_options?.bare_ips ?? inheritedBareIps;
+  const bareIpsValue = resolveFieldValue(draft.bareIps, effBareIps, inheritedBareIps);
+  const bareIpsStored = isStoredOverride(layers.stored, "format_options", "bare_ips");
+  const bareIpsEdited = isFieldEdited(draft.bareIps, bareIpsStored, (v) => v === effBareIps);
+  const bareIpsOverridden = fieldIsOverridden(draft.bareIps, bareIpsStored, bareIpsEdited);
 
   const inheritedStrict = layers.inherited.format_options?.strict_hostnames ?? false;
   const effStrict = layers.effective.format_options?.strict_hostnames ?? inheritedStrict;
@@ -1428,7 +1454,7 @@ function FeedSettingsForm({
         {showDomainsAs && (
           <InheritedField
             label="Domain matching"
-            help="Plain-domain feeds match either the listed name alone or the listed name and every subdomain beneath it."
+            help="A line that is only a name matches that name alone, or that name and every subdomain beneath it. Single labels and public suffixes always match only themselves. Rules such as ||example.com^ keep what they say."
             baseline={DOMAINS_AS[inheritedDomainsAs]?.label ?? inheritedDomainsAs}
             reset={
               domainsAsOverridden
@@ -1458,6 +1484,38 @@ function FeedSettingsForm({
                 }}
               />
               <FieldError message={fieldErrors["format_options.domains_as"]} />
+            </div>
+          </InheritedField>
+        )}
+        {showBareIps && (
+          <InheritedField
+            label="Lines with only an address"
+            help="A line that is only an IP address or a CIDR block blocks exactly those addresses, or is ignored. Rules such as ||192.0.2.1^ and hosts lines are not affected."
+            baseline={BARE_IPS[inheritedBareIps]?.label ?? inheritedBareIps}
+            reset={
+              bareIpsOverridden
+                ? () => {
+                    clearServerField("format_options.bare_ips");
+                    updateDraft((d) => (bareIpsStored ? { ...d, bareIps: RESET_FIELD } : omitKey(d, "bareIps")));
+                  }
+                : undefined
+            }
+          >
+            <div className="field">
+              <Choice
+                label="Lines with only an address"
+                value={bareIpsValue}
+                edited={bareIpsEdited}
+                options={BARE_IPS_OPTIONS}
+                onChange={(v) => {
+                  clearServerField("format_options.bare_ips");
+                  const nextVal = v as BareIps;
+                  updateDraft((d) =>
+                    !bareIpsStored && nextVal === effBareIps ? omitKey(d, "bareIps") : { ...d, bareIps: nextVal },
+                  );
+                }}
+              />
+              <FieldError message={fieldErrors["format_options.bare_ips"]} />
             </div>
           </InheritedField>
         )}

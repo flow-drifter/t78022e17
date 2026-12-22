@@ -85,6 +85,22 @@ pub fn split(body: &Value) -> (Option<Value>, Value) {
         }
     }
     template.entry("format").or_insert(json!("adblock"));
+    // A later `update_feed` with the same body leaves out what this one does, which is then the
+    // default: a new feed starts with those here, not with a download's own.
+    let options: &[(&str, &str)] = match template["format"].as_str() {
+        Some("plain" | "adblock") => &[("domains_as", "exact"), ("bare_ips", "keep")],
+        Some("hosts") => &[("domains_as", "exact")],
+        _ => &[],
+    };
+    if let Some(o) = template
+        .entry("format_options")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+    {
+        for (k, v) in options {
+            o.entry(*k).or_insert(json!(v));
+        }
+    }
     files[0]["feed"] = Value::Object(template);
     let mut provider = json!({"id": id, "name": body.get("name").cloned().unwrap_or(json!(id)), "module": module, "config": config, "files": files});
     if let Some(s) = body.get("schedule") {

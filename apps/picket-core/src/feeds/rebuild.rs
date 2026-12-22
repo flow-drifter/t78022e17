@@ -45,7 +45,7 @@ use super::types::{
     IngestParams, ParseSummary, PolicyCounts, RebuildSummary, RunKind, RunStatus, TypeCounts,
 };
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
-use crate::config::model::{DomainsAs, FeedFormat, FormatOptions, Mode, PolicyOption, RulePolicy};
+use crate::config::model::{FeedFormat, FormatOptions, Mode, PolicyOption, RulePolicy};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step, Submitted};
 use crate::state::SharedState;
 use crate::store::control::{self, Head, Placed, SegKind, SegRow, Temp};
@@ -115,8 +115,8 @@ pub(super) fn submit(state: &SharedState, feed: &str) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ParseKey {
     format: FeedFormat,
-    domains_as: Option<DomainsAs>,
-    strict_hostnames: bool,
+    /// Effective: what the format does not have is left out.
+    options: FormatOptions,
     /// Per-type effective mode (`[dns, ip, browser]`): `Drop` prevents staging rules of that type.
     modes: [Mode; 3],
     /// `[redirects, client_rules, browser_changes]`: `true` = Keep, `false` = Drop.
@@ -126,8 +126,7 @@ struct ParseKey {
 impl std::hash::Hash for ParseKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         std::mem::discriminant(&self.format).hash(state);
-        self.domains_as.map(|d| std::mem::discriminant(&d)).hash(state);
-        self.strict_hostnames.hash(state);
+        self.options.hash(state);
         for m in self.modes {
             std::mem::discriminant(&m).hash(state);
         }
@@ -139,11 +138,6 @@ impl ParseKey {
     /// Effective parse settings for replaying a historical run `row` into a view whose accepted
     /// parameters are `current`.
     fn for_row(row: &IngestParams, current: &IngestParams, source: bool, listing: bool) -> Self {
-        let opts = FormatOptions {
-            domains_as: row.domains_as,
-            strict_hostnames: row.strict_hostnames,
-        }
-        .effective(row.format);
         let modes = [
             picket_rules::RuleType::Dns,
             picket_rules::RuleType::Ip,
@@ -180,8 +174,7 @@ impl ParseKey {
         ];
         Self {
             format: row.format,
-            domains_as: opts.domains_as,
-            strict_hostnames: opts.strict_hostnames,
+            options: row.format_options.effective(row.format),
             modes,
             policy_keep,
         }
@@ -212,8 +205,7 @@ impl ParseKey {
         };
         let mut p = base.clone();
         p.format = self.format;
-        p.domains_as = self.domains_as;
-        p.strict_hostnames = self.strict_hostnames;
+        p.format_options = self.options;
         p.modes.dns.mode = self.modes[0];
         p.modes.ip.mode = self.modes[1];
         p.modes.browser.mode = self.modes[2];
@@ -645,13 +637,11 @@ impl RebuildJob {
                 let prev = store::latest_applied(&tx, &feed)?;
                 // A settings edit can still be pending or rejected. Restore the accepted view,
                 // including its mixed-setting markers and replacement boundary.
-                let params = prev
-                    .as_ref()
-                    .and_then(|r| r.params.clone())
-                    .unwrap_or_else(|| IngestParams {
-                        strict_hostnames: false,
-                        ..IngestParams::of(&def_for_db)
-                    });
+                let params = prev.as_ref().and_then(|r| r.params.clone()).unwrap_or_else(|| {
+                    let mut params = IngestParams::of(&def_for_db);
+                    params.format_options.strict_hostnames = false;
+                    params
+                });
                 let replays = kept_replays(
                     &tx,
                     &feed,

@@ -994,7 +994,8 @@ async fn adding_feeds_by_url() {
         &c,
         "/feed-providers",
         json!({"id": "l1", "name": "L1", "enabled": false, "module": "http",
-               "config": {"url": "https://lists.example/sub/x/list.txt?v=1"}}),
+               "config": {"url": "https://lists.example/sub/x/list.txt?v=1"},
+               "files": [{"match": "response", "feed": {"format": "adblock"}}]}),
     )
     .await;
     assert_eq!(
@@ -2259,7 +2260,8 @@ async fn auto_created_feeds_stay_within_the_feed_limit() {
     fill_feeds(&c, LIMIT - 2 - have).await;
     let http = |id: &str| {
         json!({"id": id, "name": id, "module": "http", "enabled": false,
-               "config": {"url": format!("https://lists.example/{id}.txt")}})
+               "config": {"url": format!("https://lists.example/{id}.txt")},
+               "files": [{"match": "response", "feed": {"format": "adblock"}}]})
     };
     // Just below the limit: each fixed-file provider's save creates its feed.
     for id in ["a", "b"] {
@@ -2541,10 +2543,14 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
         module("http")["formats"],
         json!(["adblock", "hosts", "plain", "suricata", "misp-warninglist"])
     );
-    assert_eq!(module("http")["default_feed"], json!({"format": "adblock"}));
-    assert_eq!(module("github")["default_feed"], json!({"format": "adblock"}));
+    // Their files' formats are detected.
+    assert_eq!(module("http")["default_feed"], json!({}));
+    assert_eq!(module("github")["default_feed"], json!({}));
     assert_eq!(module("misp")["formats"], json!(["plain"]));
-    assert_eq!(module("misp")["default_feed"], json!({"format": "plain"}));
+    assert_eq!(
+        module("misp")["default_feed"],
+        json!({"format": "plain", "format_options": {"domains_as": "exact", "bare_ips": "keep"}})
+    );
 
     let delete = |id: &'static str| {
         let c = &c;
@@ -2557,54 +2563,26 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
             assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
         }
     };
-    for (id, module, config, file, format) in [
-        (
-            "am",
-            "alphamountain_threat_1000",
-            json!({}),
-            "community-threat-1000",
-            "plain",
-        ),
-        (
-            "hp",
-            "http",
-            json!({"url": "https://lists.example/hp.txt"}),
-            "response",
-            "adblock",
-        ),
+    let am = json!({"id": "am", "name": "am", "module": "alphamountain_threat_1000", "enabled": false, "config": {}});
+    let (st, v) = post(&c, "/feed-providers", am).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert_eq!(get_json(&c, "/feeds/am").await["format"], "plain");
+    // Deleting the feed excludes its file; adding the file again brings it back in the module's
+    // format, with settings that give none too.
+    let file = "community-threat-1000";
+    for (settings, category) in [
+        (json!({}), "mixed"),
+        (json!({"category": "security"}), "security"),
     ] {
-        let (st, v) = post(
-            &c,
-            "/feed-providers",
-            json!({"id": id, "name": id, "module": module, "enabled": false, "config": config}),
-        )
-        .await;
-        assert_eq!(st, StatusCode::CREATED, "{v}");
-        assert_eq!(get_json(&c, &format!("/feeds/{id}")).await["format"], format);
-        // Deleting the feed excludes its file; adding the file again with no settings brings
-        // it back in the module's format.
-        delete(id).await;
-        let (st, v) = post(&c, &format!("/feed-providers/{id}/files"), json!({"file": file})).await;
-        assert_eq!(st, StatusCode::OK, "{id}: {v}");
-        assert_eq!(v["feeds_added"], json!([id]), "{v}");
-        assert_eq!(
-            get_json(&c, &format!("/feeds/{id}")).await["format"],
-            format,
-            "{id}"
-        );
-        // Settings without a format keep the module's.
-        delete(id).await;
-        let (st, v) = post(
-            &c,
-            &format!("/feed-providers/{id}/files"),
-            json!({"file": file, "feed": {"category": "security"}}),
-        )
-        .await;
-        assert_eq!(st, StatusCode::OK, "{id}: {v}");
-        let f = get_json(&c, &format!("/feeds/{id}")).await;
+        delete("am").await;
+        let body = json!({"file": file, "feed": settings});
+        let (st, v) = post(&c, "/feed-providers/am/files", body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["feeds_added"], json!(["am"]), "{v}");
+        let f = get_json(&c, "/feeds/am").await;
         assert_eq!(
             (f["format"].as_str(), f["category"].as_str()),
-            (Some(format), Some("security")),
+            (Some("plain"), Some(category)),
             "{f}"
         );
     }
@@ -2613,13 +2591,16 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
     let (st, v) = post(
         &c,
         "/feed-providers/am/files",
-        json!({"file": "community-threat-1000", "feed": {"format": "adblock"}}),
+        json!({"file": file, "feed": {"format": "adblock"}}),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert!(v.to_string().contains("format_not_supported"), "{v}");
-    // An http list can be read as hosts when asked.
-    delete("hp").await;
+    // A module that serves any list has no format of its own: the file has to show one.
+    let hp = json!({"id": "hp", "name": "hp", "module": "http", "enabled": false,
+                    "config": {"url": "https://lists.example/hp.txt"}});
+    let (st, v) = post(&c, "/feed-providers", hp).await;
+    assert_eq!((st, v.get("feeds_added")), (StatusCode::CREATED, None), "{v}");
     let (st, v) = post(
         &c,
         "/feed-providers/hp/files",
@@ -2628,6 +2609,100 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(get_json(&c, "/feeds/hp").await["format"], "hosts");
+}
+
+/// The bodies and formats of lists added by URL alone.
+const DETECTED: [(&str, &str, &str, &str, &str); 4] = [
+    (
+        "names",
+        "# Format: domains; version=1\n0-0-1.xyz\nx.0-0-1.xyz\ngithub.io\n77.83.39.188\n",
+        "plain",
+        "subdomains",
+        "ignore",
+    ),
+    (
+        "mixed",
+        "gihub.com\n77.83.39.188\n||ads.example.com^\n",
+        "adblock",
+        "exact",
+        "ignore",
+    ),
+    ("hosts", "0.0.0.0 ads.example.com\n", "hosts", "exact", ""),
+    (
+        "ips",
+        "192.0.2.1\n198.51.100.0/24\n",
+        "plain",
+        "subdomains",
+        "keep",
+    ),
+];
+
+/// A list added by its URL is read as what it is: the first check detects the format from the whole
+/// file, the feed stores how it reads names and addresses, and the listing shows what was found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_without_a_format_is_detected_from_the_file() {
+    let srv = TestServer::start(&["lists.example"], move |s: &Seen| {
+        let body = DETECTED
+            .iter()
+            .find(|d| s.path == format!("/{}.txt", d.0))
+            .map(|d| d.1);
+        match (body, s.path.as_str()) {
+            (Some(b), _) => Reply::ok(b),
+            (None, "/unclear.txt") => Reply::ok("0.0.0.0 a.example.com\nb.example.com\n"),
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    for id in DETECTED.map(|d| d.0).into_iter().chain(["unclear"]) {
+        let (st, v) = post(
+            &c,
+            "/feed-providers-add-url",
+            json!({"url": format!("https://lists.example/{id}.txt"), "provider": id}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            (v["provider"].as_str(), &v["feed"]),
+            (Some(id), &Value::Null),
+            "{v}"
+        );
+    }
+    for (id, _, format, domains_as, bare_ips) in DETECTED {
+        wait_until("the detected feed", || async {
+            c.state.feeds.def(id).is_some() && !newest_run(&c, id).await.is_null()
+        })
+        .await;
+        let v = get_json(&c, &format!("/feeds/{id}/resolved")).await;
+        let mut options = json!({"domains_as": domains_as});
+        if !bare_ips.is_empty() {
+            options["bare_ips"] = json!(bare_ips);
+        }
+        assert_eq!(
+            (&v["stored"]["format"], &v["stored"]["format_options"]),
+            (&json!(format), &options),
+            "{id}"
+        );
+    }
+    let run = newest_run(&c, "names").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    assert_eq!(run["parse"]["warnings"], json!({"BareIp": 1}));
+    assert_eq!(
+        run["parse"]["bare_names"],
+        json!({"names": 2, "suffixes": 1, "samples": ["0-0-1.xyz", "x.0-0-1.xyz"], "suffix_samples": ["github.io"]})
+    );
+    let file = &get_json(&c, "/feed-providers/names/listing").await["items"][0];
+    assert_eq!(file["previews"][0]["format"], "plain", "{file}");
+    assert_eq!(file["previews"][0]["parse"]["bare_ips"], 1, "{file}");
+
+    wait_until("the probe", || async {
+        get_json(&c, "/feed-providers/unclear/listing").await["items"][0]["detect_outcome"] == "ambiguous"
+    })
+    .await;
+    let file = &get_json(&c, "/feed-providers/unclear/listing").await["items"][0];
+    assert_eq!(file["detect_candidates"], json!(["adblock", "hosts", "plain"]));
+    assert_eq!(file["previews"].as_array().unwrap().len(), 3, "{file}");
+    assert!(c.state.feeds.def("unclear").is_none());
 }
 
 /// A-8, A-41: a provider's discoveries are its feeds that are on, in no bundle and not kept,
@@ -3080,7 +3155,7 @@ async fn provider_activity_buckets_checks_updates_and_states() {
 #[tokio::test]
 async fn adding_an_archive_file_keeps_the_implicit_response_feed() {
     let c = core_with(None, None).await;
-    let mut provider = json!({"id":"lists","name":"Lists","enabled":false,"module":"http","config":{"url":"https://lists.example/data"}});
+    let mut provider = json!({"id":"lists","name":"Lists","enabled":false,"module":"http","config":{"url":"https://lists.example/data"},"files":[{"match":"response","feed":{"format":"adblock"}}]});
     let (status, value) = post(&c, "/feed-providers", provider.clone()).await;
     assert_eq!(status, StatusCode::CREATED, "{value}");
     c.state
@@ -3094,7 +3169,12 @@ async fn adding_an_archive_file_keeps_the_implicit_response_feed() {
         })
         .await
         .unwrap();
-    let (status, value) = post(&c, "/feed-providers/lists/files", json!({"file":"a.txt"})).await;
+    let (status, value) = post(
+        &c,
+        "/feed-providers/lists/files",
+        json!({"file":"a.txt","feed":{"format":"adblock"}}),
+    )
+    .await;
     assert!(status.is_success(), "{value}");
     let model = c.state.config.model().await.unwrap();
     assert_eq!(model.feeds["lists"].file.as_deref(), Some("response"));
@@ -3382,7 +3462,7 @@ async fn provider_files_probe_and_atomic_apply_and_format_mismatch() {
                     r#"{"name":"Common","type":"hostname","list":["good.example"]}"#,
                 ),
                 ("lists/empty.txt", "# just comments\n\n"),
-                ("lists/ambig.txt", "plain1.example\nplain2.example\n"),
+                ("lists/ambig.txt", "plain1.example\n0.0.0.0 host1.example\n"),
             ],
         );
     }
@@ -4015,15 +4095,15 @@ async fn duplicate_archive_probes_preserve_request_order_and_cached_format() {
     assert_eq!(cached["rules.txt"].detected_format.as_deref(), Some("adblock"));
 }
 
-/// Multi-format HTTP sources (both single-file and tar archive) preserve genuine Plain/Adblock
-/// ambiguity on bare hostnames and handle empty or failed probes safely.
+/// Multi-format HTTP sources (both single-file and tar archive) read bare names as Plain, leave a
+/// file of several formats for the operator and handle empty or failed probes safely.
 #[tokio::test(flavor = "multi_thread")]
 async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_failed_probes() {
     use picket_provider_sdk::testkit::tar;
 
     const HTTP_HOST: &str = "lists.example";
     let archive = tar(&[
-        (b"bare.txt", 0, b"bare1.example\nbare2.example\n"),
+        (b"mixed.txt", 0, b"bare1.example\n0.0.0.0 host1.example\n"),
         (b"hosts.txt", 0, b"0.0.0.0 blocked.example\n"),
         (b"empty.txt", 0, b"# comment only\n\n"),
     ]);
@@ -4038,7 +4118,7 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
 
     let c = core_with(Some(&srv), None).await;
 
-    // 1. Single-file HTTP sources: bare hostnames stay ambiguous; empty and 500 stay empty/error.
+    // 1. Single-file HTTP sources: bare hostnames are Plain; empty and 500 stay empty/error.
     for (id, path) in [
         ("http-bare", "/bare.txt"),
         ("http-empty", "/empty.txt"),
@@ -4066,8 +4146,8 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{bare_probe}");
-    assert_eq!(bare_probe[0]["outcome"], "ambiguous");
-    assert!(bare_probe[0]["detected_format"].is_null());
+    assert_eq!(bare_probe[0]["outcome"], "detected");
+    assert_eq!(bare_probe[0]["detected_format"], "plain");
     assert_eq!(bare_probe[0]["candidates"], json!(["plain", "adblock"]));
 
     let (st, empty_probe) = post(
@@ -4090,7 +4170,7 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     assert_eq!(fail_probe[0]["outcome"], "error");
     assert!(fail_probe[0]["detected_format"].is_null());
 
-    // 2. Multi-file HTTP tar archive with untyped glob: hosts.txt auto-creates, bare.txt stays
+    // 2. Multi-file HTTP tar archive with untyped glob: hosts.txt auto-creates, mixed.txt stays
     //    ambiguous and skipped, empty.txt stays empty and skipped.
     let (st, v) = post(
         &c,
@@ -4118,13 +4198,13 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
             .map(|f| f.id.as_str())
             .collect::<Vec<_>>(),
         vec!["http-tar-hosts"],
-        "ambiguous bare.txt and empty.txt must not auto-create feeds"
+        "ambiguous mixed.txt and empty.txt must not auto-create feeds"
     );
 
     let (st, v) = post(
         &c,
         "/feed-providers/http-tar/files/apply",
-        json!({"add": [{"file": "bare.txt"}]}),
+        json!({"add": [{"file": "mixed.txt"}]}),
     )
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
@@ -4133,11 +4213,11 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     let (st, v) = post(
         &c,
         "/feed-providers/http-tar/files/apply",
-        json!({"add": [{"file": "bare.txt", "format": "plain"}]}),
+        json!({"add": [{"file": "mixed.txt", "format": "adblock"}]}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["added"], json!(["http-tar-bare"]));
+    assert_eq!(v["added"], json!(["http-tar-mixed"]));
 }
 
 /// Core exposes provider-specific `lists_files` capability on provider status:

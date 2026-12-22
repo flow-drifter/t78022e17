@@ -42,7 +42,7 @@ import type {
 } from "@/api/types";
 import { ruleReach } from "@/features/bundles/rule";
 import { bundlesOf, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
-import { FEED_FORMATS } from "@/lib/feed-formats";
+import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import {
@@ -135,7 +135,7 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
     const trimmedName = name.trim();
     if (!trimmedName) throw new Error("Enter a feed name.");
     const formatOptions = {
-      ...(format === "plain" ? { domains_as: domainsAs } : {}),
+      ...(formatOptionKeys(format).includes("domains_as") ? { domains_as: domainsAs } : {}),
       ...(strictHostnames ? { strict_hostnames: true } : {}),
     };
     try {
@@ -181,7 +181,7 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
         <span>Format</span>
         <Choice label="Format" value={format} options={FORMAT_OPTIONS} onChange={(v) => setFormat(v as FeedFormat)} />
       </div>
-      {format === "plain" && (
+      {formatOptionKeys(format).includes("domains_as") && (
         <div className="field">
           <span>Domain matching</span>
           <Choice
@@ -241,7 +241,7 @@ function applyBareListQueryFields(
   opts: ImportQueryOptions,
 ) {
   query.format = opts.format;
-  if (opts.format === "plain" && opts.domainsAs) query.domains_as = opts.domainsAs;
+  if (formatOptionKeys(opts.format).includes("domains_as") && opts.domainsAs) query.domains_as = opts.domainsAs;
   if (opts.strictHostnames) query.strict_hostnames = true;
   const supportedPolicies = opts.policyOptions ?? defaultPolicyOptionsForFormat(opts.format);
   if (supportedPolicies.includes("redirects") && opts.redirects === "drop") query.redirects = "drop";
@@ -332,7 +332,7 @@ function BareListImportOptions({
           onChange={(v) => onFormatChange(v as FeedFormat)}
         />
       </div>
-      {format === "plain" && (
+      {formatOptionKeys(format).includes("domains_as") && (
         <div className="field">
           <span>Domain matching</span>
           <Choice

@@ -1,5 +1,5 @@
 import type { BundleDef, FeedDef, FeedStatus } from "@/api/types";
-import { effectiveOptions } from "@/lib/feed-formats";
+import { effectiveOptions, formatOptionKeys } from "@/lib/feed-formats";
 import type { DeclaredSettings } from "@/lib/import-file";
 
 type Counts = { dns?: number; ip?: number; browser?: number } | null | undefined;
@@ -42,18 +42,22 @@ export function bundlesOf(id: string, bundles: BundleDef[] | undefined): BundleD
 }
 
 /**
- * The effective `domains_as` value an export declares for a `plain` list, normalized to a string
- * so malformed non-string header values (e.g. `{"domains_as": 42}`) still trigger a mismatch and
- * render safely without crashing.
+ * The effective value of a format option an export declares, normalized to a string so malformed
+ * non-string header values (e.g. `{"domains_as": 42}`) still trigger a mismatch and render safely
+ * without crashing. Undefined for a format without the option.
  */
-export function declaredDomainsAs(declared: Pick<DeclaredSettings, "format" | "format_options"> | null | undefined): string | undefined {
-  if (!declared?.format || declared.format !== "plain") return undefined;
+export function declaredOption(
+  declared: Pick<DeclaredSettings, "format" | "format_options"> | null | undefined,
+  option: "domains_as" | "bare_ips",
+): string | undefined {
+  const format = declared?.format as FeedDef["format"];
+  if (!declared || !format || !formatOptionKeys(format).includes(option)) return undefined;
   const opts = declared.format_options;
   const raw =
-    opts && typeof opts === "object" && !Array.isArray(opts) && Object.hasOwn(opts, "domains_as")
-      ? (opts as Record<string, unknown>).domains_as
+    opts && typeof opts === "object" && !Array.isArray(opts) && Object.hasOwn(opts, option)
+      ? (opts as Record<string, unknown>)[option]
       : undefined;
-  if (raw === undefined || raw === null) return "exact";
+  if (raw === undefined || raw === null) return effectiveOptions({ format })[option];
   return typeof raw === "string" ? raw : JSON.stringify(raw);
 }
 
@@ -61,7 +65,7 @@ export function declaredDomainsAs(declared: Pick<DeclaredSettings, "format" | "f
  * Why core would refuse an export for this feed (feeds/transfer.rs `same_format` and
  * `mixed_format_settings`), from what the export declares: mixed format settings, the format its
  * entries were read in, that format's effective options, and MISP list type when known. An export
- * without `domains_as` and one that says `exact` are the same to a plain feed. Null when they
+ * that leaves an option out and one that spells out its default are the same. Null when they
  * read alike, or when the export does not say its format (core decides).
  */
 export function importMismatch(
@@ -78,8 +82,11 @@ export function importMismatch(
   const options = declared.format_options;
   const strict = options && typeof options === "object" && "strict_hostnames" in options ? options.strict_hostnames : false;
   if (strict !== (feed.format_options?.strict_hostnames ?? false)) return "The export and feed use different strict hostname settings.";
-  const [a, b] = [declaredDomainsAs(declared), effectiveOptions(feed).domains_as];
+  const reads = effectiveOptions(feed);
+  const [a, b] = [declaredOption(declared, "domains_as"), reads.domains_as];
   if (a !== b) return `The export's names match ${a ?? ""} and this feed's ${b ?? ""} (format_options.domains_as): replacing and merging need the same.`;
+  const [c, d] = [declaredOption(declared, "bare_ips"), reads.bare_ips];
+  if (c !== d) return `The export's setting for lines that are only an address is ${c ?? ""} and this feed's ${d ?? ""} (format_options.bare_ips): replacing and merging need the same.`;
   if (ours === "misp-warninglist" && currentMispType && declared.misp_type && declared.misp_type !== currentMispType) {
     return `This MISP warninglist has type ${declared.misp_type} and this feed holds ${currentMispType}: replacing and merging need the same MISP list type.`;
   }

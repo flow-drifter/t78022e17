@@ -170,6 +170,16 @@ function rebuildSummaryText(rb: NonNullable<ParseSummary["rebuild"]>): string {
   return parts.join(" · ");
 }
 
+/** How many bare names a file has, by example, and which of them never cover their subdomains. */
+export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): string {
+  const some = (names: readonly string[] | undefined) => (names?.length ? ` (${names.map(escapeControl).join(", ")}…)` : "");
+  const parts = [`${fmt(bare.names ?? 0)}${some(bare.samples)}`];
+  if (bare.suffixes) {
+    parts.push(`${fmt(bare.suffixes)} single labels or public suffixes, always matched exactly${some(bare.suffix_samples)}`);
+  }
+  return parts.join(" · ");
+}
+
 function parseDetailRows(parse: ParseSummary): FactRow[] {
   const rows: FactRow[] = [];
   if (parse.lines !== undefined || parse.rule_lines !== undefined) {
@@ -183,6 +193,17 @@ function parseDetailRows(parse: ParseSummary): FactRow[] {
   if (parse.misp_type) rows.push({ label: "MISP warninglist type", value: escapeControl(parse.misp_type) });
   if (parse.expires_secs != null && parse.expires_secs > 0) {
     rows.push({ label: "Declared expiry", value: formatSeconds(parse.expires_secs) });
+  }
+  const bare = parse.bare_names;
+  if (bare && ((bare.names ?? 0) > 0 || (bare.suffixes ?? 0) > 0)) {
+    rows.push({ label: "Lines that are only a name", value: bareNamesText(bare) });
+  }
+  if (parse.bare_ips) {
+    const ignored = parse.warnings?.BareIp ?? 0;
+    rows.push({
+      label: "Lines that are only an address",
+      value: `${fmt(parse.bare_ips)}${ignored > 0 ? ` · ${fmt(ignored)} ignored` : ""}`,
+    });
   }
   const warningText = formatCountRecord(parse.warnings);
   if (warningText) rows.push({ label: "Parse warnings", value: warningText });

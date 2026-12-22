@@ -601,7 +601,8 @@ impl DownloadModule for Module {
     }
 
     fn default_files(&self) -> Vec<(String, Value)> {
-        vec![(FILE.to_string(), serde_json::json!({"format": "adblock"}))]
+        // Its format is detected from the file.
+        vec![(FILE.to_string(), serde_json::json!({}))]
     }
 
     fn can_list(&self, cfg: &Value) -> bool {

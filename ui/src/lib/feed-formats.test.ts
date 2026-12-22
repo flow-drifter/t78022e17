@@ -73,15 +73,16 @@ describe("feed formats", () => {
     expect(formatRefusal(undefined, "adblock")).toBeNull();
   });
 
-  it("reads a plain list's omitted names-match as exact, and gives other formats no option", () => {
-    expect(effectiveOptions({ format: "plain" })).toEqual({ domains_as: "exact" });
-    expect(effectiveOptions({ format: "plain", format_options: { domains_as: null } })).toEqual({ domains_as: "exact" });
-    expect(effectiveOptions({ format: "plain", format_options: { domains_as: "subdomains" } })).toEqual({ domains_as: "subdomains" });
-    expect(effectiveOptions({ format: "adblock", format_options: { domains_as: "subdomains" } })).toEqual({});
-    expect(effectiveOptions({})).toEqual({});
-    expect(readsAlike({ format: "plain" }, { format: "plain", format_options: { domains_as: "exact" } })).toBe(true);
+  it("reads an omitted option as its default, and gives a format only the options it has", () => {
+    expect(effectiveOptions({ format: "plain" })).toEqual({ domains_as: "exact", bare_ips: "keep" });
+    expect(effectiveOptions({ format: "plain", format_options: { domains_as: null } })).toEqual({ domains_as: "exact", bare_ips: "keep" });
+    expect(effectiveOptions({ format: "adblock", format_options: { domains_as: "subdomains", bare_ips: "ignore" } })).toEqual({ domains_as: "subdomains", bare_ips: "ignore" });
+    expect(effectiveOptions({ format: "hosts", format_options: { bare_ips: "ignore" } })).toEqual({ domains_as: "exact" });
+    expect(effectiveOptions({ format: "suricata", format_options: { domains_as: "subdomains" } })).toEqual({});
+    expect(readsAlike({ format: "plain" }, { format: "plain", format_options: { domains_as: "exact", bare_ips: "keep" } })).toBe(true);
     expect(readsAlike({ format: "plain", format_options: { domains_as: "exact" } }, { format: "plain", format_options: { domains_as: "subdomains" } })).toBe(false);
-    expect(readsAlike({ format: "hosts", format_options: { domains_as: "subdomains" } }, { format: "hosts" })).toBe(true);
+    expect(readsAlike({ format: "adblock" }, { format: "adblock", format_options: { bare_ips: "ignore" } })).toBe(false);
+    expect(readsAlike({ format: "hosts", format_options: { bare_ips: "ignore" } }, { format: "hosts" })).toBe(true);
     expect(readsAlike({ format: "hosts" }, { format: "plain" })).toBe(false);
     expect(readsAlike({}, { format: "adblock" })).toBe(true);
   });

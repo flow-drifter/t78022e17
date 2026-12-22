@@ -520,10 +520,10 @@ pub(super) fn spawn_parser(
 }
 
 fn parse_config(params: &IngestParams, now: Timestamp) -> picket_rules::formats::ParseConfig {
-    let mut cfg =
-        picket_rules::formats::ParseConfig::new(params.rules_format(), params.rules_domains_as(), now);
-    cfg.strict_hostnames = params.strict_hostnames;
-    cfg
+    picket_rules::formats::ParseConfig {
+        read: params.format_options.read(),
+        ..picket_rules::formats::ParseConfig::new(params.rules_format(), Default::default(), now)
+    }
 }
 
 /// Calls `f` for each rule a run of `params` would store of the text `open` gives.
@@ -1089,7 +1089,7 @@ impl IngestJob {
         if let Work::Import { import, source_gen } = &self.work {
             let (id, f2, sgen) = (*import, feed.clone(), *source_gen);
             let format = def.format;
-            let options = def.format_options.clone();
+            let options = def.format_options;
             let suricata_mode = def.modes.suricata.mode;
             let queued = self
                 .state
@@ -1949,9 +1949,9 @@ impl IngestJob {
         let source = run.replay.as_ref().map(|r| r.due.observed());
         if matches!(self.work, Work::Import { .. }) || source == Some(None) {
             if live_open > 0 {
-                run.params.mixed_hostname_policies = latest
-                    .as_ref()
-                    .is_some_and(|r| r.retains_other_hostname_policy(run.params.strict_hostnames));
+                run.params.mixed_hostname_policies = latest.as_ref().is_some_and(|r| {
+                    r.retains_other_hostname_policy(run.params.format_options.strict_hostnames)
+                });
                 run.params.mixed_format_settings = latest
                     .as_ref()
                     .is_some_and(|r| r.retains_other_format_settings(&run.params));
@@ -2138,8 +2138,7 @@ impl IngestJob {
             && let Some(prev) = &run.prev_params
         {
             run.params.format = prev.format;
-            run.params.domains_as = prev.domains_as;
-            run.params.strict_hostnames = prev.strict_hostnames;
+            run.params.format_options = prev.format_options;
             run.params.mixed_hostname_policies = prev.mixed_hostname_policies;
             run.params.mixed_format_settings = prev.mixed_format_settings;
             if parse.misp_type.is_none() {
