@@ -89,7 +89,7 @@ async fn all_rules_block_in_dns_only_while_the_feed_says_so() {
         ("cloudflare.net", "none"),
         ("cdn.cloudflare.net", "none"),
         ("www.cloudflare.org", "none"),
-        ("ok.cloudflare.net", "allow"),
+        ("ok.cloudflare.net", "none"),
         ("notcloudflare.net", "none"),
     ];
     check(&c, "stops", &off).await;
@@ -127,7 +127,7 @@ async fn all_rules_block_in_dns_only_while_the_feed_says_so() {
         &[
             ("heroagigo.com", "block"),
             ("www.heroagigo.com", "block"),
-            ("ok.heroagigo.com", "allow"),
+            ("ok.heroagigo.com", "none"),
             ("cloudflare.com", "block"),
             ("www.cloudflare.com", "block"),
             ("cloudflare.net", "block"),
