@@ -43,6 +43,9 @@ const EXPLAIN_MAX_RULES: usize = 200_000;
 pub struct BundleDetail {
     #[serde(flatten)]
     pub status: super::BundleStatus,
+    /// The current pattern budget alert, when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_alert_id: Option<i64>,
     /// Per shard: part, shard number, keys, base, chain length, overlay entries, in-memory bytes.
     pub shards: Vec<ShardView>,
     pub ip_shards: Vec<IpShardView>,
@@ -393,7 +396,7 @@ async fn bundle_status(
         .ok_or_else(|| ApiError::not_found("no such bundle"))?;
     let model = s.config.model().await?;
     let b = id.clone();
-    let (shards, ip_shards, dry_run, safety_checks) = s
+    let (shards, ip_shards, dry_run, safety_checks, pattern_alert_id) = s
         .db
         .read(move |c| {
             let mut st = c.prepare(
@@ -433,7 +436,12 @@ async fn bundle_status(
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let dry = super::tier::last_dry_run(c, &b)?;
             let checks = super::warn::safety_checks(c, &model, &b, &building)?;
-            Ok::<_, anyhow::Error>((shards, ips, dry, checks))
+            let alert_id = c.query_row(
+                "SELECT id FROM alerts WHERE dedupe_key = ?1 AND (state = 'open' OR resolved_by_hand = 1)",
+                [super::guard::aggregate_key(&b, "patterns_over_budget")],
+                |r| r.get::<_, i64>(0),
+            ).optional()?;
+            Ok::<_, anyhow::Error>((shards, ips, dry, checks, alert_id))
         })
         .await?;
     let edges = crate::edges::rollout::fleet(&s)
@@ -447,6 +455,7 @@ async fn bundle_status(
         .collect();
     Ok(Json(BundleDetail {
         status,
+        pattern_alert_id,
         shards,
         ip_shards,
         edges,
@@ -1151,6 +1160,7 @@ async fn explain(
                 spec.rules_action(),
                 rows.iter().map(|r| r.rule.clone()).collect(),
             )
+            .with_regex_budget(spec.pattern_budget)
             .with_public_suffix_list(crate::psl::rules_list());
             let tags: Vec<String> = q
                 .tags

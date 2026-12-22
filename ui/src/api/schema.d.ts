@@ -1167,6 +1167,10 @@ export type BundleDef = {
      */
     max_shard_keys?: number;
     name?: string;
+    /**
+     * Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.
+     */
+    pattern_budget_mib?: number;
     purpose?: BundlePurpose;
     /**
      * Content revision of this bundle definition (32 lowercase hex digits): pass as
@@ -1269,6 +1273,14 @@ export type BundleDetail = {
      * Open guardrail and build alerts of the bundle.
      */
     open_alerts: number;
+    /**
+     * The current pattern budget alert, when recorded.
+     */
+    pattern_alert_id?: number | null;
+    /**
+     * Present while the last successful build was near or over its pattern budget.
+     */
+    pattern_notice?: PatternNotice | null;
     /**
      * What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
      * built head is retained; `build`, an earlier build without an edge version; `none`, no
@@ -1438,6 +1450,10 @@ export type BundleStatus = {
      * Open guardrail and build alerts of the bundle.
      */
     open_alerts: number;
+    /**
+     * Present while the last successful build was near or over its pattern budget.
+     */
+    pattern_notice?: PatternNotice | null;
     /**
      * What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
      * built head is retained; `build`, an earlier build without an edge version; `none`, no
@@ -7183,6 +7199,16 @@ export type PasswordChange = {
      * Non-empty, at most 1024 bytes, no control characters.
      */
     new: string;
+};
+
+/**
+ * Compact build result for the bundle overview.
+ */
+export type PatternNotice = {
+    budget_mib: number;
+    dropped: number;
+    recommended_mib?: number | null;
+    used_percent: number;
 };
 
 /**
@@ -21930,6 +21956,7 @@ export interface components {
     Page: Page;
     ParseSummary: ParseSummary;
     PasswordChange: PasswordChange;
+    PatternNotice: PatternNotice;
     Pending: Pending;
     PendingEdge: PendingEdge;
     PendingEdgePage: PendingEdgePage;

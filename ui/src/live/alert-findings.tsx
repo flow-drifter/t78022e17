@@ -16,6 +16,7 @@ import { useBundleSafetyFindings, useFeedStatus } from "@/api/queries/lists";
 import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef } from "@/api/types";
 import { ruleFor } from "@/features/bundles/rule";
 import { displayText } from "@/lib/defang";
+import { formatBytes } from "@/lib/format";
 import { UPDATE_GATE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
@@ -1365,6 +1366,19 @@ function buildGuardrailFacts(
   d: Record<string, unknown>,
   flagged: ReadonlySet<string>,
 ): FactRow[] {
+  if (warning === "patterns_over_budget") {
+    const min = numVal(d, "minimum_mib");
+    const recommended = numVal(d, "recommended_mib");
+    const rows: FactRow[] = [
+      { label: "Pattern budget", value: `${numVal(d, "budget_mib")} MiB` },
+      { label: "Usable allowance", value: formatBytes(numVal(d, "allowance_bytes")) },
+      { label: "Admitted cost", value: `${formatBytes(numVal(d, "admitted_bytes"))} (${numVal(d, "used_percent")?.toFixed(1)}%)` },
+      { label: "Patterns omitted", value: fmt(numVal(d, "count") ?? 0) },
+      { label: "Estimated minimum for all buildable patterns", value: min == null ? "Incomplete · some costs unknown" : `${fmt(min)} MiB` },
+    ];
+    if (recommended != null) rows.push({ label: "Budget to stay below 80%", value: `${fmt(recommended)} MiB` });
+    return rows;
+  }
   if (warning === "cancel_scan_skipped") {
     const limit = numVal(d, "limit");
     return [
@@ -1411,7 +1425,7 @@ export function BundleGuardrailSection({
       {isCrossFeedCancellation && <CrossFeedCancellations key={alert.id} alert={alert} />}
       {isPublicSuffix && <PublicSuffixGuardrail key={alert.id} alert={alert} flagged={flagged} />}
       <Section
-        title="Bundle guardrail"
+        title={warning === "patterns_over_budget" ? "Pattern admission" : "Bundle guardrail"}
         action={
           <a className="text-link" {...go.link("diagnostics", "core", bundleId || feedId || "")}>
             View logs <ArrowUpRight size={14} />
@@ -1419,6 +1433,9 @@ export function BundleGuardrailSection({
         }
       >
         <FactList rows={facts} />
+        {warning === "patterns_over_budget" && (
+          <p className="under">The matcher reserves 25% for cache growth. Admission cost determines which patterns fit and can exceed the memory used on a gateway. Gateway memory limits still apply.</p>
+        )}
         <BoundedSamples title="Scan gaps" items={reasons} />
         {!isCrossFeedCancellation && (
           <BoundedSamples title="Dropped pattern samples" items={sample} total={numVal(d, "count")} flagged={flagged} />

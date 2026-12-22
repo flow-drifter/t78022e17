@@ -588,6 +588,12 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       title: "Bundle b-main: 3 pattern(s) past the memory budget are dropped",
       details: {
         warning: "patterns_over_budget",
+        budget_mib: 32,
+        allowance_bytes: 24 * 1024 * 1024,
+        admitted_bytes: 21 * 1024 * 1024,
+        used_percent: 87.5,
+        minimum_mib: 38,
+        recommended_mib: 48,
         bundle: "b-main",
         count: 3,
         sample: ["/bad-regex-[0-9]+/"],
@@ -700,6 +706,10 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
     cleanup();
     renderLive("/alerts/136");
     expect(await screen.findByText(/Dropped pattern samples \(Showing 1 of 3\)/)).toBeInTheDocument();
+    expect(screen.getByText("Pattern admission")).toBeInTheDocument();
+    expect(screen.getByText("21.0 MiB (87.5%)")).toBeInTheDocument();
+    expect(screen.getByText("38 MiB")).toBeInTheDocument();
+    expect(screen.getByText("48 MiB")).toBeInTheDocument();
     expect(screen.getByText("/bad-regex-[0-9]+/")).toBeInTheDocument();
   });
 });

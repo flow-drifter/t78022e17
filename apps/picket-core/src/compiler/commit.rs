@@ -172,6 +172,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
         "cold_shards": assembly.as_ref().map_or(0, |a| a.shard_rows.keys().filter(|(p, _)| *p == Part::Cold).count()),
         "patterns": ctx.patterns.as_ref().map_or(0, |p| p.count),
         "wildcard_patterns": wildcard_patterns,
+        "pattern_notice": ctx.patterns.as_ref().and_then(|p| p.notice.as_ref()),
         "regex_patterns": regex_patterns,
         "patterns_edge_memory": assembly.as_ref().map_or(0, |a| a.patterns_edge_memory),
         "rich_rules": assembly.as_ref().map_or(0, |a| a.rich_rules),

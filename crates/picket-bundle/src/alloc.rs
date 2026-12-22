@@ -279,10 +279,10 @@ pub fn rich_cost(bytes: &[u8]) -> Result<Cost, crate::rich::RichError> {
     })
 }
 
-/// The cost of `patterns.bin`: what the segment holds loaded as the edge loads it (within
-/// [`crate::patterns::DEFAULT_BUDGET`]), and its file plus that again while the automata build.
-pub fn patterns_cost(bytes: &[u8]) -> Result<Cost, crate::patterns::PatternsError> {
-    let seg = crate::patterns::PatternSegment::from_bytes(bytes, crate::patterns::DEFAULT_BUDGET)?;
+/// The loaded segment's memory under the published budget, plus the file and
+/// another copy of that memory while the automata build.
+pub fn patterns_cost(bytes: &[u8], budget: usize) -> Result<Cost, crate::patterns::PatternsError> {
+    let seg = crate::patterns::PatternSegment::from_bytes(bytes, budget)?;
     let ram = to_u64(seg.memory_usage());
     Ok(Cost {
         ram,
@@ -489,7 +489,9 @@ pub fn rehint(head: &mut crate::head::Head, get: Blobs<'_>) -> Result<(), CostEr
     for (name, id) in ids {
         let bytes = blob(get, &id)?;
         let c = match name.as_str() {
-            crate::head::PATTERNS => patterns_cost(&bytes).map_err(|e| CostError::Segment(e.to_string()))?,
+            crate::head::PATTERNS => {
+                patterns_cost(&bytes, head.pattern_budget).map_err(|e| CostError::Segment(e.to_string()))?
+            }
             crate::head::RICH => rich_cost(&bytes).map_err(|e| CostError::Segment(e.to_string()))?,
             _ => continue,
         };

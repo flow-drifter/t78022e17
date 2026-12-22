@@ -88,6 +88,7 @@ pub struct IpOutcome {
 /// What the patterns pass computed.
 #[derive(Clone, Debug, Default)]
 pub struct PatternOutcome {
+    pub notice: Option<super::PatternNotice>,
     pub inputs: Vec<PatternInput>,
     pub digest: String,
     pub classes: Vec<IpPatternClass>,
@@ -215,22 +216,29 @@ pub fn runs_checksum(id: IpShardId, runs: &[Run]) -> SetChecksum {
 /// Patterns one admission step costs (each compiles its regex; core.md §3).
 pub const ADMIT_PER_STEP: usize = 256;
 
+/// Bound the extra compilation work after the first omission. Later patterns
+/// never change admission, even when cheaper than the first one that did not fit.
+const ESTIMATE_TAIL: usize = 4096;
+
+#[derive(Clone)]
+pub(crate) struct CostedAdmission {
+    admission: picket_rules::matcher::PatternAdmission,
+    estimated_bytes: Option<u64>,
+}
+
 /// The patterns pass while it runs: the rules read (at most [`MAX_PATTERN_RULES`]), the digest of
 /// what decides their admission, and the admission as it is computed a few patterns per step
 /// when the cached one doesn't match ([`Admitting`]).
 pub struct PatternPass {
     rows: Vec<super::source::Row>,
     digest: String,
-    admission: Option<picket_rules::matcher::PatternAdmission>,
+    admission: Option<CostedAdmission>,
     admitting: Option<Admitting>,
 }
 
-/// The reference matcher's pattern admission ([`picket_rules::matcher::pattern_admission`])
-/// computed a bounded number of patterns per step, with the same result: in admission order (the
-/// exceptions in bundle order, then the other patterns in bundle order, #153 §6.7), patterns that
-/// match everything or have no regex cost nothing; each other one is costed (compiled) and kept
-/// while the total fits the limit; one that doesn't build is too large; at the first that doesn't
-/// fit, it and every later one in that order are over the budget.
+/// Follow the reference matcher's admission order in bounded steps, exceptions first.
+/// After the first overflow, further costing is diagnostic only. Report known
+/// unbuildable patterns separately since more budget cannot restore them.
 pub struct Admitting {
     purpose: picket_rules::BundlePurpose,
     limit: usize,
@@ -238,7 +246,8 @@ pub struct Admitting {
     blocks: bool,
     next: usize,
     used: usize,
-    full: bool,
+    estimated_bytes: Option<u64>,
+    remaining_tail: usize,
     adm: picket_rules::matcher::PatternAdmission,
 }
 
@@ -250,7 +259,8 @@ impl Admitting {
             blocks: false,
             next: 0,
             used: 0,
-            full: false,
+            estimated_bytes: Some(0),
+            remaining_tail: ESTIMATE_TAIL,
             adm: picket_rules::matcher::PatternAdmission {
                 resident: Vec::new(),
                 over_budget: Vec::new(),
@@ -301,9 +311,14 @@ impl Admitting {
             if spec.matches_all {
                 continue;
             }
-            if self.full {
-                self.adm.over_budget.push(i);
-                continue;
+            let full = !self.adm.over_budget.is_empty();
+            if full {
+                if self.remaining_tail == 0 {
+                    self.estimated_bytes = None;
+                    self.adm.over_budget.push(i);
+                    continue;
+                }
+                self.remaining_tail -= 1;
             }
             let Some(source) = spec.regex.as_deref() else {
                 continue;
@@ -313,8 +328,8 @@ impl Admitting {
                 self.adm.too_large.push(i);
                 continue;
             };
-            if self.used.saturating_add(cost) > self.limit {
-                self.full = true;
+            self.estimated_bytes = self.estimated_bytes.and_then(|n| n.checked_add(cost as u64));
+            if full || self.used.saturating_add(cost) > self.limit {
                 self.adm.over_budget.push(i);
                 continue;
             }
@@ -345,7 +360,7 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         }
         return Ok(true);
     }
-    let budget = picket_bundle::patterns::DEFAULT_BUDGET;
+    let budget = ctx.spec.pattern_budget;
     let Some(mut pass) = ctx.pattern_pass.take() else {
         let (spec, runs, purpose) = (ctx.spec.clone(), ctx.runs.clone(), ctx.wide.purpose.0);
         let entries = cx.entries.clone();
@@ -379,7 +394,10 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             |i| &rows[i].rule,
             cx.compiler.step_rows(ADMIT_PER_STEP),
         ) {
-            pass.admission = Some(a.finish());
+            pass.admission = Some(CostedAdmission {
+                estimated_bytes: a.estimated_bytes,
+                admission: a.finish(),
+            });
         } else {
             pass.admitting = Some(a);
         }
@@ -396,7 +414,6 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
     let (spec, runs, wide) = (ctx.spec.clone(), ctx.runs.clone(), ctx.wide.clone());
     let suppressors = ctx.counts.suppressors;
     let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
-    let st2 = cx.clone();
     let entries = cx.entries.clone();
     let bundle = ctx.spec.id.clone();
     let PatternPass {
@@ -405,13 +422,18 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         admission,
         ..
     } = pass;
+    let cached = admission.ok_or_else(|| anyhow!("missing pattern admission"))?;
+    let used: usize = cached.admission.resident.iter().map(|(_, cost)| *cost).sum();
+    let estimate = cached.estimated_bytes;
+    cx.compiler
+        .remember_admission(&bundle, adm_digest, cached.clone());
     let (res, rich) = cx
         .db
         .read(move |c| {
             let r = (|| -> Result<_> {
                 let view = View::new(&entries, &spec, &runs);
                 let mut bad = 0u64;
-                let budget = picket_bundle::patterns::DEFAULT_BUDGET;
+                let budget = spec.pattern_budget;
                 // More numeric keys than the cap: every class counts (over-approximating only
                 // turns the edge's IPv4 fast path off).
                 let numeric = view.numeric_keys(c, MAX_PATTERN_RULES, &mut bad)?;
@@ -424,9 +446,13 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     suppressors,
                     ..Default::default()
                 };
-                let compiled = super::compile::compile_patterns(&wide, rows, budget, &mut counts, admission)?;
-                st2.compiler
-                    .remember_admission(&bundle, adm_digest, compiled.admission.clone());
+                let compiled = super::compile::compile_patterns(
+                    &wide,
+                    rows,
+                    budget,
+                    &mut counts,
+                    Some(cached.admission),
+                )?;
                 let inputs: Vec<PatternInput> = compiled
                     .patterns
                     .iter()
@@ -443,7 +469,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     .iter()
                     .filter_map(|i| compiled.rows.get(*i))
                     .take(5)
-                    .map(|r| r.order.key.clone())
+                    .map(|r| crate::util::sanitize_for_message(&r.order.key, 1024))
                     .collect();
                 let large: Vec<String> = compiled
                     .admission
@@ -505,17 +531,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         json!({"mappings": mappings}),
     );
     f.condition(k, s);
-    let (k, s) = super::guard::aggregate(
-        &b,
-        "patterns_over_budget",
-        over.0 > 0,
-        format!(
-            "Bundle {b}: {} pattern(s) past the memory budget are dropped",
-            over.0
-        ),
-        json!({"count": over.0, "sample": over.1}),
-    );
-    f.condition(k, s);
+    let notice = pattern_condition(f, &b, ctx.spec.pattern_budget, used, estimate, over);
     let (k, s) = super::guard::aggregate(
         &b,
         "patterns_too_large",
@@ -537,12 +553,65 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
     );
     f.condition(k, s);
     ctx.patterns = Some(PatternOutcome {
+        notice,
         inputs,
         digest,
         classes,
         count,
     });
     Ok(())
+}
+
+/// Report the matcher's admission cost, independent of the loaded segment's RAM.
+fn pattern_condition(
+    findings: &mut super::guard::Findings,
+    bundle: &str,
+    budget: usize,
+    used: usize,
+    estimate: Option<u64>,
+    (dropped, sample): (usize, Vec<String>),
+) -> Option<super::PatternNotice> {
+    use picket_rules::matcher::pattern_admission_limit;
+    let limit = pattern_admission_limit(budget);
+    let key = super::guard::aggregate_key(bundle, "patterns_over_budget");
+    if dropped == 0 && (used as u64) * 5 < (limit as u64) * 4 {
+        findings.condition(key, None);
+        return None;
+    }
+    // Budgets are whole MiB. Count the reserve once, including in the
+    // recommendation, which is strictly below the warning threshold.
+    let per_mib = pattern_admission_limit(1 << 20) as u64;
+    let minimum = estimate.map(|n| n.div_ceil(per_mib));
+    let recommended_mib = estimate
+        .map(|n| n * 5 / (per_mib * 4) + 1)
+        .filter(|&n| n <= (picket_bundle::patterns::MAX_BUDGET >> 20) as u64);
+    let used_percent = used as f64 * 100.0 / limit as f64;
+    let budget_mib = budget >> 20;
+    let (severity, title) = if dropped > 0 {
+        (
+            crate::alerts::Severity::Critical,
+            format!("Bundle {bundle} omitted {dropped} pattern(s) over its pattern budget"),
+        )
+    } else {
+        (
+            crate::alerts::Severity::Warning,
+            format!("Bundle {bundle} used {used_percent:.1}% of its pattern allowance"),
+        )
+    };
+    let details = json!({
+        "bundle": bundle, "warning": "patterns_over_budget", "count": dropped, "sample": sample,
+        "budget_mib": budget_mib, "allowance_bytes": limit, "admitted_bytes": used,
+        "used_percent": used_percent, "minimum_mib": minimum, "recommended_mib": recommended_mib,
+    });
+    let alert = crate::alerts::RaiseSpec::new("bundle_guardrail", severity, key.clone(), title, details)
+        .bundle(bundle.to_owned());
+    findings.condition(key, Some(alert));
+    Some(super::PatternNotice {
+        dropped,
+        used_percent,
+        budget_mib,
+        recommended_mib,
+    })
 }
 
 /// One assembly step.
@@ -1769,15 +1838,16 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
                     .read(move |c| crate::blobs::read(c, &dd, &id2))
                     .await?
                     .ok_or_else(|| anyhow!("missing patterns.bin {id}"))?;
-                picket_bundle::alloc::patterns_cost(&bytes).map_err(|e| anyhow!("patterns.bin: {e}"))?
+                picket_bundle::alloc::patterns_cost(&bytes, ctx.spec.pattern_budget)
+                    .map_err(|e| anyhow!("patterns.bin: {e}"))?
             }
         };
         (id, ctx.state.patterns_edge_memory, cost)
     } else {
-        let built = picket_bundle::patterns::build(&pats.inputs, picket_bundle::patterns::DEFAULT_BUDGET)
+        let built = picket_bundle::patterns::build(&pats.inputs, ctx.spec.pattern_budget)
             .map_err(|e| anyhow!("patterns.bin: {e}"))?;
-        let cost =
-            picket_bundle::alloc::patterns_cost(&built.bytes).map_err(|e| anyhow!("patterns.bin: {e}"))?;
+        let cost = picket_bundle::alloc::patterns_cost(&built.bytes, ctx.spec.pattern_budget)
+            .map_err(|e| anyhow!("patterns.bin: {e}"))?;
         let b = Blob::new(built.bytes);
         let id = b.id.clone();
         blobs.push(b);
@@ -1912,6 +1982,7 @@ async fn finish(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         ]
         .into_iter()
         .collect(),
+        pattern_budget: ctx.spec.pattern_budget,
         segment_hints: a.segment_hints.clone(),
         ip_pattern_classes: pats.classes.clone(),
         feed_runs: ctx
@@ -2197,6 +2268,37 @@ async fn live_sets(
 mod tests {
     use super::*;
 
+    #[test]
+    fn pattern_notice_threshold_and_incomplete_estimate() {
+        use crate::alerts::Severity;
+        let mut findings = super::super::guard::Findings::default();
+        let key = super::super::guard::aggregate_key("b", "patterns_over_budget");
+        let mib = 1 << 20;
+        let budget = 5 * mib;
+        let threshold = 3 * mib;
+        assert!(pattern_condition(&mut findings, "b", budget, threshold - 1, None, (0, vec![])).is_none());
+        let warning = pattern_condition(
+            &mut findings,
+            "b",
+            budget,
+            threshold,
+            Some(threshold as u64),
+            (0, vec![]),
+        )
+        .unwrap();
+        assert_eq!(warning.used_percent, 80.0);
+        assert_eq!(warning.recommended_mib, Some(6));
+        let alert = findings.conditions[&key].as_ref().unwrap();
+        assert_eq!(alert.severity, Severity::Warning);
+        assert_eq!(alert.details["minimum_mib"], 4);
+        let critical =
+            pattern_condition(&mut findings, "b", budget, 0, None, (1, vec!["example".into()])).unwrap();
+        assert_eq!(critical.recommended_mib, None);
+        let alert = findings.conditions[&key].as_ref().unwrap();
+        assert_eq!(alert.severity, Severity::Critical);
+        assert!(alert.details["minimum_mib"].is_null());
+    }
+
     fn prev_head_with(shards: &[IpShardId]) -> Head {
         Head {
             bundle: "b".into(),
@@ -2220,6 +2322,7 @@ mod tests {
                 })
                 .collect(),
             segments: BTreeMap::new(),
+            pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
             segment_hints: BTreeMap::new(),
             ip_pattern_classes: Vec::new(),
             feed_runs: BTreeMap::new(),

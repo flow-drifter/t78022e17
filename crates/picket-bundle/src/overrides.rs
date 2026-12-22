@@ -470,7 +470,9 @@ impl OverridesBuilder {
         let patterns = if self.patterns.is_empty() {
             Vec::new()
         } else {
-            crate::patterns::build(&self.patterns, DEFAULT_BUDGET)?.bytes
+            // These exceptions already passed bundle admission. Never cut them
+            // again when publishing. The separate layer cap is checked by layer_fits.
+            crate::patterns::build(&self.patterns, crate::patterns::MAX_BUDGET)?.bytes
         };
         let mut out = Vec::new();
         out.extend_from_slice(&MAGIC);
@@ -880,7 +882,12 @@ impl OverridesPart {
         let patterns = if pat_bytes.is_empty() {
             PatternSegment::empty()
         } else {
-            let p = PatternSegment::from_bytes(pat_bytes, DEFAULT_BUDGET)?;
+            let budget = if unlinked_ok {
+                crate::patterns::MAX_BUDGET
+            } else {
+                DEFAULT_BUDGET
+            };
+            let p = PatternSegment::from_bytes(pat_bytes, budget)?;
             allowance.charge(
                 u64::try_from(p.memory_usage()).unwrap_or(u64::MAX),
                 "overrides.bin patterns",

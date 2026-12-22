@@ -404,6 +404,7 @@ fn version_spec(bundle: &str, def_json: Option<&str>, def_hash: &str, runs: &Run
                 members,
                 max_shard_keys: 0,
                 hot_max_mib: None,
+                pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
                 def_hash: def_hash.to_string(),
             };
         }
@@ -448,6 +449,7 @@ fn version_spec(bundle: &str, def_json: Option<&str>, def_hash: &str, runs: &Run
         members,
         max_shard_keys: 0,
         hot_max_mib: None,
+        pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
         def_hash: def_hash.to_string(),
     }
 }
@@ -509,7 +511,8 @@ pub fn load_version(
             formats.insert(feed.clone(), f);
         }
     }
-    let spec = version_spec(bundle, def_json.as_deref(), &def_hash, &runs, model);
+    let mut spec = version_spec(bundle, def_json.as_deref(), &def_hash, &runs, model);
+    spec.pattern_budget = head.pattern_budget;
     Ok(Ok(VersionInfo {
         bundle: bundle.to_string(),
         head_id,
@@ -1012,7 +1015,7 @@ impl ReplayCaches {
             return Ok(cut);
         }
         let purpose = spec::rules_action(v.spec.purpose);
-        let limit = picket_rules::matcher::pattern_admission_limit(picket_bundle::patterns::DEFAULT_BUDGET);
+        let limit = picket_rules::matcher::pattern_admission_limit(v.head.pattern_budget);
         let view = View::new(&self.entries, &v.spec, &v.runs);
         let mut feeds: Vec<(&Member, i64)> = view
             .feeds()
@@ -1127,6 +1130,7 @@ impl ReplayCaches {
             }],
             max_shard_keys: 0,
             hot_max_mib: None,
+            pattern_budget: spec.pattern_budget,
             def_hash: String::new(),
         };
         let runs = Runs::from([(m.feed.clone(), run)]);
@@ -2089,6 +2093,7 @@ mod tests {
             }],
             max_shard_keys: 0,
             hot_max_mib: None,
+            pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
             def_hash: "h".into(),
         };
         let j = definition_json(&spec);
@@ -2115,6 +2120,7 @@ mod tests {
             cold_shards: Vec::new(),
             ip_shards: Vec::new(),
             segments: BTreeMap::new(),
+            pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
             segment_hints: BTreeMap::new(),
             ip_pattern_classes: Vec::new(),
             feed_runs: BTreeMap::new(),
@@ -2143,6 +2149,7 @@ mod tests {
                 }],
                 max_shard_keys: 0,
                 hot_max_mib: None,
+                pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
                 def_hash: String::new(),
             },
             runs: Runs::from([(feed.into(), run_id)]),

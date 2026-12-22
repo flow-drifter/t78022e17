@@ -77,6 +77,8 @@ pub const LAZY_CACHE: usize = 256 * 1024;
 /// The default budget for a segment's automata: the reference matcher's regex budget
 /// ([`picket_rules::matcher::REGEX_CACHE_BUDGET`]), so both admit the same patterns.
 pub const DEFAULT_BUDGET: usize = picket_rules::matcher::REGEX_CACHE_BUDGET;
+/// Upper bound for a published bundle, independent of activation memory checks.
+pub const MAX_BUDGET: usize = 1024 << 20;
 /// Most entries in one file: 64 Ki, six times the count at which bundles.md §2 warns (10k
 /// patterns). Each costs a record and its strings (~150 bytes) whatever its automaton, and those
 /// without a shortcut run on every query, so the cap bounds both RAM and per-query work. The

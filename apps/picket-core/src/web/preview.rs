@@ -269,6 +269,7 @@ impl Evaluator<'_> {
                 spec.rules_action(),
                 rows.iter().map(|r| r.rule.clone()).collect(),
             )
+            .with_regex_budget(spec.pattern_budget)
             .with_public_suffix_list(crate::psl::rules_list()),
         );
         built.insert(

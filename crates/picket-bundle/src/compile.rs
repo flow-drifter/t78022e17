@@ -564,7 +564,8 @@ pub fn build(c: &Compiled, opts: &BuildOptions<'_>) -> Result<BuiltBundle, Write
         ]
         .into_iter()
         .collect(),
-        segment_hints: segment_hints(&patterns.bytes, &rich_blob.bytes)?,
+        pattern_budget: c.pattern_budget,
+        segment_hints: segment_hints(&patterns.bytes, &rich_blob.bytes, c.pattern_budget)?,
         ip_pattern_classes: c.ip_pattern_classes.clone(),
         feed_runs: opts.feed_runs.clone(),
         issued_at: opts.issued_at.to_string(),
@@ -593,8 +594,9 @@ pub fn build(c: &Compiled, opts: &BuildOptions<'_>) -> Result<BuiltBundle, Write
 pub fn segment_hints(
     patterns: &[u8],
     rich: &[u8],
+    budget: usize,
 ) -> Result<BTreeMap<String, crate::head::Hint>, WriteError> {
-    let p = crate::alloc::patterns_cost(patterns)?;
+    let p = crate::alloc::patterns_cost(patterns, budget)?;
     let r = crate::alloc::rich_cost(rich)?;
     Ok([
         (
@@ -692,7 +694,7 @@ pub fn load_bundle(
         head_id.clone(),
         pat_id,
         &need(store, pat_id)?,
-        pattern_budget,
+        pattern_budget.min(head.pattern_budget),
         rich.clone(),
     )?;
     let mut hot = Vec::new();

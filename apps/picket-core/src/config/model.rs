@@ -1213,6 +1213,9 @@ pub struct BundleDef {
     /// Block bundles only: the hot part's cap for `auto` feeds; null = no cap.
     #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block"]}}))]
     pub hot_max_mib: Option<u32>,
+    /// Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.
+    #[schemars(range(min = 1, max = 1024))]
+    pub pattern_budget_mib: u32,
     /// Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
     /// archive at `/lists/<id>.suricata.tar.gz`.
     #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block", "allow"]}}))]
@@ -1245,6 +1248,7 @@ impl Default for BundleDef {
             feeds: vec![],
             max_shard_keys: 1_000_000,
             hot_max_mib: None,
+            pattern_budget_mib: 32,
             suricata_rules: false,
             system: false,
             trial_profile: None,

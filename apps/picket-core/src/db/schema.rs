@@ -218,9 +218,10 @@ pub struct Schema {
 /// it, so `GET temp-allows` gives it without the grant (#1366).
 /// Version 83: `alerts_unsettled` indexes the open alerts and those resolved by hand, which the
 /// sweeps settling hand-resolved alerts read on every heartbeat and watcher tick (#1488).
+/// Version 84: each bundle has its own pattern budget.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 83,
+    version: 84,
     sql: CORE_SQL,
 };
 
@@ -807,6 +808,7 @@ CREATE TABLE bundles (
     "purpose" TEXT NOT NULL,
     max_shard_keys INTEGER NOT NULL,
     hot_max_mib INTEGER,
+    pattern_budget_mib INTEGER NOT NULL DEFAULT 32 CHECK(pattern_budget_mib BETWEEN 1 AND 1024),
     description TEXT NOT NULL DEFAULT '',
     suricata_rules INTEGER NOT NULL DEFAULT 0,
     incarnation INTEGER NOT NULL DEFAULT (random()),
