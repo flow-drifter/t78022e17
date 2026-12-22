@@ -20,6 +20,14 @@
 //! temporary allow of a response-check name (core keeps no `subdomains` for them); such a name is
 //! checked.
 //!
+//! A preview keeps less than the edge saw: it moves a step-5 block's deciding value to the front
+//! of its list, and holds at most [`PREVIEW_MAX`] addresses and as many targets. The values before
+//! that list keep their order (CNAME chain, addresses, targets), so a hit among them is a proven
+//! miss. A hit on another value of the deciding list may have come after the decision, and a value
+//! the preview left out may have been a hit: the check is then `unavailable`, and claims no miss,
+//! unless the deciding value hits the same key as the first of the others that hits: that key is
+//! missed in any order.
+//!
 //! A hit is a missed block: core counts it (`cold_missed_blocks{edge, bundle}`), sets the key's
 //! `last_hit_at`, which promotes an auto key at the bundle's next build
 //! (bundles.md §2 Tiering), and records `cold_check = missed` on the record.
@@ -35,11 +43,12 @@ use picket_bundle::head::{COLD_BF8, COLD_IDX, COLD_PAGES, Head, Manifest};
 use picket_bundle::page::{PAGE_SIZE, PageError, PageReader};
 use picket_bundle::reader::{ColdBaseBlobs, ColdProbe, ColdShard, LoadError};
 use picket_rules::{Flags, Outcome};
+use picket_wire::log::PREVIEW_MAX;
 use rusqlite::Connection;
 use tokio::time::{Duration, Instant};
 
 use super::attribution::{self, Env};
-use super::record::Rec;
+use super::record::{AnswerValues, Rec, ValueSource};
 use super::replay::{self, BundleAt, CandKey, ClientCtx, Lru, Value};
 
 /// Cold shards kept loaded (each holds its filter, separator directory and overlay).
@@ -204,7 +213,8 @@ fn load_shard(
 /// The result of one record's check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColdOutcome {
-    /// `ok`, `missed` or `unavailable` (a head, blob or published config core no longer has).
+    /// `ok`, `missed` or `unavailable` (a head, blob or published config core no longer has, or
+    /// a preview that doesn't tell whether the edge checked a value before it decided).
     pub result: String,
     /// Missed blocks: (bundle, reversed key). At most one: the first block the edge would have
     /// made, in its order (the query name, then the response checks' names), after which it
@@ -215,6 +225,52 @@ pub struct ColdOutcome {
 /// Unchecked bundles one record is checked against (README §2 Bounded; a profile lists far
 /// fewer block bundles).
 const MAX_UNCHECKED: usize = 64;
+
+/// One step of what the edge checked, in its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step<T> {
+    /// Checked here.
+    Certain(T),
+    /// Checked here, or not at all: the preview doesn't tell.
+    Unsure(T),
+    /// Values the capped preview left out may have been checked here.
+    Omitted,
+}
+
+/// A checked value's labels, and the block bundles whose cold stage it reached.
+type Reached = (Vec<Vec<u8>>, Vec<String>);
+
+/// The values of a record's answer the edge checked, as indices into
+/// [`AnswerValues::staged_with_qtype`], up to `stop` (the deciding value; all of them without one).
+/// Only a preview (see the module docs) leaves steps other than [`Step::Certain`].
+fn answer_steps(av: &AnswerValues, truncated: bool, stop: Option<usize>) -> Vec<Step<usize>> {
+    let addrs = av.cname.len();
+    let targets = addrs + av.addrs.len();
+    let end = targets + av.targets.len();
+    let preview = av.source == Some(ValueSource::Preview);
+    let mut out = Vec::new();
+    // The CNAME chain is whole and in order in a preview too.
+    for (list, preview) in [
+        (0..addrs, false),
+        (addrs..targets, preview),
+        (targets..end, preview),
+    ] {
+        let stop = stop.filter(|i| list.contains(i));
+        let omitted = preview && truncated && list.len() >= PREVIEW_MAX;
+        match stop {
+            Some(stop) if preview => out.extend(list.filter(|i| *i != stop).map(Step::Unsure)),
+            _ => out.extend((list.start..stop.unwrap_or(list.end)).map(Step::Certain)),
+        }
+        if omitted {
+            out.push(Step::Omitted);
+        }
+        if let Some(stop) = stop {
+            out.push(Step::Certain(stop));
+            break;
+        }
+    }
+    out
+}
 
 /// How a name's ladder ended (rules.md §5 steps 2–3, as the edge's filter runs them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -511,13 +567,13 @@ pub fn check(
     let step = r.step();
     let decision = r.decision();
     let deciding_bundle = reason.and_then(|x| x.bundle.as_deref());
-    // The names in the edge's order, each with the block bundles whose cold stage it reached.
-    let mut names: Vec<(Vec<Vec<u8>>, Vec<String>)> = Vec::new();
-    let mut push = |labels: Vec<Vec<u8>>, mut reached: Vec<String>, passed: bool| {
-        if passed {
+    // The values in the edge's order.
+    let mut checked: Vec<Step<Reached>> = Vec::new();
+    let with_outside = |mut reached: Vec<String>, l: Ladder| {
+        if matches!(l, Ladder::Passed { .. }) {
             reached.extend(outside.iter().cloned());
         }
-        names.push((labels, reached));
+        reached
     };
     // The query name: no ladder for a forwarded or temporarily allowed query (steps 0–1); a
     // block or rewrite at step 3 stopped at its bundle.
@@ -532,7 +588,7 @@ pub fn check(
         };
         let mut reached = Vec::new();
         q_ladder = walk.walk(walk.qtype, &q, stop, &mut reached)?;
-        push(labels.clone(), reached, matches!(q_ladder, Ladder::Passed { .. }));
+        checked.push(Step::Certain((labels.clone(), with_outside(reached, q_ladder))));
     }
     // The response checks (rules.md §5 step 5): run on an allowed answer, unless the profile
     // skips them after an allow at steps 1–2 or an exception (`skip_after_allow`), or on every
@@ -560,14 +616,19 @@ pub fn check(
                 .iter()
                 .position(|(s, v, _)| *s == x.stage && v.is_logged_as(logged))
         });
-        for (i, (_, v, vt)) in order.iter().enumerate() {
-            if stop_index.is_some_and(|s| i > s) {
-                break;
-            }
+        let reached = |i: usize| -> anyhow::Result<Reached> {
+            let (_, v, vt) = &order[i];
             let stop = (stop_index == Some(i)).then_some(deciding_bundle).flatten();
             let mut reached = Vec::new();
             let l = walk.walk(*vt, v, stop, &mut reached)?;
-            push(value_labels(v), reached, matches!(l, Ladder::Passed { .. }));
+            Ok((value_labels(v), with_outside(reached, l)))
+        };
+        for step in answer_steps(&av, r.truncated, stop_index) {
+            checked.push(match step {
+                Step::Certain(i) => Step::Certain(reached(i)?),
+                Step::Unsure(i) => Step::Unsure(reached(i)?),
+                Step::Omitted => Step::Omitted,
+            });
         }
     }
     let mut out = ColdOutcome {
@@ -577,7 +638,19 @@ pub fn check(
     let reader = BlobPages {
         data_dir: data_dir.to_path_buf(),
     };
-    'names: for (labels, reached) in &names {
+    // The first hit of a value that may have been checked. Only the deciding value can have come
+    // before it: a preview keeps the order of the others and leaves out the last ones.
+    let mut possible: Option<(String, String)> = None;
+    'checked: for step in &checked {
+        let (labels, reached) = match step {
+            Step::Unsure(_) | Step::Omitted if possible.is_some() => continue,
+            Step::Certain(x) | Step::Unsure(x) => x,
+            // A value left out may have been a hit, and then nothing later was checked.
+            Step::Omitted => {
+                out.result = "unavailable".into();
+                break;
+            }
+        };
         for bundle in reached {
             if !unchecked.contains(&bundle) {
                 continue;
@@ -585,13 +658,26 @@ pub fn check(
             let Some(v) = versions.bundles.get(bundle) else {
                 continue;
             };
-            match probe(env, data_dir, cache, &reader, bundle, v, labels, 0..labels.len())? {
-                Probe::Hit(key) => {
-                    out.missed.push((bundle.clone(), key));
-                    break 'names;
+            let probe = probe(env, data_dir, cache, &reader, bundle, v, labels, 0..labels.len())?;
+            match (probe, step) {
+                (Probe::Hit(key), Step::Unsure(_)) => {
+                    out.result = "unavailable".into();
+                    possible = Some((bundle.clone(), key));
+                    continue 'checked;
                 }
-                Probe::Miss | Probe::NoColdPart => {}
-                Probe::Unavailable => out.result = "unavailable".into(),
+                (Probe::Hit(key), _) => {
+                    let hit = (bundle.clone(), key);
+                    if possible.is_none_or(|p| p == hit) {
+                        out.missed.push(hit);
+                    }
+                    break 'checked;
+                }
+                (Probe::Unavailable, Step::Unsure(_)) => {
+                    out.result = "unavailable".into();
+                    break 'checked;
+                }
+                (Probe::Unavailable, _) => out.result = "unavailable".into(),
+                (Probe::Miss | Probe::NoColdPart, _) => {}
             }
         }
     }

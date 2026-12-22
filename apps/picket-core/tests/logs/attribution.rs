@@ -328,8 +328,8 @@ async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
     let mut hint = unchecked(3, "svc.example");
     hint["qtype"] = json!("HTTPS");
     hint["response"] = json!(https);
-    // A step-5 block at an IPv4-mapped answer, logged as IPv4, stopped there: the address after
-    // it was never checked, so its cold key is no missed block.
+    // A step-5 block at an IPv4-mapped answer, logged as IPv4, stopped there. The preview puts it
+    // first whatever its place, so it doesn't tell whether the other address was checked before it.
     let mut mapped = rec(
         &s,
         4,
@@ -349,7 +349,11 @@ async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
     assert_eq!(cold(1), "missed", "the A answer hits the cold key");
     assert_eq!(cold(2), "ok", "another address is no cold key");
     assert_eq!(cold(3), "missed", "the HTTPS ipv4hint hits the cold key");
-    assert_eq!(cold(4), "ok", "nothing after the deciding address was checked");
+    assert_eq!(
+        cold(4),
+        "unavailable",
+        "the other address may not have been checked"
+    );
     assert_eq!(
         s.metric_total("cold_missed_blocks", "\"bundle\":\"b-cold\"")
             .await,
@@ -359,6 +363,272 @@ async fn unchecked_cold_lookups_check_answer_and_hint_addresses() {
         .scalar_core("SELECT key FROM bundle_key_hits WHERE bundle_id = 'b-cold'")
         .await;
     assert_eq!(key, "7.100.51.198", "recorded under the reversed key");
+}
+
+/// The cold check of a step-5 block counts a cold hit the edge passed before it decided, never one
+/// after. The logged wire tells which it was. A preview moves the deciding value to the front of its
+/// list and caps the list, so two answers can leave the same preview: a cold hit in that list, or a
+/// value left out of it, makes the check `unavailable`, with no miss counted. A hit at an earlier
+/// stage, or a first one on the same key as the deciding value, is a miss in a preview too (#1671).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_checks_claim_a_miss_only_before_the_decision() {
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::rdata::{A, CNAME, NULL};
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    // `b-hot` decides at 192.0.2.1, stop.example and stop.shared.example; `b-cold` holds the keys
+    // the edge couldn't read, the deciding address among them.
+    manual_feed(&s.c, "f-hot", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-hot",
+        "||192.0.2.1^\n||stop.example^\n||stop.shared.example^\n",
+    )
+    .await;
+    manual_feed(&s.c, "f-cold", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-cold",
+        "0.0.0.0 198.51.100.7\n0.0.0.0 192.0.2.1\n0.0.0.0 cold.example\n0.0.0.0 chain.example\n\
+         ||shared.example^\n",
+    )
+    .await;
+    for (id, member) in [
+        ("b-hot", json!({"feed": "f-hot"})),
+        ("b-cold", json!({"feed": "f-cold", "tier": "cold"})),
+    ] {
+        let def = json!({"id": id, "name": id, "feeds": [member]});
+        put_entity(&s.c, "bundles", id, def).await;
+    }
+    let hot = build(&s.c, "b-hot").await.expect("hot head");
+    let cold = build(&s.c, "b-cold").await.expect("cold head");
+    let mut config = String::new();
+    // In `p-last` the deciding value never reaches `b-cold`; in `p-first` it does.
+    for (id, block) in [
+        ("p-last", json!(["b-hot", "b-cold"])),
+        ("p-first", json!(["b-cold", "b-hot"])),
+    ] {
+        put_entity(
+            &s.c,
+            "profiles",
+            id,
+            json!({"id": id, "name": id, "block": block}),
+        )
+        .await;
+        config = publish(&s, id).await;
+    }
+    let versions = json!({"config": short(&config), "bundles": {
+        "b-hot": short(&hot), "b-cold": short(&cold)}});
+
+    let name = |n: &str| Name::from_ascii(format!("{n}.")).unwrap();
+    // An answer to `qname`, through a CNAME to `chain` if there is one: an `A` record for each
+    // address, or with `targets` an HTTPS record for each target, the first with the addresses as
+    // its `ipv4hint`.
+    let wire = |qname: &str, chain: Option<&str>, addrs: &[&str], targets: &[&str]| {
+        let qtype = if targets.is_empty() {
+            RecordType::A
+        } else {
+            RecordType::HTTPS
+        };
+        let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+        msg.add_query(Query::query(name(qname), qtype));
+        if let Some(c) = chain {
+            msg.add_answer(Record::from_rdata(name(qname), 60, RData::CNAME(CNAME(name(c)))));
+        }
+        let owner = name(chain.unwrap_or(qname));
+        if targets.is_empty() {
+            for a in addrs {
+                msg.add_answer(Record::from_rdata(
+                    owner.clone(),
+                    60,
+                    RData::A(A(a.parse().unwrap())),
+                ));
+            }
+        }
+        for (i, t) in targets.iter().enumerate() {
+            let hints = [("ipv4hint".to_string(), addrs.join(","))];
+            let params = if i == 0 && !addrs.is_empty() {
+                &hints[..]
+            } else {
+                &[]
+            };
+            let raw = picket_wire::svcb::rewrite_rdata(1, &format!("{t}."), params).unwrap();
+            msg.add_answer(Record::from_rdata(
+                owner.clone(),
+                60,
+                RData::Unknown {
+                    code: qtype,
+                    rdata: NULL::with(raw),
+                },
+            ));
+        }
+        msg.to_vec().unwrap()
+    };
+
+    // Each record at its own time, so `last_hit_at` tells which one set it.
+    let start = time.now();
+    let at = |seq: u64| start + jiff::SignedDuration::from_millis(i64::try_from(seq).unwrap());
+    let (ip, stop) = ("192.0.2.1", "stop.example");
+    let hit = "198.51.100.7";
+    let [o1, o2, o3, o4] = ["192.0.2.11", "192.0.2.12", "192.0.2.13", "192.0.2.14"];
+    let mut lines = Vec::new();
+    // Logs the answer as the wire the record references or, as the edge writes it, its preview:
+    // decided at `value`, or allowed without one.
+    let mut add = |seq: u64,
+                   profile: &str,
+                   value: Option<&str>,
+                   (chain, addrs, targets): (Option<&str>, &[&str], &[&str]),
+                   preview: bool| {
+        let qname = format!("q{seq}.example");
+        let raw = wire(&qname, chain, addrs, targets);
+        let addr = value.and_then(|v| v.parse::<std::net::IpAddr>().ok());
+        let (stage, kind) = match addr {
+            Some(_) => ("answer_ip", "ip"),
+            None => ("svcb", "exact"),
+        };
+        let (decision, reason) = match value {
+            Some(v) => (
+                "block",
+                json!({"step": 5, "bundle": "b-hot", "key": v, "kind": kind, "stage": stage, "value": v}),
+            ),
+            None => ("allow", Value::Null),
+        };
+        let mut r = rec(&s, seq, at(seq), &qname, decision, reason, (profile, &versions));
+        r["qtype"] = json!(if targets.is_empty() { "A" } else { "HTTPS" });
+        r["cold_unchecked"] = json!(["b-cold"]);
+        if preview {
+            let answer = picket_wire::cache::CacheValue::from_logged_wire(
+                &raw,
+                std::time::SystemTime::UNIX_EPOCH,
+                std::time::Instant::now(),
+            )
+            .unwrap();
+            let facts = answer.facts();
+            let target = facts
+                .targets
+                .iter()
+                .find(|t| Some(t.log_text().as_str()) == value);
+            let p = picket_wire::log::Preview::of(facts, addr, target);
+            r["answers"] = p.answers.iter().map(|a| json!(a.to_string())).collect();
+            r["targets"] = p.targets.iter().map(|t| json!(t.log_text())).collect();
+            r["cname"] = facts.chain.iter().map(|c| json!(c.log_text())).collect();
+            r["truncated"] = json!(p.cut);
+        } else {
+            let (id, answer) = common::logs::answer_record("b-a", 1000 + seq, at(seq), &raw);
+            r["answer_id"] = json!(id);
+            lines.push(answer);
+        }
+        lines.push(r);
+    };
+    let last = "p-last";
+    let first = "p-first";
+    // The wire: a hit before the deciding address or target, and one only after it.
+    add(1, last, Some(ip), (None, &[hit, ip], &[]), false);
+    add(2, last, Some(ip), (None, &[ip, hit], &[]), false);
+    add(3, last, Some(stop), (None, &[], &["cold.example", stop]), false);
+    add(4, last, Some(stop), (None, &[], &[stop, "cold.example"]), false);
+    // A hit before the deciding value counts alone, though that value is a hit too.
+    add(5, first, Some(ip), (None, &[hit, ip], &[]), false);
+    // The previews of the same answers.
+    add(11, last, Some(ip), (None, &[hit, ip], &[]), true);
+    add(12, last, Some(ip), (None, &[ip, hit], &[]), true);
+    add(13, last, Some(stop), (None, &[], &["cold.example", stop]), true);
+    add(14, last, Some(stop), (None, &[], &[stop, "cold.example"]), true);
+    add(15, first, Some(ip), (None, &[hit, ip], &[]), true);
+    // Two names under one cold key: missed by it whichever came first, if the edge got as far as
+    // the cold key for the deciding one.
+    let shared = "stop.shared.example";
+    let targets = &["other.shared.example", shared];
+    add(16, first, Some(shared), (None, &[], targets), true);
+    add(17, last, Some(shared), (None, &[], targets), true);
+    // Another key's hit after the first of them changes nothing, nor does a value left out; before
+    // it, it may be the one missed.
+    let targets = &[
+        "other.shared.example",
+        "cold.example",
+        "a.example",
+        "b.example",
+        shared,
+    ];
+    add(18, first, Some(shared), (None, &[], targets), true);
+    let targets = &["cold.example", "other.shared.example", shared];
+    add(19, first, Some(shared), (None, &[], targets), true);
+    // No hit in the whole preview: none before the decision, whatever the order was. The deciding
+    // value itself was checked for certain.
+    add(21, last, Some(ip), (None, &[o1, ip], &[]), true);
+    add(22, first, Some(ip), (None, &[o1, ip], &[]), true);
+    // The capped preview left out a hit before the decision, or one after it.
+    add(31, last, Some(ip), (None, &[o1, o2, o3, hit, ip], &[]), true);
+    add(32, last, Some(ip), (None, &[o1, o2, o3, ip, hit], &[]), true);
+    add(33, first, Some(ip), (None, &[o1, o2, o3, o4, ip], &[]), true);
+    // So may the capped preview of an allowed answer, or the hints before a target.
+    add(34, last, None, (None, &[o1, o2, o3, o4, hit], &[]), true);
+    let hints = &[o1, o2, o3, o4, hit];
+    add(
+        35,
+        last,
+        Some(stop),
+        (None, hints, &["other.example", stop]),
+        true,
+    );
+    // Stages before the deciding one keep their order: a chain name, and a hint before a target.
+    add(41, last, Some(ip), (Some("chain.example"), &[ip, hit], &[]), true);
+    add(
+        42,
+        last,
+        Some(stop),
+        (None, &[hit, o1], &[stop, "cold.example"]),
+        true,
+    );
+    // A time ahead of core's clock would be stored as the clock's.
+    time.advance(std::time::Duration::from_secs(1));
+    s.post(lines).await;
+    s.drain().await;
+
+    let got = |seq: u64| -> String {
+        s.part(
+            at(seq),
+            &format!("SELECT cold_check FROM events WHERE seq = {seq}"),
+        )
+    };
+    let mut results = Vec::new();
+    for (want, seqs) in [
+        ("missed", &[1, 3, 5, 16, 18, 22, 41, 42][..]),
+        ("ok", &[2, 4, 21][..]),
+        (
+            "unavailable",
+            &[11, 12, 13, 14, 15, 17, 19, 31, 32, 33, 34, 35][..],
+        ),
+    ] {
+        results.extend(seqs.iter().map(|&seq| (seq, got(seq), want)));
+    }
+    let wrong: Vec<_> = results.iter().filter(|(_, got, want)| got != want).collect();
+    assert!(wrong.is_empty(), "(record, result, expected): {wrong:?}");
+    assert_eq!(
+        s.metric_total("cold_missed_blocks", "\"bundle\":\"b-cold\"")
+            .await,
+        8.0,
+        "one for each proven miss"
+    );
+    // Each key's last hit is its last proven miss.
+    let hits: String = s
+        .scalar_core(
+            "SELECT group_concat(key || ' ' || last_hit_at, ', ' ORDER BY key)
+             FROM bundle_key_hits WHERE bundle_id = 'b-cold'",
+        )
+        .await;
+    let want = [
+        ("1.2.0.192", 22),
+        ("7.100.51.198", 42),
+        ("example.chain", 41),
+        ("example.cold", 3),
+        ("example.shared", 18),
+    ]
+    .map(|(key, seq)| format!("{key} {}", common::logs::ts(at(seq))))
+    .join(", ");
+    assert_eq!(hits, want);
 }
 
 /// Replay checks each answer value with the type of the record that carried it, as the edge's
