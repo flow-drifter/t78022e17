@@ -2478,11 +2478,12 @@ async fn versions_reach_edge_configs_within_budgets() {
     let directory_alert = format!("bundle_over_budget:{}:verdict:directories", edge.id);
     let mut edge_def = serde_json::to_value(&c.state.config.model().await.unwrap().edges[&edge.id]).unwrap();
     let initial_budget = edge_def["bundle_budget_mib"].as_u64().unwrap();
+    assert!(initial_budget < 768, "the budget is raised below");
     for (index_bytes, budget_mib, expected_directory_state) in [
         (1_i64 << 30, initial_budget, "open"),
-        (1_i64 << 30, 512, "open"),
-        (2_i64 << 30, 512, "open"),
-        (0, 512, "resolved"),
+        (1_i64 << 30, 768, "open"),
+        (2_i64 << 30, 768, "open"),
+        (0, 768, "resolved"),
     ] {
         if edge_def["bundle_budget_mib"] != budget_mib {
             edge_def["bundle_budget_mib"] = json!(budget_mib);
