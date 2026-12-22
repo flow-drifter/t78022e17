@@ -9,6 +9,7 @@
 //! | [`manual`], [`body`] | manual feeds: save, append, read, and the run a save starts (feeds.md §1 "Manual feeds", api.md §7) |
 //! | [`ingest`] | one run in the heavy lane: parse → staging → gates → diff → `feed_runs` (feeds.md §3 step 4, §2, §5, §8), imports included |
 //! | [`replay`] | the accepted file read again after core's parser changed |
+//! | `review` | what a run with a new parser changes, and whether it lets more through |
 //! | [`gates`] | the update gates (feeds.md §5) |
 //! | [`browse`] | the feeds module's own reads of a feed's store: the entry list and the export |
 //! | [`schedule`] | asks, triggers, due times, backoff, the learner (feed-scheduling.md §3–§6) |
@@ -80,6 +81,7 @@ pub mod purge;
 pub mod rebuild;
 pub mod replay;
 pub mod retention;
+mod review;
 pub mod schedule;
 pub mod select;
 pub mod sqs;
@@ -1636,7 +1638,7 @@ impl Feeds {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
             _ => None,
         };
-        let replay = matches!(work, Work::Replay);
+        let replay = matches!(work, Work::Replay { .. });
         let guard = JobGuard::new(state.clone(), feed);
         let job = IngestJob::new(state.clone(), feed, work, guard);
         if state.scheduler.heavy.submit(Priority::P1, Box::new(job)) == crate::scheduler::Submitted::Dropped {
@@ -1829,11 +1831,12 @@ impl Feeds {
         });
         let Some(want) = want.flatten() else { return };
         let f = feed.to_string();
+        let modules = state.config.modules.clone();
         let work = state
             .db
             .read(move |c| {
-                if replay::due(c, &f, &want)?.is_some() {
-                    return Ok(Some((Work::Replay, store::bundles_of(c, &f)?)));
+                if replay::due(c, &modules, &f, &want)?.is_some() {
+                    return Ok(Some((Work::Replay { approve: None }, store::bundles_of(c, &f)?)));
                 }
                 if store::latest_applied(c, &f)?.is_some_and(|head| replay::outdated(&head)) {
                     // This replay has failed, so nothing reads the file with this parser.
@@ -1852,27 +1855,68 @@ impl Feeds {
                 self.reingest_later(state, feed);
                 None
             });
+        if !matches!(work, Some((Work::Replay { .. }, _)))
+            && let Err(e) = replay::settle(state, feed).await
+        {
+            tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot end a parser replay's wait");
+        }
         let Some((work, bundles)) = work else {
             self.replay_settled(state, feed);
             return;
         };
-        let replay = matches!(work, Work::Replay);
+        if matches!(work, Work::Replay { .. }) {
+            self.submit_replay(state, feed, work, &bundles);
+            return;
+        }
         let start = self.with(|i| {
             let f = i.feeds.get_mut(feed)?;
             f.idle_for_reingest()?;
             f.busy = true;
-            f.replaying = replay;
+            Some(())
+        });
+        if start.flatten().is_some() {
+            self.replay_settled(state, feed);
+            self.submit(state, feed, work);
+        }
+    }
+
+    /// Queues a parser replay of an idle feed, whose bundles then wait for it. A busy feed is
+    /// looked at again when its job ends: false.
+    fn submit_replay(&self, state: &SharedState, feed: &str, work: Work, bundles: &[String]) -> bool {
+        let start = self.with(|i| {
+            let f = i.feeds.get_mut(feed)?;
+            f.idle_for_reingest()?;
+            f.busy = true;
+            f.replaying = true;
             Some(())
         });
         if start.flatten().is_none() {
-            return;
+            return false;
         }
-        if replay {
-            state.compiler.wait_for_feed(feed, &bundles);
-        } else {
-            self.replay_settled(state, feed);
-        }
+        state.compiler.wait_for_feed(feed, bundles);
         self.submit(state, feed, work);
+        true
+    }
+
+    /// Starts the held replay an admin approved; false while the feed is busy.
+    pub(crate) async fn start_replay(
+        &self,
+        state: &SharedState,
+        feed: &str,
+        approve: Option<i64>,
+    ) -> anyhow::Result<bool> {
+        let f = feed.to_string();
+        let bundles = state
+            .db
+            .read(move |c| Ok::<_, anyhow::Error>(store::bundles_of(c, &f)?))
+            .await?;
+        Ok(self.submit_replay(state, feed, Work::Replay { approve }, &bundles))
+    }
+
+    /// True while a parser replay of the feed is queued or running.
+    pub fn is_replaying(&self, feed: &str) -> bool {
+        self.with(|i| i.feeds.get(feed).is_some_and(|f| f.replaying))
+            .unwrap_or(false)
     }
 
     /// Judges the newest held or rejected run again after an `update_gates` edit, skipping
@@ -2514,10 +2558,12 @@ impl Feeds {
         // flight writes nothing after that (`sqs::record`).
         sqs::sync(state).await;
         let mut resolve: Vec<(String, &'static str)> = Vec::new();
+        // A bundle edit can end a held replay's need for approval.
+        reingest.extend(replay::held_feeds(state).await);
         for id in &removed {
             self.replay_settled(state, id);
             self.drop_learner(id);
-            for kind in ["feed_down", "feed_held", "feed_stale"] {
+            for kind in ["feed_down", "feed_held", "feed_stale", replay::ALERT] {
                 resolve.push((format!("{kind}:{id}"), "feed deleted"));
             }
         }

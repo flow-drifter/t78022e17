@@ -313,6 +313,52 @@ pub struct ParseSummary {
     /// of the feed's newest kept download, which the rebuild applied again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rebuild: Option<RebuildSummary>,
+    /// A run that read the feed with another parser version than its entries: what changes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<ReplaySummary>,
+}
+
+/// What reading a feed with a new parser changes (`ParseSummary::replay`): a few of the DNS and
+/// IP rules it adds and removes (the run has the counts), and those that let more through.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ReplaySummary {
+    pub added: Vec<RuleChange>,
+    pub removed: Vec<RuleChange>,
+    /// Changes that let more pass or skip a lookup, given the bundles that hold the feed.
+    pub widened: u64,
+    pub widened_samples: Vec<RuleChange>,
+    /// What `widened` was judged by.
+    pub scope: ReplayScope,
+}
+
+/// Where the rules of a feed can let something through that Picket would block or check, by the
+/// bundles that hold it. A rule type is `dns`, `ip` or `browser`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ReplayScope {
+    /// The rule types an allow bundle takes: each rule lets what it matches pass.
+    pub allows: Vec<String>,
+    /// The rule types a block bundle takes: an exception does.
+    pub blocks: Vec<String>,
+    /// A lookup exclusion holds the feed: a name its rules match is not looked up.
+    pub excludes: bool,
+    /// The allow bundles and lookup exclusions, then the block bundles.
+    pub bundles: Vec<String>,
+}
+
+/// A rule a new parser adds or removes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleChange {
+    /// `dns` or `ip`.
+    pub rule_type: String,
+    /// The line as written (cut).
+    pub line: String,
+    /// The name, pattern or address the rule matches (cut).
+    pub value: String,
+    /// How: `name`, `subdomains`, `name_and_subdomains`, or the rule's kind (`pattern`, `regex`,
+    /// `ip_range`, …).
+    pub matches: String,
 }
 
 /// What a rebuild of a feed's stored entries found and did (`ParseSummary::rebuild`).
@@ -379,6 +425,7 @@ impl ParseSummary {
             misp_type: None,
             import_skipped: None,
             rebuild: None,
+            replay: None,
         }
     }
 

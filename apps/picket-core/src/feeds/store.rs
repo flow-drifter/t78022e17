@@ -1000,6 +1000,11 @@ pub(super) const SOURCE_KINDS_SQL: &str = "(coalesce(kind, 'download') IN ('down
 pub(super) const DOWNLOAD_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save')";
 
 impl RunRow {
+    /// What the run's review for a new parser judged it by ([`super::review`]).
+    pub(super) fn judged_scope(&self) -> Option<&super::types::ReplayScope> {
+        Some(&self.parse.as_ref()?.replay.as_ref()?.scope)
+    }
+
     pub(super) fn replay_from(&self) -> Option<u64> {
         self.params.as_ref()?.replay_from
     }
@@ -1044,8 +1049,8 @@ pub struct Resolution {
     /// `discarded`.
     pub how: String,
     /// What judged it: `check` (a check found the same content once `confirm_after` had passed),
-    /// `download` (a newer download), `admin` (accepted or discarded) or `gates_changed` (judged
-    /// again after an `update_gates` edit).
+    /// `download` (a newer download), `replay` (a newer parser replay), `admin` (accepted or
+    /// discarded) or `gates_changed` (judged again after an `update_gates` edit).
     pub by: String,
     /// `superseded`: the run that replaced it; otherwise the row's own id.
     pub run: i64,
@@ -1073,7 +1078,7 @@ impl Resolution {
 /// The gates that judge a run's content; any other `gate` value is an outcome.
 pub fn gate_kind(gate: &str) -> &'static str {
     match gate {
-        "parse_errors" | "entries" | "drop" | "change_ratio" | "format_mismatch" => "gate",
+        "parse_errors" | "entries" | "drop" | "change_ratio" | "format_mismatch" | "parser_scope" => "gate",
         _ => "outcome",
     }
 }
@@ -1207,6 +1212,19 @@ pub fn unreprocessed(c: &Connection, feed: &str) -> rusqlite::Result<TypeCounts>
     )
     .optional()?
     .unwrap_or_default())
+}
+
+/// The lines of a few of [`unreprocessed`].
+pub(super) fn unreprocessed_samples(c: &Connection, feed: &str) -> rusqlite::Result<Vec<String>> {
+    let json: Option<String> = c
+        .query_row(
+            "SELECT unreprocessed_json FROM feed_state WHERE feed_id = ?1",
+            [feed],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(json_or_default(json))
 }
 
 /// Stores [`unreprocessed`], with the lines of a few of them.

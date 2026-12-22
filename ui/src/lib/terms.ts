@@ -209,6 +209,10 @@ export const UPDATE_GATE: Terms = {
     label: "Change limit",
     help: "The update adds and removes more entries at once than the feed's change limit allows. It is held, not refused: a later check that finds the same content confirms it.",
   },
+  parser_scope: {
+    label: "Lets more through",
+    help: "Picket reads this feed's lines differently since they were last applied, and some of the changes would allow more or skip more lookups. An administrator decides.",
+  },
   drop: { label: "Large drop", help: "The update would remove nearly all entries of a rule type, which a broken source also looks like. It is rejected." },
   entries: { label: "Entry count", help: "The update has fewer or more entries than the feed allows. It is rejected." },
   parse_errors: { label: "Unreadable lines", help: "Too many of the file's lines cannot be read as rules. It is rejected." },
@@ -690,6 +694,7 @@ export const ALERT_KIND: Record<string, string> = {
   feed_down: "A feed cannot be downloaded",
   feed_held: "Feed update held",
   feed_limit_reached: "Provider's feed limit reached",
+  feed_parser_replay: "Feed not re-read after a Picket update",
   feed_provider_down: "A feed provider cannot be reached",
   feed_provider_listing_incomplete: "Provider's file listing incomplete",
   sqs_queue_down: "Reading or deleting an SQS queue's messages keeps failing",

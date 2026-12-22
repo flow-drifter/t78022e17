@@ -1214,6 +1214,38 @@ impl Joined {
     pub fn new_entries(&self) -> u64 {
         self.changes.added.iter().sum()
     }
+
+    /// The entries the join adds and closes, in the order of the segments.
+    pub fn changed(&self) -> Result<Changed> {
+        Ok(Changed(self.spool.reader()?))
+    }
+}
+
+/// [`Joined::changed`].
+pub struct Changed(SpoolReader);
+
+impl Changed {
+    /// The next entry the join adds (`true`) or closes.
+    pub fn pull(&mut self) -> Result<Option<(Rec, bool)>> {
+        while let Some(bytes) = self.0.pull()? {
+            let (seq, rec) = get_changed(bytes)?;
+            if seq.is_some() || !rec.is_open() {
+                return Ok(Some((rec, seq.is_some())));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// A record a join wrote, and the place of a new one.
+fn get_changed(bytes: &[u8]) -> Result<(Option<u64>, Rec)> {
+    let mut r = Reader::new(bytes);
+    let seq = match r.u8()? {
+        REC_OLD => None,
+        REC_NEW => Some(r.var()?),
+        _ => return corrupt("unknown changed-record tag"),
+    };
+    Ok((seq, record::decode_plain(&mut r)?))
 }
 
 const REC_OLD: u8 = 0;
@@ -1736,13 +1768,7 @@ impl DeltaWriter {
                     None => misuse("a delta stepped after it finished"),
                 };
             };
-            let mut r = Reader::new(bytes);
-            let seq = match r.u8()? {
-                REC_OLD => None,
-                REC_NEW => Some(r.var()?),
-                _ => return corrupt("unknown changed-record tag"),
-            };
-            let mut rec = record::decode_plain(&mut r)?;
+            let (seq, mut rec) = get_changed(bytes)?;
             if let Some(seq) = seq {
                 let (base, ranks) = &self.ranks[type_index(rec.rule_type)];
                 rec.id = self.first_id + base + ranks.rank(seq);

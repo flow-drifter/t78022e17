@@ -1,0 +1,134 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { FeedDef, FeedStatus, RunRow } from "@/api/types";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi } from "@/test/mock-api";
+import { LiveApp } from "./app";
+
+type ParserStatus = NonNullable<FeedStatus["parser"]>;
+
+const FEED: FeedDef = {
+  id: "allowed",
+  name: "Allowed names",
+  format: "plain",
+  category: "privacy",
+  provider: "gh-lists",
+  file: "allowed.txt",
+  enabled: true,
+};
+
+const RULE = { rule_type: "dns", line: "*.exaapi.com", value: "exaapi.com", matches: "name_and_subdomains" };
+
+const HELD: RunRow = {
+  id: 71,
+  feed_id: "allowed",
+  kind: "replay",
+  status: "held",
+  gate: "parser_scope",
+  gate_kind: "gate",
+  error: "1 of the changes would let more through",
+  added: { dns: 1, ip: 0, browser: 0 },
+  removed: { dns: 0, ip: 0, browser: 0 },
+  total: { dns: 3, ip: 0, browser: 0 },
+  policy_dropped: {},
+  parse: { replay: { added: [RULE], removed: [], widened: 1, widened_samples: [RULE], scope: { allows: ["dns"], blocks: [], excludes: false, bundles: ["passes"] } } },
+};
+
+function status(parser: ParserStatus | null): FeedStatus {
+  return {
+    feed: "allowed",
+    name: "Allowed names",
+    enabled: true,
+    manual: false,
+    provider: "gh-lists",
+    file: "allowed.txt",
+    busy: false,
+    failures: 0,
+    failures_24h: 0,
+    checks_24h: 1,
+    changes_7d: 0,
+    delay: { sample: { exact: 0, interval_only: 0 }, window_s: 604_800 },
+    hits_24h: { decisive: 0, also_matched: 0 },
+    pending_update: null,
+    parser,
+    totals: { dns: 2, ip: 0, browser: 0 },
+    active_by_kind: {
+      browser_cosmetic: 0,
+      browser_network: 0,
+      browser_other: 0,
+      dns_exact: 2,
+      dns_exception: 0,
+      dns_pattern: 0,
+      dns_regex: 0,
+      dns_rewrite: 0,
+      dns_subdomains: 0,
+      ip_literal: 0,
+      ip_range: 0,
+    },
+    original_signatures: 0,
+    applicable: {},
+  };
+}
+
+function open(first: ParserStatus) {
+  let parser: ParserStatus | null = first;
+  const api = mockApi([
+    { method: "GET", path: "/feeds", body: { items: [FEED], next_cursor: null } },
+    { method: "GET", path: "/feed-status", pure: true, body: () => [status(parser)] },
+    { method: "GET", path: "/feeds/allowed/status", pure: true, body: () => status(parser) },
+    { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    {
+      method: "POST",
+      path: "/feeds/allowed/parser-replay",
+      body: () => {
+        parser = null;
+        return { state: "running", replay: null, unreprocessed: null };
+      },
+    },
+  ]);
+  window.history.replaceState(null, "", "/feeds/allowed");
+  render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+  return api;
+}
+
+const sent = (api: ReturnType<typeof mockApi>) =>
+  api.calls.find((c) => c.method === "POST" && c.path === "/feeds/allowed/parser-replay")?.body;
+
+describe("a feed a Picket update reads differently", () => {
+  it("shows what a held change lets through and approves exactly that run", async () => {
+    const api = open({ state: "held", replay: HELD, unreprocessed: null });
+    expect(await screen.findByText("A Picket update needs your approval")).toBeInTheDocument();
+    expect(screen.getByText("1 of the changes would let more through")).toBeInTheDocument();
+    const widened = screen.getByText("Would let more through (examples)").closest("div")!;
+    expect(within(widened).getByText("*.exaapi.com")).toBeInTheDocument();
+    expect(within(widened).getByText(/this name and its subdomains/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Approve changes" }));
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Approve changes" }));
+    await waitFor(() => expect(sent(api)).toEqual({ approve: 71 }));
+    await waitFor(() => expect(screen.queryByText("A Picket update needs your approval")).not.toBeInTheDocument());
+  });
+
+  it("offers a rejected change again without approving anything", async () => {
+    const run: RunRow = { ...HELD, status: "rejected", gate: "source_missing", gate_kind: "outcome", error: null, parse: null };
+    const api = open({ state: "rejected", replay: run, unreprocessed: null });
+    expect(await screen.findByText("Could not read the feed again")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve changes" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(sent(api)).toEqual({}));
+  });
+
+  it("says how long entries no line explains stay", async () => {
+    open({
+      state: "current",
+      replay: null,
+      unreprocessed: { count: { dns: 2, ip: 0, browser: 0 }, samples: ["*.old.example"], never_expire: true },
+    });
+    expect(await screen.findByText("2 entries may be out of date")).toBeInTheDocument();
+    expect(screen.getByText("*.old.example")).toBeInTheDocument();
+    expect(screen.getByText(/until the provider lists them again or the feed's format/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Try again" })).not.toBeInTheDocument();
+  });
+});

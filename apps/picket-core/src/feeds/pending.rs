@@ -257,7 +257,19 @@ pub fn read(
             jiff::SignedDuration::from_secs(crate::util::sat_i64(update_gates.confirm_after.as_secs())),
         )
     });
-    let next = if held {
+    let parser_held = held
+        && run.gate.as_deref() == Some(super::ingest::PARSER_SCOPE)
+        && store::latest_applied(c, feed)?.is_some_and(|head| super::replay::outdated(&head));
+    let next = if parser_held {
+        Next {
+            kind: "none".into(),
+            ways: vec![],
+            earliest: None,
+            explanation: "Waits for an admin: Picket reads the feed's lines differently since they \
+                          were last applied, and this update would let more through"
+                .into(),
+        }
+    } else if held {
         Next {
             kind: "judged_again".into(),
             ways: vec!["same_content".into(), "close_download".into()],

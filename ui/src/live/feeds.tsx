@@ -85,6 +85,8 @@ import {
   acceptOutcomeMessage,
   DailySummariesSection,
   FeedHistoryTab,
+  FeedParserAction,
+  FeedParserNote,
   FeedPendingUpdateBanner,
 } from "./feed-history";
 import { FeedSettingsTab } from "./feed-settings";
@@ -1428,6 +1430,7 @@ function FeedOverviewTab({
           onInspectRun={onInspectRun}
         />
       )}
+      {status?.parser && <FeedParserNote parser={status.parser} onInspectRun={onInspectRun} />}
 
       <QuickActions>
         {pending && (
@@ -1440,6 +1443,7 @@ function FeedOverviewTab({
             }
           />
         )}
+        {status?.parser && <FeedParserAction feedId={feed.id} parser={status.parser} />}
         <LiveStartTrial feed={feed} go={go} />
       </QuickActions>
 

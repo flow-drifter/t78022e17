@@ -29,7 +29,7 @@
 //! `logs::ingest`, `edges::releases`); the feed kinds (`feed_down`, `feed_provider_down`,
 //! `feed_stale`, `feed_added`, `feed_limit_reached`, `sqs_queue_down`,
 //! `feed_provider_listing_incomplete`, `feed_held`, `feed_rules_dropped`, `feed_redirect_added`,
-//! `feed_rebuilt`) with `feeds::check`, `feeds::sqs`,
+//! `feed_rebuilt`, `feed_parser_replay`) with `feeds::check`, `feeds::sqs`,
 //! `feeds::select`, `feeds::stale`, `feeds::ingest` and `feeds::rebuild`.
 //! Evidence capture, the evidence budget and `alert_evidence_full` live in
 //! `logs::evidence` (`logs::evidence::start` starts a security alert's capture); the

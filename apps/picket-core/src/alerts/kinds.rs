@@ -1076,6 +1076,16 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "feed_parser_replay",
+        O,
+        L,
+        "Feed not re-read",
+        "After an update, Picket reads a feed's lines differently. Reading its current file again would let more through and waits for approval, or could not be applied. The feed keeps its entries as they were.",
+        EVENT,
+        Event("Resolved when the file is read again, or a later update of the feed is applied."),
+        NotRaised,
+    ),
+    k(
         "feed_rebuilt",
         O,
         H,

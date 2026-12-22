@@ -1190,6 +1190,10 @@ pub struct BundleStatus {
     /// the last build yet). Empty when the built version already holds every member's current
     /// entries.
     pub behind_feeds: Vec<String>,
+    /// Member feeds with entries another version of core's parser made (`FeedStatus.parser` says
+    /// why). Left out when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_parser_feeds: Vec<String>,
     /// The last build's counts and sizes.
     pub stats: Option<serde_json::Value>,
     /// Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser
@@ -1235,56 +1239,60 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
         suricata_building.insert(active.target);
     }
     let model_for_states = model.clone();
-    let (rows, suricata_stats, suricata_states, sig_counts, bundle_sig_counts, browser_counts) = cx
-        .db
-        .read(move |c| {
-            let live = store::incarnations(c)?;
-            let mut rows = store::build_rows(c)?;
-            rows.retain(|b, r| live.get(b) == Some(&r.incarnation));
-            let suricata_stats = crate::lists::suricata::stats_by_bundle(c)?;
-            let suricata_states =
-                crate::lists::suricata_coverage::states_by_bundle(c, &model_for_states, &suricata_building)?;
-            let sig_counts = crate::feeds::suricata_sigs::active_counts_by_feed(c)?;
-            let mut bundle_sig_counts: HashMap<String, u64> = HashMap::new();
-            for d in model_for_states.bundles.values() {
-                let sig_feeds = crate::lists::rules::rules_feeds(d, &model_for_states);
-                let populated: Vec<&str> = sig_feeds
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|f| sig_counts.get(*f).copied().unwrap_or(0) > 0)
-                    .collect();
-                let count = match populated.as_slice() {
-                    [] => 0,
-                    [single] => sig_counts.get(*single).copied().unwrap_or(0),
-                    many => crate::feeds::suricata_sigs::distinct_count_for_feeds(c, many)?,
-                };
-                if count > 0 {
-                    bundle_sig_counts.insert(d.id.clone(), count);
+    let (rows, suricata_stats, suricata_states, sig_counts, bundle_sig_counts, browser_counts, unlike_parser) =
+        cx.db
+            .read(move |c| {
+                let live = store::incarnations(c)?;
+                let mut rows = store::build_rows(c)?;
+                rows.retain(|b, r| live.get(b) == Some(&r.incarnation));
+                let suricata_stats = crate::lists::suricata::stats_by_bundle(c)?;
+                let suricata_states = crate::lists::suricata_coverage::states_by_bundle(
+                    c,
+                    &model_for_states,
+                    &suricata_building,
+                )?;
+                let sig_counts = crate::feeds::suricata_sigs::active_counts_by_feed(c)?;
+                let mut bundle_sig_counts: HashMap<String, u64> = HashMap::new();
+                for d in model_for_states.bundles.values() {
+                    let sig_feeds = crate::lists::rules::rules_feeds(d, &model_for_states);
+                    let populated: Vec<&str> = sig_feeds
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|f| sig_counts.get(*f).copied().unwrap_or(0) > 0)
+                        .collect();
+                    let count = match populated.as_slice() {
+                        [] => 0,
+                        [single] => sig_counts.get(*single).copied().unwrap_or(0),
+                        many => crate::feeds::suricata_sigs::distinct_count_for_feeds(c, many)?,
+                    };
+                    if count > 0 {
+                        bundle_sig_counts.insert(d.id.clone(), count);
+                    }
                 }
-            }
-            let mut st_bl =
-                c.prepare("SELECT target, stats_json FROM browser_lists WHERE kind = 'bundle'")?;
-            let browser_counts: HashMap<String, u64> = st_bl
-                .query_map([], |r| {
-                    let target: String = r.get(0)?;
-                    let sj: Option<String> = r.get(1)?;
-                    let rules = sj
-                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                        .and_then(|v| v.get("rules").and_then(serde_json::Value::as_u64))
-                        .unwrap_or(0);
-                    Ok((target, rules))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok::<_, anyhow::Error>((
-                rows,
-                suricata_stats,
-                suricata_states,
-                sig_counts,
-                bundle_sig_counts,
-                browser_counts,
-            ))
-        })
-        .await?;
+                let mut st_bl =
+                    c.prepare("SELECT target, stats_json FROM browser_lists WHERE kind = 'bundle'")?;
+                let browser_counts: HashMap<String, u64> = st_bl
+                    .query_map([], |r| {
+                        let target: String = r.get(0)?;
+                        let sj: Option<String> = r.get(1)?;
+                        let rules = sj
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .and_then(|v| v.get("rules").and_then(serde_json::Value::as_u64))
+                            .unwrap_or(0);
+                        Ok((target, rules))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok::<_, anyhow::Error>((
+                    rows,
+                    suricata_stats,
+                    suricata_states,
+                    sig_counts,
+                    bundle_sig_counts,
+                    browser_counts,
+                    crate::feeds::replay::unlike_parser_feeds(c)?,
+                ))
+            })
+            .await?;
     let open: BTreeMap<String, i64> = cx
         .db
         .read(|c| {
@@ -1345,6 +1353,12 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 built_at: r.and_then(|r| r.built_at.clone()),
                 feed_runs,
                 behind_feeds,
+                earlier_parser_feeds: s
+                    .members
+                    .iter()
+                    .map(|m| m.feed.clone())
+                    .filter(|f| unlike_parser.contains(f))
+                    .collect(),
                 pattern_notice: stats
                     .as_ref()
                     .and_then(|v| serde_json::from_value(v.get("pattern_notice")?.clone()).ok()),
