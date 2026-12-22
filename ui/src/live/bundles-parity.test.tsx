@@ -70,13 +70,24 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
       { method: "GET", path: "/bundles/blk-1/safety-findings", body: { counts: { warn: 0, allow: 0 }, alerts: [], items: [], next_cursor: null } },
       { method: "PUT", path: "/bundles/blk-1", body: { entity: { ...bundle, pattern_budget_mib: 48 }, warnings: [] } },
     ]);
-    renderLive("/bundles/blk-1");
+    const overview = renderLive("/bundles/blk-1");
     expect(await screen.findByText("3 patterns left out of the build")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /View alert/ })).toHaveAttribute("href", "/alerts/17");
     expect(screen.queryByText("Pattern admission")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Use 48 MiB and rebuild" }));
     await waitFor(() => expect(api.calls.find(c => c.method === "PUT")?.body).toMatchObject({
       pattern_budget_mib: 48, name: bundle.name, feeds: [],
+    }));
+    overview.unmount();
+
+    renderLive("/bundles/blk-1/settings");
+    fireEvent.click(await screen.findByText("Pattern budget"));
+    const budget = screen.getByLabelText<HTMLInputElement>(/Pattern budget \(MiB\)/);
+    expect(budget.value).toBe("32");
+    fireEvent.change(budget, { target: { value: "64" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(api.calls.filter(c => c.method === "PUT").at(-1)?.body).toMatchObject({
+      pattern_budget_mib: 64,
     }));
   });
 
@@ -85,7 +96,6 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
       id: "blk-1",
       name: "Main Block",
       description: "Preserved backend description",
-      pattern_budget_mib: 32,
       purpose: "block",
       hot_max_mib: 16,
       revision: "rev-1",
@@ -134,10 +144,6 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     renderLive("/bundles/blk-1/settings");
     const nameInput = await screen.findByLabelText<HTMLInputElement>("Name");
     expect(nameInput.maxLength).toBe(128);
-    fireEvent.click(screen.getByText("Pattern budget"));
-    const budget = screen.getByLabelText<HTMLInputElement>(/Pattern budget \(MiB\)/);
-    expect(budget.value).toBe("32");
-    fireEvent.change(budget, { target: { value: "64" } });
     expect(screen.queryByLabelText("Description")).not.toBeInTheDocument();
     expect(screen.getByText(/Governs/i)).toBeInTheDocument();
     // Inherited Core default for modes.browser is drop, so Browser checkbox is hidden until enabled.
@@ -164,7 +170,6 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
       expect(put).toBeDefined();
       const body = put?.body as BundleDef;
       expect(body.description).toBe("Preserved backend description");
-      expect(body.pattern_budget_mib).toBe(64);
       expect(body.feeds).toEqual([{ feed: "f-ads", tier: "auto", rule_types: ["dns"] }]);
     });
   });
