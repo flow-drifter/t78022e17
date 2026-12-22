@@ -61,12 +61,11 @@ fn rec(
     r
 }
 
-/// N15 and N20 (core.md §6 "an allow by an allow bundle or exception"; rules.md §5 step 5;
-/// bundles.md §6 "Cold lookup"): an allow by a block-bundle exception is attributed with the
-/// exception decisive and passes the self-check; a cold check covers only the names whose cold
-/// stage the edge reached: no CNAME target after an exception pass under `skip_after_allow`
-/// (logged as such, or found by replay for an edge that didn't log it), every one under `all`;
-/// no target an allow bundle allows, and none an exception in the same bundle lets through.
+/// An allow by a block bundle's exception is attributed with the exception decisive and passes the
+/// self-check. A cold check covers only the names whose cold stage the edge reached: every CNAME
+/// target after an exception pass, under either response policy; none after an allow bundle's allow
+/// under `skip_after_allow`; no target an allow bundle allows, and none an exception in the same
+/// bundle lets through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
     let s = Setup::new(None).await;
@@ -140,7 +139,7 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
             exc.clone(),
             ("p3", &versions),
         ),
-        // 2: an exception pass under skip_after_allow: its CNAME target wasn't checked.
+        // 2: an exception pass under skip_after_allow: its CNAME target was checked all the same.
         with_cname(
             rec(
                 &s,
@@ -153,15 +152,15 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
             ),
             "coldhit.example",
         ),
-        // 3: the same from an edge that logged no reason: the replay finds the exception.
+        // 3: an allow bundle's allow under skip_after_allow: its CNAME target wasn't checked.
         with_cname(
             rec(
                 &s,
                 3,
                 now,
-                "www.ok.ads.example",
+                "www.allowed-target.example",
                 "allow",
-                Value::Null,
+                json!({"step": 2, "bundle": "allow-b", "key": "allowed-target.example", "kind": "subs", "stage": "query"}),
                 ("p3", &versions),
             ),
             "coldhit.example",
@@ -234,24 +233,20 @@ async fn exception_passes_are_attributed_and_cold_checks_follow_the_ladder() {
         .await;
     assert_eq!(mismatch, 0, "an exception pass passes the self-check");
     let cold = |seq: u64| s.part::<String>(now, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
-    assert_eq!(cold(2), "ok", "skip_after_allow: the target wasn't checked");
-    assert_eq!(
-        cold(3),
-        "ok",
-        "the replay finds the exception the edge didn't log"
-    );
+    assert_eq!(cold(2), "missed", "the target is checked after an exception");
+    assert_eq!(cold(3), "ok", "skip_after_allow: the target wasn't checked");
     assert_eq!(cold(4), "missed", "`all` checks the target after an exception");
     assert_eq!(cold(5), "ok", "an allow bundle allowed the target");
     assert_eq!(cold(6), "ok", "the bundle's exception let the target through");
     assert_eq!(
         s.metric_total("cold_missed_blocks", "\"bundle\":\"b-cold\"")
             .await,
-        1.0
+        2.0
     );
     let hits: i64 = s
         .scalar_core("SELECT count(*) FROM bundle_key_hits WHERE bundle_id = 'b-cold'")
         .await;
-    assert_eq!(hits, 1, "only the real miss promotes its key");
+    assert_eq!(hits, 1, "both misses are of one key, and only it is promoted");
 }
 
 /// An address in an answer reaches the cold stage as its text, read as a name (IPv4: four octet

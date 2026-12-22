@@ -789,6 +789,158 @@ async fn response_stage_rewrite_stops_later_block_bundle_for_that_value_only() {
     assert_eq!(fa_items[0]["qname"], "www2.example", "{fa_ev}");
 }
 
+/// A blocklist's exception on the query name doesn't end the replay of the answer: a blocked CNAME
+/// target or address counts as both revisions block it, whether the exception and the block share a
+/// bundle or not. An allow bundle's allow ends it, unless the profile checks every answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_are_replayed_after_a_blocklist_exception() {
+    let s = Setup::new(None).await;
+    manual_feed(&s.c, "f-exc", json!({"category": "privacy"})).await;
+    save(
+        &s.c,
+        "f-exc",
+        "||cdn.example^\n@@||ok.cdn.example^\n||own-bad.example^\n",
+    )
+    .await;
+    manual_feed(&s.c, "f-allow", json!({"category": "privacy"})).await;
+    save(&s.c, "f-allow", "||allowed.example^\n").await;
+    for (id, purpose, feed) in [("b-exc", "block", "f-exc"), ("b-allow", "allow", "f-allow")] {
+        put_entity(
+            &s.c,
+            "bundles",
+            id,
+            json!({"id": id, "name": id, "purpose": purpose, "feeds": [{"feed": feed}]}),
+        )
+        .await;
+        build(&s.c, id).await.unwrap();
+    }
+    save(&s.c, "f-sec", "||later-bad.example^\n||198.51.100.66^\n").await;
+    build(&s.c, "b1").await.unwrap();
+    // The two revisions differ in the block response's TTL alone.
+    let profiles = async |ttl: u32| {
+        for (id, checks) in [("p-skip", "skip_after_allow"), ("p-all", "all")] {
+            put_entity(
+                &s.c,
+                "profiles",
+                id,
+                json!({"id": id, "name": id, "allow": ["b-allow"], "block": ["b-exc", "b1"],
+                       "response_checks": checks, "block_response": {"type": "nxdomain", "ttl": ttl}}),
+            )
+            .await;
+        }
+    };
+    profiles(10).await;
+    let (obj_o, _) = publish_now(&s).await;
+    profiles(20).await;
+    let (obj_t, _) = publish_next(&s, &obj_o).await;
+
+    let t0 = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let aid = "fd00000000000002";
+    // Each was answered: a false allow where both revisions block what the answer holds.
+    let cases = [
+        (
+            "p-skip",
+            "own.ok.cdn.example",
+            "own-bad.example",
+            "192.0.2.10",
+            true,
+        ),
+        (
+            "p-skip",
+            "later.ok.cdn.example",
+            "later-bad.example",
+            "192.0.2.10",
+            true,
+        ),
+        (
+            "p-skip",
+            "addr.ok.cdn.example",
+            "clean.example",
+            "198.51.100.66",
+            true,
+        ),
+        (
+            "p-skip",
+            "clean.ok.cdn.example",
+            "x.ok.cdn.example",
+            "192.0.2.10",
+            false,
+        ),
+        (
+            "p-all",
+            "all.ok.cdn.example",
+            "later-bad.example",
+            "192.0.2.10",
+            true,
+        ),
+        (
+            "p-skip",
+            "skip.allowed.example",
+            "later-bad.example",
+            "192.0.2.10",
+            false,
+        ),
+        (
+            "p-all",
+            "all.allowed.example",
+            "later-bad.example",
+            "192.0.2.10",
+            true,
+        ),
+    ];
+    let mut lines = vec![ev(
+        "boot-1",
+        100,
+        t0,
+        "activation_started",
+        json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100}),
+    )];
+    for (seq, (profile, qname, target, ip, _)) in (101..).zip(cases) {
+        let mut q = q_with(
+            &s,
+            "boot-1",
+            seq,
+            t0,
+            profile,
+            qname,
+            "allow",
+            Value::Null,
+            Some(aid),
+        );
+        q["cname"] = json!([target]);
+        q["answers"] = json!([ip]);
+        lines.push(q);
+    }
+    lines.push(ev(
+        "boot-1",
+        120,
+        t0,
+        "activation_completed",
+        json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": 100, "seq_end": 120}),
+    ));
+    s.post(lines).await;
+    s.drain().await;
+
+    let w = window_row(&s, aid).await;
+    assert_eq!(w["status"], "checked", "{w}");
+    assert_eq!(w["determined_count"], cases.len(), "{w}");
+    assert_eq!(w["false_blocks"], 0, "{w}");
+    let fa = alerts_of_kind(&s, "transition_false_allow").await;
+    assert_eq!(fa.len(), 1, "{fa:?}");
+    let evidence = evidence_of(&s, fa[0].0).await;
+    let mut got: Vec<&str> = evidence["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["qname"].as_str().unwrap())
+        .collect();
+    got.sort_unstable();
+    let mut want: Vec<&str> = cases.iter().filter(|c| c.4).map(|c| c.1).collect();
+    want.sort_unstable();
+    assert_eq!(got, want, "{evidence}");
+    assert_eq!(w["false_allows"], want.len(), "{w}");
+}
+
 /// 28. An `AAAA` answer containing an IPv4-mapped IPv6 address (`::ffff:192.0.2.1`) preserves its
 /// original `AAAA` RR type during step-5 replay instead of deriving `A` from the canonicalized
 /// IPv4 address (matching `Ctx::response_checks` on `AddrSource::Aaaa`).

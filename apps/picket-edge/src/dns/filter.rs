@@ -4,8 +4,8 @@
 //! - Step 1: this device's temporary allows (`allows.json`'s DNS allows, by device and name).
 //! - Step 2: the profile's allow bundles, in order: a match allows.
 //! - Step 3: the profile's block bundles, in order: the first BLOCK, REWRITE or host-IP mapping
-//!   wins. A bundle whose winning rule is an exception is passed over (and marks the name "let
-//!   through by an exception" for `response_checks`).
+//!   wins. A bundle whose winning rule is an exception is passed over; the pass is logged with the
+//!   first such exception, and the answer is checked as after any other pass.
 //! - Cold parts: only when a block bundle's hot part found no rewrite, block or exception; one
 //!   blocking page read per probe the cold filter passes, in a blocking thread, bounded in
 //!   number and in the time a query waits for them ([`super::cold`]). A page that fails to read
@@ -151,10 +151,9 @@ pub enum Verdict {
     Rewrite(BundleHit, RewriteAnswer),
     /// Step 3: a host-IP mapping (sorted addresses).
     HostMapping(BundleHit, Vec<IpAddr>),
-    /// No step decided. `exception`: a block bundle's exception let it through; `by`: the first
-    /// such bundle's exception, which the query record names as its `reason` (core.md §6
-    /// attributes an allow by an exception; api.md §5).
-    Pass { exception: bool, by: Option<BundleHit> },
+    /// No step decided. The exception of the first block bundle that had one for the target, if
+    /// any: the query record names it as its `reason`.
+    Pass(Option<BundleHit>),
 }
 
 /// The ladder's result plus the bundles whose cold check couldn't be made.
@@ -354,10 +353,7 @@ pub async fn ladder(
     budget: &ColdBudget<'_>,
 ) -> LadderOut {
     let mut out = LadderOut {
-        verdict: Verdict::Pass {
-            exception: false,
-            by: None,
-        },
+        verdict: Verdict::Pass(None),
         cold_unchecked: vec![],
         refetch: vec![],
     };
@@ -395,8 +391,7 @@ pub async fn ladder(
         }
     }
     // Step 3.
-    let mut exception = false;
-    let mut by: Option<BundleHit> = None;
+    let mut exception: Option<BundleHit> = None;
     for id in &profile.cfg.block {
         let Some((id, b)) = bundles.entry(id) else {
             continue;
@@ -425,18 +420,13 @@ pub async fn ladder(
                 out.verdict = Verdict::HostMapping(hit(id, b, r, target), ips);
                 return out;
             }
-            (Outcome::Exception, r) => {
-                exception = true;
-                if by.is_none()
-                    && let Some(r) = r
-                {
-                    by = Some(hit(id, b, r, target));
-                }
+            (Outcome::Exception, Some(r)) if exception.is_none() => {
+                exception = Some(hit(id, b, r, target));
             }
             _ => {}
         }
     }
-    out.verdict = Verdict::Pass { exception, by };
+    out.verdict = Verdict::Pass(exception);
     out
 }
 

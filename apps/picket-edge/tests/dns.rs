@@ -5299,6 +5299,269 @@ async fn an_exception_pass_is_logged_with_its_reason() {
     env.shutdown().await;
 }
 
+/// A blocklist's exception cancels only its own bundle's block of the name it covers: under either
+/// response policy, what the answer points to is still checked, in order (CNAME targets, then
+/// addresses and hints, then service targets), each with its own record type, for a fresh and a
+/// cached answer alike and without asking upstream again. The result is the same whether the
+/// exception and the blocks share a bundle, sit in two, or the exception never reaches the edge
+/// (the list was compiled without the names it excepts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn answers_are_checked_after_a_blocklist_exception() {
+    // Name under `ok.example`, type, the answer, and the stage and value that block it.
+    type Case = (&'static str, u16, Vec<Rr>, Option<(&'static str, &'static str)>);
+    let chain = |name: &str, hops: &[&str]| {
+        let mut owner = format!("{name}.ok.example");
+        let mut out = vec![];
+        for hop in hops {
+            out.push(cname(&owner, hop, 60));
+            owner = (*hop).to_owned();
+        }
+        out.push(a(&owner, "192.0.2.1", 60));
+        out
+    };
+    let six = [
+        "h1.example",
+        "h2.example",
+        "h3.example",
+        "h4.bad.example",
+        "h5.bad.example",
+        "h6.example",
+    ];
+    let svc = |name: &str, target: &str, hints: &[&str]| {
+        vec![https(&format!("{name}.ok.example"), 1, target, hints, 60)]
+    };
+    let twice = |name: &str| {
+        let alias = format!("{name}.twice.example");
+        vec![
+            cname(&format!("{name}.ok.example"), &alias, 60),
+            https(&alias, 1, &alias, &["192.0.2.1"], 60),
+        ]
+    };
+    let cases: Vec<Case> = vec![
+        ("clean", 1, chain("clean", &["h1.example"]), None),
+        (
+            "alias",
+            1,
+            chain("alias", &["cdn.bad.example"]),
+            Some(("cname", "cdn.bad.example")),
+        ),
+        ("exempt", 1, chain("exempt", &["skip.exc.example"]), None),
+        (
+            "exempt-then-bad",
+            1,
+            chain("exempt-then-bad", &["skip.exc.example", "cdn.bad.example"]),
+            Some(("cname", "cdn.bad.example")),
+        ),
+        ("six", 1, chain("six", &six), Some(("cname", "h4.bad.example"))),
+        (
+            "addr",
+            1,
+            vec![
+                a("addr.ok.example", "192.0.2.1", 60),
+                a("addr.ok.example", "198.51.100.7", 60),
+            ],
+            Some(("answer_ip", "198.51.100.7")),
+        ),
+        (
+            "addr6",
+            28,
+            vec![aaaa("addr6.ok.example", "2001:db8::7", 60)],
+            Some(("answer_ip", "2001:db8::7")),
+        ),
+        (
+            "hint",
+            65,
+            svc("hint", "svc.bad.example", &["198.51.100.7"]),
+            Some(("svcb_hint", "198.51.100.7")),
+        ),
+        (
+            "target",
+            65,
+            svc("target", "svc.bad.example", &["192.0.2.1"]),
+            Some(("svcb", "svc.bad.example")),
+        ),
+        // The alias is also the service target, and the list blocks it for one type alone.
+        (
+            "as-target",
+            65,
+            twice("as-target"),
+            Some(("svcb", "as-target.twice.example")),
+        ),
+        (
+            "as-alias",
+            65,
+            twice("as-alias"),
+            Some(("cname", "as-alias.twice.example")),
+        ),
+    ];
+    const LISTED: [&str; 2] = ["||ok.example^", "||exc.example^"];
+    const EXCEPTIONS: [&str; 2] = ["@@||ok.example^", "@@||skip.exc.example^"];
+    const BLOCKS: [&str; 6] = [
+        "||bad.example^",
+        "||198.51.100.7^",
+        "||2001:db8::7^",
+        "||as-target.twice.example^$dnstype=HTTPS",
+        "||as-alias.twice.example^$dnstype=CNAME",
+        "||own.ok.example^",
+    ];
+    let blocks = |id: &str, rules: &[&[&str]]| bundle(id, BundlePurpose::Block, &rules.concat());
+    let answers = cases.clone();
+    let up = FakeUpstream::plain(move |m: &Msg, _q: &[u8]| {
+        let case = answers
+            .iter()
+            .find(|(n, t, ..)| m.qname == format!("{n}.ok.example") && m.qtype == *t);
+        Act::Answer(Ans::records(case.map(|c| c.2.clone()).unwrap_or_default()))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    let env = start(cfg.clone(), |_| {}).await;
+    set_bundles(
+        env.edge(),
+        vec![
+            ("one", blocks("one", &[&LISTED, &EXCEPTIONS, &BLOCKS[..5]])),
+            ("a", blocks("a", &[&LISTED, &EXCEPTIONS])),
+            ("b", blocks("b", &[&BLOCKS])),
+        ],
+    );
+    let layouts = [json!(["one"]), json!(["a", "b"]), json!(["b", "a"]), json!(["b"])];
+    for layout in &layouts {
+        for policy in ["skip_after_allow", "all"] {
+            cfg["profiles"]["default"]["block"] = layout.clone();
+            cfg["profiles"]["default"]["response_checks"] = policy.into();
+            env.set_config(&cfg).await;
+            for (name, qtype, _, want) in &cases {
+                let host = format!("{name}.ok.example");
+                let what = format!("{host} {layout} {policy}");
+                let m = udp_q(env.dns(), &Q::new(&host, *qtype)).await;
+                assert_eq!(m.ede_codes().contains(&15), want.is_some(), "{what}");
+                if want.is_none() {
+                    assert_eq!(m.rcode, 0, "{what}");
+                    assert!(!m.answers.is_empty(), "{what}");
+                }
+            }
+        }
+    }
+    assert_eq!(up.count(), cases.len(), "every later answer came from the cache");
+    for (name, _, _, want) in &cases {
+        let host = format!("{name}.ok.example");
+        let mut recs = vec![];
+        assert!(
+            wait_until(T, || {
+                recs = env.q_records();
+                recs.retain(|r| r["qname"] == host.as_str());
+                recs.len() == 2 * layouts.len()
+            })
+            .await,
+            "{host}: {recs:?}"
+        );
+        for r in &recs {
+            match want {
+                Some((stage, value)) => {
+                    assert_eq!(r["decision"], "block", "{r}");
+                    let reason = &r["reason"];
+                    assert_eq!(
+                        (&reason["step"], &reason["stage"], &reason["value"]),
+                        (&json!(5), &json!(stage), &json!(value)),
+                        "{r}"
+                    );
+                }
+                None => assert_eq!(r["decision"], "allow", "{r}"),
+            }
+        }
+    }
+
+    // Another bundle's block of the query name itself still holds, whatever the order.
+    for layout in [json!(["a", "b"]), json!(["b", "a"])] {
+        cfg["profiles"]["default"]["block"] = layout;
+        env.set_config(&cfg).await;
+        let m = udp_q(env.dns(), &Q::new("own.ok.example", 1)).await;
+        assert!(m.ede_codes().contains(&15));
+    }
+    assert_eq!(up.count(), cases.len(), "a blocked query is never asked upstream");
+    env.shutdown().await;
+}
+
+/// Explicit allows keep their own policy beside a blocklist's exception: an allow bundle on the
+/// query name skips the answer checks unless the profile checks every answer, a temporary allow
+/// always skips them, and an allow bundle on an alias lets that alias through alone. A trial sees
+/// the answer of a query an exception let through, and so does a cold part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explicit_allows_trials_and_cold_parts_beside_a_blocklist_exception() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let alias = m.qname.replace("ok.example", "alias.example");
+        Act::Answer(Ans::records(vec![
+            cname(&m.qname, &alias, 60),
+            a(&alias, "192.0.2.1", 60),
+        ]))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["allow"] = json!(["ok"]);
+    cfg["profiles"]["default"]["block"] = json!(["b", "cold"]);
+    // A config change ends the allows its profiles don't permit.
+    cfg["profiles"]["default"]["temporary_allows"] = json!({"self_service": true, "max_duration": "24h"});
+    cfg["trials"] = json!({"default": ["t"]});
+    let env = start(cfg.clone(), |_| {}).await;
+    set_bundles(
+        env.edge(),
+        vec![
+            (
+                "ok",
+                bundle(
+                    "ok",
+                    BundlePurpose::Allow,
+                    &["||allowed.ok.example^", "||fine.alias.example^"],
+                ),
+            ),
+            (
+                "b",
+                bundle(
+                    "b",
+                    BundlePurpose::Block,
+                    &[
+                        "||ok.example^",
+                        "@@||ok.example^",
+                        "||alias.example^",
+                        "@@||tried.alias.example^",
+                        "@@||cold.alias.example^",
+                    ],
+                ),
+            ),
+            ("cold", cold_bundle("cold", &["||cold.alias.example^"])),
+            (
+                "t",
+                bundle("t", BundlePurpose::Block, &["||tried.alias.example^"]),
+            ),
+        ],
+    );
+    env.edge()
+        .allows
+        .upsert(stored_dns_allow("temp", "temp.ok.example"))
+        .unwrap();
+    for policy in ["skip_after_allow", "all"] {
+        cfg["profiles"]["default"]["response_checks"] = policy.into();
+        env.set_config(&cfg).await;
+        for (name, blocked) in [
+            ("excepted", true),
+            ("allowed", policy == "all"),
+            ("temp", false),
+            ("fine", false),
+            ("tried", false),
+            ("cold", false),
+        ] {
+            let m = udp_q(env.dns(), &Q::new(&format!("{name}.ok.example"), 1)).await;
+            assert_eq!(m.ede_codes().contains(&15), blocked, "{name} {policy}");
+        }
+    }
+    let rec = env.q_record("tried.ok.example").await;
+    assert_eq!(rec["trials"][0]["bundle"], "t", "{rec}");
+    assert_eq!(rec["trials"][0]["stage"], "cname", "{rec}");
+    assert_eq!(rec["reason"]["step"], 3, "{rec}");
+    let rec = env.q_record("cold.ok.example").await;
+    assert_eq!(rec["cold_unchecked"], json!(["cold"]), "{rec}");
+    env.shutdown().await;
+}
+
 /// ER10 (edge.md §4 EDE table, D11): a CNAME rewrite built from a stale target answer carries
 /// EDE 3 with its cause: an upstream's stale answer (`stale`) and an optimistic cache hit
 /// (`optimistic`).

@@ -18,8 +18,9 @@
 //                         anything else                                -> the next is read
 //                       none decided                                   -> no rule (with or without an exception)
 //   step 4              lookup providers                               -> skipped after an allow bundle; else asked when in scope
-//   step 5              checks of the answer                           -> skipped after an allow or exception under
-//                                                                         "skip after allow"; always run under "all"
+//   step 5              checks of the answer                           -> skipped after an allow under "skip after
+//                                                                         allow"; run after no decision (an exception
+//                                                                         included), and always under "all"
 //
 // A bundle whose Explain could not be read makes everything after it unknown: the decision is
 // then "unknown", never a guess.
@@ -358,9 +359,8 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
   }
 
   // Step 5: checks of the answer.
-  const all = profile.response_checks === "all";
-  if (decision.kind === "allow" && all) could.push("This profile checks every answer: names the answer points to and its addresses are still checked against the block lists, even after an allow.");
-  if (decision.kind === "none" && decision.exception && all) could.push("This profile checks every answer: names the answer points to and its addresses are still checked against the block lists, even after an exception.");
+  if (decision.kind === "allow" && profile.response_checks === "all") could.push("This profile checks every answer: names the answer points to and its addresses are still checked against the block lists, even after an allow.");
+  if (decision.kind === "none" && decision.exception) could.push("The exception covers this name only: names the answer points to and its addresses are still checked against the block lists.");
   if (decision.kind === "none" && !decision.exception) could.push("The answer is checked too: a rule can match a name the answer points to, or an address in it.");
   // A pattern rule Explain did not read can be an exception or a block: it can change any of these statements.
   could.push(

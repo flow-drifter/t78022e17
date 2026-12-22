@@ -255,12 +255,13 @@ describe("bundles on trial, lookups and the checks of the answer", () => {
     expect(text(run({ block: ["b1"] }, { b1: none }))).toMatch(/A rule limited to certain clients does not match in this check\./);
   });
 
-  it("says when the answer is still checked after an allow or an exception (response checks: all)", () => {
+  it("says when the answer is still checked: after an exception always, after an allow under response checks: all", () => {
     const text = (p: Preview) => p.could_change.join("\n");
     expect(text(run({ allow: ["a1"], response_checks: "all" }, { a1: allow }))).toMatch(/checks every answer.*even after an allow/);
     expect(text(run({ allow: ["a1"], response_checks: "skip_after_allow" }, { a1: allow }))).not.toMatch(/checks every answer/);
-    expect(text(run({ block: ["b1"], response_checks: "all" }, { b1: exception }))).toMatch(/checks every answer.*even after an exception/);
-    expect(text(run({ block: ["b1"] }, { b1: exception }))).not.toMatch(/The answer is checked too/);
+    for (const response_checks of ["skip_after_allow", "all"] as const) {
+      expect(text(run({ block: ["b1"], response_checks }, { b1: exception }))).toMatch(/exception covers this name only.*still checked against the block lists/);
+    }
   });
 
   it("surfaces Explain's built status: same, differs when feeds changed, or not_built", () => {

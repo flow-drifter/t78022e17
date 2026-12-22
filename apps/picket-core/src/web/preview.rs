@@ -8,7 +8,7 @@ use std::rc::Rc;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming, ResponseChecks};
+use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming};
 use picket_api::logs::Refusal;
 use picket_api::unifi::{Assignment, AssignmentLease, Source};
 use picket_rules::matcher::{Outcome, host_mapping_rewrites};
@@ -1290,7 +1290,6 @@ fn evaluate(
     };
     out.winning_rule = winner;
     let allowed = decision == Outcome::Allow;
-    let exception = decision == Outcome::Exception;
     let mut answered = false;
     let mut addresses: Vec<(IpAddr, u32)> = vec![];
     out.outcome = PreviewOutcome::Answer;
@@ -1451,11 +1450,7 @@ fn evaluate(
                 ));
             }
         }
-        let check = zone.is_none()
-            && match p.response_checks {
-                ResponseChecks::All => true,
-                ResponseChecks::SkipAfterAllow => !allowed && !exception,
-            };
+        let check = zone.is_none() && p.response_checks.apply(allowed);
         if qt == 255 && zone.is_none() {
             out.outcome = PreviewOutcome::Answer;
             out.response = PreviewResponse::MinimalAny {

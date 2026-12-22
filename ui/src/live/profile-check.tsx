@@ -188,7 +188,7 @@ function collectDecisionNotes(
   for (const caveat of preview.could_change) {
     if (
       caveat.includes("private-range address") ||
-      caveat.includes("checks every answer") ||
+      caveat.includes("still checked against the block lists") ||
       caveat.includes("verdict it already gave")
     ) {
       notes.push(caveat);
@@ -550,8 +550,8 @@ export function responseCheckSkipReason(
   if (decisionKind === "unknown") {
     return "Response checks did not run because the query-name check could not be completed against current feeds.";
   }
-  if (decisionKind === "allow" || decisionKind === "none") {
-    return `Response checks are skipped after an allow or exception under this profile (${escapeControl(profile.response_checks ?? "skip_after_allow")}).`;
+  if (decisionKind === "allow") {
+    return `Response checks are skipped after an allow bundle matched under this profile (${escapeControl(profile.response_checks ?? "skip_after_allow")}).`;
   }
   return "Response checks do not run because the query-name step already decided this request.";
 }
@@ -635,14 +635,13 @@ export function ProfileBundleStepList({
   );
 }
 
+/**
+ * Whether the answer's names and addresses are checked after the query name's decision, as Core and
+ * the edge decide it (`ResponseChecks::apply` in crates/picket-api/src/edge_config.rs): always when
+ * no list decided, a blocklist exception included; after an allow bundle only under `all`.
+ */
 export function shouldRunResponseChecks(profile: ProfileDef, decision: PreviewDecision): boolean {
-  if (decision.kind === "none") {
-    return decision.exception === null || profile.response_checks === "all";
-  }
-  if (decision.kind === "allow") {
-    return profile.response_checks === "all";
-  }
-  return false;
+  return decision.kind === "none" || (decision.kind === "allow" && profile.response_checks === "all");
 }
 
 export function useAsyncCheckRunner<T>() {

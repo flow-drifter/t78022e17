@@ -769,6 +769,103 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     expect(explained().slice(before)).toEqual([query]);
   });
 
+  it.each([
+    { outcome: "exception", response_checks: "skip_after_allow", checked: true },
+    { outcome: "exception", response_checks: "all", checked: true },
+    { outcome: "allow", response_checks: "skip_after_allow", checked: false },
+    { outcome: "allow", response_checks: "all", checked: true },
+  ])("checks the answer after $outcome on the query name under $response_checks: $checked", async ({ outcome, response_checks, checked }) => {
+    const alert = {
+      id: 511,
+      kind: "category_blocked",
+      dedupe_key: "category_blocked:02:11:22:33:44:55:shop.example",
+      title: "Tablet was blocked from shop.example",
+      type: "security",
+      area: "traffic",
+      severity: "warning",
+      edge: "e-home",
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-12-18T10:00:00Z",
+      last_seen: "2026-12-18T10:00:00Z",
+      count: 1,
+      state: "open",
+      resolved_by_hand: false,
+      details: { name: "shop.example", domain: "shop.example", edge: "e-home", profile: "kids" },
+    };
+    const copy = makeEvidenceCopy({
+      id: "rec-answer",
+      qname: "shop.example",
+      qtype: "A",
+      profile: "kids",
+      reason: { step: 5, bundle: "lists", key: "tracker.example", kind: "subs", stage: "cname", value: "cdn.tracker.example" },
+    });
+    const allows = outcome === "allow";
+    const profile = {
+      id: "kids", name: "Kids", allow: ["ok"], block: ["lists"], trial_bundles: [], forward_zones: [], lookup_providers: [], response_checks,
+    };
+    const explain = (bundle: string, rules: Record<string, [string, string]>) => ({
+      method: "GET",
+      path: `/bundles/${bundle}/explain`,
+      body: (c: Call) => {
+        const name = c.query.get("name") ?? "";
+        const [result, rule] = rules[name] ?? ["none", ""];
+        return {
+          bundle, name, outcome: result, step: "query", built: "same", feed_runs: {},
+          represents: { kind: "current_feeds", head: null, built_at: null },
+          matches: rule ? [{ feed: bundle, line: 1, role: "decisive", rule }] : [],
+        };
+      },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/511", body: { alert, history: [], history_dropped: 0, device_context: null, device_id: null } },
+      {
+        method: "GET",
+        path: "/alerts/511/evidence",
+        body: { items: [copy], next_cursor: null, total: 1, examples: [], counts: {}, incomplete: false, answers: [], rule: null },
+      },
+      { method: "GET", path: "/alerts/511/evidence/rec-answer", body: { item: copy, answers: [] } },
+      { method: "GET", path: "/logs/rec-answer", refuses: true, body: () => reply(404, { error: { code: "not_found", message: "expired" } }) },
+      { method: "GET", path: "/profiles", body: { items: [profile], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [
+            { id: "ok", name: "Allowed", purpose: "allow", feeds: [{ feed: "ok" }] },
+            { id: "lists", name: "Lists", purpose: "block", feeds: [{ feed: "lists" }] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feeds", body: { items: [{ id: "ok", name: "Ok", format: "adblock" }, { id: "lists", name: "Lists", format: "adblock" }], next_cursor: null } },
+      explain("ok", allows ? { "shop.example": ["allow", "||shop.example^"] } : {}),
+      explain("lists", {
+        "shop.example": ["exception", "@@||shop.example^"],
+        "cdn.tracker.example": ["block", "||tracker.example^"],
+      }),
+    ]);
+
+    renderLive("/alerts/511/evidence/rec-answer");
+    await screen.findByRole("heading", { name: "Evidence copy · rec-answer" });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /Check current feeds/i })).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    const section = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
+    if (checked) {
+      expect(await within(section).findByRole("heading", { name: /^Response check · CNAME target/ })).toBeInTheDocument();
+      expect(within(section).getByText("||tracker.example^")).toBeInTheDocument();
+      expect(within(section).queryByText(/Response checks are skipped/)).not.toBeInTheDocument();
+    } else {
+      expect(await within(section).findByText(/Response checks are skipped after an allow bundle matched/)).toBeInTheDocument();
+      expect(within(section).queryByRole("heading", { name: /^Response check/ })).not.toBeInTheDocument();
+    }
+    expect(within(section).queryAllByText(/names the answer points to and its addresses are still checked/)).toHaveLength(checked ? 1 : 0);
+  });
+
   it("evaluates query-name ladder before answer checks (forwarded skips answer check; response_checks=all checks .local CNAME without local-name false positive; svcb 500 yields Unknown; wire_mismatch has no noise)", async () => {
     const forwardedAlert = {
       id: 503,
