@@ -475,7 +475,11 @@ pub(crate) fn slash_comment(text: &str) -> Option<&str> {
     // rules may have a comment or an option with a space.
     let word = body.split_whitespace().next().unwrap_or("");
     let is_rule = body.starts_with(word)
-        && !word.contains("://")
+        && !word.split_once("://").is_some_and(|(scheme, _)| {
+            scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+        })
         && word.contains(|c: char| c.is_alphanumeric())
         && (word.contains(['^', '|', '\\'])
             || ["$~", ".*", "*.", "/*", "*/"].iter().any(|m| word.contains(m))
@@ -815,6 +819,15 @@ mod tests {
                 assert_eq!(s.bare_names.names, 1, "{line}");
             }
         }
+        // Either spelling of a name is that name.
+        for line in ["_sip.b\u{fc}cher.com", "_sip.xn--bcher-kva.com"] {
+            let (e, _) = run(Format::Adblock, DomainsAs::Exact, line);
+            let rule = &e[0].rule;
+            assert_eq!(
+                (rule.kind, rule.key.as_str()),
+                (Kind::Name, "com.xn--bcher-kva._sip")
+            );
+        }
         // Parts of a URL, and names nobody can register.
         for line in [
             "-728x90-",
@@ -902,6 +915,7 @@ mod tests {
             "//ads[0-9]+\\.example/",
             "//banner/",
             "//cdn.example.com/ads.js",
+            "//cdn.example.com/redirect?url=https://ads.example.com^",
         ] {
             assert_eq!(slash_comment(line), None, "{line}");
             for format in [Format::Plain, Format::Hosts] {

@@ -2424,6 +2424,7 @@ function ProviderFilesTab({
       }
       return {
         ...prev,
+        formatChoices: next.size > 0 ? prev.formatChoices : {},
         sourceVersion: sourceVersionForNextSelection(prev, next),
         selectedMap: next,
         missingFiles: nextMissing,
@@ -2445,9 +2446,10 @@ function ProviderFilesTab({
       nextMissing.delete(filePath);
       return {
         ...prev,
+        formatChoices: nextMap.size > 0 ? prev.formatChoices : {},
+        manualFormats: nextManual,
         sourceVersion: sourceVersionForNextSelection(prev, nextMap),
         selectedMap: nextMap,
-        manualFormats: nextManual,
         missingFiles: nextMissing,
         batchOpen: nextMap.size > 0 ? prev.batchOpen : false,
         batchError: "",
@@ -2470,9 +2472,10 @@ function ProviderFilesTab({
       }
       return {
         ...prev,
+        formatChoices: nextMap.size > 0 ? prev.formatChoices : {},
+        manualFormats: nextManual,
         sourceVersion: sourceVersionForNextSelection(prev, nextMap),
         selectedMap: nextMap,
-        manualFormats: nextManual,
         missingFiles: nextMissing,
         batchOpen: nextMap.size > 0 ? prev.batchOpen : false,
         batchError: "",
@@ -2516,6 +2519,9 @@ function ProviderFilesTab({
       onFilesStateChange((prev) => {
         let changed = false;
         const nextMap = new Map(prev.selectedMap);
+        // What was chosen for a file was chosen for what it was before.
+        const nextManual = new Map(prev.manualFormats);
+        for (const path of byFile.keys()) nextManual.delete(path);
         for (const [path, file] of prev.selectedMap) {
           const p = byFile.get(path);
           if (!p) continue;
@@ -2531,6 +2537,7 @@ function ProviderFilesTab({
         return {
           ...prev,
           selectedMap: changed ? nextMap : prev.selectedMap,
+          manualFormats: nextManual,
           probeNotice: nextNotice,
           batchError: nextError,
         };
@@ -2923,6 +2930,7 @@ function ProviderFilesTab({
                 const empty = new Map<string, ProviderFile>();
                 return {
                   ...prev,
+                  formatChoices: {},
                   sourceVersion: sourceVersionForNextSelection(prev, empty),
                   selectedMap: empty,
                   missingFiles: new Set(),

@@ -438,7 +438,7 @@ async fn adding_an_existing_github_feed_by_url_changes_nothing() {
         &c,
         "/feed-providers",
         json!({"id": "or", "name": "o/r", "module": "github", "config": {"owner": "o", "repo": "r"},
-               "files": [{"match": "a.txt", "feed": {"format": "plain"}},
+               "files": [{"match": "a.txt", "feed": {"format": "plain", "format_options": {"bare_ips": "keep"}}},
                          {"match": "lists/*.txt", "feed": {"format": "hosts"}}]}),
     )
     .await;
@@ -4241,6 +4241,40 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["added"], json!(["http-tar-mixed"]));
+}
+
+/// A first file with nothing in it says nothing about the addresses of the one that comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_first_file_leaves_the_choice_to_the_next() {
+    use std::sync::{Arc, Mutex};
+
+    let body = Arc::new(Mutex::new("# temporarily empty\n"));
+    let serves = body.clone();
+    let srv = TestServer::start(&["lists.example"], move |_: &Seen| {
+        Reply::ok(*serves.lock().unwrap())
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let add = json!({"url": "https://lists.example/ips.txt", "provider": "ips", "feed": {"format": "plain"}});
+    let (st, v) = post(&c, "/feed-providers-add-url", add).await;
+    assert_eq!((st, v["feed"].as_str()), (StatusCode::OK, Some("ips")), "{v}");
+    wait_until("the empty run", || async {
+        newest_run(&c, "ips").await["status"] == "rejected" && !c.state.feeds.is_busy("ips")
+    })
+    .await;
+    let options = || async { get_json(&c, "/feeds/ips/resolved").await["stored"]["format_options"].clone() };
+    assert_eq!(options().await, json!({"domains_as": "subdomains"}));
+    *body.lock().unwrap() = "192.0.2.1\n198.51.100.0/24\n";
+    check_provider(&c, "ips").await;
+    wait_until("the list", || async {
+        newest_run(&c, "ips").await["status"] == "accepted" && !c.state.feeds.is_busy("ips")
+    })
+    .await;
+    assert_eq!(
+        options().await,
+        json!({"domains_as": "subdomains", "bare_ips": "keep"})
+    );
+    assert_eq!(newest_run(&c, "ips").await["added"]["ip"], 2);
 }
 
 /// A probe by hand stores what it finds and adds no feed: the next check does.

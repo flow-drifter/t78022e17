@@ -4167,7 +4167,11 @@ async fn github_presets_complete_or_say_why_not() {
             preset_pending(&c, preset).await.is_null()
         })
         .await;
-        assert_eq!(bundled(&c, provider).await, provider_feed_ids(&c, provider));
+        // The runtime loads the feed after the transaction that stored it with its bundle.
+        wait_until("the runtime's feed", || async {
+            bundled(&c, provider).await == provider_feed_ids(&c, provider)
+        })
+        .await;
     }
     // A new install whose provider points elsewhere before it lists: nothing attached.
     for p in ["oisd-big", "adguard"] {
@@ -4536,6 +4540,25 @@ async fn daily_summaries_active_counts_and_defanged_search() {
         "non-allow rule for expect_action=allow must return 422: {}",
         wrong_action.text().await.unwrap()
     );
+
+    // A line the feed would not read as a rule is refused, not stored for nothing.
+    let mix = get_json(&c, "/feeds/mix/resolved").await["stored"].clone();
+    let mut ignoring = mix.clone();
+    ignoring["format_options"]["bare_ips"] = json!("ignore");
+    update_feed(&c, "mix", ignoring).await;
+    let ignored = ui(
+        &c,
+        Method::POST,
+        "/feeds/mix/file/lines?expect_action=block&expect_rule_type=ip",
+    )
+    .header("content-type", "application/json")
+    .body(r#"{"lines":["77.83.39.188"]}"#)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(ignored.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(ignored.text().await.unwrap().contains("BareIp"));
+    update_feed(&c, "mix", mix).await;
 
     let exc = get_json(&c, "/feeds/mix/entries?q=allow[.]bad[.]example").await;
     assert_eq!(exc["items"][0]["effect"], "allow", "{exc}");

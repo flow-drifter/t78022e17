@@ -115,7 +115,8 @@ fn is_plain_token(token: &str) -> bool {
 }
 
 fn has_adblock_only_syntax(line: &str) -> bool {
-    line.starts_with("||")
+    (line.starts_with("//") && slash_comment(line).is_none())
+        || line.starts_with("||")
         || line.starts_with("@@")
         || line.starts_with('|')
         || (line.starts_with('/') && line.ends_with('/'))
@@ -609,6 +610,7 @@ mod tests {
             ("||ads.example.com^\n", Format::Adblock),
             ("@@||good.example.com^\n", Format::Adblock),
             ("//t100.ru^$third-party\n", Format::Adblock),
+            ("//cdn.example.com/ads.js\n", Format::Adblock),
             ("last.example.com\n", Format::Plain),
             ("192.0.2.1\n", Format::Plain),
         ] {

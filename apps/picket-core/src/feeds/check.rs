@@ -2136,7 +2136,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
         }
         return on_unchanged(fc, c.bytes, c.method, times, Some(new_last), seen).await;
     }
-    settle_bare_ips(state, fc.def, &c.file).await?;
+    settle_bare_ips(fc, &c.file).await?;
     let obs = obs_of(now, &times);
     // The new file's `! Expires:` is known once it is parsed: its run applies the floor
     // (feeds.md §5).
@@ -2236,28 +2236,25 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
 
 /// Stores whether a new feed keeps bare addresses, where its format was given and no probe has seen
 /// the file: it does if its first file is a list of those ([`FormatOptions::for_download`]). A feed
-/// that has read a file keeps what it does.
+/// that has accepted a file keeps what it does.
 ///
 /// [`FormatOptions::for_download`]: crate::config::model::FormatOptions::for_download
-async fn settle_bare_ips(
-    state: &SharedState,
-    def: &FeedDef,
-    file: &crate::modules::download::StagedFile,
-) -> Result<()> {
+async fn settle_bare_ips(fc: &FeedCtx<'_>, file: &StagedFile) -> Result<()> {
     use crate::config::{EntityKind, feed_live, model::FormatOptions, store as config};
     let unset = |f: &FeedDef| {
         let options = f.stored.as_ref().and_then(|s| s.get("format_options"));
         FormatOptions::default().effective(f.format).bare_ips.is_some()
             && options.and_then(|o| o.get("bare_ips")).is_none()
     };
-    if !unset(def) {
+    let (state, id) = (fc.state, fc.def.id.clone());
+    if !unset(fc.def) {
         return Ok(());
     }
-    let id = def.id.clone();
     let new = state
         .db
         .read(move |c| {
-            let sql = "SELECT NOT EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1)";
+            let sql =
+                "SELECT NOT EXISTS (SELECT 1 FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted')";
             Ok::<_, anyhow::Error>(c.query_row(sql, [&id], |r| r.get::<_, bool>(0))?)
         })
         .await?;
@@ -2269,11 +2266,17 @@ async fn settle_bare_ips(
         picket_rules::detect::detect_format_reader(|| std::fs::File::open(&path).map(std::io::BufReader::new))
     })
     .await??;
-    let (id, clock) = (def.id.clone(), state.clock.clone());
+    if found.candidates.is_empty() {
+        // Nothing in it, or no list: the next file tells.
+        return Ok(());
+    }
+    let (id, clock, source_gen) = (fc.def.id.clone(), state.clock.clone(), fc.source_gen);
     state
         .config
         .change(move |tx| {
-            let Some(before) = config::load_feed(tx, &id)?.filter(unset) else {
+            // Not for a feed that reads another source by now.
+            let current = store::source_current(tx, &id, source_gen)?;
+            let Some(before) = config::load_feed(tx, &id)?.filter(|f| current && unset(f)) else {
                 return Ok(());
             };
             let mut next = before.clone();

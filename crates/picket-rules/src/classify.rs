@@ -451,9 +451,9 @@ pub(crate) fn host_rule_items(line: &str, read: ReadOptions, rows: DomainsAs) ->
             return None;
         }
         // urlfilter reads a name with an `_` or an outer `-` as text to find anywhere in a name.
-        let literal = first.is_ascii()
-            && !is_adguard_host_name(first)
-            && crate::name::is_dns_literal(&first.to_ascii_lowercase());
+        let literal = !is_adguard_host_name(first)
+            && RuleName::parse(first)
+                .is_ok_and(|n| !is_adguard_host_name(n.as_str()) && crate::name::is_dns_literal(n.as_str()));
         if strict && !literal && !bare_hostname_candidate(first) {
             return None;
         }

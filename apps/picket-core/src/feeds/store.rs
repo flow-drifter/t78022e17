@@ -141,8 +141,6 @@ pub struct ProviderFileFormat {
     pub probed_at: Option<String>,
     /// The file's lines are addresses and CIDR blocks alone, but for a few.
     pub addresses_only: bool,
-    /// What each of `candidates` makes of the file.
-    pub previews: Vec<super::check::FormatPreview>,
 }
 
 pub fn load_provider_file_formats(
@@ -151,7 +149,7 @@ pub fn load_provider_file_formats(
 ) -> rusqlite::Result<std::collections::HashMap<String, ProviderFileFormat>> {
     let mut st = c.prepare(
         "SELECT file, detected_format, outcome, candidates_json, confirmed_format, probed_at,
-                addresses_only, previews_json
+                addresses_only
          FROM feed_provider_file_formats WHERE provider_id = ?1",
     )?;
     let rows = st.query_map([provider_id], |r| {
@@ -167,7 +165,6 @@ pub fn load_provider_file_formats(
                 confirmed_format: r.get(4)?,
                 probed_at: r.get(5)?,
                 addresses_only: r.get(6)?,
-                previews: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
             },
         ))
     })?;
@@ -177,6 +174,22 @@ pub fn load_provider_file_formats(
         out.insert(k, v);
     }
     Ok(out)
+}
+
+/// What each candidate format made of `file` when it was probed.
+pub fn provider_file_previews(
+    c: &Connection,
+    provider_id: &str,
+    file: &str,
+) -> rusqlite::Result<Vec<super::check::FormatPreview>> {
+    let json: Option<String> = c
+        .query_row(
+            "SELECT previews_json FROM feed_provider_file_formats WHERE provider_id = ?1 AND file = ?2",
+            [provider_id, file],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(json_or_default(json))
 }
 
 pub fn upsert_provider_file_probe(
