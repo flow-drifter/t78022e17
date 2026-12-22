@@ -29,7 +29,7 @@ use crate::iptables::{
     live_active_snat_targets, nat_exemption_active, verify_applied_rules_with_nat,
 };
 use crate::state::{
-    acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
+    ControllerLock, acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
 };
 use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, UnifiTransport, backstop_wan_count, provision_unifi, read_api_key,
@@ -1351,7 +1351,7 @@ pub const BACKSTOP_SNAT_WAIT_ATTEMPTS: usize = 15;
 /// Polls local kernel iptables/ipsets until every IP in `desired_set` is covered by an active
 /// Layer 2 SNAT backstop rule on each provisioned WAN uplink, returning the gaps left after the
 /// wait.
-pub fn wait_backstop_snat(
+fn wait_backstop_snat(
     cfg: &GuardConfig,
     desired_set: &BTreeSet<Ipv4Addr>,
     provisioned_wans: usize,
@@ -1370,6 +1370,42 @@ pub fn wait_backstop_snat(
         },
         || std::thread::sleep(Duration::from_secs(1)),
     )
+}
+
+/// Waits for the kernel after a provision under `lock`, then forgets the earlier SNAT targets it
+/// replaced (or an earlier provision did, whose rules drained after its wait). Returns the gaps
+/// left. Replaced targets still loaded stay recorded until a later provision finds them gone.
+pub fn settle_backstop_snat(
+    lock: &ControllerLock,
+    cfg: &GuardConfig,
+    desired_set: &BTreeSet<Ipv4Addr>,
+    state_path: &Path,
+) -> Result<BackstopSnatGaps> {
+    let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
+    let in_use = cfg.backstop.blackhole_ipv4;
+    Ok(settle_backstop_snat_with(
+        state_path,
+        in_use,
+        || wait_backstop_snat(cfg, desired_set, provisioned_wans),
+        |replaced| forget_live_converged_snat_targets(lock, state_path, replaced, Some(in_use)),
+    ))
+}
+
+/// While `wait` reports gaps, UniFi may not have loaded the current rules, so the kernel does not
+/// show yet which earlier targets are gone for good: none is forgotten.
+pub(crate) fn settle_backstop_snat_with(
+    state_path: &Path,
+    in_use: Ipv4Addr,
+    wait: impl FnOnce() -> BackstopSnatGaps,
+    forget: impl FnOnce(&BTreeSet<Ipv4Addr>) -> Result<BTreeSet<Ipv4Addr>>,
+) -> BackstopSnatGaps {
+    let gaps = wait();
+    if gaps.is_complete()
+        && let Err(err) = replaced_snat_targets(state_path, in_use).and_then(|replaced| forget(&replaced))
+    {
+        eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
+    }
+    gaps
 }
 
 fn wait_backstop_snat_with<F, S>(
@@ -1480,22 +1516,7 @@ fn refresh_backstop_snat(
         force_recreate: true,
     };
     provision_unifi(cfg, &mut client, opts, &local_ips, Some(state_path))?;
-    // Read, still under the controller lock, the earlier targets provisioning replaced and the
-    // WANs it provisioned.
-    let replaced = replaced_snat_targets(state_path, cfg.backstop.blackhole_ipv4);
-    let provisioned_wans = backstop_wan_count(&load_ledger(state_path)?);
-    // The controller is done; wait for the kernel without holding the lock.
-    drop(lock);
-
-    let gaps = wait_backstop_snat(cfg, &desired_set, provisioned_wans);
-    // Also forget targets an earlier provision replaced whose rules drained after its wait.
-    let forgotten = replaced.and_then(|replaced| {
-        forget_live_converged_snat_targets(state_path, &replaced, Some(cfg.backstop.blackhole_ipv4))
-    });
-    if let Err(err) = forgotten {
-        eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
-    }
-    Ok(gaps)
+    settle_backstop_snat(&lock, cfg, &desired_set, state_path)
 }
 
 pub fn unknown_backstop_coverage_message(reason: &str) -> String {

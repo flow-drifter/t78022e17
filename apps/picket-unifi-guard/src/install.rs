@@ -1018,7 +1018,7 @@ pub fn run_uninstall(
     }
 
     if let Some((controller_lock, gone)) = removal {
-        if let Err(err) = remove_guard_chains(state_path, &gone) {
+        if let Err(err) = remove_guard_chains(controller_lock.as_ref(), state_path, &gone) {
             errors.push(format!("{err:#}"));
         }
         // Release the controller lock before lock-file cleanup, which leaves a held lock file in place.
