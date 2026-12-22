@@ -24,7 +24,7 @@ export function cancelledLabel(item: Pick<CancellerItem, "cancelled" | "proven" 
 }
 
 /** Why no block of the bundle can carry an exception. */
-const CAUSES: Record<NonNullable<CancellerItem["cause"]>, string> = {
+export const CAUSES: Record<NonNullable<CancellerItem["cause"]>, string> = {
   conditional: "It applies only to some query types, clients or tags, or names $denyallow exceptions",
   regex: "It is a regular expression",
   wildcard: "Its wildcard doesn't end with a fixed name of at least two labels",

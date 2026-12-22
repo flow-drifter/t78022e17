@@ -21,6 +21,7 @@ pub mod decode;
 mod delivery;
 pub mod evidence;
 pub mod ingest;
+pub mod overblock;
 pub mod partition;
 pub mod protection;
 pub mod query;

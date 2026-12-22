@@ -15,6 +15,7 @@ import { useEntities } from "@/api/queries/entities";
 import { useBundleSafetyFindings, useFeedStatus } from "@/api/queries/lists";
 import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef } from "@/api/types";
 import { ruleFor } from "@/features/bundles/rule";
+import { stageText } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
 import { formatBytes } from "@/lib/format";
 import { isIpAddress } from "@/lib/ip";
@@ -23,7 +24,7 @@ import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
-import { BundleCancellations } from "./alert-cancellations";
+import { BundleCancellations, CAUSES } from "./alert-cancellations";
 import { PublicSuffixGuardrail } from "./alert-public-suffixes";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
 import {
@@ -1482,6 +1483,115 @@ export function BundleGuardrailSection({
           )}
           {feedId && (
             <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+          )}
+        </Section>
+      )}
+    </>
+  );
+}
+
+/** One of the two rules a `possible_overblock` alert names: its text and line. */
+function overblockRule(rule: Record<string, unknown>): ReactNode {
+  const text = strVal(rule, "text");
+  const line = numVal(rule, "line");
+  if (!text) return undefined;
+  return (
+    <>
+      <code>{escapeControl(text)}</code>
+      {line !== undefined && ` (line ${fmt(line)})`}
+    </>
+  );
+}
+
+/**
+ * A block that the deciding feed's own exception covers, as core found it in logged queries
+ * (docs/decisions/0320): which of the two causes, the two rules, the deciding hop, how often and
+ * the first records.
+ */
+export function PossibleOverblockSection({
+  alert,
+  kindInfo,
+  flagged,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const policy = strVal(d, "cause") === "answer_policy";
+  const hop = asRecord(d.hop);
+  const hopValue = strVal(hop, "value");
+  const unsupported = strVal(d, "unsupported");
+  const lastHit = strVal(d, "last_hit_at");
+  const profileId = strVal(d, "profile");
+  const bundleId = alert.bundle ?? strVal(d, "bundle");
+  const feedId = alert.feed ?? strVal(d, "feed");
+  const examples = objArray(d, "examples");
+  const rows: FactRow[] = [
+    {
+      label: "Cause",
+      value: policy
+        ? "The feed exempts the name that was asked for, and its own rules still check the answer"
+        : "The shared bundle can't apply this exception of the feed",
+    },
+    { label: "Exception", value: overblockRule(asRecord(d.exception)) },
+    { label: "Block", value: overblockRule(asRecord(d.block)) },
+  ];
+  if (!policy && unsupported && Object.hasOwn(CAUSES, unsupported)) {
+    rows.push({ label: "Why it isn't applied", value: CAUSES[unsupported as keyof typeof CAUSES] });
+  }
+  if (hopValue) {
+    rows.push({
+      label: "Blocked at",
+      value: `${displayText(hopValue, flagged)}, ${stageText(strVal(hop, "stage"))}`,
+    });
+  }
+  rows.push(
+    { label: "Answers that would otherwise pass", value: fmt(numVal(d, "answers") ?? 0) },
+    { label: "Blocked before an answer", value: fmt(numVal(d, "queries") ?? 0) },
+  );
+  if (lastHit) rows.push({ label: "Last hit", value: timestamp(lastHit) });
+
+  return (
+    <>
+      <Section title={policy ? "Expected difference of answer policy" : "Possible overblock"}>
+        <FactList rows={rows} />
+        <p className="under">
+          {policy
+            ? "An exception lets a name through its own feed. It does not stop that feed, or any other, from checking the answer. Nothing else blocked these answers."
+            : "Core replayed each logged answer with the feed's rules read as one list. Nothing else blocked them. A query blocked before it was resolved has no answer to check."}
+        </p>
+        {examples.length > 0 && (
+          <div className="run-detail-block">
+            <strong>First queries ({fmt(examples.length)} recorded)</strong>
+            <ul className="sample-list">
+              {examples.map((e) => {
+                const record = strVal(e, "record");
+                const at = strVal(e, "at");
+                return (
+                  <li key={record ?? `${strVal(e, "name")}-${at}`}>
+                    <code>{displayText(strVal(e, "name") ?? "", flagged)}</code>
+                    {at && <> · {timestamp(at)}</>}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        )}
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {(bundleId || feedId || profileId) && (
+        <Section title="Related items">
+          {bundleId && (
+            <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
+          )}
+          {feedId && (
+            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+          )}
+          {profileId && (
+            <VerifiedEntityRow kind="profiles" id={profileId} page="profiles" meta="Profile" icon={<Settings size={16} />} go={go} />
           )}
         </Section>
       )}

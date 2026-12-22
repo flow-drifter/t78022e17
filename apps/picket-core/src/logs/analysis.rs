@@ -1727,6 +1727,9 @@ fn apply_attribution_in(
     if let Some((bundle, key)) = &fx.key_hit {
         key_hit_in(tx, bundle, key, &r.ts)?;
     }
+    for c in &fx.attribution.comparisons {
+        super::overblock::raise_in(alerts, tx, model, r, c, ch)?;
+    }
     // category_blocked (core.md §9): a block by a rule attribution finds (decisive or also
     // matched) in a feed whose category the profile alerts on.
     if r.decision() == Some(picket_api::logs::Decision::Block)

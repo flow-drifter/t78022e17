@@ -29,6 +29,7 @@ import type {
   UnifiClientView,
 } from "@/api/types";
 import { asReason, reasonWords } from "@/features/queries/reason";
+import { comparisonCause, comparisonOutcome } from "@/features/queries/comparison";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { displayValue, escapeControl } from "@/lib/text";
@@ -772,6 +773,21 @@ function QueryAttributionBlock({ attr }: Readonly<{ attr: NonNullable<LogDetail[
         </details>
       ) : (
         attr.state === "complete" && <p>No attributed rules matched.</p>
+      )}
+      {attr.comparisons.length > 0 && (
+        <details open>
+          <summary>Compared with the feed's own exceptions ({fmt(attr.comparisons.length)})</summary>
+          {attr.comparisons.map((c, i) => (
+            <div key={`${c.cause}:${c.exception.entry}:${i}`}>
+              <small>
+                {escapeControl(c.feed)}
+                {c.exception.line != null ? ` · line ${fmt(c.exception.line)}` : ""} · {comparisonCause(c)}
+              </small>
+              <code className="rule">{escapeControl(c.exception.text)}</code>
+              <p>{escapeControl(comparisonOutcome(c))}</p>
+            </div>
+          ))}
+        </details>
       )}
     </>
   );

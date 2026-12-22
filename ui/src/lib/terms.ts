@@ -681,6 +681,7 @@ export const ALERT_KIND: Record<string, string> = {
   edge_external_health_failed: "An edge's external health check failed",
   edge_external_health_repaired: "An edge's external health check repaired drift",
   edge_ap_guard_deploy_failed: "AP guard deployment failed",
+  possible_overblock: "Block that a feed's own exception covers",
   proxy_unreachable: "Core cannot reach a proxy",
   edge_ssd_unavailable: "An edge's disk is unavailable",
   edge_diag_off_ssd: "An edge's diagnostics are off its SSD",

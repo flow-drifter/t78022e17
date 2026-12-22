@@ -7,6 +7,7 @@ mod attribution;
 mod evidence;
 mod evidence_capture;
 mod integrated_replay;
+mod overblock;
 mod progress;
 mod query_preview;
 mod retro_probes;

@@ -205,6 +205,7 @@ function detailOf(s: DemoState, r: LogRecord) {
           decisive: [3, listed.bundle],
           self_check: "ok",
           unavailable: [],
+          comparisons: [],
           matches: [{ bundle: listed.bundle, feed: listed.feed, text: listed.rule, line: listed.line, format: "adblock", role: "decisive", rule_type: "dns", stage: "query", value: r.qname, entry: 1 }],
         }
       : null,

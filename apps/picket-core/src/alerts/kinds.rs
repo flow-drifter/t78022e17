@@ -1329,6 +1329,18 @@ pub const KINDS: &[KindDef] = &[
         Raised,
     ),
     k(
+        "possible_overblock",
+        O,
+        L,
+        "Block that a feed's own exception would prevent",
+        "Logged queries were blocked by a feed whose own exception covers them. Either the shared bundle can't apply the exception, and the answer or name would otherwise pass; or the feed exempts the query name and its rules still blocked the answer, which is expected. The alert's details say which, with the rules, the deciding hop and example queries.",
+        Now(
+            "Raised when the analysis of logged queries finds the first such block; later ones add to its count.",
+        ),
+        ByHand,
+        Raised,
+    ),
+    k(
         "wire_mismatch",
         O,
         H,
@@ -1698,7 +1710,7 @@ mod tests {
             .filter(|d| d.resolves == ByHand)
             .map(|d| d.kind)
             .collect();
-        assert_eq!(by_hand.len(), 18, "{by_hand:?}");
+        assert_eq!(by_hand.len(), 19, "{by_hand:?}");
     }
 
     /// Every edge condition's alert waits for its delay (`edges::status::condition_alerts`

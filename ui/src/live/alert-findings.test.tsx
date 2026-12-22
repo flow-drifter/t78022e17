@@ -44,7 +44,7 @@ function makeDetail(overrides: Partial<AlertDetail["alert"]>): AlertDetail {
 }
 
 describe("Alert catalogue fixture sync (#1332 check 2)", () => {
-  it("matches the OpenAPI alert kind enum with all 93 kinds", () => {
+  it("matches the OpenAPI alert kind enum with all 94 kinds", () => {
     const params = openapi.paths["/api/ui/v1/alerts"].get.parameters;
     const kindParam = params.find((p) => "name" in p && p.name === "kind");
     const enumKinds =
@@ -53,7 +53,7 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
         : [];
     const fixtureKinds = alertKindsFixture.map((k) => k.kind).sort((a, b) => a.localeCompare(b));
     expect(fixtureKinds).toEqual(enumKinds);
-    expect(fixtureKinds).toHaveLength(93);
+    expect(fixtureKinds).toHaveLength(94);
     for (const expected of [
       "guard_missing",
       "network_cleanup_failed",
@@ -507,6 +507,69 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       "href",
       "/providers/p-oisd/files",
     );
+  });
+
+  it("renders possible_overblock with its rules, deciding hop, counts and first queries, and the policy difference apart", async () => {
+    const details = {
+      profile: "p-kids",
+      bundle: "b-main",
+      feed: "f-block",
+      exception: { text: "@@||ok.cond.example^$dnstype=CNAME", line: 2, id: "0123456789abcdef" },
+      block: { text: "||cond.example^", line: 1 },
+      hop: { stage: "cname", value: "ok.cond.example" },
+      last_hit_at: "2026-12-19T09:30:00Z",
+      examples: [
+        { record: "r-1", at: "2026-12-19T09:00:00Z", name: "www.shop.example", qtype: "A", stage: "cname", value: "ok.cond.example", result: "pass" },
+      ],
+    };
+    const unsupported = makeDetail({
+      id: 141,
+      kind: "possible_overblock",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      feed: "f-block",
+      title: "Feed f-block in bundle b-main blocked an answer that its own exception allows",
+      details: { ...details, cause: "unsupported_exception", unsupported: "conditional", answers: 7, queries: 2 },
+    });
+    const policy = makeDetail({
+      id: 142,
+      kind: "possible_overblock",
+      type: "operational",
+      area: "lists",
+      severity: "info",
+      bundle: "b-main",
+      feed: "f-block",
+      title: "Feed f-block in bundle b-main blocked the answer of a name it exempts",
+      details: { ...details, cause: "answer_policy", unsupported: null, answers: 3, queries: 0 },
+    });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [unsupported.alert, policy.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/141", body: unsupported },
+      { method: "GET", path: "/alerts/142", body: policy },
+      { method: "GET", path: "/bundles", body: { items: [{ id: "b-main", name: "Main Block" }], next_cursor: null } },
+      { method: "GET", path: "/feeds", body: { items: [{ id: "f-block", name: "Block Feed" }], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [{ id: "p-kids", name: "Kids" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/141");
+    expect(await screen.findByText("Possible overblock")).toBeInTheDocument();
+    expect(screen.getByText("@@||ok.cond.example^$dnstype=CNAME")).toBeInTheDocument();
+    expect(screen.getByText("||cond.example^")).toBeInTheDocument();
+    expect(screen.getByText(/It applies only to some query types, clients or tags/)).toBeInTheDocument();
+    expect(screen.getByText(/ok\.cond\.example, a name the answer pointed to \(CNAME\)/)).toBeInTheDocument();
+    expect(screen.getByText("Answers that would otherwise pass").nextElementSibling).toHaveTextContent("7");
+    expect(screen.getByText("Blocked before an answer").nextElementSibling).toHaveTextContent("2");
+    expect(screen.getByText("www.shop.example")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Main Block.*Bundle/i })).toHaveAttribute("href", "/bundles/b-main");
+    expect(screen.getByRole("link", { name: /Block Feed.*Feed/i })).toHaveAttribute("href", "/feeds/f-block");
+    expect(screen.getByRole("link", { name: /Kids.*Profile/i })).toHaveAttribute("href", "/profiles/p-kids");
+
+    cleanup();
+    renderLive("/alerts/142");
+    expect(await screen.findByText("Expected difference of answer policy")).toBeInTheDocument();
+    expect(screen.getByText(/its own rules still check the answer/)).toBeInTheDocument();
+    expect(screen.queryByText("Why it isn't applied")).not.toBeInTheDocument();
   });
 
   it("renders bundle_build_failed error and previous retention, safety_finding, safety_check_incomplete, and bundle_guardrail variants", async () => {

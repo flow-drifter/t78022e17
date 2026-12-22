@@ -1187,6 +1187,9 @@ pub struct AttributionView {
     pub self_check_reason: Option<String>,
     /// The versions or feed runs that are gone (state `unavailable`).
     pub unavailable: Vec<super::attribution::UnavailableView>,
+    /// For a block: what a change to the deciding feed alone would have done to the recorded
+    /// answer (`docs/decisions/0320-overblocks-seen-in-traffic.md`). Empty where none applies.
+    pub comparisons: Vec<super::overblock::Comparison>,
 }
 
 /// A would-block of a trial bundle on the record.
@@ -1784,6 +1787,7 @@ pub fn detail(
                     self_check: a.self_check,
                     self_check_reason: a.self_check_reason,
                     unavailable: a.unavailable,
+                    comparisons: a.comparisons,
                 }
             })
     } else {

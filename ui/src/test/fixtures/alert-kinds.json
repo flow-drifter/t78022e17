@@ -2232,6 +2232,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "possible_overblock",
+  "title": "Block that a feed's own exception would prevent",
+  "description": "Logged queries were blocked by a feed whose own exception covers them. Either the shared bundle can't apply the exception, and the answer or name would otherwise pass; or the feed exempts the query name and its rules still blocked the answer, which is expected. The alert's details say which, with the rules, the deciding hop and example queries.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when the analysis of logged queries finds the first such block; later ones add to its count."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
+  },
+  "from_query_records": true,
+  "keeps_evidence": false
+ },
+ {
   "kind": "wire_mismatch",
   "title": "Logged answer doesn't match",
   "description": "A reply core rebuilt from the logged answer differs from what the edge reported.",
