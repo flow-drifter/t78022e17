@@ -379,8 +379,8 @@ async fn a_forced_re_send_after_an_address_move_that_fails_is_compared_by_a_reco
     assert_eq!(shortened, [k]);
 }
 
-/// An address leaves device a, whose answer's `ensure` (720 s) for a key the map doesn't hold is
-/// out, for device b. b holds a grant of `left` seconds for the key's destination (`None`: none)
+/// An address leaves device a, whose answer's `ensure` (720 s) for a key is out, for device b. The
+/// map holds no entry for the key, or a's shorter one ([`moved_from`]). b holds a grant of `left` seconds for the key's destination (`None`: none)
 /// and one for another destination, whose key nothing is out for.
 struct Move {
     c: Arc<FwClient>,
@@ -394,18 +394,29 @@ struct Move {
 
 const B: Mac = [0x02, 0, 0, 0, 0, 2];
 
-/// `retaken`: b's own answer takes a's flight over before the neighbour event.
+/// A move without an entry for the key. `retaken`: b's own answer takes a's flight over before
+/// the neighbour event.
 fn moved(left: Option<u64>, retaken: bool) -> Move {
+    moved_from(None, left, retaken)
+}
+
+/// [`moved`], the map holding a's unconfirmed entry (its set is being refilled, say) with `held`
+/// seconds left.
+fn moved_from(held: Option<u64>, left: Option<u64>, retaken: bool) -> Move {
     let (c, mut rx, d) = super::confirm::manual();
     let k = pkey("192.168.1.50", "100.64.1.9");
     let unrelated = pkey("192.168.1.50", "100.64.1.10");
     let ip = k.src.unwrap();
     c.neighbours.replace(&[(ip, MAC)]);
     c.neighbour_event(NeighbourEvent::Gained { mac: MAC, ip });
+    let now = c.now_s();
+    if let Some(held) = held {
+        unconfirmed(&c, k, now, held);
+    }
     let answer = ensure_mac(&c, ip, MAC, k.dst, 600).now_or_never();
     assert!(answer.is_none(), "a's answer waits");
-    assert!(c.shadow().get(&k).is_none(), "the map holds no entry for the key");
-    let now = c.now_s();
+    let exp = c.shadow().get(&k).map(shadow::Entry::exp);
+    assert_eq!(exp, held.map(|h| now + h), "the entry is as it was");
     if let Some(left) = left {
         assert!(c.shadow().grant(B, k.set, k.dst, now + left));
     }
@@ -426,6 +437,13 @@ fn moved(left: Option<u64>, retaken: bool) -> Move {
         unrelated,
         ops,
     }
+}
+
+/// Device a's entry for `k`, which the kernel may lack, with `held` seconds left at `now`.
+fn unconfirmed(c: &FwClient, k: FwKey, now: u64, held: u64) {
+    let mut sh = c.shadow();
+    sh.upsert(k, now + held, None, owner_of(&device()), now);
+    sh.unconfirm(&k);
 }
 
 impl Move {
@@ -638,4 +656,140 @@ async fn an_ack_from_before_a_removal_leaves_the_entry_made_since_to_the_reconci
     let dump = [(SetId::P4, vec![])];
     let d = reconcile_diff(&c.shadow(), &dump, c.now_s(), start, &Default::default());
     assert_eq!(d.short, [k], "the kernel lacks it");
+}
+
+/// The map holds the previous owner's entry (180 s) while that owner's longer `ensure` is out, and
+/// the new owner's answer comes before the neighbour event: it brings the entry to its own grant,
+/// a longer one with a plain `ensure`, an equal one with none, and takes the flight over. With
+/// the replies lost, a reconcile that starts within the second the key changed brings the kernel
+/// back to the new owner's expiry, as it does after a shorter grant's shortening is lost.
+#[tokio::test]
+async fn a_takeover_of_an_existing_entry_lost_with_its_ensure_is_compared_by_a_reconcile_at_once() {
+    // What goes out for the key behind the first `ensure`: whether each op is a shortening.
+    let cases: [(u64, &[bool]); 3] = [(240, &[false]), (180, &[]), (165, &[true])];
+    for (left, behind) in cases {
+        let mut m = moved_from(Some(180), Some(left), true);
+        {
+            let inflight = m.c.inflight();
+            let f = inflight.get(&m.k).unwrap();
+            assert!(
+                !f.revoked && f.generation == 1,
+                "{left}: taken over before the event"
+            );
+            assert_eq!(f.dns_owner, Some(owner_of_mac(&B)));
+        }
+        let ops = m.ops.iter().skip(1).filter(|op| op.key == m.k);
+        let sent: Vec<bool> = ops.map(|op| op.shortening).collect();
+        assert_eq!(sent, behind, "{left}");
+        let exp = m.c.live_exp(&m.k).unwrap();
+        let start = m.changed();
+        assert_eq!(m.diff(start, 720), Diff::default(), "{left}: in flight");
+        m.lose();
+        assert!(m.c.inflight().is_empty());
+        let d = m.diff(start, 720);
+        assert_eq!(d.shortenings, [(m.k, exp)], "{left}");
+        assert_eq!((d.longer, d.unknown, d.missing), (1, 0, 0), "{left}: {d:?}");
+        let left = u32::try_from(exp - m.c.now_s()).unwrap();
+        assert_eq!(m.diff(start, left), Diff::default(), "within the tolerance");
+        let unrelated = m.c.shadow().get(&m.unrelated).unwrap().changed;
+        assert!(
+            u64::from(unrelated) >= start,
+            "nothing was out for the unrelated key"
+        );
+    }
+}
+
+/// The same takeover with the replies delivered: the new owner's answer waits for the correction
+/// that follows the first ack, and a longer grant made meanwhile is what that correction carries.
+/// Neither the first ack nor an older dump takes the grant back.
+#[tokio::test]
+async fn a_takeover_of_an_existing_entry_waits_for_its_correction_and_keeps_a_later_grant() {
+    for (left, later) in [(240, None), (180, None), (240, Some(1200)), (180, Some(1200))] {
+        let mut m = moved_from(Some(180), Some(left), true);
+        let start = m.changed();
+        let waits = m.c.inflight().get(&m.k).unwrap().tx.subscribe();
+        if later.is_some() {
+            m.c.set_allow(&[m.k], later);
+        }
+        let exp = m.c.live_exp(&m.k).unwrap();
+        assert!(later.is_none_or(|secs| exp >= start + secs));
+        let mut ops = std::mem::take(&mut m.ops);
+        ops.extend(std::iter::from_fn(|| m.rx.try_recv().ok()));
+        for op in ops {
+            m.c.complete(op, &OpResult::Ok);
+        }
+        let fix = m.rx.try_recv().unwrap();
+        assert!(fix.key == m.k && fix.record.is_some() && fix.shortening);
+        assert_eq!(fix.record.unwrap().sent_exp, exp, "{left} {later:?}");
+        assert!(m.rx.try_recv().is_err(), "one correction");
+        assert!(waits.borrow().is_none(), "the answer waits for it");
+        assert!(!m.c.shadow().get(&m.k).unwrap().held(exp));
+        assert_eq!(m.diff(start, 720), Diff::default(), "in flight");
+        m.c.complete(fix, &OpResult::Ok);
+        let res = waits.borrow().clone().expect("the correction's ack settles it");
+        assert!(res.result == OpResult::Ok && res.generation == 1);
+        assert!(m.c.shadow().get(&m.k).unwrap().held(exp));
+        assert_eq!(m.c.live_exp(&m.k), Some(exp));
+        assert!(m.c.inflight().is_empty());
+        assert_eq!(m.diff(start, 720), Diff::default(), "changed since");
+    }
+}
+
+/// A longer grant queued behind the takeover whose replies are lost: once acked it isn't judged by
+/// a dump begun before, and lost as well it is what the reconcile sends.
+#[tokio::test]
+async fn a_grant_behind_a_lost_takeover_of_an_existing_entry_stands() {
+    for (left, acked) in [(240, true), (180, true), (240, false), (180, false)] {
+        let mut m = moved_from(Some(180), Some(left), true);
+        let start = m.changed();
+        m.c.set_allow(&[m.k], Some(1200));
+        let grant = m.rx.try_recv().unwrap();
+        assert!(grant.key == m.k && !grant.shortening);
+        let exp = m.c.live_exp(&m.k).unwrap();
+        m.lose();
+        let res = if acked {
+            OpResult::Ok
+        } else {
+            OpResult::Unreachable
+        };
+        m.c.complete(grant, &res);
+        assert_eq!(m.c.live_exp(&m.k), Some(exp));
+        assert_eq!(m.c.shadow().get(&m.k).unwrap().held(start + 1200), acked);
+        let d = m.diff(start, 720);
+        if acked {
+            assert_eq!(d, Diff::default(), "{left}");
+        } else {
+            assert_eq!((d.short, d.shortenings), (vec![m.k], vec![]), "{left}");
+        }
+    }
+}
+
+/// Control: with nothing out for the key when the new owner's answer comes, a lost reply leaves
+/// the key changed when it was, and a dump begun within that second doesn't judge it.
+#[tokio::test]
+async fn an_existing_entry_with_nothing_out_at_the_move_stays_recently_changed() {
+    for left in [240, 180] {
+        let (c, mut rx, _d) = super::confirm::manual();
+        let k = pkey("192.168.1.50", "100.64.1.13");
+        let ip = k.src.unwrap();
+        c.neighbours.replace(&[(ip, MAC)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: MAC, ip });
+        let now = c.now_s();
+        unconfirmed(&c, k, now, 180);
+        assert!(c.shadow().grant(B, k.set, k.dst, now + left));
+        c.neighbours.replace(&[(ip, B)]);
+        let answer = ensure_mac(&c, ip, B, k.dst, 30).now_or_never();
+        assert!(answer.is_none(), "b's answer waits on its own `ensure`");
+        c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+        let start = u64::from(c.shadow().get(&k).unwrap().changed);
+        while let Ok(op) = rx.try_recv() {
+            assert!(!op.shortening);
+            c.complete(op, &OpResult::Unreachable);
+        }
+        assert!(c.inflight().is_empty());
+        assert_eq!(c.live_exp(&k), Some(now + left));
+        let dump = [(SetId::P4, vec![(k, 720)])];
+        let d = reconcile_diff(&c.shadow(), &dump, c.now_s(), start, &Default::default());
+        assert_eq!(d, Diff::default(), "{left}");
+    }
 }

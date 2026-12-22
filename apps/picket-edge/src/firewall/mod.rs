@@ -2363,8 +2363,11 @@ impl FwClient {
             // kernel's longer entry for the reconcile that follows, which skips keys changed
             // since its dump began, in whole seconds: one at once would skip this key, so let it
             // compare the key. A later change stamps the key again, and so does the ack of an
-            // `ensure` queued behind this one ([`Shadow::landed`]).
-            if op.shortening && *res != OpResult::Ok {
+            // `ensure` queued behind this one ([`Shadow::landed`]). An answer's `ensure` whose ack
+            // a correction would have followed is no different: the kernel may hold its longer
+            // expiry (the previous owner's, after a takeover), and no correction comes now.
+            let uncorrected = flight.as_ref().is_some_and(Flight::awaits_correction);
+            if (op.shortening || uncorrected) && *res != OpResult::Ok {
                 sh.mark_seeded(&op.key);
             }
             let shorten_seq = sh.key_shorten_seq(&op.key);
