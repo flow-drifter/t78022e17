@@ -1379,8 +1379,9 @@ function PatternNotice({
   const { notify } = useLiveSession();
   const budget = notice.recommended_mib;
   const pending = bundle.pattern_budget_mib !== notice.budget_mib;
+  const noun = notice.dropped === 1 ? "pattern" : "patterns";
   const title = notice.dropped
-    ? `${fmt(notice.dropped)} pattern${notice.dropped === 1 ? "" : "s"} left out of the build`
+    ? `${fmt(notice.dropped)} ${noun} left out of the build`
     : `Patterns use ${notice.used_percent.toFixed(1)}% of their allowance`;
   async function apply() {
     if (!budget) return;
@@ -1397,9 +1398,11 @@ function PatternNotice({
     <Note severity={notice.dropped ? "critical" : "warning"} title={title}
       action={alertId != null && <a className="text-link" {...go.link("alerts", String(alertId))}>View alert <ArrowUpRight size={14} /></a>}>
       <p>{notice.dropped ? "These rules can’t match." : "If feeds grow, some rules may be left out."}</p>
-      {pending ? <p>Budget changed. Waiting for the next build.</p> : budget == null ? (
+      {pending && <p>Budget changed. Waiting for the next build.</p>}
+      {!pending && budget == null && (
         <p>Review the member feeds in Settings to reduce the number of patterns.</p>
-      ) : (
+      )}
+      {!pending && budget != null && (
         <button type="button" className="text-link" disabled={building || save.isPending} onClick={() => void apply()}>
           Use {fmt(budget)} MiB and rebuild
         </button>
