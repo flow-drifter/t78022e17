@@ -1389,6 +1389,11 @@ impl BundleAt {
         Some((hot, cold))
     }
 
+    /// True while a cold shard is mid-move: its keys come from two heads.
+    pub fn cold_moving(&self) -> bool {
+        self.cold.iter().any(|(_, heads)| heads.len() > 1)
+    }
+
     fn ip_version(&self, ip: IpAddr) -> Option<&VersionInfo> {
         let id = match picket_rules::ip::canonical_ip(ip) {
             IpAddr::V4(v4) => format!("v4/{}", v4.octets()[0]),
