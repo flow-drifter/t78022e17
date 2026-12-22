@@ -1691,6 +1691,13 @@ interface BatchFormatOptions {
   bare_ips?: BareIps;
 }
 
+/** What a line that is only a name matches; `*.name` leaves out the name itself unless subdomains are covered. */
+function bareNameExample(line: string, domainsAs: DomainsAs): string {
+  const name = escapeControl(line.replace(/^\*\./, ""));
+  if (domainsAs === "subdomains") return `${name} and www.${name} match`;
+  return line.startsWith("*.") ? `www.${name} matches, ${name} does not` : `${name} matches, www.${name} does not`;
+}
+
 function FilePreviewFacts({
   preview,
   chosen,
@@ -1710,14 +1717,7 @@ function FilePreviewFacts({
       value: bare ? bareNamesText(bare) : "No lines that are only a name",
     });
     if (example) {
-      const name = escapeControl(example.replace(/^\*\./, ""));
-      const exact = example.startsWith("*.")
-        ? `www.${name} matches, ${name} does not`
-        : `${name} matches, www.${name} does not`;
-      rows.push({
-        label: "For example",
-        value: domainsAs === "subdomains" ? `${name} and www.${name} match` : exact,
-      });
+      rows.push({ label: "For example", value: bareNameExample(example, domainsAs) });
     }
   }
   if (has.includes("bare_ips") && parse.bare_ips) {
