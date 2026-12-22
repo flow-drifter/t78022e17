@@ -197,6 +197,23 @@ def _build_https_opener() -> urllib.request.OpenerDirector:
     return opener
 
 
+def _handle_request_error(
+    path: str, exc: urllib.error.URLError | ConnectionResetError, retries: int
+) -> None:
+    """Return only if this GET can be retried within the shared retry limit."""
+    if isinstance(exc, urllib.error.HTTPError):
+        # Gateway responses can include upstream details that do not belong in CI logs.
+        exc.close()
+        if exc.code not in (502, 503, 504) or retries >= HTTP_MAX_RETRIES:
+            raise SonarApiError(f"SonarQube Cloud API HTTP {exc.code} for {path}", status=exc.code) from exc
+        return
+
+    # urllib wraps resets during open, but a response read can raise one directly.
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if not isinstance(reason, ConnectionResetError) or retries >= HTTP_MAX_RETRIES:
+        raise SonarApiError(f"SonarQube Cloud API request failed for {path}: {exc}") from exc
+
+
 def sonar_get_json(
     path: str,
     params: dict[str, str],
@@ -228,16 +245,8 @@ def sonar_get_json(
         try:
             with opener.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
                 return json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            # Gateway responses can include upstream details that do not belong in CI logs.
-            exc.close()
-            if exc.code not in (502, 503, 504) or retries >= HTTP_MAX_RETRIES:
-                raise SonarApiError(f"SonarQube Cloud API HTTP {exc.code} for {path}", status=exc.code) from exc
         except (urllib.error.URLError, ConnectionResetError) as exc:
-            # urllib wraps resets during open, but a response read can raise one directly.
-            reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-            if not isinstance(reason, ConnectionResetError) or retries >= HTTP_MAX_RETRIES:
-                raise SonarApiError(f"SonarQube Cloud API request failed for {path}: {exc}") from exc
+            _handle_request_error(path, exc, retries)
         retries += 1
         time.sleep(retries)
 
