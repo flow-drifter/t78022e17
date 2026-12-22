@@ -34,21 +34,21 @@ All bundles have a 224 MiB pattern budget. Values are MiB.
 | --- | ---: | ---: | ---: | --- |
 | The 114-feed mix | 258 to 270 | 512 | 524 | Yes |
 | The mix and 5 million more names | 332 | 512 | 515 | Yes |
-| Two full-size bundles | 516 to 532 | 600 | above 720 | **No**, not reliably |
+| Two full-size bundles | 516 to 532 | 600 | 735, in a run that stalled | **No**, not reliably |
 | Twice the workload, generated | 616 to 631 | 1,024 | 774 | **No** |
 
 - **The mix** also worked with a 384 MiB budget, with the process at up to 429 MiB.
-- **Two full-size bundles** load and run. Replacing the patterns or every shard in both needs a budget of
-  583 to 589 MiB. At 576 MiB both bundles load, with the process at 526 MiB, but those later updates are
-  refused. At 600 MiB, one of 8 full replacements stalled, and at 640 MiB 2 of 11. Without service
+- **Two full-size bundles** load and run. Replacing the patterns or every shard in both needs a budget
+  of 583 to 589 MiB. At 576 MiB both bundles load, with the process at 526 MiB, but those later updates
+  are refused. At 600 MiB, one of 8 full replacements stalled, and at 640 MiB 2 of 11. Without service
   limits, ten runs at 600 MiB peaked between 634 and 727 MiB. As a planning estimate, that peak and the
   two margins below give a service limit of about 910 MiB, or 950 MB.
-- **Twice the workload** (51 million names and two sets of patterns, in one bundle) was refused at
-  704 MiB: its first load alone would peak at 766 MiB. A pattern change worked at 1,024 MiB, and no
-  smaller budget was shown to work. Scaling from the smaller bundles puts the needed budget at about
-  830 MiB. Adding the two margins gives a planning estimate of about 1,010 MiB, or 1.06 GB. It leaves
-  out memory the process keeps beyond the budget, so the real need may be higher. The 774 does not include replacing every shard. These
-  runs had no service limits.
+- **Twice the workload** (51 million names and two sets of patterns, in one bundle) was refused at 704
+  MiB: its first load alone would peak at 766 MiB. A pattern change worked at 1,024 MiB, and no smaller
+  budget was shown to work. Scaling from the smaller bundles puts the needed budget at about 830 MiB.
+  Adding the two margins gives a planning estimate of about 1,010 MiB, or 1.06 GB. It leaves out memory
+  the process keeps beyond the budget, so the real need may be higher. The 774 does not include
+  replacing every shard. These runs had no service limits.
 
 The two margins are 90 MiB each: one below `MemoryHigh`, for DNS caches, lookups and traffic, and one
 between `MemoryHigh` and `MemoryMax`. Neither total was tested.
@@ -86,17 +86,17 @@ and pattern changes for one bundle, and also a second bundle added for two.
 | 384 | 429 | | |
 | 512 | 524 | 515 | |
 | 576 | 532 | 563 | Refused |
-| 600 | | | 689, and 1 of 8 stalled |
-| 640 | 511 | 625 | 733, and 2 of 11 stalled |
+| 600 | | | 689, and 735 in the 1 of 8 that stalled |
+| 640 | 511 | 625 | 733, and 748 in one of the 2 of 11 that stalled |
 
 - **The process can pass the budget**, by up to 45 MiB with one bundle and by more than 90 MiB with two.
   The amount differs between runs, so a single run says little.
-- **The process keeps memory after a large change**, most likely in the allocator. After every shard was replaced at 512 MiB, the
-  process still held about 500 MiB 40 seconds later, with 270 MiB in use. The next update mostly reused
-  it: it peaked at 502 MiB, against 524 MiB for the first. In three other runs the second peak was up to
-  20 MiB higher than the first.
-- A smaller budget makes the edge work in more steps. A change that does not fit in any number of steps is
-  refused.
+- **The process keeps memory after a large change**, most likely in the allocator. After every shard was
+  replaced at 512 MiB, the process still held about 500 MiB 40 seconds later, with 270 MiB in use. The
+  next update mostly reused it: it peaked at 502 MiB, against 524 MiB for the first. In three other runs
+  the second peak was up to 20 MiB higher than the first.
+- A smaller budget makes the edge work in more steps. A change that does not fit in any number of steps
+  is refused.
 
 ## Hosted runners
 
