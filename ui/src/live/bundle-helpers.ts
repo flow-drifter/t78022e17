@@ -40,6 +40,7 @@ export function bundleChangedFields(base: BundleDef, mine: BundleDef, supportsMe
   const changed: string[] = [];
   if ((mine.name ?? "").trim() !== (base.name ?? "").trim()) changed.push("name");
   if (supportsMemoryCap && (mine.hot_max_mib ?? null) !== (base.hot_max_mib ?? null)) changed.push("hot_max_mib");
+  if (mine.pattern_budget_mib !== base.pattern_budget_mib) changed.push("pattern_budget_mib");
   if (supportsSuricata && Boolean(mine.suricata_rules) !== Boolean(base.suricata_rules)) changed.push("suricata_rules");
   if (!sameBundleFeeds(mine.feeds ?? [], base.feeds ?? [])) changed.push("feeds");
   return changed;
@@ -57,6 +58,7 @@ export function mergeBundleEdits(
   supportsSuricata: boolean,
 ): BundleDef {
   const next: BundleDef = { ...current };
+  if (mine.pattern_budget_mib !== base.pattern_budget_mib) next.pattern_budget_mib = mine.pattern_budget_mib;
   if ((mine.name ?? "").trim() !== (base.name ?? "").trim()) {
     next.name = mine.name;
   }

@@ -1213,6 +1213,100 @@ async fn open_alerts(c: &Core, kind: &str, bundle: &str) -> Vec<picket_core::ale
         .unwrap()
 }
 
+#[tokio::test]
+async fn pattern_budget_tracks_builds_and_old_heads() {
+    use picket_core::alerts::Severity;
+    let c = core().await;
+    manual_feed(&c, "patterns", json!({})).await;
+    let def = |id: &str, budget: u32| {
+        json!({
+            "id": id, "name": id, "pattern_budget_mib": budget, "feeds": [{"feed":"patterns"}]
+        })
+    };
+    for budget in [0, 1025] {
+        let r = ui(&c, Method::POST, "/bundles")
+            .json(&def("small", budget))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_client_error());
+    }
+    let lines = |n: usize| {
+        (0..n)
+            .map(|i| format!(r"/^ad{i:05}[a-z]+\./"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    save(&c, "patterns", &lines(500)).await;
+    put_entity(&c, "bundles", "small", def("small", 1)).await;
+    let old = build(&c, "small").await.unwrap();
+    let (loaded, _, head) = load(&c, &old);
+    assert_eq!(head.pattern_budget, 1 << 20);
+    let kept = loaded.patterns().patterns.len();
+    assert!((1..500).contains(&kept));
+    let key = "bundle_guardrail:small:patterns_over_budget";
+    let first = alert_of(&c, key).await;
+    assert_eq!(first.severity, Severity::Critical);
+    assert_eq!(first.details["count"], 500 - kept);
+    assert_eq!(first.details["sample"].as_array().unwrap().len(), 5);
+    let (_, status) = get(&c, "/bundles/small/status").await;
+    assert_eq!(status["pattern_alert_id"], first.id);
+    assert_eq!(status["pattern_notice"]["dropped"], 500 - kept);
+    let path = "/bundles/small/explain?name=ad00499x.example";
+    assert_ne!(get(&c, path).await.1["outcome"], "block");
+
+    save(&c, "patterns", &lines(kept + 1)).await;
+    build(&c, "small").await.unwrap();
+    let one = alert_of(&c, key).await;
+    assert_eq!(one.id, first.id);
+    assert_eq!(one.details["count"], 1);
+    assert_eq!(one.details["sample"].as_array().unwrap().len(), 1);
+    save(&c, "patterns", &lines(kept)).await;
+    build(&c, "small").await.unwrap();
+    let warning = alert_of(&c, key).await;
+    assert_eq!(warning.id, first.id);
+    assert_eq!(warning.severity, Severity::Warning);
+    assert_eq!(warning.details["count"], 0);
+    assert_eq!(warning.details["sample"], json!([]));
+
+    save(&c, "patterns", &lines(500)).await;
+    build(&c, "small").await.unwrap();
+    put_entity(&c, "bundles", "other", def("other", 1)).await;
+    let other = build(&c, "other").await.unwrap();
+    assert_eq!(
+        alert_of(&c, "bundle_guardrail:other:patterns_over_budget")
+            .await
+            .details["count"],
+        first.details["count"]
+    );
+    let before = runs(&c, "patterns").await;
+    let recommended = u32::try_from(first.details["recommended_mib"].as_u64().unwrap()).unwrap();
+    put_entity(&c, "bundles", "small", def("small", recommended)).await;
+    let new = settle(&c, "small").await.unwrap();
+    assert_ne!(new, old);
+    assert_eq!(runs(&c, "patterns").await, before);
+    assert_eq!(settle(&c, "other").await.unwrap(), other);
+    assert_eq!(load(&c, &new).0.patterns().patterns.len(), 500);
+    assert!(!is_open(&alert_of(&c, key).await));
+    assert_eq!(get(&c, path).await.1["outcome"], "block");
+    let (code, past) = get(&c, &format!("{path}&head={old}")).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_ne!(past["outcome"], "block");
+    let caches = picket_core::logs::replay::ReplayCaches::new(c.state.entries.clone());
+    let model = c.state.config.model().await.unwrap();
+    c.state
+        .db
+        .read(move |db| {
+            for (head, cut) in [(old, true), (new, false)] {
+                let v = picket_core::logs::replay::load_version(db, "small", &head, &model)?.unwrap();
+                assert_eq!(caches.admission_cut(db, &v)?.is_some(), cut);
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
 /// Compile alerts: `broad_block` once per rule (resolved when it leaves), the public-suffix
 /// guardrail, a cross-feed cancellation (one warning per cancelling feed), and a recorded FireHOL
 /// level 1 file raising none.

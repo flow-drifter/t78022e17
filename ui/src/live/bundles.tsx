@@ -232,7 +232,7 @@ function useBundleBuild(bundleId: string) {
 }
 
 function bundleBuildBadge(
-  status: Pick<BundleStatus, "status" | "building" | "behind_feeds"> | undefined,
+  status: Pick<BundleStatus, "status" | "building" | "behind_feeds" | "pattern_notice"> | undefined,
   progress?: BundleBuildProgress | null,
 ): {
   label: string;
@@ -244,6 +244,8 @@ function bundleBuildBadge(
   if (status.building) return { label: BUILD_STATE.building?.label ?? "Building", tone: "blue" };
   if (status.status === "failed") return { label: BUILD_STATE.failed?.label ?? "Build failed", tone: "red" };
   if (status.status === "never") return { label: BUILD_STATE.never?.label ?? "Not built yet", tone: "gray" };
+  if (status.pattern_notice?.dropped) return { label: "Built with omissions", tone: "red" };
+  if (status.pattern_notice) return { label: "Near pattern limit", tone: "amber" };
   if (status.behind_feeds.length > 0) return { label: "Rebuild pending", tone: "blue" };
   return { label: BUILD_STATE.ok?.label ?? "Built", tone: "green" };
 }
@@ -814,6 +816,7 @@ interface BundleSettingsDraft {
   base: BundleDef & { id: string };
   name?: string;
   hotMaxMib?: string;
+  patternBudget?: string;
   suricataRules?: boolean;
   feeds?: BundleFeed[];
   rememberedMembers: Record<string, BundleFeed>;
@@ -958,6 +961,7 @@ function BundleSettingsPanel({
   const savedFeeds = base.feeds ?? [];
 
   const name = draft?.name ?? base.name ?? "";
+  const patternBudget = draft?.patternBudget ?? String(base.pattern_budget_mib ?? "");
   const hotMaxMib = draft?.hotMaxMib ?? (base.hot_max_mib == null ? "" : String(base.hot_max_mib));
   const suricataRules = draft?.suricataRules ?? Boolean(base.suricata_rules);
   const currentFeeds = draft?.feeds ?? savedFeeds;
@@ -968,6 +972,7 @@ function BundleSettingsPanel({
   const dirty =
     draft !== null &&
     (name.trim() !== (base.name ?? "").trim() ||
+      patternBudget !== String(base.pattern_budget_mib ?? "") ||
       hotMaxMib !== (base.hot_max_mib == null ? "" : String(base.hot_max_mib)) ||
       suricataRules !== Boolean(base.suricata_rules) ||
       !sameBundleFeeds(currentFeeds, savedFeeds));
@@ -1057,8 +1062,12 @@ function BundleSettingsPanel({
     if (parsedCap !== null && (!Number.isInteger(parsedCap) || parsedCap < 1 || parsedCap > 65536)) {
       throw new Error("Memory cap must be a whole number between 1 and 65536 MiB.");
     }
+    if (draft?.patternBudget !== undefined && (!Number.isInteger(Number(patternBudget)) || Number(patternBudget) < 1 || Number(patternBudget) > 1024)) {
+      throw new Error("Pattern budget must be a whole number between 1 and 1024 MiB.");
+    }
     return {
       ...targetBase,
+      ...(draft?.patternBudget !== undefined ? { pattern_budget_mib: Number(patternBudget) } : {}),
       name: name.trim(),
       ...(supportsMemoryCap ? { hot_max_mib: parsedCap } : {}),
       ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
@@ -1114,7 +1123,7 @@ function BundleSettingsPanel({
     (externallyChanged
       ? {
           current: bundle,
-          fields: findBundleConflictFields(base, buildSafePreview(base, name, hotMaxMib, suricataRules, currentFeeds, supportsMemoryCap, supportsSuricata), bundle, supportsMemoryCap, supportsSuricata),
+          fields: findBundleConflictFields(base, buildSafePreview(base, name, draft?.patternBudget, hotMaxMib, suricataRules, currentFeeds, supportsMemoryCap, supportsSuricata), bundle, supportsMemoryCap, supportsSuricata),
           count: 1,
         }
       : null);
@@ -1210,6 +1219,17 @@ function BundleSettingsPanel({
             onChange={(v) => patchDraft((d) => ({ ...d, suricataRules: v }))}
           />
         )}
+        {bundle.purpose !== "ids" && (
+          <details>
+            <summary>Pattern budget</summary>
+            <label className="field">
+              <span>Pattern budget (MiB)</span>
+              <input type="number" min={1} max={1024} step={1} value={patternBudget}
+                onChange={(e) => patchDraft((d) => ({ ...d, patternBudget: e.target.value }))} />
+              <small>Rebuilds this bundle from stored rules. Gateway memory limits stay unchanged.</small>
+            </label>
+          </details>
+        )}
         <Section title="Member feeds">{memberFeedsContent}</Section>
       </InlineEdit>
 
@@ -1230,6 +1250,7 @@ function BundleSettingsPanel({
 function buildSafePreview(
   base: BundleDef,
   name: string,
+  patternBudget: string | undefined,
   hotMaxMib: string,
   suricataRules: boolean,
   feeds: BundleFeed[],
@@ -1241,6 +1262,7 @@ function buildSafePreview(
   return {
     ...base,
     name: name.trim(),
+    ...(patternBudget !== undefined ? { pattern_budget_mib: Number(patternBudget) } : {}),
     ...(supportsMemoryCap ? { hot_max_mib: Number.isFinite(parsedCap) ? parsedCap : null } : {}),
     ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
     feeds,
@@ -1344,6 +1366,46 @@ function shouldShowSuricataLink(
   );
 }
 
+function PatternNotice({
+  bundle, notice, alertId, building, go,
+}: Readonly<{
+  bundle: BundleDef & { id: string };
+  notice: NonNullable<BundleStatus["pattern_notice"]>;
+  alertId: BundleDetail["pattern_alert_id"];
+  building: boolean;
+  go: Go;
+}>) {
+  const save = useSaveEntity("bundles");
+  const { notify } = useLiveSession();
+  const budget = notice.recommended_mib;
+  const pending = bundle.pattern_budget_mib !== notice.budget_mib;
+  const title = notice.dropped
+    ? `${fmt(notice.dropped)} pattern${notice.dropped === 1 ? "" : "s"} left out of the build`
+    : `Patterns use ${notice.used_percent.toFixed(1)}% of their allowance`;
+  async function apply() {
+    if (!budget) return;
+    try {
+      const result = await save.mutateAsync({
+        id: bundle.id, base: bundle, body: { ...bundle, pattern_budget_mib: budget },
+      });
+      notify(`Pattern budget saved${warningCountSuffix(result.warnings.length)}`);
+    } catch (error) {
+      notify(mapWriteError(error).message);
+    }
+  }
+  return (
+    <Note severity={notice.dropped ? "critical" : "warning"} title={title}
+      action={alertId != null && <a className="text-link" {...go.link("alerts", String(alertId))}>View alert <ArrowUpRight size={14} /></a>}>
+      <p>{notice.dropped ? "These rules can’t match." : "If feeds grow, some rules may be left out."}</p>
+      {pending ? <p>Budget changed. Waiting for the next build.</p> : budget != null && (
+        <button type="button" className="text-link" disabled={building || save.isPending} onClick={() => void apply()}>
+          Use {fmt(budget)} MiB and rebuild
+        </button>
+      )}
+    </Note>
+  );
+}
+
 function BundleOverviewTab({
   bundle,
   detail,
@@ -1402,6 +1464,10 @@ function BundleOverviewTab({
         {effectiveStatus?.built_at && <span> · {relativeTime(effectiveStatus.built_at)}</span>}
       </Identity>
 
+      {effectiveStatus?.pattern_notice && (
+        <PatternNotice bundle={bundle} notice={effectiveStatus.pattern_notice} alertId={detail?.pattern_alert_id}
+          building={effectiveStatus.building} go={go} />
+      )}
       <BundleWarningsNote warnings={warnings} onDismiss={onDismissWarnings} />
 
       {detailError != null && (

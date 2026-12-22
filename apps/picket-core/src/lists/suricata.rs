@@ -43,7 +43,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use flate2::{Compression, GzBuilder};
 use picket_bundle::head::{Head, verify_blob};
 use picket_bundle::ips::{IpShardId, Run};
-use picket_bundle::patterns::{DEFAULT_BUDGET, PatternSegment};
+use picket_bundle::patterns::PatternSegment;
 use picket_rules::compile::decide_keys;
 use picket_rules::{Flags, RuleName};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -1583,11 +1583,12 @@ impl SuricataJob {
         let mut omitted_patterns = 0u64;
         if let Some(pat_blob) = head.segments.get("patterns.bin").cloned() {
             let dd = self.state.data_dir.clone();
+            let budget = head.pattern_budget;
             let parsed = tokio::task::spawn_blocking(move || -> Result<PatternSegment> {
                 let blob_path = crate::blobs::path(&dd, &pat_blob)?;
                 let bytes = fs::read(&blob_path).with_context(|| format!("read {}", blob_path.display()))?;
                 verify_blob(&bytes, &pat_blob)?;
-                PatternSegment::from_bytes(&bytes, DEFAULT_BUDGET).map_err(|e| anyhow!("patterns.bin: {e:?}"))
+                PatternSegment::from_bytes(&bytes, budget).map_err(|e| anyhow!("patterns.bin: {e:?}"))
             })
             .await??;
             omitted_patterns = parsed.len() as u64;

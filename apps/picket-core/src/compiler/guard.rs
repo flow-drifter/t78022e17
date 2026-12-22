@@ -1514,7 +1514,15 @@ pub fn apply(
     for (key, spec) in &findings.conditions {
         match spec {
             Some(s) => {
-                if !crate::alerts::Alerts::is_open_in(tx, key)? {
+                if *key == aggregate_key(bundle, "patterns_over_budget") {
+                    // Update the evidence on each build without repeating an
+                    // unchanged alert. A severity transition belongs in history.
+                    if open_severity(tx, key)? == Some(s.severity) {
+                        alerts.refresh_open_in(tx, s, ch)?;
+                    } else {
+                        alerts.raise_in(tx, s, ch)?;
+                    }
+                } else if !crate::alerts::Alerts::is_open_in(tx, key)? {
                     alerts.raise_in(tx, s, ch)?;
                 }
             }

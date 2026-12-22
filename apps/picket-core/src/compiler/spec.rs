@@ -24,11 +24,9 @@ use serde_json::json;
 use crate::config::model::{BundleDef, BundlePurpose, Model, Tier};
 use crate::entries::{Entries, Snapshot};
 
-/// Bumped when the compiler's output for the same inputs changes: it is in every definition hash,
-/// so each bundle's next build after an upgrade is a full one (bundles.md §2 "After a definition
-/// change"). 2: rules whose pattern is empty with a restriction (`$client=…`, `$dnstype=A`) read
-/// back from storage, which version 1 skipped.
-pub const COMPILER_VERSION: u32 = 2;
+/// Included in every definition hash. Version 3 records the effective pattern
+/// budget in each published head. The shard and segment codecs are unchanged.
+pub const COMPILER_VERSION: u32 = 3;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +56,7 @@ pub struct Spec {
     pub members: Vec<Member>,
     pub max_shard_keys: u64,
     pub hot_max_mib: Option<u32>,
+    pub pattern_budget: usize,
     pub def_hash: String,
 }
 
@@ -94,6 +93,7 @@ impl Spec {
             purpose: def.purpose,
             members,
             max_shard_keys: def.max_shard_keys,
+            pattern_budget: (def.pattern_budget_mib as usize) << 20,
             hot_max_mib: if def.purpose == BundlePurpose::Block {
                 def.hot_max_mib
             } else {
@@ -127,6 +127,7 @@ impl Spec {
             "feeds": feeds,
             "max_shard_keys": self.max_shard_keys,
             "hot_max_mib": self.hot_max_mib,
+            "pattern_budget": self.pattern_budget,
             "format": picket_bundle::FORMAT,
             "compiler": compiler,
         });

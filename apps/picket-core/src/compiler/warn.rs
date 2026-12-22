@@ -432,6 +432,7 @@ impl MatcherLoad {
                         }),
                         pats.into_iter().map(|r| r.rule).collect(),
                     )
+                    .with_regex_budget(self.spec.pattern_budget)
                     .with_public_suffix_list(crate::psl::rules_list())
                 });
                 self.stage = LoadStage::Ips {
@@ -636,6 +637,7 @@ fn unassigned_spec(model: &Model, feeds: &BTreeSet<String>) -> Spec {
         members,
         max_shard_keys: 0,
         hot_max_mib: None,
+        pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
         def_hash: String::new(),
     }
 }

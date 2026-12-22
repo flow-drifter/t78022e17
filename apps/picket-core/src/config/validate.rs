@@ -3236,6 +3236,15 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                 );
             }
         }
+        if !(1..=1024).contains(&b.pattern_budget_mib) {
+            o.err(
+                e,
+                id,
+                Some("pattern_budget_mib"),
+                "range",
+                "Pattern budget must be 1–1024 MiB".into(),
+            );
+        }
         if let Some(h) = b.hot_max_mib {
             if b.purpose != BundlePurpose::Block {
                 o.err(

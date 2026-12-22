@@ -221,13 +221,8 @@ pub fn load(c: &Core, head_id: &str) -> (Bundle, MemPages, Head) {
         let id = m.file(picket_bundle::head::COLD_PAGES).unwrap().blake3.clone();
         pages.files.insert(id.clone(), blobs.blob(&id).unwrap());
     }
-    let b = picket_bundle::compile::load_bundle(
-        &bytes,
-        &blobs,
-        Some(&pages),
-        picket_bundle::patterns::DEFAULT_BUDGET,
-    )
-    .expect("load the published head");
+    let b = picket_bundle::compile::load_bundle(&bytes, &blobs, Some(&pages), head.pattern_budget)
+        .expect("load the published head");
     (b, pages, head)
 }
 

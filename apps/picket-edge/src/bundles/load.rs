@@ -546,18 +546,10 @@ impl Loader<'_> {
         let head = Arc::clone(&self.head.id);
         let rich = Arc::clone(rich);
         let a = self.allowance.clone();
-        let p = blocking(move || {
-            PatternsPart::load_within(
-                head,
-                &id,
-                &bytes,
-                picket_bundle::patterns::DEFAULT_BUDGET,
-                rich,
-                &a,
-            )
-        })
-        .await?
-        .map_err(|e| load_err("load", "patterns.bin", e))?;
+        let budget = self.head.head.pattern_budget;
+        let p = blocking(move || PatternsPart::load_within(head, &id, &bytes, budget, rich, &a))
+            .await?
+            .map_err(|e| load_err("load", "patterns.bin", e))?;
         drop(held);
         check_ram(
             "patterns.bin",

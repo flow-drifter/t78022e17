@@ -237,7 +237,7 @@ pub struct Compiler {
     pairing: Mutex<Option<String>>,
     /// Per bundle: the digest of its pattern rules and the reference's admission of them, so a
     /// build whose patterns didn't change skips building every regex to cost it.
-    admissions: Mutex<HashMap<String, (String, picket_rules::matcher::PatternAdmission)>>,
+    admissions: Mutex<HashMap<String, (String, assemble::CostedAdmission)>>,
     /// Tiering dry runs aren't submitted (tests watching a split held for its dry run).
     dry_runs_paused: std::sync::atomic::AtomicBool,
     /// Per bundle, the lock one tiering dry-run step holds ([`tier::DryRunJob`]).
@@ -419,11 +419,7 @@ impl Compiler {
     }
 
     /// The cached admission for `bundle`'s patterns with this digest.
-    pub(crate) fn admission(
-        &self,
-        bundle: &str,
-        digest: &str,
-    ) -> Option<picket_rules::matcher::PatternAdmission> {
+    pub(crate) fn admission(&self, bundle: &str, digest: &str) -> Option<assemble::CostedAdmission> {
         self.admissions
             .lock()
             .ok()?
@@ -432,12 +428,7 @@ impl Compiler {
             .map(|(_, a)| a.clone())
     }
 
-    pub(crate) fn remember_admission(
-        &self,
-        bundle: &str,
-        digest: String,
-        a: picket_rules::matcher::PatternAdmission,
-    ) {
+    pub(crate) fn remember_admission(&self, bundle: &str, digest: String, a: assemble::CostedAdmission) {
         if let Ok(mut m) = self.admissions.lock() {
             m.insert(bundle.to_string(), (digest, a));
         }
@@ -1116,6 +1107,15 @@ pub struct CompiledTotals {
     pub suricata_signatures: u64,
 }
 
+/// Compact build result for the bundle overview.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+pub struct PatternNotice {
+    pub dropped: usize,
+    pub used_percent: f64,
+    pub budget_mib: usize,
+    pub recommended_mib: Option<u64>,
+}
+
 /// What the UI shows for one bundle.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct BundleStatus {
@@ -1147,6 +1147,9 @@ pub struct BundleStatus {
     /// Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser
     /// rules, and original Suricata signatures.
     pub compiled_totals: CompiledTotals,
+    /// Present while the last successful build was near or over its pattern budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pattern_notice: Option<PatternNotice>,
     /// What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
     /// built head is retained; `build`, an earlier build without an edge version; `none`, no
     /// build has succeeded yet. Core keeps no publication history, so `version` does not say
@@ -1294,6 +1297,9 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 built_at: r.and_then(|r| r.built_at.clone()),
                 feed_runs,
                 behind_feeds,
+                pattern_notice: stats
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.get("pattern_notice")?.clone()).ok()),
                 stats,
                 compiled_totals,
                 previous: r.map_or(store::Previous::None, store::BuildRow::previous),

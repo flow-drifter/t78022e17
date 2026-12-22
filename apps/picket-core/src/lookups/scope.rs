@@ -109,6 +109,7 @@ pub fn in_bundle(
                     let matcher = (!p.is_empty()).then(|| {
                         Arc::new(
                             BundleMatcher::new(spec.rules_action(), p.clone())
+                                .with_regex_budget(spec.pattern_budget)
                                 .with_public_suffix_list(crate::psl::rules_list()),
                         )
                     });
@@ -156,6 +157,7 @@ pub fn in_bundle(
     } else {
         rules.extend(patterns.rules.iter().cloned());
         BundleMatcher::new(spec.rules_action(), rules)
+            .with_regex_budget(spec.pattern_budget)
             .with_public_suffix_list(crate::psl::rules_list())
             .match_dotted(name, &ctx)
     };

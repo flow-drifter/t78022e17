@@ -184,6 +184,8 @@ pub struct Head {
     pub cold_shards: Vec<ShardRef>,
     #[serde(default)]
     pub ip_shards: Vec<IpShardRef>,
+    /// Budget in bytes used to admit patterns in this version.
+    pub pattern_budget: usize,
     pub segments: BTreeMap<String, String>,
     /// Each segment's cost, by the same names (#153 §5.1).
     pub segment_hints: BTreeMap<String, Hint>,
@@ -293,6 +295,9 @@ impl Head {
     fn validate(&self) -> Result<(), HeadError> {
         if self.format != FORMAT {
             return Err(HeadError::Format(self.format));
+        }
+        if self.pattern_budget > crate::patterns::MAX_BUDGET {
+            return Err(invalid("pattern budget"));
         }
         if self.bundle.is_empty() || self.bundle.len() > 255 {
             return Err(invalid("bundle id"));
@@ -529,6 +534,7 @@ mod tests {
             segments: [(PATTERNS.to_string(), id('d')), (RICH.to_string(), id('e'))]
                 .into_iter()
                 .collect(),
+            pattern_budget: crate::patterns::DEFAULT_BUDGET,
             segment_hints: [
                 (PATTERNS.to_string(), Hint { ram: 10, scratch: 20 }),
                 (RICH.to_string(), Hint { ram: 30, scratch: 40 }),

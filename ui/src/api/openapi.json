@@ -2366,6 +2366,14 @@
             "default": "",
             "type": "string"
           },
+          "pattern_budget_mib": {
+            "default": 32,
+            "description": "Pattern matching budget including cache reserve, in MiB. Independent of gateway memory limits.",
+            "format": "uint32",
+            "maximum": 1024,
+            "minimum": 1,
+            "type": "integer"
+          },
           "purpose": {
             "$ref": "#/components/schemas/BundlePurpose",
             "default": "block"
@@ -2524,6 +2532,25 @@
             "description": "Open guardrail and build alerts of the bundle.",
             "format": "int64",
             "type": "integer"
+          },
+          "pattern_alert_id": {
+            "description": "The current pattern budget alert, when recorded.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "pattern_notice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PatternNotice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present while the last successful build was near or over its pattern budget."
           },
           "previous": {
             "$ref": "#/components/schemas/Previous",
@@ -2828,6 +2855,17 @@
             "description": "Open guardrail and build alerts of the bundle.",
             "format": "int64",
             "type": "integer"
+          },
+          "pattern_notice": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PatternNotice"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present while the last successful build was near or over its pattern budget."
           },
           "previous": {
             "$ref": "#/components/schemas/Previous",
@@ -15470,6 +15508,39 @@
         "required": [
           "current",
           "new"
+        ],
+        "type": "object"
+      },
+      "PatternNotice": {
+        "description": "Compact build result for the bundle overview.",
+        "properties": {
+          "budget_mib": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "recommended_mib": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "used_percent": {
+            "format": "double",
+            "type": "number"
+          }
+        },
+        "required": [
+          "dropped",
+          "used_percent",
+          "budget_mib"
         ],
         "type": "object"
       },

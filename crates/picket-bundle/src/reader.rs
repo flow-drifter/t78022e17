@@ -1105,6 +1105,11 @@ impl PatternsPart {
     ) -> Result<PatternsPart, LoadError> {
         verify_blob(bytes, id)?;
         let patterns = PatternSegment::from_bytes(bytes, budget)?;
+        if patterns.over_budget() != 0 {
+            return Err(LoadError::Mismatch(
+                "published patterns exceed their budget".into(),
+            ));
+        }
         allowance.charge(to_u64(patterns.memory_usage()), "patterns.bin")?;
         check_rich_idx(patterns.max_rich_idx(), &rich).map_err(LoadError::Mismatch)?;
         Ok(PatternsPart {
