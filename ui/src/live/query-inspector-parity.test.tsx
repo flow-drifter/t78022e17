@@ -405,6 +405,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
         self_check: "ok",
         self_check_reason: null,
         unavailable: [],
+        comparisons: [],
         decisive: [1, "block-common"],
         matches: [
           { feed: "block-manual", text: "||service.example^", line: 4, format: "adblock", role: "decisive" },

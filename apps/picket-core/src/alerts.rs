@@ -34,7 +34,7 @@
 //! Evidence capture, the evidence budget and `alert_evidence_full` live in
 //! `logs::evidence` (`logs::evidence::start` starts a security alert's capture); the
 //! attribution, wire-check, feed and sync-lookup `category_blocked` and feed `category_answered`
-//! raises in `logs::analysis` and `logs::retro`; `dnssec_bogus`, `dnssec_unavailable` and `upstream_disagrees` in `dnssec`.
+//! raises in `logs::analysis` and `logs::retro`; `possible_overblock` in `logs::overblock`; `dnssec_bogus`, `dnssec_unavailable` and `upstream_disagrees` in `dnssec`.
 //! The bundle kinds: `bundle_build_failed` in `compiler`; `bundle_over_budget` in
 //! `compiler::commit` (`hot_max_mib`) and `edges::publish` (an edge's budget); `bundle_guardrail`,
 //! `broad_block` and `broad_allow` in `compiler::guard` (browser-list `bundle_guardrail` in

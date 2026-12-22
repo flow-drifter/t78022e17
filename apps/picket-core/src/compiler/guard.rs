@@ -128,7 +128,7 @@ impl Identity {
         }
     }
 
-    pub(super) fn from_row(r: &Row) -> Identity {
+    pub(crate) fn from_row(r: &Row) -> Identity {
         Identity::of(
             &r.feed,
             r.order.rule_type,

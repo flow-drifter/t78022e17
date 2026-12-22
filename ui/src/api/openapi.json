@@ -1769,6 +1769,13 @@
       "AttributionView": {
         "description": "A record's attribution as the detail shows it.",
         "properties": {
+          "comparisons": {
+            "description": "For a block: what a change to the deciding feed alone would have done to the recorded\nanswer (`docs/decisions/0320-overblocks-seen-in-traffic.md`). Empty where none applies.",
+            "items": {
+              "$ref": "#/components/schemas/OverblockComparison"
+            },
+            "type": "array"
+          },
           "decisive": {
             "description": "The ladder step and bundle replay found decisive.",
             "maxItems": 2,
@@ -1823,7 +1830,8 @@
           "state",
           "matches",
           "self_check",
-          "unavailable"
+          "unavailable",
+          "comparisons"
         ],
         "type": "object"
       },
@@ -15520,6 +15528,178 @@
         ],
         "type": "object"
       },
+      "OverblockCause": {
+        "description": "What a block is compared against.",
+        "oneOf": [
+          {
+            "const": "unsupported_exception",
+            "description": "An exception of the deciding feed that the bundle's build left out.",
+            "type": "string"
+          },
+          {
+            "const": "answer_policy",
+            "description": "The deciding feed exempts the query name, and its rules checked the answer all the same.",
+            "type": "string"
+          }
+        ]
+      },
+      "OverblockComparison": {
+        "description": "One comparison of a logged block.",
+        "properties": {
+          "block": {
+            "$ref": "#/components/schemas/OverblockRule",
+            "description": "The feed's block that decided."
+          },
+          "bundle": {
+            "description": "The deciding bundle and feed.",
+            "type": "string"
+          },
+          "cause": {
+            "$ref": "#/components/schemas/OverblockCause"
+          },
+          "exception": {
+            "$ref": "#/components/schemas/OverblockRule",
+            "description": "The exception: the one left out, or the one that exempts the query name."
+          },
+          "feed": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "Why it is `inconclusive`: `not_reproduced` (the self-check isn't `ok`), `evidence` (the\nanswer is missing, truncated or not held as wire data), `temporary_allow` (a temporary\nallow decided one of the answer's values, and the record doesn't say which), `versions`\n(one of the record's bundles had parts from two versions) or `budget` (the answer has more values the\nfeed's rules concern than one comparison rebuilds matchers for).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OverblockRemaining"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/OverblockFinding"
+          },
+          "stage": {
+            "description": "The deciding hop: its stage and value.",
+            "type": "string"
+          },
+          "unsupported": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Unsupported"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For `unsupported_exception`: why no block of the bundle carries the exception, where its\nkind tells. Null for one left out for its block's number of exceptions or by a conditional\n`$badfilter`, and for `answer_policy`."
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cause",
+          "result",
+          "bundle",
+          "feed",
+          "exception",
+          "block",
+          "stage",
+          "value"
+        ],
+        "type": "object"
+      },
+      "OverblockFinding": {
+        "description": "What the comparison found.",
+        "oneOf": [
+          {
+            "const": "pass",
+            "description": "The whole recorded answer would pass.",
+            "type": "string"
+          },
+          {
+            "const": "candidate",
+            "description": "The query was blocked before it was resolved and nothing else blocks its name. What the\nanswer would have been isn't known.",
+            "type": "string"
+          },
+          {
+            "const": "blocked",
+            "description": "Another block remains (`remaining`).",
+            "type": "string"
+          },
+          {
+            "const": "inconclusive",
+            "description": "It can't be told (`reason`).",
+            "type": "string"
+          }
+        ]
+      },
+      "OverblockRemaining": {
+        "description": "The first block a comparison leaves.",
+        "properties": {
+          "bundle": {
+            "type": "string"
+          },
+          "feed": {
+            "type": "string"
+          },
+          "rule": {
+            "description": "The blocking rule as written.",
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stage",
+          "value",
+          "bundle",
+          "feed",
+          "rule"
+        ],
+        "type": "object"
+      },
+      "OverblockRule": {
+        "description": "A feed's rule.",
+        "properties": {
+          "entry": {
+            "description": "The `feed_entries` row.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "id": {
+            "description": "The rule's id in the bundle's build report (`GET bundles/{id}/cancellations`).",
+            "type": "string"
+          },
+          "line": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The rule as written in the feed.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "entry",
+          "id"
+        ],
+        "type": "object"
+      },
       "OverriddenBy": {
         "description": "Why a rule that matched didn't count (role `overridden`).",
         "oneOf": [
@@ -26920,6 +27100,7 @@
                 "trust_store_certificate_expired",
                 "attribution_mismatch",
                 "attribution_unavailable",
+                "possible_overblock",
                 "wire_mismatch",
                 "transition_false_block",
                 "transition_false_allow",

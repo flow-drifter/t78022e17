@@ -57,6 +57,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::cold::{self, Probe};
+use super::overblock::{self, Comparison};
 use super::record::Rec;
 use super::replay::{
     self, BundleAt, CandKey, Candidates, ClientCtx, PublishedConfig, ReplayCaches, Unavailable, Value,
@@ -139,6 +140,10 @@ pub struct Attribution {
     /// The versions or feed runs that are gone (status `unavailable`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable: Vec<UnavailableView>,
+    /// For a block: what a change to the deciding feed alone would have done
+    /// ([`super::overblock`]). Empty where no such change applies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<Comparison>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -290,7 +295,7 @@ pub fn dedup_matches(mut matches: Vec<(Value, Match)>) -> Vec<Match> {
 
 /// The bundle a result decides for the ladder at `step` (rules.md §5): an allow bundle that
 /// allows; a block bundle that blocks or rewrites (a response check ignores rewrites).
-fn decides(res: &MatchResult, step: u8) -> bool {
+pub(super) fn decides(res: &MatchResult, step: u8) -> bool {
     match step {
         2 => matches!(res.outcome, Outcome::Allow),
         3 => matches!(
@@ -589,6 +594,22 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
         };
         checks.run(decisive)?
     };
+    fx.attribution.comparisons = overblock::compare(&overblock::Replayed {
+        env,
+        r,
+        client: &client,
+        versions: &versions,
+        bundles: &bundles,
+        values: &values,
+        results: &results,
+        full: &results_full,
+        decisive,
+        reproduced: verdict == Verdict::Ok,
+        checks_after_allow: cfg
+            .profiles
+            .get(&profile)
+            .is_some_and(|p| p.response_checks.apply(true)),
+    })?;
     let (result, why) = verdict.parts();
     fx.attribution.self_check = result.into();
     fx.attribution.self_check_reason = why.map(str::to_string);

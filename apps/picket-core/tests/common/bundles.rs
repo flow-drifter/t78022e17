@@ -97,6 +97,11 @@ impl Lists {
     /// Makes `text` the list feed `id` downloads, creating the feed with its first text, and waits
     /// for the run.
     pub async fn set(&self, c: &Core, id: &str, text: &str) {
+        self.set_as(c, id, text, json!({})).await;
+    }
+
+    /// [`Lists::set`], creating the feed with the settings `extra` adds.
+    pub async fn set_as(&self, c: &Core, id: &str, text: &str, extra: Value) {
         let new = self
             .files
             .lock()
@@ -104,13 +109,13 @@ impl Lists {
             .insert(id.into(), text.into())
             .is_none();
         if new {
-            super::feeds::create_feed(
-                c,
-                json!({"id": id, "name": id, "provider": "http", "format": "adblock",
+            let mut def = json!({"id": id, "name": id, "provider": "http", "format": "adblock",
                        "provider_config": {"url": format!("https://{LISTS_HOST}/{id}")},
-                       "update_gates": {"max_change_ratio": 1.0, "max_parse_error_ratio": 1.0}}),
-            )
-            .await;
+                       "update_gates": {"max_change_ratio": 1.0, "max_parse_error_ratio": 1.0}});
+            if let (Some(d), Some(e)) = (def.as_object_mut(), extra.as_object()) {
+                d.extend(e.clone());
+            }
+            super::feeds::create_feed(c, def).await;
             wait("the list's first run", || async {
                 runs(c, id).await > 0 && !c.state.feeds.is_busy(id)
             })

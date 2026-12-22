@@ -590,6 +590,7 @@ function buildDefaultLiveFixtures(populated) {
           self_check: "ok",
           self_check_reason: null,
           unavailable: [],
+          comparisons: [],
           decisive: [1, "core-block"],
           matches: [
             {

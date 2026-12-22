@@ -881,6 +881,11 @@ export type Attention = {
  */
 export type AttributionView = {
     /**
+     * For a block: what a change to the deciding feed alone would have done to the recorded
+     * answer (`docs/decisions/0320-overblocks-seen-in-traffic.md`). Empty where none applies.
+     */
+    comparisons: Array<OverblockComparison>;
+    /**
      * The ladder step and bundle replay found decisive.
      */
     decisive?: [
@@ -7232,6 +7237,90 @@ export type Outcome = {
 };
 
 /**
+ * What a block is compared against.
+ */
+export type OverblockCause = 'unsupported_exception' | 'answer_policy';
+
+/**
+ * One comparison of a logged block.
+ */
+export type OverblockComparison = {
+    /**
+     * The feed's block that decided.
+     */
+    block: OverblockRule;
+    /**
+     * The deciding bundle and feed.
+     */
+    bundle: string;
+    cause: OverblockCause;
+    /**
+     * The exception: the one left out, or the one that exempts the query name.
+     */
+    exception: OverblockRule;
+    feed: string;
+    /**
+     * Why it is `inconclusive`: `not_reproduced` (the self-check isn't `ok`), `evidence` (the
+     * answer is missing, truncated or not held as wire data), `temporary_allow` (a temporary
+     * allow decided one of the answer's values, and the record doesn't say which), `versions`
+     * (one of the record's bundles had parts from two versions) or `budget` (the answer has more values the
+     * feed's rules concern than one comparison rebuilds matchers for).
+     */
+    reason?: string | null;
+    remaining?: OverblockRemaining | null;
+    result: OverblockFinding;
+    /**
+     * The deciding hop: its stage and value.
+     */
+    stage: string;
+    /**
+     * For `unsupported_exception`: why no block of the bundle carries the exception, where its
+     * kind tells. Null for one left out for its block's number of exceptions or by a conditional
+     * `$badfilter`, and for `answer_policy`.
+     */
+    unsupported?: Unsupported | null;
+    value: string;
+};
+
+/**
+ * What the comparison found.
+ */
+export type OverblockFinding = 'pass' | 'candidate' | 'blocked' | 'inconclusive';
+
+/**
+ * The first block a comparison leaves.
+ */
+export type OverblockRemaining = {
+    bundle: string;
+    feed: string;
+    /**
+     * The blocking rule as written.
+     */
+    rule: string;
+    stage: string;
+    value: string;
+};
+
+/**
+ * A feed's rule.
+ */
+export type OverblockRule = {
+    /**
+     * The `feed_entries` row.
+     */
+    entry: number;
+    /**
+     * The rule's id in the bundle's build report (`GET bundles/{id}/cancellations`).
+     */
+    id: string;
+    line?: number | null;
+    /**
+     * The rule as written in the feed.
+     */
+    text: string;
+};
+
+/**
  * Why a rule that matched didn't count (role `overridden`).
  */
 export type OverriddenBy = 'exception' | 'badfilter' | 'rewrite_exception';
@@ -12298,7 +12387,7 @@ export type ListAlertsData = {
         /**
          * An alert kind.
          */
-        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
+        kind?: 'dnssec_bogus' | 'upstream_disagrees' | 'category_answered' | 'category_blocked' | 'broad_allow' | 'upstream_invalid_spike' | 'edge_key_mismatch' | 'feed_rules_dropped' | 'feed_redirect_added' | 'ui_auth_failures' | 'edge_offline' | 'edge_update_failed' | 'edge_activation_failed' | 'recovery_unavailable' | 'edge_listener_failed' | 'edge_upstream_down' | 'edge_spool_evicting' | 'edge_memory_low' | 'edge_fw_set_full' | 'edge_fw_repairs' | 'edge_fw_ack_late' | 'edge_fw_drift' | 'edge_helper_unreachable' | 'edge_ssd_unavailable' | 'edge_diag_off_ssd' | 'edge_spool_off_ssd' | 'edge_cold_unchecked' | 'edge_crash_loop' | 'edge_panic' | 'edge_redirect_missing' | 'edge_unifi_conflict' | 'edge_fw_layout_unknown' | 'edge_fw_catch_all' | 'edge_helper_disabled' | 'edge_page_file_refetched' | 'edge_tls_version_refused' | 'edge_firmware_unsupported' | 'edge_firmware_check_failed' | 'edge_secrets_unavailable' | 'edge_oom_killed' | 'edge_unifi_assignment' | 'edge_unifi_nat' | 'edge_unifi_controller' | 'edge_unifi_assignment_conflict' | 'unifi_read_failed' | 'unifi_snapshot_stale' | 'unifi_snapshot_expired' | 'unifi_profile_object' | 'unifi_member_without_client' | 'edge_proxy_unreachable' | 'edge_external_health_failed' | 'edge_external_health_repaired' | 'edge_ap_guard_deploy_failed' | 'guard_missing' | 'network_cleanup_failed' | 'dns_redirect_repaired' | 'temporary_allow_refused' | 'dns_redirect_exposure' | 'proxy_unreachable' | 'release_invalid' | 'feed_provider_down' | 'feed_down' | 'feed_stale' | 'feed_added' | 'sqs_queue_down' | 'feed_provider_listing_incomplete' | 'feed_limit_reached' | 'feed_held' | 'feed_parser_replay' | 'feed_rebuilt' | 'bundle_build_failed' | 'bundle_over_budget' | 'bundle_cold_share' | 'broad_block' | 'allow_override' | 'bundle_guardrail' | 'safety_finding' | 'safety_check_incomplete' | 'lookup_provider_down' | 'lookup_provider_auth_failed' | 'lookup_self_test_failed' | 'dnssec_unavailable' | 'crosscheck_paused' | 'lanca_listener_other_root' | 'trust_store_certificate_expiring' | 'trust_store_certificate_expired' | 'attribution_mismatch' | 'attribution_unavailable' | 'possible_overblock' | 'wire_mismatch' | 'transition_false_block' | 'transition_false_allow' | 'core_disk_low' | 'alert_evidence_full';
         /**
          * Items per page (default 100, 1 to 500; else 400).
          */
@@ -22315,6 +22404,11 @@ export interface components {
     Operation: Operation;
     OrdinaryView: OrdinaryView;
     Outcome: Outcome;
+    OverblockCause: OverblockCause;
+    OverblockComparison: OverblockComparison;
+    OverblockFinding: OverblockFinding;
+    OverblockRemaining: OverblockRemaining;
+    OverblockRule: OverblockRule;
     OverriddenBy: OverriddenBy;
     Page: Page;
     ParseSummary: ParseSummary;

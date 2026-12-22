@@ -95,6 +95,7 @@ import {
   BroadRuleSection,
   BundleBuildFailedSection,
   BundleGuardrailSection,
+  PossibleOverblockSection,
   EdgeKeyMismatchSection,
   FeedAddedSection,
   FeedHeldAlertSection,
@@ -2607,6 +2608,8 @@ function AlertKindBody({
       return <SafetyCheckIncompleteSection alert={a} kindInfo={kindInfo} go={go} />;
     case "bundle_guardrail":
       return <BundleGuardrailSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "possible_overblock":
+      return <PossibleOverblockSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
     case "dnssec_unavailable":
       return <DnssecUnavailableSection alert={a} kindInfo={kindInfo} go={go} />;
     case "crosscheck_paused":
