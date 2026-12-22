@@ -559,6 +559,9 @@ async fn cold_checks_claim_a_miss_only_before_the_decision() {
     // value itself was checked for certain.
     add(21, last, Some(ip), (None, &[o1, ip], &[]), true);
     add(22, first, Some(ip), (None, &[o1, ip], &[]), true);
+    // Nor by a value `b-hot` blocks too: it can only have come after the decision.
+    let targets = &[stop, "stop.shared.example"];
+    add(23, last, Some(stop), (None, &[], targets), true);
     // The capped preview left out a hit before the decision, or one after it.
     add(31, last, Some(ip), (None, &[o1, o2, o3, hit, ip], &[]), true);
     add(32, last, Some(ip), (None, &[o1, o2, o3, ip, hit], &[]), true);
@@ -596,7 +599,7 @@ async fn cold_checks_claim_a_miss_only_before_the_decision() {
     let mut results = Vec::new();
     for (want, seqs) in [
         ("missed", &[1, 3, 5, 16, 18, 22, 41, 42][..]),
-        ("ok", &[2, 4, 21][..]),
+        ("ok", &[2, 4, 21, 23][..]),
         (
             "unavailable",
             &[11, 12, 13, 14, 15, 17, 19, 31, 32, 33, 34, 35][..],
@@ -629,6 +632,326 @@ async fn cold_checks_claim_a_miss_only_before_the_decision() {
     .map(|(key, seq)| format!("{key} {}", common::logs::ts(at(seq))))
     .join(", ");
     assert_eq!(hits, want);
+}
+
+/// The checks of a record stop at the first shard core can't read: that shard may hold the block the
+/// edge would have made, so a later bundle's hit, or a later value's, is no proven miss. The check is
+/// then `unavailable`: no miss is counted and no `last_hit_at` set. A hit before that shard, or after
+/// a definite miss, still counts, and a storage error leaves the record for a later pass (#1688).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_checks_claim_no_miss_after_an_unreadable_shard() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let mut heads = Vec::new();
+    for (id, feed, rules) in [
+        ("b-gone", "f-gone", "||gone.example^\n"),
+        ("b-other", "f-other", "||other.example^\n"),
+        ("b-hit", "f-hit", "||hit.example^\n||chain.example^\n"),
+    ] {
+        manual_feed(&s.c, feed, json!({"category": "security"})).await;
+        save(&s.c, feed, rules).await;
+        let def = json!({"id": id, "name": id, "feeds": [{"feed": feed, "tier": "cold"}]});
+        put_entity(&s.c, "bundles", id, def).await;
+        heads.push(build(&s.c, id).await.expect("a cold head"));
+    }
+    let mut config = String::new();
+    for (id, block) in [
+        ("p-gone", json!(["b-gone", "b-hit"])),
+        ("p-hit", json!(["b-hit", "b-gone"])),
+        ("p-other", json!(["b-other", "b-hit"])),
+    ] {
+        let def = json!({"id": id, "name": id, "block": block});
+        put_entity(&s.c, "profiles", id, def).await;
+        config = publish(&s, id).await;
+    }
+    let versions = json!({"config": short(&config), "bundles": {
+        "b-gone": short(&heads[0]), "b-other": short(&heads[1]), "b-hit": short(&heads[2])}});
+    let unchecked = |seq: u64, at: Timestamp, profile: &str, qname: &str| {
+        let mut r = rec(&s, seq, at, qname, "allow", Value::Null, (profile, &versions));
+        let first = if profile == "p-other" { "b-other" } else { "b-gone" };
+        r["cold_unchecked"] = json!([first, "b-hit"]);
+        r
+    };
+    // The later a record's number, the earlier it is, so `last_hit_at` tells an unproven hit.
+    let start = time.now();
+    let at = |seq: u64| start + jiff::SignedDuration::from_millis(i64::try_from(10 - seq).unwrap());
+    time.advance(std::time::Duration::from_secs(1));
+    // 1: `b-gone` may hold the name.
+    let bundle = unchecked(1, at(1), "p-gone", "www.hit.example");
+    // 2: `b-gone` would have blocked the query name, before the answer was checked.
+    let mut value = unchecked(2, at(2), "p-gone", "www.gone.example");
+    value["cname"] = json!(["chain.example"]);
+    // 3: the hit comes before `b-gone`; 4: after a bundle that doesn't hold the name.
+    let before = unchecked(3, at(3), "p-hit", "a.hit.example");
+    let after_miss = unchecked(4, at(4), "p-other", "b.hit.example");
+
+    // A storage error: nothing is settled, though `b-hit` holds the name.
+    let (_, _, gone) = common::bundles::load(&s.c, &heads[0]);
+    let manifest = picket_core::blobs::path(s.c.dir.path(), &gone.cold_shards[0].base).unwrap();
+    tokio::fs::remove_file(&manifest).await.unwrap();
+    tokio::fs::create_dir(&manifest).await.unwrap();
+    s.post(vec![bundle, value, before, after_miss]).await;
+    let hour = picket_core::logs::partition::hour_start(&at(1));
+    assert!(
+        picket_core::logs::analysis::run_batch(&s.c.state, hour)
+            .await
+            .is_err()
+    );
+    assert_eq!(s.part::<i64>(at(1), "SELECT count(cold_check) FROM events"), 0);
+    // The shard is gone for good.
+    tokio::fs::remove_dir(&manifest).await.unwrap();
+    s.drain().await;
+    let checks: Vec<String> = (1..=4)
+        .map(|seq| {
+            s.part(
+                at(seq),
+                &format!("SELECT cold_check FROM events WHERE seq = {seq}"),
+            )
+        })
+        .collect();
+    assert_eq!(checks, ["unavailable", "unavailable", "missed", "missed"]);
+    assert_eq!(s.metric_total("cold_missed_blocks", "").await, 2.0);
+    let keys: String = s
+        .scalar_core(
+            "SELECT group_concat(bundle_id || ' ' || key || ' ' || last_hit_at) FROM bundle_key_hits",
+        )
+        .await;
+    assert_eq!(keys, format!("b-hit example.hit {}", common::logs::ts(at(3))));
+}
+
+/// The cold check looks a name up as the edge's cold stage does, whatever shards the keys are in:
+/// the most specific key first, and mid-move each key in the new head, then the previous one, whose
+/// shard for it has another number after a split. A key core can't read there hides whether it, or a
+/// less specific one, was the first, unless the new head holds it. A rule the new head takes back
+/// doesn't end the ladder: the next bundle's key is the one missed. A hot rule does, mid-move too.
+/// Attribution finds a key after a split in the same shards (#1688).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_checks_look_keys_up_in_the_edges_order() {
+    use common::bundles::load;
+    use picket_bundle::matcher::{Cold, ColdPart, ReasonKey};
+    use picket_bundle::{Bundle, Head, KeyHash};
+
+    // `example.fam` is in the shard before `example.fam.kid`'s; three keys fill two shards.
+    let seed = picket_bundle::hash::bundle_hash_seed("b-move");
+    let hash = |top: u128, low: u128| KeyHash((top << 120) | low);
+    let _hashes = [
+        ("example.fam", hash(0x00, 1)),
+        ("example.flag", hash(0x01, 2)),
+        ("example.keep", hash(0x80, 3)),
+        ("example.fam.kid", hash(0xc0, 4)),
+        ("example.more", hash(0xc1, 5)),
+        ("example.most", hash(0xc2, 6)),
+    ]
+    .map(|(key, h)| picket_bundle::hash::testkit::force(seed, &[key.as_bytes()], h));
+
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    manual_feed(&s.c, "f-move", json!({"category": "security"})).await;
+    manual_feed(&s.c, "f-stay", json!({"category": "security"})).await;
+    save(&s.c, "f-stay", "||hot.example^\n192.0.2.10 late.flag.example\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-move",
+        json!({"id": "b-move", "name": "b-move", "max_shard_keys": 2,
+               "feeds": [{"feed": "f-move", "tier": "cold"}, {"feed": "f-stay", "tier": "hot"}]}),
+    )
+    .await;
+    // The second version swaps the specific key for its parent and takes `flag.example`'s
+    // subdomains out; the third also splits the second shard.
+    let second = "0.0.0.0 flag.example\n||fam.example^\n||keep.example^\n";
+    let mut heads = Vec::new();
+    for rules in [
+        "||flag.example^\n||kid.fam.example^\n||keep.example^\n",
+        second,
+        &format!("{second}||more.example^\n||most.example^\n"),
+    ] {
+        save(&s.c, "f-move", rules).await;
+        let id = build(&s.c, "b-move").await.expect("a cold head");
+        heads.push(load(&s.c, &id));
+    }
+    let shard = |head: &Head, hash: KeyHash| head.cold_dir().unwrap().unwrap().shard_of(hash);
+    let (fam, keep, kid) = (hash(0x00, 1), hash(0x80, 3), hash(0xc0, 4));
+    let [h1, h2, h3] = [&heads[0].2, &heads[1].2, &heads[2].2];
+    assert!(shard(h1, fam) < shard(h1, kid));
+    assert_eq!(shard(h1, kid), shard(h1, keep));
+    assert_eq!(
+        shard(h1, kid),
+        shard(h2, kid),
+        "the second version keeps the shards"
+    );
+    assert!(
+        shard(h3, kid) != shard(h1, kid) && shard(h3, kid) != shard(h3, keep),
+        "the third splits one"
+    );
+
+    manual_feed(&s.c, "f-next", json!({"category": "security"})).await;
+    save(&s.c, "f-next", "||flag.example^\n||hot.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-next",
+        json!({"id": "b-next", "name": "b-next", "feeds": [{"feed": "f-next", "tier": "cold"}]}),
+    )
+    .await;
+    let next = build(&s.c, "b-next").await.expect("a cold head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pm",
+        json!({"id": "pm", "name": "pm", "block": ["b-move", "b-next"]}),
+    )
+    .await;
+    let config = publish(&s, "pm").await;
+    // The bundle as the edge has it while its cold part moves from the first version to `to`.
+    let moving = |to: usize| -> Bundle {
+        let (Cold::Loaded(old), Cold::Loaded(new)) = (heads[0].0.cold(), heads[to].0.cold()) else {
+            panic!("cold parts");
+        };
+        let part = ColdPart::new(new.dir().entries(), new.shards().to_vec(), Some(old.clone())).unwrap();
+        heads[to].0.with_cold(Cold::Loaded(part.into()))
+    };
+    let moving = [moving(1), moving(2)];
+    let mut pages = heads[0].1.clone();
+    for (_, p, _) in &heads[1..] {
+        pages.files.extend(p.files.clone());
+    }
+    // The key the edge's cold stage blocks `name` by, reversed.
+    let edge = |b: &Bundle, name: &str| -> Option<String> {
+        let labels: Vec<&[u8]> = name.split('.').map(str::as_bytes).collect();
+        let ReasonKey::Suffix { labels } = b.lookup_cold_labels(&labels, &pages).matched?.key else {
+            panic!("a key");
+        };
+        let key: Vec<&str> = name.rsplit('.').take(usize::from(labels)).collect();
+        Some(key.join("."))
+    };
+    let mut seq = 0;
+    // Core's check of `name` under the versions `b` logs: its result, and the bundle and key claimed.
+    let mut check = async |b: &Bundle, name: &str| -> (String, Option<String>) {
+        seq += 1;
+        time.advance(std::time::Duration::from_secs(1));
+        let at = time.now();
+        let versions = json!({"config": short(&config), "bundles": {
+            "b-move": b.versions(), "b-next": short(&next)}});
+        let mut r = rec(&s, seq, at, name, "allow", Value::Null, ("pm", &versions));
+        r["cold_unchecked"] = json!(["b-move", "b-next"]);
+        s.post(vec![r]).await;
+        s.drain().await;
+        let result = s.part(at, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
+        let key = s
+            .scalar_core(&format!(
+                "SELECT (SELECT bundle_id || ' ' || key FROM bundle_key_hits WHERE last_hit_at = '{}')",
+                common::logs::ts(at)
+            ))
+            .await;
+        (result, key)
+    };
+    let missed = |key: &str| ("missed".to_string(), Some(format!("b-move {key}")));
+    let nothing = |result: &str| (result.to_string(), None);
+    let kid_name = "www.kid.fam.example";
+    for (to, b) in moving.iter().enumerate() {
+        for (name, key) in [
+            (kid_name, Some("example.fam.kid")),
+            ("www.fam.example", Some("example.fam")),
+            ("www.keep.example", Some("example.keep")),
+            ("flag.example", Some("example.flag")),
+            // The new head's value covers no subdomains, though the previous one's did.
+            ("www.flag.example", None),
+        ] {
+            assert_eq!(edge(b, name).as_deref(), key, "{name}, moving to {to}: the edge");
+            let next = ("missed".to_string(), Some("b-next example.flag".to_string()));
+            let want = key.map_or(next, missed);
+            assert_eq!(check(b, name).await, want, "{name}, moving to {to}");
+        }
+    }
+
+    // A value `b-move` blocks or maps hot never reached `b-next`: here names allowed for a while.
+    for (seq, value) in [(2000, "www.hot.example"), (2001, "late.flag.example")] {
+        time.advance(std::time::Duration::from_secs(1));
+        let at = time.now();
+        let versions = json!({"config": short(&config), "bundles": {
+            "b-move": moving[0].versions(), "b-next": short(&next)}});
+        let mut r = rec(
+            &s,
+            seq,
+            at,
+            "plain.example",
+            "allow",
+            Value::Null,
+            ("pm", &versions),
+        );
+        r["cname"] = json!([value]);
+        r["cold_unchecked"] = json!(["b-move", "b-next"]);
+        s.post(vec![r]).await;
+        s.drain().await;
+        let hot: String = s.part(at, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
+        assert_eq!(hot, "ok", "{value}");
+    }
+
+    // The page file of `head`'s cold shard holding `hash`, away and back.
+    let page_file = |head: &Head, hash: KeyHash| {
+        let base = &head.cold_shard(shard(head, hash)).unwrap().base;
+        let path = |id: &str| picket_core::blobs::path(s.c.dir.path(), id).unwrap();
+        let manifest = picket_bundle::Manifest::from_bytes(&std::fs::read(path(base)).unwrap()).unwrap();
+        path(&manifest.file(picket_bundle::head::COLD_PAGES).unwrap().blake3)
+    };
+    let away = s.c.dir.path().join("cold-pages-away");
+    let [to_second, to_third] = &moving;
+    // The first version's shard with the specific key and `keep.example`.
+    let old = page_file(h1, kid);
+    tokio::fs::rename(&old, &away).await.unwrap();
+    for b in [to_second, to_third] {
+        assert_eq!(
+            check(b, kid_name).await,
+            nothing("unavailable"),
+            "the parent isn't proven first"
+        );
+        assert_eq!(check(b, "www.fam.example").await, missed("example.fam"));
+    }
+    assert_eq!(
+        check(to_third, "www.keep.example").await,
+        missed("example.keep"),
+        "the new head holds the key"
+    );
+    tokio::fs::rename(&away, &old).await.unwrap();
+    // The third version's own shard with `keep.example`.
+    let new = page_file(h3, keep);
+    assert_ne!(new, old);
+    tokio::fs::rename(&new, &away).await.unwrap();
+    assert_eq!(
+        check(to_third, "www.keep.example").await,
+        nothing("unavailable"),
+        "the new head may have another value for the key"
+    );
+    assert_eq!(check(to_third, kid_name).await, missed("example.fam.kid"));
+
+    // A block by the specific key read from the previous head's cold shard, the hot shards not
+    // swapped yet: attribution finds the key there too.
+    let early = heads[0]
+        .0
+        .with_head(h3, to_third.head().into())
+        .unwrap()
+        .with_cold(to_third.cold().clone());
+    time.advance(std::time::Duration::from_secs(1));
+    let at = time.now();
+    let versions = json!({"config": short(&config), "bundles": {
+        "b-move": early.versions(), "b-next": short(&next)}});
+    let reason = json!({"step": 3, "bundle": "b-move", "key": "kid.fam.example", "kind": "subs",
+                        "stage": "query", "cold": true});
+    s.post(vec![rec(
+        &s,
+        1000,
+        at,
+        kid_name,
+        "block",
+        reason,
+        ("pm", &versions),
+    )])
+    .await;
+    s.drain().await;
+    let (status, m) = attribution(&s, at, 1000);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(m["self_check"], "ok", "{m}");
 }
 
 /// Replay checks each answer value with the type of the record that carried it, as the edge's

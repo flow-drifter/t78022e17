@@ -12,7 +12,8 @@
 //! edge's filter ran it: an allow bundle that allows the value ends it with no cold stage; in each
 //! block bundle in order, an exception (hot: only plain block keys go cold) passes the value to the
 //! next bundle without its cold stage, a rewrite ends the ladder, and otherwise the bundle's cold
-//! stage was reached (a block the edge didn't make, or a host-IP mapping, then ends it). The
+//! stage was reached (a block the edge didn't make, or a host-IP mapping, then ends it, but for a
+//! block by cold keys alone while they move: the new head may have taken the key back). The
 //! response checks ran on an allowed answer unless the profile skips them after an allow at steps
 //! 1–2 or an exception (`skip_after_allow`, the record's `reason` or the replay saying so) or the
 //! query was temporarily allowed (`all`), and on a step-5 block up to its deciding value. The
@@ -28,6 +29,9 @@
 //! unless the deciding value hits the same key as the first of the others that hits: that key is
 //! missed in any order.
 //!
+//! The checks stop at the first key core can't read: it may have blocked first, so a later hit
+//! proves no bundle or key, and the check is `unavailable`.
+//!
 //! A hit is a missed block: core counts it (`cold_missed_blocks{edge, bundle}`), sets the key's
 //! `last_hit_at`, which promotes an auto key at the bundle's next build
 //! (bundles.md §2 Tiering), and records `cold_check = missed` on the record.
@@ -37,19 +41,20 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use picket_api::edge_config::ResponseChecks;
-use picket_api::logs::{BundleVersion, ColdShardVersion, Decision};
+use picket_api::logs::{BundleVersion, ColdShardVersion, Decision, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::{COLD_BF8, COLD_IDX, COLD_PAGES, Head, Manifest};
 use picket_bundle::page::{PAGE_SIZE, PageError, PageReader};
 use picket_bundle::reader::{ColdBaseBlobs, ColdProbe, ColdShard, LoadError};
-use picket_rules::{Flags, Outcome};
+use picket_bundle::shard_dir::ShardDir;
+use picket_rules::{Flags, MatchResult, Outcome};
 use picket_wire::log::PREVIEW_MAX;
 use rusqlite::Connection;
 use tokio::time::{Duration, Instant};
 
 use super::attribution::{self, Env};
 use super::record::{AnswerValues, Rec, ValueSource};
-use super::replay::{self, BundleAt, CandKey, ClientCtx, Lru, Value};
+use super::replay::{self, BundleAt, CandKey, Candidates, ClientCtx, Lru, Value};
 
 /// Cold shards kept loaded (each holds its filter, separator directory and overlay).
 const SHARD_CACHE: usize = 16;
@@ -213,8 +218,9 @@ fn load_shard(
 /// The result of one record's check.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColdOutcome {
-    /// `ok`, `missed` or `unavailable` (a head, blob or published config core no longer has, or
-    /// a preview that doesn't tell whether the edge checked a value before it decided).
+    /// `ok`, `missed` or `unavailable` (a head, blob or published config core no longer has, which
+    /// may hide an earlier block, or a preview that doesn't tell whether the edge checked a value
+    /// before it decided).
     pub result: String,
     /// Missed blocks: (bundle, reversed key). At most one: the first block the edge would have
     /// made, in its order (the query name, then the response checks' names), after which it
@@ -290,6 +296,8 @@ enum Ladder {
 /// plain block, so a replayed exception or rewrite is a hot one).
 struct Walk<'a> {
     env: &'a Env<'a>,
+    cold: Access<'a>,
+    versions: &'a Versions,
     client: ClientCtx,
     qtype: u16,
     vkey: String,
@@ -329,6 +337,13 @@ impl Walk<'_> {
                 (2, _) => {}
                 (_, Outcome::Exception) => exception = true,
                 (_, Outcome::Rewrite(_)) => return Ok(Ladder::Ended),
+                // Replay has both heads' rules, so mid-move a cold key's block may be one the new
+                // head took back: the shards tell, and the ladder goes on without one.
+                (_, Outcome::Block)
+                    if at.cold_moving() && self.only_cold(at, v, vt, (cands.clone(), res.clone()))? =>
+                {
+                    reached.push(at.bundle.clone());
+                }
                 // The edge let the name through, so a replayed block is a cold key it couldn't
                 // read; a host-IP mapping runs the cold stage too. Either ends the ladder.
                 (_, Outcome::Block | Outcome::HostMapping(_)) => {
@@ -340,6 +355,28 @@ impl Walk<'_> {
         }
         Ok(Ladder::Passed { exception })
     }
+
+    /// True when `replayed`, a block of `at`, comes from cold keys alone, as attribution tells it:
+    /// nothing decides without them.
+    fn only_cold(
+        &self,
+        at: &BundleAt,
+        v: &Value,
+        vt: u16,
+        mut replayed: (Arc<Candidates>, MatchResult),
+    ) -> anyhow::Result<bool> {
+        let untold = attribution::edge_view_for_bundle(
+            self.env,
+            &self.cold,
+            self.versions,
+            at,
+            v,
+            &self.client,
+            vt,
+            &mut replayed,
+        )?;
+        Ok(untold.is_none() && replayed.1.outcome == Outcome::None)
+    }
 }
 
 /// One cold probe's result.
@@ -349,7 +386,8 @@ pub(crate) enum Probe {
     Miss,
     /// None of the heads named has a cold part (every key is hot).
     NoColdPart,
-    /// A head, blob or shard core no longer has, or that fails its checks.
+    /// A head, blob or shard core no longer has, or that fails its checks: the first match can't be
+    /// told.
     Unavailable,
 }
 
@@ -379,7 +417,8 @@ pub(crate) fn value_labels(v: &Value) -> Vec<Vec<u8>> {
 
 /// Probes `bundle`'s cold part at the head(s) `v` names (the record's `versions`, or one head)
 /// for the suffixes of `labels` starting in `starts`, most specific first: [`Probe::Hit`] for the
-/// first that is a cold key whose flags apply there (`start..start + 1` probes one key).
+/// first that is a cold key whose flags apply there (`start..start + 1` probes one key). Mid-move
+/// either head's value counts, also when the other can't be read.
 pub(crate) fn probe_suffixes(
     env: &Env<'_>,
     access: &Access<'_>,
@@ -400,12 +439,15 @@ pub(crate) fn probe_suffixes(
         v,
         labels,
         starts,
+        true,
     )
 }
 
-/// Probes `bundle`'s cold shards at the head(s) the record's `versions` names for `labels`: the
-/// most specific matching key whose flags apply (`B_EXACT` at the name, `B_SUBS` above it),
-/// among the suffixes starting in `starts`.
+/// Probes `bundle`'s cold shards at the head(s) the record's `versions` names for `labels`, in the
+/// order of the edge's `Bundle::lookup_cold`: the most specific matching key whose flags apply
+/// (`B_EXACT` at the name, `B_SUBS` above it), among the suffixes starting in `starts`. Mid-move the
+/// new head's value of a key hides the previous one's, so a shard that can't be read leaves the key
+/// untold, unless `any_head`: then a value of either head counts.
 #[expect(
     clippy::too_many_arguments,
     reason = "one probe's context: the replay environment, the shard sources and the name"
@@ -419,90 +461,114 @@ fn probe(
     v: &BundleVersion,
     labels: &[Vec<u8>],
     starts: std::ops::Range<usize>,
+    any_head: bool,
 ) -> anyhow::Result<Probe> {
-    // The heads to read: per cold shard number, the head(s) its part came from.
-    let mut parts: Vec<(Option<u32>, String)> = Vec::new();
-    match v {
-        BundleVersion::Plain(h) => parts.push((None, h.clone())),
-        BundleVersion::Parts(p) => {
-            if p.cold_shards.is_empty() {
-                parts.push((None, p.head.clone()));
-            }
-            for (n, h) in p.cold_shards.iter().take(replay::MAX_PARTS) {
-                let Ok(n) = n.parse::<u32>() else { continue };
-                match h {
-                    ColdShardVersion::One(h) => parts.push((Some(n), h.clone())),
-                    ColdShardVersion::Moving([a, b]) => {
-                        parts.push((Some(n), a.clone()));
-                        parts.push((Some(n), b.clone()));
-                    }
-                }
-            }
-        }
-    }
-    let mut unavailable = false;
-    let mut any_cold = false;
-    for (only, short) in &parts {
-        let vi = env.caches.version(env.c, bundle, short, env.model)?;
-        let Ok(vi) = vi.as_ref() else {
-            unavailable = true;
-            continue;
-        };
-        let Ok(Some(dir)) = vi.head.cold_dir() else {
-            continue;
-        };
-        any_cold = true;
-        // Most specific first; a suffix including a label with a `.` byte matches no key.
-        let first_ok = labels
+    // The heads to read: per cold shard number, the head(s) its part came from. Mid-move the edge
+    // takes the new one's value first.
+    let named: Vec<(Option<u32>, Vec<&String>)> = match v {
+        BundleVersion::Plain(h) => vec![(None, vec![h])],
+        BundleVersion::Parts(p) if p.cold_shards.is_empty() => vec![(None, vec![&p.head])],
+        BundleVersion::Parts(p) => p
+            .cold_shards
             .iter()
-            .rposition(|l| l.contains(&b'.'))
-            .map_or(0, |j| j + 1);
-        for start in starts.start.max(first_ok)..starts.end.min(labels.len()) {
-            let key: Vec<String> = labels[start..]
+            .take(replay::MAX_PARTS)
+            .filter_map(|(n, h)| {
+                let heads = match h {
+                    ColdShardVersion::One(h) => vec![h],
+                    ColdShardVersion::Moving([previous, new]) if any_head => vec![previous, new],
+                    ColdShardVersion::Moving([previous, new]) => vec![new, previous],
+                };
+                Some((Some(n.parse().ok()?), heads))
+            })
+            .collect(),
+    };
+    let mut versions = Vec::with_capacity(named.len());
+    for (only, shorts) in named {
+        for short in shorts {
+            versions.push((only, env.caches.version(env.c, bundle, short, env.model)?));
+        }
+    }
+    // A head core no longer has may hold any key.
+    if versions.iter().any(|(_, vi)| vi.is_err()) {
+        return Ok(Probe::Unavailable);
+    }
+    let heads: Vec<(Option<u32>, &replay::VersionInfo, ShardDir)> = versions
+        .iter()
+        .filter_map(|(only, vi)| {
+            let vi = vi.as_ref().as_ref().ok()?;
+            Some((*only, vi, vi.head.cold_dir().ok()??))
+        })
+        .collect();
+    // Most specific first; a suffix including a label with a `.` byte matches no key.
+    let first_ok = labels
+        .iter()
+        .rposition(|l| l.contains(&b'.'))
+        .map_or(0, |j| j + 1);
+    for start in starts.start.max(first_ok)..starts.end.min(labels.len()) {
+        let key: Vec<String> = labels[start..]
+            .iter()
+            .rev()
+            .map(|l| String::from_utf8_lossy(&l.to_ascii_lowercase()).into_owned())
+            .collect();
+        let key = key.join(".");
+        let mut unread = false;
+        // The heads of one shard number are next to each other.
+        for part in heads.chunk_by(|a, b| a.0 == b.0) {
+            let shard_in = |vi: &replay::VersionInfo, dir: &ShardDir| {
+                let h = KeyHash::of(vi.head.hash_seed, key.as_bytes());
+                (h, dir.shard_of(h))
+            };
+            // The part holds the key if one of its heads has it in the shard recorded: mid-split,
+            // the previous head has the key's hash range under another number.
+            if !part
                 .iter()
-                .rev()
-                .map(|l| String::from_utf8_lossy(&l.to_ascii_lowercase()).into_owned())
-                .collect();
-            let key = key.join(".");
-            let h = KeyHash::of(vi.head.hash_seed, key.as_bytes());
-            let n = dir.shard_of(h);
-            if only.is_some_and(|o| o != n) {
+                .any(|(only, vi, dir)| only.is_none_or(|o| shard_in(vi, dir).1 == o))
+            {
                 continue;
             }
-            let ck = (bundle.to_string(), vi.head_id.clone(), n);
-            let shard = cache.load(ck, || {
-                load_shard(env.c, data_dir, bundle, &vi.head_id, &vi.head, n)
-            })?;
-            let Some(shard) = shard else {
-                unavailable = true;
-                continue;
-            };
-            match shard.probe(key.as_bytes(), h, reader) {
-                ColdProbe::Miss => {}
-                ColdProbe::Failed(error) => match ShardFailure::page(error) {
-                    ShardFailure::Retry(error) => return Err(error),
-                    ShardFailure::Unavailable => unavailable = true,
-                },
-                ColdProbe::Hit(value) => {
-                    let flags = value.flags();
-                    let applies = if start == 0 {
-                        flags.intersects(Flags::B_EXACT)
-                    } else {
-                        flags.intersects(Flags::B_SUBS)
-                    };
-                    if applies {
-                        return Ok(Probe::Hit(key));
+            for (_, vi, dir) in part {
+                let (h, n) = shard_in(vi, dir);
+                let ck = (bundle.to_string(), vi.head_id.clone(), n);
+                let shard = cache.load(ck, || {
+                    load_shard(env.c, data_dir, bundle, &vi.head_id, &vi.head, n)
+                })?;
+                let probe = shard.map(|s| s.probe(key.as_bytes(), h, reader));
+                match probe {
+                    None => unread = true,
+                    Some(ColdProbe::Miss) => {}
+                    Some(ColdProbe::Failed(error)) => match ShardFailure::page(error) {
+                        ShardFailure::Retry(error) => return Err(error),
+                        ShardFailure::Unavailable => unread = true,
+                    },
+                    Some(ColdProbe::Hit(value)) => {
+                        let flags = value.flags();
+                        let applies = if start == 0 {
+                            flags.intersects(Flags::B_EXACT)
+                        } else {
+                            flags.intersects(Flags::B_SUBS)
+                        };
+                        if applies {
+                            return Ok(Probe::Hit(key));
+                        }
+                        if !any_head {
+                            break;
+                        }
                     }
+                }
+                if unread && !any_head {
+                    return Ok(Probe::Unavailable);
                 }
             }
         }
+        // This key may have matched, so a hit on a less specific one wouldn't be the first.
+        if unread {
+            return Ok(Probe::Unavailable);
+        }
     }
-    Ok(if unavailable {
-        Probe::Unavailable
-    } else if any_cold {
-        Probe::Miss
-    } else {
+    Ok(if heads.is_empty() {
         Probe::NoColdPart
+    } else {
+        Probe::Miss
     })
 }
 
@@ -553,6 +619,8 @@ pub fn check(
     }
     let walk = Walk {
         env,
+        cold: Access { data_dir, cache },
+        versions: &versions,
         client,
         qtype: r.qtype_num(),
         vkey: if r.versions_blake3.is_empty() {
@@ -658,7 +726,17 @@ pub fn check(
             let Some(v) = versions.bundles.get(bundle) else {
                 continue;
             };
-            let probe = probe(env, data_dir, cache, &reader, bundle, v, labels, 0..labels.len())?;
+            let probe = probe(
+                env,
+                data_dir,
+                cache,
+                &reader,
+                bundle,
+                v,
+                labels,
+                0..labels.len(),
+                false,
+            )?;
             match (probe, step) {
                 (Probe::Hit(key), Step::Unsure(_)) => {
                     out.result = "unavailable".into();
@@ -672,11 +750,11 @@ pub fn check(
                     }
                     break 'checked;
                 }
-                (Probe::Unavailable, Step::Unsure(_)) => {
+                // It may have been a hit, and then nothing later was checked.
+                (Probe::Unavailable, _) => {
                     out.result = "unavailable".into();
                     break 'checked;
                 }
-                (Probe::Unavailable, _) => out.result = "unavailable".into(),
                 (Probe::Miss | Probe::NoColdPart, _) => {}
             }
         }
