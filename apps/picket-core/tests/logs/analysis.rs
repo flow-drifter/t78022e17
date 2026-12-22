@@ -1141,8 +1141,9 @@ async fn replies_are_rebuilt_as_the_client_got_them() {
     );
 }
 
-/// The tiering dry run (bundles.md §2 Tiering): a tier change replays the window's blocks
-/// against the proposed split and reports how many would have come from cold.
+/// The tiering dry run: a tier change replays the window's blocks against the proposed split and
+/// reports how many would have come from cold. A hot feed's `$badfilter` of a rule only a cold
+/// feed has doesn't list the key: the dry run, the build and attribution all place it cold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tiering_dry_run_counts_blocks_from_cold() {
     let s = Setup::new(None).await;
@@ -1152,6 +1153,12 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
         &s.c,
         "f-sec",
         "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||sec-only.example^\n",
+    )
+    .await;
+    save(
+        &s.c,
+        "f-priv",
+        "||ads.example^\n|tracker.example^\n||sec-only.example^$badfilter\n",
     )
     .await;
     build(&s.c, "b1").await.unwrap();
@@ -1198,6 +1205,16 @@ async fn tiering_dry_run_counts_blocks_from_cold() {
     );
     let (_, st) = get(&s.c, "/bundles/b1/status").await;
     assert_eq!(st["dry_run"]["cold_blocks"], 2, "{st}");
+    // The split built: a block the edge read from the cold part checks out.
+    let head = build(&s.c, "b1").await.unwrap();
+    let mut cold = s.block("b-d", 20, now, "x.sec-only.example", "sec-only.example");
+    cold["versions"]["bundles"]["b1"] = json!(short(&head));
+    cold["reason"]["cold"] = json!(true);
+    s.post(vec![cold]).await;
+    s.drain().await;
+    let id = picket_core::logs::record::record_id(&ts(now), &s.edge.id, "b-d", 20);
+    let (_, d) = get(&s.c, &format!("/logs/{id}")).await;
+    assert_eq!(d["attribution"]["self_check"], "ok", "{d}");
 }
 
 /// Evidence at its caps (core.md §9): half the first and half the latest copies, exact counts,

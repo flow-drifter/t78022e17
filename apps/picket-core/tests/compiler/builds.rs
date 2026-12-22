@@ -2530,9 +2530,9 @@ async fn full_fold_ip_runs(
     let model = c.state.config.model().await.unwrap();
     let def = model.bundles.get(bundle).unwrap().clone();
     let spec = Spec::of(&def, &model);
-    let action = spec.rules_action();
+    let (action, isolated) = (spec.rules_action(), spec.isolates_feeds());
     let entries = c.state.entries.clone();
-    let rules = c
+    let (rules, feeds): (Vec<_>, Vec<String>) = c
         .state
         .db
         .read(move |db| {
@@ -2540,12 +2540,16 @@ async fn full_fold_ip_runs(
             let view = View::new(&entries, &spec, &snap.runs);
             let mut out = Vec::new();
             let mut bad = 0u64;
-            view.for_each_in_order(db, &mut bad, |r| out.push(r.rule.clone()))?;
+            view.for_each_in_order(db, &mut bad, |r| out.push((r.rule.clone(), r.feed.clone())))?;
             Ok::<_, anyhow::Error>(out)
         })
         .await
-        .unwrap();
-    let opts = CompileOptions::new(action, Some(picket_core::psl::rules_list()));
+        .unwrap()
+        .into_iter()
+        .unzip();
+    let feeds: Vec<&str> = feeds.iter().map(String::as_str).collect();
+    let mut opts = CompileOptions::new(action, Some(picket_core::psl::rules_list()));
+    opts.feeds = isolated.then_some(feeds.as_slice());
     let compiled = compile_rules(&rules, &opts);
     let ip_inputs: Vec<_> = compiled.ip_rules.into_iter().map(|(_, r)| r).collect();
     let mut rich_builder = RichBuilder::new();

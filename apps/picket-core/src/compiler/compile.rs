@@ -174,6 +174,37 @@ pub fn compile_key(
     Ok(any.then_some(kv))
 }
 
+/// The rules at one key that decide its part.
+pub struct Standing<'a> {
+    /// Those `$badfilter` leaves, for some queries at least: neither a removed rule nor the
+    /// `$badfilter` rule itself lists the key for its feed.
+    pub rows: Vec<&'a Row>,
+    /// They merge into a plain block, the only value a cold part holds.
+    pub plain: bool,
+}
+
+/// The [`Standing`] rules among one key's `rows`.
+pub fn standing(isolate_feeds: bool, rows: &[Row]) -> Standing<'_> {
+    let mut left = Vec::with_capacity(rows.len());
+    let mut kv = KeyValue::default();
+    let mut conditional = false;
+    for (row, effect) in rows.iter().zip(badfilter_effects(isolate_feeds, rows)) {
+        match effect {
+            BadfilterEffect::Removed { .. } => continue,
+            BadfilterEffect::Suppressed { .. } => conditional = true,
+            BadfilterEffect::Kept => {}
+        }
+        if let Some(f) = row.rule.fold() {
+            kv.add(f);
+            left.push(row);
+        }
+    }
+    Standing {
+        plain: !conditional && kv.flags.is_plain_block() && kv.rich.is_empty(),
+        rows: left,
+    }
+}
+
 /// The bundle's patterns, compiled with the reference's admission.
 pub struct Patterns {
     pub patterns: Vec<CompiledPattern>,

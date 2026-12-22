@@ -298,9 +298,9 @@ FireHOL level 1 2,465 queries).
 - A bare `^` pattern matches nothing, whatever its modifiers; `/*` (normalised to `^`) matches all.
 - `$badfilter` and `@@…$dnsrewrite` compare text as written: `||Example.org^$badfilter` doesn't
   remove `||example.org^`, and a rewrite's CNAME keeps its case (`Self.EXAMPLE` isn't the name).
-- In a block bundle a `$badfilter` cancels rules of its own feed only, where AdGuard applies it to
-  every list at once: a provider corrects its own list, not another provider's. The feeds of
-  other bundles act as one list.
+- Among a block bundle's compiled `dns` and `ip` rules a `$badfilter` cancels rules of its own feed
+  only, where AdGuard applies it to every list at once: a provider corrects its own list, not
+  another provider's. The feeds of other bundles act as one list, as a browser list does.
 - `$badfilter` never touches `$dnsrewrite` rules, and a `$dnsrewrite,badfilter` rule rewrites.
 - `$badfilter` doesn't compare `$dnstype`, `$denyallow` or `$dnsrewrite`; one with its own
   `$dnstype`/`$denyallow` removes its target only for queries it matches.

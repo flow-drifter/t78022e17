@@ -400,9 +400,10 @@ async fn serving_proposed_historical_and_source_selection_are_explicit() {
     c.stop.cancel();
 }
 
-/// A `$badfilter` cancels only its own feed's rules in every preview of a block bundle: the
-/// serving version (replayed from its published inputs), a proposed change of a member's rule
-/// types (evaluated from the feeds), and an older version whose member took other types.
+/// A `$badfilter` cancels only its own feed's rules, keyed or patterns, in every preview of a
+/// block bundle: the serving version (replayed from its published inputs), a proposed change of a
+/// member's rule types (evaluated from the feeds), and an older version whose member took other
+/// types.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn badfilters_stay_in_their_feed_across_serving_proposed_and_historical_previews() {
     let (c, edge) = setup().await;
@@ -412,7 +413,14 @@ async fn badfilters_stay_in_their_feed_across_serving_proposed_and_historical_pr
             {"feed":"preview-feed"},{"feed":"preview-other","rule_types":other}]})
     };
     put_entity(&c, "bundles", "preview-block", bundle(json!(["dns", "ip"]))).await;
-    save_feed(&c, "preview-other", "||cancelled.preview.demo^\n").await;
+    let pattern = "||cancel*.pattern.demo^";
+    save(&c, &format!("{RULES}{pattern}\n{pattern}$badfilter\n")).await;
+    save_feed(
+        &c,
+        "preview-other",
+        &format!("||cancelled.preview.demo^\n{pattern}\n"),
+    )
+    .await;
     let served = |c: &Core| {
         c.state
             .edges
@@ -443,31 +451,40 @@ async fn badfilters_stay_in_their_feed_across_serving_proposed_and_historical_pr
     );
     let decisive = ("preview-other".to_string(), json!("decisive").to_string());
 
-    let mut b = body(&edge, "cancelled.preview.demo");
-    b["after"] = json!("proposed");
-    b["proposed_change"] =
-        json!({"kind":"bundle","id":"preview-block","op":"put","body":bundle(json!(["ip"]))});
-    let r = preview(&c, b.clone()).await;
-    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
-    assert_eq!(roles(&r["before"]), [cancelled.clone(), decisive.clone()]);
-    assert_eq!(r["after"]["outcome"], "answer", "{r}");
-    assert_eq!(roles(&r["after"]), std::slice::from_ref(&cancelled));
+    let names = ["cancelled.preview.demo", "cancel1.pattern.demo"];
+    for name in names {
+        let mut b = body(&edge, name);
+        b["after"] = json!("proposed");
+        b["proposed_change"] =
+            json!({"kind":"bundle","id":"preview-block","op":"put","body":bundle(json!(["ip"]))});
+        let r = preview(&c, b).await;
+        assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+        assert_eq!(roles(&r["before"]), [cancelled.clone(), decisive.clone()], "{r}");
+        assert_eq!(r["after"]["outcome"], "answer", "{r}");
+        assert_eq!(roles(&r["after"]), std::slice::from_ref(&cancelled), "{r}");
+    }
 
     // The change saved: the older version still decides by the types it was built with, and
     // proposing them again decides as it did.
     put_entity(&c, "bundles", "preview-block", bundle(json!(["ip"]))).await;
     common::settled(&c).await;
     assert_ne!(served(&c), old);
-    b["proposed_change"]["body"] = bundle(json!(["dns", "ip"]));
-    let r = preview(&c, b.clone()).await;
-    assert_eq!(r["before"]["outcome"], "answer", "{r}");
-    assert_eq!(r["after"]["outcome"], "block_response", "{r}");
-    assert_eq!(roles(&r["after"]), [cancelled.clone(), decisive.clone()]);
-    b.as_object_mut().unwrap().remove("proposed_change");
-    b["after"] = json!({"head": old});
-    let r = preview(&c, b).await;
-    assert_eq!(r["after"]["outcome"], "block_response", "{r}");
-    assert_eq!(roles(&r["after"]), [cancelled, decisive]);
+    for name in names {
+        let mut b = body(&edge, name);
+        b["after"] = json!("proposed");
+        b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put",
+            "body":bundle(json!(["dns", "ip"]))});
+        let r = preview(&c, b.clone()).await;
+        assert_eq!(r["before"]["outcome"], "answer", "{r}");
+        assert_eq!(roles(&r["before"]), std::slice::from_ref(&cancelled), "{r}");
+        assert_eq!(r["after"]["outcome"], "block_response", "{r}");
+        assert_eq!(roles(&r["after"]), [cancelled.clone(), decisive.clone()], "{r}");
+        b.as_object_mut().unwrap().remove("proposed_change");
+        b["after"] = json!({"head": old});
+        let r = preview(&c, b).await;
+        assert_eq!(r["after"]["outcome"], "block_response", "{r}");
+        assert_eq!(roles(&r["after"]), [cancelled.clone(), decisive.clone()], "{r}");
+    }
     c.stop.cancel();
 }
 

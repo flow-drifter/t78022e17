@@ -540,6 +540,8 @@ pub struct FeedPatterns {
     bytes: usize,
     /// Too many patterns: matched without them.
     pub over_cap: bool,
+    /// The `$badfilter` rules that target a pattern.
+    badfilters: Vec<Row>,
 }
 
 impl FeedPatterns {
@@ -1101,6 +1103,46 @@ impl ReplayCaches {
         Ok(v)
     }
 
+    /// The patterns of `v` that match the text form `text`, with the `$badfilter` rules
+    /// cancelling one of them, at their members' positions; and whether a feed's patterns are past
+    /// the cap (left out).
+    fn patterns_matching(&self, c: &Connection, v: &VersionInfo, text: &str) -> Result<(Vec<Row>, bool)> {
+        let view = View::new(&self.entries, &v.spec, &v.runs);
+        let mut feeds = Vec::new();
+        let mut over_cap = false;
+        for (feed, run) in view.feeds() {
+            let Some(m) = v.spec.member(feed) else { continue };
+            let fp = self.feed_patterns(c, &v.spec, m, run)?;
+            over_cap |= fp.over_cap;
+            feeds.push((m.position, fp));
+        }
+        let at = |position: u32, mut r: Row| {
+            r.order.position = position;
+            r
+        };
+        let mut hit: Vec<Row> = Vec::new();
+        for (position, fp) in &feeds {
+            hit.extend(
+                fp.matching(text, &self.budget)
+                    .into_iter()
+                    .map(|r| at(*position, r)),
+            );
+        }
+        let matched = hit.len();
+        for (position, fp) in &feeds {
+            for b in &fp.badfilters {
+                if hit
+                    .iter()
+                    .take(matched)
+                    .any(|r| picket_rules::badfilter::cancels(&b.rule, &r.rule))
+                {
+                    hit.push(at(*position, b.clone()));
+                }
+            }
+        }
+        Ok((hit, over_cap))
+    }
+
     /// One member feed's patterns at `run`, as `spec` takes it.
     fn feed_patterns(&self, c: &Connection, spec: &Spec, m: &Member, run: i64) -> Result<Arc<FeedPatterns>> {
         let types = spec.compiled_types(m);
@@ -1140,19 +1182,30 @@ impl ReplayCaches {
         if over_cap {
             tracing::warn!(feed = %m.feed, run, "too many patterns to replay; matched without them");
         }
+        let mut badfilters: Vec<Row> = Vec::new();
         let rows: Vec<(Row, PatternSpec)> = rows
             .into_iter()
-            .filter_map(|r| r.rule.pattern_spec().map(|p| (r, p)))
+            .filter_map(|r| match r.rule.pattern_spec() {
+                Some(p) => Some((r, p)),
+                None => {
+                    if r.rule.is_badfilter() {
+                        badfilters.push(r);
+                    }
+                    None
+                }
+            })
             .collect();
         let bytes = rows
             .iter()
             .map(|(r, p)| row_bytes(r).saturating_add(pattern_spec_bytes(p)))
+            .chain(badfilters.iter().map(row_bytes))
             .sum::<usize>()
             .saturating_add(std::mem::size_of::<FeedPatterns>());
         // Rows that alone outweigh the cache's bound are never kept (README §2 Bounded): matched
         // without them, like a feed run past the pattern cap.
         let (rows, bytes, over_cap) = if bytes > PATTERN_ROW_BYTES {
             tracing::warn!(feed = %m.feed, run, bytes, "pattern rows too large to replay; matched without them");
+            badfilters = Vec::new();
             (Vec::new(), std::mem::size_of::<FeedPatterns>(), true)
         } else {
             (rows, bytes, over_cap)
@@ -1161,6 +1214,7 @@ impl ReplayCaches {
             rows,
             bytes,
             over_cap,
+            badfilters,
         });
         if let Ok(mut l) = self.patterns.lock() {
             l.insert(k, fp.clone(), fp.bytes);
@@ -1544,17 +1598,8 @@ pub fn gather(
     let text = value_text(value);
     let mut dropped: HashSet<i64> = HashSet::new();
     if let Some(v) = at.pattern_version() {
-        let view = View::new(&caches.entries, &v.spec, &v.runs);
-        let mut hit: Vec<Row> = Vec::new();
-        for (feed, run) in view.feeds().collect::<Vec<_>>() {
-            let Some(m) = v.spec.member(feed) else { continue };
-            let fp = caches.feed_patterns(c, &v.spec, m, run)?;
-            partial |= fp.over_cap;
-            for mut r in fp.matching(&text, &caches.budget) {
-                r.order.position = m.position;
-                hit.push(r);
-            }
-        }
+        let (hit, over_cap) = caches.patterns_matching(c, v, &text)?;
+        partial |= over_cap;
         // The patterns the version's compile left out match nothing (bundles.md §2 Determinism).
         if !hit.is_empty()
             && let Some(cut) = caches.admission_cut(c, v)?
@@ -1654,17 +1699,7 @@ fn layer_rows(
         own.extend(ip_rules_covering(c, &caches.entries, v, *ip, bad)?);
     }
     let text = value_text(value);
-    let mut cut = false;
-    let mut hit: Vec<Row> = Vec::new();
-    for (feed, run) in view.feeds().collect::<Vec<_>>() {
-        let Some(m) = v.spec.member(feed) else { continue };
-        let fp = caches.feed_patterns(c, &v.spec, m, run)?;
-        cut |= fp.over_cap;
-        for mut r in fp.matching(&text, &caches.budget) {
-            r.order.position = m.position;
-            hit.push(r);
-        }
-    }
+    let (mut hit, cut) = caches.patterns_matching(c, v, &text)?;
     if !hit.is_empty()
         && let Some(adm) = caches.admission_cut(c, v)?
     {

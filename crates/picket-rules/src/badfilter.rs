@@ -1,7 +1,7 @@
 //! `$badfilter` (resolved at compile time, removing only the rules it targets) and the cross-feed
 //! cancellations core reports as `bundle_guardrail`.
 //!
-//! **Scope.** In a block bundle a `$badfilter` cancels rules of its own feed only: one provider's
+//! **Scope.** In a block bundle's compiled `dns` and `ip` rules a `$badfilter` cancels rules of its own feed only: one provider's
 //! correction of its own list must not remove the same rule from another provider's
 //! ([`resolve_by_feed`]). Every other bundle is one list, whichever feed a rule came from
 //! ([`resolve`]).
@@ -79,6 +79,15 @@ pub fn is_target(rule: &Rule) -> bool {
         && !rule.spec.matches_nothing
         && !rule.spec.host_rule
         && rule.adguard_pattern().is_some()
+}
+
+/// True when the `$badfilter` rule `badfilter` cancels `rule`, at least for some queries, if both
+/// are in one scope (one feed of a block bundle; any feeds of another bundle).
+pub fn cancels(badfilter: &Rule, rule: &Rule) -> bool {
+    badfilter.is_badfilter()
+        && !badfilter.spec.matches_nothing
+        && is_target(rule)
+        && identity(badfilter).is_some_and(|b| identity(rule) == Some(b))
 }
 
 /// Resolves every `$badfilter` rule of a list against the others, all as one feed. Index i of the
@@ -346,8 +355,8 @@ impl Collector {
 }
 
 /// Finds cancellations across feeds in one bundle whose feeds act as one list (a block bundle's
-/// `$badfilter` rules cancel nothing across feeds: its caller leaves them out), within [`ScanLimits::default`]. `feeds[i]` is the feed of
-/// `rules[i]`. See [`cross_feed_cancellations_within`].
+/// `$badfilter` rules cancel nothing across feeds: its caller leaves them out), within
+/// [`ScanLimits::default`]. `feeds[i]` is the feed of `rules[i]`. See [`cross_feed_cancellations_within`].
 pub fn cross_feed_cancellations<F: PartialEq>(rules: &[Rule], feeds: &[F]) -> CrossFeedReport {
     cross_feed_cancellations_within(rules, feeds, ScanLimits::default())
 }
