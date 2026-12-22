@@ -1397,7 +1397,9 @@ function PatternNotice({
     <Note severity={notice.dropped ? "critical" : "warning"} title={title}
       action={alertId != null && <a className="text-link" {...go.link("alerts", String(alertId))}>View alert <ArrowUpRight size={14} /></a>}>
       <p>{notice.dropped ? "These rules can’t match." : "If feeds grow, some rules may be left out."}</p>
-      {pending ? <p>Budget changed. Waiting for the next build.</p> : budget != null && (
+      {pending ? <p>Budget changed. Waiting for the next build.</p> : budget == null ? (
+        <p>Review the member feeds in Settings to reduce the number of patterns.</p>
+      ) : (
         <button type="button" className="text-link" disabled={building || save.isPending} onClick={() => void apply()}>
           Use {fmt(budget)} MiB and rebuild
         </button>

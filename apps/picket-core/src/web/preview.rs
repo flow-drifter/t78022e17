@@ -1643,6 +1643,7 @@ mod tests {
                 BundleDef {
                     id: id.into(),
                     name: id.into(),
+                    pattern_budget_mib: if id == "first" { 1 } else { 32 },
                     purpose: BundlePurpose::Block,
                     feeds: vec![BundleFeed {
                         feed: feed.into(),
@@ -1697,6 +1698,8 @@ mod tests {
             .collect();
         assert_eq!(scoped, ["second", "first"]);
         assert_eq!(ev.stages.len(), 2 * (1 + 1 + 64 + 1) + 2);
+        assert!(!ev.matchers["first"][0].matcher.patterns_over_budget().is_empty());
+        assert!(ev.matchers["second"][0].matcher.patterns_over_budget().is_empty());
         assert!(!ev.incomplete, "{:?}", ev.unknowns);
     }
 }

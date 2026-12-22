@@ -14168,3 +14168,31 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     assert!(wait_until(T, || edge.state.get().killed.is_none()).await);
     r.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_uses_the_published_pattern_budget_without_raising_the_layer_limit() {
+    use picket_bundle::compile::{BuildOptions, build};
+    use picket_bundle::patterns::PatternAdmit;
+    let mut compiled = compile(&["||parent.example^", "@@||shop*.parent.example^"]);
+    // A synthetic admission cost exercises the boundary with one small automaton.
+    compiled.pattern_budget = 40 << 20;
+    compiled.patterns[0].admit = PatternAdmit::Resident { cost: 25 << 20 };
+    let opts = BuildOptions::new("b", picket_rules::matcher::BundlePurpose::Block);
+    let built = build(&compiled, &opts).unwrap();
+    let entry = built.head.overrides.as_ref().unwrap();
+    assert_eq!(entry.pattern_cost, 25 << 20);
+    assert!(picket_bundle::overrides::layer_fits(&[entry]).is_err());
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let head = publish(&core, &built.head, &built.blobs);
+    let cfg = core.set_config(&config(&up, json!({"b": head})));
+    let r = start(&d, tuning(&d, true)).await;
+    wait_live(&r, &cfg).await;
+    wait_head(&r, "b", &head).await;
+    assert!(blocked(&r, "parent.example").await);
+    assert!(!blocked(&r, "shop1.parent.example").await);
+    r.shutdown().await;
+}
