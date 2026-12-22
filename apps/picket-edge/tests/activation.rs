@@ -7280,8 +7280,17 @@ fn cold_read(
     held: &picket_edge::edge::ActiveState,
     b: &picket_bundle::matcher::Bundle,
 ) -> picket_bundle::matcher::ColdResult {
+    cold_lookup(held, b, "cold1")
+}
+
+/// The cold stage of `b` for `<label>.example`, through the page reader of the snapshot `held`.
+fn cold_lookup(
+    held: &picket_edge::edge::ActiveState,
+    b: &picket_bundle::matcher::Bundle,
+    label: &str,
+) -> picket_bundle::matcher::ColdResult {
     let pages = held.bundles.pages.as_deref().expect("a page reader");
-    b.lookup_cold_labels(&[b"cold1".as_slice(), b"example".as_slice()], pages)
+    b.lookup_cold_labels(&[label.as_bytes(), b"example".as_slice()], pages)
 }
 
 /// A query holding a cold block bundle the next config drops keeps reading its page files: the
@@ -8020,6 +8029,495 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
     );
     assert!(blocked(&r, &format!("{label}.cold.demo")).await);
     r.shutdown().await;
+}
+
+/// Holds, as a query in flight would, a publication whose bundle `b` is `wanted`: the first one,
+/// or with `last` each until the next, so the last one; with whether its cold stage found
+/// `cold2.example` then.
+#[derive(Debug)]
+struct HoldB {
+    wanted: fn(&picket_bundle::matcher::Bundle) -> bool,
+    last: bool,
+    held: std::sync::Mutex<Option<(Arc<picket_edge::edge::ActiveState>, bool)>>,
+}
+
+impl HoldB {
+    fn new(wanted: fn(&picket_bundle::matcher::Bundle) -> bool, last: bool) -> Arc<Self> {
+        Arc::new(HoldB {
+            wanted,
+            last,
+            held: std::sync::Mutex::default(),
+        })
+    }
+
+    fn take(&self) -> Arc<picket_edge::edge::ActiveState> {
+        let (held, readable) = self.held.lock().unwrap().take().expect("a publication held");
+        assert!(readable, "its cold read as it was published");
+        held
+    }
+}
+
+impl picket_edge::bundles::PublicationObserver for HoldB {
+    fn published(&self, edge: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+        if !state.bundles.get("b").is_some_and(|b| (self.wanted)(b)) {
+            return;
+        }
+        let mut g = self.held.lock().unwrap();
+        if self.last || g.is_none() {
+            *g = Some((edge.active(), cold2_readable(state)));
+        }
+    }
+}
+
+/// The cold stage of `b` in `held` finds `cold2.example`, through the page reader held with it.
+fn cold2_readable(held: &picket_edge::edge::ActiveState) -> bool {
+    let x = cold_lookup(held, &held.bundles.bundles["b"], "cold2");
+    x.matched.is_some() && !x.failed
+}
+
+fn any_registered(r: &Running, pages: &std::collections::BTreeSet<String>) -> bool {
+    pages.iter().any(|f| r.edge.bundles.pages.get(f).is_some())
+}
+
+/// `held` keeps its cold reads until the query lets go; then the page files `pages` only it reads
+/// are collected, and nothing lingers.
+async fn assert_readable_until_freed(
+    r: &Running,
+    held: Arc<picket_edge::edge::ActiveState>,
+    pages: &std::collections::BTreeSet<String>,
+) {
+    assert!(
+        !wait_until(Duration::from_millis(500), || !cold2_readable(&held)).await,
+        "the held version's cold reads go on"
+    );
+    assert!(any_registered(r, pages), "its page files still registered");
+    drop(held);
+    assert!(
+        wait_until(T, || !any_registered(r, pages)).await,
+        "unregistered once freed"
+    );
+    assert!(
+        wait_until(T, || r.edge.bundles.accounted(&r.edge).1 == 0).await,
+        "nothing lingers"
+    );
+}
+
+/// What `b` in `held` keeps in memory is counted once beside what serves, until the query lets go.
+async fn assert_counted_until_freed(r: &Running, held: Arc<picket_edge::edge::ActiveState>) {
+    use picket_bundle::matcher::Bundle;
+    let serving = r.edge.active();
+    let now = || serving.bundles.bundles.values().map(|b| &**b);
+    let live = Bundle::memory_of(now());
+    let with_held = Bundle::memory_of(now().chain([&*held.bundles.bundles["b"]]));
+    assert!(with_held > live, "the query holds parts nothing else does");
+    assert_eq!(
+        r.edge.bundles.accounted(&r.edge),
+        (with_held, with_held - live),
+        "counted once beside what serves"
+    );
+    drop(held);
+    assert!(
+        wait_until(T, || r.edge.bundles.accounted(&r.edge) == (live, 0)).await,
+        "freed once let go"
+    );
+}
+
+/// An attempt refused for good after it published, with all of it undone. T moves cold block
+/// bundle `b` (excluded by a lookup scope too, so it swaps part by part in union mode) from
+/// `cold1.example` to `cold2.example`, then fails at `z`'s hot shard, which core doesn't have
+/// (404).
+struct ColdRefusal {
+    r: Running,
+    /// The page files only T's version of `b` reads.
+    new_pages: std::collections::BTreeSet<String>,
+    _d: Dirs,
+    _up: FakeUpstream,
+    core: MockCore,
+}
+
+impl ColdRefusal {
+    fn config(up: &FakeUpstream, b: &str, z: &str) -> Value {
+        let mut c = excluding_config(up, "b", b);
+        c["bundles"] = json!({"b": b, "z": z});
+        c["profiles"]["default"]["block"] = json!(["b", "z"]);
+        c
+    }
+
+    /// Runs T until its revert completes; with the first publication whose `b` is `wanted`, held.
+    async fn start(
+        wait_freed: Duration,
+        wanted: fn(&picket_bundle::matcher::Bundle) -> bool,
+    ) -> (Self, Arc<picket_edge::edge::ActiveState>) {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let cold = |name: &str| {
+            build_bundle(
+                "b",
+                &["||hot.example^", &format!("||{name}.example^")],
+                Some(&cold_if(&["cold"])),
+            )
+        };
+        let hot = |name: &str| build_bundle("z", &[&format!("||{name}.example^")], None);
+        let (b1, b2, z1, z2) = (cold("cold1"), cold("cold2"), hot("z1"), hot("z2"));
+        let put = |b: &picket_bundle::compile::BuiltBundle| publish(&core, &b.head, &b.blobs);
+        let watch = HoldB::new(wanted, false);
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        t.bundles.split_staged = true;
+        t.bundles.wait_freed = wait_freed;
+        t.bundles.observe = Some(Arc::clone(&watch) as Arc<dyn picket_edge::bundles::PublicationObserver>);
+        let (b1_id, z1_id) = (put(&b1), put(&z1));
+        let c1 = core.set_config(&Self::config(&up, &b1_id, &z1_id));
+        let r = start(&d, t).await;
+        wait_live(&r, &c1).await;
+        wait_head(&r, "b", &b1_id).await;
+        wait_head(&r, "z", &z1_id).await;
+
+        let (b2_id, z2_id) = (put(&b2), put(&z2));
+        core.with(|c| c.objects.remove(&format!("blobs/{}", z2.head.shards[0].base)))
+            .expect("z's hot shard");
+        let c2 = core.set_config(&Self::config(&up, &b2_id, &z2_id));
+        core.changed(&c2);
+        assert!(
+            wait_until(T, || r.edge.bundles.counts().reverts.completed == 1).await,
+            "the attempt is undone: {:#?}",
+            r.edge.bundles.executed()
+        );
+        let x = r.edge.bundles.executed();
+        assert_eq!(x.modes.get("b").map(String::as_str), Some("Union"), "{x:#?}");
+        assert!(
+            x.ran.iter().flatten().any(|s| s == "tier2 b cold settle"),
+            "b's cold part swapped and settled: {x:#?}"
+        );
+        assert_eq!(r.edge.bundles.counts().reverts.failed, 0, "no journal is left");
+        let held = watch.take();
+        let new_pages = page_files(&b2.head, &b2.blobs).into_iter().collect();
+        let serving = r.edge.active();
+        assert_eq!(serving.object_id.as_deref(), Some(c1.as_str()), "back at O");
+        let b = &serving.bundles.bundles["b"];
+        assert!(b.head() == b1_id && b.previous().is_none(), "{:?}", b.versions());
+        assert!(cold_pages(b).is_disjoint(&new_pages), "O reads other page files");
+        assert!(cold_pages(&held.bundles.bundles["b"]).is_superset(&new_pages));
+        let x = ColdRefusal {
+            r,
+            new_pages,
+            _d: d,
+            _up: up,
+            core,
+        };
+        (x, held)
+    }
+
+    /// The refusal is out within `within`, for `z`'s shard: what the attempt waits for has ended and
+    /// its garbage has gone.
+    async fn assert_refused(&self, within: Duration) {
+        let state = || {
+            picket_edge::report::have(&self.r.edge)
+                .activation
+                .map(|a| a.state)
+        };
+        assert!(
+            wait_until(within, || state() == Some(ActivationState::Blocked)).await,
+            "refused for good within {within:?}: {:?}",
+            state()
+        );
+        let failed = events_soon(&self.core, "activation_failed").await;
+        assert!(
+            failed.iter().any(|e| e["bundle"] == "z" && e["stage"] == "fetch"),
+            "{failed:#?}"
+        );
+    }
+}
+
+/// The version of `b` between its cold step and its settle: it reads both page files.
+fn mid_cold_phase(b: &picket_bundle::matcher::Bundle) -> bool {
+    matches!(b.cold(), picket_bundle::matcher::Cold::Loaded(c) if c.previous().is_some())
+}
+
+/// The version of `b` its settle leaves in union mode: only the version it retains reads the old
+/// page file.
+fn settled_union(b: &picket_bundle::matcher::Bundle) -> bool {
+    b.previous()
+        .is_some_and(|p| cold_pages(p).is_disjoint(&cold_pages(b)))
+}
+
+/// A query holding a version that a later publication of its attempt replaced keeps reading its
+/// cold page file when the attempt is refused for good and undone. No step waits for that version
+/// in union mode, and the undo waits only for the versions it replaces itself, so the refusal
+/// waits for the query before its garbage goes. (It unregistered the file at once, so the query's
+/// cold reads failed as "page file not held".)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_cold_version_stays_readable_through_a_refusal_while_a_query_holds_it() {
+    // Longer than the test: only the reader letting go ends the wait.
+    let (x, held) = ColdRefusal::start(Duration::from_secs(600), mid_cold_phase).await;
+    assert_readable_until_freed(&x.r, held, &x.new_pages).await;
+    x.assert_refused(T).await;
+    assert!(blocked(&x.r, "cold1.example").await);
+    x.r.shutdown().await;
+}
+
+/// As in [`a_replaced_cold_version_stays_readable_through_a_refusal_while_a_query_holds_it`], with
+/// a query that outlasts `wait_freed`: it is taken to be stuck, so the refusal goes on, and what it
+/// holds counts as lingering, each allocation once, until it lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replaced_cold_version_held_past_a_refusals_deadline_counts_until_freed() {
+    let (x, held) = ColdRefusal::start(Duration::from_millis(300), mid_cold_phase).await;
+    x.assert_refused(T).await;
+    assert!(
+        !any_registered(&x.r, &x.new_pages),
+        "the garbage goes past the deadline"
+    );
+    assert_counted_until_freed(&x.r, held).await;
+    x.r.shutdown().await;
+}
+
+/// A query holding the version the undo replaces outlasts the undo's wait: it is taken to be stuck,
+/// and the refusal doesn't wait for it a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_version_an_undo_waited_for_is_not_waited_for_again_by_the_refusal() {
+    let (x, held) = ColdRefusal::start(STUCK_WAIT, settled_union).await;
+    // Without another deadline.
+    x.assert_refused(STUCK_WAIT / 2).await;
+    let reverting_ms = x.r.edge.bundles.counts().reverts.reverting_ms;
+    assert!(
+        u128::from(reverting_ms) >= STUCK_WAIT.as_millis(),
+        "the undo waited its deadline: {reverting_ms} ms"
+    );
+    assert!(!any_registered(&x.r, &x.new_pages), "the garbage went");
+    assert_counted_until_freed(&x.r, held).await;
+    x.r.shutdown().await;
+}
+
+/// Cold block bundle `b` after a config swap that published a copy of it without its layer, or
+/// without the version its union retained. The copy reads the same cold page file as the version
+/// before, which a query took last.
+struct StrippedCold {
+    up: FakeUpstream,
+    core: MockCore,
+    r: Running,
+    _d: Dirs,
+    /// The head of the hot block bundle `a` beside it.
+    a_id: String,
+    /// The page files `b` reads.
+    pages: std::collections::BTreeSet<String>,
+}
+
+impl StrippedCold {
+    /// `a`, and `b` when given; `excluded`: a lookup scope excludes `b` too.
+    fn config(up: &FakeUpstream, a: &str, b: Option<&str>, excluded: bool) -> Value {
+        let mut c = kept_and_dropped(up, a, b);
+        if excluded {
+            let x = excluding_config(up, "b", b.expect("b is named"));
+            c["lookup_providers"] = x["lookup_providers"].clone();
+            c["profiles"]["default"] = x["profiles"]["default"].clone();
+            c["profiles"]["default"]["block"] = json!(["a", "b"]);
+        }
+        c
+    }
+
+    /// Runs the first swap: `b` moves to its second head under a layer (its exceptions change), or
+    /// with `union` in union mode, its cold part unchanged. With the last version of `b` before
+    /// the swap, held.
+    async fn start(wait_freed: Duration, union: bool) -> (Self, Arc<picket_edge::edge::ActiveState>) {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let cold = cold_if(&["cold"]);
+        let b = |lines: &[&str]| build_bundle("b", lines, Some(&cold));
+        let (b1, b2) = if union {
+            (
+                b(&["||hot1.example^", "||cold2.example^"]),
+                b(&["||hot2.example^", "||cold2.example^"]),
+            )
+        } else {
+            (
+                b(&[
+                    "||hot.example^",
+                    "||parent.example^",
+                    "@@||shop.parent.example^",
+                    "||cold1.example^",
+                ]),
+                b(&["||hot.example^", "||parent.example^", "||cold2.example^"]),
+            )
+        };
+        let a = build_bundle("a", &["||kept.example^"], None);
+        let put = |b: &picket_bundle::compile::BuiltBundle| publish(&core, &b.head, &b.blobs);
+        let (a_id, b1_id) = (put(&a), put(&b1));
+        let unstripped: fn(&picket_bundle::matcher::Bundle) -> bool = if union {
+            |b| b.previous().is_some()
+        } else {
+            |b| !b.layer().is_empty()
+        };
+        let watch = HoldB::new(unstripped, true);
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        t.bundles.split_staged = union;
+        t.bundles.wait_freed = wait_freed;
+        t.bundles.observe = Some(Arc::clone(&watch) as Arc<dyn picket_edge::bundles::PublicationObserver>);
+        let c1 = core.set_config(&Self::config(&up, &a_id, Some(&b1_id), union));
+        let r = start(&d, t).await;
+        wait_live(&r, &c1).await;
+        wait_head(&r, "b", &b1_id).await;
+
+        let b2_id = put(&b2);
+        let c2 = core.set_config(&Self::config(&up, &a_id, Some(&b2_id), union));
+        core.changed(&c2);
+        wait_live(&r, &c2).await;
+        wait_head(&r, "b", &b2_id).await;
+        let held = watch.take();
+        let pages: std::collections::BTreeSet<String> = page_files(&b2.head, &b2.blobs).into_iter().collect();
+        {
+            let serving = r.edge.active();
+            let (was, now) = (&held.bundles.bundles["b"], &serving.bundles.bundles["b"]);
+            assert!(!Arc::ptr_eq(was, now), "the swap published a copy");
+            assert_eq!(
+                (was.layer().is_empty(), was.previous().is_some()),
+                (union, union),
+                "what the swap took off"
+            );
+            assert!(now.layer().is_empty() && now.previous().is_none());
+            assert_eq!((cold_pages(was), cold_pages(now)), (pages.clone(), pages.clone()));
+        }
+        let old: std::collections::BTreeSet<String> = page_files(&b1.head, &b1.blobs)
+            .into_iter()
+            .filter(|f| !pages.contains(f))
+            .collect();
+        assert_eq!(old.is_empty(), union);
+        assert!(
+            wait_until(T, || !any_registered(&r, &old)).await,
+            "the first swap's garbage went"
+        );
+        assert!(cold2_readable(&held), "read after the first swap");
+        let x = StrippedCold {
+            up,
+            core,
+            r,
+            _d: d,
+            a_id,
+            pages,
+        };
+        (x, held)
+    }
+
+    /// Offers a config with `b` at `b`, or without it.
+    fn offer(&self, b: Option<&str>, excluded: bool) -> String {
+        let c = self
+            .core
+            .set_config(&Self::config(&self.up, &self.a_id, b, excluded));
+        self.core.changed(&c);
+        c
+    }
+
+    /// Publishes a head of `b` with another cold rule, and the same exceptions.
+    fn publish_next(&self) -> String {
+        let b = build_bundle(
+            "b",
+            &["||hot.example^", "||parent.example^", "||cold3.example^"],
+            Some(&cold_if(&["cold"])),
+        );
+        publish(&self.core, &b.head, &b.blobs)
+    }
+
+    /// Drops `b` under the query `held` until its page files go past `wait_freed`, then checks what
+    /// is counted.
+    async fn drop_past_the_deadline(self, held: Arc<picket_edge::edge::ActiveState>, within: Duration) {
+        let c = self.offer(None, false);
+        wait_live(&self.r, &c).await;
+        assert!(
+            wait_until(within, || !any_registered(&self.r, &self.pages)).await,
+            "the garbage goes"
+        );
+        assert_counted_until_freed(&self.r, held).await;
+        self.r.shutdown().await;
+    }
+}
+
+/// A query holding a layered bundle's last version before a config swap keeps reading its cold page
+/// file when the next config drops the bundle. The first swap published a copy without the layer, so
+/// the second replaces only the copy, and waits for the version before it too. (It unregistered the
+/// file at once, so the query's cold reads failed as "page file not held".)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_version_a_swap_took_the_layer_off_stays_readable_when_the_next_drops_it() {
+    // Longer than the test: only the reader letting go ends the wait.
+    let (x, held) = StrippedCold::start(Duration::from_secs(600), false).await;
+    let c = x.offer(None, false);
+    wait_live(&x.r, &c).await;
+    assert_readable_until_freed(&x.r, held, &x.pages).await;
+    x.r.shutdown().await;
+}
+
+/// As in [`a_cold_version_a_swap_took_the_layer_off_stays_readable_when_the_next_drops_it`], with a
+/// next config that replaces the bundle in one staged step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_version_a_swap_took_the_layer_off_stays_readable_when_the_next_stages_it() {
+    let (x, held) = StrippedCold::start(Duration::from_secs(600), false).await;
+    let id = x.publish_next();
+    let c = x.offer(Some(&id), true);
+    wait_live(&x.r, &c).await;
+    let ran = x.r.edge.bundles.executed();
+    assert!(
+        ran.modes.get("b").is_some_and(|m| m.starts_with("Staged")),
+        "{ran:#?}"
+    );
+    assert_readable_until_freed(&x.r, held, &x.pages).await;
+    assert!(blocked(&x.r, "cold3.example").await);
+    x.r.shutdown().await;
+}
+
+/// The control for [`a_cold_version_a_swap_took_the_layer_off_stays_readable_when_the_next_drops_it`]
+/// with a union whose cold part didn't change, so the first swap doesn't wait for its retained
+/// version: the query holds that version too, which reads the same page file and was noted as
+/// replaced when the union began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unions_last_cold_version_stays_readable_when_the_next_swap_drops_it() {
+    let (x, held) = StrippedCold::start(Duration::from_secs(600), true).await;
+    let c = x.offer(None, false);
+    wait_live(&x.r, &c).await;
+    assert_readable_until_freed(&x.r, held, &x.pages).await;
+    x.r.shutdown().await;
+}
+
+/// The control for [`a_cold_version_a_swap_took_the_layer_off_stays_readable_when_the_next_stages_it`]:
+/// swapped part by part, the copy's cold part is the one the version before reads, so the settle's
+/// wait for that part covers the query too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_part_a_stripped_copy_shares_is_waited_for_by_its_settle() {
+    let (x, held) = StrippedCold::start(Duration::from_secs(600), false).await;
+    let id = x.publish_next();
+    let c = x.offer(Some(&id), false);
+    let edge = &x.r.edge;
+    let settled = || cold_pages(&edge.active().bundles.bundles["b"]).is_disjoint(&x.pages);
+    assert!(wait_until(T, settled).await, "{:#?}", edge.bundles.executed());
+    assert!(
+        !wait_until(Duration::from_millis(500), || !cold2_readable(&held)).await,
+        "the held version's cold reads go on"
+    );
+    assert_ne!(edge.active().object_id.as_deref(), Some(c.as_str()), "it waits");
+    assert_readable_until_freed(&x.r, held, &x.pages).await;
+    wait_live(&x.r, &c).await;
+    x.r.shutdown().await;
+}
+
+/// As in [`a_cold_version_a_swap_took_the_layer_off_stays_readable_when_the_next_drops_it`], with a
+/// query that outlasts `wait_freed`: the garbage goes, and what the query holds counts as
+/// lingering, each allocation once, until it lets go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_version_a_swap_took_the_layer_off_held_past_the_deadline_counts_until_freed() {
+    let (x, held) = StrippedCold::start(STUCK_WAIT, false).await;
+    x.drop_past_the_deadline(held, T).await;
+}
+
+/// As in [`a_cold_version_a_swap_took_the_layer_off_held_past_the_deadline_counts_until_freed`],
+/// with a query that has held the version for a whole `wait_freed` before the next swap: it is
+/// taken to be stuck, so the swap doesn't wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_version_held_past_the_deadline_before_the_next_swap_is_not_waited_for() {
+    let (x, held) = StrippedCold::start(STUCK_WAIT, false).await;
+    tokio::time::sleep(STUCK_WAIT).await;
+    x.drop_past_the_deadline(held, STUCK_WAIT / 2).await;
 }
 
 /// Boundary events (`activation_started`, `activation_completed`, `activation_failed` with window
