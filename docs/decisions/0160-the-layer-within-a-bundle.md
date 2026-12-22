@@ -3,6 +3,10 @@
 Issue: #153 (plan revision 7.5, §3.1, §3.2, §3.8, §3.10, §3.11, §5.2, §5.4, §6.6–§6.8, §8.2
 step 5). Follows 0150.
 
+Since 0310 a block bundle publishes no `@@` rule: core works each one into its own feed's blocks. Its
+`overrides.bin` holds only what `$dnsrewrite` rules need, and the parts below that carry exceptions
+are those of a lookup-scope bundle.
+
 ## Context
 
 An edge swaps a bundle's parts one at a time. A block and the exception that overrides it can sit
