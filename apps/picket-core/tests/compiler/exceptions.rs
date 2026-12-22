@@ -1,4 +1,4 @@
-//! Exceptions of a block bundle act on their own feed only (`docs/decisions/0300`): downloaded
+//! Exceptions of a block bundle act on their own feed only (`docs/decisions/0310-feed-local-exceptions.md`): downloaded
 //! lists and manual feeds through the real ingest, compiler, blob store and reader.
 
 use std::collections::BTreeMap;
@@ -350,4 +350,56 @@ async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
         build_row(&c, "xb").await.unwrap().1.as_deref(),
         Some(good.as_str())
     );
+}
+
+/// Two Adblock lists with an exception, a cancellation and an `$all` rule between them: one shared
+/// bundle in either feed order blocks what the two lists block in bundles of their own. A's
+/// exception and cancellation leave B's blocks alone and work once B's go, the target an exempt
+/// name may lead to stays blocked by B, and A's `$all` rule adds no DNS block by default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_lists_share_a_bundle_as_they_block_apart() {
+    const A: &str = "||nero.com^\n@@||webstatic.nero.com^\n||pl.ua^\n||pl.ua^$badfilter\n\
+                     ||cloudflare.net^$important,all\n";
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "la", A).await;
+    lists.set(&c, "lb", "||later.example^\n").await;
+    for (id, feeds) in [
+        ("ab", &[("la", "hot"), ("lb", "hot")][..]),
+        ("ba", &[("lb", "hot"), ("la", "hot")]),
+        ("a", &[("la", "hot")]),
+        ("b", &[("lb", "hot")]),
+    ] {
+        bundle(&c, id, feeds).await;
+    }
+    let names = [
+        "nero.com",
+        "webstatic.nero.com",
+        "pl.ua",
+        "www.pl.ua",
+        "later.example",
+        "cloudflare.net",
+        "cdn.cloudflare.net",
+    ];
+    let a = [true, false, false, false, false, false, false];
+    for (step, lb, b) in [
+        (
+            "B blocks both names itself",
+            "||webstatic.nero.com^\n||pl.ua^\n||later.example^\n",
+            [false, true, true, true, true, false, false],
+        ),
+        (
+            "B no longer does",
+            "||later.example^\n",
+            [false, false, false, false, true, false, false],
+        ),
+    ] {
+        lists.set(&c, "lb", lb).await;
+        assert_eq!(blocked(&c, "a", &names).await, a, "{step}: a");
+        assert_eq!(blocked(&c, "b", &names).await, b, "{step}: b");
+        let either: Vec<bool> = a.iter().zip(b).map(|(a, b)| *a || b).collect();
+        for id in ["ab", "ba"] {
+            assert_eq!(blocked(&c, id, &names).await, either, "{step}: {id}");
+        }
+    }
 }
