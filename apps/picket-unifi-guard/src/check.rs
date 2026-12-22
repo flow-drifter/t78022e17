@@ -1604,14 +1604,14 @@ fn check_and_repair_backstop_snat(
 }
 
 #[derive(Default)]
-struct ManagedFileCheckState {
-    rule_failures: Vec<String>,
+pub(crate) struct ManagedFileCheckState {
+    pub(crate) rule_failures: Vec<String>,
     warnings: Vec<String>,
-    repaired: bool,
+    pub(crate) repaired: bool,
     repaired_issues: Vec<String>,
 }
 
-fn check_and_repair_managed_files_with(
+pub(crate) fn check_and_repair_managed_files_with(
     cfg: &GuardConfig,
     repair: bool,
     paths: ManagedFilePaths<'_>,
@@ -1623,7 +1623,7 @@ fn check_and_repair_managed_files_with(
         state.warnings.extend(report.warnings);
         return;
     }
-    if !repair {
+    if !repair || report.repair_blocked {
         state.rule_failures.extend(report.failures);
         state.warnings.extend(report.warnings);
         return;
@@ -2380,6 +2380,7 @@ unreachable default table 202 metric 4278198272
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &bluetooth,
+            guard_chains: &crate::iptables::GuardChainScan::default,
         };
 
         // Without --repair: reports missing integration files (including Bluetooth modprobe/udev)
@@ -3313,6 +3314,7 @@ unreachable default table 202 metric 4278198272
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &bluetooth,
+            guard_chains: &crate::iptables::GuardChainScan::default,
         };
 
         // Initial check --repair installs all 7 Bluetooth block files and blocks runtime state.
