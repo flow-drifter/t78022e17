@@ -315,17 +315,21 @@ export function FeedParserNote({
   const run = parser.replay;
   const left = parser.unreprocessed;
   const stopped = parser.state === "held" || parser.state === "rejected";
+  const heldTitle = parser.settings ? "The changed settings need your approval" : "A Picket update needs your approval";
   return (
     <>
       {(parser.state === "running" || parser.state === "waiting") && (
         <Note title="Reading the feed again">
-          <p>A Picket update reads lists differently. Picket is applying that to its copy of this feed&apos;s current file.</p>
+          <p>
+            {parser.settings ? "The feed's settings read its list differently." : "A Picket update reads lists differently."}{" "}
+            Picket is applying that to its copy of this feed&apos;s current file.
+          </p>
         </Note>
       )}
       {stopped && run && (
         <Note
           severity="warning"
-          title={parser.state === "held" ? "A Picket update needs your approval" : "Could not read the feed again"}
+          title={parser.state === "held" ? heldTitle : "Could not read the feed again"}
           action={
             <button type="button" className="text-link" onClick={() => onInspectRun(run.id)}>
               View run #{run.id} details
@@ -334,7 +338,7 @@ export function FeedParserNote({
         >
           <p>{escapeControl(run.error || UPDATE_GATE[run.gate ?? ""]?.help || "")}</p>
           <p className="under">
-            The feed keeps its entries as an earlier version read them. DNS +{fmt(run.added.dns ?? 0)} / -
+            The feed keeps its entries as {parser.settings ? "its earlier settings" : "an earlier version"} read them. DNS +{fmt(run.added.dns ?? 0)} / -
             {fmt(run.removed.dns ?? 0)} · IP +{fmt(run.added.ip ?? 0)} / -{fmt(run.removed.ip ?? 0)}
           </p>
           {run.parse?.replay && <ReplayChanges replay={run.parse.replay} />}

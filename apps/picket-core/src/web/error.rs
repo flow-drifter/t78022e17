@@ -127,6 +127,10 @@ impl From<CoreError> for ApiError {
             CoreError::ConflictCode(code, m) => Self::new(StatusCode::CONFLICT, code, m),
             CoreError::Invalid(m) => Self::unprocessable(m),
             CoreError::Forbidden(m) => Self::forbidden(m),
+            CoreError::SubdomainsReview(ref found) => {
+                let details = serde_json::to_value(found).unwrap_or_default();
+                Self::new(StatusCode::CONFLICT, "subdomains_review", e.to_string()).with_details(details)
+            }
             CoreError::Unavailable(m) => Self::new(StatusCode::SERVICE_UNAVAILABLE, "unavailable", m),
             CoreError::NotImplemented(w) => Self::not_implemented(w),
             CoreError::Validation(issues) => {

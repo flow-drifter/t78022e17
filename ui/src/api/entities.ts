@@ -1,5 +1,6 @@
 // Generic CRUD for the configuration entities of core.md §2 (api.md §7: REST CRUD per entity).
 import { client, request, unwrap } from "./http";
+import { withSubdomainsReview } from "./subdomains-review";
 import type {
   BundleDef,
   FeedDef,
@@ -117,10 +118,13 @@ export async function getEntity<K extends EntityKind>(kind: K, id: string, signa
 }
 
 export async function createEntity<K extends EntityKind>(kind: K, body: EntityTypes[K]): Promise<Outcome> {
-  const data: unknown = await unwrap(
-    client.POST(`/api/ui/v1/${kind}` as "/api/ui/v1/profiles", { body }),
-  );
-  return data as Outcome;
+  return withSubdomainsReview(async (accepted) => {
+    const query = accepted ? { accept_subdomains: true } : {};
+    const data: unknown = await unwrap(
+      client.POST(`/api/ui/v1/${kind}` as "/api/ui/v1/profiles", { params: { query }, body }),
+    );
+    return data as Outcome;
+  });
 }
 
 export interface SaveFlags {
@@ -137,10 +141,12 @@ export async function updateEntity<K extends EntityKind>(
   body: EntityTypes[K],
   flags: SaveFlags = {},
 ): Promise<Outcome> {
-  return request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
-    body,
-    query: { ...flags },
-  });
+  return withSubdomainsReview((accepted) =>
+    request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
+      body,
+      query: { ...flags, ...(accepted ? { accept_subdomains: true } : {}) },
+    }),
+  );
 }
 
 export async function deleteEntity(kind: EntityKind, id: string): Promise<Outcome> {

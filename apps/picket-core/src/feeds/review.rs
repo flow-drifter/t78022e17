@@ -22,7 +22,10 @@ const SAMPLES: usize = 10;
 const GROUP: usize = 64;
 
 impl Scope {
-    pub fn of(model: &Model, feed: &str) -> Scope {
+    /// What the feed's bundles let through because of its rules. `parser`: for rules another parser
+    /// made of the same lines. Else for ones an admin's own edit makes, whose exceptions in a block
+    /// bundle are what the edit asks for: only allow bundles and lookup exclusions count.
+    pub fn of(model: &Model, feed: &str, parser: bool) -> Scope {
         let excluded = |bundle: &String| {
             let mut attachments = model.profiles.values().flat_map(|p| &p.edge.lookup_providers);
             attachments.any(|a| a.exclude_bundles.contains(bundle))
@@ -42,7 +45,7 @@ impl Scope {
             out.excludes |= excludes;
             let types = match def.purpose {
                 BundlePurpose::Allow => &mut out.allows,
-                BundlePurpose::Block => &mut out.blocks,
+                BundlePurpose::Block if parser => &mut out.blocks,
                 _ if excludes => {
                     out.bundles.push(def.id.clone());
                     continue;
@@ -64,9 +67,14 @@ impl Scope {
     }
 
     /// [`Self::of`] from the configuration as `c` has it.
-    pub fn read(c: &Connection, modules: &crate::modules::Catalogues, feed: &str) -> anyhow::Result<Scope> {
+    pub fn read(
+        c: &Connection,
+        modules: &crate::modules::Catalogues,
+        feed: &str,
+        parser: bool,
+    ) -> anyhow::Result<Scope> {
         let model = crate::config::store::load_selected(c, None, modules)?;
-        Ok(Self::of(&model, feed))
+        Ok(Self::of(&model, feed, parser))
     }
 
     /// True when some change of the feed could let more through.
@@ -301,7 +309,8 @@ mod tests {
             ..BundleDef::default()
         };
         model.bundles.insert("b".into(), bundle);
-        let blocks = Scope::of(&model, "f");
+        let blocks = Scope::of(&model, "f", true);
+        assert!(!Scope::of(&model, "f", false).any());
         assert_eq!(
             (&blocks.blocks[..], blocks.excludes),
             (&["dns".to_string()][..], false)
@@ -316,13 +325,15 @@ mod tests {
             });
         model.profiles.insert("p".into(), profile);
         assert_eq!(
-            Scope::of(&model, "f"),
+            Scope::of(&model, "f", true),
             Scope {
                 excludes: true,
                 ..blocks
             }
         );
-        assert_eq!(Scope::of(&model, "g"), Scope::default());
+        let edited = Scope::of(&model, "f", false);
+        assert!(edited.excludes && edited.blocks.is_empty() && edited.bundles == ["b"]);
+        assert_eq!(Scope::of(&model, "g", true), Scope::default());
     }
 
     #[test]

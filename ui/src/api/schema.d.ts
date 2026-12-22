@@ -766,6 +766,11 @@ export type ApplyFileAdd = {
  * Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).
  */
 export type ApplyFilesRequest = {
+    /**
+     * The new feeds may let the subdomains of their names through in the allow bundles and lookup
+     * exclusions they join; refused (`409 subdomains_review`) without this.
+     */
+    accept_subdomains?: boolean;
     add?: Array<ApplyFileAdd>;
     ignore?: Array<string>;
     /**
@@ -7333,7 +7338,13 @@ export type ParserStatus = {
      */
     replay?: RunRow | null;
     /**
-     * `current`: the current parser read them. Otherwise another version read some, and reading
+     * The current parser read the entries, but with settings the feed no longer has: the edit is
+     * what waits, since an allow bundle or a lookup exclusion holds the feed.
+     */
+    settings: boolean;
+    /**
+     * `current`: the current parser read them. Otherwise another version read some (or they were
+     * read with other `settings`), and reading
      * the accepted file again is `waiting` (it starts by itself), `running`, `held` (it would let
      * more through and waits for approval) or `rejected` (it failed; tried again after a relevant
      * change or on request).
@@ -12910,7 +12921,14 @@ export type CreateBundlesData = {
         'X-Picket-Dataset'?: string;
     };
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+    };
     url: '/api/ui/v1/bundles';
 };
 
@@ -12920,7 +12938,7 @@ export type CreateBundlesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -13035,6 +13053,12 @@ export type PutBundlesData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is
          * refused with `409 intent_changed` unless the bundle still has it, so nothing written since
          * that read is lost. Left out, the save is unconditional.
@@ -13056,7 +13080,7 @@ export type PutBundlesErrors = {
      */
     401: Error;
     /**
-     * `intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -14603,6 +14627,12 @@ export type PutEdgeData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
          * written since that read is lost. Left out, the save is unconditional.
@@ -15401,6 +15431,12 @@ export type PutFeedProvidersData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
          * written since that read is lost. Left out, the save is unconditional.
@@ -15717,7 +15753,7 @@ export type AddFeedProviderFileErrors = {
      */
     401: Error;
     /**
-     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -15763,7 +15799,7 @@ export type ApplyFeedProviderFilesErrors = {
      */
     401: Error;
     /**
-     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -16348,6 +16384,12 @@ export type PutFeedsData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
          * written since that read is lost. Left out, the save is unconditional.
@@ -16363,7 +16405,7 @@ export type PutFeedsErrors = {
      */
     401: Error;
     /**
-     * `intent_changed`: base_revision no longer matches the feed; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the feed; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -17981,7 +18023,14 @@ export type CreateLookupProvidersData = {
         'X-Picket-Dataset'?: string;
     };
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+    };
     url: '/api/ui/v1/lookup-providers';
 };
 
@@ -17991,7 +18040,7 @@ export type CreateLookupProvidersErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18106,6 +18155,12 @@ export type PutLookupProvidersData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * `true` moves the provider's cache generation on, clearing its cached verdicts on every
          * edge and core. Left out or `false`, the save keeps them, a change to the module config
          * included: only an explicit `true` clears.
@@ -18121,7 +18176,7 @@ export type PutLookupProvidersErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18535,7 +18590,14 @@ export type CreateProfilesData = {
         'X-Picket-Dataset'?: string;
     };
     path?: never;
-    query?: never;
+    query?: {
+        /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+    };
     url: '/api/ui/v1/profiles';
 };
 
@@ -18545,7 +18607,7 @@ export type CreateProfilesErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18660,6 +18722,12 @@ export type PutProfilesData = {
     };
     query?: {
         /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
+        /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
          * written since that read is lost. Left out, the save is unconditional.
@@ -18675,7 +18743,7 @@ export type PutProfilesErrors = {
      */
     401: Error;
     /**
-     * `intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the profile; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18828,6 +18896,12 @@ export type StartProfileTrialData = {
         id: string;
     };
     query?: {
+        /**
+         * Feeds that read bare names with their subdomains may let those through in the allow bundles
+         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
+         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         */
+        accept_subdomains?: boolean;
         /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing

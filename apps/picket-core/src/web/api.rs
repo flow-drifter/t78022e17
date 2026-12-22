@@ -226,7 +226,10 @@ pub struct LookupSaveQuery {
     /// `true` moves the provider's cache generation on, clearing its cached verdicts on every
     /// edge and core. Left out or `false`, the save keeps them, a change to the module config
     /// included: only an explicit `true` clears.
+    #[serde(default, deserialize_with = "crate::feeds::api::query_bool")]
     pub clear_cached_verdicts: Option<bool>,
+    #[serde(flatten)]
+    pub accept: AcceptQuery,
 }
 
 pub(crate) fn parse_revision(param: &str, value: Option<&str>) -> ApiResult<Option<[u8; 16]>> {
@@ -245,12 +248,15 @@ pub struct IntentSaveQuery {
     /// save is refused with `409 intent_changed` unless the entity still has it, so nothing
     /// written since that read is lost. Left out, the save is unconditional.
     pub base_revision: Option<String>,
+    #[serde(flatten)]
+    pub accept: AcceptQuery,
 }
 
 impl IntentSaveQuery {
     pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
         Ok(crate::config::SaveOpts {
             base_revision: parse_revision("base_revision", self.base_revision.as_deref())?,
+            accept_subdomains: self.accept.accept_subdomains,
             ..Default::default()
         })
     }
@@ -266,17 +272,37 @@ pub struct BundleSaveQuery {
     /// Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a
     /// block bundle would make blocks of a whole top-level domain, a public suffix or most names
     /// effective, `details` naming them. Send it again without this once they are reviewed.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "query_flag")]
     pub review_broad: bool,
+    #[serde(flatten)]
+    pub accept: AcceptQuery,
 }
 
 impl BundleSaveQuery {
     pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
         Ok(crate::config::SaveOpts {
             base_revision: parse_revision("base_revision", self.base_revision.as_deref())?,
+            accept_subdomains: self.accept.accept_subdomains,
             ..Default::default()
         })
     }
+}
+
+/// The query option of a save that can put a feed in an allow bundle or a lookup exclusion.
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+pub struct AcceptQuery {
+    /// Feeds that read bare names with their subdomains may let those through in the allow bundles
+    /// and lookup exclusions this save puts them in. Without it such a save is refused with `409
+    /// subdomains_review`, `details` naming the feeds, their new places and some of the names.
+    #[serde(default, deserialize_with = "query_flag")]
+    pub accept_subdomains: bool,
+}
+
+// serde(flatten) passes URL query values through as text.
+fn query_flag<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    String::deserialize(value)?
+        .parse()
+        .map_err(serde::de::Error::custom)
 }
 
 fn affects_crosscheck_independence(kind: EntityKind) -> bool {
@@ -293,15 +319,23 @@ async fn reconcile_crosscheck_if_needed(state: &SharedState, kind: EntityKind) {
         tracing::warn!(error = %format!("{e:#}"), "reconciling crosscheck_paused alert failed");
     }
 }
+/// A `409` of a save that puts a feed in a new place ([`crate::feeds::attach`]).
+const SUBDOMAINS_REVIEW: &str = "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed.";
+
 async fn create_entity(
     state: SharedState,
     kind: EntityKind,
     actor: Actor,
+    accept: AcceptQuery,
     body: Value,
 ) -> ApiResult<Response> {
+    let opts = crate::config::SaveOpts {
+        accept_subdomains: accept.accept_subdomains,
+        ..Default::default()
+    };
     let out = state
         .config
-        .apply(kind, Change::Create(body), actor, None)
+        .apply_with(kind, Change::Create(body), actor, opts)
         .await?;
     reconcile_crosscheck_if_needed(&state, kind).await;
     let out = crate::edges::effects::fill(&state, out).await;
@@ -401,6 +435,12 @@ fn entity_routes(r: EntityRoute) -> Routes {
     .body_with(r.schema)
     .ok::<Outcome>()
     .status("201");
+    if matches!(
+        kind,
+        EntityKind::Bundle | EntityKind::Profile | EntityKind::LookupProvider
+    ) {
+        create = create.query::<AcceptQuery>().err("409", SUBDOMAINS_REVIEW);
+    }
     if let Some(d) = intent {
         put = put.description(d.clone());
         create = create.description(d);
@@ -416,7 +456,8 @@ fn entity_routes(r: EntityRoute) -> Routes {
             create,
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,
-                  ApiJson(body): ApiJson<Value>| create_entity(s, kind, actor(peer), body),
+                  ApiQuery(q): ApiQuery<AcceptQuery>,
+                  ApiJson(body): ApiJson<Value>| create_entity(s, kind, actor(peer), q, body),
         )
         .route(
             Op::get(
@@ -443,7 +484,10 @@ fn entity_routes(r: EntityRoute) -> Routes {
     // The save options a kind takes, each read from its own query string.
     match kind {
         EntityKind::LookupProvider => routes.route(
-            put.query::<LookupSaveQuery>(),
+            put.query::<LookupSaveQuery>().err(
+                "409",
+                "`subdomains_review`: see `accept_subdomains`. Nothing changed.",
+            ),
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,
                   ApiPath(id): ApiPath<String>,
@@ -451,6 +495,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
                   ApiJson(body): ApiJson<Value>| {
                 let opts = crate::config::SaveOpts {
                     clear_cached_verdicts: q.clear_cached_verdicts,
+                    accept_subdomains: q.accept.accept_subdomains,
                     ..Default::default()
                 };
                 update_entity(s, kind, actor(peer), id, opts, body)
@@ -458,8 +503,8 @@ fn entity_routes(r: EntityRoute) -> Routes {
         ),
         EntityKind::Profile | EntityKind::Feed | EntityKind::FeedProvider => {
             let conflict_desc = match kind {
-                EntityKind::Profile => "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed.",
-                EntityKind::Feed => "`intent_changed`: base_revision no longer matches the feed; read its resolved view again. Nothing changed.",
+                EntityKind::Profile => "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed.",
+                EntityKind::Feed => "`intent_changed`: base_revision no longer matches the feed; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed.",
                 EntityKind::FeedProvider => "`intent_changed`: base_revision no longer matches the feed provider; read its resolved view again. Nothing changed.",
                 _ => unreachable!(),
             };
@@ -478,7 +523,7 @@ fn entity_routes(r: EntityRoute) -> Routes {
         EntityKind::Bundle => routes.route(
             put.query::<BundleSaveQuery>().err(
                 "409",
-                "`intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. Nothing changed.",
+                "`intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. `subdomains_review`: see `accept_subdomains`. Nothing changed.",
             ),
             move |State(s): State<SharedState>,
                   peer: Option<axum::Extension<PeerAddr>>,

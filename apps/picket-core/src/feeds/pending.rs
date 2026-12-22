@@ -260,14 +260,22 @@ pub fn read(
     });
     let parser_held = held
         && run.gate.as_deref() == Some(super::ingest::PARSER_SCOPE)
-        && store::latest_applied(c, feed)?.is_some_and(|head| super::replay::outdated(&head));
+        && store::latest_applied(c, feed)?.is_some_and(|head| {
+            let settings = store::run_by_id(c, run.id).ok().flatten().and_then(|r| r.params);
+            let edited = head
+                .params
+                .as_ref()
+                .zip(settings)
+                .is_some_and(|(p, s)| p.reads_differently(&s));
+            edited || super::replay::outdated(&head)
+        });
     let next = if parser_held {
         Next {
             kind: "none".into(),
             ways: vec![],
             earliest: None,
-            explanation: "Waits for an admin: Picket reads the feed's lines differently since they \
-                          were last applied, and this update would let more through"
+            explanation: "Waits for an admin: the feed's lines are read differently since they were \
+                          last applied, and this update would let more through"
                 .into(),
         }
     } else if held {

@@ -211,7 +211,7 @@ export const UPDATE_GATE: Terms = {
   },
   parser_scope: {
     label: "Lets more through",
-    help: "Picket reads this feed's lines differently since they were last applied, and some of the changes would allow more or skip more lookups. An administrator decides.",
+    help: "A Picket update or a change of the feed's settings reads its lines differently, and some of the changes would allow more or skip more lookups. An administrator decides.",
   },
   drop: { label: "Large drop", help: "The update would remove nearly all entries of a rule type, which a broken source also looks like. It is rejected." },
   entries: { label: "Entry count", help: "The update has fewer or more entries than the feed allows. It is rejected." },

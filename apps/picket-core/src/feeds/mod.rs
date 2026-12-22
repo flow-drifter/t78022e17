@@ -62,6 +62,7 @@
 
 pub mod activity;
 pub mod api;
+pub mod attach;
 pub mod body;
 pub mod browse;
 pub mod check;
@@ -1839,7 +1840,7 @@ impl Feeds {
             }
         });
         let Some(want) = want.flatten() else { return };
-        let f = feed.to_string();
+        let (f, params) = (feed.to_string(), want.clone());
         let modules = state.config.modules.clone();
         let work = state
             .db
@@ -1847,10 +1848,13 @@ impl Feeds {
                 if replay::due(c, &modules, &f, &want)?.is_some() {
                     return Ok(Some((Work::Replay { approve: None }, store::bundles_of(c, &f)?)));
                 }
-                if store::latest_applied(c, &f)?.is_some_and(|head| replay::outdated(&head)) {
-                    // This replay has failed, so nothing reads the file with this parser.
+                if replay::outstanding(c, &modules, &f, &want)?.is_some() {
+                    // This replay has failed or waits, so nothing else reads the file.
                     return Ok(None);
                 }
+                // An edit that waited for approval needs none in the bundles as they are now.
+                let settings = settings
+                    || store::newest_replay(c, &f)?.is_some_and(|r| r.status == Some(RunStatus::Held));
                 let blob = match settings {
                     true => store::blob_to_reingest(c, &f, &want)?,
                     false => None,
@@ -1865,7 +1869,7 @@ impl Feeds {
                 None
             });
         if !matches!(work, Some((Work::Replay { .. }, _)))
-            && let Err(e) = replay::settle(state, feed).await
+            && let Err(e) = replay::settle(state, feed, params).await
         {
             tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot end a parser replay's wait");
         }

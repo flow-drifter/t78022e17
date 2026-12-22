@@ -1,0 +1,148 @@
+//! The review of a change that puts a feed where its rules let something through: an allow bundle,
+//! or a bundle that a lookup provider leaves out. A feed that reads bare names with their
+//! subdomains covers names its list never gave, which blocks too much in a block bundle but allows
+//! or skips a check here. Such a save is refused until it says that this is meant
+//! ([`SaveOpts::accept_subdomains`]), or the feed reads names exactly.
+//!
+//! Compared are the feeds' places before and after the change, whatever kind of entity it edits, so
+//! the order of the edits doesn't matter: the feed into the bundle, the bundle into a provider's or
+//! a profile's exclusions, or another purpose for the bundle. An edit of a feed that is in such a
+//! place already is not refused: its changed rules wait for approval ([`super::replay`]), unless the
+//! feed has none yet to show what they would be.
+//!
+//! [`SaveOpts::accept_subdomains`]: crate::config::SaveOpts::accept_subdomains
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::Connection;
+use schemars::JsonSchema;
+use serde::Serialize;
+
+use super::store;
+use super::types::BareNames;
+use crate::config::model::{BundleDef, BundlePurpose, DomainsAs, FeedDef, Model, RuleType};
+
+/// Feeds a review names; its total counts them all.
+const REVIEW_FEEDS: usize = 20;
+
+/// The feeds a change would let more through with, as `error.details` of `409 subdomains_review`
+/// gives them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct SubdomainsReview {
+    pub total: usize,
+    /// The first [`REVIEW_FEEDS`] of them.
+    pub feeds: Vec<WideFeed>,
+}
+
+/// A feed that reads bare names with their subdomains, and its new places.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct WideFeed {
+    pub feed: String,
+    pub places: Vec<Place>,
+    /// The bare names of the file its entries are from; null before its first run.
+    pub names: Option<BareNames>,
+}
+
+/// Where a feed's rules let something through.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Place {
+    /// An allow bundle: a name its rules match is allowed.
+    Allow { bundle: String },
+    /// A lookup provider leaves the bundle out, in its own scope or in one profile's: a name its
+    /// rules match is not looked up there.
+    LookupExclusion {
+        bundle: String,
+        provider: String,
+        profile: Option<String>,
+    },
+}
+
+/// Every feed with DNS rules in such a place.
+fn places(m: &Model) -> BTreeMap<&str, BTreeSet<Place>> {
+    let mut out: BTreeMap<&str, BTreeSet<Place>> = BTreeMap::new();
+    let mut put = |bundle: &BundleDef, place: Place| {
+        for f in &bundle.feeds {
+            if m.feeds.contains_key(&f.feed)
+                && f.rule_types.as_ref().is_none_or(|t| t.contains(&RuleType::Dns))
+                && let Some((id, _)) = m.feeds.get_key_value(&f.feed)
+            {
+                out.entry(id.as_str()).or_default().insert(place.clone());
+            }
+        }
+    };
+    for b in m.bundles.values().filter(|b| b.purpose == BundlePurpose::Allow) {
+        put(b, Place::Allow { bundle: b.id.clone() });
+    }
+    let own = m
+        .lookup_providers
+        .values()
+        .map(|p| (&p.id, None, &p.settings.scope.exclude_bundles));
+    let attached = m.profiles.values().flat_map(|p| {
+        let of = move |a: &'_ picket_api::edge_config::LookupAttachment| {
+            (a.provider.clone(), a.exclude_bundles.clone())
+        };
+        p.edge
+            .lookup_providers
+            .iter()
+            .map(of)
+            .map(move |a| (a, p.id.clone()))
+    });
+    for (provider, profile, bundles) in own
+        .map(|(p, _, b): (_, Option<String>, _)| (p.clone(), None, b.clone()))
+        .chain(attached.map(|((provider, b), profile)| (provider, Some(profile), b)))
+    {
+        for b in bundles.iter().filter_map(|b| m.bundles.get(b)) {
+            let place = Place::LookupExclusion {
+                bundle: b.id.clone(),
+                provider: provider.clone(),
+                profile: profile.clone(),
+            };
+            put(b, place);
+        }
+    }
+    out
+}
+
+fn wide(f: &FeedDef) -> bool {
+    f.format_options.effective(f.format).domains_as == Some(DomainsAs::Subdomains)
+}
+
+/// The feeds that read bare names with their subdomains and that `after` has in a place `before`
+/// doesn't, or whose edit makes them such feeds before they have any entries.
+pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<Option<SubdomainsReview>> {
+    if before.feeds == after.feeds
+        && before.bundles == after.bundles
+        && before.lookup_providers == after.lookup_providers
+        && before.profiles == after.profiles
+    {
+        return Ok(None);
+    }
+    let had = places(before);
+    let mut out = SubdomainsReview {
+        total: 0,
+        feeds: Vec::new(),
+    };
+    for (id, now) in places(after) {
+        if !after.feeds.get(id).is_some_and(wide) {
+            continue;
+        }
+        let same = BTreeSet::new();
+        let old = had.get(id).unwrap_or(&same);
+        let run = store::latest_applied(c, id)?;
+        let edited = run.is_none() && !before.feeds.get(id).is_some_and(wide);
+        let new: Vec<Place> = now.into_iter().filter(|p| edited || !old.contains(p)).collect();
+        if new.is_empty() {
+            continue;
+        }
+        out.total += 1;
+        if out.feeds.len() < REVIEW_FEEDS {
+            out.feeds.push(WideFeed {
+                feed: id.to_string(),
+                places: new,
+                names: run.map(|r| r.parse.unwrap_or_default().bare_names),
+            });
+        }
+    }
+    Ok((out.total > 0).then_some(out))
+}

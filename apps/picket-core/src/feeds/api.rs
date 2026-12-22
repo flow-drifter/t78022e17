@@ -1525,7 +1525,7 @@ pub fn routes() -> Routes {
             .ok::<crate::config::Outcome>()
             .err(
                 "409",
-                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed.",
+                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. `subdomains_review`: see `accept_subdomains`. Nothing changed.",
             ),
             add_as_feed,
         )
@@ -1555,7 +1555,7 @@ pub fn routes() -> Routes {
             .ok::<ApplyFilesResult>()
             .err(
                 "409",
-                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed.",
+                "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. `subdomains_review`: see `accept_subdomains`. Nothing changed.",
             ),
             apply_provider_files,
         )
@@ -2780,6 +2780,10 @@ pub struct ApplyFilesRequest {
     /// if the provider's source changed since that read.
     #[serde(default)]
     pub source_version: Option<String>,
+    /// The new feeds may let the subdomains of their names through in the allow bundles and lookup
+    /// exclusions they join; refused (`409 subdomains_review`) without this.
+    #[serde(default)]
+    pub accept_subdomains: bool,
 }
 
 /// Result of `POST /feed-providers/{id}/files/apply`.
@@ -3365,6 +3369,7 @@ struct ApplyTxContext<'a> {
     actor: &'a crate::config::store::Actor,
     modules: &'a crate::modules::Catalogues,
     initial_source_gen: Option<i64>,
+    accept_subdomains: bool,
 }
 
 fn attach_apply_bundles_tx(
@@ -3404,7 +3409,10 @@ fn attach_apply_bundles_tx(
         }
     }
 
-    let opts = crate::config::store::SaveOpts::default();
+    let opts = crate::config::store::SaveOpts {
+        accept_subdomains: ctx.accept_subdomains,
+        ..Default::default()
+    };
     let mut bundles_updated = Vec::new();
     for (bid, fids) in bundle_additions {
         let m_b = crate::config::store::load_selected(tx, None, ctx.modules)
@@ -3624,6 +3632,7 @@ async fn apply_provider_files(
                 actor: &actor,
                 modules: &modules,
                 initial_source_gen,
+                accept_subdomains: body.accept_subdomains,
             };
             apply_provider_files_tx(tx, &ctx, &body)
         })
@@ -4086,7 +4095,7 @@ pub struct ImportSettingsQuery {
 }
 
 // serde(flatten) passes URL query values through as text.
-fn query_bool<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+pub(crate) fn query_bool<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
     String::deserialize(value)?
         .parse::<bool>()
         .map(Some)
