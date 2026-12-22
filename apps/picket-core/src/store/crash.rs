@@ -144,6 +144,7 @@ fn listing(hosts: std::ops::Range<u64>, now: i64) -> Vec<Staged> {
                 addr: None,
                 redirect: false,
                 seq: 0,
+                observed: None,
             }
         })
         .collect()
@@ -175,6 +176,7 @@ fn run(w: &mut World, id: u64, hosts: std::ops::Range<u64>) -> Result<()> {
         replayed_replacement: None,
         replayed_listing: None,
         policy_drops: Box::new(|_| false),
+        stored_line: None,
     };
     let mut join = Join::start(&w.fs, &staging, view.clone(), Some(&set), plan)?;
     let joined = loop {

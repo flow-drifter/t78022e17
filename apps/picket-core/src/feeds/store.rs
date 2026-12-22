@@ -963,6 +963,14 @@ pub struct RunRow {
     pub policy_dropped: PolicyCounts,
     pub error: Option<String>,
     pub gate: Option<String>,
+    /// The parser version the feed's entries were read with as of this run. An import or a
+    /// rebuild reads only some of them, so it keeps the version of the run before it.
+    pub parser_version: Option<i64>,
+    /// A `replay` run: the run that read its file from the source (null when the feed has only
+    /// imports).
+    pub observed_run: Option<i64>,
+    /// A `replay` run: when core read the file again. The other times are the source run's.
+    pub replayed_at: Option<String>,
     /// For a run that applied a held or rejected download (a confirmation or a re-gate): the id
     /// that download had while it waited.
     pub source_run: Option<i64>,
@@ -985,9 +993,9 @@ pub struct RunRow {
     pub sig_total: u64,
 }
 
-/// SQL predicate matching source runs (`download`, `save`, `reingest`, excluding imports,
-/// expiry sweeps, and rebuilds).
-pub(super) const SOURCE_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save', 'reingest')";
+/// SQL predicate matching source runs (`download`, `save`, `reingest`, and a `replay` of one,
+/// excluding imports, expiry sweeps, and rebuilds).
+pub(super) const SOURCE_KINDS_SQL: &str = "(coalesce(kind, 'download') IN ('download', 'save', 'reingest') OR (kind = 'replay' AND observed_run IS NOT NULL))";
 
 pub(super) const DOWNLOAD_KINDS_SQL: &str = "coalesce(kind, 'download') IN ('download', 'save')";
 
@@ -1000,6 +1008,7 @@ impl RunRow {
 /// Parse settings and counts of the accepted entries, without download version or delivery metadata.
 pub(super) struct AppliedListing {
     pub params: Option<IngestParams>,
+    pub parser_version: Option<i64>,
     pub misp_type: Option<String>,
     total: TypeCounts,
 }
@@ -1072,7 +1081,7 @@ pub fn gate_kind(gate: &str) -> &'static str {
 pub const RUN_COLUMNS: &str =
     "id, feed_id, version, updated_at, downloaded_at, confirmed_at, blob, status, added_json, removed_json,
      total_json, policy_dropped_json, error, kind, params_json, parse_json, gate, source_run, resolution_json,
-     sig_added, sig_removed, sig_total";
+     sig_added, sig_removed, sig_total, parser_version, observed_run, replayed_at";
 
 pub(super) fn json_or_default<T: serde::de::DeserializeOwned + Default>(s: Option<String>) -> T {
     s.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -1109,6 +1118,9 @@ pub fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         sig_added: crate::util::nonneg(r.get(19)?),
         sig_removed: crate::util::nonneg(r.get(20)?),
         sig_total: crate::util::nonneg(r.get(21)?),
+        parser_version: r.get(22)?,
+        observed_run: r.get(23)?,
+        replayed_at: r.get(24)?,
     })
 }
 
@@ -1141,7 +1153,7 @@ pub fn newest_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Ru
 /// The newest run (a download or a re-ingest, never a sweep) that read what a check observed:
 /// the same blob (a full download identical to a stored one) or the same provider version (an
 /// `Unchanged` reply against `last`). This is the run an unchanged check confirms (feeds.md §3
-/// step 2, §5).
+/// step 2, §5). A replay that was not applied confirms nothing.
 pub fn newest_matching(
     c: &Connection,
     feed: &str,
@@ -1155,6 +1167,7 @@ pub fn newest_matching(
         &format!(
             "SELECT {RUN_COLUMNS} FROM feed_runs WHERE feed_id = ?1 AND blob IS NOT NULL
                AND coalesce(kind, 'download') NOT IN ('expire', 'import')
+               AND NOT (kind = 'replay' AND status <> 'accepted')
                AND ((?2 IS NOT NULL AND blob = ?2) OR (?3 IS NOT NULL AND version = ?3))
              ORDER BY id DESC LIMIT 1"
         ),
@@ -1165,13 +1178,60 @@ pub fn newest_matching(
 }
 
 /// The newest source run that has a blob (a download or a re-ingest of any status; never an
-/// import).
+/// import, nor a replay, which reads an older download again).
 pub fn newest_with_blob(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
     one_run(
         c,
-        "blob IS NOT NULL AND coalesce(kind, 'download') <> 'import'",
+        "blob IS NOT NULL AND coalesce(kind, 'download') NOT IN ('import', 'replay')",
         feed,
     )
+}
+
+/// The feed's newest parser replay, whatever its status.
+pub(super) fn newest_replay(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
+    one_run(c, "kind = 'replay'", feed)
+}
+
+/// The feed's open entries that may still be what an earlier parser version made
+/// (`feed_state.unreprocessed_*`).
+pub fn unreprocessed(c: &Connection, feed: &str) -> rusqlite::Result<TypeCounts> {
+    Ok(c.query_row(
+        "SELECT unreprocessed_dns, unreprocessed_ip, unreprocessed_browser FROM feed_state WHERE feed_id = ?1",
+        [feed],
+        |r| {
+            Ok(TypeCounts {
+                dns: crate::util::nonneg(r.get(0)?),
+                ip: crate::util::nonneg(r.get(1)?),
+                browser: crate::util::nonneg(r.get(2)?),
+            })
+        },
+    )
+    .optional()?
+    .unwrap_or_default())
+}
+
+/// Stores [`unreprocessed`], with the lines of a few of them (`None` keeps the stored ones).
+pub(super) fn set_unreprocessed(
+    c: &Connection,
+    feed: &str,
+    n: &TypeCounts,
+    samples: Option<&[String]>,
+) -> anyhow::Result<()> {
+    let samples = samples.map(serde_json::to_string).transpose()?;
+    ensure_state(c, feed)?;
+    c.execute(
+        "UPDATE feed_state SET unreprocessed_dns = ?2, unreprocessed_ip = ?3, unreprocessed_browser = ?4,
+            unreprocessed_json = CASE WHEN ?2 + ?3 + ?4 = 0 THEN NULL ELSE coalesce(?5, unreprocessed_json) END
+         WHERE feed_id = ?1",
+        params![
+            feed,
+            crate::util::sat_i64(n.dns),
+            crate::util::sat_i64(n.ip),
+            crate::util::sat_i64(n.browser),
+            samples
+        ],
+    )?;
+    Ok(())
 }
 
 /// The latest applied source run with a blob (what a re-ingest reads: a download's or a save's
@@ -1271,16 +1331,22 @@ fn decode_misp_type(raw: Option<&str>) -> rusqlite::Result<Option<String>> {
 
 /// Only the persisted columns used to plan a listing against entries that are already open.
 pub(super) fn applied_listing(c: &Connection, feed: &str) -> rusqlite::Result<Option<AppliedListing>> {
-    accepted_run_with(c, feed, "params_json, total_json, parse_json", |r| {
-        let params: Option<String> = r.get(0)?;
-        Ok(AppliedListing {
-            params: params.and_then(|s| serde_json::from_str(&s).ok()),
-            total: json_or_default(r.get(1)?),
-            // Ordinary source runs can repair earlier summaries. Import compatibility has
-            // already required readable evidence at admission and job setup.
-            misp_type: decode_misp_type(r.get_ref(2)?.as_str().ok()).ok().flatten(),
-        })
-    })
+    accepted_run_with(
+        c,
+        feed,
+        "params_json, total_json, parse_json, parser_version",
+        |r| {
+            let params: Option<String> = r.get(0)?;
+            Ok(AppliedListing {
+                params: params.and_then(|s| serde_json::from_str(&s).ok()),
+                total: json_or_default(r.get(1)?),
+                parser_version: r.get(3)?,
+                // Ordinary source runs can repair earlier summaries. Import compatibility has
+                // already required readable evidence at admission and job setup.
+                misp_type: decode_misp_type(r.get_ref(2)?.as_str().ok()).ok().flatten(),
+            })
+        },
+    )
 }
 
 /// The run behind a feed's accepted entries: its newest applied run (never a held, rejected or

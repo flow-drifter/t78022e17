@@ -219,9 +219,13 @@ pub struct Schema {
 /// Version 83: `alerts_unsettled` indexes the open alerts and those resolved by hand, which the
 /// sweeps settling hand-resolved alerts read on every heartbeat and watcher tick (#1488).
 /// Version 84: each bundle has its own pattern budget.
+/// Version 85: a feed run records the parser version that read the feed's entries and, for a
+/// parser replay, the run whose file it read again and when (`feed_runs.parser_version`,
+/// `observed_run`, `replayed_at`); a feed counts the entries no replay could check
+/// (`feed_state.unreprocessed_*`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 84,
+    version: 85,
     sql: CORE_SQL,
 };
 
@@ -928,7 +932,15 @@ CREATE TABLE feed_runs (
     -- Original Suricata signature counts for this run, kept distinct from extracted DNS/IP totals.
     sig_added INTEGER NOT NULL DEFAULT 0,
     sig_removed INTEGER NOT NULL DEFAULT 0,
-    sig_total INTEGER NOT NULL DEFAULT 0
+    sig_total INTEGER NOT NULL DEFAULT 0,
+    -- parser_version: the parser version the feed's entries were read with as of this run. An
+    -- import or a rebuild reads only some of them and keeps the version of the run before it.
+    -- observed_run, replayed_at: for a parser replay, the run that read the file from its source
+    -- (NULL when the feed has only imports), and when the replay ran; its other times are the
+    -- source run's (docs/decisions/0300-parser-replay.md).
+    parser_version INTEGER,
+    observed_run INTEGER,
+    replayed_at TEXT
 ) STRICT;
 CREATE INDEX feed_runs_feed ON feed_runs(feed_id, id);
 
@@ -1047,7 +1059,14 @@ CREATE TABLE feed_state (
     confirmed_format TEXT,
     -- Cached active count and deterministic BLAKE3 digest of original Suricata signatures.
     sig_count INTEGER NOT NULL DEFAULT 0,
-    sig_digest TEXT
+    sig_digest TEXT,
+    -- Open entries that may still be what an earlier parser version made, per rule type, and the
+    -- lines of a few of them (a JSON array): neither a replayed file nor their own line accounts
+    -- for them.
+    unreprocessed_dns INTEGER NOT NULL DEFAULT 0,
+    unreprocessed_ip INTEGER NOT NULL DEFAULT 0,
+    unreprocessed_browser INTEGER NOT NULL DEFAULT 0,
+    unreprocessed_json TEXT
 ) STRICT;
 
 -- Content-based format detection and persisted operator confirmation per provider file.

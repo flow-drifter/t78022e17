@@ -20295,6 +20295,11 @@
             "type": "string"
           },
           {
+            "const": "replay",
+            "description": "The latest applied blob read again because core's parser changed ([`super::replay`]).",
+            "type": "string"
+          },
+          {
             "const": "expire",
             "description": "The hourly sweep that closed expired `aggregate` entries.",
             "type": "string"
@@ -20371,6 +20376,14 @@
               }
             ]
           },
+          "observed_run": {
+            "description": "A `replay` run: the run that read its file from the source (null when the feed has only\nimports).",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "parse": {
             "anyOf": [
               {
@@ -20379,6 +20392,14 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "parser_version": {
+            "description": "The parser version the feed's entries were read with as of this run. An import or a\nrebuild reads only some of them, so it keeps the version of the run before it.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
             ]
           },
           "policy_dropped": {
@@ -20391,6 +20412,13 @@
           },
           "removed": {
             "$ref": "#/components/schemas/TypeCounts"
+          },
+          "replayed_at": {
+            "description": "A `replay` run: when core read the file again. The other times are the source run's.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "resolution": {
             "anyOf": [

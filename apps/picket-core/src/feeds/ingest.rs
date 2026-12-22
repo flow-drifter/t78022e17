@@ -61,6 +61,14 @@
 //! deletes it. Every cleanup of an import names its id, feed and source generation, and ids are
 //! never reused, so a job that outlived its feed never removes another feed's import.
 //!
+//! **Parser replays** ([`Work::Replay`], [`super::replay`]) read the latest applied file again after
+//! core's parser changed, whatever its source serves. The run takes the source run's version and
+//! times, so nothing looks newer than it is, and is judged by the parse-error, entry-count and
+//! drop gates, never by the change ratio: a parser that writes every rule with other flags
+//! changes them all. One that is refused or fails is stored as a rejected run of its own kind
+//! and leaves a waiting download as it is. Its settings, accepted run and source generation are
+//! checked again in the publishing transaction.
+//!
 //! **Format edits:** after a `format` or `format_options` edit, or a `misp-warninglist` run whose
 //! list `type` differs from that of the feed's latest applied run, the run's entries replace the
 //! open ones in every mode (feeds.md §3). A `misp-warninglist` file's
@@ -80,7 +88,10 @@ use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
+use picket_rules::formats::PARSER_VERSION;
+
 use super::gates::{self, Changes, Verdict};
+use super::replay::{self, Due, Survey};
 use super::store::{self, RunRow};
 use super::types::{IngestParams, ParseSummary, PolicyCounts, RunKind, RunStatus, TypeCounts, option_name};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
@@ -93,8 +104,8 @@ use crate::store::feed::{FeedView, PerType, type_index};
 use crate::store::fs::FsRef;
 use crate::store::record::{Rec, RunRef};
 use crate::store::run::{
-    self, Changes as StoreChanges, Collapse, DeltaWriter, Diff, Join, Joined, Listing, Plan, Stage, Staged,
-    StagedSet,
+    self, Changes as StoreChanges, Collapse, DeltaWriter, Diff, Join, Joined, Listing, Plan, Replay, Stage,
+    Staged, StagedSet,
 };
 use crate::store::segment::{SegMeta, Segment};
 use crate::util::ts;
@@ -122,6 +133,8 @@ pub const MAX_DROPS_PER_FEED: i64 = 2 * MAX_DROPS_PER_RUN as i64;
 pub const STEP_BYTES: u64 = 2 * 1024 * 1024;
 /// How many bytes the parser reads between two progress reports.
 const PROGRESS_BYTES: u64 = 256 * 1024;
+/// The most bytes of a line an entry keeps.
+pub(super) const MAX_RAW: usize = 64 * 1024;
 /// Runs a pending import may start before it is rejected (README §2: every retry is bounded).
 pub const MAX_IMPORT_ATTEMPTS: i64 = 10;
 
@@ -231,6 +244,9 @@ pub enum Work {
     /// The latest applied blob, read with the current parameters, without the change-ratio gate
     /// (feeds.md §3 "Editing a feed", §8).
     Reingest,
+    /// The latest applied blob, read again because another parser version read the feed's
+    /// entries ([`super::replay`]).
+    Replay,
     /// A held run confirmed by a check (feeds.md §5): applied without the change-ratio gate, but
     /// still counted for the drop gate (an extreme drop is never confirmed). `source_gen`: the source generation the confirming check observed for.
     Confirm {
@@ -256,6 +272,7 @@ impl Work {
         match self {
             Self::Download(_) => "feed_ingest",
             Self::Reingest => "feed_reingest",
+            Self::Replay => "feed_replay",
             Self::Confirm { .. } => "feed_confirm",
             Self::Regate { .. } => "feed_regate",
             Self::Accept { .. } => "feed_accept",
@@ -271,6 +288,7 @@ impl Work {
             Self::Download(d) => Some(d.source_gen),
             Self::Confirm { source_gen, .. } => Some(*source_gen),
             Self::Reingest
+            | Self::Replay
             | Self::Regate { .. }
             | Self::Accept { .. }
             | Self::Expire
@@ -318,13 +336,15 @@ enum Msg {
 }
 
 /// Why a parser thread gave nothing.
-enum ParseFailed {
+pub(super) enum ParseFailed {
     /// The file itself: it is gone, its bytes are lost or damaged, or it is not a document of
     /// its format.
     File(String),
     /// A failure of the moment: a read that failed for another reason, or the staging of the
     /// file's rules.
     Other(String),
+    /// The feed's own store, which a replay reads along with its file.
+    Store(crate::store::StoreError),
 }
 
 impl ParseFailed {
@@ -372,6 +392,20 @@ impl std::fmt::Display for StaleAtPublication {
 }
 
 impl std::error::Error for StaleAtPublication {}
+
+/// The transaction that would publish a parser replay found another accepted run, source or
+/// settings than the ones it was set up for: it published nothing, and the feed is looked at
+/// again.
+#[derive(Debug)]
+struct StaleReplay;
+
+impl std::fmt::Display for StaleReplay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the feed changed while its file was read again")
+    }
+}
+
+impl std::error::Error for StaleReplay {}
 
 /// What a parser thread leaves: the file's rules staged, with their duplicates still to
 /// collapse, and what it counted on the way.
@@ -450,20 +484,27 @@ pub(super) struct Parser {
 }
 
 /// Starts a parser thread reading the text of feed file `blob` of the blob store under
-/// `data_dir`.
+/// `data_dir`, and for a parser replay the feed's entries too (`survey`; without a file, only
+/// them).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "what one parser thread reads and writes"
+)]
 pub(super) fn spawn_parser(
     fs: FsRef,
     staging: PathBuf,
     data_dir: PathBuf,
-    blob: String,
+    blob: Option<String>,
     params: IngestParams,
     run_time: Timestamp,
+    survey: Option<Survey>,
 ) -> Parser {
     let (tx, rx) = tokio::sync::mpsc::channel::<Msg>(8);
     std::thread::Builder::new()
         .name("feed-parse".into())
         .spawn(move || {
-            let r = parse_thread(&fs, &staging, (&data_dir, &blob), &params, run_time, &tx);
+            let file = blob.as_deref().map(|b| (data_dir.as_path(), b));
+            let r = parse_thread(&fs, &staging, file, &params, run_time, survey.as_ref(), &tx);
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort channel send; receiver may have dropped"
@@ -477,9 +518,10 @@ pub(super) fn spawn_parser(
 fn parse_thread(
     fs: &FsRef,
     staging: &std::path::Path,
-    (data_dir, blob): (&std::path::Path, &str),
+    file: Option<(&std::path::Path, &str)>,
     params: &IngestParams,
     run_time: Timestamp,
+    survey: Option<&Survey>,
     tx: &tokio::sync::mpsc::Sender<Msg>,
 ) -> std::result::Result<Parsed, ParseFailed> {
     let mut cfg =
@@ -498,6 +540,7 @@ fn parse_thread(
     // Every pass over the file goes through `Progress`, so each parse step stays bounded by the
     // bytes it reads (core.md §3 preemption by splitting), the MISP metadata passes included.
     let open = || -> std::io::Result<std::io::BufReader<Progress>> {
+        let (data_dir, blob) = file.ok_or(std::io::ErrorKind::NotFound)?;
         Ok(std::io::BufReader::with_capacity(
             64 * 1024,
             Progress {
@@ -511,7 +554,8 @@ fn parse_thread(
     };
     // Notices are about rules kept: counted here, past the mode and the rule policy.
     let mut kept = picket_rules::formats::ParseStats::default();
-    let stats = picket_rules::formats::parse_feed(&open, &cfg, |e: picket_rules::Entry| {
+    let observed = survey.and_then(Survey::observed);
+    let sink = |e: picket_rules::Entry| {
         if failed.is_some() {
             return;
         }
@@ -540,25 +584,21 @@ fn parse_thread(
         if let Some(notice) = crate::psl::rule_notice(rule) {
             kept.notice(e.line_no, notice, &e.raw);
         }
-        let redirect =
-            picket_rules::policy::covering(rule).contains(&picket_rules::policy::PolicyOption::Redirects);
-        let staged = Staged {
-            rule_type: rule.rule_type,
-            kind: rule.kind,
-            key: rule.key.clone(),
-            flags: rule.flags.0,
-            value_json: rule.value_json(),
-            raw: cut(&e.raw, 64 * 1024),
-            line_no: Some(e.line_no),
-            first_seen: e.first_seen.map_or(run_us, |t| t.min(run_time).as_microsecond()),
-            addr: rule.ip_range().map(|r| (r.first_bytes(), r.last_bytes())),
-            redirect,
-            seq: 0,
-        };
+        let mut staged = staged(
+            rule,
+            cut(&e.raw, MAX_RAW),
+            Some(e.line_no),
+            e.first_seen.map_or(run_us, |t| t.min(run_time).as_microsecond()),
+        );
+        staged.observed = observed;
         if let Err(err) = stage.push(&staged) {
             failed = Some(format!("cannot stage the file's rules: {err}"));
         }
-    });
+    };
+    let stats = match file {
+        Some(_) => picket_rules::formats::parse_feed(&open, &cfg, sink),
+        None => Ok(picket_rules::formats::ParseStats::default()),
+    };
     file_failed()?;
     let mut stats = stats.map_err(|e| ParseFailed::read(&e))?;
     stats.notices = kept.notices;
@@ -601,6 +641,12 @@ fn parse_thread(
         file_failed()?;
         suricata_sigs = parsed_sigs.map_err(|e| ParseFailed::read(&e))?;
     }
+    if let Some(survey) = survey {
+        survey.stage(&mut stage, |bytes| {
+            tx.blocking_send(Msg::Progress(bytes))
+                .map_err(|_| ParseFailed::Other("the ingest stopped".into()))
+        })?;
+    }
     let collapse = stage
         .finish()
         .map_err(|e| format!("cannot stage the file's rules: {e}"))?;
@@ -612,6 +658,30 @@ fn parse_thread(
         misp_type,
         suricata_sigs,
     })
+}
+
+/// A parsed rule on its way into the feed, written as `raw`.
+pub(super) fn staged(
+    rule: &picket_rules::Rule,
+    raw: String,
+    line_no: Option<u64>,
+    first_seen: i64,
+) -> Staged {
+    Staged {
+        rule_type: rule.rule_type,
+        kind: rule.kind,
+        key: rule.key.clone(),
+        flags: rule.flags.0,
+        value_json: rule.value_json(),
+        raw,
+        line_no,
+        first_seen,
+        addr: rule.ip_range().map(|r| (r.first_bytes(), r.last_bytes())),
+        redirect: picket_rules::policy::covering(rule)
+            .contains(&picket_rules::policy::PolicyOption::Redirects),
+        seq: 0,
+        observed: None,
+    }
 }
 
 fn cut(s: &str, max: usize) -> String {
@@ -776,8 +846,23 @@ struct Run {
     held_sigs: Option<BTreeMap<(u32, u32), super::suricata_sigs::StagedSig>>,
     /// Original Suricata signature diff against active signatures (for gates and non-applied rows).
     sig_diff: super::suricata_sigs::SigDiff,
-    /// When a later download on a confirmed-format feed fails format compatibility verification.
-    format_mismatch: Option<String>,
+    /// Why the file is refused unread (gate, reason): a later download that is not in the feed's
+    /// confirmed format, or a replay whose file is gone.
+    refusal: Option<(&'static str, String)>,
+    /// What a parser replay reads.
+    replay: Option<ReplayRun>,
+    /// The parser version of the feed's entries before the run (`None` for a feed without any).
+    entries_version: Option<Option<i64>>,
+}
+
+/// A parser replay as its run was set up.
+struct ReplayRun {
+    due: Due,
+    /// The feed's source generation.
+    source_gen: Option<i64>,
+    /// When the source gave the file: what its undated rules were first seen at.
+    observed_at: Timestamp,
+    listing: Listing,
 }
 
 enum Phase {
@@ -923,12 +1008,13 @@ impl IngestJob {
             import_id = Some((id, row.source_gen));
         }
         // What the run reads.
-        let (newest, held_since, first_run, ratio_base, reingest_blob) = if import_id.is_some() {
+        let (newest, held_since, first_run, ratio_base, reingest_blob, due) = if import_id.is_some() {
             // Imports add entries; they never evaluate the source download's change or drop gates.
-            (None, None, false, TypeCounts::default(), None)
+            (None, None, false, TypeCounts::default(), None, None)
         } else {
             let feed = feed.clone();
             let reingest = matches!(self.work, Work::Reingest).then(|| params.clone());
+            let replay = matches!(self.work, Work::Replay).then(|| params.clone());
             self.state
                 .db
                 .read(move |c| {
@@ -940,8 +1026,16 @@ impl IngestJob {
                         Some(want) => store::blob_to_reingest(c, &feed, &want)?,
                         None => None,
                     };
-                    let base = store::latest_applied_source(c, &feed)?.map_or(totals, |r| r.total);
-                    Ok::<_, anyhow::Error>((newest, st.held_since, !applied, base, blob))
+                    let due = match replay {
+                        Some(want) => replay::due(c, &feed, &want)?,
+                        None => None,
+                    };
+                    let base = match &due {
+                        // A replay replaces what is open now, imports among it.
+                        Some(_) => totals,
+                        None => store::latest_applied_source(c, &feed)?.map_or(totals, |r| r.total),
+                    };
+                    Ok::<_, anyhow::Error>((newest, st.held_since, !applied, base, blob, due))
                 })
                 .await?
         };
@@ -953,6 +1047,10 @@ impl IngestJob {
             Work::Download(d) => (Some(d.blob.clone()), None, held),
             Work::Import { .. } => (import_blob, None, held),
             Work::Reingest => (reingest_blob, None, None),
+            Work::Replay => {
+                let source = due.as_ref().and_then(|d| d.source.as_ref());
+                (source.and_then(|r| r.blob.clone()), None, None)
+            }
             Work::Confirm { run_id, .. } | Work::Regate { run_id } | Work::Accept { run_id, .. } => {
                 let existing = newest.filter(|r| r.id == *run_id);
                 (existing.as_ref().and_then(|r| r.blob.clone()), existing, None)
@@ -961,6 +1059,7 @@ impl IngestJob {
         };
         match &self.work {
             Work::Reingest if blob.is_none() => return Ok(false),
+            Work::Replay if due.is_none() => return Ok(false),
             Work::Confirm { .. }
                 if existing
                     .as_ref()
@@ -1066,11 +1165,12 @@ impl IngestJob {
                 // deletion gets a new one; the deleted feed's is closed).
                 let dir = control::ensure_store(&tx, &feed2)?.dir;
                 let confirmed_fmt = store::confirmed_format(&tx, &feed2)?;
+                let source_gen = store::source_gen(&tx, &feed2)?;
                 tx.commit()?;
-                Ok(Some((id, attempts, dir, def, import, confirmed_fmt)))
+                Ok(Some((id, attempts, dir, def, import, confirmed_fmt, source_gen)))
             })
             .await?;
-        let Some((run_id, attempts, dir, def, import, confirmed_fmt)) = run_id else {
+        let Some((run_id, attempts, dir, def, import, confirmed_fmt, source_gen)) = run_id else {
             tracing::info!(feed = %self.feed, kind = self.work.kind(),
                 "the feed was deleted or its source changed since this run was queued; nothing to do");
             return Ok(false);
@@ -1079,11 +1179,32 @@ impl IngestJob {
         let params = IngestParams::of(&def);
         // Reject incompatible downloaded content on a confirmed-format provider feed without
         // replacing active data, on both fresh downloads and any subsequent re-evaluation.
-        let mut format_mismatch = None;
-        if matches!(
-            self.work,
-            Work::Download(_) | Work::Confirm { .. } | Work::Regate { .. } | Work::Accept { .. }
-        ) && !def.is_manual()
+        let mut refusal = None;
+        if due.as_ref().is_some_and(|d| d.source.is_some()) {
+            let kept = match &blob {
+                Some(b) => {
+                    let (dir, b) = (self.state.data_dir.clone(), b.clone());
+                    blocking(move || crate::blobs::try_has_text(&dir, &b)).await??
+                }
+                None => false,
+            };
+            if !kept {
+                refusal = Some((
+                    "source_missing",
+                    "core no longer has the feed's accepted file, so it can't be read again".to_string(),
+                ));
+            }
+        }
+        if refusal.is_none()
+            && matches!(
+                self.work,
+                Work::Download(_)
+                    | Work::Replay
+                    | Work::Confirm { .. }
+                    | Work::Regate { .. }
+                    | Work::Accept { .. }
+            )
+            && !def.is_manual()
             && confirmed_fmt.as_deref() == Some(def.format.as_str())
             && let Some(b3) = blob.as_ref()
         {
@@ -1099,7 +1220,7 @@ impl IngestJob {
             })
             .await??;
             if let Err(reason) = check {
-                format_mismatch = Some(reason);
+                refusal = Some(("format_mismatch", reason));
             }
         }
         // The earlier read's refusal stands (a fast rejection); else this transaction's.
@@ -1120,6 +1241,16 @@ impl IngestJob {
             Work::Download(d) => d.downloaded_at,
             _ => now,
         };
+        let replay = due.map(|due| ReplayRun {
+            source_gen,
+            observed_at: due
+                .source
+                .as_ref()
+                .and_then(|r| r.downloaded_at.as_deref().and_then(crate::util::parse_ts))
+                .map_or(now, |t| t.min(now)),
+            due,
+            listing: Listing::Import,
+        });
         self.run = Some(Run {
             manual: def.is_manual(),
             def,
@@ -1159,9 +1290,40 @@ impl IngestJob {
             staged_sigs: BTreeMap::new(),
             held_sigs: None,
             sig_diff: super::suricata_sigs::SigDiff::default(),
-            format_mismatch,
+            refusal,
+            replay,
+            entries_version: None,
         });
+        if matches!(self.work, Work::Replay) {
+            self.plan_replay().await?;
+        }
         Ok(true)
+    }
+
+    /// The view a replay reads and what its file is to it: before the parse, which reads the
+    /// feed's entries along with the file.
+    async fn plan_replay(&mut self) -> Result<()> {
+        let mut run = self.run.take().context("no run")?;
+        let view = self.head_view(&run)?;
+        let live_open = view.open.iter().fold(0u64, |n, o| n.saturating_add(*o));
+        run.view = Some(view);
+        let listing = self.listing(&mut run, live_open).await?;
+        if let Some(r) = run.replay.as_mut() {
+            r.listing = listing;
+        }
+        self.run = Some(run);
+        Ok(())
+    }
+
+    /// The feed's view as its last publication left it.
+    fn head_view(&self, run: &Run) -> Result<Arc<FeedView>> {
+        let reg = self.state.entries.registry();
+        if reg.is_damaged(run.dir) {
+            anyhow::bail!("the feed's store waits for its rebuild");
+        }
+        Ok(reg
+            .view(run.dir)
+            .unwrap_or_else(|| Arc::new(FeedView::empty(run.dir, &self.feed))))
     }
 
     /// Deletes this job's import record (its feed is gone), and only that record.
@@ -1181,27 +1343,37 @@ impl IngestJob {
     }
 
     /// A parser thread reading blob `b3` with the run's parameters into a stage of its own.
-    fn parser(&self, b3: &str, run: &Run) -> Parser {
+    fn parser(&self, b3: Option<&str>, run: &Run) -> Parser {
         let reg = self.state.entries.registry();
+        let survey = run.replay.as_ref().and_then(|r| {
+            Survey::of(
+                run.view.clone()?,
+                r.listing,
+                replay::stored_line(&run.params, r.known(run)),
+            )
+        });
         spawn_parser(
             reg.fs().clone(),
             reg.staging(),
             self.state.data_dir.clone(),
-            b3.to_string(),
+            b3.map(str::to_string),
             run.params.clone(),
-            run.run_time,
+            run.replay.as_ref().map_or(run.run_time, |r| r.observed_at),
+            survey,
         )
     }
 
     /// Outcome decided by the parse-error and entry-count gates before comparing changes.
     fn first_gate_outcome(&self, run: &Run) -> Option<Outcome> {
-        if let Some(reason) = &run.format_mismatch {
+        if let Some((gate, reason)) = &run.refusal {
             return Some(Outcome::Rejected {
-                gate: "format_mismatch",
+                gate,
                 reason: reason.clone(),
             });
         }
-        let import = matches!(self.work, Work::Import { .. });
+        // A replay without a file only corrects stored lines: there is no listing to judge.
+        let import = matches!(self.work, Work::Import { .. })
+            || run.replay.as_ref().is_some_and(|r| r.due.source.is_none());
         match &self.work {
             Work::Expire => Some(Outcome::Applied),
             Work::Import { .. } if run.stale_import.is_some() => {
@@ -1225,6 +1397,7 @@ impl IngestJob {
                         && matches!(
                             self.work,
                             Work::Download(_)
+                                | Work::Replay
                                 | Work::Regate { .. }
                                 | Work::Confirm { .. }
                                 | Work::Accept { .. }
@@ -1274,15 +1447,19 @@ impl IngestJob {
     /// feed's view as its last publication left it.
     async fn start_join(&mut self, run: &mut Run, stream: Option<run::CollapseStream>) -> Result<Phase> {
         let reg = self.state.entries.registry().clone();
-        if reg.is_damaged(run.dir) {
-            anyhow::bail!("the feed's store waits for its rebuild");
-        }
-        let view = match reg.view(run.dir) {
-            Some(v) => v,
-            None => Arc::new(FeedView::empty(run.dir, &self.feed)),
-        };
+        let head = self.head_view(run)?;
+        // A replay joins the view its parse has read; a maintenance pass may have rewritten the
+        // same entries since.
+        let view = run.replay.as_ref().and(run.view.clone()).unwrap_or(head);
         let live_open: u64 = view.open.iter().fold(0u64, |n, o| n.saturating_add(*o));
-        let listing = self.listing(run, live_open).await?;
+        let listing = match &run.replay {
+            Some(r) => r.listing,
+            None => self.listing(run, live_open).await?,
+        };
+        let stored_line = run
+            .replay
+            .as_ref()
+            .map(|r| replay::stored_line(&run.params, r.known(run)));
         let plan = Plan {
             run: RunRef {
                 id: u64::try_from(run.run_id)?,
@@ -1293,6 +1470,7 @@ impl IngestJob {
             replayed_replacement: None,
             replayed_listing: None,
             policy_drops: policy_drops_of(&run.params),
+            stored_line,
         };
         let staged = run.staged.take();
         let (fs, staging, v) = (reg.fs().clone(), reg.staging(), view.clone());
@@ -1376,7 +1554,10 @@ impl IngestJob {
             self.decided(run, Outcome::Rejected { gate: "drop", reason });
             return self.after_gates(run).await;
         }
-        if matches!(self.work, Work::Confirm { .. } | Work::Accept { .. }) {
+        if matches!(
+            self.work,
+            Work::Confirm { .. } | Work::Accept { .. } | Work::Replay
+        ) {
             self.decided(run, Outcome::Applied);
             return self.after_gates(run).await;
         }
@@ -1408,7 +1589,7 @@ impl IngestJob {
                         run.ratio_reason = Some(reason);
                         // Read with the current parameters: what applying the held run would
                         // give now, the same reading as this run's.
-                        Ok(Phase::ParseHeld(self.parser(&b, run)))
+                        Ok(Phase::ParseHeld(self.parser(Some(&b), run)))
                     }
                     None => {
                         let o = self.hold_outcome(run, reason, false);
@@ -1598,8 +1779,10 @@ impl IngestJob {
         run.live_open_before = live_open;
         run.prev_params = latest.as_ref().and_then(|r| r.params.clone());
         run.prev_misp_type = latest.as_ref().and_then(|r| r.misp_type.clone());
+        run.entries_version = latest.as_ref().map(|r| r.parser_version);
         run.params.replay_from = run.prev_params.as_ref().and_then(|p| p.replay_from);
-        if matches!(self.work, Work::Import { .. }) {
+        let source = run.replay.as_ref().map(|r| r.due.observed());
+        if matches!(self.work, Work::Import { .. }) || source == Some(None) {
             if live_open > 0 {
                 run.params.mixed_hostname_policies = latest
                     .as_ref()
@@ -1608,11 +1791,32 @@ impl IngestJob {
                     .as_ref()
                     .is_some_and(|r| r.retains_other_format_settings(&run.params));
             }
-            return Ok(Listing::Import);
+            return Ok(match source {
+                None => Listing::Import,
+                Some(_) => Listing::Replay(Replay {
+                    observed: None,
+                    was_aggregate: replay::aggregated(run.prev_params.as_ref()),
+                    replace_all: false,
+                }),
+            });
         }
         let replace_all = replaces(latest.as_ref(), &run.params, run.parse.misp_type.as_deref());
         if replace_all {
             run.params.replay_from = Some(u64::try_from(run.run_id)?);
+        }
+        if let (Some(r), Some(Some(id))) = (&run.replay, source) {
+            let id = u64::try_from(id)?;
+            // The listing keeps the time the store knows it by.
+            let listed = run.view.iter().flat_map(|v| v.listed).flatten();
+            let observed = listed.into_iter().find(|l| l.id == id).unwrap_or(RunRef {
+                id,
+                at: r.observed_at.as_microsecond(),
+            });
+            return Ok(Listing::Replay(Replay {
+                observed: Some(observed),
+                was_aggregate: replay::aggregated(run.prev_params.as_ref()),
+                replace_all,
+            }));
         }
         Ok(Listing::Full { replace_all })
     }
@@ -1664,6 +1868,7 @@ impl IngestJob {
         let staged_sigs = std::mem::take(&mut run.staged_sigs);
         let run_sig_diff = run.sig_diff;
         let run_ts = ts(&run.run_time);
+        let observed_ts = ts(&run.replay.as_ref().map_or(run.run_time, |r| r.observed_at));
         let base_head = Head {
             run: u64::try_from(run.run_id)?,
             changed: entries_changed,
@@ -1681,6 +1886,7 @@ impl IngestJob {
             Work::Download(_) if run.def.is_manual() => RunKind::Save,
             Work::Download(_) => RunKind::Download,
             Work::Reingest => RunKind::Reingest,
+            Work::Replay => RunKind::Replay,
             Work::Expire => RunKind::Expire,
             Work::Import { .. } => RunKind::Import,
             Work::Confirm { .. } | Work::Regate { .. } | Work::Accept { .. } => run
@@ -1708,6 +1914,13 @@ impl IngestJob {
             // Record `run.run_time` (the `RunRef.at` stamped onto its entries) so full-loss
             // recovery restores the exact `last_seen_at`.
             Work::Import { .. } => (None, None, Some(ts(&run.run_time)), None, None),
+            // Nothing here is newer for having been read again: the times are the source run's.
+            Work::Replay => {
+                let due = run.replay.as_ref().map(|r| &r.due);
+                let r = due.map(|d| d.source.clone().unwrap_or_else(|| d.head.clone()));
+                r.map(|r| (r.version, r.updated_at, r.downloaded_at, r.confirmed_at, None))
+                    .unwrap_or_default()
+            }
             Work::Reingest | Work::Expire => {
                 let v = self.reingest_source_version(&run).await?;
                 (v.0, v.1, Some(ts(&now)), Some(ts(&now)), None)
@@ -1765,6 +1978,25 @@ impl IngestJob {
                 parse.misp_type = run.prev_misp_type.clone();
             }
         }
+        let source_run = !matches!(self.work, Work::Import { .. } | Work::Expire);
+        // An import reads only its own lines, so the entries before it still decide the version.
+        let parser_version = match (&self.work, run.entries_version) {
+            (Work::Expire, _) => None,
+            (Work::Import { .. }, Some(before)) => before,
+            _ => Some(PARSER_VERSION),
+        };
+        let replayed = run.replay.take();
+        let (observed_run, replayed_at) = match &replayed {
+            Some(r) => (r.due.observed(), Some(ts(&now))),
+            None => (None, None),
+        };
+        // The entries that may still be what an earlier parser version made.
+        let unaccounted = counts_of(changes.unaccounted);
+        let unaccounted_samples = changes.unaccounted_samples.clone();
+        // True when `unaccounted` says so; else the count from before only goes down.
+        let recount = replayed.is_some() || (source_run && run.entries_version != Some(parser_version));
+        let first_listing = source_run && run.entries_version.is_none();
+        let set_up_for = run.def.clone();
         let params_json = serde_json::to_string(&run.params)?;
         let parse_json = serde_json::to_string(&parse)?;
         let policy_json = serde_json::to_string(&run.policy_counts)?;
@@ -1874,6 +2106,16 @@ impl IngestJob {
                     }
                     effective_suricata_mode = def.modes.suricata.mode;
                 }
+                if let Some(r) = &replayed {
+                    let head = store::latest_applied(tx, &feed)?.map(|h| h.id);
+                    let def = crate::config::store::load_feed(tx, &feed)?;
+                    if head != Some(r.due.head.id)
+                        || store::source_gen(tx, &feed)? != r.source_gen
+                        || def.map(|d| IngestParams::of(&d)) != Some(IngestParams::of(&set_up_for))
+                    {
+                        return Err(anyhow::Error::new(StaleReplay));
+                    }
+                }
                 // The store (docs/decisions/0003-feed-storage.md, A feed run, step 7): the delta
                 // after the feed's segments and the new head. A store closed with its feed, or
                 // one whose head moved since the join, fails the run here; so does one a reader
@@ -1904,12 +2146,18 @@ impl IngestJob {
                             let tot = super::suricata_sigs::active_count(tx, &feed)?;
                             (0u64, 0u64, tot, false)
                         }
+                    } else if suricata_format && replayed.is_some() && suricata_mode == Mode::Aggregate {
+                        // The signatures are stored as written: only ones the parser now takes
+                        // are new.
+                        let (d, changed) =
+                            super::suricata_sigs::add_missing_in(tx, &feed, run_id, &observed_ts, &staged_sigs)?;
+                        (d.added, d.removed, d.total, changed)
                     } else if suricata_format {
                         let (d, changed) = super::suricata_sigs::apply_in(
                             tx,
                             &feed,
                             run_id,
-                            &run_ts,
+                            &observed_ts,
                             suricata_mode,
                             &staged_sigs,
                         )?;
@@ -1960,7 +2208,8 @@ impl IngestJob {
                             "UPDATE feed_runs SET id = ?2, source_run = ?1, status = ?3, confirmed_at = coalesce(?4, confirmed_at),
                                 added_json = ?5, removed_json = ?6, total_json = ?7, policy_dropped_json = ?8, error = ?9,
                                 params_json = ?10, parse_json = ?11, gate = ?12, first_id = ?13, id_count = ?14,
-                                resolution_json = ?15, sig_added = ?16, sig_removed = ?17, sig_total = ?18
+                                resolution_json = ?15, sig_added = ?16, sig_removed = ?17, sig_total = ?18,
+                                parser_version = ?19
                              WHERE id = ?1",
                             params![
                                 old,
@@ -1981,6 +2230,7 @@ impl IngestJob {
                                 crate::util::sat_i64(sig_added),
                                 crate::util::sat_i64(sig_removed),
                                 crate::util::sat_i64(sig_total),
+                                parser_version,
                             ],
                         )?
                     } else {
@@ -1988,7 +2238,7 @@ impl IngestJob {
                             "UPDATE feed_runs SET status = ?2, added_json = ?3, removed_json = ?4,
                                 total_json = ?5, policy_dropped_json = ?6, error = ?7, params_json = ?8, parse_json = ?9, gate = ?10,
                                 resolution_json = coalesce(?11, resolution_json),
-                                sig_added = ?12, sig_removed = ?13, sig_total = ?14
+                                sig_added = ?12, sig_removed = ?13, sig_total = ?14, parser_version = ?15
                              WHERE id = ?1",
                             params![
                                 old,
@@ -2005,6 +2255,7 @@ impl IngestJob {
                                 crate::util::sat_i64(sig_added),
                                 crate::util::sat_i64(sig_removed),
                                 crate::util::sat_i64(sig_total),
+                                parser_version,
                             ],
                         )?
                     };
@@ -2016,8 +2267,9 @@ impl IngestJob {
                     tx.execute(
                         "INSERT INTO feed_runs(id, feed_id, version, updated_at, downloaded_at, confirmed_at, blob, status, added_json,
                             removed_json, total_json, policy_dropped_json, error, kind, params_json, parse_json, gate,
-                            first_id, id_count, sig_added, sig_removed, sig_total)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                            first_id, id_count, sig_added, sig_removed, sig_total, parser_version, observed_run, replayed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22,
+                            ?23, ?24, ?25)",
                         params![
                             run_id,
                             feed,
@@ -2041,8 +2293,27 @@ impl IngestJob {
                             crate::util::sat_i64(sig_added),
                             crate::util::sat_i64(sig_removed),
                             crate::util::sat_i64(sig_total),
+                            parser_version,
+                            observed_run,
+                            replayed_at,
                         ],
                     )?;
+                }
+                if applied && !first_listing {
+                    let before = store::unreprocessed(tx, &feed)?;
+                    let mut left = TypeCounts::default();
+                    for t in picket_rules::RuleType::ALL {
+                        let cap = match (recount, source_run) {
+                            (true, _) => unaccounted.get(t),
+                            (false, true) => before.get(t).min(unaccounted.get(t)),
+                            (false, false) => before.get(t).min(totals.get(t)),
+                        };
+                        left.add(t, cap);
+                    }
+                    if recount || left != before {
+                        let samples = recount.then_some(unaccounted_samples.as_slice());
+                        store::set_unreprocessed(tx, &feed, &left, samples)?;
+                    }
                 }
                 tx.execute("DELETE FROM feed_runs_open WHERE run_id = ?1", [run_id])?;
                 tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [run_id])?;
@@ -2083,6 +2354,8 @@ impl IngestJob {
                     super::suricata_sigs::active_count(tx, &feed)?
                 };
                 let (applied_inc, held_inc, rejected_inc) = match status {
+                    // The daily counts are the provider's updates.
+                    _ if replayed.is_some() => (0, 0, 0),
                     RunStatus::Accepted | RunStatus::EntriesExpired => (1, 0, 0),
                     RunStatus::Held => (0, 1, 0),
                     RunStatus::Rejected => (0, 0, 1),
@@ -2141,6 +2414,8 @@ impl IngestJob {
                         }
                     }
                     RunStatus::EntriesExpired => {}
+                    // The feed's own updates have not been refused, and a waiting one still waits.
+                    RunStatus::Held | RunStatus::Rejected if replayed.is_some() => {}
                     RunStatus::Held | RunStatus::Rejected => {
                         if status == RunStatus::Held {
                             store::set_held_since(tx, &feed, held_since)?;
@@ -2216,6 +2491,13 @@ impl IngestJob {
                     run.params = IngestParams::of(&run.def);
                     self.run = Some(run);
                     return Box::pin(self.finalize()).await;
+                }
+                Err(e) if e.downcast_ref::<StaleReplay>().is_some() => {
+                    tracing::info!(feed = %self.feed, run = run.run_id,
+                        "the feed changed while its file was read again; it is looked at again");
+                    state.feeds.recheck_when_free(&self.feed);
+                    // The guard forgets the run, which published nothing.
+                    return Ok(());
                 }
                 Err(e) => return Err(e),
             },
@@ -2316,6 +2598,7 @@ pub(super) async fn parse_step(parser: &mut Parser) -> Result<Option<Parsed>> {
                 return (*r).map(Some).map_err(|e| match e {
                     ParseFailed::File(msg) => anyhow::Error::new(Unreadable(msg)),
                     ParseFailed::Other(msg) => anyhow!(msg),
+                    ParseFailed::Store(e) => anyhow::Error::new(e),
                 });
             }
             None => return Err(anyhow!("the parser stopped")),
@@ -2401,6 +2684,7 @@ impl HeavyJob for IngestJob {
                     // tries again when the job is dropped).
                     self.phase = Phase::Done;
                     self.run = None;
+                    self.replay_failed(&e).await;
                     if let Some(run) = self.guard.run() {
                         match store::forget_run(&self.state.db, run).await {
                             Ok(_) => {
@@ -2418,7 +2702,53 @@ impl HeavyJob for IngestJob {
     }
 }
 
+impl ReplayRun {
+    /// True when every entry of the feed was read with the run's format settings.
+    fn known(&self, run: &Run) -> bool {
+        let same = run.prev_params.as_ref().is_some_and(|p| {
+            !p.mixed_hostname_policies && !p.mixed_format_settings && !p.format_changed(&run.params)
+        });
+        same && !matches!(
+            self.listing,
+            Listing::Replay(Replay {
+                replace_all: true,
+                ..
+            })
+        )
+    }
+}
+
 impl IngestJob {
+    /// Stores a parser replay whose job failed, so it does not start again by itself. One that
+    /// met a damaged store waits for the rebuild instead.
+    async fn replay_failed(&mut self, error: &anyhow::Error) {
+        let (Work::Replay, Some(run)) = (&self.work, self.guard.run()) else {
+            return;
+        };
+        let state = &self.state;
+        let live = state.entries.registry().live(&self.feed);
+        if live.is_some_and(|v| state.entries.registry().is_damaged(v.dir))
+            || state.scheduler.heavy.is_closed()
+        {
+            return;
+        }
+        let Some(want) = state.feeds.def(&self.feed).map(|d| IngestParams::of(&d)) else {
+            return;
+        };
+        let (feed, now) = (self.feed.clone(), state.clock.now_ts());
+        let error = crate::util::sanitize_for_message(&format!("{error:#}"), 1000);
+        let stored = state
+            .db
+            .write(move |c| replay::record_failure(c, &feed, run, &want, &error, &now))
+            .await;
+        match stored {
+            Ok(true) => self.guard.finished(),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(feed = %self.feed, run, error = %format!("{e:#}"),
+                "cannot store why a parser replay failed; the next start tries it again"),
+        }
+    }
+
     async fn finish_parse(&mut self, parsed: Parsed) -> anyhow::Result<Phase> {
         let mut run = self.run.take().context("no run")?;
         run.parse = ParseSummary::from_stats(&parsed.stats);
@@ -2475,17 +2805,31 @@ impl IngestJob {
                     return Ok(Step::Done);
                 }
                 let run = self.run.as_ref().context("no run")?;
-                self.phase = match (&run.blob, &run.format_mismatch) {
-                    (Some(b), None) => Phase::Parse(self.parser(b, run)),
+                self.phase = match (&run.blob, &run.refusal) {
+                    (Some(b), None) => Phase::Parse(self.parser(Some(b), run)),
+                    // Only imports to read again.
+                    (None, None) if run.replay.is_some() => Phase::Parse(self.parser(None, run)),
                     _ => Phase::Gates,
                 };
                 Ok(Step::More)
             }
             Phase::Parse(mut p) => {
-                match parse_step(&mut p).await? {
-                    None => self.phase = Phase::Parse(p),
-                    Some(parsed) => self.phase = self.finish_parse(parsed).await?,
-                }
+                let replay = matches!(self.work, Work::Replay);
+                self.phase = match parse_step(&mut p).await {
+                    Ok(None) => Phase::Parse(p),
+                    Ok(Some(parsed)) => self.finish_parse(parsed).await?,
+                    Err(e) if replay && e.downcast_ref::<Unreadable>().is_some() => {
+                        let run = self.run.as_mut().context("no run")?;
+                        run.refusal = Some(("source_unreadable", format!("{e:#}")));
+                        Phase::Gates
+                    }
+                    Err(e) => {
+                        return Err(match e.downcast::<crate::store::StoreError>() {
+                            Ok(e) => self.store_failed(e),
+                            Err(e) => e,
+                        });
+                    }
+                };
                 Ok(Step::More)
             }
             Phase::Collapse(c) => {

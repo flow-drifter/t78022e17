@@ -8,6 +8,7 @@
 //! | [`check`] | one check of a feed provider: secrets, the module in the light lane, per-file outcomes, recording, confirmation, the runs it starts, the listing (feeds.md §3 steps 1–3) |
 //! | [`manual`], [`body`] | manual feeds: save, append, read, and the run a save starts (feeds.md §1 "Manual feeds", api.md §7) |
 //! | [`ingest`] | one run in the heavy lane: parse → staging → gates → diff → `feed_runs` (feeds.md §3 step 4, §2, §5, §8), imports included |
+//! | [`replay`] | the accepted file read again after core's parser changed |
 //! | [`gates`] | the update gates (feeds.md §5) |
 //! | [`browse`] | the feeds module's own reads of a feed's store: the entry list and the export |
 //! | [`schedule`] | asks, triggers, due times, backoff, the learner (feed-scheduling.md §3–§6) |
@@ -77,6 +78,7 @@ pub mod provider_store;
 pub(crate) mod proxy;
 pub mod purge;
 pub mod rebuild;
+pub mod replay;
 pub mod retention;
 pub mod schedule;
 pub mod select;
@@ -250,7 +252,12 @@ pub struct AcceptReq {
 struct FeedRt {
     def: Option<FeedDef>,
     busy: bool,
+    /// Reads the accepted file again when the feed is free, if its settings or core's parser ask
+    /// for it ([`Feeds::maybe_reingest`]).
     pending_reingest: bool,
+    /// The feed's busy with a parser replay ([`replay`]), queued or running, and its bundles wait
+    /// for how it ends.
+    replaying: bool,
     pending_regate: bool,
     /// An admin's accept of a held run (#126): waiting for the feed to be free, then running.
     accept: Option<AcceptReq>,
@@ -1468,11 +1475,14 @@ impl Feeds {
             rebuild::submit(state, feed);
             return;
         }
+        let mut replayed = false;
         let (accept, save, reingest, regate, owed, imports_guard, accept_guard, manual_guard) = self
             .with(|i| {
                 let Some(f) = i.feeds.get_mut(feed) else {
                     return (None, false, false, false, None, None, None, None);
                 };
+                // Asked for again meanwhile: that look at the feed frees its bundles.
+                replayed = std::mem::take(&mut f.replaying) && !(f.pending_reingest && f.def.is_some());
                 let accept = f.accept.take().filter(|a| !a.running && f.def.is_some());
                 f.busy = false;
                 if f.def.is_none() {
@@ -1506,6 +1516,9 @@ impl Feeds {
                 )
             })
             .unwrap_or((None, false, false, false, None, None, None, None));
+        if replayed {
+            self.replay_settled(state, feed);
+        }
         if let Some((provider, cause)) = owed {
             // Its run is stored: the check that left it out catches it up.
             self.want_now(&provider, cause);
@@ -1541,6 +1554,22 @@ impl Feeds {
         }
         self.bump_activity();
         self.claims.wake.notify_one();
+    }
+
+    /// The feed's parser replay has ended, or it needs none: its bundles build from what it has.
+    fn replay_settled(&self, state: &SharedState, feed: &str) {
+        let cx = crate::compiler::BuildCx::of(state);
+        cx.compiler.feed_settled(&cx, feed);
+    }
+
+    /// Looks at whether the feed's accepted file must be read again once its job in progress
+    /// ends.
+    pub(crate) fn recheck_when_free(&self, feed: &str) {
+        self.with(|i| {
+            if let Some(f) = i.feeds.get_mut(feed) {
+                f.pending_reingest = true;
+            }
+        });
     }
 
     /// The store of feed `feed` was rebuilt: its source is asked again when the rebuild's job
@@ -1595,6 +1624,7 @@ impl Feeds {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
             _ => None,
         };
+        let replay = matches!(work, Work::Replay);
         let guard = JobGuard::new(state.clone(), feed);
         let job = IngestJob::new(state.clone(), feed, work, guard);
         if state.scheduler.heavy.submit(Priority::P1, Box::new(job)) == crate::scheduler::Submitted::Dropped {
@@ -1604,6 +1634,17 @@ impl Feeds {
                 return;
             }
             tracing::warn!(feed = %feed, "the heavy lane is full; the feed's run waits for its next check");
+            if replay {
+                // Nothing else asks for it before the next start.
+                let (s, f) = (state.clone(), feed.to_string());
+                let at = self.clock.instant() + REPLAY_RETRY;
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = s.shutdown.cancelled() => {}
+                        () = s.clock.sleep_until(at) => s.feeds.maybe_reingest(&s, &f).await,
+                    }
+                });
+            }
             // A manual feed has no next scheduled check: its run is tried again in a minute.
             self.retry_manual(feed, self.clock.now() + jiff::SignedDuration::from_mins(1));
             if let Some((id, sgen)) = import {
@@ -1761,32 +1802,57 @@ impl Feeds {
         }
     }
 
-    /// Re-ingests the latest applied blob when the feed's ingest parameters no longer match the
-    /// ones it was applied with (feeds.md §3 "Editing a feed", §8). The comparison is with the
-    /// latest *applied* source run, not the newest run: a run that read the new parameters but
-    /// ended held or rejected changed no entries, so the applied set still has the old ones.
+    /// Reads the latest applied blob again when the feed's ingest parameters no longer match the
+    /// ones it was applied with, or another parser version read it ([`replay::due`]). The
+    /// comparison is with the latest *applied* source run, not the newest run: a run that read
+    /// the new parameters but ended held or rejected changed no entries, so the applied set
+    /// still has the old ones. While the parser version differs, new parameters are applied by a
+    /// replay too, which has its gates.
     pub(crate) async fn maybe_reingest(&self, state: &SharedState, feed: &str) {
         // Leave idle feeds available for their first download during the database read.
         let want = self.with(|i| i.feeds.get_mut(feed)?.idle_for_reingest().map(IngestParams::of));
         let Some(want) = want.flatten() else { return };
         let f = feed.to_string();
-        let need = state
+        let work = state
             .db
-            .read(move |c| Ok::<_, anyhow::Error>(store::blob_to_reingest(c, &f, &want)?.is_some()))
+            .read(move |c| {
+                if replay::due(c, &f, &want)?.is_some() {
+                    return Ok(Some((Work::Replay, store::bundles_of(c, &f)?)));
+                }
+                if store::latest_applied(c, &f)?.is_some_and(|head| replay::outdated(&head)) {
+                    // This replay has failed, so nothing reads the file with this parser.
+                    return Ok(None);
+                }
+                let blob = store::blob_to_reingest(c, &f, &want)?;
+                Ok::<_, anyhow::Error>(blob.map(|_| (Work::Reingest, vec![])))
+            })
             .await
-            .unwrap_or(false);
-        if !need {
+            .unwrap_or_else(|e| {
+                tracing::warn!(feed = %feed, error = %format!("{e:#}"),
+                    "cannot tell whether the feed's file must be read again");
+                None
+            });
+        let Some((work, bundles)) = work else {
+            self.replay_settled(state, feed);
             return;
-        }
+        };
+        let replay = matches!(work, Work::Replay);
         let start = self.with(|i| {
             let f = i.feeds.get_mut(feed)?;
             f.idle_for_reingest()?;
             f.busy = true;
+            f.replaying = replay;
             Some(())
         });
-        if start.flatten().is_some() {
-            self.submit(state, feed, Work::Reingest);
+        if start.flatten().is_none() {
+            return;
         }
+        if replay {
+            state.compiler.wait_for_feed(feed, &bundles);
+        } else {
+            self.replay_settled(state, feed);
+        }
+        self.submit(state, feed, work);
     }
 
     /// Judges the newest held or rejected run again after an `update_gates` edit, skipping
@@ -2385,6 +2451,8 @@ impl Feeds {
                             reingest.push(id.clone());
                         }
                         if old.update_gates != def.update_gates {
+                            // A parser replay they rejected is judged again too.
+                            reingest.push(id.clone());
                             regate.push(id.clone());
                         }
                         if !old.enabled && def.enabled && def.is_manual() {
@@ -2429,6 +2497,7 @@ impl Feeds {
         sqs::sync(state).await;
         let mut resolve: Vec<(String, &'static str)> = Vec::new();
         for id in &removed {
+            self.replay_settled(state, id);
             self.drop_learner(id);
             for kind in ["feed_down", "feed_held", "feed_stale"] {
                 resolve.push((format!("{kind}:{id}"), "feed deleted"));
@@ -3372,6 +3441,9 @@ const RELOAD_RETRY_MAX: Duration = Duration::from_secs(30);
 fn next_reload_retry(last: Option<Duration>) -> Duration {
     last.map_or(RELOAD_RETRY_MIN, |p| (p * 2).min(RELOAD_RETRY_MAX))
 }
+
+/// How long after the full heavy lane refused a parser replay it is asked for again.
+const REPLAY_RETRY: Duration = Duration::from_secs(60);
 
 /// Reloads the feed set after every configuration commit, then marks the generation it read as
 /// seen ([`Feeds::config_seen`]). A reload that can't read the definitions marks nothing: it is

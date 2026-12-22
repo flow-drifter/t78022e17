@@ -192,7 +192,7 @@ async fn activity(
             let mut st = c.prepare(
                 "SELECT coalesce(r.downloaded_at, r.confirmed_at, r.updated_at) AS t, r.status, r.added_json, r.removed_json
                  FROM feed_runs r JOIN feeds f ON f.id = r.feed_id
-                 WHERE f.provider_id = ?1 AND coalesce(r.downloaded_at, r.confirmed_at, r.updated_at) >= ?2
+                 WHERE f.provider_id = ?1 AND coalesce(r.kind, 'download') <> 'replay' AND coalesce(r.downloaded_at, r.confirmed_at, r.updated_at) >= ?2
                    AND coalesce(r.downloaded_at, r.confirmed_at, r.updated_at) < ?3
                  ORDER BY t LIMIT ?4",
             )?;

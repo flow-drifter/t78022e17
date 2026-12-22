@@ -419,6 +419,24 @@ pub fn apply_in(
     ))
 }
 
+/// Adds the signatures of `staged` the feed does not have, seen at `seen_ts`, and leaves the ones
+/// it has as they are: an accepted file read again (`super::replay`) lists nothing anew.
+pub fn add_missing_in(
+    tx: &Transaction<'_>,
+    feed: &str,
+    run_id: i64,
+    seen_ts: &str,
+    staged: &BTreeMap<(u32, u32), StagedSig>,
+) -> rusqlite::Result<(SigDiff, bool)> {
+    let existing = existing_keys(tx, feed)?;
+    let missing = staged
+        .iter()
+        .filter(|(k, _)| !existing.contains_key(*k))
+        .map(|(k, s)| (*k, s.clone()))
+        .collect();
+    apply_import_in(tx, feed, run_id, seen_ts, &missing)
+}
+
 /// Applies `staged` original Suricata signatures additively for a provider-feed merge
 /// (`Work::Import` with `modes.suricata == aggregate`). Preserves unrelated signatures and
 /// their `dropped_at` timestamps untouched while respecting `(gid, sid)` identity, `rev`

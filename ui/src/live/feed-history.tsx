@@ -42,6 +42,7 @@ export function runStatusTone(statusKey: string): string {
 }
 
 export function runTimestamp(row: RunRow): string | null | undefined {
+  if (row.kind === "replay") return row.replayed_at ?? row.confirmed_at;
   if (row.kind === "expire" || row.kind === "reingest") {
     return row.confirmed_at ?? row.downloaded_at ?? row.updated_at;
   }

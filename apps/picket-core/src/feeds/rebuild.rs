@@ -239,6 +239,8 @@ struct ImportReplay {
 /// A kept download or import to apply again.
 struct Replay {
     source_run: u64,
+    /// The run whose listing it is ([`ReplayRow::observed`]).
+    observed: u64,
     blob: String,
     parse: ParseKey,
     /// The feed's newest accepted source run (when its blob is retained): its authoritative listing.
@@ -253,6 +255,8 @@ struct Replay {
 
 struct ReplayRow {
     id: u64,
+    /// The run that read the file from its source: `id`, or what a parser replay read again.
+    observed: u64,
     blob: String,
     source: bool,
     params: Option<IngestParams>,
@@ -301,7 +305,7 @@ fn load_replay_rows(
 ) -> rusqlite::Result<Vec<ReplayRow>> {
     let mut st = c.prepare(&format!(
         "SELECT id, blob, {SOURCE_KINDS_SQL}, params_json, parse_json,
-                coalesce(confirmed_at, downloaded_at, updated_at)
+                coalesce(confirmed_at, downloaded_at, updated_at), observed_run
          FROM feed_runs
          WHERE feed_id = ?1 AND status = 'accepted' AND id >= ?2 AND blob IS NOT NULL
            AND EXISTS (SELECT 1 FROM blobs b WHERE b.blake3 = feed_runs.blob)
@@ -325,8 +329,10 @@ fn load_replay_rows(
             .and_then(|s| s.parse::<jiff::Timestamp>().ok())
             .map(jiff::Timestamp::as_microsecond)
             .unwrap_or(fallback_at);
+        let id = r.get(0)?;
         Ok(ReplayRow {
-            id: r.get(0)?,
+            id,
+            observed: r.get::<_, Option<u64>>(6)?.unwrap_or(id),
             blob: r.get(1)?,
             source,
             params,
@@ -353,6 +359,7 @@ fn kept_replays(
     from: Option<u64>,
     fallback: &IngestParams,
     fallback_at: i64,
+    parser_current: bool,
 ) -> rusqlite::Result<VecDeque<Replay>> {
     struct PostEntry {
         first_id: u64,
@@ -377,7 +384,13 @@ fn kept_replays(
         .rev()
         .find(|r| r.source)
         .map(|r| r.id)
-        .filter(|&id| Some(id) == latest_source_id);
+        .filter(|&id| Some(id) == latest_source_id && parser_current);
+    // A parser replay is no newer than the file it read again.
+    let listed_at = rows
+        .iter()
+        .find(|r| Some(r.id) == latest_source_id)
+        .map(|r| r.observed)
+        .or(latest_source_id);
     let parse_of = |r: &ReplayRow, as_listing: bool| {
         ParseKey::for_row(
             r.params.as_ref().unwrap_or(fallback),
@@ -405,7 +418,7 @@ fn kept_replays(
             continue;
         }
         let key = (r.blob.clone(), parse);
-        if !r.source && latest_source_id.is_none_or(|l| r.id > l) {
+        if !r.source && listed_at.is_none_or(|l| r.id > l) {
             post_by_key
                 .entry(key)
                 .and_modify(|e| {
@@ -476,6 +489,7 @@ fn kept_replays(
                 .unwrap_or(r.at);
             Replay {
                 source_run: r.id,
+                observed: r.observed,
                 blob: r.blob.clone(),
                 parse: parse_of(r, listing),
                 listing,
@@ -523,6 +537,9 @@ struct Run {
     dropped_min: PerType<Option<i64>>,
     added: PerType<u64>,
     removed: PerType<u64>,
+    /// The aggregate entries the listing does not hold, and a few of their lines.
+    unaccounted: PerType<u64>,
+    unaccounted_samples: Vec<String>,
     /// The parse of the newest download.
     parse: ParseSummary,
     staged: Option<StagedSet>,
@@ -635,6 +652,7 @@ impl RebuildJob {
                     prev.as_ref().and_then(RunRow::replay_from),
                     &params,
                     now.as_microsecond(),
+                    prev.as_ref().is_none_or(|r| !super::replay::outdated(r)),
                 )?;
                 let version = store::latest_change(&tx, &feed)?
                     .map(|r| (r.version, r.updated_at))
@@ -682,6 +700,8 @@ impl RebuildJob {
             dropped_min: [None; 3],
             added: [0; 3],
             removed: [0; 3],
+            unaccounted: [0; 3],
+            unaccounted_samples: Vec::new(),
             parse: ParseSummary::default(),
             staged: None,
             base: None,
@@ -718,7 +738,7 @@ impl RebuildJob {
                 reg.fs().clone(),
                 reg.staging(),
                 self.state.data_dir.clone(),
-                replay.blob.clone(),
+                Some(replay.blob.clone()),
                 replay.parse.apply_to(&run.params),
                 // What a replayed listing, import, or earlier download gives back was seen
                 // when that run read it.
@@ -732,6 +752,7 @@ impl RebuildJob {
                         .unwrap_or(run.run.at),
                     false => replay.parse_at,
                 })?,
+                None,
             );
             run.replaying = Some(replay);
             return Ok(Phase::Parse(parser));
@@ -766,8 +787,9 @@ impl RebuildJob {
             modes: modes_of(&run.params),
             listing,
             replayed_replacement: run.params.replay_from.filter(|&id| id == replay.source_run),
-            replayed_listing: replay.listing.then_some(replay.source_run),
+            replayed_listing: replay.listing.then_some(replay.observed),
             policy_drops: policy_drops_of(&run.params),
+            stored_line: None,
         };
         let (fs, staging, view) = (reg.fs().clone(), reg.staging(), run.view(&self.feed));
         let (set, join) = blocking(move || {
@@ -801,6 +823,10 @@ impl RebuildJob {
             }
         }
         run.dropped_min = ch.dropped_min;
+        if run.replaying.as_ref().is_some_and(|r| r.listing) {
+            run.unaccounted = ch.unaccounted;
+            run.unaccounted_samples.clone_from(&ch.unaccounted_samples);
+        }
         run.replayed += 1;
         run.replaying = None;
         if ch.records == 0 {
@@ -919,6 +945,17 @@ impl RebuildJob {
         )
         .feed(feed.clone());
         let params_json = serde_json::to_string(&run.params)?;
+        // Salvaged entries and files read now stand side by side: the feed keeps the version it
+        // had, and entries the listing does not hold may be older than they were.
+        let parser_version = run
+            .prev
+            .as_ref()
+            .map_or(Some(picket_rules::formats::PARSER_VERSION), |p| p.parser_version);
+        let lost = summary.records_read < summary.records_expected;
+        let unaccounted = (
+            counts_of(run.unaccounted),
+            std::mem::take(&mut run.unaccounted_samples),
+        );
         let parse_json = serde_json::to_string(&parse)?;
         let counts_json = (
             serde_json::to_string(&added)?,
@@ -946,8 +983,9 @@ impl RebuildJob {
                 let row = control::publish_rebuild(tx, dir, base.as_ref().map(|b| &b.0), &head)?;
                 tx.execute(
                     "INSERT INTO feed_runs(id, feed_id, version, updated_at, downloaded_at, confirmed_at, status,
-                        added_json, removed_json, total_json, policy_dropped_json, kind, params_json, parse_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'accepted', ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                        added_json, removed_json, total_json, policy_dropped_json, kind, params_json, parse_json,
+                        parser_version)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, 'accepted', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                     params![
                         run_id,
                         feed,
@@ -961,10 +999,16 @@ impl RebuildJob {
                         RunKind::Rebuild.as_str(),
                         params_json,
                         parse_json,
+                        parser_version,
                     ],
                 )?;
                 tx.execute("DELETE FROM feed_runs_open WHERE run_id = ?1", [run_id])?;
                 tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [run_id])?;
+                let mut left = store::unreprocessed(tx, &feed)?;
+                if lost && unaccounted.0.total() > left.total() {
+                    left = unaccounted.0;
+                    store::set_unreprocessed(tx, &feed, &left, Some(&unaccounted.1))?;
+                }
                 let mut ch = AlertChanges::default();
                 alerts.raise_in(tx, &spec, &mut ch)?;
                 let bundles = store::bundles_of(tx, &feed)?;

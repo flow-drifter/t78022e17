@@ -37,6 +37,49 @@ const SIDE_SORT_BYTES: usize = 8 << 20;
 /// Lines of a few new redirect rules an alert quotes.
 pub const SAMPLES: usize = 5;
 
+/// When an entry was last listed, and the run that first no longer listed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Observed {
+    pub seen: RunRef,
+    pub dropped: Option<RunRef>,
+}
+
+impl Observed {
+    /// The later of two observations of one rule; of two at the same run, one still listed.
+    fn later(self, o: Observed) -> Observed {
+        match self.seen.id.cmp(&o.seen.id) {
+            Ordering::Greater => self,
+            Ordering::Less => o,
+            Ordering::Equal if self.dropped.is_none() => self,
+            Ordering::Equal => o,
+        }
+    }
+
+    const BYTES: usize = 32;
+
+    fn put(self, out: &mut Vec<u8>) {
+        let dropped = self.dropped.unwrap_or(RunRef { id: 0, at: 0 });
+        for r in [self.seen, dropped] {
+            out.extend_from_slice(&r.id.to_le_bytes());
+            out.extend_from_slice(&r.at.to_le_bytes());
+        }
+    }
+
+    fn get(r: &mut Reader<'_>) -> Result<Observed> {
+        let mut run = || -> Result<RunRef> {
+            Ok(RunRef {
+                id: u64::from_le_bytes(r.array()?),
+                at: r.i64_le()?,
+            })
+        };
+        let (seen, dropped) = (run()?, run()?);
+        Ok(Observed {
+            seen,
+            dropped: (dropped.id != 0).then_some(dropped),
+        })
+    }
+}
+
 /// One parsed entry on its way into a feed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Staged {
@@ -56,6 +99,9 @@ pub struct Staged {
     /// Its place among the run's parsed entries, in the order they arrived. A [`Stage`] sets
     /// it; ids of new entries follow it.
     pub seq: u64,
+    /// In a parser replay ([`Listing::Replay`]), when the line was last listed: every entry of
+    /// one has it, and no entry of any other run.
+    pub observed: Option<Observed>,
 }
 
 impl Staged {
@@ -105,6 +151,10 @@ fn put_staged(s: &Staged, out: &mut Vec<u8>) {
     put_bytes(out, s.value_json.as_bytes());
     out.extend_from_slice(&s.seq.to_be_bytes());
     out.extend_from_slice(&s.first_seen.to_le_bytes());
+    out.push(u8::from(s.observed.is_some()));
+    if let Some(o) = s.observed {
+        o.put(out);
+    }
     put_var(out, s.line_no.map_or(0, |n| n.saturating_add(1)));
     out.push(u8::from(s.redirect));
     record::encode_raw(s.kind, &s.key, &s.raw, out);
@@ -164,6 +214,10 @@ fn get_staged(rec: &[u8]) -> Result<Staged> {
     let flags = u16::from_be_bytes(id.flags);
     let seq = u64::from_be_bytes(r.array()?);
     let first_seen = r.i64_le()?;
+    let observed = match r.u8()? {
+        0 => None,
+        _ => Some(Observed::get(&mut r)?),
+    };
     let line_no = r.var()?.checked_sub(1);
     let redirect = r.u8()? != 0;
     let raw = record::decode_raw(&mut r, kind, &key)?;
@@ -179,6 +233,7 @@ fn get_staged(rec: &[u8]) -> Result<Staged> {
         addr,
         redirect,
         seq,
+        observed,
     })
 }
 
@@ -195,6 +250,13 @@ fn stage_cmp(a: &[u8], b: &[u8]) -> Ordering {
     }
 }
 
+fn later(a: Option<Observed>, b: Option<Observed>) -> Option<Observed> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.later(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn bytes_cmp(a: &[u8], b: &[u8]) -> Ordering {
     a.cmp(b)
 }
@@ -208,7 +270,8 @@ fn raw_cmp(a: &[u8], b: &[u8]) -> Ordering {
 }
 
 /// Collapses adjacent staged records with identical `file_order` inside a sort buffer before
-/// spilling, preserving the earlier arrival (`keep`) with the earliest `first_seen`.
+/// spilling, preserving the earlier arrival (`keep`) with the earliest `first_seen` and the
+/// latest observation.
 fn merge_staged_dup(keep: &mut [u8], next: &[u8]) -> bool {
     let (mut ra, mut rb) = (Reader::new(keep), Reader::new(next));
     let (Ok(x), Ok(y)) = (ident_bytes(&mut ra), ident_bytes(&mut rb)) else {
@@ -225,6 +288,17 @@ fn merge_staged_dup(keep: &mut [u8], next: &[u8]) -> bool {
     {
         let merged = i64::from_le_bytes(a_arr).min(i64::from_le_bytes(b_arr));
         keep[fs_a_off..fs_a_off + 8].copy_from_slice(&merged.to_le_bytes());
+    }
+    let observed = |b: &[u8], at: usize| {
+        let b = b.get(at..at + 1 + Observed::BYTES).filter(|b| b[0] == 1)?;
+        Observed::get(&mut Reader::new(&b[1..])).ok()
+    };
+    let (a_off, b_off) = (fs_a_off + 8, fs_b_off + 8);
+    if let (Some(a), Some(b)) = (observed(keep, a_off), observed(next, b_off))
+        && a.later(b) != a
+    {
+        keep[a_off + 1..a_off + 1 + Observed::BYTES]
+            .copy_from_slice(&next[b_off + 1..b_off + 1 + Observed::BYTES]);
     }
     true
 }
@@ -519,6 +593,7 @@ impl Collapse {
                             // The same rule again: the first line stands, the earliest date wins.
                             Some(c) if c.file_order(&next) == Ordering::Equal => {
                                 c.first_seen = c.first_seen.min(next.first_seen);
+                                c.observed = later(c.observed, next.observed);
                             }
                             _ => {
                                 if let Some(done) = cur.replace(next) {
@@ -940,6 +1015,9 @@ pub enum Listing {
     /// An accepted import a rebuild replays after the feed's newest listing: adds missing
     /// aggregate entries and restores `seen` / clears `dropped` for entries it lists.
     RecoverImport { seen: RunRef },
+    /// The feed's accepted file read again by another parser version. Its source listed nothing
+    /// new, so the listing runs, last-seen runs and dropped marks stay as they were.
+    Replay(Replay),
     /// No listing: the sweep that closes aggregate entries dropped at or before the cut-off
     /// of their type (microseconds).
     Expire { cutoffs: PerType<Option<i64>> },
@@ -953,6 +1031,51 @@ impl Listing {
         )
     }
 }
+
+/// The file a parser replay reads again ([`Listing::Replay`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Replay {
+    /// The run that read the file from its source. `None` for a feed that has only imports:
+    /// there is no file, and only stored lines are read again.
+    pub observed: Option<RunRef>,
+    /// The types that were in aggregate mode when the entries were stored. In the others every
+    /// entry is one of the file's.
+    pub was_aggregate: PerType<bool>,
+    /// The feed's format settings changed too, so the file replaces the entries in every mode,
+    /// as [`Listing::Full`] does.
+    pub replace_all: bool,
+}
+
+impl Replay {
+    /// True for an entry the replayed file lists, which nothing has listed or dropped since.
+    fn listed_by(&self, o: Observed) -> bool {
+        o.dropped.is_none() && self.observed.is_some_and(|file| file.id == o.seen.id)
+    }
+
+    /// True when the file is what `rec` of `view` stands for: its last listing, not dropped
+    /// since. If the new parse does not give it any more, its interpretation is superseded.
+    pub fn owns(&self, view: &FeedView, rec: &Rec) -> bool {
+        self.observed.is_some_and(|o| {
+            self.replace_all
+                || !self.was_aggregate[type_index(rec.rule_type)]
+                || (rec.dropped.is_none() && view.last_seen(rec).id == o.id)
+        })
+    }
+}
+
+/// What the current parser makes of the line a stored entry keeps.
+pub enum LineCheck {
+    /// The same entry.
+    Same,
+    /// Another entry in its place.
+    Superseded(Box<Staged>),
+    /// The line cannot tell: the entry stays, and is counted.
+    Unknown,
+}
+
+/// Checks an entry the replayed file does not account for by its own line. It answers the same
+/// each time it is asked about a record: once to stage the replacement, once in the join.
+pub type StoredLine = Arc<dyn Fn(&Rec) -> LineCheck + Send + Sync>;
 
 /// True when the feed's rule policy now drops a stored rule (it then goes whatever its mode).
 pub type PolicyDrops = Box<dyn Fn(&Rec) -> bool + Send>;
@@ -970,6 +1093,8 @@ pub struct Plan {
     /// aggregate entries added or refreshed after that run are not marked dropped by it.
     pub replayed_listing: Option<u64>,
     pub policy_drops: PolicyDrops,
+    /// For [`Listing::Replay`]; without it no entry outside the file is replaced.
+    pub stored_line: Option<StoredLine>,
 }
 
 /// What a run changes, counted.
@@ -993,6 +1118,11 @@ pub struct Changes {
     pub by_kind: MatchKindCounts,
     pub listed: PerType<Option<RunRef>>,
     pub dropped_min: PerType<Option<i64>>,
+    /// Aggregate entries that stay though this run's parse of the listing does not account for
+    /// them: no longer listed, or outside a replayed file with a line that cannot tell. They
+    /// may still be what an earlier parser version made. The lines of the first few.
+    pub unaccounted: PerType<u64>,
+    pub unaccounted_samples: Vec<String>,
     /// Records the run writes.
     pub records: u64,
 }
@@ -1211,6 +1341,38 @@ impl Join {
         })
     }
 
+    fn unaccounted(&mut self, rec: &Rec) {
+        self.ch.unaccounted[type_index(rec.rule_type)] += 1;
+        if self.ch.unaccounted_samples.len() < SAMPLES {
+            self.ch.unaccounted_samples.push(rec.raw.clone());
+        }
+    }
+
+    /// An open entry a replayed file does not give any more.
+    fn missing_from_replay(&mut self, replay: Replay, rec: Rec) -> Result<()> {
+        let t = type_index(rec.rule_type);
+        let mode = self.mode(rec.rule_type);
+        let has_file = replay.observed.is_some();
+        if has_file && (mode == Mode::Drop || (self.plan.policy_drops)(&rec)) {
+            return self.close(rec);
+        }
+        if (has_file && mode == Mode::Replace) || replay.owns(&self.view, &rec) {
+            self.ch.vs_removed[t] += 1;
+            return self.close(rec);
+        }
+        let line = self.plan.stored_line.as_ref();
+        match line.map_or(LineCheck::Unknown, |check| check(&rec)) {
+            LineCheck::Superseded(_) => {
+                self.ch.vs_removed[t] += 1;
+                return self.close(rec);
+            }
+            LineCheck::Unknown => self.unaccounted(&rec),
+            LineCheck::Same => {}
+        }
+        self.stays(&rec);
+        Ok(())
+    }
+
     /// An open entry the stage does not hold.
     fn missing(&mut self, rec: Rec) -> Result<()> {
         if self
@@ -1226,6 +1388,7 @@ impl Join {
                 self.stays(&rec);
                 Ok(())
             }
+            Listing::Replay(replay) => self.missing_from_replay(replay, rec),
             Listing::Expire { cutoffs } => {
                 let due = rec.dropped.zip(cutoffs[t]).is_some_and(|(d, cut)| d.at <= cut);
                 if due && self.mode(rec.rule_type) == Mode::Aggregate {
@@ -1241,6 +1404,7 @@ impl Join {
                     self.close(rec)
                 }
                 Mode::Aggregate if !(self.plan.policy_drops)(&rec) => {
+                    self.unaccounted(&rec);
                     if rec.dropped.is_none() && !self.seen_after_listing(&rec) {
                         let mut marked = rec;
                         marked.seen = self.pinned_seen(&marked);
@@ -1275,6 +1439,11 @@ impl Join {
             // Listed by this run, which becomes the type's listing run.
             Listing::Full { .. } if mode == Mode::Aggregate => Seen::Every,
             Listing::Full { .. } => Seen::First,
+            Listing::Replay(replay) => match s.observed {
+                Some(o) if mode == Mode::Aggregate && replay.listed_by(o) => Seen::Every,
+                Some(o) => Seen::Run(o.seen),
+                None => Seen::First,
+            },
         };
         self.ch.vs_added[t] += 1;
         if mode == Mode::Drop {
@@ -1307,10 +1476,10 @@ impl Join {
             first_seen: (s.first_seen != run.at).then_some(s.first_seen),
             removed: None,
             seen,
-            dropped: None,
+            dropped: s.observed.and_then(|o| o.dropped),
             addr: s.addr,
         };
-        self.ch.by_kind.add_rec(&rec);
+        self.stays(&rec);
         self.write(&rec, Some(s.seq))
     }
 
@@ -1349,6 +1518,27 @@ impl Join {
                 }
                 Mode::Replace => {}
                 Mode::Drop => return self.close(rec),
+            },
+            Listing::Replay(replay) => match (mode, s.observed) {
+                (Mode::Drop, _) => return self.close(rec),
+                (Mode::Aggregate, Some(o)) => {
+                    let last = match replay.observed {
+                        Some(file) if !replay.was_aggregate[t] => file,
+                        _ => self.view.last_seen(&next),
+                    };
+                    let now = Observed {
+                        seen: last,
+                        dropped: next.dropped,
+                    }
+                    .later(o);
+                    next.dropped = now.dropped;
+                    if replay.listed_by(now) {
+                        next.seen = Seen::Every;
+                    } else if now.seen.id != last.id {
+                        next.seen = Seen::Run(now.seen);
+                    }
+                }
+                _ => {}
             },
         }
         let touches = !matches!(self.plan.listing, Listing::Expire { .. } | Listing::Recover)
@@ -1440,6 +1630,13 @@ impl Join {
             let i = type_index(t);
             if matches!(self.plan.listing, Listing::Full { .. }) && self.plan.modes[i] == Mode::Aggregate {
                 ch.listed[i] = Some(self.plan.run);
+            }
+            if let Listing::Replay(Replay {
+                observed: Some(file), ..
+            }) = self.plan.listing
+                && self.plan.modes[i] == Mode::Aggregate
+            {
+                ch.listed[i] = Some(file);
             }
             ch.open[i] = self.view.open[i]
                 .saturating_add(ch.added[i])
@@ -1740,6 +1937,8 @@ mod tests {
                     Listing::Recover | Listing::RecoverImport { .. } if mode != Mode::Aggregate => continue,
                     Listing::Import | Listing::Recover | Listing::RecoverImport { .. } => None,
                     Listing::Full { replace_all } => Some(replace_all),
+                    // Not part of the model: `a_replayed_file_corrects_only_what_it_listed`.
+                    Listing::Replay(_) => continue,
                 };
                 if mode != Mode::Drop {
                     for s in &of_type {
@@ -1805,9 +2004,12 @@ mod tests {
                     if close {
                         r.removed_run = Some(run.id);
                         ch.removed[t] += 1;
-                    } else if r.dropped_at.is_none() {
-                        r.dropped_at = Some(run.at);
-                        ch.dropped[t] += 1;
+                    } else {
+                        ch.unaccounted[t] += 1;
+                        if r.dropped_at.is_none() {
+                            r.dropped_at = Some(run.at);
+                            ch.dropped[t] += 1;
+                        }
                     }
                 }
                 if mode == Mode::Aggregate {
@@ -1887,6 +2089,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(move |r: &Rec| policy_drops(&r.key, policy)),
+                stored_line: None,
             };
             let mut join = Join::start(&self.fs, Path::new(STAGING), self.view.clone(), set, plan).unwrap();
             loop {
@@ -1993,6 +2196,7 @@ mod tests {
             addr,
             redirect: value_json.contains("dnsrewrite"),
             seq: 0,
+            observed: None,
         }
     }
 
@@ -2107,6 +2311,7 @@ mod tests {
         assert_eq!(got.open, want.open, "open, {note}");
         assert_eq!(got.listed, want.listed, "listed, {note}");
         assert_eq!(got.dropped_min, want.dropped_min, "dropped, {note}");
+        assert_eq!(got.unaccounted, want.unaccounted, "unaccounted, {note}");
         if full {
             assert_eq!(got.vs_added, want.vs_added, "gate added, {note}");
             assert_eq!(got.vs_removed, want.vs_removed, "gate removed, {note}");
@@ -2444,6 +2649,7 @@ mod tests {
             replayed_replacement: None,
             replayed_listing: Some(2),
             policy_drops: Box::new(|_| false),
+            stored_line: None,
         };
         let mut join = Join::start(
             &store.fs,
@@ -2584,6 +2790,145 @@ mod tests {
         assert_eq!(post["example.first-same"].seen, Seen::Run(r3));
     }
 
+    /// Monday listed `older` and `stale`, Tuesday listed `loose` and `same`, and an import on
+    /// Wednesday brought `same` again and `imported`. The parser that now reads Tuesday's file
+    /// again makes `tight` of the line it made `loose` of, and a rule of a line it ignored.
+    #[test]
+    fn a_replayed_file_corrects_only_what_it_listed() {
+        let mut store = Store::new();
+        let mut rng = Rng(23);
+        let modes = [Mode::Aggregate, Mode::Replace, Mode::Drop];
+        let [mon, tue, wed, replay, again, next] = [1, 2, 3, 4, 5, 6].map(at_run);
+        let input = |hosts: &[&str], at: i64| Input {
+            lines: hosts.iter().map(|h| host(h, at)).collect(),
+            dates: Vec::new(),
+        };
+        for (run, hosts, listing) in [
+            (
+                mon,
+                ["older.example", "stale.example"],
+                Listing::Full { replace_all: false },
+            ),
+            (
+                tue,
+                ["loose.example", "same.example"],
+                Listing::Full { replace_all: false },
+            ),
+            (wed, ["same.example", "imported.example"], Listing::Import),
+        ] {
+            let set = staged_set(&store.fs, &input(&hosts, run.at), &mut rng);
+            let spec = Spec {
+                run,
+                modes,
+                listing,
+                policy: 99,
+            };
+            let joined = store.join(Some(&set), &spec, &mut rng);
+            store.publish(joined, run, &mut rng);
+        }
+
+        let observed = |seen: RunRef, dropped: Option<RunRef>| Some(Observed { seen, dropped });
+        let was_stale = move || {
+            let mut s = host("corrected.example", mon.at);
+            s.observed = observed(mon, Some(tue));
+            s
+        };
+        let mut read_again = |store: &mut Store, run: RunRef| {
+            let mut file = input(&["tight.example", "same.example", "ignored.example"], tue.at);
+            for l in &mut file.lines {
+                l.observed = observed(tue, None);
+            }
+            file.lines[0].raw = "the loose line".into();
+            file.dates.push(("the loose line".into(), Some(mon.at)));
+            file.lines.push(was_stale());
+            // The same rule from a line dropped since: the file's listing is the later one.
+            let mut dup = host("ignored.example", mon.at);
+            dup.observed = observed(mon, Some(tue));
+            file.lines.push(dup);
+            let set = staged_set(&store.fs, &file, &mut rng);
+            let plan = Plan {
+                run,
+                modes,
+                listing: Listing::Replay(Replay {
+                    observed: Some(tue),
+                    was_aggregate: [true, false, false],
+                    replace_all: false,
+                }),
+                replayed_replacement: None,
+                replayed_listing: None,
+                policy_drops: Box::new(|_| false),
+                stored_line: Some(Arc::new(move |r: &Rec| match r.key.as_str() {
+                    "example.older" | "example.corrected" => LineCheck::Same,
+                    "example.stale" => LineCheck::Superseded(Box::new(was_stale())),
+                    _ => LineCheck::Unknown,
+                })),
+            };
+            let mut join = Join::start(
+                &store.fs,
+                Path::new(STAGING),
+                store.view.clone(),
+                Some(&set),
+                plan,
+            )
+            .unwrap();
+            let joined = loop {
+                if let Some(done) = join.step(some(&mut rng, 5)).unwrap() {
+                    break done;
+                }
+            };
+            let ch = joined.changes.clone();
+            store.publish(joined, run, &mut rng);
+            ch
+        };
+        let state = |store: &Store| -> BTreeMap<String, (bool, RunRef, Option<RunRef>, i64)> {
+            let row = |r: Rec| {
+                let seen = store.view.last_seen(&r);
+                let key = r.key.trim_start_matches("example.").to_string();
+                (key, (r.is_open(), seen, r.dropped, r.first_seen_us()))
+            };
+            store.records().into_iter().map(row).collect()
+        };
+
+        let ch = read_again(&mut store, replay);
+        let want = BTreeMap::from(
+            [
+                ("older", (true, mon, Some(tue), mon.at)),
+                ("stale", (false, mon, Some(tue), mon.at)),
+                ("corrected", (true, mon, Some(tue), mon.at)),
+                ("loose", (false, tue, None, tue.at)),
+                ("tight", (true, tue, None, mon.at)),
+                ("ignored", (true, tue, None, mon.at)),
+                ("same", (true, wed, None, tue.at)),
+                ("imported", (true, wed, None, wed.at)),
+            ]
+            .map(|(k, v)| (k.to_string(), v)),
+        );
+        assert_eq!(state(&store), want);
+        assert_eq!((ch.added[0], ch.removed[0], ch.vs_removed[0]), (3, 2, 2));
+        assert_eq!(ch.dropped[0], 0, "a file read again drops nothing");
+        assert_eq!(ch.dropped_min[0], Some(tue.at), "the expiry clock stands");
+        assert_eq!(store.view.listed[0], Some(tue), "the listing run stands");
+        assert_eq!(ch.unaccounted, [1, 0, 0], "the import's line cannot tell");
+
+        let ch = read_again(&mut store, again);
+        assert_eq!(ch.records, 0, "the same file read again changes nothing");
+        assert_eq!(state(&store), want);
+
+        // The next listing drops what it no longer has, last seen when the source listed it.
+        let set = staged_set(&store.fs, &input(&["same.example"], next.at), &mut rng);
+        let spec = Spec {
+            run: next,
+            modes,
+            listing: Listing::Full { replace_all: false },
+            policy: 99,
+        };
+        let joined = store.join(Some(&set), &spec, &mut rng);
+        store.publish(joined, next, &mut rng);
+        let after = state(&store);
+        assert_eq!(after["tight"], (true, tue, Some(next), mon.at));
+        assert_eq!(after["corrected"], want["corrected"]);
+    }
+
     #[test]
     fn streaming_join_matches_materialized_join_and_writes_no_staged_spool() {
         let mut rng_a = Rng(0x51a7_cafe);
@@ -2614,6 +2959,7 @@ mod tests {
                 addr: None,
                 redirect: false,
                 seq: 0,
+                observed: None,
             },
             Staged {
                 rule_type: RuleType::Dns,
@@ -2627,6 +2973,7 @@ mod tests {
                 addr: None,
                 redirect: true,
                 seq: 0,
+                observed: None,
             },
             Staged {
                 rule_type: RuleType::Ip,
@@ -2643,6 +2990,7 @@ mod tests {
                 )),
                 redirect: false,
                 seq: 0,
+                observed: None,
             },
         ];
         let lines2 = vec![
@@ -2660,6 +3008,7 @@ mod tests {
                 addr: None,
                 redirect: false,
                 seq: 0,
+                observed: None,
             },
         ];
         for (r, lines) in [(r1, lines1), (r2, lines2)] {
@@ -2671,6 +3020,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                stored_line: None,
             };
             // Materialized path
             let set_a = staged_set(
@@ -2770,6 +3120,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                stored_line: None,
             },
         )
         .unwrap();
@@ -2811,6 +3162,7 @@ mod tests {
                     addr: None,
                     redirect: false,
                     seq: 0,
+                    observed: None,
                 })
                 .unwrap();
         }
@@ -2872,6 +3224,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                stored_line: None,
             },
         )
         .unwrap();
@@ -2919,6 +3272,7 @@ mod tests {
                 replayed_replacement: None,
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
+                stored_line: None,
             },
         )
         .unwrap();
@@ -2955,6 +3309,7 @@ mod tests {
                     addr: None,
                     redirect: false,
                     seq: 0,
+                    observed: None,
                 })
                 .unwrap();
         }
@@ -3036,6 +3391,7 @@ mod tests {
             replayed_replacement: None,
             replayed_listing: None,
             policy_drops: Box::new(|_| false),
+            stored_line: None,
         }
     }
 

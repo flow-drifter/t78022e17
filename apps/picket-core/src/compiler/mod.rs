@@ -99,6 +99,14 @@ struct Inner {
     requests: HashMap<String, Request>,
     priorities: HashMap<String, Priority>,
     retry_at: HashMap<String, tokio::time::Instant>,
+    /// Bundles whose builds wait, and the feeds they wait for ([`Compiler::wait_for_feed`]).
+    waiting: HashMap<String, HashSet<String>>,
+}
+
+impl Inner {
+    fn waits(&self, bundle: &str) -> bool {
+        self.waiting.contains_key(bundle)
+    }
 }
 
 /// How a build ended, as [`Compiler::events`] reports it. Sent once its result is in core.db and
@@ -489,7 +497,10 @@ impl Compiler {
                 *p = (*p).min(priority);
                 *p
             };
-            if g.queued.contains(bundle) {
+            if g.waits(bundle) {
+                // The last of its feeds to settle submits it.
+                None
+            } else if g.queued.contains(bundle) {
                 // A queued build takes the request; resubmitting raises its priority if needed.
                 Some(p)
             } else if g.running.contains(bundle) {
@@ -511,6 +522,41 @@ impl Compiler {
             }
         }
         self.touch();
+    }
+
+    /// Holds the builds of `bundles` until `feed` settles ([`Self::feed_settled`]): its accepted
+    /// file is being read again by a new parser, and a build now would only be repeated. A build
+    /// already queued or running goes on.
+    pub(crate) fn wait_for_feed(&self, feed: &str, bundles: &[String]) {
+        if let Ok(mut g) = self.inner.lock() {
+            for b in bundles {
+                g.waiting.entry(b.clone()).or_default().insert(feed.to_string());
+            }
+        }
+    }
+
+    /// Submits what waited only for `feed`.
+    pub(crate) fn feed_settled(&self, cx: &BuildCx, feed: &str) {
+        let ready: Vec<(String, Priority)> = {
+            let Ok(mut g) = self.inner.lock() else { return };
+            let mut free = Vec::new();
+            g.waiting.retain(|bundle, feeds| {
+                if feeds.remove(feed) && feeds.is_empty() {
+                    free.push(bundle.clone());
+                }
+                !feeds.is_empty()
+            });
+            free.retain(|b| g.requests.contains_key(b));
+            free.into_iter()
+                .map(|b| {
+                    let p = g.priorities.get(&b).copied().unwrap_or(Priority::P0);
+                    (b, p)
+                })
+                .collect()
+        };
+        for (bundle, p) in ready {
+            self.request(cx, &bundle, Request::default(), p);
+        }
     }
 
     /// Starts a build of `bundle` in `cx`: `None` when one is running (its end runs the
@@ -550,7 +596,7 @@ impl Compiler {
     fn end(&self, bundle: &str) -> Option<Priority> {
         let mut g = self.inner.lock().ok()?;
         g.running.remove(bundle);
-        if g.requests.contains_key(bundle) && !g.queued.contains(bundle) {
+        if g.requests.contains_key(bundle) && !g.queued.contains(bundle) && !g.waits(bundle) {
             g.queued.insert(bundle.to_string());
             return Some(g.priorities.get(bundle).copied().unwrap_or(Priority::P0));
         }
@@ -1035,7 +1081,7 @@ fn spawn_sweep(cx: BuildCx, shutdown: tokio_util::sync::CancellationToken) {
                 let resubmit: Vec<(String, Priority)> = g
                     .requests
                     .keys()
-                    .filter(|b| !g.running.contains(*b) && !g.queued.contains(*b))
+                    .filter(|b| !g.running.contains(*b) && !g.queued.contains(*b) && !g.waits(b))
                     .map(|b| (b.clone(), g.priorities.get(b).copied().unwrap_or(Priority::P0)))
                     .collect();
                 (retry, resubmit)

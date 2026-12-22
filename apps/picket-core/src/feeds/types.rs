@@ -198,6 +198,8 @@ pub enum RunKind {
     /// The latest applied blob read again after a `format`, `format_options`, `modes` or
     /// `rule_policy` edit.
     Reingest,
+    /// The latest applied blob read again because core's parser changed ([`super::replay`]).
+    Replay,
     /// The hourly sweep that closed expired `aggregate` entries.
     Expire,
     /// An import merged into a provider feed: never the provider's `last`, never
@@ -215,6 +217,7 @@ impl RunKind {
             Self::Download => "download",
             Self::Save => "save",
             Self::Reingest => "reingest",
+            Self::Replay => "replay",
             Self::Expire => "expire",
             Self::Import => "import",
             Self::Rebuild => "rebuild",
@@ -225,6 +228,7 @@ impl RunKind {
         match s {
             "save" => Self::Save,
             "reingest" => Self::Reingest,
+            "replay" => Self::Replay,
             "expire" => Self::Expire,
             "import" => Self::Import,
             "rebuild" => Self::Rebuild,

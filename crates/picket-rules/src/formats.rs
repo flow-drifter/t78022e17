@@ -18,6 +18,11 @@ use crate::rule::{Entry, Kind, Rule, RuleSpec, RuleType};
 
 /// Default line limit (64 KiB): long enough for uBlock Origin scriptlet and `$domain=` lines.
 pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
+/// The version of what core makes of a feed's file. Bump it with every change that can read the
+/// same bytes, with the same settings, as other rules: parsing, classification, normalisation,
+/// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
+/// change of what a bundle makes of stored rules bumps the compiler version instead.
+pub const PARSER_VERSION: i64 = 1;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).

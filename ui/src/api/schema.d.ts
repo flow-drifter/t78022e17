@@ -9361,7 +9361,7 @@ export type RunDetail = {
 /**
  * What made a run (`feed_runs.kind`).
  */
-export type RunKind = 'download' | 'save' | 'reingest' | 'expire' | 'import' | 'rebuild';
+export type RunKind = 'download' | 'save' | 'reingest' | 'replay' | 'expire' | 'import' | 'rebuild';
 
 /**
  * One stored run.
@@ -9382,11 +9382,25 @@ export type RunRow = {
     gate_kind?: string | null;
     id: number;
     kind?: RunKind | null;
+    /**
+     * A `replay` run: the run that read its file from the source (null when the feed has only
+     * imports).
+     */
+    observed_run?: number | null;
     parse?: ParseSummary | null;
+    /**
+     * The parser version the feed's entries were read with as of this run. An import or a
+     * rebuild reads only some of them, so it keeps the version of the run before it.
+     */
+    parser_version?: number | null;
     policy_dropped: {
         [key: string]: number;
     };
     removed: TypeCounts;
+    /**
+     * A `replay` run: when core read the file again. The other times are the source run's.
+     */
+    replayed_at?: string | null;
     /**
      * How a waiting run was resolved (#126): on a held or rejected row, how it ended; on a row
      * a waiting run moved to when applied (`source_run` set), how it came to be applied.
