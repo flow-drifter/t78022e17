@@ -260,7 +260,7 @@ describe("bundles on trial, lookups and the checks of the answer", () => {
     expect(text(run({ allow: ["a1"], response_checks: "all" }, { a1: allow }))).toMatch(/checks every answer.*even after an allow/);
     expect(text(run({ allow: ["a1"], response_checks: "skip_after_allow" }, { a1: allow }))).not.toMatch(/checks every answer/);
     for (const response_checks of ["skip_after_allow", "all"] as const) {
-      expect(text(run({ block: ["b1"], response_checks }, { b1: exception }))).toMatch(/exception covers this name only.*still checked against the block lists/);
+      expect(text(run({ block: ["b1"], response_checks }, { b1: exception }))).toMatch(/exception does not cover the answer.*still checked against the block lists/);
     }
   });
 

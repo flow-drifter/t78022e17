@@ -863,7 +863,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       expect(await within(section).findByText(/Response checks are skipped after an allow bundle matched/)).toBeInTheDocument();
       expect(within(section).queryByRole("heading", { name: /^Response check/ })).not.toBeInTheDocument();
     }
-    expect(within(section).queryAllByText(/names the answer points to and its addresses are still checked/)).toHaveLength(checked ? 1 : 0);
+    expect(within(section).queryAllByText(/its addresses are still checked against the block lists/)).toHaveLength(checked ? 1 : 0);
   });
 
   it("evaluates query-name ladder before answer checks (forwarded skips answer check; response_checks=all checks .local CNAME without local-name false positive; svcb 500 yields Unknown; wire_mismatch has no noise)", async () => {

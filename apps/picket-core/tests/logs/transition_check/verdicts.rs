@@ -818,7 +818,7 @@ async fn answers_are_replayed_after_a_blocklist_exception() {
     build(&s.c, "b1").await.unwrap();
     // The two revisions differ in the block response's TTL alone.
     let profiles = async |ttl: u32| {
-        for (id, checks) in [("p-skip", "skip_after_allow"), ("p-all", "all")] {
+        for (id, checks) in [("p-skip", "skip_after_allow"), ("p-every", "all")] {
             put_entity(
                 &s.c,
                 "profiles",
@@ -867,7 +867,7 @@ async fn answers_are_replayed_after_a_blocklist_exception() {
             false,
         ),
         (
-            "p-all",
+            "p-every",
             "all.ok.cdn.example",
             "later-bad.example",
             "192.0.2.10",
@@ -881,7 +881,7 @@ async fn answers_are_replayed_after_a_blocklist_exception() {
             false,
         ),
         (
-            "p-all",
+            "p-every",
             "all.allowed.example",
             "later-bad.example",
             "192.0.2.10",
