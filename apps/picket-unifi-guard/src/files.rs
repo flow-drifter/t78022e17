@@ -7,8 +7,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{
-    FileLifecycle, StateLedger, TrackedFileStatus, TrackedHostFile, UntrackedHostFile, WatchedDir,
-    check_tracked_host_file, find_untracked_host_files, sha256_hex,
+    FileLifecycle, ManagedOwner, StateLedger, TrackedFileStatus, TrackedHostFile, UntrackedHostFile,
+    WatchedDir, check_tracked_host_file, find_untracked_host_files, sha256_hex,
 };
 
 use crate::bluetooth::{
@@ -27,6 +27,8 @@ use crate::csp::{
     atomic_write_bytes_0644, csp_config_path, read_existing_file, render_csp_nginx_conf, rollback_file,
     supports_add_header_inherit,
 };
+use crate::install::{ApConversion, unfinished_ap_conversion};
+use crate::iptables::{GuardChainScan, scan_guard_chains};
 use crate::state::{
     StateFileLock, acquire_state_file_lock, load_ledger, load_ledger_unlocked, save_ledger_unlocked,
 };
@@ -236,6 +238,8 @@ pub struct ManagedFileControls<'a> {
     pub systemd: &'a dyn SystemdControl,
     pub syslog_ng: &'a dyn SyslogNgControl,
     pub bluetooth: &'a dyn BluetoothControl,
+    /// Looks for gateway firewall chains; only called on role=ap.
+    pub guard_chains: &'a dyn Fn() -> GuardChainScan,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1937,6 +1941,20 @@ pub(crate) fn ap_role_gateway_blocker(ledger: &StateLedger) -> Option<String> {
     ))
 }
 
+/// What an earlier role=gateway install left that `role: "ap"` must not take over: controller state
+/// (see [`ap_role_gateway_blocker`]), then firewall chains and units (see
+/// [`unfinished_ap_conversion`]).
+fn ap_conversion(ledger: Option<&StateLedger>, controls: &ManagedFileControls<'_>) -> ApConversion {
+    if let Some(reason) = ledger.and_then(ap_role_gateway_blocker) {
+        return ApConversion {
+            blocker: Some(reason),
+            warnings: Vec::new(),
+        };
+    }
+    let empty = StateLedger::new(ManagedOwner::Guard);
+    unfinished_ap_conversion(ledger.unwrap_or(&empty), (controls.guard_chains)())
+}
+
 /// Loads the state ledger at `state_path` if one exists, without creating its directory. Only a
 /// missing ledger counts as absent: a path that cannot be inspected or read is an error.
 fn load_existing_ledger(state_path: Option<&Path>) -> Result<Option<StateLedger>> {
@@ -1950,10 +1968,15 @@ fn load_existing_ledger(state_path: Option<&Path>) -> Result<Option<StateLedger>
     }
 }
 
-fn print_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFilesOptions) {
+fn print_dry_run(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
+    opts: ApplyFilesOptions,
+) {
     match cfg.role {
         crate::config::Role::Gateway => print_gateway_dry_run(cfg, paths, opts),
-        crate::config::Role::Ap => match ap_retirement_dry_run(paths, opts) {
+        crate::config::Role::Ap => match ap_retirement_dry_run(paths, controls, opts) {
             Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
             Err(refusal) => {
                 println!("=== role=ap would be refused: {refusal} ===");
@@ -1967,19 +1990,20 @@ fn print_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFile
 }
 
 /// Describes what an AP apply would do with gateway-only files: retire only those the ledger
-/// tracks, or (as `Err`) the refusal while the ledger is unreadable or holds live gateway state.
+/// tracks, or (as `Err`) the refusal while the ledger is unreadable or gateway state is left.
 fn ap_retirement_dry_run(
     paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
     opts: ApplyFilesOptions,
 ) -> Result<Vec<String>, String> {
-    let ledger = match load_existing_ledger(paths.state_path) {
-        Ok(Some(ledger)) => ledger,
-        Ok(None) => return Ok(Vec::new()),
-        Err(err) => return Err(format!("{AP_LEDGER_UNREADABLE}: {err:#}")),
-    };
-    if let Some(reason) = ap_role_gateway_blocker(&ledger) {
+    let ledger =
+        load_existing_ledger(paths.state_path).map_err(|err| format!("{AP_LEDGER_UNREADABLE}: {err:#}"))?;
+    if let Some(reason) = ap_conversion(ledger.as_ref(), controls).blocker {
         return Err(reason);
     }
+    let Some(ledger) = ledger else {
+        return Ok(Vec::new());
+    };
     // `apply-files --http-only` reconciles only the nginx and script scopes.
     let scopes = if opts.http_only {
         &GATEWAY_FILE_SCOPES[..2]
@@ -2267,18 +2291,18 @@ fn apply_managed_files_inner(
     fail_on_refused_removals: bool,
 ) -> Result<ApplyFilesSummary> {
     if opts.dry_run {
-        print_dry_run(cfg, paths, opts);
+        print_dry_run(cfg, paths, controls, opts);
         return Ok(ApplyFilesSummary {
             dry_run: true,
             ..ApplyFilesSummary::default()
         });
     }
 
-    // A ledger left by an earlier role=gateway install may still hold state that only the gateway
-    // configuration can remove: refuse before changing anything rather than convert half-way.
+    // An earlier role=gateway install may have left state that only the gateway configuration or
+    // `install` can remove: refuse before changing anything rather than convert half-way.
     if cfg.role == crate::config::Role::Ap {
         let ledger = load_existing_ledger(paths.state_path).context(AP_LEDGER_UNREADABLE)?;
-        if let Some(reason) = ledger.as_ref().and_then(ap_role_gateway_blocker) {
+        if let Some(reason) = ap_conversion(ledger.as_ref(), controls).blocker {
             bail!("refusing to apply role=ap files: {reason}");
         }
     }
@@ -2353,6 +2377,7 @@ pub fn with_system_controls<T>(f: impl FnOnce(&ManagedFileControls<'_>) -> T) ->
         systemd: &systemd,
         syslog_ng: &syslog_ng,
         bluetooth: &bluetooth,
+        guard_chains: &scan_guard_chains,
     };
     f(&controls)
 }
@@ -2653,6 +2678,8 @@ pub fn cleanup_untracked_host_files_with(
 pub struct ManagedFilesVerification {
     pub failures: Vec<String>,
     pub warnings: Vec<String>,
+    /// Gateway state blocks role=ap, as the first failure says: do not repair anything.
+    pub repair_blocked: bool,
 }
 
 impl ManagedFilesVerification {
@@ -2957,6 +2984,7 @@ pub fn verify_managed_files_with(
         out: ManagedFilesVerification {
             failures: Vec::new(),
             warnings: initial_warnings,
+            repair_blocked: false,
         },
     };
 
@@ -2964,9 +2992,10 @@ pub fn verify_managed_files_with(
         if ledger_load_failed {
             tracker.out.failures.push(AP_LEDGER_UNREADABLE.to_string());
         }
-        if let Some(reason) = ledger.as_ref().and_then(ap_role_gateway_blocker) {
-            tracker.out.failures.push(reason);
-        }
+        let conversion = ap_conversion(ledger.as_ref(), controls);
+        tracker.out.failures.extend(conversion.blocker);
+        tracker.out.warnings.extend(conversion.warnings);
+        tracker.out.repair_blocked = !tracker.out.failures.is_empty();
     }
 
     if cfg.role == crate::config::Role::Gateway {
@@ -3394,9 +3423,10 @@ pub fn print_managed_files_status(
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
+    use crate::check::{ManagedFileCheckState, check_and_repair_managed_files_with};
     use crate::config::parse_config_str;
 
     struct FakeNginx {
@@ -3811,6 +3841,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         // First apply writes all 10 managed files (including Bluetooth modprobe + udev) and reloads each daemon once
@@ -3901,6 +3932,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         // Early boot: nginx and syslog-ng are stopped, so nginx files are deferred to unifi-core
@@ -3970,6 +4002,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         let summary = apply_managed_files_with(
@@ -4008,6 +4041,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         // Apply must fail before writing site-picket-uidb.conf and leave production.yaml intact
@@ -4057,6 +4091,7 @@ mod tests {
             systemd: &old_systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         let summary = apply_managed_files_with(
@@ -4086,6 +4121,7 @@ mod tests {
             systemd: &bad_systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         assert!(
             apply_managed_files_with(
@@ -4122,6 +4158,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         // Fresh install failing nginx -t rolls back ALL nginx/badge files and skips production.yaml
@@ -4132,6 +4169,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         assert!(
             apply_managed_files_with(
@@ -4177,6 +4215,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         assert!(
             apply_managed_files_with(
@@ -4229,6 +4268,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let err = apply_managed_files_with(
             &cfg_v1,
@@ -4265,6 +4305,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &bad_syntax,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         assert!(
             apply_managed_files_with(
@@ -4288,6 +4329,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &ok_syslog,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         apply_managed_files_with(
             &cfg,
@@ -4309,6 +4351,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &bad_reload,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         assert!(remove_managed_files_with(env.paths(), &bad_reload_controls).is_err());
         assert_eq!(
@@ -4330,6 +4373,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         let summary = apply_managed_files_with(
@@ -4371,12 +4415,14 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let stopped_controls = ManagedFileControls {
             nginx: &stopped,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         // Before apply: reports every missing managed file + missing mirror
@@ -4517,6 +4563,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let first = apply_managed_files_with(
             &cfg,
@@ -4565,6 +4612,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let skipped = apply_managed_files_with(
             &cfg,
@@ -4595,6 +4643,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let fail_open = apply_managed_files_with(
             &all_cfg,
@@ -4672,6 +4721,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         let err = apply_managed_files_with(
@@ -4724,6 +4774,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         assert!(remove_managed_files_with(env.paths(), &bad_controls).is_err());
         assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
@@ -4757,6 +4808,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         let mut broken = FailWriter(ErrorKind::BrokenPipe);
@@ -4785,6 +4837,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         // 1. Apply records all 10 host files in unifi-state.json with persistent vs runtime lifecycle.
@@ -4943,6 +4996,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
 
         // 1. Corrupt unifi-state.json must not prevent apply-files from writing Console CSP/badge
@@ -5028,6 +5082,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let mut paths = env.paths();
         paths.systemd_dir = Some(&unnormalized_dir);
@@ -5096,6 +5151,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &bluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let paths = env.paths_with_etc_systemd();
 
@@ -5242,6 +5298,7 @@ mod tests {
             systemd: &ok_systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &bad_udev_bt,
+            guard_chains: &GuardChainScan::default,
         };
         let err = apply_managed_files_with(
             &cfg,
@@ -5265,6 +5322,7 @@ mod tests {
                 systemd: &ok_systemd,
                 syslog_ng: &syslog_ng,
                 bluetooth: &NoopBluetooth,
+                guard_chains: &GuardChainScan::default,
             },
         )
         .unwrap();
@@ -5275,6 +5333,7 @@ mod tests {
             systemd: &bad_systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let err = apply_managed_files_with(
             &cfg,
@@ -5305,6 +5364,7 @@ mod tests {
                 systemd: &ok_systemd,
                 syslog_ng: &syslog_ng,
                 bluetooth: &NoopBluetooth,
+                guard_chains: &GuardChainScan::default,
             },
         )
         .unwrap();
@@ -5316,6 +5376,7 @@ mod tests {
             systemd: &ok_systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &ok_bt,
+            guard_chains: &GuardChainScan::default,
         };
         let err = apply_managed_files_with(
             &cfg,
@@ -5360,6 +5421,113 @@ mod tests {
     }
 
     #[test]
+    fn ap_role_leaves_files_alone_until_gateway_units_and_chains_are_gone() {
+        let env = TestEnv::new();
+        env.write_seed(r#"{"devices":[]}"#);
+        let ap_cfg = parse_config_str(r#"{"role":"ap"}"#).unwrap();
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let chains = RefCell::new(Vec::new());
+        let scan_errors = RefCell::new(Vec::new());
+        let scans = Cell::new(0);
+        let scan = || {
+            scans.set(scans.get() + 1);
+            GuardChainScan {
+                loaded: chains.borrow().clone(),
+                errors: scan_errors.borrow().clone(),
+            }
+        };
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
+            guard_chains: &scan,
+        };
+        let apply = ApplyFilesOptions {
+            dry_run: false,
+            reload: true,
+            http_only: false,
+        };
+        // `apply-files`, its dry run and `check` with and without `--repair` all give `reason` and
+        // leave every tracked file in place.
+        let assert_blocked = |reason: &str| {
+            let ledger = fs::read(&env.state_path).unwrap();
+            let http_only = ApplyFilesOptions {
+                http_only: true,
+                ..apply
+            };
+            for result in [
+                apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply),
+                apply_managed_files_with(&ap_cfg, env.paths(), &controls, http_only),
+                repair_managed_files_with(&ap_cfg, env.paths(), &controls, apply),
+            ] {
+                let msg = format!("{:#}", result.unwrap_err());
+                assert!(msg.contains("refusing to apply role=ap files"), "{msg}");
+                assert!(msg.contains(reason), "{msg}");
+            }
+            let refusal = ap_retirement_dry_run(env.paths(), &controls, apply).unwrap_err();
+            assert!(refusal.contains(reason), "{refusal}");
+            let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
+            assert!(report.failures[0].contains(reason), "{:?}", report.failures);
+            // `check --repair` decides on one scan, so a later one that finds less cannot let it
+            // repair, and gives the reason once.
+            scans.set(0);
+            let mut state = ManagedFileCheckState::default();
+            check_and_repair_managed_files_with(&ap_cfg, true, env.paths(), &controls, &mut state);
+            assert_eq!(scans.get(), 1);
+            assert!(!state.repaired);
+            let given = state.rule_failures.iter().filter(|f| f.contains(reason));
+            assert_eq!(given.count(), 1, "{:?}", state.rule_failures);
+            assert_eq!(fs::read(&env.state_path).unwrap(), ledger);
+            assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
+        };
+
+        // A role=gateway install, then only the role changes.
+        apply_managed_files_with(&env.default_cfg(), env.paths(), &controls, apply).unwrap();
+        let unit = env.state_path.with_file_name("picket-unifi-guard.service");
+        fs::write(&unit, "[Unit]\n").unwrap();
+        crate::state::update_ledger(&env.state_path, |l| {
+            l.record_host_file(TrackedHostFile {
+                logical_key: "systemd_unit:guard".to_string(),
+                path: unit.to_string_lossy().into_owned(),
+                sha256: sha256_hex(b"[Unit]\n"),
+                lifecycle: FileLifecycle::Persistent,
+                extra: BTreeMap::new(),
+            });
+            Ok(())
+        })
+        .unwrap();
+        assert_blocked("run 'picket-unifi-guard install'");
+        chains.borrow_mut().push("IPv4 *raw PICKET-EGRESS".to_string());
+        assert_blocked("run 'picket-unifi-guard uninstall'");
+        // Chains found count even if part of the search failed.
+        scan_errors.borrow_mut().push("ip6tables-save failed".to_string());
+        assert_blocked("IPv4 *raw PICKET-EGRESS");
+        chains.borrow_mut().clear();
+
+        // An edited unit is kept, also by `install`: it warns, and so does a failed search. The
+        // tracked files are retired.
+        fs::write(&unit, "[Unit]\n# edited\n").unwrap();
+        apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply).unwrap();
+        assert!(!csp_config_path(&env.http_dir).try_exists().unwrap());
+        assert_eq!(fs::read_to_string(&unit).unwrap(), "[Unit]\n# edited\n");
+        let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        for warning in [
+            "picket-unifi-guard.service because it was modified",
+            "ip6tables-save failed",
+        ] {
+            assert!(
+                report.warnings.iter().any(|w| w.contains(warning)),
+                "{:?}",
+                report.warnings
+            );
+        }
+    }
+
+    #[test]
     fn ap_role_retires_tracked_gateway_files_or_refuses_live_gateway_state() {
         use picket_unifi::ledger::{ResourceKind, TrackedResource};
 
@@ -5375,6 +5543,7 @@ mod tests {
             systemd: &systemd,
             syslog_ng: &syslog_ng,
             bluetooth: &NoopBluetooth,
+            guard_chains: &GuardChainScan::default,
         };
         let apply = ApplyFilesOptions {
             dry_run: false,
@@ -5440,7 +5609,7 @@ mod tests {
             assert!(msg.contains("prior WAN SLA settings"), "{msg}");
             assert!(msg.contains("unprovision-unifi"), "{msg}");
         }
-        let refusal = ap_retirement_dry_run(env.paths(), apply).unwrap_err();
+        let refusal = ap_retirement_dry_run(env.paths(), &controls, apply).unwrap_err();
         assert!(refusal.contains("unprovision-unifi"), "{refusal}");
         let previewed = apply_managed_files_with(&ap_cfg, env.paths(), &controls, dry_run).unwrap();
         assert!(previewed.dry_run);
@@ -5476,7 +5645,7 @@ mod tests {
         assert!(report.failures.iter().all(|f| f.contains("stale tracked file")));
 
         // The dry run lists exactly the tracked files apply would remove, and the modified one.
-        let planned = ap_retirement_dry_run(env.paths(), apply).unwrap();
+        let planned = ap_retirement_dry_run(env.paths(), &controls, apply).unwrap();
         assert_eq!(planned.len(), retired.len() + 1, "{planned:?}");
         for path in &retired {
             let needle = format!("would remove {})", path.display());
@@ -5488,7 +5657,12 @@ mod tests {
             http_only: true,
             ..apply
         };
-        assert_eq!(ap_retirement_dry_run(env.paths(), http_only).unwrap().len(), 4);
+        assert_eq!(
+            ap_retirement_dry_run(env.paths(), &controls, http_only)
+                .unwrap()
+                .len(),
+            4
+        );
         let previewed = apply_managed_files_with(&ap_cfg, env.paths(), &controls, dry_run).unwrap();
         assert!(previewed.dry_run);
         assert!(retired.iter().all(|p| p.try_exists().unwrap()));
@@ -5527,7 +5701,11 @@ mod tests {
         let summary = apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply).unwrap();
         assert!(summary.removed_paths.is_empty());
         assert!(gateway_tracked().is_empty());
-        assert!(ap_retirement_dry_run(env.paths(), apply).unwrap().is_empty());
+        assert!(
+            ap_retirement_dry_run(env.paths(), &controls, apply)
+                .unwrap()
+                .is_empty()
+        );
         let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
         assert!(report.is_empty(), "{report:?}");
 
@@ -5535,7 +5713,7 @@ mod tests {
         fs::write(&env.state_path, "not json").unwrap();
         let err = apply_managed_files_with(&ap_cfg, env.paths(), &controls, apply).unwrap_err();
         assert!(format!("{err:#}").contains(AP_LEDGER_UNREADABLE), "{err:#}");
-        assert!(ap_retirement_dry_run(env.paths(), apply).is_err());
+        assert!(ap_retirement_dry_run(env.paths(), &controls, apply).is_err());
         let report = verify_managed_files_with(&ap_cfg, env.paths(), &controls);
         assert!(
             report.failures.iter().any(|f| f == AP_LEDGER_UNREADABLE),

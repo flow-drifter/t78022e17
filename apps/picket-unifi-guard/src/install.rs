@@ -22,7 +22,7 @@ use crate::files::{
     LedgerAccess, ManagedFilePaths, TrackedRemoveAction, ap_role_gateway_blocker, check_remove_tracked_file,
     remove_managed_files, scan_untracked_host_files,
 };
-use crate::iptables::{ensure_safe_to_remove_nat, loaded_guard_chains, remove_guard_chains};
+use crate::iptables::{GuardChainScan, ensure_safe_to_remove_nat, loaded_guard_chains, remove_guard_chains};
 use crate::state::{
     acquire_state_file_lock, load_ledger, load_ledger_unlocked, remove_lock_files, save_ledger_unlocked,
     state_path_for,
@@ -624,6 +624,62 @@ fn refuse_unfinishable_install(
         }
     }
     Ok(())
+}
+
+/// What keeps a role=ap host from being handled as an AP yet, and what is only worth a warning.
+#[derive(Debug, Default)]
+pub(crate) struct ApConversion {
+    /// Why the role=ap files must wait, and how to finish the switch from role=gateway.
+    pub(crate) blocker: Option<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+/// Finds the gateway firewall chains and units left when the configuration changed to role=ap
+/// without `install`, which alone stops and removes the units. `install` keeps an externally
+/// modified unit too, so that is only a warning, as is a failed search for chains: an AP that never
+/// was a gateway must not fail for its iptables.
+pub(crate) fn unfinished_ap_conversion(ledger: &StateLedger, chains: GuardChainScan) -> ApConversion {
+    let current_units = installed_units(Role::Ap);
+    let mut conversion = ApConversion::default();
+    for file in &ledger.host_files {
+        let name = Path::new(&file.path)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str);
+        if file.logical_key.starts_with("systemd_unit:")
+            && name.is_some_and(|n| !current_units.contains(&n))
+            && !matches!(
+                check_tracked_host_file(file),
+                Ok(TrackedFileStatus::Matches | TrackedFileStatus::Missing)
+            )
+        {
+            conversion.warnings.push(format!(
+                "kept gateway-only unit {} because it was modified externally or cannot be read; \
+                 stop, disable and remove it by hand if it is not needed",
+                file.path
+            ));
+        }
+    }
+    for err in chains.errors {
+        conversion
+            .warnings
+            .push(format!("cannot rule out leftover gateway firewall chains: {err}"));
+    }
+    let units = units_to_retire(ledger, current_units);
+    if !chains.loaded.is_empty() {
+        conversion.blocker = Some(format!(
+            "the gateway egress firewall chains are still loaded ({}); set \"role\": \"gateway\" again, \
+             run 'picket-unifi-guard uninstall' to stop the gateway units and remove the chains, then \
+             switch to \"role\": \"ap\" and run 'picket-unifi-guard install'",
+            chains.loaded.join(", ")
+        ));
+    } else if !units.is_empty() {
+        conversion.blocker = Some(format!(
+            "the switch from role=gateway is not finished: units {} are still tracked; run \
+             'picket-unifi-guard install' (without --no-enable) to stop, disable and remove them",
+            units.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    conversion
 }
 
 /// Installs the binary, the example configs and, when `abs_config` is absent, a default config.
@@ -1658,6 +1714,57 @@ mod tests {
         env.chains = vec!["IPv4 *raw PICKET-EGRESS".to_string()];
         let needles = ["IPv4 *raw PICKET-EGRESS", "picket-unifi-guard remove"];
         assert_refused(&env, true, needles.as_slice());
+    }
+
+    #[test]
+    fn role_switch_is_unfinished_until_install_retires_the_gateway_units() {
+        let env = InstallEnv::new();
+        let conversion = |loaded: &[&str]| {
+            let chains = GuardChainScan {
+                loaded: loaded.iter().map(ToString::to_string).collect(),
+                errors: Vec::new(),
+            };
+            unfinished_ap_conversion(&load_ledger(&env.state_path).unwrap(), chains)
+        };
+        let chain = "IPv4 *raw PICKET-EGRESS";
+
+        let (result, _) = env.install(Role::Gateway, true, None);
+        result.unwrap();
+        fs::write(&env.cfg_path, r#"{"role":"ap"}"#).unwrap();
+
+        // The gateway units are still there, one of them with its file deleted.
+        fs::remove_file(env.sysd_dir.join(GUARD_UNIT)).unwrap();
+        let reason = conversion(&[]).blocker.unwrap();
+        assert!(
+            reason.contains(GUARD_UNIT) && reason.contains(WATCH_UNIT),
+            "{reason}"
+        );
+        assert!(!reason.contains(FILES_UNIT), "{reason}");
+        assert!(reason.contains("picket-unifi-guard install"), "{reason}");
+
+        // Loaded chains come first: `install` refuses while they are there.
+        let reason = conversion(&[chain]).blocker.unwrap();
+        assert!(reason.contains(chain) && reason.contains("uninstall"), "{reason}");
+
+        // `install` finishes the switch but keeps an edited unit, which only warns from then on.
+        let watch = env.sysd_dir.join(WATCH_UNIT);
+        fs::write(&watch, "[Unit]\n# edited\n").unwrap();
+        let (result, _) = env.install(Role::Ap, true, None);
+        assert!(format!("{:#}", result.unwrap_err()).contains("externally modified"));
+        let kept = conversion(&[]);
+        assert!(kept.blocker.is_none(), "{kept:?}");
+        assert_eq!(kept.warnings.len(), 1, "{kept:?}");
+        assert!(kept.warnings[0].contains(WATCH_UNIT), "{kept:?}");
+
+        // With that unit gone the host is a clean AP; chains left loaded are still reported.
+        crate::state::update_ledger(&env.state_path, |l| {
+            let _ = l.remove_host_file(&watch.to_string_lossy());
+            Ok(())
+        })
+        .unwrap();
+        let clean = conversion(&[]);
+        assert!(clean.blocker.is_none() && clean.warnings.is_empty(), "{clean:?}");
+        assert!(conversion(&[chain]).blocker.is_some());
     }
 
     #[test]
