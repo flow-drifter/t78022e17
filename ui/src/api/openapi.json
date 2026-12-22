@@ -8913,7 +8913,7 @@
                 "type": "null"
               }
             ],
-            "description": "`plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name\nor a blocked name of a hosts list. Single labels and public suffixes (`com`, `github.io`)\nalways match exactly, and rules that say what they cover (`||name^`, `*.name`) keep it."
+            "description": "`plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name\n(maybe with stars, `ad*.example.com`) or a blocked name of a hosts list. Single labels and\npublic suffixes (`com`, `github.io`) always match exactly, and rules that say what they\ncover (`||name^`) keep it. `*.name` covers the name too with `subdomains`."
           },
           "strict_hostnames": {
             "description": "Require IDNA2008 hostname literals when parsing this feed.",

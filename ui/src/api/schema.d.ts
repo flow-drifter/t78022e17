@@ -4571,8 +4571,9 @@ export type FormatOptions = {
     bare_ips?: BareIps | null;
     /**
      * `plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name
-     * or a blocked name of a hosts list. Single labels and public suffixes (`com`, `github.io`)
-     * always match exactly, and rules that say what they cover (`||name^`, `*.name`) keep it.
+     * (maybe with stars, `ad*.example.com`) or a blocked name of a hosts list. Single labels and
+     * public suffixes (`com`, `github.io`) always match exactly, and rules that say what they
+     * cover (`||name^`) keep it. `*.name` covers the name too with `subdomains`.
      */
     domains_as?: DomainsAs | null;
     /**

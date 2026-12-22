@@ -602,12 +602,21 @@ mod tests {
         stored_line(&params(format), known)(rec)
     }
 
-    /// A parser that read a plain list's `*.exaapi.com` as a text pattern, as an Adblock list has
-    /// it, matched `a.exaapi.com.evil.net` too.
+    /// `*.exaapi.com` as a parser read it that took it for text, which `a.exaapi.com.evil.net` has
+    /// too.
+    fn loose() -> Rec {
+        let rec = entry(FeedFormat::Adblock, "||*.exaapi.com");
+        assert_eq!(rec.kind, Kind::Pattern);
+        Rec {
+            key: "*.exaapi.com".into(),
+            raw: "*.exaapi.com".into(),
+            ..rec
+        }
+    }
+
     #[test]
     fn a_superseded_line_keeps_its_history() {
-        let loose = entry(FeedFormat::Adblock, "*.exaapi.com");
-        assert_eq!(loose.kind, Kind::Pattern);
+        let loose = loose();
         let LineCheck::Superseded(s) = check(FeedFormat::Plain, true, &loose) else {
             panic!("the line is another rule now");
         };
@@ -630,7 +639,6 @@ mod tests {
             let got = check(FeedFormat::Plain, known, rec);
             assert!(matches!(got, LineCheck::Unknown), "{why}");
         };
-        let loose = || entry(FeedFormat::Adblock, "*.exaapi.com");
         assert!(matches!(
             check(FeedFormat::Plain, true, &entry(FeedFormat::Plain, "a.example")),
             LineCheck::Same

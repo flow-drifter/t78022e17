@@ -1454,7 +1454,7 @@ function FeedSettingsForm({
         {showDomainsAs && (
           <InheritedField
             label="Domain matching"
-            help="A line that is only a name matches that name alone, or that name and every subdomain beneath it. Single labels and public suffixes always match only themselves. Rules such as ||example.com^ keep what they say."
+            help="A line that is only a name matches that name alone, or that name and every subdomain beneath it. The same goes for a name with stars, such as ads*.example.com, and *.example.com then covers example.com too. Single labels and public suffixes always match only themselves. Rules such as ||example.com^ keep what they say."
             baseline={DOMAINS_AS[inheritedDomainsAs]?.label ?? inheritedDomainsAs}
             reset={
               domainsAsOverridden
