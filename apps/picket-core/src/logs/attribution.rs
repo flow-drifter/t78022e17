@@ -33,20 +33,20 @@
 //!    - **The checks,** in order, each a `mismatch` with its reason when it fails: the decisive
 //!      step and bundle (`ladder`); the decision (`decision`: a hosts mapping is a rewrite only
 //!      where the edge answers it with addresses, [`picket_rules::matcher::host_mapping_rewrites`],
-//!      and always a block at step 5); the stage and deciding value (`stage`: any stage the value
-//!      appears at in the answer); the responsible rule (`key`): the logged key is replay's
-//!      decisive key (the compiler's key, `Rule::fold`), or a proper suffix of it that a rule
-//!      applying to subdomains holds at the same winning level (a parent the compile kept where
-//!      it subsumed the child), the pattern's source for a pattern, and the address for an
-//!      address; the key's tier against `reason.cold` (`cold`: a cold read must come from a cold
-//!      key, a hot one from a hot key). A record without a logged key is `unverified`
-//!      (`no_key`).
+//!      and always a block at step 5); the stage and deciding value (`stage`: a value the answer
+//!      holds at several stages is replayed at each, with that stage's record type); the
+//!      responsible rule (`key`): the logged key is replay's decisive key (the compiler's key,
+//!      `Rule::fold`), or a proper suffix of it that a rule applying to subdomains holds at the
+//!      same winning level (a parent the compile kept where it subsumed the child), the pattern's
+//!      source for a pattern, and the address for an address; the key's tier against `reason.cold`
+//!      (`cold`: a cold read must come from a cold key, a hot one from a hot key). A record without a
+//!      logged key is `unverified` (`no_key`).
 //!
 //!    `self_check` is `ok`, `mismatch` (raising `attribution_mismatch`), `unverified` or
 //!    `skipped` (the versions are gone, or a cap cut the replay), with `self_check_reason`;
 //!    `attribution_self_checks{edge, result, reason}` counts them.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -203,17 +203,6 @@ pub fn wanted(r: &Rec) -> bool {
     }
 }
 
-/// Whether answer value `v` is the logged value `logged`: the edge logs an IPv4-mapped address
-/// as IPv4.
-fn same_value(v: &Value, logged: &Value) -> bool {
-    match (v, logged) {
-        (Value::Ip(a), Value::Ip(b)) => {
-            picket_rules::ip::canonical_ip(*a) == picket_rules::ip::canonical_ip(*b)
-        }
-        _ => v == logged,
-    }
-}
-
 pub fn stage_str(s: Stage) -> &'static str {
     match s {
         Stage::Query => "query",
@@ -241,9 +230,10 @@ fn role_str(role: Role, decisive_here: bool) -> (String, Option<String>) {
     }
 }
 
-/// Turns one bundle's result into stored matches. A match's format is its feed's as the version
-/// replayed had it (#188, [`replay::VersionInfo::formats`]): never the feed's current one, and
-/// none when that run recorded none.
+/// Turns one bundle's result into matches to store, each with its canonical value
+/// ([`dedup_matches`]). A match's format is its feed's as the version replayed had it (#188,
+/// [`replay::VersionInfo::formats`]): never the feed's current one, and none when that run
+/// recorded none.
 #[expect(
     clippy::too_many_arguments,
     reason = "one bundle result's context for the matches it stores"
@@ -256,15 +246,16 @@ pub fn matches_of(
     stage: Stage,
     value: &Value,
     role: impl Fn(Role) -> (String, Option<String>),
-    out: &mut Vec<Match>,
+    out: &mut Vec<(Value, Match)>,
 ) {
+    let canonical = value.canonical();
     for m in &res.matches {
         let Some(row) = cands.rows.get(m.rule) else {
             continue;
         };
         let (text, line) = replay::raw_of(env.c, env.caches, row).unwrap_or_default();
         let (role, by) = role(m.role);
-        out.push(Match {
+        let stored = Match {
             bundle: bundle.to_string(),
             feed: row.feed.clone(),
             text,
@@ -276,8 +267,25 @@ pub fn matches_of(
             stage: stage_str(stage).to_string(),
             value: value.text(),
             entry: row.entry_id,
-        });
+        };
+        out.push((canonical.clone(), stored));
     }
+}
+
+/// Keeps one match per rule, value and bundle, the one with the strongest role: a rule can match
+/// a value at several stages. The decisive matches come first and the overridden ones last. A name
+/// and an address with the same text are different values.
+pub fn dedup_matches(mut matches: Vec<(Value, Match)>) -> Vec<Match> {
+    matches.sort_by_key(|(_, m)| match m.role.as_str() {
+        "decisive" => 0,
+        "overridden" => 2,
+        _ => 1,
+    });
+    let mut seen: HashSet<(String, i64, Value)> = HashSet::new();
+    matches
+        .into_iter()
+        .filter_map(|(v, m)| seen.insert((m.bundle.clone(), m.entry, v)).then_some(m))
+        .collect()
 }
 
 /// The bundle a result decides for the ladder at `step` (rules.md §5): an allow bundle that
@@ -376,29 +384,10 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let client = ClientCtx::of(r);
     let qtype = r.qtype_num();
     let response_phase = reason.step == 5;
-    // The values, each with the record type the edge checks it with: the query name, and for a
-    // response-phase block the answer's. A value is replayed once, at its first stage;
-    // `also_staged` keeps the later stages it appears at, which the stage check accepts too.
-    let mut values: Vec<(Stage, Value, u16)> = Vec::new();
-    let mut also_staged: Vec<(Stage, Value)> = Vec::new();
-    if let Some(q) = r.qname_value() {
-        values.push((Stage::Query, q, qtype));
-    }
-    if response_phase {
-        let av = r.answer_values();
-        for (s, v, vt) in av.staged_with_qtype(qtype) {
-            if values.iter().any(|(_, x, _)| x == v) {
-                also_staged.push((s, v.clone()));
-            } else {
-                values.push((s, v.clone(), vt));
-            }
-        }
-    }
+    // The query name, and for a response-phase block the answer's values.
+    let values = r.checked_values(response_phase);
     // The deciding value of a response-phase block.
-    let deciding: Option<Value> = reason.value.as_deref().and_then(|v| match v.parse() {
-        Ok(ip) => Some(Value::Ip(ip)),
-        Err(_) => Value::name_from_log(v),
-    });
+    let deciding = reason.value.as_deref();
     let mut partial = false;
     // The candidate LRU's version key: the record's version set (its BLAKE3; the text itself for
     // a partition without one).
@@ -448,10 +437,13 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
         .take(MAX_LISTED)
         .map(String::as_str)
         .collect();
+    // The deciding value where the edge logged it: it can be there at another stage too.
     let deciding_vi = if response_phase {
-        deciding
-            .as_ref()
-            .and_then(|d| values.iter().position(|(_, v, _)| same_value(v, d)))
+        deciding.and_then(|d| {
+            values
+                .iter()
+                .position(|(s, v, _)| *s == reason.stage && v.is_logged_as(d))
+        })
     } else {
         query_vi
     };
@@ -490,17 +482,14 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     let mut decisive: Option<(usize, usize, u8)> = None;
     // The value the ladder decides on: the query name, or a response-phase block's deciding value.
     let ladder_vi = if response_phase {
-        deciding
-            .as_ref()
-            .and_then(|d| values.iter().position(|(_, v, _)| same_value(v, d)))
-            .or_else(|| {
-                values.iter().enumerate().position(|(vi, (s, _, _))| {
-                    *s != Stage::Query
-                        && bundles.iter().enumerate().any(|(bi, (st, _))| {
-                            *st == 3 && results.get(&(bi, vi)).is_some_and(|x| decides(&x.1, 5))
-                        })
-                })
+        deciding_vi.or_else(|| {
+            values.iter().enumerate().position(|(vi, (s, _, _))| {
+                *s != Stage::Query
+                    && bundles.iter().enumerate().any(|(bi, (st, _))| {
+                        *st == 3 && results.get(&(bi, vi)).is_some_and(|x| decides(&x.1, 5))
+                    })
             })
+        })
     } else {
         query_vi
     };
@@ -563,16 +552,7 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             &mut matches,
         );
     }
-    // One stored match per rule, value and bundle; decisive first.
-    matches.sort_by(|a, b| {
-        let rank = |m: &Match| match m.role.as_str() {
-            "decisive" => 0,
-            "also_matched" => 1,
-            _ => 2,
-        };
-        rank(a).cmp(&rank(b))
-    });
-    matches.dedup_by(|a, b| a.entry == b.entry && a.value == b.value && a.bundle == b.bundle);
+    let matches = dedup_matches(matches);
     let replayed = decisive.map(|(bi, _, st)| (st, bundles[bi].1.bundle.clone()));
     // What the edge view couldn't tell matters only where the ladder looked: a bundle at or before
     // the decisive one (every bundle when none decided), for the value the ladder used.
@@ -602,9 +582,8 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
             reason: &reason,
             bundles: &bundles,
             values: &values,
-            also_staged: &also_staged,
             results: &results,
-            deciding: deciding.as_ref(),
+            deciding,
             qtype,
             null_ip,
         };
@@ -971,10 +950,8 @@ struct Checks<'a> {
     reason: &'a Reason,
     bundles: &'a [(u8, BundleAt)],
     values: &'a [(Stage, Value, u16)],
-    /// The later stages a replayed value appears at in the answer.
-    also_staged: &'a [(Stage, Value)],
     results: &'a BTreeMap<(usize, usize), (Arc<Candidates>, MatchResult)>,
-    deciding: Option<&'a Value>,
+    deciding: Option<&'a str>,
     qtype: u16,
     null_ip: bool,
 }
@@ -998,10 +975,8 @@ impl Checks<'_> {
         if replayed_decision(step, &res.outcome, self.qtype, self.null_ip) != self.r.decision() {
             return Ok(Verdict::Mismatch("decision"));
         }
-        // The stage (any the value appears at), and at step 5 the deciding value.
-        let staged =
-            *stage == reason.stage || self.also_staged.iter().any(|(s, x)| x == v && *s == reason.stage);
-        if !staged || (step == 5 && self.deciding.is_some_and(|d| !same_value(v, d))) {
+        // The stage, and at step 5 the deciding value.
+        if *stage != reason.stage || (step == 5 && self.deciding.is_some_and(|d| !v.is_logged_as(d))) {
             return Ok(Verdict::Mismatch("stage"));
         }
         // The responsible rule.
@@ -1078,6 +1053,47 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// A rule keeps one match per value, the strongest; the name `1.2.3.4` and the address are two
+    /// values.
+    #[test]
+    fn matches_are_kept_once_per_typed_value() {
+        let name = Value::name_from_log("1.2.3.4").unwrap();
+        let ip = Value::Ip("1.2.3.4".parse().unwrap());
+        let m = |v: &Value, stage: &str, role: &str| {
+            let stored = Match {
+                bundle: "b".into(),
+                feed: "f".into(),
+                text: "||3.4^".into(),
+                line: None,
+                format: None,
+                role: role.into(),
+                by: None,
+                rule_type: "dns".into(),
+                stage: stage.into(),
+                value: v.text(),
+                entry: 1,
+            };
+            (v.clone(), stored)
+        };
+        let kept: Vec<(String, String)> = dedup_matches(vec![
+            m(&name, "query", "overridden"),
+            m(&name, "cname", "also_matched"),
+            m(&ip, "answer_ip", "also_matched"),
+            m(&name, "svcb", "decisive"),
+            m(&ip, "svcb", "also_matched"),
+        ])
+        .into_iter()
+        .map(|m| (m.stage, m.role))
+        .collect();
+        assert_eq!(
+            kept,
+            [
+                ("svcb".to_string(), "decisive".to_string()),
+                ("answer_ip".to_string(), "also_matched".to_string())
+            ]
+        );
     }
 
     #[test]

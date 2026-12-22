@@ -551,18 +551,15 @@ pub fn check(
     if checks {
         let av = r.answer_values();
         // A step-5 block stopped at its deciding value: values after it weren't checked.
-        let deciding = (step == 5)
-            .then(|| reason.and_then(|x| x.value.as_deref()))
-            .flatten()
-            .and_then(|v| match v.parse::<std::net::IpAddr>() {
-                Ok(ip) => Some(Value::Ip(ip)),
-                Err(_) => Value::name_from_log(v),
-            });
+        // It can be there at an earlier stage too (a CNAME chain name that is also an HTTPS/SVCB
+        // target), which passed: the logged stage tells which one decided.
         let order = av.staged_with_qtype(walk.qtype);
-        // The edge logs an IPv4-mapped address as IPv4: compare canonical forms.
-        let stop_index = deciding
-            .map(|d| d.canonical())
-            .and_then(|d| order.iter().position(|(_, v, _)| v.canonical() == d));
+        let stop_index = reason.filter(|_| step == 5).and_then(|x| {
+            let logged = x.value.as_deref()?;
+            order
+                .iter()
+                .position(|(s, v, _)| *s == x.stage && v.is_logged_as(logged))
+        });
         for (i, (_, v, vt)) in order.iter().enumerate() {
             if stop_index.is_some_and(|s| i > s) {
                 break;
