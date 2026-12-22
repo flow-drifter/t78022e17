@@ -18,6 +18,11 @@ use picket_core::logs::partition::{LogStore, hour_key, hour_start};
 use picket_core::logs::record::{self, Rec};
 use serde_json::{Value, json};
 
+/// Start each batch in a complete hour so its later records stay in the partition `records` reads.
+fn previous_hour(s: &Setup) -> Timestamp {
+    hour_start(&s.c.state.clock.now()) - jiff::SignedDuration::from_hours(1)
+}
+
 /// Every record of `at`'s partition, by rowid.
 fn records(s: &Setup, at: Timestamp) -> Vec<Rec> {
     let store = LogStore::new(s.c.dir.path());
@@ -144,7 +149,7 @@ fn allowed(s: &Setup, seq: u64, at: Timestamp, qname: &str, device: &str) -> Val
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backfill_pages_every_matching_record() {
     let s = Setup::new(Some(json!({"alerts": {"evidence_per_alert": 10}}))).await;
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let t0 = previous_hour(&s);
     let mut lines = Vec::new();
     for i in 0..60u64 {
         // Alternate devices: only the tablet's 30 records are the alert's.
@@ -328,7 +333,7 @@ async fn the_budget_holds_copies_and_count_rows_from_the_start() {
         .unwrap();
     // A start: a fresh budget that has counted nothing yet.
     let fresh = std::sync::Arc::new(Capture::default());
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let t0 = previous_hour(&s);
     let mut lines = Vec::new();
     for i in 0..400u64 {
         lines.push(allowed(
@@ -404,7 +409,7 @@ async fn copies_are_whole_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn answer_rules_capture_the_queries_in_front() {
     let s = Setup::new(None).await;
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let t0 = previous_hour(&s);
     let wire = answer_wire("front.example", &["cdn.bad.example"], &[[192, 0, 2, 77]]);
     let (aid, ans) = answer_record("b-ev", 1, t0, &wire);
     let mut q = allowed(&s, 2, t0, "front.example", "tablet");
@@ -464,7 +469,7 @@ async fn answer_rules_capture_the_queries_in_front() {
 async fn deleting_an_alert_stops_its_capture() {
     let s = Setup::new(None).await;
     evidence::start_backfills(&s.c.state);
-    let t0 = Timestamp::now() - jiff::SignedDuration::from_mins(5);
+    let t0 = previous_hour(&s);
     s.post(vec![allowed(&s, 1, t0, "ads.example", "tablet")]).await;
     let key = "category_blocked:tablet:ads.example";
     let rule = EvidenceRule {
