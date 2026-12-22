@@ -5,7 +5,7 @@ import { errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import { useDownloadModules, useFeedFormats, useFeedResolved } from "@/api/queries/lists";
+import { useDownloadModules, useFeedFormats, useFeedResolved, useFeedRuns } from "@/api/queries/lists";
 import type { BareIps, Category, DomainsAs, FeedFormat, Mode, PolicyOption, RulePolicy } from "@/api/schema";
 import type {
   FeedDef,
@@ -17,7 +17,7 @@ import type {
   ResolvedView,
   UpdateGates,
 } from "@/api/types";
-import { FEED_FORMATS, formatOptionKeys, formatsNote, moduleFormats } from "@/lib/feed-formats";
+import { FEED_FORMATS, type FormatOptionKey, formatOptionKeys, formatsNote, moduleFormats } from "@/lib/feed-formats";
 import { BARE_IPS, CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { parseCoreDuration } from "@/lib/duration";
@@ -38,6 +38,7 @@ import {
 } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { feedFormatLabel } from "./download-url";
+import { allRulesText } from "./feed-history";
 import {
   composeFeedSettingsSave,
   fetchFeedResolved,
@@ -179,6 +180,21 @@ const BARE_IPS_OPTIONS: { value: BareIps; label: string }[] = [
   { value: "ignore", label: BARE_IPS.ignore?.label ?? "Ignore the line" },
 ];
 
+/** The format options that are a switch, off by default, besides `strict_hostnames`. */
+const FORMAT_FLAGS = [
+  {
+    key: "literal_punycode",
+    label: "Block invalid xn-- names as written",
+    help: "Some lists have names with an xn-- label that no internationalized name encodes to. DNS can still carry them. Without this they are skipped and stay unblocked; each update counts them as InvalidPunycode. Strict hostnames refuses them either way.",
+  },
+  {
+    key: "all_as_dns",
+    label: "Block $all rules in DNS too",
+    help: "A rule such as ||example.com^$all blocks a whole site, but only in browsers. With this it also blocks the name in DNS, everything below it, and any name whose CNAME leads there. Rules with $important then override ordinary exceptions. Rules with a path or other options stay in browsers.",
+  },
+] as const satisfies readonly { key: FormatOptionKey; label: string; help: string }[];
+type FormatFlag = (typeof FORMAT_FLAGS)[number]["key"];
+
 const MODE_LABELS: Record<FeedModeKey, string> = {
   dns: `${RULE_TYPE.dns?.label ?? "DNS"} rules`,
   ip: `${RULE_TYPE.ip?.label ?? "IP"} rules`,
@@ -286,6 +302,7 @@ export interface FeedSettingsDraft {
   domainsAs?: FieldDraft<DomainsAs>;
   bareIps?: FieldDraft<BareIps>;
   strictHostnames?: FieldDraft<boolean>;
+  formatFlags?: Partial<Record<FormatFlag, FieldDraft<boolean>>>;
   rulePolicy?: Partial<Record<RulePolicyKey, FieldDraft<PolicyOption>>>;
   gates?: Partial<Record<GateKey, FieldDraft<string>>>;
   modes?: Partial<Record<FeedModeKey, FieldDraft<{ mode: Mode; expire_after: string }>>>;
@@ -350,7 +367,7 @@ export function applicableModesForFeed(
 }
 
 export function formatOptionApplies(
-  option: "domains_as" | "bare_ips",
+  option: FormatOptionKey,
   format: FeedFormat | undefined,
   applicable: FeedStatus["applicable"] | undefined,
   formatInfo?: FormatInfo,
@@ -582,20 +599,22 @@ export function validateFeedSettings(
 function applyFormatOptionsDraft(
   stored: FormatOptions | undefined,
   draft: FeedSettingsDraft,
-  allowed: Readonly<Record<"domains_as" | "bare_ips", boolean>>,
+  allowed: Readonly<Record<FormatOptionKey, boolean>>,
   formatChanged: boolean,
 ): FormatOptions | undefined {
   let next: FormatOptions = { ...stored };
-  if (!allowed.domains_as) {
-    if (formatChanged) next = omitKey(next, "domains_as");
-  } else if (draft.domainsAs === RESET_FIELD) next = omitKey(next, "domains_as");
-  else if (draft.domainsAs !== undefined) next.domains_as = draft.domainsAs;
-  if (!allowed.bare_ips) {
-    if (formatChanged) next = omitKey(next, "bare_ips");
-  } else if (draft.bareIps === RESET_FIELD) next = omitKey(next, "bare_ips");
-  else if (draft.bareIps !== undefined) next.bare_ips = draft.bareIps;
-  if (draft.strictHostnames === RESET_FIELD) next = omitKey(next, "strict_hostnames");
-  else if (draft.strictHostnames !== undefined) next.strict_hostnames = draft.strictHostnames;
+  const drafts = {
+    domains_as: draft.domainsAs,
+    bare_ips: draft.bareIps,
+    ...draft.formatFlags,
+    strict_hostnames: draft.strictHostnames,
+  };
+  for (const key of ["domains_as", "bare_ips", "literal_punycode", "all_as_dns", "strict_hostnames"] as const) {
+    const has = key === "strict_hostnames" || allowed[key];
+    const value = drafts[key];
+    if (has ? value === RESET_FIELD : formatChanged) next = omitKey(next, key);
+    else if (has && value !== undefined) next = { ...next, [key]: value };
+  }
   const unchanged = JSON.stringify(next) === JSON.stringify(stored ?? {});
   return unchanged ? stored : pruneEmpty(next);
 }
@@ -720,9 +739,14 @@ export function applyFeedSettingsDraft(
   if (draft.format !== undefined) next.format = draft.format;
 
   const effectiveFormat = draft.format ?? options.format;
-  const applies = (option: "domains_as" | "bare_ips") =>
+  const applies = (option: FormatOptionKey) =>
     formatOptionApplies(option, effectiveFormat, options.applicable, options.formatInfo, options.savedFormat);
-  const allowed = { domains_as: applies("domains_as"), bare_ips: applies("bare_ips") };
+  const allowed = {
+    domains_as: applies("domains_as"),
+    bare_ips: applies("bare_ips"),
+    literal_punycode: applies("literal_punycode"),
+    all_as_dns: applies("all_as_dns"),
+  };
   const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowed, formatChanged);
   next = updateOptionalSection(next, "format_options", stored.format_options, nextFormatOptions);
 
@@ -777,6 +801,15 @@ function isFormatOptionsDirty(
     isFieldEdited(draft.bareIps, isStoredOverride(layers.stored, "format_options", "bare_ips"), (v) => v === effBareIps)
   ) {
     return true;
+  }
+  for (const { key } of FORMAT_FLAGS) {
+    const eff = layers.effective.format_options?.[key] ?? layers.inherited.format_options?.[key] ?? false;
+    if (
+      formatOptionApplies(key, options.format, options.applicable, options.formatInfo, options.savedFormat) &&
+      isFieldEdited(draft.formatFlags?.[key], isStoredOverride(layers.stored, "format_options", key), (v) => v === eff)
+    ) {
+      return true;
+    }
   }
   const inheritedStrict = layers.inherited.format_options?.strict_hostnames ?? false;
   const effStrict = layers.effective.format_options?.strict_hostnames ?? inheritedStrict;
@@ -1212,6 +1245,11 @@ function FeedSettingsForm({
     [activeFeed, layers, draft, validationOptions],
   );
 
+  // What a changed setting reads again: the file the feed accepted last. An expiry reads none, and an import only its own.
+  const runs = useFeedRuns(activeFeed.id, { limit: 50 });
+  const parsed = [...(status?.latest_run ? [status.latest_run] : []), ...(runs.data?.items ?? [])].find(
+    (r) => r.kind !== "import" && r.kind !== "expire" && r.status === "accepted" && r.parse?.rule_lines,
+  )?.parse;
   const showDomainsAs = formatOptionApplies("domains_as", activeFormat, status?.applicable, activeFormatInfo, activeFeed.format);
   const showBareIps = formatOptionApplies("bare_ips", activeFormat, status?.applicable, activeFormatInfo, activeFeed.format);
   const applicableModes = useMemo(
@@ -1519,6 +1557,51 @@ function FeedSettingsForm({
             </div>
           </InheritedField>
         )}
+        {FORMAT_FLAGS.filter(({ key }) =>
+          formatOptionApplies(key, activeFormat, status?.applicable, activeFormatInfo, activeFeed.format),
+        ).map(({ key, label, help }) => {
+          const path = `format_options.${key}`;
+          const inherited = layers.inherited.format_options?.[key] ?? false;
+          const eff = layers.effective.format_options?.[key] ?? inherited;
+          const stored = isStoredOverride(layers.stored, "format_options", key);
+          const fieldDraft = draft.formatFlags?.[key];
+          const edited = isFieldEdited(fieldDraft, stored, (v) => v === eff);
+          const setFlag = (next: FieldDraft<boolean> | undefined) => {
+            clearServerField(path);
+            updateDraft((d) => {
+              const flags = next === undefined ? omitKey({ ...d.formatFlags }, key) : { ...d.formatFlags, [key]: next };
+              return Object.keys(flags).length > 0 ? { ...d, formatFlags: flags } : omitKey(d, "formatFlags");
+            });
+          };
+          const reach = key === "all_as_dns" ? parsed?.all_rules : undefined;
+          const skipped = key === "literal_punycode" ? (parsed?.warnings?.InvalidPunycode ?? 0) : 0;
+          return (
+            <InheritedField
+              key={key}
+              label={label}
+              help={help}
+              baseline={inherited ? "On" : "Off"}
+              reset={fieldIsOverridden(fieldDraft, stored, edited) ? () => setFlag(stored ? RESET_FIELD : undefined) : undefined}
+            >
+              <div className="field">
+                <Toggle
+                  inline
+                  label={label}
+                  value={resolveFieldValue(fieldDraft, eff, inherited)}
+                  edited={edited}
+                  onChange={(v) => setFlag(!stored && v === eff ? undefined : v)}
+                />
+                {reach && (reach.names || reach.important) ? (
+                  <p className="muted">
+                    In the last update: {allRulesText(reach)}. Each covers the name, everything below it and names whose CNAME leads there.
+                  </p>
+                ) : null}
+                {skipped > 0 && <p className="muted">The last update skipped {fmt(skipped)} such names. They are not blocked.</p>}
+                <FieldError message={fieldErrors[path]} />
+              </div>
+            </InheritedField>
+          );
+        })}
         <InheritedField
           label="Strict hostnames"
           help="Require valid IDNA2008 hostname literals when parsing entries from this feed."

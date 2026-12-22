@@ -180,7 +180,16 @@ export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): st
   return parts.join(" · ");
 }
 
-/** The lines whose reading the feed's settings decide: names and addresses by themselves. */
+/** How many `||name^$all` rules a file has, by example, those that outrank ordinary exceptions apart. */
+export function allRulesText(all: NonNullable<ParseSummary["all_rules"]>): string {
+  const some = (names: readonly string[] | undefined) => (names?.length ? ` (${names.map(escapeControl).join(", ")}…)` : "");
+  const parts = [];
+  if (all.names) parts.push(`${fmt(all.names)}${some(all.samples)}`);
+  if (all.important) parts.push(`${fmt(all.important)} with $important${some(all.important_samples)}`);
+  return parts.join(" · ");
+}
+
+/** The lines whose reading the feed's settings decide: names and addresses by themselves, `$all` rules. */
 function bareLineRows(parse: ParseSummary): FactRow[] {
   const rows: FactRow[] = [];
   const bare = parse.bare_names;
@@ -191,6 +200,9 @@ function bareLineRows(parse: ParseSummary): FactRow[] {
     const ignored = parse.warnings?.BareIp ?? 0;
     const counts = [fmt(parse.bare_ips), ...(ignored > 0 ? [`${fmt(ignored)} ignored`] : [])];
     rows.push({ label: "Lines that are only an address", value: counts.join(" · ") });
+  }
+  if (parse.all_rules?.names || parse.all_rules?.important) {
+    rows.push({ label: "$all rules for a whole name", value: allRulesText(parse.all_rules) });
   }
   return rows;
 }
