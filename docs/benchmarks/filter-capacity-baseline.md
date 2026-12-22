@@ -130,8 +130,8 @@ can reclaim. How that affects DNS latency was not measured.
 
 ## When a bundle does not fit
 
-Checked with small bundles and small edge budgets, and with a second full-size generated bundle. The edge kept answering from its working policy in
-every case and never moved lookups to disk.
+Checked with small bundles and small edge budgets, and with a second full-size generated bundle. The
+edge kept answering from its working policy in every case and never moved lookups to disk.
 
 - **Too large at rest.** Core does not publish the bundle and raises `bundle_over_budget`. On first
   setup the bundle stays inactive.
@@ -146,8 +146,9 @@ every case and never moved lookups to disk.
 ## Core
 
 The full mix did not finish building with the code at `b98c7209`. One run was stopped by a two-hour
-limit. It was still collecting names when checked at 25 minutes. To measure the edge, Core was built with `DEFAULT_SCRATCH_FILTER_BUDGET` at 64 MiB instead
-of 4 MiB. A four-feed build gave the same content IDs for all 43 shards with both values.
+limit. It was still collecting names when checked at 25 minutes. To measure the edge, Core was built
+with `DEFAULT_SCRATCH_FILTER_BUDGET` at 64 MiB instead of 4 MiB. A four-feed build gave the same
+content IDs for all 43 shards with both values.
 
 | Core, with that change | Result |
 | --- | --- |
