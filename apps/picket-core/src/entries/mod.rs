@@ -488,6 +488,14 @@ impl Entries {
         })
     }
 
+    /// False when what `feed` held at `run` can no longer be read: a rebuild of its store ended the
+    /// history, or the store of a deleted feed is damaged, which nothing rebuilds.
+    pub fn readable(&self, (feed, run): FeedRun<'_>) -> bool {
+        self.reg
+            .resolve_with_damage(feed, run)
+            .is_none_or(|(v, damaged, _)| v.readable(run) && !(damaged && v.closed_run.is_some()))
+    }
+
     /// Snapshots each of `feeds`: `runs` is its newest published run (0 for a feed with none yet,
     /// or the deletion run of a deleted feed with the id when newer); `changed_runs` is its newest
     /// run that changed entries (or that deletion run when newer). The pin holds `runs` readable:

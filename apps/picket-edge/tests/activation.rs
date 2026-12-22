@@ -6814,6 +6814,161 @@ async fn check_exception_transition(seed: u64) -> bool {
     seen.layer > 0 || seen_back.layer > 0
 }
 
+/// The lines of a bundle's feeds, each with its feed's index.
+type FeedLines = [(usize, &'static str)];
+
+/// Exceptions of one feed among several travel on the blocks they narrow
+/// (`docs/decisions/0310-feed-local-exceptions.md`), so a bundle's parts swap without a layer: a
+/// block carries its own revision's exclusions, and no publication blocks a name both revisions
+/// leave unblocked. Feed 0 exempts `shop.parent.demo` from its block of the parent, feed 1 may
+/// block it. Each case runs both ways, the way back a rollback, hot and with the parent cold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feed_local_exceptions_change_without_a_layer_or_a_false_block() {
+    const PARENT: (usize, &str) = (0, "||parent.demo^");
+    const EXEMPT: (usize, &str) = (0, "@@||shop.parent.demo^");
+    const CHILD: (usize, &str) = (1, "||shop.parent.demo^");
+    let cases: [(&str, &FeedLines, &FeedLines); 5] = [
+        // Feed 1 drops its block as feed 0 drops its exception: both revisions block the name.
+        ("handover", &[PARENT, EXEMPT, CHILD], &[PARENT]),
+        (
+            "the other feed's block goes",
+            &[PARENT, EXEMPT, CHILD],
+            &[PARENT, EXEMPT],
+        ),
+        ("exception and block together", &[PARENT, EXEMPT], &[]),
+        (
+            "the exempting block moves up",
+            &[PARENT, EXEMPT],
+            &[(0, "||demo^"), EXEMPT, (1, "||x.shop.parent.demo^")],
+        ),
+        (
+            "another scope",
+            &[PARENT, EXEMPT],
+            &[
+                PARENT,
+                (0, "@@|shop.parent.demo^"),
+                (0, "@@||a*.shop.parent.demo^|"),
+            ],
+        ),
+    ];
+    // One after the other each takes a while, mostly waiting: together they don't.
+    let runs = cases.iter().flat_map(|(label, a, b)| {
+        [&["anchor.demo"][..], &["anchor.demo", "parent.demo"]]
+            .into_iter()
+            .map(move |cold| feed_local_transition(label, a, b, cold))
+    });
+    futures_util::future::join_all(runs).await;
+}
+
+/// Activates `old`, `new` and `old` again, each step of a plan its own publication.
+async fn feed_local_transition(label: &str, old: &FeedLines, new: &FeedLines, cold: &[&str]) {
+    use picket_rules::compile::Part;
+    use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
+    use picket_rules::name::reverse_dotted;
+    use publications::query::Query;
+    use publications::transition::Queries;
+    use publications::{Observer, until_layered};
+
+    let fill = [
+        (1, "||anchor.demo^"),
+        (1, "||a.filler.demo^"),
+        (1, "||b.filler.demo^"),
+    ];
+    let [old, new] = [old, new].map(|l| [l, &fill].concat());
+    let cold: Vec<String> = cold.iter().map(|n| reverse_dotted(n)).collect();
+    // Only a plain block can be cold: the parent is while it carries no exclusion.
+    let place = |k: &str, f: picket_rules::Flags| {
+        if f.is_plain_block() && cold.iter().any(|c| c == k) {
+            Part::Cold
+        } else {
+            Part::Hot
+        }
+    };
+    let queries = Arc::new(Queries::new(
+        [
+            "demo",
+            "parent.demo",
+            "www.parent.demo",
+            "shop.parent.demo",
+            "x.shop.parent.demo",
+            "a1.shop.parent.demo",
+            "a.filler.demo",
+            "other.test",
+        ]
+        .iter()
+        .map(|n| Query::name(n)),
+    ));
+    // The bundle holds no exception: a name one exempts is one no rule matches.
+    let reference = |l: &[(usize, &str)]| -> Vec<Outcome> {
+        let (feeds, rules) = parse_feeds(l);
+        queries
+            .reference(&BundleMatcher::by_feed(BundlePurpose::Block, rules, &feeds))
+            .into_iter()
+            .map(|o| if o == Outcome::Exception { Outcome::None } else { o })
+            .collect()
+    };
+    let (old_ref, new_ref) = (reference(&old), reference(&new));
+    let empty = vec![Outcome::None; old_ref.len()];
+
+    // One key a shard: a block and the block below it swap apart.
+    let base = build_compiled(LAYERED, &compile_feeds(&old), Some(&place), 1);
+    let mut versions = vec![(base.head.clone(), base.blobs.clone())];
+    let (mut head, mut store) = (base.head.clone(), base.blobs.clone());
+    let (mut hot, mut cold_keys) = (base.hot_keys.clone(), base.cold_keys.clone());
+    for (i, l) in [&new, &old].into_iter().enumerate() {
+        let seq = i as u64 + 1;
+        (head, store, hot, cold_keys) = incremental_to(
+            &head,
+            &store,
+            &hot,
+            &cold_keys,
+            &compile_feeds(l),
+            Some(&place),
+            seq,
+        );
+        versions.push((head.clone(), store.clone()));
+    }
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+    let mut t = tuning(&d, true);
+    t.bundles.observe = Some(Arc::new(Observer {
+        bundle: LAYERED.into(),
+        queries: Arc::clone(&queries),
+        send,
+    }));
+    let mut tuned = Some(t);
+    let mut r: Option<Running> = None;
+    // The rollback is to the first head itself, which an edge still holds.
+    let steps = [
+        (0, &empty, &old_ref, "initial"),
+        (1, &old_ref, &new_ref, "forward"),
+        (2, &new_ref, &old_ref, "back"),
+        (1, &old_ref, &new_ref, "forward again"),
+        (0, &new_ref, &old_ref, "rollback"),
+    ];
+    for (v, was, is, step) in steps {
+        let (head, store) = &versions[v];
+        let id = publish(&core, head, store);
+        let cfg = core.set_config(&layer_config(&up, LAYERED, &id));
+        match tuned.take() {
+            Some(t) => r = Some(start(&d, t).await),
+            None => core.changed(&cfg),
+        }
+        let phase = format!("{label}, cold {cold:?}, {step}");
+        let seen = until_layered(&mut recv, &queries, &cfg, &[was, is], is, &phase, true).await;
+        assert_eq!(seen.layer, 0, "{phase}: {seen:?}");
+        assert!(was == is || seen.publications > 1, "{phase}: {seen:?}");
+        wait_head(r.as_ref().unwrap(), LAYERED, &id).await;
+    }
+    if let Some(r) = r {
+        r.shutdown().await;
+    }
+}
+
 /// A version of a bundle whose hot shards carry overlays: a delta over a from-scratch build.
 struct Overlaid {
     head: picket_bundle::head::Head,

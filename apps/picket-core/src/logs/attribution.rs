@@ -61,7 +61,6 @@ use super::record::Rec;
 use super::replay::{
     self, BundleAt, CandKey, Candidates, ClientCtx, PublishedConfig, ReplayCaches, Unavailable, Value,
 };
-use crate::compiler::compile::standing;
 use crate::compiler::source::{Row, domain_key};
 use crate::compiler::spec::Spec;
 use crate::config::model::{BundlePurpose, Model, Tier};
@@ -670,15 +669,6 @@ pub(crate) fn may_have_cold(spec: &Spec) -> bool {
     spec.purpose == BundlePurpose::Block && spec.members.iter().any(|m| m.tier != Tier::Hot)
 }
 
-/// The compiler's tier order (hot > auto > cold; `compiler::tier::place`).
-fn hotness(t: Tier) -> u8 {
-    match t {
-        Tier::Cold => 0,
-        Tier::Auto => 1,
-        Tier::Hot => 2,
-    }
-}
-
 /// The compiled key a rule folds into (`Rule::fold`: the reversed name), if it has one.
 fn folded_key(row: &Row) -> Option<String> {
     row.rule.fold().map(|f| f.key)
@@ -689,6 +679,8 @@ fn folded_key(row: &Row) -> Option<String> {
 struct KeyAt {
     key: String,
     labels: usize,
+    /// Which of the candidates' versions the rule was read at ([`Candidates::versions`]).
+    version: usize,
 }
 
 /// The compiled key of replay's decisive rule, when a key decided (not a pattern or an IP range).
@@ -697,9 +689,23 @@ fn decisive_key(cands: &Candidates, res: &MatchResult) -> Option<KeyAt> {
         MatchHow::Key { labels, .. } => Some(KeyAt {
             key: folded_key(cands.rows.get(m.rule)?)?,
             labels: usize::from(labels),
+            version: cands.versions.get(m.rule).copied().unwrap_or(0),
         }),
         _ => None,
     })
+}
+
+/// The version at which a rule of `key` matched and wasn't cancelled: the hot shard's when one did
+/// there, since the edge asks its hot part first.
+fn matched_version(at: &BundleAt, cands: &Candidates, res: &MatchResult, key: &str) -> usize {
+    let hot = at.key_heads(key).map(|(h, _)| h.head_id.as_str());
+    res.matches
+        .iter()
+        .filter(|m| !matches!(m.role, Role::Overridden(_)))
+        .filter(|m| cands.rows.get(m.rule).and_then(folded_key).as_deref() == Some(key))
+        .filter_map(|m| cands.versions.get(m.rule).copied())
+        .min_by_key(|n| cands.heads.get(*n).map(String::as_str) != hot)
+        .unwrap_or(0)
 }
 
 /// A compiled key's labels, most specific first (`org.example.ads` → `ads`, `example`, `org`).
@@ -758,27 +764,17 @@ impl View<'_> {
         let Some((hot, colds)) = self.at.key_heads(&key.key) else {
             return Ok(UNAVAILABLE);
         };
-        let spec = &hot.spec;
         let at_key: Vec<Row> = cands
             .rows
             .iter()
-            .filter(|r| domain_key(&r.rule).as_deref() == Some(key.key.as_str()))
-            .cloned()
+            .zip(&cands.versions)
+            .filter(|(r, n)| **n == key.version && domain_key(&r.rule).as_deref() == Some(key.key.as_str()))
+            .map(|(r, _)| r.clone())
             .collect();
-        let local = self.env.caches.local(self.env.c, hot)?;
-        let standing = standing(local.as_deref(), &at_key);
-        if spec.purpose != BundlePurpose::Block || !standing.plain {
-            return Ok(KeyTier::Hot);
-        }
-        let feeds: BTreeSet<&str> = standing.rows.iter().map(|r| r.feed.as_str()).collect();
-        let hottest = spec
-            .members
-            .iter()
-            .filter(|m| feeds.contains(m.feed.as_str()))
-            .map(|m| m.tier)
-            .max_by_key(|t| hotness(*t))
-            .unwrap_or(Tier::Hot);
-        if hottest == Tier::Hot {
+        // A rule of another version than the hot shard's came with the cold part.
+        let from_cold = cands.heads.get(key.version).is_some_and(|h| *h != hot.head_id);
+        let (hottest, _) = self.env.caches.placed(self.env.c, hot, &at_key)?;
+        if hottest == Tier::Hot && !from_cold {
             return Ok(KeyTier::Hot);
         }
         let Some(record) = self.versions.bundles.get(&self.at.bundle) else {
@@ -806,6 +802,9 @@ impl View<'_> {
                 Probe::Miss | Probe::NoColdPart => otherwise,
             })
         };
+        if from_cold {
+            return edge_cold(KeyTier::Unknown("cold_mixed"));
+        }
         Ok(match probe(own, key_only.clone())? {
             Probe::NoColdPart => KeyTier::Hot,
             Probe::Unavailable => UNAVAILABLE,
@@ -996,15 +995,15 @@ impl Checks<'_> {
             });
         }
         let key = match (v, reason.key.as_deref().and_then(Value::name_from_log)) {
-            (Value::Name(_), Some(Value::Name(l))) => Some(KeyAt {
-                key: l
-                    .iter()
-                    .rev()
-                    .map(|x| String::from_utf8_lossy(&x.to_ascii_lowercase()).into_owned())
-                    .collect::<Vec<_>>()
-                    .join("."),
-                labels: l.len(),
-            }),
+            (Value::Name(_), Some(Value::Name(l))) => {
+                let labels: Vec<_> = l.iter().rev().map(|x| String::from_utf8_lossy(x)).collect();
+                let key = labels.join(".").to_ascii_lowercase();
+                Some(KeyAt {
+                    version: matched_version(at, cands, res, &key),
+                    key,
+                    labels: l.len(),
+                })
+            }
             (Value::Ip(_), _) => decisive_key(cands, res),
             _ => None,
         };

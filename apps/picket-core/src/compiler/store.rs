@@ -50,6 +50,9 @@ pub struct BuildState {
     pub tier: Option<TierCutoffs>,
     /// When the build that set the cutoffs ran (hit promotions after it join the next build).
     pub last_build_at: Option<String>,
+    /// The feeds none of whose exceptions apply, for their number
+    /// ([`super::source::LeftOutExceptions::feeds`]).
+    pub exceptions_left_out: Vec<String>,
     /// The head's side index ([`super::side_index`]): the blob its next build applies its
     /// changes to. `None`: none yet (the next build of an edge bundle is a fresh one).
     pub override_index: Option<String>,

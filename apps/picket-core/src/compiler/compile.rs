@@ -200,6 +200,8 @@ pub struct Standing<'a> {
     pub rows: Vec<&'a Row>,
     /// They merge into a plain block, the only value a cold part holds.
     pub plain: bool,
+    /// What they merge into.
+    pub value: KeyValue,
 }
 
 /// The [`Standing`] rules among one key's `rows`; `local`: [`BundleWide::local`].
@@ -208,12 +210,9 @@ pub fn standing<'a>(local: Option<&LocalByFeed>, rows: &'a [Row]) -> Standing<'a
     let mut kv = KeyValue::default();
     let mut conditional = false;
     for (row, effect) in rows.iter().zip(badfilter_effects(local.is_some(), rows)) {
-        match effect {
-            BadfilterEffect::Removed { .. } => continue,
-            BadfilterEffect::Suppressed { .. } => conditional = true,
-            BadfilterEffect::Kept => {}
-        }
-        if local.is_some() && is_local_exception(&row.rule) {
+        if matches!(effect, BadfilterEffect::Removed { .. })
+            || local.is_some() && is_local_exception(&row.rule)
+        {
             continue;
         }
         let Some(f) = row.rule.fold() else { continue };
@@ -228,12 +227,14 @@ pub fn standing<'a>(local: Option<&LocalByFeed>, rows: &'a [Row]) -> Standing<'a
             },
             None => f,
         };
+        conditional |= matches!(effect, BadfilterEffect::Suppressed { .. });
         kv.add(f);
         left.push(row);
     }
     kv.settle();
     Standing {
         plain: !conditional && kv.flags.is_plain_block() && kv.rich.is_empty(),
+        value: kv,
         rows: left,
     }
 }
@@ -586,6 +587,22 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(kv.flags.contains(Flags::HAS_RICH));
+    }
+
+    /// A `$badfilter` with a condition takes an exception out of force, and says nothing of the
+    /// block: that stays plain, and can be cold.
+    #[test]
+    fn a_conditional_badfilter_on_an_exception_leaves_the_block_plain() {
+        let block = "||p.test^";
+        let exempt = ["@@||p.test^", "@@||p.test^$badfilter,dnstype=A"];
+        let local = LocalByFeed::from([("f".to_string(), LocalExceptions::default())]);
+        let of = |lines: &[&str]| {
+            let rows = rows(lines);
+            let s = standing(Some(&local), &rows);
+            (s.plain, s.rows.len())
+        };
+        assert_eq!(of(&[block, exempt[0], exempt[1]]), (true, 1));
+        assert_eq!(of(&[block, "||p.test^$badfilter,dnstype=A"]), (false, 1));
     }
 
     /// The stepped admission (`super::assemble::Admitting`) gives the reference's

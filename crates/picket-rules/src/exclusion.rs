@@ -310,6 +310,30 @@ pub fn is_local_exception(rule: &Rule) -> bool {
         && !rule.spec.matches_nothing
 }
 
+/// The name that every name a supported exception exempts ends with ([`Reach::anchor`]), of an
+/// exception or of a `$badfilter` rule on one. When either comes or goes, the blocks that change
+/// are its feed's at that name, above it and below it. A rule no block can carry may have an
+/// anchor too: its conditions aren't looked at, since a `$badfilter` with some cancels an
+/// exception without them.
+pub fn anchor(rule: &Rule) -> Option<RuleName> {
+    if !rule.is_exception() || rule.kind.is_browser() {
+        return None;
+    }
+    match rule.key_kind() {
+        Kind::Name | Kind::IpLiteral => rule.name(),
+        Kind::Pattern => {
+            if let Some((name, _)) = glob_of(&rule.key) {
+                return Some(name);
+            }
+            let body = rule.key.strip_prefix('|')?;
+            let body = body.strip_prefix('|').unwrap_or(body);
+            let body = body.strip_suffix("^|").or_else(|| body.strip_suffix('^'))?;
+            RuleName::parse(body).ok().filter(|n| n.as_str() == body)
+        }
+        _ => None,
+    }
+}
+
 /// The addresses an exception exempts as an IP rule or as one address's name (`@@||192.0.2.1^|`).
 pub fn exempt_addresses(rule: &Rule) -> Option<IpRange> {
     if !is_local_exception(rule) || rule.spec.has_restriction() {
@@ -778,6 +802,39 @@ mod tests {
         assert_eq!(reach("@@||n*"), Err(Unsupported::Wildcard));
         assert_eq!(reach("||n.b.c^"), Ok(None));
         assert_eq!(reach("@@||n.b.c^$dnsrewrite"), Ok(None));
+    }
+
+    /// Every exception a block can carry has its reach's anchor, and so has a `$badfilter` on it.
+    #[test]
+    fn anchors_are_those_of_the_reach_and_its_badfilter() {
+        for l in [
+            "@@||n.b.c^",
+            "@@|n.b.c^",
+            "@@|n.b.c^|",
+            "@@.n.b.c^",
+            "@@||n.b.c^|",
+            "@@||api-v*.n.b.c^|",
+            "@@||x.*.n.b.c^",
+            "@@||192.0.2.1^",
+            "@@|192.0.2.1^|",
+            "@@||2.1^",
+        ] {
+            let r = rule(l);
+            let want = Reach::of(&r).unwrap().unwrap().anchor().clone();
+            assert_eq!(anchor(&r).as_ref(), Some(&want), "{l}");
+            for m in ["$badfilter", "$badfilter,dnstype=A", "$important,badfilter"] {
+                assert_eq!(anchor(&rule(&format!("{l}{m}"))).as_ref(), Some(&want), "{l}{m}");
+            }
+        }
+        for l in [
+            "||n.b.c^",
+            "||n.b.c^$badfilter",
+            "@@/^n\\./",
+            "@@||n*",
+            "@@||192.0.2.0/24^",
+        ] {
+            assert_eq!(anchor(&rule(l)), None, "{l}");
+        }
     }
 
     /// The index and the reference matcher against each feed's own matcher, which knows nothing of

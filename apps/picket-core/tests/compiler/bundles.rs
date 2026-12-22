@@ -689,7 +689,7 @@ async fn badfilter_rewrite_orders_follow_incremental_builds() {
     )
     .await;
     let head = build(&c, "bfr").await.unwrap();
-    check(&head, Some("full"), true, "patterns added").await;
+    check(&head, Some("incremental"), true, "patterns added").await;
     // 3. The patterns removed and a rewrite at another key added before it: its rank moves again.
     save(
         &c,
@@ -698,7 +698,7 @@ async fn badfilter_rewrite_orders_follow_incremental_builds() {
     )
     .await;
     let head = build(&c, "bfr").await.unwrap();
-    check(&head, Some("full"), true, "a keyed rewrite").await;
+    check(&head, Some("incremental"), true, "a keyed rewrite").await;
     // 4. Every other rewrite removed: ranked again, as a build from scratch of the same rules.
     save(&c, "bfa", "||pad.example^\n").await;
     let head = build(&c, "bfr").await.unwrap();
@@ -1256,13 +1256,15 @@ async fn pattern_budget_tracks_builds_and_old_heads() {
     let (code, past) = get(&c, &format!("{path}&head={old}")).await;
     assert_eq!(code, StatusCode::OK);
     assert_ne!(past["outcome"], "block");
-    let caches = picket_core::logs::replay::ReplayCaches::new(c.state.entries.clone());
+    let entries = c.state.entries.clone();
+    let caches = picket_core::logs::replay::ReplayCaches::new(entries.clone());
     let model = c.state.config.model().await.unwrap();
     c.state
         .db
         .read(move |db| {
             for (head, cut) in [(old, true), (new, false)] {
-                let v = picket_core::logs::replay::load_version(db, "small", &head, &model)?.unwrap();
+                let v =
+                    picket_core::logs::replay::load_version(db, &entries, "small", &head, &model)?.unwrap();
                 assert_eq!(caches.admission_cut(db, &v)?.is_some(), cut);
             }
             Ok::<_, anyhow::Error>(())
@@ -1858,7 +1860,7 @@ async fn a_badfilter_cancels_only_its_own_feeds_rules() {
         ),
         (
             "fa's cancellations leave as fb's blocks do",
-            "full",
+            "incremental",
             blocks.into(),
             "||both.example^\n||both.example^$badfilter\n@@||kept.example^$badfilter\n".into(),
             all.clone(),
@@ -1868,7 +1870,7 @@ async fn a_badfilter_cancels_only_its_own_feeds_rules() {
         ),
         (
             "fa's cancellations return as fb adds a condition's block",
-            "full",
+            "incremental",
             fa.clone(),
             "||cond.example^\n||cond.example^$badfilter,dnstype=A\n".into(),
             all.clone(),

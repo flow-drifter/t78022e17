@@ -682,7 +682,7 @@ impl<'a> StepMatch<'a> {
             return c.clone();
         }
         let rows = vec![Row::alone(entry.feed.clone(), entry.rule.clone(), entry.entry)];
-        let matcher = self.env.caches.matcher(BundlePurpose::Block, &rows);
+        let matcher = self.env.caches.matcher(BundlePurpose::Block, &rows, &[0]);
         let c = Arc::new(super::replay::Candidates {
             rows,
             formats: vec![None],
@@ -690,6 +690,8 @@ impl<'a> StepMatch<'a> {
             partial: false,
             left_out: Vec::new(),
             cuts: HashMap::new(),
+            versions: vec![0],
+            heads: Vec::new(),
         });
         self.evals.insert(entry.entry, c.clone());
         c
