@@ -21,7 +21,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::config::{GuardConfig, MAX_UNIFI_NAME_LEN};
-use crate::state::{load_ledger, persist_unifi_section, record_snat_target};
+use crate::iptables::snat_source_is;
+use crate::state::{load_ledger, persist_unifi_section, record_snat_target, record_untracked_snat_targets};
 
 /// The longest one request may take, its connection included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -861,9 +862,9 @@ fn list_wan_slas(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<WanS
 }
 
 /// Refuses to act on a different UniFi controller URL or site while the ledger still holds
-/// tracked resources or prior settings from another controller/site.
+/// tracked resources, prior settings or untracked SNAT targets from another controller/site.
 fn ensure_ledger_controller_matches(ledger: &StateLedger, cfg: &GuardConfig) -> Result<()> {
-    if ledger.resources.is_empty() && ledger.prior.is_empty() {
+    if ledger.resources.is_empty() && ledger.prior.is_empty() && ledger.untracked_snat_targets.is_empty() {
         return Ok(());
     }
     if let Some(prev_url) = ledger.controller_url.as_deref()
@@ -1408,6 +1409,56 @@ fn delete_obsolete_nat_and_groups(
     Ok(())
 }
 
+/// Whether an enabled NAT rule on the controller translates its source to `target`.
+fn nat_rule_snats_to(rule: &Value, target: Ipv4Addr) -> bool {
+    let flag = |key: &str, default: bool| rule.get(key).and_then(Value::as_bool).unwrap_or(default);
+    rule.get("type").and_then(Value::as_str) == Some("SNAT")
+        && flag("enabled", true)
+        && !flag("exclude", false)
+        && rule
+            .get("ip_address")
+            .and_then(Value::as_str)
+            .is_some_and(|source| snat_source_is(source, target))
+}
+
+/// Records which recorded SNAT targets the rules in `nat_list` other than the `managed` ones
+/// translate to. They belong to the operator and are neither adopted nor deleted here, whatever
+/// their name, but the NAT exemption has to outlive them.
+fn note_untracked_snat_rules(
+    cfg: &GuardConfig,
+    state_path: &Path,
+    nat_list: &[Value],
+    managed: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let (url, site) = (&cfg.backstop.controller_url, &cfg.backstop.site);
+    record_untracked_snat_targets(state_path, url, site, |target| {
+        nat_list.iter().any(|rule| {
+            let id = rule.get("_id").and_then(Value::as_str);
+            !id.is_some_and(&managed) && nat_rule_snats_to(rule, target)
+        })
+    })
+}
+
+/// Reads the controller's NAT rules again after an operator removed untracked ones, so targets no
+/// rule uses any more stop holding the NAT exemption. Reads nothing when no target is recorded.
+/// Needs the controller lock, and follows [`cleanup_untracked_unifi_resources`], which refuses
+/// another controller's rules.
+pub fn refresh_untracked_snat_targets(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    ledger: &StateLedger,
+    state_path: &Path,
+) -> Result<()> {
+    if ledger.backstop_snat_targets.is_empty() {
+        return Ok(());
+    }
+    let endpoint = nat_path(&cfg.backstop.site, None);
+    let resp = client.request("GET", &endpoint, None)?;
+    note_untracked_snat_rules(cfg, state_path, expect_json_array(&resp, &endpoint)?, |id| {
+        ledger.find_resource_by_id(ResourceKind::NatRule, id).is_some()
+    })
+}
+
 fn reconcile_nat_backstop(
     cfg: &GuardConfig,
     client: &mut dyn UnifiTransport,
@@ -1438,6 +1489,17 @@ fn reconcile_nat_backstop(
         .collect();
     managed.sort_by_key(|r| r.get("rule_index").and_then(Value::as_i64).unwrap_or(0));
 
+    // Record the target before any UniFi rule can SNAT to it, so removal checks still see it after
+    // the configured target changes or the backstop is disabled.
+    if !opts.dry_run
+        && let Some(path) = state_path
+    {
+        if cfg.backstop.enabled {
+            record_snat_target(path, cfg.backstop.blackhole_ipv4)?;
+        }
+        note_untracked_snat_rules(cfg, path, nat_list, |id| tracked_nat_ids.contains(id))?;
+    }
+
     if !cfg.backstop.enabled {
         let keep_slas: Vec<TrackedResource> = ledger
             .resources
@@ -1460,14 +1522,6 @@ fn reconcile_nat_backstop(
             println!("Backstop disabled; deleted {nat_count} tracked UniFi SNAT rule(s).");
         }
         return Ok(());
-    }
-
-    // Record the target before any UniFi rule can SNAT to it, so removal checks still see it after
-    // the configured target changes or the backstop is disabled.
-    if !opts.dry_run
-        && let Some(path) = state_path
-    {
-        record_snat_target(path, cfg.backstop.blackhole_ipv4)?;
     }
 
     let existing_groups = list_firewall_groups(site, client)?;
@@ -1886,6 +1940,17 @@ struct UnprovisionSnapshot {
     networks: Vec<WNetwork>,
 }
 
+/// The name an administrator gave the tracked NAT rule `res`, if it is no longer the guard's.
+/// Unprovisioning leaves that rule alone and stops tracking it.
+fn nat_rule_renamed_to<'a>(
+    nat_names: &'a BTreeMap<String, Option<String>>,
+    res: &TrackedResource,
+    cfg: &GuardConfig,
+) -> Option<&'a str> {
+    let live_name = nat_names.get(&res.unifi_id)?.as_deref()?;
+    (!is_guard_owned_name(live_name, res.name.as_deref(), cfg)).then_some(live_name)
+}
+
 fn unprovision_one_resource(
     cfg: &GuardConfig,
     res: &TrackedResource,
@@ -1898,9 +1963,7 @@ fn unprovision_one_resource(
     let mut deleted_nat = 0_usize;
     match res.kind {
         ResourceKind::NatRule => {
-            if let Some(Some(live_name)) = snap.nat_names.get(&res.unifi_id)
-                && !is_guard_owned_name(live_name, res.name.as_deref(), cfg)
-            {
+            if let Some(live_name) = nat_rule_renamed_to(&snap.nat_names, res, cfg) {
                 eprintln!(
                     "WARNING: skipping tracked NAT rule {} because it was renamed externally to {live_name:?}",
                     res.unifi_id
@@ -1970,10 +2033,12 @@ pub fn unprovision_unifi(
     let has_groups = to_delete.iter().any(|r| r.kind == ResourceKind::FirewallGroup);
     let has_slas = to_delete.iter().any(|r| r.kind == ResourceKind::WanSla);
 
-    let nat_names: BTreeMap<String, Option<String>> = if has_nat {
+    // Recorded targets need the list too: a rule to one may be left that the ledger never tracked.
+    let nat_names: BTreeMap<String, Option<String>> = if has_nat || !ledger.backstop_snat_targets.is_empty() {
         let ep = nat_path(site, None);
         let resp = client.request("GET", &ep, None)?;
-        expect_json_array(&resp, &ep)?
+        let nat_list = expect_json_array(&resp, &ep)?;
+        let nat_names = nat_list
             .iter()
             .filter_map(|r| {
                 Some((
@@ -1984,7 +2049,18 @@ pub fn unprovision_unifi(
                         .map(ToString::to_string),
                 ))
             })
-            .collect()
+            .collect();
+        // Before the ledger stops tracking anything, which is what held the exemption until now.
+        if let Some(path) = state_path {
+            let deleted: BTreeSet<&str> = to_delete
+                .iter()
+                .filter(|r| r.kind == ResourceKind::NatRule)
+                .filter(|r| nat_rule_renamed_to(&nat_names, r, cfg).is_none())
+                .map(|r| r.unifi_id.as_str())
+                .collect();
+            note_untracked_snat_rules(cfg, path, nat_list, |id| deleted.contains(id))?;
+        }
+        nat_names
     } else {
         BTreeMap::new()
     };
@@ -2067,7 +2143,9 @@ mod tests {
     use crate::check::settle_backstop_snat_with;
     use crate::config::parse_config_str;
     use crate::iptables::{
-        BackstopSnatGaps, forget_converged_snat_targets, parse_table_save, retained_active_snat_targets,
+        BackstopSnatGaps, DisabledBackstopNat, TableDump, evaluate_nat_removal_guard,
+        forget_converged_snat_targets, parse_table_save, plan_disabled_backstop_nat,
+        retained_active_snat_targets,
     };
     use crate::state::{ControllerLock, acquire_controller_lock, try_acquire_controller_lock};
 
@@ -2227,23 +2305,185 @@ mod tests {
         assert!(nat_removal_allowed(&state_path, false));
     }
 
+    /// Loses the controller's reply to the next create of a translating (Block GW) rule, not of the
+    /// exclusions created before it.
+    struct LosesSnatReply<'a>(&'a mut FakeUnifi);
+
+    impl UnifiTransport for LosesSnatReply<'_> {
+        fn request(&mut self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
+            if method == "POST" && body.is_some_and(|b| b["type"] == "SNAT") {
+                self.0.0.lose_nat_create = true;
+            }
+            self.0.request(method, path, body)
+        }
+    }
+
+    /// Kernel IPv4 `*nat` with a UniFi SNAT rule to each of `targets`.
+    fn kernel_nat(targets: &[Ipv4Addr]) -> TableDump {
+        let rules: String = targets
+            .iter()
+            .map(|t| format!("-A UBIOS_POSTROUTING_USER_HOOK -o eth8 -j SNAT --to-source {t}\n"))
+            .collect();
+        let save =
+            format!("*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{rules}COMMIT\n");
+        parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap()
+    }
+
+    fn cfg_with_target(target: Ipv4Addr) -> GuardConfig {
+        parse_config_str(&format!(r#"{{"backstop":{{"blackhole_ipv4":"{target}"}}}}"#)).unwrap()
+    }
+
+    /// The live rules the ledger does not track.
+    fn untracked_rules(fake: &FakeUnifi, state_path: &Path) -> Vec<Value> {
+        let ledger = load_ledger(state_path).unwrap();
+        fake.nat_rules()
+            .iter()
+            .filter(|r| {
+                let id = r["_id"].as_str().unwrap();
+                ledger.find_resource_by_id(ResourceKind::NatRule, id).is_none()
+            })
+            .cloned()
+            .collect()
+    }
+
     #[test]
     fn nat_removal_keeps_exemption_when_a_nat_create_reply_is_lost() {
         let tmp = tempfile::tempdir().unwrap();
         let state_path = tmp.path().join("unifi-state.json");
-        let cfg = parse_config_str("{}").unwrap();
+        let target_a = Ipv4Addr::new(192, 0, 2, 1);
+        let target_b = Ipv4Addr::new(192, 0, 2, 2);
+        let (cfg_a, cfg_b) = (cfg_with_target(target_a), cfg_with_target(target_b));
         let (mut fake, local_ips) = backstop_fixture();
-
-        // The controller made the rule but its reply was lost, so the ledger lacks it. The
-        // recorded firewall groups still keep the exemption.
-        fake.0.lose_nat_create = true;
+        let recorded = || load_ledger(&state_path).unwrap().backstop_snat_targets;
+        // What `remove` and `uninstall`, and `apply` with the backstop disabled, decide with A
+        // configured and a kernel that SNATs to `loaded`: the targets they keep the exemption for.
+        let kept_for = |loaded: &[Ipv4Addr]| {
+            let in_use = retained_active_snat_targets(target_a, &state_path, &kernel_nat(loaded)).unwrap();
+            let (refused, _) = evaluate_nat_removal_guard(Ok(in_use.clone()), false);
+            assert_eq!(refused, !in_use.is_empty());
+            let plan = plan_disabled_backstop_nat(target_a, &state_path, Ok(kernel_nat(loaded)));
+            if in_use.is_empty() {
+                assert!(matches!(plan, DisabledBackstopNat::Remove(_)));
+            } else {
+                assert_eq!(plan, DisabledBackstopNat::Keep(in_use.clone()));
+            }
+            in_use
+        };
         let lock = acquire_controller_lock(&state_path).unwrap();
-        assert!(provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).is_err());
-        drop(lock);
-        assert_eq!(fake.nat_rules().len(), 1);
+
+        provision_unifi(&cfg_a, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        assert!(untracked_rules(&fake, &state_path).is_empty());
+
+        // The controller made the translating rule to B but its reply was lost, so the ledger lacks
+        // that rule alone.
+        let mut lossy = LosesSnatReply(&mut fake);
+        assert!(provision_unifi(&cfg_b, &mut lossy, ready_opts(), &local_ips, Some(&state_path)).is_err());
+        let lost = untracked_rules(&fake, &state_path);
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0]["type"], "SNAT");
+        assert_eq!(lost[0]["ip_address"], target_b.to_string());
+        assert_eq!(recorded(), BTreeSet::from([target_a, target_b]));
+
+        // Back to A, which the kernel covers completely while it does not show the rule to B yet:
+        // that rule is neither adopted nor deleted, and B stays recorded.
+        provision_unifi(&cfg_a, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        settle_backstop_snat_with(&state_path, target_a, BackstopSnatGaps::default, |replaced| {
+            let kernel = kernel_nat(&[target_a]);
+            forget_converged_snat_targets(&lock, &state_path, replaced, &kernel, Some(target_a))
+        });
+        assert_eq!(untracked_rules(&fake, &state_path), lost);
+        assert_eq!(recorded(), BTreeSet::from([target_a, target_b]));
+
+        // Unprovisioning removes everything tracked, the firewall groups the rule to B names
+        // included. A is forgotten once the kernel drops it. B is not, whether or not the kernel
+        // has its rule by then.
+        unprovision_unifi(&cfg_a, &mut fake, true, Some(&state_path)).unwrap();
+        assert!(load_ledger(&state_path).unwrap().resources.is_empty());
+        assert!(fake.firewall_groups.is_empty());
+        assert_eq!(fake.nat_rules(), lost);
+        let both = BTreeSet::from([target_a, target_b]);
+        forget_converged_snat_targets(&lock, &state_path, &both, &kernel_nat(&[]), None).unwrap();
+        assert_eq!(recorded(), BTreeSet::from([target_b]));
+        assert_eq!(kept_for(&[]), BTreeSet::from([target_b]));
+        assert_eq!(kept_for(&[target_b]), BTreeSet::from([target_b]));
+
+        // Another site's rules say nothing about the rule to B, so every command that reads them
+        // refuses instead of taking it for gone.
+        let mut other_site = cfg_a.clone();
+        other_site.backstop.site = "branch".to_string();
+        let (mut empty, _) = backstop_fixture();
+        empty.name = "branch".into();
+        let err = unprovision_unifi(&other_site, &mut empty, true, Some(&state_path)).unwrap_err();
+        assert!(format!("{err:#}").contains("belongs to site"), "{err:#}");
+        let provisioned = provision_unifi(
+            &other_site,
+            &mut empty,
+            ready_opts(),
+            &local_ips,
+            Some(&state_path),
+        );
+        assert!(provisioned.is_err());
+        assert_eq!(kept_for(&[]), BTreeSet::from([target_b]));
+
+        // The operator cleans up. The kernel rule alone holds the exemption until it is gone too.
         let ledger = load_ledger(&state_path).unwrap();
-        assert!(!ledger.resources.iter().any(|r| r.kind == ResourceKind::NatRule));
-        assert!(!nat_removal_allowed(&state_path, false));
+        let cleaned = cleanup_untracked_unifi_resources(&cfg_a, &mut fake, &ledger, false).unwrap();
+        assert_eq!(cleaned.len(), 1);
+        refresh_untracked_snat_targets(&cfg_a, &mut fake, &ledger, &state_path).unwrap();
+        assert!(fake.nat_rules().is_empty());
+        assert_eq!(kept_for(&[target_b]), BTreeSet::from([target_b]));
+        assert!(kept_for(&[]).is_empty());
+        forget_converged_snat_targets(&lock, &state_path, &both, &kernel_nat(&[]), None).unwrap();
+        assert!(!state_path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn rule_an_administrator_took_over_holds_its_target_until_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let target = Ipv4Addr::new(192, 0, 2, 1);
+        let cfg = cfg_with_target(target);
+        let (mut fake, local_ips) = backstop_fixture();
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        let forget = || {
+            let recorded = BTreeSet::from([target]);
+            forget_converged_snat_targets(&lock, &state_path, &recorded, &kernel_nat(&[]), None).unwrap();
+            load_ledger(&state_path).unwrap().backstop_snat_targets
+        };
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+
+        // Unprovisioning leaves a renamed rule on the controller and stops tracking it.
+        for rule in fake.nat.as_mut().unwrap() {
+            if rule["type"] == "SNAT" {
+                rule["description"] = json!("Administrator's rule");
+            }
+        }
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(fake.nat_rules().len(), 1);
+        assert_eq!(forget(), BTreeSet::from([target]));
+
+        // Disabled, it translates nothing. The next run sees that, though it has nothing to delete.
+        fake.nat.as_mut().unwrap()[0]["enabled"] = json!(false);
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert_eq!(fake.nat_rules().len(), 1);
+        assert!(forget().is_empty());
+    }
+
+    #[test]
+    fn only_a_rule_translating_to_the_exact_target_counts() {
+        let target = Ipv4Addr::new(192, 0, 2, 1);
+        let snat = |source: &str| json!({"type": "SNAT", "enabled": true, "ip_address": source});
+        assert!(nat_rule_snats_to(&snat("192.0.2.1"), target));
+        assert!(nat_rule_snats_to(&snat("192.0.2.1-192.0.2.4"), target));
+        assert!(!nat_rule_snats_to(&snat("192.0.2.10"), target));
+        for other in [
+            json!({"type": "DNAT", "enabled": true, "ip_address": "192.0.2.1"}),
+            json!({"type": "MASQUERADE", "enabled": true}),
+            json!({"type": "SNAT", "enabled": true, "exclude": true, "ip_address": "192.0.2.1"}),
+            json!({"type": "SNAT", "enabled": false, "ip_address": "192.0.2.1"}),
+        ] {
+            assert!(!nat_rule_snats_to(&other, target), "{other}");
+        }
     }
 
     fn ready_opts() -> ProvisionOptions {

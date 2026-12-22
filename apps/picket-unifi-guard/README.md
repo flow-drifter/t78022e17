@@ -53,7 +53,13 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        are tracked in `/data/picket-unifi-guard/unifi-state.json`. So is every SNAT target
        (`backstop.blackhole_ipv4`) provisioned, until kernel iptables no longer SNATs to it:
        `apply`, `check`, `remove` and `uninstall` keep `PICKET-EGRESS-NAT` while rules to an
-       earlier target are still loaded after the target changes. Reconciles and uninstalls delete
+       earlier target are still loaded after the target changes. They keep it too while the
+       controller has an enabled NAT rule to a recorded target that the guard does not track, for
+       example because the reply to its creation was lost: UniFi may load that rule at any time.
+       `provision-unifi` and `unprovision-unifi` look for such rules, and never adopt or delete
+       them. Delete them in UniFi, or with `cleanup-orphans --unifi --yes` if
+       `cleanup-orphans --unifi` lists them (it finds guard-named rules only). While one is left,
+       the ledger stays bound to that controller and site. Reconciles and uninstalls delete
        only tracked IDs and unmodified tracked files; externally modified retired files are never
        blindly deleted, and any untracked `PicketGuard:` controller objects or prefixed host files
        are surfaced as alert-only warnings in `check` / `status` (removable via
@@ -392,7 +398,8 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
 
    If disabling `backstop.enabled`, run `provision-unifi` first to delete the UniFi SNAT rules, then
    reload `picket-unifi-guard.service` (until the UniFi SNAT rules are gone, `apply` keeps
-   `PICKET-EGRESS-NAT` active so Picket is never blackholed).
+   `PICKET-EGRESS-NAT` active so Picket is never blackholed). `provision-unifi` fails if a rule it
+   does not track is left; delete that rule, then run it again.
 
 ## Picket's local DNS recovery
 
@@ -407,7 +414,7 @@ warns when it finds the guard's hooks. Until the edge is back, give clients an o
 (the network's DHCP DNS server), or lift the guard. Stop its timer, check and watch service
 first, or `check --repair` puts it back within 10 minutes. `unprovision-unifi` needs the UniFi
 controller and the API key, and `remove` refuses while the Layer 2 SNAT rules are still in the
-firewall or recorded as provisioned in `unifi-state.json`: with the controller down, only a guard
+firewall or recorded in `unifi-state.json`: with the controller down, only a guard
 without Layer 2 provisioned can be lifted. Disable
 its units once `remove` succeeds, or a reboot puts the guard back at boot; disabling them while
 UniFi still holds the SNAT rules would drop Picket's exemption at the next boot.

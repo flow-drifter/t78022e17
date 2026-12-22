@@ -280,17 +280,18 @@ pub fn update_ledger<T>(state_path: &Path, mutate: impl FnOnce(&mut StateLedger)
 ///
 /// `backstop_snat_targets` keep their value on disk: only [`record_snat_target`] adds one and only
 /// [`forget_snat_targets`] drops one, so saving an older copy of the ledger never brings back a
-/// forgotten target.
+/// forgotten target. `untracked_snat_targets` keep theirs too: only
+/// [`record_untracked_snat_targets`] changes them.
 pub fn persist_unifi_section(state_path: &Path, source: &StateLedger) -> Result<()> {
     update_ledger(state_path, |disk| {
-        if source.resources.is_empty() && source.prior.is_empty() {
-            disk.controller_url = None;
-            disk.controller_generation = None;
-            disk.site = None;
-        } else {
+        if !source.resources.is_empty() || !source.prior.is_empty() {
             disk.controller_url = source.controller_url.clone();
             disk.controller_generation = source.controller_generation.clone();
             disk.site = source.site.clone();
+        } else if disk.untracked_snat_targets.is_empty() {
+            disk.controller_url = None;
+            disk.controller_generation = None;
+            disk.site = None;
         }
         disk.resources = source.resources.clone();
         disk.prior = source.prior.clone();
@@ -303,6 +304,31 @@ pub fn persist_unifi_section(state_path: &Path, source: &StateLedger) -> Result<
 pub fn record_snat_target(state_path: &Path, target: Ipv4Addr) -> Result<()> {
     update_ledger(state_path, |ledger| {
         ledger.backstop_snat_targets.insert(target);
+        Ok(())
+    })
+}
+
+/// Records which of the recorded SNAT backstop targets NAT rules on the controller that the ledger
+/// does not track translate to, replacing what an earlier read of the controller found. While there
+/// are any, the ledger stays bound to that controller and site: another one's rules say nothing
+/// about them.
+pub fn record_untracked_snat_targets(
+    state_path: &Path,
+    controller_url: &str,
+    site: &str,
+    has_untracked_rule: impl Fn(Ipv4Addr) -> bool,
+) -> Result<()> {
+    update_ledger(state_path, |ledger| {
+        ledger.untracked_snat_targets = ledger
+            .backstop_snat_targets
+            .iter()
+            .copied()
+            .filter(|target| has_untracked_rule(*target))
+            .collect();
+        if !ledger.untracked_snat_targets.is_empty() {
+            ledger.controller_url = Some(controller_url.to_string());
+            ledger.site = Some(site.to_string());
+        }
         Ok(())
     })
 }
@@ -327,7 +353,8 @@ pub fn replaced_snat_targets(state_path: &Path, in_use: Ipv4Addr) -> Result<BTre
 /// Forgets recorded SNAT backstop targets in `gone`, which the caller has seen absent from kernel
 /// iptables. `in_use` is the one target the tracked UniFi SNAT rules were just reconciled to and is
 /// kept. Without it nothing is forgotten while the ledger still tracks a UniFi SNAT rule, since that
-/// rule may still use (and reload) any of them.
+/// rule may still use (and reload) any of them. A target of an untracked controller rule is kept
+/// either way: that rule may not have reached the kernel yet.
 ///
 /// Needs the controller lock, held since the rules were reconciled or, without `in_use`, since the
 /// kernel was read: a provision running in between could make a target in `gone` current again
@@ -347,9 +374,10 @@ pub fn forget_snat_targets(
         if nat_tracked && in_use.is_none() {
             return Ok(());
         }
+        let untracked = &ledger.untracked_snat_targets;
         ledger
             .backstop_snat_targets
-            .retain(|target| Some(*target) == in_use || !gone.contains(target));
+            .retain(|target| Some(*target) == in_use || untracked.contains(target) || !gone.contains(target));
         Ok(())
     })
 }
