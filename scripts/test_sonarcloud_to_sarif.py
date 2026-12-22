@@ -568,6 +568,43 @@ class MainFlowTests(TestCase):
 
 
 class TransportHardeningTests(TestCase):
+    def test_gateway_errors_share_the_reset_retry_budget(self) -> None:
+        import urllib.error
+
+        with (
+            mock.patch.object(mod, "_build_https_opener") as build,
+            mock.patch.object(mod.time, "sleep") as sleep,
+        ):
+            gateway = urllib.error.HTTPError("https://sonarcloud.io", 502, "Bad Gateway", {}, io.BytesIO())
+            build.return_value.open.side_effect = [
+                gateway,
+                ConnectionResetError(),
+                io.BytesIO(b'{"pullRequests": []}'),
+            ]
+            result = mod.sonar_get_json("/api/project_pull_requests/list", {})
+            self.assertEqual(result, {"pullRequests": []})
+            self.assertTrue(gateway.closed)
+            self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(2)])
+
+    def test_persistent_gateway_errors_report_the_last_status_without_the_body(self) -> None:
+        import urllib.error
+
+        errors = [
+            urllib.error.HTTPError("https://sonarcloud.io", code, "Unavailable", {}, io.BytesIO(b"upstream detail"))
+            for code in (503, 502, 504)
+        ]
+        with (
+            mock.patch.object(mod, "_build_https_opener") as build,
+            mock.patch.object(mod.time, "sleep") as sleep,
+        ):
+            build.return_value.open.side_effect = errors
+            with self.assertRaises(mod.SonarApiError) as caught:
+                mod.sonar_get_json("/api/issues/search", {})
+            self.assertEqual(caught.exception.status, 504)
+            self.assertNotIn("upstream detail", str(caught.exception))
+            self.assertTrue(all(error.closed for error in errors))
+            self.assertEqual(sleep.call_args_list, [mock.call(1), mock.call(2)])
+
     def test_retries_resets_during_open_and_read(self) -> None:
         import urllib.error
 
