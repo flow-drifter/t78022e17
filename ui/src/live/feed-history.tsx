@@ -180,6 +180,21 @@ export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): st
   return parts.join(" · ");
 }
 
+/** The lines whose reading the feed's settings decide: names and addresses by themselves. */
+function bareLineRows(parse: ParseSummary): FactRow[] {
+  const rows: FactRow[] = [];
+  const bare = parse.bare_names;
+  if (bare?.names || bare?.suffixes) {
+    rows.push({ label: "Lines that are only a name", value: bareNamesText(bare) });
+  }
+  if (parse.bare_ips) {
+    const ignored = parse.warnings?.BareIp ?? 0;
+    const counts = [fmt(parse.bare_ips), ...(ignored > 0 ? [`${fmt(ignored)} ignored`] : [])];
+    rows.push({ label: "Lines that are only an address", value: counts.join(" · ") });
+  }
+  return rows;
+}
+
 function parseDetailRows(parse: ParseSummary): FactRow[] {
   const rows: FactRow[] = [];
   if (parse.lines !== undefined || parse.rule_lines !== undefined) {
@@ -194,17 +209,7 @@ function parseDetailRows(parse: ParseSummary): FactRow[] {
   if (parse.expires_secs != null && parse.expires_secs > 0) {
     rows.push({ label: "Declared expiry", value: formatSeconds(parse.expires_secs) });
   }
-  const bare = parse.bare_names;
-  if (bare && ((bare.names ?? 0) > 0 || (bare.suffixes ?? 0) > 0)) {
-    rows.push({ label: "Lines that are only a name", value: bareNamesText(bare) });
-  }
-  if (parse.bare_ips) {
-    const ignored = parse.warnings?.BareIp ?? 0;
-    rows.push({
-      label: "Lines that are only an address",
-      value: `${fmt(parse.bare_ips)}${ignored > 0 ? ` · ${fmt(ignored)} ignored` : ""}`,
-    });
-  }
+  rows.push(...bareLineRows(parse));
   const warningText = formatCountRecord(parse.warnings);
   if (warningText) rows.push({ label: "Parse warnings", value: warningText });
   const noticeText = formatCountRecord(parse.notices);
