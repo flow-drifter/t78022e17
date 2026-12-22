@@ -486,10 +486,6 @@ pub(super) struct Parser {
 /// Starts a parser thread reading the text of feed file `blob` of the blob store under
 /// `data_dir`, and for a parser replay the feed's entries too (`survey`; without a file, only
 /// them).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "what one parser thread reads and writes"
-)]
 pub(super) fn spawn_parser(
     fs: FsRef,
     staging: PathBuf,
