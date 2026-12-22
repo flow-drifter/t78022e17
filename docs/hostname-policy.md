@@ -4,8 +4,8 @@ Feed ingestion applies UTS 46 to Unicode names and already encoded A-labels. To 
 IDNA2008, enable **Strict hostnames** in the feed settings, or set
 `format_options.strict_hostnames` to `true` in the feed definition. Changing it re-reads the
 last accepted manual file or provider download. Provider imports are incremental merges. If a provider feed has only accepted imports (or a
-settings replay was rejected), editing `format`, `format_options.domains_as`, or
-`format_options.strict_hostnames` leaves existing entries active, including after a restart.
+settings replay was rejected), editing `format`, `format_options.domains_as`,
+`format_options.bare_ips`, or `format_options.strict_hostnames` leaves existing entries active, including after a restart.
 Future downloads and imports use the saved setting. If imports span both hostname policies,
 an export uses compatible mode so it can carry every active rule. If imports span multiple
 formats or `domains_as` settings, an export remains available for backup and marks
@@ -30,6 +30,50 @@ removals toward the change and large-drop limits.
 
 To check a file before import, run
 `picket-core check-feed --format plain --strict-hostnames names.txt`. The default format is Adblock.
+`--domains-as subdomains` and `--bare-ips ignore` read it with those settings.
+
+## Names and addresses by themselves
+
+A line that is only a name does not say whether its subdomains are meant, and one that is only an
+address may be noise in a list of names. Two format options decide, for each feed:
+
+| Option | Formats | Values |
+|---|---|---|
+| `domains_as` | Plain, Adblock, and the blocked names of Hosts lines | `exact`: the name itself. `subdomains`: everything below it too. |
+| `bare_ips` | Plain, Adblock | `keep`: an IP rule for exactly those addresses. `ignore`: no rule; each run counts the lines as `BareIp`. |
+
+- `subdomains` never widens a single label or a public suffix. `com`, `co.uk` and `github.io` stay
+  exact, since a list that names one does not mean every site below it. The bundled Public Suffix
+  List decides, private suffixes included.
+- A rule that says what it covers keeps that with either setting: `||example.com^`, `*.example.com`,
+  `.example.com`, a hosts line that maps a name to another address, and hosts lines in an Adblock
+  list. `||192.0.2.1^` and sinkhole lines are no bare addresses. `modes.ip: drop` still drops every
+  IP rule.
+- A feed that sets neither option reads as `exact` and `keep`. A new feed stores what it starts
+  with. A manual feed starts with those two. A downloaded one starts with `subdomains` if it is
+  Plain, and ignores bare addresses unless they are at least 80 % of its rule lines. The MISP
+  provider writes indicators only, so its feeds keep `exact` and `keep`.
+- In an Adblock list a dotted name with an underscore or an outer hyphen
+  (`-access-logs-1.net.daraz.com`) is a name too, not text to find in other names. Text that is
+  part of a URL (`_ad.png`, `-ads.js`) stays text: a name must end in a known public suffix and be
+  registrable below it.
+
+## Which format a list has
+
+A provider file without a `format`, such as a list added by its URL, is read whole before its feed
+is added. Names and addresses alone are Plain, address and name rows are Hosts, and one Adblock rule
+anywhere makes the list Adblock, which reads the others as well. A header (`# Format: domains;
+version=1`) decides only between formats the lines allow. A file whose lines do not agree on a
+format is shown as ambiguous and waits for a choice. The file's page has what each format makes of
+it: the rule counts, how many bare names and addresses there are, and examples.
+
+A format that was chosen stays. A later download whose first 500 rules no longer read in it is
+rejected and the accepted entries stay.
+
+Lines that start with `//` are comments in Plain and Hosts lists, a commented-out URL included. A
+network rule or a regex that starts so (`//t100.ru^$third-party`, `//b.*/iframe/*`) is not: it
+counts as an unreadable line there, so the parse-error gate still refuses a list in the wrong
+format. In Adblock lists such lines are the rules they were.
 
 Strict mode checks the original Unicode spelling for NFC and the RFC 5892 character and
 context rules, using the Unicode 17 IDNA2008 derived properties. It accepts ordinary ASCII

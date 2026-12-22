@@ -2611,6 +2611,10 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
     assert_eq!(get_json(&c, "/feeds/hp").await["format"], "hosts");
 }
 
+async fn newest_run(c: &Core, feed: &str) -> Value {
+    get_json(c, &format!("/feeds/{feed}/runs?limit=1")).await["items"][0].clone()
+}
+
 /// The bodies and formats of lists added by URL alone.
 const DETECTED: [(&str, &str, &str, &str, &str); 4] = [
     (
