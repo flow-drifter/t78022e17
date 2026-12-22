@@ -1,0 +1,86 @@
+# Feed-local exceptions on real lists
+
+Measured for issue [#1709](https://github.com/flow-drifter/t78022e17/issues/1709) with the bundle
+format of [decision 0310](../decisions/0310-feed-local-exceptions.md): what the exclusions a block
+carries cost, and whether the bundle decides as each list does alone.
+
+## Conclusion
+
+Exclusions cost next to nothing. In the 114-list mix the exceptions add nine keys to 19,731,652 and no
+measurable memory. A lookup below a block with exclusions costs up to 0.2 µs more; others cost the
+same. No exception lets a name through that its own list blocks, and three leave a block in place that
+their list exempts. Each of the three is reported.
+
+## Setup
+
+- 114 public block lists fetched on 2026-12-22 (28.6 million rules), the corpus of the
+  [capacity baseline](filter-capacity-baseline.md). Seven hold DNS exceptions: 447,128 rules, 334
+  exceptions, of which 206 end in `^|` (names, some with a `*`).
+- x86-64 development machine, release builds.
+- "Without" is the same rules with the exceptions left out.
+
+## Full mix
+
+One bundle of all lists, built by Core and loaded by a test edge as in the baseline, with commit
+`15982532` and the fix for #1727. The baseline is commit `b98c7209`.
+
+| Pattern budget | | Bundle | Name keys | Patterns left out | Rules with exclusions |
+|---:|---|---:|---:|---:|---:|
+| 32 MiB | Baseline | 245.2 MiB | 19,733,392 | 3,203 of 5,106 | |
+| 32 MiB | Feed-local exceptions | 245.6 MiB | 19,731,661 | 2,815 of 4,838 | 8 |
+| 32 MiB | Without exceptions | 245.6 MiB | 19,731,652 | 2,815 of 4,838 | 0 |
+| 224 MiB | Baseline | 262.3 MiB | 19,733,392 | 0 | |
+| 224 MiB | Feed-local exceptions | 261.3 MiB | 19,731,661 | 0 | 8 |
+
+- **Siblings kept:** the nine extra keys are names that a block with exclusions no longer prunes.
+- **Memory:** the bundle with exceptions is 7 kB smaller than the one without, which is packing noise.
+- **Against the baseline:** 268 exception patterns no longer take up the pattern budget, so at 32 MiB
+  120 more block patterns fit, which is the 0.4 MiB. The 1 MiB `overrides.bin` is gone.
+
+A manual feed can't hold an exception its block bundle can't apply, so the harness blanked 33 lines in
+five lists. Those exceptions change nothing in the compiled bundle.
+
+## Lookups and cold storage
+
+The seven lists that hold exceptions, compiled, encoded and matched by the production code. Lookup
+times are medians of 15 rounds of 18,000 lookups.
+
+| Tier | Hot memory, without → with | Hot keys, without → with | Keys with exclusions |
+|---|---:|---:|---:|
+| Hot | 15,735,265 → 15,737,649 B (+2,384) | 241,576 → 241,585 | 20 |
+| Cold | 12,673,368 → 12,674,895 B (+1,527) | 3 → 23 | 20 |
+
+With cold storage the extra hot keys are the narrowed blocks themselves, which stay hot. In the full mix
+another list blocks 12 of the 20 keys outright, so those need no exclusion. The largest set on a real
+block has two exclusions.
+
+| Lookup | Without | With |
+|---|---:|---:|
+| Unrelated name | 811 ns | 813 ns |
+| Below a block with exclusions | 1,090 ns | 1,274 ns |
+
+Exclusions are compared one by one. One block alone takes 0.25 µs with one, 0.58 µs with 16,
+3.2 µs with 128 and 24 µs with 1,024, the most a block carries.
+
+## Decisions
+
+Each list was compiled with feed-local exceptions and again as one list that keeps its exceptions
+as allows, which is how AdGuard reads it. Both were asked about names built from every exception:
+the name itself, five fillings of each `*`, ordinary and unusual labels before it, text after it,
+and every byte value in four positions, 358,778 lookups in all.
+
+- **No unintended pass.**
+- **658 extra blocks, all from three exceptions**: `@@||proto2ad.durasite.net^|` under
+  `*ad.durasite.net^`, `@@||sax.sina.com.cn^|` under `||sax*.sina.`, and `@@||smartpixel.tv` under
+  `/smartpixel.`. The blocks are wildcards, which carry no exclusions.
+- All other `@@||name^|` and `@@|name^|` exceptions decide exactly as before, unusual labels
+  included.
+
+The scan finds 281 exceptions that some name could escape, 195 of them in AdGuard's list, nearly all
+at names like `direct-specific.com.ad.10010.com`. The three above are the only ones that meet a
+block at a name either rule names, so the alert leads with them and is informational for lists that
+have only the others. A scan takes up to 1.0 s for a list.
+
+Saving a list by hand runs the same scan. For AdGuard's 208,616 rules it raises Core's memory by
+138 MiB while it runs, about 690 bytes a rule. A file with more than 500,000 rules and any exception is
+refused before the scan.
