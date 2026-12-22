@@ -108,20 +108,54 @@ that its feeds don't block. One with more exceptions than the scan takes (20,000
 
 ### Which keys an exception edit changes
 
-Every supported exception has one **anchor**, the name all its matches end with. Adding, removing
-or cancelling one can change the feed's blocks at the anchor, at its ancestors and below it, and
-nothing else among the keys. Ancestors are point lookups. A changed ancestor alone need not expand
-to all its descendants: only those a changed pruning state reaches. An address exception changes
-the IP pass, and no exception changes the pattern segment.
+Every supported exception has one **anchor**, the name all its matches end with
+(`exclusion::anchor`). Adding, removing or cancelling one can change the feed's blocks at the
+anchor, above it and below it, and no other key. An incremental build therefore adds to the keys
+its changed entries name:
 
-Until bounded discovery exists, a changed exception in an incremental build makes that build
-compare every key. It still publishes only the keys that differ.
+- the anchor of each changed exception, or of the exception a changed `$badfilter` rule names, with
+  every listed name below it;
+- each name above it with a block that carries exclusions, before or after, a point lookup. Where
+  the block no longer covers the names below it as it did, as when a plain block gets its first
+  exclusion, those names follow.
+
+An exception for an address also reruns the IP pass. No exception changes the patterns segment.
+
+Two cases compare every key. A feed with more than 100,000 exceptions applies none, so passing that
+number, or dropping back below it, changes blocks the edit doesn't name. And past 200,000 names above
+the changed exceptions, looking at each costs more than it saves.
+
+### Versions side by side
+
+A block carries the exclusions of the version its part was built at, and each part reads that
+version's `rich.json`. So while an edge swaps parts, the blocks it holds are blocks of the old or
+the new version, and a name both leave open stays open. No activation layer is needed.
+
+A name both versions block through different keys can pass between two swaps, for example when B
+drops its block of a name as A drops the exception for it. That is so for any block that moves
+from one key to another. It needs an update too large for one publication.
+
+Replay follows the parts. In a record made between two versions, a feed's exceptions apply to that
+feed's blocks of the same version, and a key is read at a version only for a part that version could
+place it in. Two limits remain, because replay reads the feeds' rules and not the published keys:
+
+- With the `auto` tier it can't tell which part a key was in. If the versions give the key different
+  values, the result is incomplete, not a guess.
+- It can report a block that a parent made redundant in the version the key is read at. The edge
+  held no such key, and passes the name while the parent is at the other version.
+
+### How long a version can be explained
+
+A bundle version pins the feed runs it records, so the entries it was built from stay readable while
+the version is kept. Two things end that: retention removes the version, or a member's damaged store
+is rebuilt, which ends what its older runs held. Either way replay answers `unavailable` and names
+the feed; it never reads today's entries instead.
 
 ## Work split
 
 | Issue | Owns |
 | --- | --- |
-| #1709 | The rules above, the format, both compilers, the reference and edge matchers, tier and attribution's view of a key, reports, refusals in manual feeds and lookup exclusions, the console, the version column, and the full comparison as a fallback |
+| #1709 | The rules above, the format, both compilers, the reference and edge matchers, tier and attribution's view of a key, reports, refusals in manual feeds and lookup exclusions, the console, and the version column |
 | #1710 | Bounded discovery of changed keys, parity of incremental and fresh builds, handovers between parts and versions, rollback, and replay across versions and policies |
 
 They merge together: a partly updated bundle must decide as a fresh one.
