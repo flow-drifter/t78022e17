@@ -147,9 +147,9 @@ impl Kind {
 /// Everything a rule holds beyond key, kind and flags, serialised canonically as `value_json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RuleSpec {
-    /// The AdGuard pattern (as urlfilter keeps it) of a rule written in network syntax whose kind
-    /// isn't `pattern` or `regex` (there the key is the pattern). Absent for host rules, hosts
-    /// lines and `plain`/MISP names, which `$badfilter` never touches.
+    /// The AdGuard pattern (as urlfilter keeps it) of a rule written in network syntax whose key
+    /// isn't that pattern: keyed rules, and the regex a hostname glob is stored as. Absent for host
+    /// rules, hosts lines and `plain`/MISP names, which `$badfilter` never touches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
     /// `badfilter` rules: the kind of the rules they target.
@@ -424,10 +424,10 @@ impl Rule {
 
     /// The AdGuard pattern of a rule written in network syntax.
     pub fn adguard_pattern(&self) -> Option<&str> {
-        match self.kind {
-            Kind::Pattern | Kind::Regex => Some(&self.key),
-            _ => self.spec.pattern.as_deref(),
-        }
+        self.spec
+            .pattern
+            .as_deref()
+            .or_else(|| matches!(self.kind, Kind::Pattern | Kind::Regex).then_some(self.key.as_str()))
     }
 
     /// The name of a keyed rule (name, host mapping, IP literal, or a badfilter targeting one).

@@ -36,6 +36,9 @@ pub enum WarnReason {
     /// A line that is only an address or a CIDR block, in a feed that ignores those
     /// ([`BareIps::Ignore`]).
     BareIp,
+    /// A regular expression without the `/…/` that marks one, which AdGuard reads as text no name
+    /// holds. Only one for a domain and its subdomains is read as such ([`crate::bare`]).
+    BareRegex,
 }
 
 /// Something worth knowing about a rule that is kept (it doesn't drop the rule).
@@ -247,8 +250,12 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if let Some(items) = host_rule_items(line, read, DomainsAs::Exact) {
         return Line::Items(items);
     }
-    // 4. Network rule, without an end-of-line comment.
     let line = strip_end_comment(line);
+    // 4. A wildcard hostname or a domain's regex by itself.
+    if let Some(item) = bare_form_item(line, read) {
+        return Line::Items(vec![item]);
+    }
+    // 5. Network rule, without an end-of-line comment.
     let (item, notice) = classify_network_noting(line, in_conditional, false, strict);
     Line::Items(match notice {
         Some(n) => vec![item, Item::Notice(n)],
@@ -423,14 +430,49 @@ pub(crate) fn bare_ip_item(rule: Rule, bare_ips: BareIps) -> Item {
     }
 }
 
-/// The rule of a bare name, an exact one, with the coverage the feed gives those.
+/// The rule of a bare name, or of `*.name`, with the coverage the feed gives those: with
+/// `subdomains` a name covers what is below it, and `*.name` the name too.
 pub(crate) fn bare_name_item(mut rule: Rule, domains_as: DomainsAs) -> Item {
     if domains_as == DomainsAs::Subdomains
         && crate::name::covers_subdomains(&crate::name::reverse_dotted(&rule.key))
     {
-        rule.flags |= Flags::B_SUBS;
+        rule.flags |= Flags::B_EXACT | Flags::B_SUBS;
     }
     Item::Rule(rule)
+}
+
+/// A line of an Adblock list that is only `*.name`, a hostname glob or a domain's regex. With
+/// `$badfilter` it cancels that rule, which the compiler looks for under the same key. `*.name` has to end in a known public suffix: `*.min.js` is
+/// part of a URL.
+fn bare_form_item(line: &str, read: ReadOptions) -> Option<Item> {
+    let (text, cancels) = match line.strip_suffix("$badfilter") {
+        Some(text) => (text, true),
+        None => (line, false),
+    };
+    let below = || {
+        let name = RuleName::parse_with(text.strip_prefix("*.")?, read.strict_hostnames).ok()?;
+        let known = crate::psl::bundled()
+            .trie()
+            .public_suffix_match(name.as_str())
+            .known;
+        let rule = name_rule(&name, Flags::B_SUBS, RuleSpec::default());
+        match bare_name_item(rule, read.domains_as) {
+            Item::Rule(rule) if known && !text.ends_with('.') => Some(rule),
+            _ => None,
+        }
+    };
+    let Some(mut rule) = crate::bare::rule(text, read).or_else(below) else {
+        return crate::bare::is_undelimited_regex(text).then_some(Item::Warning {
+            rule_type: Some(RuleType::Dns),
+            reason: WarnReason::BareRegex,
+        });
+    };
+    rule.spec.pattern = Some(text.to_string());
+    if cancels {
+        rule.spec.target = Some(rule.kind);
+        rule.kind = Kind::Badfilter;
+    }
+    Some(Item::Rule(rule))
 }
 
 /// urlfilter `NewHostRule`. `None` when the line isn't a host rule. `rows`: how the blocked names

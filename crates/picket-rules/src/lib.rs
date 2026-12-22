@@ -44,6 +44,7 @@
 pub mod adguard;
 pub mod analysis;
 pub mod badfilter;
+mod bare;
 pub mod browser;
 pub mod classify;
 pub mod compile;
