@@ -4283,13 +4283,18 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
             .extend(extra.as_object().unwrap().clone());
         json!({"add": [file]})
     };
-    let (st, v) = post(&c, "/feed-providers/wide/files/apply", add(json!({}))).await;
+    let mut bundle = json!({"id": "more", "name": "More", "purpose": "allow", "feeds": []});
+    let (st, v) = post(&c, "/bundles?accept_subdomains=false", bundle.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    // One answer names every place of the request.
+    let both = add(json!({"bundles": ["allow-common", "more"]}));
+    let (st, v) = post(&c, "/feed-providers/wide/files/apply", both).await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["error"]["code"], "subdomains_review", "{v}");
     assert_eq!(
         v["error"]["details"],
         json!({"total": 1, "feeds": [{"feed": "wide", "names": null,
-               "places": [{"role": "allow", "bundle": "allow-common"}]}]})
+               "places": [{"role": "allow", "bundle": "allow-common"}, {"role": "allow", "bundle": "more"}]}]})
     );
     let model = c.state.config.model().await.unwrap();
     assert!(!model.feeds.contains_key("wide"), "nothing is added");
@@ -4310,9 +4315,6 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
     );
 
     // The option goes with the others a save takes.
-    let mut bundle = json!({"id": "more", "name": "More", "purpose": "allow", "feeds": []});
-    let (st, v) = post(&c, "/bundles?accept_subdomains=false", bundle.clone()).await;
-    assert_eq!(st, StatusCode::CREATED, "{v}");
     bundle["feeds"] = json!([{"feed": "wide"}]);
     let revision = get_json(&c, "/bundles/more").await["revision"].clone();
     let path = format!(

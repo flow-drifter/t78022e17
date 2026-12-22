@@ -58,6 +58,24 @@ describe("the review of the subdomains a save lets through", () => {
     await waitFor(() => expect(screen.queryByText("Let subdomains through?")).toBeNull());
   });
 
+  it("looks again, before it sends the accepted save, whether the entity changed meanwhile", async () => {
+    const sent = core();
+    let changed = false;
+    const check = async () => {
+      if (changed) throw new Error("changed elsewhere");
+    };
+    let saved: Promise<unknown> = Promise.resolve();
+    act(() => {
+      saved = updateEntity("bundles", "passes", body, {}, check);
+      saved.catch(() => undefined);
+    });
+    const accept = await screen.findByRole("button", { name: "Accept and save" });
+    changed = true;
+    fireEvent.click(accept);
+    await expect(saved).rejects.toThrow("changed elsewhere");
+    expect(sent()).toEqual([["PUT", null, body]]);
+  });
+
   it("saves nothing when it is cancelled", async () => {
     const sent = core();
     let saved: Promise<unknown> = Promise.resolve();

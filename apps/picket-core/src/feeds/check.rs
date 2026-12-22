@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 use super::ingest::{DownloadInput, Work};
 use super::schedule::{self, learner::Obs};
 use super::store::{self, CheckRecord, FeedState, RunRow};
-use super::types::{IngestParams, RunStatus};
+use super::types::RunStatus;
 use super::{Cause, metrics, stale};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
 use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
@@ -201,8 +201,6 @@ pub(crate) struct FeedBefore {
     pub newest_blob: Option<String>,
     pub mean_unchanged_bytes: Option<f64>,
     pub source: Option<store::StoredSource>,
-    /// Another parser version read the feed's entries ([`super::replay`]).
-    pub outdated: bool,
 }
 
 pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
@@ -216,14 +214,12 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp
         |r| r.get(0),
     )?;
     let source = store::stored_source(c, f)?;
-    let outdated = store::latest_applied(c, f)?.is_some_and(|r| super::replay::outdated(&r));
     Ok(FeedBefore {
         st,
         newest_download,
         newest_blob,
         mean_unchanged_bytes,
         source,
-        outdated,
     })
 }
 
@@ -2348,19 +2344,13 @@ async fn on_unchanged(
     // `confirm_after`, and this wasn't the `http` Range rung. No wait confirms one held because the
     // new parser or new settings let more through, while the feed's entries are still what the
     // earlier ones made and the bundles that need it are the ones it was judged by.
-    let parser_held = match matched
-        .as_ref()
-        .filter(|m| m.gate.as_deref() == Some(super::ingest::PARSER_SCOPE))
-    {
+    let parser_held = match &matched {
         Some(m) => {
-            let (f, want) = (feed.clone(), IngestParams::of(fc.def));
-            let edited = state
+            let (f, m, modules) = (feed.clone(), m.clone(), state.config.modules.clone());
+            state
                 .db
-                .read(move |c| super::replay::settings_differ(c, &f, &want))
-                .await?;
-            let model = state.config.model().await?;
-            let scope = super::types::ReplayScope::of(&model, &feed, before.outdated);
-            (before.outdated || edited) && m.judged_scope() == Some(&scope)
+                .read(move |c| super::replay::waits_for_admin(c, &modules, &f, &m))
+                .await?
         }
         None => false,
     };

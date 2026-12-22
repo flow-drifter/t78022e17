@@ -138,6 +138,8 @@ The same save with `accept_subdomains=true` goes through, or the feed can read i
 - The check compares every feed's places before and after the change, in the transaction that saves
   it. So it does not matter whether the feed, the bundle, the provider or the profile is edited last,
   and a place accepted before is not asked for again.
+- A request that changes several bundles is reviewed as a whole, so its answer names every place that
+  accepting it opens.
 - A feed counts by its settings and by those its entries were read with, so one that was just set to
   exact names is asked about until its file has been read again.
 - An edit of the feed itself is held instead, since its run can show the changes. Only a feed that

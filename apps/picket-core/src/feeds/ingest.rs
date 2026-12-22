@@ -1155,7 +1155,12 @@ impl IngestJob {
         };
         match &self.work {
             Work::Reingest if blob.is_none() => return Ok(false),
-            Work::Replay { .. } if due.is_none() => return Ok(false),
+            Work::Replay { .. } if due.is_none() => {
+                // The bundles that needed the review may have let the feed go: an edit is then read
+                // without one.
+                self.state.feeds.recheck_when_free(&self.feed);
+                return Ok(false);
+            }
             Work::Confirm { .. }
                 if existing
                     .as_ref()
@@ -1198,6 +1203,7 @@ impl IngestJob {
         // checked again against it: an edit between the two reads can't let the import run
         // under settings it wasn't checked against (#136).
         let feed2 = feed.clone();
+        let looked_up_for = due.is_some().then(|| params.clone());
         let check_gen = import_id
             .map(|(_, source_gen)| source_gen)
             .or_else(|| self.work.source_gen());
@@ -1226,6 +1232,10 @@ impl IngestJob {
                     }
                     return Ok::<_, anyhow::Error>(None);
                 };
+                // Edited since the replay was looked up: what an admin approved is not this.
+                if looked_up_for.is_some_and(|p| p != IngestParams::of(&def)) {
+                    return Ok(None);
+                }
                 let (attempts, import) = match import_id {
                     Some((id, sgen)) => {
                         let Some(row) =
@@ -1268,7 +1278,10 @@ impl IngestJob {
             .await?;
         let Some((run_id, attempts, dir, def, import, confirmed_fmt, source_gen)) = run_id else {
             tracing::info!(feed = %self.feed, kind = self.work.kind(),
-                "the feed was deleted or its source changed since this run was queued; nothing to do");
+                "the feed was deleted or edited, or its source changed, since this run was queued; nothing to do");
+            if due.is_some() {
+                self.state.feeds.recheck_when_free(&self.feed);
+            }
             return Ok(false);
         };
         self.guard.set_run(run_id);
@@ -2204,6 +2217,8 @@ impl IngestJob {
         let replaying = replayed.is_some();
         let set_up_for = run.def.clone();
         let scope = run.scope.take();
+        let source_applied = applied && source_run;
+        let (other_settings, first) = (run.other_settings, run.entries_version.is_none());
         let approved = match &self.work {
             Work::Replay { approve } => *approve,
             _ => None,
@@ -2335,6 +2350,18 @@ impl IngestJob {
                     && *judged != Scope::read(tx, &modules, &feed, outdated)?
                 {
                     return Err(anyhow::Error::new(StaleReplay));
+                }
+                // Not reviewed, since no bundle needed it or there was nothing to compare with. One
+                // may have taken the feed since, on what its settings and entries were then.
+                if scope.is_none() && source_applied {
+                    let unlike = other_settings
+                        || (first
+                            && crate::config::store::load_feed(tx, &feed)?.is_some_and(|d| {
+                                IngestParams::of(&d).reads_differently(&IngestParams::of(&set_up_for))
+                            }));
+                    if unlike && Scope::read(tx, &modules, &feed, outdated)?.any() {
+                        return Err(anyhow::Error::new(StaleReplay));
+                    }
                 }
                 // The store (docs/decisions/0003-feed-storage.md, A feed run, step 7): the delta
                 // after the feed's segments and the new head. A store closed with its feed, or
@@ -2657,7 +2684,7 @@ impl IngestJob {
                         }
                         // What waits, as `FeedStatus.pending_update` says it (#126).
                         let mut details = json!({"run": reported_id, "status": status.as_str(), "gate": gate, "reason": error});
-                        match super::pending::read(tx, &feed, &update_gates, is_download_feed) {
+                        match super::pending::read(tx, &modules, &feed, &update_gates, is_download_feed) {
                             Ok(pending) => details["pending_update"] = json!(pending),
                             // A damaged download cannot undo an unrelated import's terminal rejection.
                             Err(e) if work_is_import && gate == Some("import_stale") && e.downcast_ref().is_some_and(unreadable_value) => {}
