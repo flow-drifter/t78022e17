@@ -9,7 +9,7 @@ use picket_rules::formats::PARSER_VERSION;
 type Row = testkit::Row;
 
 /// Starts core again on what `c` stored.
-async fn start_again(
+pub(super) async fn start_again(
     c: Core,
     srv: Option<&TestServer>,
     time: Option<&picket_core::clock::ManualTime>,
@@ -34,7 +34,7 @@ async fn start_again(
 }
 
 /// Another parser version read every run of `feed` so far.
-async fn outdate(c: &Core, feed: &str, version: i64) {
+pub(super) async fn outdate(c: &Core, feed: &str, version: i64) {
     exec(
         c,
         &format!("UPDATE feed_runs SET parser_version = {version} WHERE feed_id = '{feed}'"),
@@ -66,7 +66,7 @@ async fn misread(c: &Core, feed: &str) {
     testkit::put(&c.state, feed, None, recs).await.unwrap();
 }
 
-async fn replayed(c: &Core, feed: &str) -> Value {
+pub(super) async fn replayed(c: &Core, feed: &str) -> Value {
     wait_until("the parser replay", || async {
         newest_run(c, feed).await["kind"] == "replay" && !c.state.feeds.is_busy(feed)
     })
@@ -980,13 +980,13 @@ async fn a_bundle_builds_once_after_its_feeds_settle() {
     );
 }
 
-async fn put_bundle(c: &Core, id: &str, purpose: &str, feeds: &[&str]) {
+pub(super) async fn put_bundle(c: &Core, id: &str, purpose: &str, feeds: &[&str]) {
     let members: Vec<Value> = feeds.iter().map(|f| json!({"feed": f})).collect();
     let body = json!({"id": id, "name": id, "purpose": purpose, "feeds": members});
     common::bundles::put_entity(c, "bundles", id, body).await;
 }
 
-async fn parser_replay(c: &Core, feed: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn parser_replay(c: &Core, feed: &str, body: Value) -> (StatusCode, Value) {
     let r = ui(c, Method::POST, &format!("/feeds/{feed}/parser-replay"))
         .json(&body)
         .send()
@@ -995,7 +995,7 @@ async fn parser_replay(c: &Core, feed: &str, body: Value) -> (StatusCode, Value)
     (r.status(), r.json().await.unwrap())
 }
 
-async fn parser_status(c: &Core, feed: &str) -> Value {
+pub(super) async fn parser_status(c: &Core, feed: &str) -> Value {
     get_json(c, &format!("/feeds/{feed}/status")).await["parser"].clone()
 }
 

@@ -14,7 +14,9 @@ it.
 
 Picket deliberately validates literal A-labels with the same UTS 46 policy as Unicode feed text.
 Urlfilter’s eight-byte minimum misclassifies short valid labels such as `xn--9ca` (é). Picket
-classifies valid short literals as names and reports invalid literal encodings as line errors.
+classifies valid short literals as names. A block of an ASCII name with an invalid encoding is skipped
+and counted (`InvalidPunycode`), or blocks the name as written with
+`format_options.literal_punycode`. In any other place an invalid literal is a line error.
 The per-feed strict hostname option adds RFC 5891–5893 validation. Both choices apply at ingestion.
 
 urlfilter reads a line that is neither a rule nor a host name as text to find anywhere in a name or
@@ -39,10 +41,26 @@ others (the corpus groups marked `(picket)` check them):
   it. urlfilter finds its text in no name. Other regexes without slashes are dropped and counted
   (`BareRegex`).
 
+Picket reads three more lines as blocks where urlfilter finds nothing to match in a DNS name:
+
+- `||host/`, with or without DNS options, is `||host^`: every URL of a site starts with that slash.
+  `0.0.0.0 host/` is `0.0.0.0 host`. An exception, a rewrite, a path, or `host/` by itself in an
+  Adblock list is read as before. A `$badfilter` still has to have the same text, slash included.
+- `0 name` is `0.0.0.0 name`.
+- With `format_options.all_as_dns`, off by default, `||name^$all` (with `$important` or not) is a DNS
+  rule besides the browser rule it always is. `||name^$badfilter` does not cancel it,
+  `||name^$all,badfilter` does.
+
+A downloaded list differs from what a person writes in its hosts rows. The rest of `127.0.0.0/8`,
+`0.0.0.1` and `::1` block there too, and names a hosts file gives its own computer (`localhost`,
+`ip6-loopback`, …) are skipped and counted as `LocalName`. The comparisons below read every list as
+one a person wrote, which is AdGuard's reading.
+
 `format_options.domains_as: subdomains` makes a bare name or hostname with stars of an Adblock or
 Plain list, or a blocked name of a Hosts list, cover its subdomains too, and `*.name` its name, where
 urlfilter reads the name alone. It never does that for a single label or a public suffix (`com`,
-`github.io`). Rules that give their own coverage keep it. The default, `exact`, is AdGuard's reading, and the comparisons below use it.
+`github.io`). Rules that give their own coverage keep it. The default, `exact`, is AdGuard's reading,
+and the comparisons below use it.
 
 ## 1. The differential test (`tests/urlfilter_parity.rs`)
 
@@ -288,6 +306,11 @@ On 2026-12-04, `live-parity.sh` with golibs v0.35.21 matched all 92,213 decision
 metric. The response comparison passed and the 40,000 Go regexes produced zero mismatches.
 All 55,852 queries across the five lists in snapshot `d4f2d526833303df` agreed. Regenerating
 all three expectation tables produced the same SHA-256 digests.
+
+Live run on 2026-12-22 (parser version 4, top-lists snapshot `ce2b5ca20e5f705a`): main 92,220 /
+92,220, normalisation 81 of 135 with exactly the listed deviations, the response phase and the Go
+regexes without a mismatch, and every top list at 100.0000 % (56,051 queries). The recorded tables did
+not change.
 
 Live run on 2026-12-22 (parser version 3, top-lists snapshot `ce2b5ca20e5f705a`): main 92,220 /
 92,220, normalisation 76 of 123 with exactly the listed deviations, the response phase and the Go

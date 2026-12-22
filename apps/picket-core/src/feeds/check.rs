@@ -1916,7 +1916,7 @@ fn preview<R: std::io::BufRead>(
 ) -> Result<FormatPreview> {
     let format_options = super::select::starting_options(module, format, Some(addresses_only));
     let cfg = picket_rules::formats::ParseConfig {
-        read: format_options.read(),
+        read: format_options.read(true),
         ..picket_rules::formats::ParseConfig::new(
             super::types::to_rules_format(format),
             Default::default(),

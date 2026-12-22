@@ -688,7 +688,11 @@ fn exact(name: &str, domains_as: DomainsAs, strict: bool) -> Line {
     if bare.is_empty() || bare.parse::<IpAddr>().is_ok() {
         return unconverted();
     }
-    match plain_token(name, domains_as, strict) {
+    let read = ReadOptions {
+        strict_hostnames: strict,
+        ..ReadOptions::default()
+    };
+    match plain_token(name, domains_as, read) {
         Item::Rule(r) => Line::Items(vec![Item::Rule(r)]),
         _ => unconverted(),
     }

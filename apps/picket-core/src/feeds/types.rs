@@ -57,6 +57,10 @@ pub struct IngestParams {
     /// The options the format has, with their defaults filled in.
     #[serde(flatten)]
     pub format_options: FormatOptions,
+    /// The files come from a provider. A manual feed's hosts rows are read as their author wrote
+    /// them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub downloaded: bool,
     /// The stored view can still contain entries from another hostname policy after a
     /// partial merge. Carried by the accepted run until a full listing reconciles it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -90,6 +94,7 @@ impl IngestParams {
     pub fn of(f: &FeedDef) -> Self {
         Self {
             format_options: f.format_options.effective(f.format),
+            downloaded: !f.is_manual(),
             mixed_hostname_policies: false,
             mixed_format_settings: false,
             replay_from: None,
@@ -177,6 +182,11 @@ impl IngestParams {
             client_rules: c(self.rule_policy.client_rules),
             browser_changes: c(self.rule_policy.browser_changes),
         }
+    }
+
+    /// How the parser reads the feed's files.
+    pub fn read(&self) -> picket_rules::formats::ReadOptions {
+        self.format_options.read(self.downloaded)
     }
 
     pub fn rules_format(&self) -> picket_rules::formats::Format {
@@ -290,6 +300,9 @@ pub struct ParseSummary {
     /// The lines `format_options.bare_ips` applies to, kept or ignored.
     #[serde(skip_serializing_if = "is_zero")]
     pub bare_ips: u64,
+    /// The names of `||name^$all` rules, which `format_options.all_as_dns` applies to.
+    #[serde(skip_serializing_if = "AllRules::is_empty")]
+    pub all_rules: AllRules,
     /// Rules kept that are worth a look, by reason (`BroadBrowser`: a browser rule with no
     /// restriction whose pattern matches most requests). They are entries like any other.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -328,6 +341,27 @@ pub struct BareNames {
     pub samples: Vec<String>,
     /// The first few of `suffixes`.
     pub suffix_samples: Vec<String>,
+}
+
+/// The names of a file's `||name^$all` rules: what `format_options.all_as_dns` blocks in DNS too,
+/// with everything below each name and what has it as a CNAME target.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct AllRules {
+    /// Rules without `$important`.
+    pub names: u64,
+    /// Rules with it: only an exception that is important too undoes one.
+    pub important: u64,
+    /// The first few of `names`.
+    pub samples: Vec<String>,
+    /// The first few of `important`.
+    pub important_samples: Vec<String>,
+}
+
+impl AllRules {
+    pub fn is_empty(&self) -> bool {
+        self.names == 0 && self.important == 0
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -440,6 +474,12 @@ impl ParseSummary {
                 suffix_samples: s.bare_names.suffix_samples.clone(),
             },
             bare_ips: s.bare_ips,
+            all_rules: AllRules {
+                names: s.all_rules.names,
+                important: s.all_rules.important,
+                samples: s.all_rules.samples.clone(),
+                important_samples: s.all_rules.important_samples.clone(),
+            },
             root_snapshot: s
                 .notices
                 .contains_key("UndelegatedTld")

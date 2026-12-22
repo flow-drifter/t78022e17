@@ -173,6 +173,10 @@ pub struct RuleSpec {
     /// the identity `$badfilter` compares (urlfilter `negatesBadfilter`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_types: Vec<String>,
+    /// The DNS block of a `$all` rule ([`crate::formats::ReadOptions::all_as_dns`]). Part of the
+    /// identity `$badfilter` compares: `||d^$badfilter` is not about `||d^$all`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_all: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnstype: Option<DnsTypeCond>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

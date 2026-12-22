@@ -5,7 +5,8 @@ IDNA2008, enable **Strict hostnames** in the feed settings, or set
 `format_options.strict_hostnames` to `true` in the feed definition. Changing it re-reads the
 last accepted manual file or provider download. Provider imports are incremental merges. If a provider feed has only accepted imports (or a
 settings replay was rejected), editing `format`, `format_options.domains_as`,
-`format_options.bare_ips`, or `format_options.strict_hostnames` leaves existing entries active, including after a restart.
+`format_options.bare_ips`, `format_options.literal_punycode`, `format_options.all_as_dns`, or
+`format_options.strict_hostnames` leaves existing entries active, including after a restart.
 Future downloads and imports use the saved setting. If imports span both hostname policies,
 an export uses compatible mode so it can carry every active rule. If imports span multiple
 formats or `domains_as` settings, an export remains available for backup and marks
@@ -30,7 +31,8 @@ removals toward the change and large-drop limits.
 
 To check a file before import, run
 `picket-core check-feed --format plain --strict-hostnames names.txt`. The default format is Adblock.
-`--domains-as subdomains` and `--bare-ips ignore` read it with those settings.
+`--domains-as subdomains`, `--bare-ips ignore`, `--literal-punycode` and `--all-as-dns` read it with
+those settings, and `--downloaded` reads hosts rows as those of a provider's list.
 
 ## Names and addresses by themselves
 
@@ -92,6 +94,55 @@ and are no parse errors, however many there are.
 of the name must be escaped, or the regex would match other names too. Other regexes need slashes in
 an Adblock list (`/^ad[0-9]+\./`). Without them they are no rule: an Adblock list counts them as
 `BareRegex` warnings, a Plain one as unreadable lines.
+
+## Hosts rows
+
+A row `address name…` blocks its names or answers them with the address. `0.0.0.0`, `0`, `127.0.0.1`
+and `::` always block. In a list from a provider the other addresses that lead nowhere do too:
+`0.0.0.1`, the rest of `127.0.0.0/8`, and `::1`. A manual feed keeps those as answers, since a person
+who writes `127.0.0.2 printer.lan` means it. Any other address is an answer in both, and
+`rule_policy.redirects` says whether the feed keeps it.
+
+A list from a provider also skips the names a hosts file gives its own computer, whatever their
+address: `local`, `localhost`, `localhost.localdomain`, `ip6-localhost`, `ip6-loopback`,
+`ip6-localnet`, `ip6-mcastprefix`, `ip6-allnodes`, `ip6-allrouters` and `ip6-allhosts`, and the row
+`0.0.0.0 0.0.0.0`. Each run counts them as `LocalName`. Other names of the same row stay, and so do
+names that only contain one of these, such as `localhost8000.fun`.
+
+An export writes a row that blocks with one of the other addresses as `0.0.0.0 name`, so it blocks in
+a manual feed too.
+
+One slash after a name says nothing more than the name: `0.0.0.0 millida.net/`, `millida.net/` in a
+Plain or Hosts list, and `||millida.net/` block `millida.net`. `||host/ads`, `@@||host/` and URLs keep
+their meaning.
+
+## Names that are not valid Punycode
+
+Some lists have names such as `xn--2022kirazhesapavantajlari-1p5o.ml`, whose `xn--` label no
+internationalized name encodes to. DNS carries them all the same. They are skipped by default, and each
+run counts them as `InvalidPunycode`. With `format_options.literal_punycode` a block of such a name
+matches it as written. This covers ASCII names that fit DNS lengths, in blocks only. Exceptions,
+redirects and their targets, and Unicode names, are checked as before, and `strict_hostnames` refuses
+every invalid name.
+
+## `$all` rules
+
+`||example.com^$all` blocks a whole site in browsers, pop-ups and the page itself included. It is a
+browser rule, so it adds nothing to DNS. With `format_options.all_as_dns` it is a DNS block as well, and
+the browser rule stays. The option is off until someone turns it on for a feed. An update of Picket
+or a parser replay never does.
+
+Before turning it on, look at **$all rules for a whole name** in the feed's last update, or at the
+preview of a provider's file. It has the number of such names with examples, and those with
+`$important` apart. In DNS each of them blocks:
+
+- the name and everything below it;
+- every site whose CNAME leads there, which can be many for a CDN (`||cloudflare.net^$important,all`);
+- with `$important`, also what an exception of the list without `$important` would let through.
+
+Only `||name^$all` and `||name^$important,all` count, in either order. A rule with a path, a wildcard, a
+port or any other option (`$all,domain=…`, `$third-party`, `$xhr`), an exception, and a rule between
+`!#if` and `!#endif` stay in browsers. `||name^$all,badfilter` takes back the rule it names.
 
 ## Which format a list has
 

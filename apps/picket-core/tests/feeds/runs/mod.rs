@@ -433,6 +433,7 @@ async fn save_and_run(c: &Core, feed: &str, n: i64, text: String) {
     .await;
 }
 
+mod block_syntax;
 mod checks;
 mod edits_and_deletions;
 mod holds;

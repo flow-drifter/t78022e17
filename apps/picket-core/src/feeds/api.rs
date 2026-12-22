@@ -4060,6 +4060,14 @@ pub struct ImportSettingsQuery {
     /// The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an
     /// export's, or than the feed's: 422 (field format_options).
     pub bare_ips: Option<crate::config::model::BareIps>,
+    /// The format_options.literal_punycode of a plain, adblock or hosts list. Another than an
+    /// export's, or than the feed's: 422 (field format_options).
+    #[serde(default, deserialize_with = "query_bool")]
+    pub literal_punycode: Option<bool>,
+    /// The format_options.all_as_dns of an adblock list. Another than an export's, or than the
+    /// feed's: 422 (field format_options).
+    #[serde(default, deserialize_with = "query_bool")]
+    pub all_as_dns: Option<bool>,
     /// Apply IDNA2008 validation to the feed’s literal hostnames.
     #[serde(default, deserialize_with = "query_bool")]
     pub strict_hostnames: Option<bool>,
@@ -4091,6 +4099,8 @@ impl ImportSettingsQuery {
             format: self.format,
             domains_as: self.domains_as,
             bare_ips: self.bare_ips,
+            literal_punycode: self.literal_punycode,
+            all_as_dns: self.all_as_dns,
             strict_hostnames: self.strict_hostnames,
             category: self.category,
             redirects: self.redirects,

@@ -2968,6 +2968,16 @@ fn feed_setting_rules(o: &mut Out, id: &str, f: &FeedDef) {
             f.format_options.bare_ips.is_some(),
             read.bare_ips.is_some(),
         ),
+        (
+            "literal_punycode",
+            f.format_options.literal_punycode.is_some(),
+            read.literal_punycode.is_some(),
+        ),
+        (
+            "all_as_dns",
+            f.format_options.all_as_dns.is_some(),
+            read.all_as_dns.is_some(),
+        ),
     ] {
         if set && !reads {
             o.err(

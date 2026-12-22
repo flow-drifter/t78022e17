@@ -164,7 +164,7 @@ fn permitted(label: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::classify::{ErrorReason, Item, Line};
+    use crate::classify::{ErrorReason, Item, Line, WarnReason};
     use crate::formats::{Format, ReadOptions, parse_line_with};
     use crate::rule::Kind;
 
@@ -376,11 +376,18 @@ mod tests {
                     format!("||ok.example^$dnsrewrite=NOERROR;CNAME;{bad}"),
                     format!("||ok.example^$domain={bad}"),
                 ] {
-                    assert_eq!(
-                        item(Format::Adblock, &line, strict),
-                        Item::Error(ErrorReason::BadName),
-                        "{line}"
-                    );
+                    // DNS carries the encoded ones as they are: a block of one is skipped as that.
+                    let block = !line.contains('$') || line.ends_with("$important");
+                    let literal = !strict && bad.is_ascii() && block;
+                    let want = if literal {
+                        Item::Warning {
+                            rule_type: Some(crate::RuleType::Dns),
+                            reason: WarnReason::InvalidPunycode,
+                        }
+                    } else {
+                        Item::Error(ErrorReason::BadName)
+                    };
+                    assert_eq!(item(Format::Adblock, &line, strict), want, "{line}");
                 }
             }
         }
