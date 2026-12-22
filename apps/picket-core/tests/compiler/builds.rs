@@ -2754,3 +2754,59 @@ async fn paged_ip_fold_preserves_coverage_across_empty_compiled_groups() {
         );
     }
 }
+
+/// A re-rank of unchanged feeds counts no changed key, though it looks at every key and finds the
+/// listed names below them again, in memory or spilled: the cancellation scan and its warnings
+/// then stand as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_re_rank_of_unchanged_feeds_counts_no_changed_key() {
+    let c = core().await;
+    c.state.keys.set_spill_limits(SpillLimits {
+        changed_bytes: 512,
+        ..SpillLimits::default()
+    });
+    manual_feed(&c, "rr", json!({"format": "hosts"})).await;
+    let mut text = String::new();
+    for i in 0..100 {
+        text.push_str(&format!("0.0.0.0 p{i}.example\n0.0.0.0 c.p{i}.example\n"));
+    }
+    save(&c, "rr", &text).await;
+    put_entity(
+        &c,
+        "bundles",
+        "rrb",
+        json!({"id": "rrb", "name": "rrb", "hot_max_mib": 1, "feeds": [{"feed": "rr", "tier": "auto"}]}),
+    )
+    .await;
+    build(&c, "rrb").await.unwrap();
+    assert_eq!(c.state.keys.head_rows("rrb").unwrap().len(), 200);
+    common::idle(&c).await;
+
+    let mut events = c.state.compiler.events();
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "rrb",
+        picket_core::compiler::Request {
+            rerank: true,
+            force: true,
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P0,
+    );
+    common::wait::next_build(&c, &mut events, "rrb").await;
+    let stats: String = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT stats_json FROM bundle_builds WHERE bundle_id = 'rrb'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["mode"], "incremental", "{stats}");
+    assert_eq!(stats["changed_keys"], 0, "{stats}");
+}

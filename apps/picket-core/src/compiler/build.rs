@@ -1218,8 +1218,8 @@ impl BuildJob {
         Ok(())
     }
 
-    /// Adds keys to the build's changed keys; returns what [`BuildKeys::add_changed`] does.
-    async fn add_changed(&mut self, keys: Vec<String>) -> Result<usize> {
+    /// Adds keys to the build's changed keys.
+    async fn add_changed(&mut self, keys: Vec<String>) -> Result<()> {
         let bundle = self.bundle.clone();
         let keyset = self.cx.keys.clone();
         let fresh = self.ctx()?.mode == Mode::Fresh;
@@ -1227,7 +1227,8 @@ impl BuildJob {
         self.cx
             .db
             .read(move |c| keyset.build(c, &bundle, fresh).add_changed(&keys))
-            .await
+            .await?;
+        Ok(())
     }
 
     /// Adds each changed key's listed descendants (bundles.md §2 "Changed keys": a prefix scan of
@@ -1340,9 +1341,26 @@ impl BuildJob {
         Ok(Phase::Above)
     }
 
-    /// Adds descendants found by an expand step to the changed keys.
+    /// Adds descendants found by an expand step to the changed keys, but for those already among
+    /// them: they are no change, and the cancellation scan asks whether there was any.
     async fn insert_descendants(&mut self, keys: Vec<String>) -> Result<()> {
-        let n = self.add_changed(keys).await?;
+        let bundle = self.bundle.clone();
+        let keyset = self.cx.keys.clone();
+        let fresh = self.ctx()?.mode == Mode::Fresh;
+        let n = self
+            .cx
+            .db
+            .read(move |c| {
+                let build = keyset.build(c, &bundle, fresh);
+                let mut new = Vec::new();
+                for k in keys {
+                    if !build.is_changed(&k)? {
+                        new.push(k);
+                    }
+                }
+                build.add_changed(&new)
+            })
+            .await?;
         self.ctx()?.stats.changed_keys += n as u64;
         Ok(())
     }
