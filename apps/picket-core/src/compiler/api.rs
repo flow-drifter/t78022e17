@@ -10,7 +10,7 @@
 //! | `GET bundles/{id}/public-suffixes?feed=…` | every public suffix the bundle blocks below the top level, per feed, with its rules and lines (the full list behind each grouped warning, #49; cursor pagination) |
 //! | `GET bundles/{id}/cancellations?feed=…` | every exception or `$badfilter` rule that cancels rules of other feeds of the bundle, per feed, with its line, count and sample (the full list behind each grouped warning, #1345; cursor pagination) |
 //! | `POST bundles/{id}/build` | build now (heavy lane, P0) |
-//! | `GET bundles/{id}/explain?name=…&qtype=…&source_addr=…&client=…&tags=…` | how the bundle's current rules decide a name or address, with picket-rules' reference matcher |
+//! | `GET bundles/{id}/explain?name=…&value_type=…&qtype=…&source_addr=…&client=…&tags=…` | how the bundle's current rules decide a name or address, with picket-rules' reference matcher |
 //!
 //! Text from feeds (rule text) is returned as data; the UI renders it as text only (core.md §12).
 
@@ -284,11 +284,22 @@ pub struct Cancellations {
     pub scanned: bool,
 }
 
-/// `?name=…&qtype=…&source_addr=…&client=…&tags=…`
+/// What `name` is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExplainValueType {
+    Name,
+    Address,
+}
+
+/// `?name=…&value_type=…&qtype=…&source_addr=…&client=…&tags=…`
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct ExplainQuery {
     /// A DNS name, or an address (matched as an answer address).
     pub name: String,
+    /// What `name` is: a CNAME or service target can be spelled like an address (`1.2.3.4`), and IP
+    /// rules don't apply to it. Without it, text that reads as an address is one.
+    pub value_type: Option<ExplainValueType>,
     /// The query type (default A).
     pub qtype: Option<String>,
     /// The client's address ($client).
@@ -1075,7 +1086,14 @@ async fn explain(
         ),
         None => None,
     };
-    let ip: Option<IpAddr> = name.parse().ok();
+    let ip: Option<IpAddr> = match q.value_type {
+        Some(ExplainValueType::Name) => None,
+        Some(ExplainValueType::Address) => Some(
+            name.parse()
+                .map_err(|_| ApiError::bad_request("name: an address, as value_type says"))?,
+        ),
+        None => name.parse().ok(),
+    };
     let entries = s.entries.clone();
     let head = q.head.clone().filter(|h| !h.is_empty());
     // A record's 16 characters at least: a shorter prefix could name any of several versions.

@@ -294,6 +294,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     expect(checks[0]).toHaveTextContent(/SVCB\/HTTPS address hint .+ \(HTTPS\)$/);
     const hintCalls = api.calls.filter((c) => c.path === "/bundles/block-common/explain" && c.query.get("name") === "192.0.2.7");
     expect(hintCalls.map((c) => c.query.get("qtype"))).toEqual(["HTTPS"]);
+    expect(hintCalls.map((c) => c.query.get("value_type"))).toEqual(["address"]);
   });
 
   it("reports removed profiles, unavailable inputs with retry, and failed bundle checks without claiming a clean result", async () => {
@@ -1207,6 +1208,7 @@ describe("Query inspector deciding-bundle explain question type (#1508)", () => 
       for (const q of [recorded, current]) {
         expect(q.get("name")).toBe("tracker.cname.example");
         expect(q.get("qtype")).toBe("CNAME");
+        expect(q.get("value_type")).toBe("name");
       }
       // The `$dnstype=CNAME` rule that decided is shown, not a false "no match".
       expect(screen.getByText(cnameOnlyRule)).toBeInTheDocument();
@@ -1257,6 +1259,55 @@ describe("Query inspector deciding-bundle explain question type (#1508)", () => 
     for (const q of [recorded, current]) {
       expect(q.get("name")).toBe(name);
       expect(q.get("qtype")).toBe(qtype);
+      expect(q.get("value_type")).toBe(reason.stage === "answer_ip" ? "address" : "name");
     }
+  });
+
+  it("explains a target and a hint with the same text apart, and caches each on its own (#1688)", async () => {
+    const value = "198.51.100.7";
+    const target = decidedDetail("2026112401_e-home_boot1_403", "svc.example", "HTTPS", { step: 5, stage: "svcb", value });
+    const hint = decidedDetail("2026112401_e-home_boot1_404", "svc.example", "HTTPS", { step: 5, stage: "svcb_hint", value });
+    const range = "198.51.100.0/24";
+    const api = mockApi(
+      inspectorRoutes(target, [
+        { method: "GET", path: `/logs/${hint.id}`, body: () => hint },
+        {
+          method: "GET",
+          path: "/bundles/block-common/explain",
+          // An address range, as Core applies it: to addresses only.
+          body: (c: Call) => {
+            const matched = c.query.get("value_type") !== "name";
+            return {
+              bundle: "block-common",
+              name: c.query.get("name") ?? "",
+              outcome: matched ? "block" : "none",
+              step: matched ? "network" : null,
+              built: "same",
+              feed_runs: { "block-manual": 4 },
+              represents: { kind: "current_feeds", head: null, built_at: null },
+              matches: matched ? [{ feed: "block-manual", line: 3, role: "decisive", rule: range }] : [],
+            };
+          },
+        },
+      ]),
+    );
+    const { qc } = renderLive(`/queries/${target.id}`);
+    fireEvent.click(await screen.findByRole("button", { name: /Check current feeds/i }));
+    expect(await screen.findByText("No rules in this bundle matched.")).toBeInTheDocument();
+
+    window.history.pushState(null, "", `/queries/${hint.id}`);
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await waitFor(() => expect(api.calls.some((c) => c.path === `/logs/${hint.id}`)).toBe(true));
+    fireEvent.click(await screen.findByRole("button", { name: /Check current feeds/i }));
+    expect(await screen.findByText(range)).toBeInTheDocument();
+
+    const calls = api.calls.filter((c) => c.path === "/bundles/block-common/explain");
+    expect(calls.map((c) => [c.query.get("name"), c.query.get("qtype"), c.query.get("value_type")])).toEqual([
+      [value, "HTTPS", "name"],
+      [value, "HTTPS", "address"],
+    ]);
+    expect(qc.getQueryCache().findAll({ queryKey: ["bundle-explain"] })).toHaveLength(2);
   });
 });

@@ -3829,6 +3829,11 @@ export type ExplainMatch = {
 };
 
 /**
+ * What `name` is.
+ */
+export type ExplainValueType = 'name' | 'address';
+
+/**
  * How the bundle's rules decide.
  */
 export type Explanation = {
@@ -12895,6 +12900,11 @@ export type ExplainBundleData = {
          * The client's tags, comma-separated ($ctag).
          */
         tags?: string;
+        /**
+         * What `name` is: a CNAME or service target can be spelled like an address (`1.2.3.4`), and IP
+         * rules don't apply to it. Without it, text that reads as an address is one.
+         */
+        value_type?: 'name' | 'address';
     };
     url: '/api/ui/v1/bundles/{id}/explain';
 };
@@ -21746,6 +21756,7 @@ export interface components {
     EvidenceRule: EvidenceRule;
     EvidenceView: EvidenceView;
     ExplainMatch: ExplainMatch;
+    ExplainValueType: ExplainValueType;
     Explanation: Explanation;
     ExportSettings: ExportSettings;
     ExportSize: ExportSize;

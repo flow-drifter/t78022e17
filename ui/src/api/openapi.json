@@ -7496,6 +7496,14 @@
         ],
         "type": "object"
       },
+      "ExplainValueType": {
+        "description": "What `name` is.",
+        "enum": [
+          "name",
+          "address"
+        ],
+        "type": "string"
+      },
       "Explanation": {
         "description": "How the bundle's rules decide.",
         "properties": {
@@ -27753,6 +27761,19 @@
             "name": "tags",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "What `name` is: a CNAME or service target can be spelled like an address (`1.2.3.4`), and IP\nrules don't apply to it. Without it, text that reads as an address is one.",
+            "in": "query",
+            "name": "value_type",
+            "required": false,
+            "schema": {
+              "enum": [
+                "name",
+                "address"
+              ],
               "type": "string"
             }
           }
