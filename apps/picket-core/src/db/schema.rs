@@ -219,7 +219,7 @@ pub struct Schema {
 /// Version 83: `alerts_unsettled` indexes the open alerts and those resolved by hand, which the
 /// sweeps settling hand-resolved alerts read on every heartbeat and watcher tick (#1488).
 /// Version 84: each bundle has its own pattern budget.
-/// Version 85: a feed run records the parser version that read the feed's entries and, for a
+/// Version 85: a feed run records the parser version that read all the feed's entries and, for a
 /// parser replay, the run whose file it read again and when (`feed_runs.parser_version`,
 /// `observed_run`, `replayed_at`); a feed counts the entries no replay could check
 /// (`feed_state.unreprocessed_*`).
@@ -933,8 +933,8 @@ CREATE TABLE feed_runs (
     sig_added INTEGER NOT NULL DEFAULT 0,
     sig_removed INTEGER NOT NULL DEFAULT 0,
     sig_total INTEGER NOT NULL DEFAULT 0,
-    -- parser_version: the parser version the feed's entries were read with as of this run. An
-    -- import or a rebuild reads only some of them and keeps the version of the run before it.
+    -- parser_version: the parser version that read all of the feed's entries as of this run; NULL
+    -- when several did (an import, or a listing that leaves entries another version made).
     -- observed_run, replayed_at: for a parser replay, the run that read the file from its source
     -- (NULL when the feed has only imports), and when the replay ran; its other times are the
     -- source run's (docs/decisions/0300-parser-replay.md).

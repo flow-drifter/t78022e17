@@ -18916,7 +18916,7 @@
           },
           "downloads_skipped": {
             "default": 0,
-            "description": "Kept downloads left out because they are gone or cannot be read (damaged, or their text\nfails its hash check).",
+            "description": "Kept downloads left out because they are gone or cannot be read (damaged, or their text\nfails its hash check), or because a parser replay follows, which reads the newest.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -20296,7 +20296,7 @@
           },
           {
             "const": "replay",
-            "description": "The latest applied blob read again because core's parser changed ([`super::replay`]).",
+            "description": "The latest applied blob read again because core's parser changed.",
             "type": "string"
           },
           {
@@ -20395,7 +20395,7 @@
             ]
           },
           "parser_version": {
-            "description": "The parser version the feed's entries were read with as of this run. An import or a\nrebuild reads only some of them, so it keeps the version of the run before it.",
+            "description": "The parser version that read all of the feed's entries as of this run; null when several\ndid.",
             "format": "int64",
             "type": [
               "integer",
