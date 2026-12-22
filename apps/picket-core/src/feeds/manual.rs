@@ -778,15 +778,12 @@ fn check_append_precondition(
 
 fn validate_appended_rule_line(
     line: &str,
+    read: picket_rules::formats::ReadOptions,
     action: Option<&str>,
     rule_type: Option<picket_rules::RuleType>,
 ) -> Result<(), SaveError> {
-    let parsed = picket_rules::formats::parse_line(
-        picket_rules::formats::Format::Adblock,
-        picket_rules::formats::DomainsAs::Exact,
-        line,
-        false,
-    );
+    let format = picket_rules::formats::Format::Adblock;
+    let parsed = picket_rules::formats::parse_line_with(format, read, line, false);
     let items = match parsed {
         picket_rules::classify::Line::Items(items) if !items.is_empty() => items,
         _ => {
@@ -1046,17 +1043,18 @@ fn stage_deduped_batch(
     staging: &std::path::Path,
     feed: &str,
     max: u64,
-    pre_check: Option<&AppendPrecondition>,
+    pre_check: Option<(&AppendPrecondition, picket_rules::formats::ReadOptions)>,
 ) -> Result<Option<DedupBatch>, SaveError> {
     let mut lines = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
     let mut rule_err: Option<SaveError> = None;
     let mut candidate_hashes = std::collections::HashSet::new();
     let mut max_candidate_len = 0usize;
     let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |l| {
-        if let Some(pre) = pre_check
+        if let Some((pre, read)) = pre_check
             && rule_err.is_none()
             && let Err(e) = validate_appended_rule_line(
                 std::str::from_utf8(l).unwrap_or(""),
+                read,
                 pre.action.as_deref(),
                 pre.rule_type,
             )
@@ -1148,6 +1146,8 @@ struct AppendStageParams {
     data_dir: std::path::PathBuf,
     current_blob: Option<String>,
     pre_check: Option<AppendPrecondition>,
+    /// How the feed reads its lines.
+    read: picket_rules::formats::ReadOptions,
     track_conditionals: bool,
     dropped: Arc<AtomicBool>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -1156,7 +1156,14 @@ struct AppendStageParams {
 fn stage_append_file(p: AppendStageParams) -> Result<Option<StagedFile>, SaveError> {
     let reader = spool_reader(&p.spool_path, p.gzip, p.body_max, p.dropped, p.shutdown)
         .map_err(anyhow::Error::from)?;
-    let Some(batch) = stage_deduped_batch(reader, &p.staging, &p.feed, p.max, p.pre_check.as_ref())? else {
+    let Some(batch) = stage_deduped_batch(
+        reader,
+        &p.staging,
+        &p.feed,
+        p.max,
+        p.pre_check.as_ref().map(|pre| (pre, p.read)),
+    )?
+    else {
         return Ok(None);
     };
     let mut out = stage_sync_in(&p.staging, &p.feed, p.max).map_err(anyhow::Error::from)?;
@@ -1209,6 +1216,7 @@ pub async fn append(
     let spool = spool_body(state, feed, body, body_max, max, &mut upload.budget).await?;
     let lock = state.feeds.save_lock(feed);
     let _g = lock.lock().await;
+    let mut read = accepted.def.format_options.read();
     let needs = if let Some(pre) = &precondition {
         let (model, rev) = state
             .config
@@ -1216,6 +1224,9 @@ pub async fn append(
             .await
             .map_err(anyhow::Error::from)?;
         check_append_precondition(&model, feed, pre)?;
+        if let Some(def) = model.feeds.get(feed) {
+            read = def.format_options.read();
+        }
         Needs::CheckedLines(rev)
     } else {
         Needs::Lines
@@ -1233,6 +1244,7 @@ pub async fn append(
         data_dir: state.data_dir.clone(),
         current_blob: current.as_ref().map(|c| c.blake3.clone()),
         pre_check: precondition,
+        read,
         track_conditionals: accepted.def.format == crate::config::model::FeedFormat::Adblock,
         dropped,
         shutdown: state.shutdown.clone(),

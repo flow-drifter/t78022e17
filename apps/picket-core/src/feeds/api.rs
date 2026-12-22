@@ -2409,7 +2409,8 @@ fn file_row(
         detect_outcome: fmt.map(|f| f.outcome.clone()),
         detect_candidates: fmt.map(|f| f.candidates.clone()).unwrap_or_default(),
         confirmed_format: fmt.and_then(|f| f.confirmed_format.clone()),
-        previews: fmt.map(|f| f.previews.clone()).unwrap_or_default(),
+        // Read for the page's files alone.
+        previews: Vec::new(),
     })
 }
 
@@ -2509,6 +2510,14 @@ async fn provider_listing(
             FileRow::File(f) => items.push(f),
         }
     }
+    let items =
+        s.db.read(move |c| {
+            for f in items.iter_mut().filter(|f| f.detect_outcome.is_some()) {
+                f.previews = store::provider_file_previews(c, &id, &f.file)?;
+            }
+            Ok::<_, anyhow::Error>(items)
+        })
+        .await?;
     Ok(Json(ListingPage {
         prefixes,
         items,

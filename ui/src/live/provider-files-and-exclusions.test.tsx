@@ -200,6 +200,13 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(mixed).toHaveTextContent("gihub.com and www.gihub.com match");
     await choose("Lines with only an address in new feeds", "Block the address");
     expect(mixed).toHaveTextContent("2 blocked");
+    // What was chosen for these files is not for the next ones.
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    for (const f of files) fireEvent.click(screen.getByRole("checkbox", { name: `Select ${f.file}` }));
+    fireEvent.click(screen.getByRole("button", { name: /3 selected/ }));
+    expect(screen.getByRole("region", { name: "Preview of mixed.txt" })).toHaveTextContent("2 ignored");
+    await choose("Domain matching for new feeds", "The name and its subdomains");
+    await choose("Lines with only an address in new feeds", "Block the address");
     await choose("Lines with only an address in new feeds", "As suggested for each file");
     fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
     await waitFor(() => {

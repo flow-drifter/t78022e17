@@ -51,7 +51,8 @@ address may be noise in a list of names. Two format options decide, for each fee
   IP rule.
 - A feed that sets neither option reads as `exact` and `keep`. A new feed stores what it starts
   with. A manual feed starts with those two. A downloaded one starts with `subdomains` if it is
-  Plain, and ignores bare addresses unless they are at least 80 % of its rule lines. The MISP
+  Plain, and ignores bare addresses unless they are at least 80 % of its rule lines. Where the
+  format was given and nothing has read the file yet, its first download decides that. The MISP
   provider writes indicators only, so its feeds keep `exact` and `keep`.
 - In an Adblock list a dotted name with an underscore or an outer hyphen
   (`-access-logs-1.net.daraz.com`) is a name too, not text to find in other names. Text that is
@@ -71,7 +72,7 @@ A format that was chosen stays. A later download whose first 500 rules no longer
 rejected and the accepted entries stay.
 
 Lines that start with `//` are comments in Plain and Hosts lists, a commented-out URL included. A
-network rule or a regex that starts so (`//t100.ru^$third-party`, `//b.*/iframe/*`) is not: it
+network rule or a regex that starts so (`//t100.ru^$third-party`, `//cdn.example.com/ads.js`) is not: it
 counts as an unreadable line there, so the parse-error gate still refuses a list in the wrong
 format. In Adblock lists such lines are the rules they were.
 
