@@ -28024,7 +28024,7 @@
         "operationId": "createBundles",
         "parameters": [
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -28071,7 +28071,7 @@
                 }
               }
             },
-            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -28222,7 +28222,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -30816,7 +30816,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -32068,7 +32068,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -33655,7 +33655,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -36445,7 +36445,7 @@
         "operationId": "createLookupProviders",
         "parameters": [
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -36492,7 +36492,7 @@
                 }
               }
             },
-            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -36643,7 +36643,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -37337,7 +37337,7 @@
         "operationId": "createProfiles",
         "parameters": [
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -37384,7 +37384,7 @@
                 }
               }
             },
-            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -37536,7 +37536,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -37821,7 +37821,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -37950,7 +37950,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -38078,7 +38078,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
@@ -38206,7 +38206,7 @@
             }
           },
           {
-            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,

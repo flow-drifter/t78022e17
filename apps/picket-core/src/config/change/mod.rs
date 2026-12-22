@@ -105,7 +105,7 @@ pub struct SaveOpts {
     /// `retry_capacity_in` on intermediate feed deletions so another provider cannot take a freed
     /// global slot before the batch's own additions run; the caller runs it once at the end.
     pub defer_capacity_retry: bool,
-    /// Feeds that read bare names with their subdomains may let those through where the change puts
+    /// Feeds that read names with their subdomains may let those through where the change puts
     /// them ([`crate::feeds::attach`]); refused without this.
     pub accept_subdomains: bool,
 }

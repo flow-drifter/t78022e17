@@ -1960,6 +1960,8 @@ impl IngestJob {
     /// Only a full listing can replace the old set. An import keeps the parse settings of the
     /// surviving entries alongside its own, including across later imports and restarts.
     async fn listing(&mut self, run: &mut Run, live_open: u64) -> Result<Listing> {
+        // An import adds to the entries, whatever settings read them; an expiry reads nothing.
+        let source_run = !matches!(self.work, Work::Import { .. } | Work::Expire);
         let (feed, params) = (self.feed.clone(), run.params.clone());
         let (latest, unreprocessed, other_settings) = self
             .state
@@ -1968,7 +1970,7 @@ impl IngestJob {
                 Ok::<_, anyhow::Error>((
                     store::applied_listing(c, &feed)?,
                     store::unreprocessed(c, &feed)?,
-                    replay::settings_differ(c, &feed, &params)?,
+                    source_run && replay::settings_differ(c, &feed, &params)?,
                 ))
             })
             .await?;

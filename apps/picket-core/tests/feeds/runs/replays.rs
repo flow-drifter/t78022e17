@@ -1317,6 +1317,186 @@ async fn a_feed_is_asked_about_as_its_entries_were_read() {
     assert_eq!(open(&c, "seeded")["name:com.example.two"].flags, 1);
 }
 
+/// Every option that lets a list's lines match more waits for approval where that lets more
+/// through, in an allow bundle and in a lookup exclusion, and so do the globs a wider reading widens.
+/// Addresses are not looked up, so keeping them changes no exclusion.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_option_that_widens_a_read_waits_in_both_roles() {
+    // Few enough errors for the first file to be accepted.
+    let strict = format!("ab--cd.example.com\n{}", names("kept", 500));
+    let cases = [
+        (
+            "all",
+            "adblock",
+            "||all.example^$all\n||kept.example^\n",
+            json!({"all_as_dns": false}),
+            json!({"all_as_dns": true}),
+        ),
+        (
+            "puny",
+            "adblock",
+            "||xn--2022kirazhesapavantajlari-1p5o.ml^\n||kept.example^\n",
+            json!({}),
+            json!({"literal_punycode": true}),
+        ),
+        (
+            "strict",
+            "plain",
+            strict.as_str(),
+            json!({"strict_hostnames": true}),
+            json!({"strict_hostnames": false}),
+        ),
+        (
+            "ips",
+            "plain",
+            "192.0.2.7\nkept.example\n",
+            json!({"bare_ips": "ignore"}),
+            json!({"bare_ips": "keep"}),
+        ),
+        (
+            "glob",
+            "plain",
+            "ad*.bigmir.net\n",
+            json!({"domains_as": "exact"}),
+            json!({"domains_as": "subdomains"}),
+        ),
+        (
+            "below",
+            "plain",
+            "*.exaapi.com\n",
+            json!({"domains_as": "exact"}),
+            json!({"domains_as": "subdomains"}),
+        ),
+    ];
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let def = |id: &str, format: &str, options: &Value| json!({"id": id, "name": id, "provider": "manual", "format": format, "format_options": options});
+    let id = |case: &str, role: &str| format!("{case}-{role}");
+    for role in ["allow", "skip"] {
+        for (case, format, text, before, _) in &cases {
+            let f = id(case, role);
+            create_feed(&c, def(&f, format, before)).await;
+            save_and_run(&c, &f, 1, (*text).into()).await;
+            assert_eq!(newest_run(&c, &f).await["status"], "accepted", "{f}");
+        }
+        let feeds: Vec<String> = cases.iter().map(|k| id(k.0, role)).collect();
+        let feeds: Vec<&str> = feeds.iter().map(String::as_str).collect();
+        let purpose = if role == "allow" { "allow" } else { "block" };
+        put_bundle(&c, role, purpose, &feeds).await;
+    }
+    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
+        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        "scope": {"exclude_bundles": ["skip"]}});
+    common::bundles::put_entity(&c, "lookup-providers", "lp", lookup).await;
+    common::settled(&c).await;
+    for role in ["allow", "skip"] {
+        for (case, format, _, _, after) in &cases {
+            let f = id(case, role);
+            let entries = open(&c, &f);
+            update_feed(&c, &f, def(&f, format, after)).await;
+            if (*case, role) == ("ips", "skip") {
+                wait_until("the kept address", || async {
+                    open(&c, &f).len() > entries.len()
+                })
+                .await;
+                continue;
+            }
+            wait_until("its run", || async {
+                runs(&c, &f).await > 1 && !c.state.feeds.is_busy(&f)
+            })
+            .await;
+            let held = newest_run(&c, &f).await;
+            assert_eq!(
+                (
+                    &held["status"],
+                    &held["gate"],
+                    &held["parse"]["replay"]["widened"]
+                ),
+                (&json!("held"), &json!("parser_scope"), &json!(1)),
+                "{f} {held}"
+            );
+            assert_eq!(open(&c, &f), entries, "{f}");
+        }
+    }
+}
+
+/// A feed whose `$all` rules block in DNS too is asked about where it joins what lets through,
+/// whether the option or the attachment comes last; without the option nothing is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_rules_in_dns_join_what_lets_through_only_when_accepted() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let def = |id: &str, on: bool| json!({"id": id, "name": id, "provider": "manual", "format": "adblock", "format_options": {"all_as_dns": on}});
+    for (f, on) in [("on", true), ("off", false), ("unread", false)] {
+        create_feed(&c, def(f, on)).await;
+        if f != "unread" {
+            save_and_run(&c, f, 1, "||all.example^$all\n||own.example^\n".into()).await;
+        }
+    }
+    let put = async |path: &str, body: &Value| {
+        let mut body = body.clone();
+        // A manual feed's own provider, which only its creation names.
+        body.as_object_mut().unwrap().remove("provider");
+        let r = ui(&c, Method::PUT, path).json(&body).send().await.unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let bundle = |id: &str, purpose: &str, feeds: &[&str]| {
+        let feeds: Vec<Value> = feeds.iter().map(|f| json!({"feed": f})).collect();
+        json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds})
+    };
+    let lookup = |excluded: &[&str]| {
+        json!({"id": "lp", "name": "lp", "module": "http_json",
+            "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+            "scope": {"exclude_bundles": excluded}})
+    };
+    put_bundle(&c, "passes", "allow", &["off", "unread"]).await;
+    put_bundle(&c, "skips", "block", &[]).await;
+    put_bundle(&c, "later", "block", &["on"]).await;
+    common::bundles::put_entity(&c, "lookup-providers", "lp", lookup(&["skips"])).await;
+
+    let asked = [
+        (
+            "/bundles/passes",
+            bundle("passes", "allow", &["off", "unread", "on"]),
+        ),
+        ("/bundles/skips", bundle("skips", "block", &["on"])),
+        ("/lookup-providers/lp", lookup(&["skips", "later"])),
+    ];
+    for (path, body) in &asked {
+        let (st, v) = put(path, body).await;
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("subdomains_review")),
+            "{v}"
+        );
+        let feed = &v["error"]["details"]["feeds"][0];
+        assert_eq!(
+            (&feed["feed"], &feed["options"]),
+            (&json!("on"), &json!(["all_as_dns"])),
+            "{v}"
+        );
+        assert_eq!(
+            (&feed["names"], &feed["all_rules"]["samples"]),
+            (&Value::Null, &json!(["all.example"])),
+            "{v}"
+        );
+    }
+    for (path, body) in &asked {
+        let (st, v) = put(&format!("{path}?accept_subdomains=true"), body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+    // The option last: one with entries waits as a run (`every_option_that_widens_…`), one without
+    // is asked about at the save.
+    let (st, v) = put("/feeds/unread", &def("unread", true)).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("subdomains_review")),
+        "{v}"
+    );
+    let (st, v) = put("/feeds/unread?accept_subdomains=true", &def("unread", true)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    update_feed(&c, "off", def("off", true)).await;
+    assert_eq!(replayed(&c, "off").await["status"], "held");
+}
+
 /// A feed added again with a deleted feed's id is judged by itself, not by that feed's entries.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_feed_added_again_is_not_asked_about_for_the_deleted_one() {

@@ -66,8 +66,9 @@ pub enum CoreError {
     /// A save that puts feeds that read names with their subdomains where that lets more through
     /// ([`crate::feeds::attach`]): `409 subdomains_review`.
     #[error(
-        "{} would let the subdomains of its names through; read its names exactly, or save again with accept_subdomains",
-        first_feed(.0)
+        "{} would let the subdomains of its names through; set {} back, or save again with accept_subdomains",
+        first_feed(.0),
+        reaching(.0)
     )]
     SubdomainsReview(Box<crate::feeds::attach::SubdomainsReview>),
     #[error("{0}")]
@@ -90,6 +91,16 @@ fn first_feed(r: &crate::feeds::attach::SubdomainsReview) -> String {
         0 | 1 => format!("feed {first:?}"),
         n => format!("feed {first:?} (and {} more)", n - 1),
     }
+}
+
+fn reaching(r: &crate::feeds::attach::SubdomainsReview) -> String {
+    use crate::config::model::ReachOption;
+    let options = r.feeds.first().map(|f| &f.options);
+    let names = options.into_iter().flatten().map(|o| match o {
+        ReachOption::DomainsAs => "domains_as",
+        ReachOption::AllAsDns => "all_as_dns",
+    });
+    names.collect::<Vec<_>>().join(" and ")
 }
 
 fn summarize(issues: &[crate::config::validate::Issue]) -> String {

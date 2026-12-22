@@ -4293,7 +4293,7 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
     assert_eq!(v["error"]["code"], "subdomains_review", "{v}");
     assert_eq!(
         v["error"]["details"],
-        json!({"total": 1, "feeds": [{"feed": "wide", "names": null,
+        json!({"total": 1, "feeds": [{"feed": "wide", "options": ["domains_as"], "names": null, "all_rules": null,
                "places": [{"role": "allow", "bundle": "allow-common"}, {"role": "allow", "bundle": "more"}]}]})
     );
     let model = c.state.config.model().await.unwrap();

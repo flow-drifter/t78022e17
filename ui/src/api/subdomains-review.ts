@@ -5,13 +5,19 @@ export type WidePlace =
   | { role: "allow"; bundle: string }
   | { role: "lookup_exclusion"; bundle: string; provider: string; profile: string | null };
 
+/** An option of a feed that makes its rules cover subdomains (core's `ReachOption`). */
+export type ReachOption = "domains_as" | "all_as_dns";
+
 /** Core's `409 subdomains_review` details: feeds that cover the subdomains of their names, and the places a save gives them. */
 export interface SubdomainsReview {
   total: number;
   feeds: {
     feed: string;
     places: WidePlace[];
+    options: ReachOption[];
+    /** Null before the feed's first run, or without the option they are for. */
     names: { names: number; samples: string[] } | null;
+    all_rules: { names: number; important: number; samples: string[]; important_samples: string[] } | null;
   }[];
 }
 
@@ -36,6 +42,6 @@ export async function withSubdomainsReview<T>(send: (accepted: boolean) => Promi
   } catch (e) {
     if (!(e instanceof ApiError) || e.code !== "subdomains_review" || !e.details || !ask) throw e;
     if (await ask(e.details as unknown as SubdomainsReview)) return send(true);
-    throw new Error("Not saved. Set the feed's domain matching to the name itself, or accept its subdomains.", { cause: e });
+    throw new Error("Not saved. Turn off what makes the feed match subdomains, or accept them.", { cause: e });
   }
 }
