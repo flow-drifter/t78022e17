@@ -616,7 +616,9 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
             format!(
                 "||svc.{n}.example^$dnstype={t}\n||chain.{n}.example^$dnstype=CNAME\n||any.{n}.example^\n\
                  ||exc.{n}.example^\n@@||exc.{n}.example^$dnstype=CNAME\n\
-                 ||rw.{n}.example^\n||rw.{n}.example^$dnstype=CNAME,dnsrewrite=NXDOMAIN;;\n"
+                 ||rw.{n}.example^\n||rw.{n}.example^$dnstype=CNAME,dnsrewrite=NXDOMAIN;;\n\
+                 ||tie.{n}.example^\n||tie.{n}.example^$dnstype=CNAME,dnsrewrite=NXDOMAIN;;\n\
+                 ||tie.{n}.example^$dnstype={t},important\n"
             )
         })
         .chain(["||3.4^\n".to_string()])
@@ -739,6 +741,10 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
         // 16. A rewrite of the chain name is ignored there, so the plain rule blocks at the target.
         let rw = format!("rw.{label}.example");
         add(16, "p-trial", Value::Null, &rw, &rw);
+        // 17. There a stronger rule blocks at the target, and the plain rule decides at neither
+        // stage: it is shown at the one that blocks.
+        let tie = format!("tie.{label}.example");
+        add(17, "p-trial", Value::Null, &tie, &tie);
         // Cold check: `b-cold` holds the address between the two stages. 21. a block at the target
         // came after it; 22. a block at the chain name, before it, and 23. at a numeric one.
         add(21, "p-cold", step5("svcb", &svc, "rich"), &svc, &svc);
@@ -796,7 +802,9 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
 
         let rw = format!("rw.{label}.example");
         let rw_case = (6, "svcb", &rw, format!("||{rw}^"));
-        for (seq, stage, value, text) in cases.iter().chain([&rw_case]) {
+        let tie = format!("tie.{label}.example");
+        let tie_case = (7, "svcb", &tie, format!("||{tie}^"));
+        for (seq, stage, value, text) in cases.iter().chain([&rw_case, &tie_case]) {
             let seq = base + 10 + seq;
             let row = |col: &str| {
                 s.part::<String>(now, &format!("SELECT {col} FROM would_blocks WHERE seq = {seq}"))
@@ -852,7 +860,7 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
     assert_eq!(
         s.metric_total("trial_would_block", "\"bundle\":\"b-stage\"")
             .await,
-        12.0,
+        14.0,
         "one for each record"
     );
 }

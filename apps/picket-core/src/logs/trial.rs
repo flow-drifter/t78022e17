@@ -39,7 +39,9 @@
 //! - **Attribution:** every rule of the bundle's feeds that matched the name or the answer, once
 //!   per value, with role `would_block`, or `overridden` when an exception or `$badfilter`
 //!   cancels it; no self-check and no alert. Would-blocks raise no `category_blocked` or other
-//!   alert.
+//!   alert. A rule that matched a value at several stages shows one that isn't `overridden`,
+//!   if any: the one where it decided the block, else one where another rule did, else the first (a
+//!   stage that ignored a rewrite blocks nothing).
 
 use std::collections::BTreeMap;
 
@@ -589,7 +591,9 @@ pub fn check_bundles(
             }
         };
         let mut first: Option<(usize, String, Stage)> = None;
+        // The matches of the values that would block, and of the others.
         let mut matches = Vec::new();
+        let mut passed = Vec::new();
         let mut partial = false;
         for (vi, (stage, v, vt)) in values.iter().enumerate() {
             let key = CandKey {
@@ -648,9 +652,11 @@ pub fn check_bundles(
                     Role::Decisive if hit => ("decisive".into(), None),
                     _ => ("would_block".into(), None),
                 },
-                &mut matches,
+                if hit { &mut matches } else { &mut passed },
             );
         }
+        // Of equal roles the first is kept: the one at a stage that would block.
+        matches.append(&mut passed);
         let mut matches = dedup_matches(matches);
         for m in matches.iter_mut().filter(|m| m.role == "decisive") {
             m.role = "would_block".into();
