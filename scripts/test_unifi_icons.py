@@ -6,7 +6,7 @@ import runpy
 import tempfile
 import unittest
 
-from PIL import Image
+from PIL import Image, UnidentifiedImageError
 
 
 class UnifiIcons(unittest.TestCase):
@@ -46,6 +46,13 @@ class UnifiIcons(unittest.TestCase):
                     self.assertEqual(result.format, "PNG")
                     self.assertEqual(result.size, (129, 65))
                     self.assertFalse(result.info)
+
+    def test_rejects_integer_tiff(self):
+        data = io.BytesIO()
+        Image.new("I", (1, 1)).save(data, "TIFF")
+        payload = data.getvalue()
+        with self.assertRaises(UnidentifiedImageError):
+            self.thumbnail(payload)
 
     def test_rejects_animated_and_oversized_images(self):
         data = io.BytesIO()
