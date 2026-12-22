@@ -674,11 +674,23 @@ pub struct FormatOptions {
     /// Other rules with an address (`||192.0.2.1^`, hosts lines) are not affected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bare_ips: Option<BareIps>,
+    /// `plain`, `adblock` and `hosts` formats: block names with an `xn--` label that is no valid
+    /// internationalized name as they are written. Without it they are skipped, and each run counts
+    /// them as `InvalidPunycode`. Exceptions and redirects of such names are always refused, and
+    /// so is every one with `strict_hostnames`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub literal_punycode: Option<bool>,
+    /// `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
+    /// CNAME target in DNS too, not in browsers alone. `$important` keeps its priority. Rules with
+    /// a path or another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run
+    /// counts the rules in `all_rules`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_as_dns: Option<bool>,
 }
 
 impl FormatOptions {
     /// The options as `format` reads a file: the ones it has, with their defaults (`exact` names,
-    /// addresses kept) where they are left out. Two feeds read a file alike when their formats and
+    /// addresses kept, the others off) where they are left out. Two feeds read a file alike when their formats and
     /// effective options are equal, so comparisons (an import's, a re-ingest's) use these (#195).
     pub fn effective(&self, format: FeedFormat) -> FormatOptions {
         use FeedFormat::{Adblock, Hosts, Plain};
@@ -687,6 +699,9 @@ impl FormatOptions {
             domains_as: matches!(format, Plain | Adblock | Hosts)
                 .then(|| self.domains_as.unwrap_or(DomainsAs::Exact)),
             bare_ips: matches!(format, Plain | Adblock).then(|| self.bare_ips.unwrap_or(BareIps::Keep)),
+            literal_punycode: matches!(format, Plain | Adblock | Hosts)
+                .then(|| self.literal_punycode.unwrap_or(false)),
+            all_as_dns: (format == Adblock).then(|| self.all_as_dns.unwrap_or(false)),
         }
     }
 
@@ -723,8 +738,9 @@ impl FormatOptions {
         }
     }
 
-    /// The options as the parser takes them.
-    pub fn read(&self) -> picket_rules::formats::ReadOptions {
+    /// The options as the parser takes them, for a file from a provider (`downloaded`) or one a
+    /// person wrote.
+    pub fn read(&self, downloaded: bool) -> picket_rules::formats::ReadOptions {
         use picket_rules::formats;
         formats::ReadOptions {
             domains_as: match self.domains_as {
@@ -736,6 +752,9 @@ impl FormatOptions {
                 _ => formats::BareIps::Keep,
             },
             strict_hostnames: self.strict_hostnames,
+            literal_punycode: self.literal_punycode.unwrap_or(false),
+            all_as_dns: self.all_as_dns.unwrap_or(false),
+            downloaded,
         }
     }
 

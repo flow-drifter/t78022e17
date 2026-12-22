@@ -947,10 +947,23 @@ pub fn bundle_fmt(
     rules: &[&str],
     fmt: picket_rules::formats::Format,
 ) -> Arc<Bundle> {
+    bundle_read(name, action, rules, fmt, Default::default())
+}
+
+pub fn bundle_read(
+    name: &str,
+    action: BundlePurpose,
+    rules: &[&str],
+    fmt: picket_rules::formats::Format,
+    read: picket_rules::formats::ReadOptions,
+) -> Arc<Bundle> {
     use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules, load_bundle};
     use picket_rules::formats::{DomainsAs, ParseConfig, parse_lines};
     let text = rules.join("\n");
-    let cfg = ParseConfig::new(fmt, DomainsAs::Exact, Timestamp::now());
+    let cfg = ParseConfig {
+        read,
+        ..ParseConfig::new(fmt, DomainsAs::Exact, Timestamp::now())
+    };
     let mut rs = vec![];
     parse_lines(text.as_bytes(), &cfg, |e| rs.push(e.rule)).unwrap();
     let compiled = compile_rules(&rs, &CompileOptions::new(action, None));

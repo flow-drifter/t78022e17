@@ -2685,7 +2685,10 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
         })
         .await;
         let v = get_json(&c, &format!("/feeds/{id}/resolved")).await;
-        let mut options = json!({"domains_as": domains_as});
+        let mut options = json!({"domains_as": domains_as, "literal_punycode": false});
+        if format == "adblock" {
+            options["all_as_dns"] = json!(false);
+        }
         if !bare_ips.is_empty() {
             options["bare_ips"] = json!(bare_ips);
         }
@@ -2720,7 +2723,7 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
         let v = get_json(&c, &format!("/feeds/{id}/resolved")).await;
         assert_eq!(
             v["stored"]["format_options"],
-            json!({"domains_as": "subdomains", "bare_ips": bare_ips}),
+            json!({"domains_as": "subdomains", "literal_punycode": false, "bare_ips": bare_ips}),
             "{id}"
         );
     }
@@ -4281,7 +4284,10 @@ async fn an_empty_first_file_leaves_the_choice_to_the_next() {
     })
     .await;
     let options = || async { get_json(&c, "/feeds/ips/resolved").await["stored"]["format_options"].clone() };
-    assert_eq!(options().await, json!({"domains_as": "subdomains"}));
+    assert_eq!(
+        options().await,
+        json!({"domains_as": "subdomains", "literal_punycode": false})
+    );
     *body.lock().unwrap() = "192.0.2.1\n198.51.100.0/24\n";
     check_provider(&c, "ips").await;
     wait_until("the list", || async {
@@ -4290,7 +4296,7 @@ async fn an_empty_first_file_leaves_the_choice_to_the_next() {
     .await;
     assert_eq!(
         options().await,
-        json!({"domains_as": "subdomains", "bare_ips": "keep"})
+        json!({"domains_as": "subdomains", "literal_punycode": false, "bare_ips": "keep"})
     );
     assert_eq!(newest_run(&c, "ips").await["added"]["ip"], 2);
 }

@@ -155,6 +155,24 @@ fn check_rule_name(name: &str) -> Result<(), NameError> {
     Ok(())
 }
 
+/// The name of ASCII text that only an `xn--` label no IDN encodes to keeps from being one. DNS
+/// carries it like any other: `xn--2022kirazhesapavantajlari-1p5o.ml` was registered and served.
+pub(crate) fn literal_ace(text: &str) -> Option<RuleName> {
+    let text = text.strip_suffix('.').unwrap_or(text);
+    if !text.is_ascii() || crate::hostname::ascii(text, false).is_ok() {
+        return None;
+    }
+    let name = text.to_ascii_lowercase();
+    check_rule_name(&name).ok()?;
+    Some(RuleName(name))
+}
+
+/// The host of `host/`, the root of a site: the slash says nothing more than the name does.
+pub(crate) fn root_path_host(text: &str) -> Option<&str> {
+    text.strip_suffix('/')
+        .filter(|h| literal_shape(h) && !h.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+}
+
 /// IDN failures must not reinterpret a literal as a pattern, including an overlong A-label.
 pub(crate) fn hostname_error(text: &str, e: &NameError) -> bool {
     matches!(e, NameError::Idna)

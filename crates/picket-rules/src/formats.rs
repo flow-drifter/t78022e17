@@ -14,7 +14,6 @@ use crate::classify::{self, ErrorReason, Item, Line, NoticeReason};
 use crate::flags::Flags;
 use crate::ip::IpRange;
 use crate::misp;
-use crate::name::RuleName;
 use crate::rule::{Entry, Kind, Rule, RuleSpec, RuleType};
 
 /// Default line limit (64 KiB): long enough for uBlock Origin scriptlet and `$domain=` lines.
@@ -24,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 3;
+pub const PARSER_VERSION: i64 = 4;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -71,12 +70,23 @@ pub enum BareIps {
     Ignore,
 }
 
-/// A feed's settings that change what a line of its file means.
+/// What changes the meaning of a line of a feed's file: its settings, and where the file is from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct ReadOptions {
     pub domains_as: DomainsAs,
     pub bare_ips: BareIps,
     pub strict_hostnames: bool,
+    /// Whether a block takes an ASCII name with an `xn--` label no IDN encodes to as written, in
+    /// `adblock`, `hosts` and `plain` lists. Otherwise the name is skipped and counted
+    /// ([`classify::WarnReason::InvalidPunycode`]). `strict_hostnames` refuses it either way.
+    pub literal_punycode: bool,
+    /// Whether `||name^$all`, with `$important` or `$badfilter` or neither, is a DNS rule besides a
+    /// browser rule. Otherwise it is counted ([`ParseStats::all_rules`]).
+    pub all_as_dns: bool,
+    /// The list comes from a provider, not from a person who writes this feed. Hosts rows that map
+    /// a name to its own computer then block it, whichever loopback address they use, and names a
+    /// hosts file gives that computer (`localhost`) are skipped.
+    pub downloaded: bool,
 }
 
 /// How to parse one run.
@@ -159,7 +169,7 @@ pub struct ParseStats {
     pub warnings: TypeCounts,
     /// Rules dropped on purpose, per reason (`UnknownModifier`, `TooWide`, `AdguardOnly`,
     /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`, `BareIp`,
-    /// `BareRegex`).
+    /// `BareRegex`, `InvalidPunycode`, `LocalName`).
     pub warning_reasons: std::collections::BTreeMap<String, u64>,
     /// Entries emitted, per type (before modes and `rule_policy`).
     pub entries: TypeCounts,
@@ -169,6 +179,9 @@ pub struct ParseStats {
     pub bare_names: BareNames,
     /// The lines [`BareIps`] applies to, kept or not.
     pub bare_ips: u64,
+    /// The rules [`ReadOptions::all_as_dns`] applies to, DNS rules too or not.
+    #[serde(default)]
+    pub all_rules: AllRules,
     /// Rules kept that are worth a look, per reason (`BroadBrowser`): counted, never dropped.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub notices: std::collections::BTreeMap<String, u64>,
@@ -211,6 +224,39 @@ impl BareNames {
         *count = count.saturating_add(1);
         if samples.len() < MAX_NAME_SAMPLES {
             samples.push(name);
+        }
+    }
+}
+
+/// The names of a file's `||name^$all` rules: what browsers block, and DNS too with
+/// [`ReadOptions::all_as_dns`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AllRules {
+    /// Rules without `$important`.
+    pub names: u64,
+    /// Rules with it, which an exception without it doesn't undo.
+    pub important: u64,
+    /// The first few of `names`.
+    pub samples: Vec<String>,
+    /// The first few of `important`.
+    pub important_samples: Vec<String>,
+}
+
+impl AllRules {
+    fn add(&mut self, rule: &Rule) {
+        // One that takes a rule back blocks nothing.
+        if rule.is_badfilter() {
+            return;
+        }
+        let (count, samples) = if rule.is_important() {
+            (&mut self.important, &mut self.important_samples)
+        } else {
+            (&mut self.names, &mut self.samples)
+        };
+        *count = count.saturating_add(1);
+        if samples.len() < MAX_NAME_SAMPLES {
+            samples.push(crate::name::reverse_dotted(&rule.key));
         }
     }
 }
@@ -405,6 +451,9 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                     if let Some((name, covers)) = bare_name(cfg.format, text, &rule) {
                         stats.bare_names.add(name, covers);
                     }
+                    if rule.spec.from_all {
+                        stats.all_rules.add(&rule);
+                    }
                     sink(Entry {
                         rule,
                         raw: own_line.unwrap_or_else(|| text.to_string()),
@@ -418,6 +467,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                     let n = stats.warning_reasons.entry(format!("{reason:?}")).or_insert(0);
                     *n = n.saturating_add(1);
                 }
+                Item::BrowserOnly(rule) => stats.all_rules.add(&rule),
                 Item::Error(e) => line_error = line_error.or(Some(e)),
                 Item::Notice(n) => stats.notice(line_no, n, text),
             }
@@ -561,6 +611,12 @@ fn hosts_line(text: &str, read: ReadOptions) -> Line {
     if comment_body(Format::Hosts, text).is_some() {
         return Line::Skipped;
     }
+    // A name with a slash is a site in a list of hosts; in an Adblock list it is part of a URL.
+    let mut tokens = classify::host_rule_tokens(text);
+    let text = match (tokens.next().and_then(crate::name::root_path_host), tokens.next()) {
+        (Some(host), None) => host,
+        _ => text,
+    };
     match classify::host_rule_items(text, read, read.domains_as) {
         Some(items) => Line::Items(items),
         None => Line::Items(vec![Item::Error(ErrorReason::Syntax)]),
@@ -579,10 +635,11 @@ fn plain_line(text: &str, read: ReadOptions) -> Line {
     {
         return Line::Items(vec![Item::Error(ErrorReason::Syntax)]);
     }
+    let token = crate::name::root_path_host(token).unwrap_or(token);
     if let Some(rule) = bare::rule(token, read) {
         return Line::Items(vec![Item::Rule(rule)]);
     }
-    let item = match plain_token(token, DomainsAs::Exact, read.strict_hostnames) {
+    let item = match plain_token(token, DomainsAs::Exact, read) {
         Item::Rule(r) if r.kind == Kind::IpRange => classify::bare_ip_item(r, read.bare_ips),
         Item::Rule(r) if r.flags == Flags::B_EXACT || token.starts_with("*.") => {
             classify::bare_name_item(r, read.domains_as)
@@ -600,7 +657,7 @@ fn plain_ip(token: &str) -> Option<IpRange> {
 
 /// One `plain` (or MISP) value: an address or CIDR → an `ip` indicator; `*.name` or `.name` →
 /// subdomains only (as `*.d^` and `.d^`); a name → exact or name and subdomains per `domains_as`.
-pub(crate) fn plain_token(token: &str, domains_as: DomainsAs, strict: bool) -> Item {
+pub(crate) fn plain_token(token: &str, domains_as: DomainsAs, read: ReadOptions) -> Item {
     if let Some(range) = plain_ip(token) {
         return Item::Rule(ip_indicator(range));
     }
@@ -613,7 +670,7 @@ pub(crate) fn plain_token(token: &str, domains_as: DomainsAs, strict: bool) -> I
         Some(n) => (true, n),
         None => (false, token),
     };
-    match RuleName::parse_with(name, strict) {
+    match classify::block_name(name, read) {
         Ok(name) => {
             let flags = if subs_only {
                 Flags::B_SUBS
@@ -625,7 +682,7 @@ pub(crate) fn plain_token(token: &str, domains_as: DomainsAs, strict: bool) -> I
             };
             Item::Rule(classify::name_rule(&name, flags, RuleSpec::default()))
         }
-        Err(_) => Item::Error(ErrorReason::BadName),
+        Err(e) => classify::refused_name(name, &e, read),
     }
 }
 
@@ -759,7 +816,422 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (3, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (4, Some("2026-11-19_08-30-20_UTC")));
+    }
+
+    fn downloaded() -> ReadOptions {
+        ReadOptions {
+            downloaded: true,
+            ..ReadOptions::default()
+        }
+    }
+
+    /// Each rule as its kind, its name or pattern, and what a mapping answers.
+    fn hosts_rules(format: Format, options: ReadOptions, line: &str) -> Vec<String> {
+        let (entries, stats) = read(format, options, line);
+        assert_eq!(stats.errors, 0, "{line}");
+        entries
+            .iter()
+            .map(|e| {
+                let name = e
+                    .rule
+                    .name()
+                    .map_or_else(|| e.rule.key.clone(), |n| n.to_string());
+                match e.rule.spec.hosts_ip {
+                    Some(ip) => format!("{name} -> {ip}"),
+                    None => name,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn downloaded_rows_with_any_sinkhole_address_block() {
+        for format in [Format::Hosts, Format::Adblock] {
+            for (line, manual) in [
+                ("0 ads.example.com", "ads.example.com"),
+                ("0.0.0.0 ads.example.com", "ads.example.com"),
+                ("127.0.0.1\tads.example.com # note", "ads.example.com"),
+                (":: ads.example.com", "ads.example.com"),
+                // A person who writes these gives the name that address.
+                ("0.0.0.1 ads.example.com", "ads.example.com -> 0.0.0.1"),
+                ("127.0.0.2 ads.example.com", "ads.example.com -> 127.0.0.2"),
+                ("::1 ads.example.com", "ads.example.com -> ::1"),
+            ] {
+                assert_eq!(
+                    hosts_rules(format, downloaded(), line),
+                    ["ads.example.com"],
+                    "{line}"
+                );
+                assert_eq!(
+                    hosts_rules(format, ReadOptions::default(), line),
+                    [manual],
+                    "{line}"
+                );
+            }
+            // Other addresses are mappings wherever the list is from.
+            for ip in ["192.0.2.1", "0.0.0.2", "10.0.0.1", "2001:db8::1", "::2"] {
+                for options in [downloaded(), ReadOptions::default()] {
+                    let got = hosts_rules(format, options, &format!("{ip} nas.example.com"));
+                    assert_eq!(got, [format!("nas.example.com -> {ip}")]);
+                }
+            }
+            assert_eq!(
+                hosts_rules(format, downloaded(), "::1 v4and6.com b.example.com"),
+                ["v4and6.com", "b.example.com"]
+            );
+        }
+    }
+
+    #[test]
+    fn downloaded_rows_about_their_own_computer_are_skipped() {
+        for format in [Format::Hosts, Format::Adblock] {
+            for line in [
+                "127.0.0.1 local",
+                "127.0.0.1 localhost",
+                "127.0.0.1 LocalHost.LocalDomain.",
+                "::1 ip6-localhost ip6-loopback",
+                "fe80::1%lo0 localhost",
+                "ff00::0 ip6-localnet",
+                "ff00::0 ip6-mcastprefix",
+                "ff02::1 ip6-allnodes",
+                "ff02::2 ip6-allrouters",
+                "ff02::3 ip6-allhosts",
+                "0.0.0.0 0.0.0.0",
+            ] {
+                let (entries, stats) = read(format, downloaded(), line);
+                assert!(entries.is_empty(), "{line}: {entries:?}");
+                assert_eq!((stats.errors, stats.warnings.dns > 0), (0, true), "{line}");
+                assert_eq!(stats.warning_reasons.keys().collect::<Vec<_>>(), ["LocalName"]);
+                let manual = read(format, ReadOptions::default(), line).0;
+                assert!(!manual.is_empty(), "a person who writes {line} means it");
+            }
+            // Each name counts by itself, and keeps the line that gives it alone.
+            let (entries, stats) = read(
+                format,
+                downloaded(),
+                "127.0.0.1 localhost ads.example.com local tracker.example.com",
+            );
+            let raws: Vec<&str> = entries.iter().map(|e| e.raw.as_str()).collect();
+            assert_eq!(
+                raws,
+                ["127.0.0.1 ads.example.com", "127.0.0.1 tracker.example.com"]
+            );
+            assert_eq!(stats.warning_reasons["LocalName"], 2);
+            // No other name is one of them.
+            for name in [
+                "localhost8000.fun",
+                "local.example.com",
+                "my-localhost.com",
+                "localhost.example.com",
+                "broadcasthost",
+            ] {
+                assert_eq!(
+                    hosts_rules(format, downloaded(), &format!("127.0.0.1 {name}")),
+                    [name]
+                );
+            }
+            let self_only = read(format, downloaded(), "0.0.0.0 0.0.0.1");
+            assert_eq!(self_only.0.len(), 1, "an address to block");
+        }
+    }
+
+    #[test]
+    fn a_slash_after_a_host_names_the_host() {
+        for (format, line) in [
+            (Format::Hosts, "0.0.0.0 millida.net/"),
+            (Format::Hosts, "millida.net/ # note"),
+            (Format::Plain, "millida.net/"),
+            (Format::Plain, "millida.net/ # note"),
+            (Format::Adblock, "0.0.0.0 millida.net/"),
+            (Format::Adblock, "||millida.net/"),
+            (Format::Adblock, "||MILLIDA.net/$important"),
+        ] {
+            let (entries, stats) = read(format, ReadOptions::default(), line);
+            assert_eq!((entries.len(), stats.errors), (1, 0), "{line}");
+            let rule = &entries[0].rule;
+            assert_eq!(
+                (rule.rule_type, rule.kind, rule.key.as_str()),
+                (RuleType::Dns, Kind::Name, "net.millida"),
+                "{line}"
+            );
+            assert!(rule.flags.intersects(Flags::ALL_BLOCK), "{line}");
+            assert_eq!(
+                rule.flags
+                    .intersects(Flags(Flags::B_SUBS.0 | Flags::IMP_B_SUBS.0)),
+                line.starts_with("||"),
+                "{line}"
+            );
+        }
+        // What has more than the host, or is no block, stays what it was.
+        for line in [
+            "||host.example.com/ads",
+            "||host.example.com/ads/",
+            "||host.example.com//",
+            "||host.example.com/$third-party",
+            "||host.example.com/$dnsrewrite=192.0.2.1",
+            "||192.0.2.1/",
+            "@@||host.example.com/",
+            "|https://host.example.com/ads/",
+            "https://host.example.com/a/",
+            "host.example.com/",
+            "-client-tracking.example.com/",
+        ] {
+            let (entries, _) = read(Format::Adblock, ReadOptions::default(), line);
+            assert_eq!(entries.len(), 1, "{line}");
+            assert_eq!(entries[0].rule.kind, Kind::Network, "{line}");
+        }
+        let regex = read(Format::Adblock, ReadOptions::default(), "/ads[0-9]+/").0;
+        assert_eq!(regex[0].rule.kind, Kind::Regex);
+        for line in ["192.0.2.1/", "10.0/", "millida.net//", "millida.net/ads"] {
+            assert_eq!(
+                read(Format::Plain, ReadOptions::default(), line).1.errors,
+                1,
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slash_block_is_cancelled_by_its_own_text() {
+        let rules = |text: &str| -> Vec<Rule> {
+            read(Format::Adblock, ReadOptions::default(), text)
+                .0
+                .into_iter()
+                .map(|e| e.rule)
+                .collect()
+        };
+        let cancelled = rules("||a.example.com/\n||a.example.com/$badfilter");
+        assert!(crate::badfilter::cancels(&cancelled[1], &cancelled[0]));
+        let other = rules("||a.example.com^\n||a.example.com/$badfilter");
+        assert!(!crate::badfilter::cancels(&other[1], &other[0]));
+    }
+
+    #[test]
+    fn invalid_punycode_blocks_only_as_written_and_on_request() {
+        const NAME: &str = "xn--2022kirazhesapavantajlari-1p5o.ml";
+        let literal = ReadOptions {
+            literal_punycode: true,
+            ..ReadOptions::default()
+        };
+        let strict = ReadOptions {
+            strict_hostnames: true,
+            ..literal
+        };
+        for (format, line) in [
+            (Format::Adblock, format!("||{NAME}^")),
+            (Format::Adblock, format!("||{}^$important", NAME.to_uppercase())),
+            (Format::Adblock, format!("||{NAME}/")),
+            (Format::Adblock, format!("|https://{NAME}^")),
+            (Format::Adblock, NAME.into()),
+            (Format::Adblock, format!("0.0.0.0 {NAME}")),
+            (Format::Hosts, format!("0.0.0.0 {NAME}")),
+            (Format::Hosts, NAME.into()),
+            (Format::Plain, NAME.into()),
+            (Format::Plain, format!("*.{NAME}")),
+            (Format::Adblock, format!("*.{NAME}")),
+        ] {
+            let (entries, stats) = read(format, ReadOptions::default(), &line);
+            assert!(entries.is_empty(), "{line}");
+            assert_eq!(
+                (stats.errors, stats.warning_reasons["InvalidPunycode"]),
+                (0, 1),
+                "{line}"
+            );
+            let (entries, stats) = read(format, literal, &line);
+            assert_eq!(stats.warnings.total() + stats.errors, 0, "{line}");
+            let rule = &entries[0].rule;
+            assert_eq!(rule.name().unwrap().as_str(), NAME, "{line}");
+            let stored = Rule::from_stored(
+                rule.rule_type.as_str(),
+                rule.kind.as_str(),
+                &rule.key,
+                rule.flags.0,
+                &rule.value_json(),
+            );
+            assert_eq!(stored.as_ref(), Ok(rule), "{line}");
+            assert_eq!(read(format, strict, &line).1.errors, 1, "{line}");
+        }
+        // Names DNS can't carry, Unicode ones, and rules that aren't blocks.
+        let long = format!("xn--{}.com", "a".repeat(60));
+        for line in [
+            "||a\u{200d}b.com^".to_owned(),
+            "||xn--.com^$dnsrewrite=192.0.2.1".to_owned(),
+            format!("||{long}^"),
+            format!("@@||{NAME}^"),
+            format!("||{NAME}^$dnsrewrite=192.0.2.1"),
+            format!("||ok.example.com^$dnsrewrite=NOERROR;CNAME;{NAME}"),
+            format!("||ok.example.com^$denyallow={NAME}"),
+            format!("192.0.2.1 {NAME}"),
+            format!("{NAME}##.ad"),
+            format!("||{NAME}^$redirect=noopjs"),
+            format!("||{NAME}^$csp=script-src 'none'"),
+            format!("||{NAME}^$third-party"),
+        ] {
+            for options in [ReadOptions::default(), literal] {
+                let (entries, stats) = read(Format::Adblock, options, &line);
+                assert_eq!((entries.len(), stats.errors), (0, 1), "{line}");
+            }
+        }
+        // A valid one is read as before with either setting.
+        for options in [ReadOptions::default(), literal, strict] {
+            let e = read(Format::Adblock, options, "||xn--bcher-kva.example^").0;
+            assert_eq!(e[0].rule.key, "example.xn--bcher-kva");
+        }
+    }
+
+    const CLOUDFLARE: &str = "||heroagigo.com^$all\n||cloudflare.com^$important,all\n||cloudflare.net^$all,important\n||cloudflare.org^$important,all\n||cloudflare.net^$xhr,important\n";
+
+    fn as_dns() -> ReadOptions {
+        ReadOptions {
+            all_as_dns: true,
+            ..ReadOptions::default()
+        }
+    }
+
+    #[test]
+    fn all_rules_of_a_name_block_in_dns_only_on_request() {
+        let (off, stats) = read(Format::Adblock, ReadOptions::default(), CLOUDFLARE);
+        assert!(off.iter().all(|e| e.rule.rule_type == RuleType::Browser));
+        assert_eq!(off.len(), 5);
+        let want = AllRules {
+            names: 1,
+            important: 3,
+            samples: vec!["heroagigo.com".into()],
+            important_samples: ["cloudflare.com", "cloudflare.net", "cloudflare.org"]
+                .map(String::from)
+                .into(),
+        };
+        assert_eq!(stats.all_rules, want);
+
+        let (on, stats) = read(Format::Adblock, as_dns(), CLOUDFLARE);
+        assert_eq!(stats.all_rules, want);
+        let (browser, dns): (Vec<_>, Vec<_>) = on.iter().partition(|e| e.rule.rule_type == RuleType::Browser);
+        assert_eq!(
+            browser.iter().map(|e| &e.rule).collect::<Vec<_>>(),
+            off.iter().map(|e| &e.rule).collect::<Vec<_>>(),
+            "the browser rules stay"
+        );
+        let both = Flags::B_EXACT | Flags::B_SUBS;
+        let got: Vec<_> = dns
+            .iter()
+            .map(|e| (e.rule.key.as_str(), e.rule.flags, e.raw.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("com.heroagigo", both, "||heroagigo.com^$all"),
+                (
+                    "com.cloudflare",
+                    both.with_important(),
+                    "||cloudflare.com^$important,all"
+                ),
+                (
+                    "net.cloudflare",
+                    both.with_important(),
+                    "||cloudflare.net^$all,important"
+                ),
+                (
+                    "org.cloudflare",
+                    both.with_important(),
+                    "||cloudflare.org^$important,all"
+                ),
+            ]
+        );
+        for line in [
+            "||host.example.com/ads$all",
+            "||host.example.com^path$all",
+            "||host.example.com/*$all",
+            "||host.example.com^$all,important=false",
+            "||host.example.com^$all=x",
+            "||host.example.com$all",
+            "||host*.example.com^$all",
+            "||host.example.com:8080^$all",
+            "|host.example.com^$all",
+            "|https://host.example.com^$all",
+            "host.example.com^$all",
+            "||192.0.2.1^$all",
+            "@@||host.example.com^$all",
+            "||host.example.com^$all,domain=~example.org",
+            "||host.example.com^$all,third-party",
+            "||host.example.com^$all,to=~cloudflare.net",
+            "||host.example.com^$all,match-case",
+            "||host.example.com^$all,~image",
+            "||host.example.com^$all,dnstype=A",
+            "||host.example.com^$~all",
+            "||host.example.com^$document",
+            "||host.example.com^$third-party",
+        ] {
+            let (entries, stats) = read(Format::Adblock, as_dns(), line);
+            assert!(
+                entries.iter().all(|e| e.rule.rule_type == RuleType::Browser),
+                "{line}"
+            );
+            assert_eq!(stats.all_rules, AllRules::default(), "{line}");
+        }
+        let (entries, _) = read(
+            Format::Adblock,
+            as_dns(),
+            "!#if env_mobile\n||a.example.com^$all\n!#endif",
+        );
+        assert!(entries.is_empty(), "a rule for some browsers");
+        let slash = read(Format::Adblock, as_dns(), "||a.example.com/$all").0;
+        assert_eq!(slash.len(), 2);
+    }
+
+    #[test]
+    fn a_converted_rule_is_cancelled_only_as_it_was_written() {
+        let dns = |text: &str| -> Vec<Rule> {
+            read(Format::Adblock, as_dns(), text)
+                .0
+                .into_iter()
+                .map(|e| e.rule)
+                .filter(|r| r.rule_type == RuleType::Dns)
+                .collect()
+        };
+        for (block, badfilter, cancels) in [
+            ("$all", "$all,badfilter", true),
+            ("$important,all", "$badfilter,all,important", true),
+            ("$important,all", "$all,badfilter", false),
+            ("$all", "$badfilter", false),
+            ("", "$all,badfilter", false),
+        ] {
+            let rules = dns(&format!("||a.example.com^{block}\n||a.example.com^{badfilter}"));
+            assert_eq!(rules.len(), 2, "{block} {badfilter}");
+            assert_eq!(
+                crate::badfilter::cancels(&rules[1], &rules[0]),
+                cancels,
+                "{block} {badfilter}"
+            );
+            for r in &rules {
+                let stored = Rule::from_stored("dns", r.kind.as_str(), &r.key, r.flags.0, &r.value_json());
+                assert_eq!(stored.as_ref(), Ok(r));
+            }
+        }
+    }
+
+    #[test]
+    fn a_stored_row_moves_to_a_manual_feed_as_the_block_it_is() {
+        for line in [
+            "::1 a.example.com",
+            "127.0.0.2\ta.example.com # x",
+            "127.0.0.2 2001:db8::1",
+            "0 a.example.com",
+        ] {
+            let e = read(Format::Hosts, downloaded(), line).0;
+            let moved = classify::portable_line(&e[0].raw);
+            let manual = read(Format::Hosts, ReadOptions::default(), &moved).0;
+            assert_eq!(manual[0].rule, e[0].rule, "{line}");
+        }
+        for line in [
+            "||a.example.com^",
+            "0.0.0.0 a.example.com",
+            "192.0.2.1 a.example.com",
+            "a.example.com",
+            "::1 a b",
+        ] {
+            assert_eq!(classify::portable_line(line), line);
+        }
     }
 
     #[test]

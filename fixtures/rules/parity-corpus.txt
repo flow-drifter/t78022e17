@@ -696,3 +696,26 @@ e a.histats.example.js.example.com block
 e x.lurkmore.example.com block
 e a.x-ad.sm.cn.example.com block
 e ad.sm.cn none
+
+= a slash after a host is the root of the site, so the rule blocks the host (picket)
+r ||root.test/
+r ||cdn.test/$important
+r 0.0.0.0 row.test/
+r @@||ok.root.test/
+r ||path.test/ads
+e root.test block
+e www.root.test block
+e ok.root.test block
+e notroot.test none
+e cdn.test block
+e row.test block
+e www.row.test none
+e path.test none
+
+= 0 is short for 0.0.0.0 in a hosts row (picket)
+r 0 zero.test other.test
+r 1 one.test
+e zero.test block
+e other.test block
+e www.zero.test none
+e one.test none

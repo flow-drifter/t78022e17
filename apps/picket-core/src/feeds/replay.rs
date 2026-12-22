@@ -427,12 +427,8 @@ pub(super) fn stored_line(params: &IngestParams, known: bool) -> StoredLine {
         if !known || !by_line || rec.raw.len() + 3 >= MAX_RAW {
             return LineCheck::Unknown;
         }
-        let line = picket_rules::formats::parse_line_with(
-            params.rules_format(),
-            params.format_options.read(),
-            &rec.raw,
-            false,
-        );
+        let line =
+            picket_rules::formats::parse_line_with(params.rules_format(), params.read(), &rec.raw, false);
         let Line::Items(items) = line else {
             return LineCheck::Unknown;
         };
@@ -454,7 +450,9 @@ pub(super) fn stored_line(params: &IngestParams, known: bool) -> StoredLine {
             Seen::Run(r) => r.id <= rec.first_run.id,
             Seen::Every => false,
         };
-        let mut rules = items.iter().filter(|i| !matches!(i, Item::Notice(_)));
+        let mut rules = items
+            .iter()
+            .filter(|i| !matches!(i, Item::Notice(_) | Item::BrowserOnly(_)));
         let (Some(Item::Rule(rule)), None) = (rules.next(), rules.next()) else {
             return LineCheck::Unknown;
         };
@@ -583,8 +581,7 @@ mod tests {
     /// listed.
     fn entry(format: FeedFormat, line: &str) -> Rec {
         let p = params(format);
-        let parsed =
-            picket_rules::formats::parse_line_with(p.rules_format(), p.format_options.read(), line, false);
+        let parsed = picket_rules::formats::parse_line_with(p.rules_format(), p.read(), line, false);
         let Line::Items(items) = parsed else {
             panic!("{line} is a comment")
         };

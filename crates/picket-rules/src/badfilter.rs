@@ -7,8 +7,8 @@
 //! ([`resolve`]).
 //!
 //! A `$badfilter` rule targets rules as urlfilter's `negatesBadfilter` does: same exception-ness,
-//! same pattern text (as urlfilter keeps it), same negated request types, same `$important`, and
-//! equal `$client` and `$ctag` sets. urlfilter doesn't compare `$dnstype`, `$denyallow` or
+//! same pattern text (as urlfilter keeps it), same negated request types, same `$important`, `$all`
+//! on both or neither, and equal `$client` and `$ctag` sets. urlfilter doesn't compare `$dnstype`, `$denyallow` or
 //! `$dnsrewrite`, so `||d^$badfilter` also removes `||d^$dnstype=A`. Host rules, hosts lines and
 //! `plain` names are never targets (they aren't network rules), and neither are `$dnsrewrite`
 //! rules: AdGuard computes rewrites without `$badfilter`.
@@ -59,6 +59,7 @@ struct Identity<'a> {
     important: bool,
     pattern: &'a str,
     not_types: &'a [String],
+    from_all: bool,
     client: Option<&'a ClientCond>,
     ctag: Option<&'a TagCond>,
 }
@@ -70,6 +71,7 @@ fn identity(r: &Rule) -> Option<Identity<'_>> {
         important: r.is_important(),
         pattern: r.adguard_pattern()?,
         not_types: &r.spec.not_types,
+        from_all: r.spec.from_all,
         client: r.spec.client.as_ref(),
         ctag: r.spec.ctag.as_ref(),
     })

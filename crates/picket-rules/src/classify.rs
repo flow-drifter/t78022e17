@@ -1,7 +1,8 @@
 //! Line classification (rules.md §2) for AdGuard/ABP/uBO syntax, with AdGuard's own reading of
 //! each line (urlfilter `NewRule`: cosmetic first, then host rule, then network rule).
 
-use std::net::IpAddr;
+use std::borrow::Cow;
+use std::net::{IpAddr, Ipv4Addr};
 
 use crate::adguard::{self, MatchTarget};
 use crate::browser::{self, CosmeticParse};
@@ -39,6 +40,11 @@ pub enum WarnReason {
     /// A regular expression without the `/…/` that marks one, which AdGuard reads as text no name
     /// holds. Only one for a domain and its subdomains is read as such ([`crate::bare`]).
     BareRegex,
+    /// A block of an ASCII name with an `xn--` label no IDN encodes to, in a feed that doesn't
+    /// take those as written ([`ReadOptions::literal_punycode`]).
+    InvalidPunycode,
+    /// A name of the computer a hosts file is on (`127.0.0.1 localhost`), in a downloaded list.
+    LocalName,
 }
 
 /// Something worth knowing about a rule that is kept (it doesn't drop the rule).
@@ -74,10 +80,6 @@ pub enum ErrorReason {
 
 /// One result of a line: a rule, a warning or an error. A hosts line with several names gives
 /// one item per name.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient per line; boxing would allocate for every rule"
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Item {
     Rule(Rule),
@@ -88,6 +90,8 @@ pub enum Item {
     Error(ErrorReason),
     /// About the rule before it on the same line, which is kept.
     Notice(NoticeReason),
+    /// The DNS rule [`ReadOptions::all_as_dns`] would add to the `$all` rule before it.
+    BrowserOnly(Rule),
 }
 
 /// What a line is.
@@ -256,11 +260,9 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
         return Line::Items(vec![item]);
     }
     // 5. Network rule, without an end-of-line comment.
-    let (item, notice) = classify_network_noting(line, in_conditional, false, strict);
-    Line::Items(match notice {
-        Some(n) => vec![item, Item::Notice(n)],
-        None => vec![item],
-    })
+    let mut more = None;
+    let item = classify_network_inner(line, in_conditional, false, read, &mut more);
+    Line::Items(std::iter::once(item).chain(more).collect())
 }
 
 /// A network rule without its end-of-line comment: whitespace, `#`, then the rest of the line
@@ -388,9 +390,61 @@ pub fn is_block_address(ip: IpAddr) -> bool {
     }
 }
 
+/// The names a hosts file gives the computer it is on, and the groups that computer is in.
+const LOCAL_NAMES: &[&str] = &[
+    "local",
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+    "ip6-localnet",
+    "ip6-mcastprefix",
+    "ip6-allnodes",
+    "ip6-allrouters",
+    "ip6-allhosts",
+];
+
+/// True for a hosts row that is about the computer the file is on, not about a site to block.
+fn is_local_row(ip: IpAddr, name: &str) -> bool {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    LOCAL_NAMES.iter().any(|l| name.eq_ignore_ascii_case(l))
+        || (ip == IpAddr::V4(Ipv4Addr::UNSPECIFIED) && name == "0.0.0.0")
+}
+
+/// True for the addresses whose rows block in a list of this origin. The ones only a downloaded
+/// list blocks with are mappings where a person writes them (`127.0.0.2 printer.lan`).
+fn is_sinkhole(ip: IpAddr, read: ReadOptions) -> bool {
+    is_block_address(ip)
+        || (read.downloaded && (ip.is_loopback() || ip == IpAddr::V4(Ipv4Addr::new(0, 0, 0, 1))))
+}
+
+/// The address of a hosts row; `0` is short for `0.0.0.0`.
+fn hosts_address(token: &str) -> Option<IpAddr> {
+    if token == "0" {
+        return Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    parse_go_ip(token)
+}
+
+/// The line of an entry of a downloaded `adblock` or `hosts` list as any such list reads it: a row
+/// may block there with an address that is a mapping in a list a person writes ([`is_sinkhole`]).
+pub fn portable_line(line: &str) -> Cow<'_, str> {
+    let downloaded = ReadOptions {
+        downloaded: true,
+        ..ReadOptions::default()
+    };
+    if let Some((address, mut names)) = hosts_line_names(line)
+        && hosts_address(address).is_some_and(|ip| is_sinkhole(ip, downloaded) && !is_block_address(ip))
+        && let (Some(name), None) = (names.next(), names.next())
+    {
+        return Cow::Owned(format!("0.0.0.0 {name}"));
+    }
+    Cow::Borrowed(line)
+}
+
 /// A host rule's tokens: its address and names, or a single name. The comment stripping cuts the
 /// line one byte before the first `#` (`ruleText[0 : commentIndex-1]`), as AdGuard does.
-fn host_rule_tokens(line: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn host_rule_tokens(line: &str) -> impl Iterator<Item = &str> {
     let mut text = line;
     if let Some(idx) = line.find('#')
         && idx > 0
@@ -405,7 +459,7 @@ fn host_rule_tokens(line: &str) -> impl Iterator<Item = &str> {
 /// [`host_rule_items`]. `None` when the line doesn't start with an address.
 pub(crate) fn hosts_line_names(line: &str) -> Option<(&str, impl Iterator<Item = &str>)> {
     let mut tokens = host_rule_tokens(line);
-    let address = tokens.next().filter(|t| parse_go_ip(t).is_some())?;
+    let address = tokens.next().filter(|t| hosts_address(t).is_some())?;
     Some((address, tokens))
 }
 
@@ -450,7 +504,7 @@ fn bare_form_item(line: &str, read: ReadOptions) -> Option<Item> {
         None => (line, false),
     };
     let below = || {
-        let name = RuleName::parse_with(text.strip_prefix("*.")?, read.strict_hostnames).ok()?;
+        let name = block_name(text.strip_prefix("*.")?, read).ok()?;
         let known = crate::psl::bundled()
             .trie()
             .public_suffix_match(name.as_str())
@@ -502,7 +556,13 @@ pub(crate) fn host_rule_items(line: &str, read: ReadOptions, rows: DomainsAs) ->
         let name = match RuleName::parse_with(first, strict) {
             Ok(name) => name,
             Err(e) if crate::name::hostname_error(first, &e) => {
-                return Some(vec![Item::Error(ErrorReason::BadName)]);
+                return Some(vec![match block_name(first, read) {
+                    Ok(name) => bare_name_item(
+                        name_rule(&name, Flags::B_EXACT, RuleSpec::default()),
+                        read.domains_as,
+                    ),
+                    Err(e) => refused_name(first, &e, read),
+                }]);
             }
             Err(_) => return None,
         };
@@ -512,26 +572,61 @@ pub(crate) fn host_rule_items(line: &str, read: ReadOptions, rows: DomainsAs) ->
         let rule = name_rule(&name, Flags::B_EXACT, RuleSpec::default());
         return Some(vec![bare_name_item(rule, read.domains_as)]);
     }
-    let ip = parse_go_ip(first)?;
-    let item = |n: &&str| match hosts_name(ip, n, strict) {
+    let ip = hosts_address(first)?;
+    let item = |n: &&str| match hosts_name(ip, n, read) {
         Item::Rule(r) if r.kind == Kind::Name => bare_name_item(r, rows),
         item => item,
     };
     Some(rest.iter().map(item).collect())
 }
 
+/// The name of a block rule: normalised, or as written where the feed takes invalid `xn--` labels.
+pub(crate) fn block_name(text: &str, read: ReadOptions) -> Result<RuleName, NameError> {
+    RuleName::parse_with(text, read.strict_hostnames).or_else(|e| {
+        (e == NameError::Idna && read.literal_punycode && !read.strict_hostnames)
+            .then(|| crate::name::literal_ace(text))
+            .flatten()
+            .ok_or(e)
+    })
+}
+
+/// What a block of a name that [`block_name`] refuses is.
+pub(crate) fn refused_name(text: &str, e: &NameError, read: ReadOptions) -> Item {
+    if *e == NameError::Idna && !read.strict_hostnames && crate::name::literal_ace(text).is_some() {
+        return Item::Warning {
+            rule_type: Some(RuleType::Dns),
+            reason: WarnReason::InvalidPunycode,
+        };
+    }
+    Item::Error(ErrorReason::BadName)
+}
+
 /// One name of a hosts line.
-pub(crate) fn hosts_name(ip: IpAddr, name: &str, strict: bool) -> Item {
-    let name = match RuleName::parse_with(name, strict) {
+fn hosts_name(ip: IpAddr, name: &str, read: ReadOptions) -> Item {
+    if read.downloaded && is_local_row(ip, name) {
+        return Item::Warning {
+            rule_type: Some(RuleType::Dns),
+            reason: WarnReason::LocalName,
+        };
+    }
+    let blocks = is_sinkhole(ip, read);
+    let (name, parsed) = if blocks {
+        let name = crate::name::root_path_host(name).unwrap_or(name);
+        (name, block_name(name, read))
+    } else {
+        (name, RuleName::parse_with(name, read.strict_hostnames))
+    };
+    let name = match parsed {
         Ok(n) => n,
         // Only bytes keys can't hold make a text rule; rules.md §1 rejects empty labels, names
         // over 253 bytes and failed IDN mappings.
         Err(NameError::BadByte(_)) if name.is_ascii() && name.len() <= MAX_NAME_LEN => {
-            return hosts_text_rule(ip, name);
+            return hosts_text_rule(ip, name, blocks);
         }
+        Err(e) if blocks => return refused_name(name, &e, read),
         Err(_) => return Item::Error(ErrorReason::BadName),
     };
-    if is_block_address(ip) {
+    if blocks {
         Item::Rule(name_rule(&name, Flags::B_EXACT, RuleSpec::default()))
     } else {
         Item::Rule(Rule {
@@ -552,16 +647,16 @@ pub(crate) fn hosts_name(ip: IpAddr, name: &str, strict: bool) -> Item {
 /// (case-insensitively, as rules.md §1 lowercases rule names). An IPv6 address there blocks that
 /// answer address, as AdGuard Home's answer check matches its text (rules.md §6). A token holding a
 /// pattern mask (`*`, `^`, `|`) can't be written so and is a parse error. A mapping to an address
-/// that isn't a block address (`192.0.2.1 2001:db8::1`) is the same pattern carrying `hosts_ip`:
+/// that doesn't block (`192.0.2.1 2001:db8::1`) is the same pattern carrying `hosts_ip`:
 /// it answers the text name with its address, and an answer address it matches is blocked, as
 /// AdGuard Home's response check does (rules.md §3, §6; review round 2, CC8).
-fn hosts_text_rule(ip: IpAddr, token: &str) -> Item {
+fn hosts_text_rule(ip: IpAddr, token: &str, blocks: bool) -> Item {
     // rules.md §1 for rule text: one trailing dot stripped; empty labels rejected.
     let token = token.strip_suffix('.').unwrap_or(token);
     if token.is_empty() || token.split('.').any(str::is_empty) || token.contains(['*', '^', '|']) {
         return Item::Error(ErrorReason::BadName);
     }
-    let hosts_ip = (!is_block_address(ip)).then_some(ip);
+    let hosts_ip = (!blocks).then_some(ip);
     let rule_type = if parse_go_ip(token).is_some() {
         RuleType::Ip
     } else {
@@ -599,10 +694,6 @@ struct DnsOptions {
     restricted: bool,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "transient per line; boxing would allocate for every rule"
-)]
 enum OptionsOutcome {
     BadName,
     Dns(DnsOptions),
@@ -610,6 +701,8 @@ enum OptionsOutcome {
     /// `$domain`, and the DNS ones; uBlock Origin's `from` and `to` are `$domain` forms).
     Browser {
         restricted: bool,
+        /// Its options are `$all`, and maybe `$important` and `$badfilter`: these.
+        all: Option<DnsOptions>,
     },
     Warn(WarnReason),
 }
@@ -719,8 +812,12 @@ fn read_options(options: &str, strict: bool) -> OptionsOutcome {
         return OptionsOutcome::Warn(WarnReason::UnknownModifier);
     }
     if browser {
+        let only_all = adguard::split_escaped(options, ',', '\\')
+            .iter()
+            .all(|o| o.eq_ignore_ascii_case("all") || o == "important" || o == "badfilter");
         return OptionsOutcome::Browser {
             restricted: browser_restricted || d.restricted,
+            all: only_all.then_some(d),
         };
     }
     if let Some(w) = invalid {
@@ -752,19 +849,13 @@ pub fn path_rule_as_pattern(line: &str) -> Option<Rule> {
 }
 
 fn classify_network_as(line: &str, in_conditional: bool, allow_paths: bool) -> Item {
-    classify_network_noting(line, in_conditional, allow_paths, false).0
-}
-
-/// [`classify_network_as`], and a notice about the rule it keeps, if any.
-fn classify_network_noting(
-    line: &str,
-    in_conditional: bool,
-    allow_paths: bool,
-    strict: bool,
-) -> (Item, Option<NoticeReason>) {
-    let mut notice = None;
-    let item = classify_network_inner(line, in_conditional, allow_paths, strict, &mut notice);
-    (item, notice)
+    classify_network_inner(
+        line,
+        in_conditional,
+        allow_paths,
+        ReadOptions::default(),
+        &mut None,
+    )
 }
 
 // URL authority ends at a path, query or fragment. Adblock also has its own anchors.
@@ -792,13 +883,47 @@ fn literal_operand(pattern: &str) -> &str {
     }
 }
 
+/// The item of a rule whose pattern names a host that is refused; `blocks` for a block of the name.
+fn refused_host(pattern: &str, blocks: bool, read: ReadOptions) -> Option<Item> {
+    let host = literal_operand(pattern);
+    invalid_literal(host, read).then(|| {
+        if blocks {
+            refused_name(host, &NameError::Idna, read)
+        } else {
+            Item::Error(ErrorReason::BadName)
+        }
+    })
+}
+
+/// What goes with a browser rule: the DNS rule of a `$all` block with the options `all`, or a notice
+/// that it applies to most requests.
+fn beside_browser_rule(
+    pattern: &str,
+    restricted: bool,
+    all: Option<DnsOptions>,
+    read: ReadOptions,
+) -> Option<Item> {
+    if !restricted && adguard::is_pattern_too_wide(pattern) {
+        return Some(Item::Notice(NoticeReason::BroadBrowser));
+    }
+    let rule = all_rule(pattern, &all?, read)?;
+    Some(if read.all_as_dns {
+        Item::Rule(rule)
+    } else {
+        Item::BrowserOnly(rule)
+    })
+}
+
+/// The item of a network rule, and in `more` what goes with it: a notice, or the DNS rule of a
+/// `$all` rule.
 fn classify_network_inner(
     line: &str,
     in_conditional: bool,
     allow_paths: bool,
-    strict: bool,
-    notice: &mut Option<NoticeReason>,
+    mut read: ReadOptions,
+    more: &mut Option<Item>,
 ) -> Item {
+    let strict = read.strict_hostnames;
     let browser_item = || {
         if in_conditional {
             Item::Warning {
@@ -812,19 +937,29 @@ fn classify_network_inner(
     let Some(text) = adguard::split_network(line) else {
         return Item::Error(ErrorReason::Syntax);
     };
+    let options = read_options(&text.options, strict);
+    // Only a block of the name may take it as written: no exception or redirect, nor what else a
+    // browser rule may do.
+    let blocks = !text.exception
+        && match &options {
+            OptionsOutcome::Dns(d) => d.spec.dnsrewrite.is_none(),
+            OptionsOutcome::Browser { all, .. } => all.is_some(),
+            _ => false,
+        };
+    read.literal_punycode &= blocks;
     // Check the host before options can reclassify the rule or a path becomes a pattern.
-    if invalid_literal(literal_operand(&text.pattern), strict) {
-        return Item::Error(ErrorReason::BadName);
+    if let Some(item) = refused_host(&text.pattern, blocks, read) {
+        return item;
     }
-    let opts = match read_options(&text.options, strict) {
+    let opts = match options {
         OptionsOutcome::BadName => return Item::Error(ErrorReason::BadName),
         OptionsOutcome::Dns(d) => d,
         // A browser rule is the browser blocker's to apply, however wide its pattern: kept, with
         // a notice when it applies to most requests (the too-wide drop is for DNS rules only).
-        OptionsOutcome::Browser { restricted } => {
+        OptionsOutcome::Browser { restricted, all } => {
             let item = browser_item();
-            if matches!(item, Item::Rule(_)) && !restricted && adguard::is_pattern_too_wide(&text.pattern) {
-                *notice = Some(NoticeReason::BroadBrowser);
+            if matches!(item, Item::Rule(_)) {
+                *more = beside_browser_rule(&text.pattern, restricted, all.filter(|_| blocks), read);
             }
             return item;
         }
@@ -847,7 +982,13 @@ fn classify_network_inner(
         };
     }
     let pattern = adguard::normalize_pattern(&text.pattern);
-    let form = analyse_pattern(&pattern, text.exception, allow_paths, strict);
+    let site = blocks.then(|| root_path_block(&pattern)).flatten();
+    let form = analyse_pattern(
+        site.as_deref().unwrap_or(&pattern),
+        text.exception,
+        allow_paths,
+        read,
+    );
     let (rule_type, kind, key, flags, spec_pattern, extension) = match form {
         Form::BadName => return Item::Error(ErrorReason::BadName),
         Form::Browser => return browser_item(),
@@ -947,6 +1088,48 @@ fn classify_network_inner(
     Item::Rule(rule)
 }
 
+/// `||host/` as `||host^`: every URL of a site starts with that slash. Its text stays the rule's
+/// pattern, so a `$badfilter` still names the rule it is about.
+fn root_path_block(pattern: &str) -> Option<String> {
+    let host = crate::name::root_path_host(pattern.strip_prefix("||")?)?;
+    Some(format!("||{host}^"))
+}
+
+/// The DNS rule of a `$all` rule with `opts` whose pattern is a name and nothing more: `||name^`,
+/// or `||name/`.
+fn all_rule(pattern: &str, opts: &DnsOptions, read: ReadOptions) -> Option<Rule> {
+    let site = root_path_block(pattern);
+    let name = site.as_deref().unwrap_or(pattern);
+    let Form::Keyed {
+        name,
+        flags,
+        extension: false,
+    } = analyse_pattern(name.strip_prefix("||").map(|_| name)?, false, false, read)
+    else {
+        return None;
+    };
+    Some(Rule {
+        rule_type: RuleType::Dns,
+        kind: if opts.badfilter {
+            Kind::Badfilter
+        } else {
+            Kind::Name
+        },
+        key: name.reversed(),
+        flags: if opts.important {
+            flags.with_important()
+        } else {
+            flags
+        },
+        spec: RuleSpec {
+            pattern: Some(pattern_key(pattern)),
+            target: opts.badfilter.then_some(Kind::Name),
+            from_all: true,
+            ..RuleSpec::default()
+        },
+    })
+}
+
 /// The key text of a pattern: the pattern as urlfilter keeps it (`/*` → `^`), case kept. Matching
 /// is case-insensitive either way, but urlfilter's `negatesBadfilter` compares the text as
 /// written (`r.pattern != other.pattern`), so `||Example.org^$badfilter` doesn't remove
@@ -985,7 +1168,7 @@ enum Form {
     Browser,
 }
 
-fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, strict: bool) -> Form {
+fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, read: ReadOptions) -> Form {
     // `/regex/` rules run on the name's text form (rules.md §2); one that can't match any text is
     // dropped by the compiler (`analysis::pattern_can_match`), as AdGuard never matches it.
     if adguard::is_regex_pattern(p) {
@@ -997,7 +1180,7 @@ fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, strict: bool) ->
     }
     // Protocol/port forms.
     if let Some(u) = parse_url_form(p) {
-        if invalid_literal(&u.host, strict) {
+        if invalid_literal(&u.host, read) {
             return Form::BadName;
         }
         let other_scheme = u
@@ -1008,7 +1191,7 @@ fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, strict: bool) ->
             if exception {
                 return Form::Browser;
             }
-            if let Some(f) = extension_form(&u, strict) {
+            if let Some(f) = extension_form(&u, read) {
                 return f;
             }
             return Form::Browser;
@@ -1026,7 +1209,7 @@ fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, strict: bool) ->
             if prefix == "|" && d.starts_with('|') {
                 continue;
             }
-            match keyable_name(d, strict) {
+            match keyable_name(d, read) {
                 Err(e) if crate::name::literal_shape(d) && crate::name::hostname_error(d, &e) => {
                     return Form::BadName;
                 }
@@ -1054,23 +1237,26 @@ fn bare_hostname_candidate(d: &str) -> bool {
 
 fn invalid_domain_operand(d: &str, strict: bool) -> bool {
     let domain = d.trim().strip_prefix('~').unwrap_or(d.trim());
-    invalid_literal(domain.strip_suffix(".*").unwrap_or(domain), strict)
+    let read = ReadOptions {
+        strict_hostnames: strict,
+        ..ReadOptions::default()
+    };
+    invalid_literal(domain.strip_suffix(".*").unwrap_or(domain), read)
 }
 
-fn invalid_literal(d: &str, strict: bool) -> bool {
-    if !strict && d.is_ascii() && !d.split('.').any(crate::hostname::ace) {
+fn invalid_literal(d: &str, read: ReadOptions) -> bool {
+    if !read.strict_hostnames && d.is_ascii() && !d.split('.').any(crate::hostname::ace) {
         return false;
     }
-    crate::name::literal_shape(d)
-        && RuleName::parse_with(d, strict).is_err_and(|e| crate::name::hostname_error(d, &e))
+    crate::name::literal_shape(d) && block_name(d, read).is_err_and(|e| crate::name::hostname_error(d, &e))
 }
 
 /// A name from rule text that may become a key: normalised (rules.md §1).
-fn keyable_name(d: &str, strict: bool) -> Result<RuleName, crate::name::NameError> {
+fn keyable_name(d: &str, read: ReadOptions) -> Result<RuleName, crate::name::NameError> {
     if d.contains(['*', '|', '^', '/', ':', '%', '$']) {
         return Err(crate::name::NameError::BadByte(b'*'));
     }
-    RuleName::parse_with(d, strict)
+    block_name(d, read)
 }
 
 struct UrlForm {
@@ -1144,7 +1330,7 @@ fn parse_url_form(p: &str) -> Option<UrlForm> {
 
 /// The protocol/port extension (rules.md §2): `scheme://d`, `|scheme://d^`, `scheme://d/*` block
 /// `d` exactly; `||d:port^` blocks `d` and its subdomains; no path other than `/` or `/*`.
-fn extension_form(u: &UrlForm, strict: bool) -> Option<Form> {
+fn extension_form(u: &UrlForm, read: ReadOptions) -> Option<Form> {
     // A host ending in `.` is a fragment in AdGuard's reading, as the host-rule path treats `ads.`
     // (rules.md §3): `https://ads.` doesn't name the host `ads`, so it stays a browser rule.
     if !u.tail_ok || u.host.is_empty() || u.host.contains('*') || u.host.ends_with('.') {
@@ -1173,7 +1359,7 @@ fn extension_form(u: &UrlForm, strict: bool) -> Option<Form> {
             Err(_) => None,
         };
     }
-    let name = keyable_name(&u.host, strict).ok()?;
+    let name = keyable_name(&u.host, read).ok()?;
     Some(Form::Keyed {
         name,
         flags,

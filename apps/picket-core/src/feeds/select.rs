@@ -394,6 +394,8 @@ pub fn starting_options(
     FormatOptions {
         domains_as: own.domains_as.or(start.domains_as),
         bare_ips: own.bare_ips.or(start.bare_ips),
+        literal_punycode: own.literal_punycode.or(start.literal_punycode),
+        all_as_dns: own.all_as_dns.or(start.all_as_dns),
         strict_hostnames: own.strict_hostnames,
     }
 }

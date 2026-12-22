@@ -24,7 +24,7 @@
 //!   dates, several times their line), else `413`. Another format, `format_options` or MISP list
 //!   `type`, or `replace` on a provider feed, is `422`; a taken id `409`; a stale `base_version`
 //!   `409`. A new feed's settings come
-//!   from the export; the query's `format`, `domains_as`, `bare_ips`, `category`, `safety_check_against` and `rule_policy`
+//!   from the export; the query's `format`, `domains_as`, `bare_ips`, `literal_punycode`, `all_as_dns`, `category`, `safety_check_against` and `rule_policy`
 //!   switches are the admin's picks for a plain list file or a bare MISP list, and one that
 //!   differs from what an export declares is `422` naming the field ([`QuerySettings`]). A
 //!   manual target's reply carries the file's `saved_at`. A provider feed holds at most
@@ -32,6 +32,7 @@
 //!   at most [`MAX_WAITING_IMPORT_CAPS`] download caps of blobs in all (README §2 Bounded): an
 //!   import past either is `503`. Nothing changes on a refusal.
 
+use std::borrow::Cow;
 use std::io::{BufRead, Read};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -231,7 +232,14 @@ pub async fn export(
             let each = |f: &mut dyn FnMut(super::browse::Line) -> Result<(), ()>| -> Result<(), ()> {
                 let Some(listed) = &listed else { return Ok(()) };
                 let mut lines = listed.lines().map_err(|_| ())?;
-                while let Some(line) = lines.pull().map_err(|_| ())? {
+                while let Some(mut line) = lines.pull().map_err(|_| ())? {
+                    // The file may become a manual feed, which reads some rows differently.
+                    if !def.is_manual()
+                        && matches!(format, FeedFormat::Adblock | FeedFormat::Hosts)
+                        && let Cow::Owned(row) = picket_rules::classify::portable_line(&line.raw)
+                    {
+                        line.raw = row;
+                    }
                     f(line)?;
                 }
                 Ok(())
@@ -472,6 +480,8 @@ pub struct QuerySettings {
     pub format: Option<FeedFormat>,
     pub domains_as: Option<DomainsAs>,
     pub bare_ips: Option<BareIps>,
+    pub literal_punycode: Option<bool>,
+    pub all_as_dns: Option<bool>,
     pub strict_hostnames: Option<bool>,
     pub category: Option<Category>,
     pub redirects: Option<PolicyOption>,
@@ -1030,6 +1040,16 @@ fn same_format(def: &FeedDef, made: &Made, target_type: Option<&str>) -> Result<
             b(&ours)
         )));
     }
+    for (option, theirs, ours) in [
+        ("literal_punycode", theirs.literal_punycode, ours.literal_punycode),
+        ("all_as_dns", theirs.all_as_dns, ours.all_as_dns),
+    ] {
+        if theirs != ours {
+            return Err(invalid(format!(
+                "The import and feed must use the same format_options.{option} setting"
+            )));
+        }
+    }
     // An untyped list stored into a manual feed of a known type would leave it a file the MISP
     // parser reads no rules from.
     if def.format == FeedFormat::MispWarninglist
@@ -1108,6 +1128,19 @@ pub(super) fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), Sav
             format!("bare_ips {}", enum_str(&b)),
         ));
     }
+    for (option, query, ours) in [
+        ("literal_punycode", q.literal_punycode, options.literal_punycode),
+        ("all_as_dns", q.all_as_dns, options.all_as_dns),
+    ] {
+        let ours = ours.unwrap_or(false);
+        if let Some(v) = query.filter(|v| *v != ours) {
+            return Err(refuse(
+                "format_options",
+                format!("{option} {ours}"),
+                format!("{option} {v}"),
+            ));
+        }
+    }
     if let Some(c) = q.category.filter(|c| *c != def.category) {
         return Err(refuse("category", enum_str(&def.category), enum_str(&c)));
     }
@@ -1126,6 +1159,77 @@ pub(super) fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), Sav
         }
     }
     Ok(())
+}
+
+/// The format options of a new feed: the export's when it has them (`declared`), else the query's.
+fn new_format_options(
+    s: &ExportSettings,
+    q: &QuerySettings,
+    declared: bool,
+    refuse: &dyn Fn(&str, String, String) -> SaveError,
+) -> Result<FormatOptions, SaveError> {
+    let mut format_options = if declared {
+        s.format_options
+    } else {
+        FormatOptions::default()
+    };
+    if let Some(strict) = q.strict_hostnames {
+        if declared && strict != format_options.strict_hostnames {
+            return Err(refuse(
+                "format_options.strict_hostnames",
+                format_options.strict_hostnames.to_string(),
+                strict.to_string(),
+            ));
+        }
+        format_options.strict_hostnames = strict;
+    }
+    if let Some(d) = q.domains_as {
+        let current = format_options.domains_as.unwrap_or(DomainsAs::Exact);
+        if declared && current != d {
+            return Err(refuse(
+                "format_options",
+                format!("domains_as {}", enum_str(&current)),
+                format!("domains_as {}", enum_str(&d)),
+            ));
+        }
+        if !declared {
+            format_options.domains_as = Some(d);
+        }
+    }
+    if let Some(b) = q.bare_ips {
+        let current = format_options.bare_ips.unwrap_or(BareIps::Keep);
+        if declared && current != b {
+            return Err(refuse(
+                "format_options",
+                format!("bare_ips {}", enum_str(&current)),
+                format!("bare_ips {}", enum_str(&b)),
+            ));
+        }
+        if !declared {
+            format_options.bare_ips = Some(b);
+        }
+    }
+    for (option, query, slot) in [
+        (
+            "literal_punycode",
+            q.literal_punycode,
+            &mut format_options.literal_punycode,
+        ),
+        ("all_as_dns", q.all_as_dns, &mut format_options.all_as_dns),
+    ] {
+        let Some(v) = query else { continue };
+        let current = slot.unwrap_or(false);
+        if !declared {
+            *slot = Some(v);
+        } else if current != v {
+            return Err(refuse(
+                "format_options",
+                format!("{option} {current}"),
+                format!("{option} {v}"),
+            ));
+        }
+    }
+    Ok(format_options)
 }
 
 /// A new manual feed's definition from an import (feeds.md §4): `name`, `format`,
@@ -1163,47 +1267,7 @@ fn new_manual_def(
             .or(has_settings.then_some(s.format))
             .unwrap_or(FeedFormat::Adblock)
     };
-    let mut format_options = if has("format_options") {
-        s.format_options
-    } else {
-        FormatOptions::default()
-    };
-    if let Some(strict) = q.strict_hostnames {
-        if has("format_options") && strict != format_options.strict_hostnames {
-            return Err(refuse(
-                "format_options.strict_hostnames",
-                format_options.strict_hostnames.to_string(),
-                strict.to_string(),
-            ));
-        }
-        format_options.strict_hostnames = strict;
-    }
-    if let Some(d) = q.domains_as {
-        let current = format_options.domains_as.unwrap_or(DomainsAs::Exact);
-        if has("format_options") && current != d {
-            return Err(refuse(
-                "format_options",
-                format!("domains_as {}", enum_str(&current)),
-                format!("domains_as {}", enum_str(&d)),
-            ));
-        }
-        if !has("format_options") {
-            format_options.domains_as = Some(d);
-        }
-    }
-    if let Some(b) = q.bare_ips {
-        let current = format_options.bare_ips.unwrap_or(BareIps::Keep);
-        if has("format_options") && current != b {
-            return Err(refuse(
-                "format_options",
-                format!("bare_ips {}", enum_str(&current)),
-                format!("bare_ips {}", enum_str(&b)),
-            ));
-        }
-        if !has("format_options") {
-            format_options.bare_ips = Some(b);
-        }
-    }
+    let format_options = new_format_options(s, q, has("format_options"), &refuse)?;
     let category = match q.category {
         Some(c) if has("category") && c != s.category => {
             return Err(refuse("category", enum_str(&s.category), enum_str(&c)));
@@ -1979,6 +2043,8 @@ mod tests {
             format_options: FormatOptions {
                 domains_as: Some(DomainsAs::Subdomains),
                 bare_ips: Some(BareIps::Ignore),
+                literal_punycode: Some(true),
+                all_as_dns: None,
                 strict_hostnames: true,
             },
             category: Category::Security,

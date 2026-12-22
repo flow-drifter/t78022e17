@@ -25,7 +25,8 @@
 //! - **Own fields**: `id`, `name`, `category`, `enabled`, `provider`,
 //!   `file`, `system`, and `format`, which says how the file is read and never inherits.
 //! - **Code defaults**: [`UpdateGates`]' and [`Modes`]' defaults, `format_options` (strict
-//!   hostnames off; where the format has them, `domains_as: exact` and `bare_ips: keep`; a new
+//!   hostnames off; where the format has them, `domains_as: exact`, `bare_ips: keep`,
+//!   `literal_punycode` and `all_as_dns` off; a new
 //!   feed stores those it starts with, [`with_starting_options`]) and the rule policy a manual
 //!   or a downloaded feed takes ([`RulePolicy::resolved`]).
 //! - **Overrides**: `update_gates`, `format_options`, `rule_policy` key by key, and each rule
@@ -554,8 +555,8 @@ pub fn feed_defaults(format: FeedFormat, manual: bool) -> Value {
 
 /// Every setting a feed's overrides may hold, whatever its format.
 fn feed_known() -> Value {
-    // A plain list has every format option.
-    feed_defaults(FeedFormat::Plain, false)
+    // An adblock list has every format option.
+    feed_defaults(FeedFormat::Adblock, false)
 }
 
 const MODE_KEYS: &[&str] = &["mode", "expire_after"];
@@ -1114,13 +1115,16 @@ mod tests {
         for (format, want) in [
             (
                 FeedFormat::Plain,
-                json!({"domains_as": "subdomains", "bare_ips": "ignore"}),
+                json!({"domains_as": "subdomains", "bare_ips": "ignore", "literal_punycode": false}),
             ),
             (
                 FeedFormat::Adblock,
-                json!({"domains_as": "exact", "bare_ips": "ignore"}),
+                json!({"domains_as": "exact", "bare_ips": "ignore", "literal_punycode": false, "all_as_dns": false}),
             ),
-            (FeedFormat::Hosts, json!({"domains_as": "exact"})),
+            (
+                FeedFormat::Hosts,
+                json!({"domains_as": "exact", "literal_punycode": false}),
+            ),
             (FeedFormat::Suricata, json!({})),
             (FeedFormat::MispWarninglist, json!({})),
         ] {
@@ -1130,12 +1134,12 @@ mod tests {
         // Nobody has seen the file yet.
         assert_eq!(
             start(FeedFormat::Plain, None),
-            json!({"domains_as": "subdomains"})
+            json!({"domains_as": "subdomains", "literal_punycode": false})
         );
         // An existing feed that sets neither reads as it always did.
         assert_eq!(
             feed_defaults(FeedFormat::Plain, false)["format_options"],
-            json!({"strict_hostnames": false, "domains_as": "exact", "bare_ips": "keep"})
+            json!({"strict_hostnames": false, "domains_as": "exact", "bare_ips": "keep", "literal_punycode": false})
         );
     }
 
@@ -1153,7 +1157,7 @@ mod tests {
             Some(json!({
                 "modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}},
                 // What it starts with is its own, so a later default does not change it.
-                "format_options": {"bare_ips": "keep", "domains_as": "subdomains"},
+                "format_options": {"bare_ips": "keep", "domains_as": "subdomains", "literal_punycode": false},
             }))
         );
         assert_eq!(f.update_gates, UpdateGates::default());

@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::classify::{self, Item, Line};
 use crate::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, ReadOptions, read_bounded_line, slash_comment};
 use crate::ip::IpRange;
-use crate::name::RuleName;
+use crate::name::{RuleName, literal_ace, root_path_host};
 use crate::suricata::parse_original_signature;
 
 /// The start of a file that tells a text list from binary data, a web page or a JSON document.
@@ -87,19 +87,16 @@ fn looks_html_or_xml(text: &str) -> bool {
         || lower.starts_with("<body")
 }
 
+/// A row of a hosts file: an address and at least one name, as the Hosts parser reads them.
 fn is_hosts_mapping_line(line: &str) -> bool {
-    let body = line.split('#').next().unwrap_or("").trim();
-    let mut parts = body.split_whitespace();
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if first.parse::<std::net::IpAddr>().is_err() {
-        return false;
-    }
-    let Some(second) = parts.next() else {
-        return false;
-    };
-    RuleName::parse(second).is_ok()
+    classify::hosts_line_names(line)
+        .and_then(|(_, mut names)| names.next())
+        .is_some_and(|n| is_name(root_path_host(n).unwrap_or(n)))
+}
+
+/// A name, or one a list has although its `xn--` label is not valid: the parsers count both.
+fn is_name(text: &str) -> bool {
+    RuleName::parse(text).is_ok() || literal_ace(text).is_some()
 }
 
 /// One Plain value: an address, a range, a name (maybe after `*.` or `.`), a hostname glob or a
@@ -108,11 +105,12 @@ fn is_plain_token(token: &str) -> bool {
     if IpRange::parse(token).is_some() || crate::bare::rule(token, ReadOptions::default()).is_some() {
         return true;
     }
+    let token = root_path_host(token).unwrap_or(token);
     let name = token
         .strip_prefix("*.")
         .or_else(|| token.strip_prefix('.'))
         .unwrap_or(token);
-    RuleName::parse(name).is_ok()
+    is_name(name)
 }
 
 fn has_adblock_only_syntax(line: &str) -> bool {
@@ -312,7 +310,12 @@ impl LineStats {
         if has_adblock_only_syntax_outside_comments(line) {
             add(&mut self.adblock_distinct);
         }
-        if let Line::Items(items) = classify::classify_adblock_line(line, false)
+        // Files are detected as they come from a provider.
+        let read = ReadOptions {
+            downloaded: true,
+            ..ReadOptions::default()
+        };
+        if let Line::Items(items) = classify::classify_adblock_with(line, false, read)
             && !items.is_empty()
             && items.iter().all(|i| !matches!(i, Item::Error(_)))
         {
@@ -1020,5 +1023,31 @@ mod tests {
         .constrain(&[Format::Hosts, Format::Plain]);
         assert_eq!(partial.outcome, DetectOutcome::Ambiguous);
         assert_eq!(partial.candidates, vec![Format::Hosts, Format::Plain]);
+    }
+
+    #[test]
+    fn hosts_rows_with_any_address_and_a_trailing_slash_are_hosts() {
+        let rows = "0 a.example.com\n::1 v4and6.com\n127.0.0.2 b.example.com\n0.0.0.0 millida.net/\nfe80::1%lo0 localhost\n";
+        assert_eq!(
+            detect_format(rows.as_bytes()).detected_format(),
+            Some(Format::Hosts)
+        );
+        assert!(check_compatible(Format::Hosts, rows.as_bytes()).is_ok());
+        // Names the parser skips are still rows of the list they are in.
+        let invalid = "0.0.0.0 xn--999999999999.com\n".repeat(3) + "0.0.0.0 a.example.com\n";
+        assert_eq!(
+            detect_format(invalid.as_bytes()).detected_format(),
+            Some(Format::Hosts)
+        );
+        let mixed = "::1 xn--999999999999.com\n".repeat(4) + "||valid.example.com^\n";
+        assert_eq!(
+            detect_format(mixed.as_bytes()).detected_format(),
+            Some(Format::Adblock)
+        );
+        let names = "a.example.com\nmillida.net/\nxn--999999999999.com\n";
+        assert_eq!(
+            detect_format(names.as_bytes()).detected_format(),
+            Some(Format::Plain)
+        );
     }
 }

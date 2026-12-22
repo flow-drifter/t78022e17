@@ -156,6 +156,9 @@ mod tests {
         domains_as: DomainsAs::Exact,
         bare_ips: crate::formats::BareIps::Keep,
         strict_hostnames: false,
+        literal_punycode: false,
+        all_as_dns: false,
+        downloaded: false,
     };
     const WIDE: ReadOptions = ReadOptions {
         domains_as: DomainsAs::Subdomains,

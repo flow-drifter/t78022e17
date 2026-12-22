@@ -797,7 +797,9 @@ fn validate_appended_rule_line(
                 saw_rule = true;
                 r
             }
-            picket_rules::classify::Item::Notice(_) => continue,
+            picket_rules::classify::Item::Notice(_) | picket_rules::classify::Item::BrowserOnly(_) => {
+                continue;
+            }
             picket_rules::classify::Item::Error(e) => {
                 return Err(SaveError::Invalid(format!("rule failed to parse: {e:?}")));
             }
@@ -1216,7 +1218,7 @@ pub async fn append(
     let spool = spool_body(state, feed, body, body_max, max, &mut upload.budget).await?;
     let lock = state.feeds.save_lock(feed);
     let _g = lock.lock().await;
-    let mut read = accepted.def.format_options.read();
+    let mut read = accepted.def.format_options.read(false);
     let needs = if let Some(pre) = &precondition {
         let (model, rev) = state
             .config
@@ -1225,7 +1227,7 @@ pub async fn append(
             .map_err(anyhow::Error::from)?;
         check_append_precondition(&model, feed, pre)?;
         if let Some(def) = model.feeds.get(feed) {
-            read = def.format_options.read();
+            read = def.format_options.read(false);
         }
         Needs::CheckedLines(rev)
     } else {

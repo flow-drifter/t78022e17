@@ -605,6 +605,71 @@ async fn response_checks_cname_ipv4_mapped_and_svcb_hints() {
     env.shutdown().await;
 }
 
+/// `||cloudflare.net^$important,all` in a feed that blocks `$all` rules in DNS also stops an
+/// unrelated site whose CNAME leads below that name, for A and CNAME questions alike. In a feed that
+/// leaves them to browsers it stops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_converted_all_rule_blocks_cname_targets_only_on_request() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let mut records = match m.qname.as_str() {
+            "www.shop.example" => vec![cname(&m.qname, "shop.cdn.cloudflare.net", 60)],
+            "other.example" => vec![cname(&m.qname, "cdn.notcloudflare.net", 60)],
+            _ => vec![],
+        };
+        if m.qtype == 1 {
+            let owner = records
+                .first()
+                .map_or(m.qname.as_str(), |_| match m.qname.as_str() {
+                    "www.shop.example" => "shop.cdn.cloudflare.net",
+                    _ => "cdn.notcloudflare.net",
+                });
+            records.push(a(owner, "198.51.100.7", 60));
+        }
+        Act::Answer(Ans::records(records))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["site"]);
+    for (all_as_dns, stopped) in [(false, false), (true, true)] {
+        let env = start(cfg.clone(), |_| {}).await;
+        let read = picket_rules::formats::ReadOptions {
+            all_as_dns,
+            ..Default::default()
+        };
+        let rules = [
+            "||cloudflare.net^$important,all",
+            "||xhr.example^$xhr,important",
+            "||other.test^",
+        ];
+        let b = bundle_read(
+            "site",
+            BundlePurpose::Block,
+            &rules,
+            picket_rules::formats::Format::Adblock,
+            read,
+        );
+        set_bundles(env.edge(), vec![("site", b)]);
+        for (name, blocked) in [
+            ("cloudflare.net", stopped),
+            ("cdn.cloudflare.net", stopped),
+            ("www.shop.example", stopped),
+            ("other.example", false),
+            ("notcloudflare.net", false),
+            ("xhr.example", false),
+        ] {
+            for qtype in [1, 5] {
+                let m = udp_q(env.dns(), &Q::new(name, qtype)).await;
+                assert_eq!(
+                    m.ede_codes().contains(&15),
+                    blocked,
+                    "{name} {qtype} all_as_dns={all_as_dns}"
+                );
+            }
+        }
+        env.shutdown().await;
+    }
+}
+
 /// A hint and a target name that read the same and match the same rule, with the same key and kind,
 /// are logged at stages of their own, so core can tell which one decided: the hint first, or, where
 /// an address rule allows it, the target, after every hint. A trial's match on a hint of a

@@ -151,6 +151,15 @@ pub enum Cmd {
         /// What a line that is only an address or a CIDR block does: keep or ignore.
         #[arg(long, default_value = "keep", value_parser = parse_setting::<picket_rules::formats::BareIps>)]
         bare_ips: picket_rules::formats::BareIps,
+        /// Block names with an invalid xn-- label as they are written.
+        #[arg(long)]
+        literal_punycode: bool,
+        /// Read ||name^$all as a DNS rule too.
+        #[arg(long)]
+        all_as_dns: bool,
+        /// Read hosts rows as those of a provider's list, not of a manual feed.
+        #[arg(long)]
+        downloaded: bool,
         /// Require IDNA2008 for literal hostnames.
         #[arg(long)]
         strict_hostnames: bool,
@@ -282,6 +291,9 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             format,
             domains_as,
             bare_ips,
+            literal_punycode,
+            all_as_dns,
+            downloaded,
             strict_hostnames,
         } => {
             use picket_rules::formats::{ParseConfig, ReadOptions, parse_feed};
@@ -290,6 +302,9 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
                     domains_as,
                     bare_ips,
                     strict_hostnames,
+                    literal_punycode,
+                    all_as_dns,
+                    downloaded,
                 },
                 ..ParseConfig::new(format, domains_as, crate::clock::host_now())
             };

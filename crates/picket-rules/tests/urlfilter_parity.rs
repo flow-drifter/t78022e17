@@ -104,6 +104,15 @@ const EXPECTED_DEVIATIONS: &[(&str, &str, &str, u16)] = &[
     // A domain's regex without its slashes is that domain; urlfilter reads it as text.
     (NORMALISATION, "c124", "gvgmall.com", 1),
     (NORMALISATION, "c124", "www.gameforge.com", 1),
+    // `||host/` and a hosts token `host/` are the host; urlfilter looks for the slash in names.
+    (NORMALISATION, "c126", "root.test", 1),
+    (NORMALISATION, "c126", "www.root.test", 1),
+    (NORMALISATION, "c126", "ok.root.test", 1),
+    (NORMALISATION, "c126", "cdn.test", 1),
+    (NORMALISATION, "c126", "row.test", 1),
+    // `0` is an address in hosts rows; urlfilter reads the line as text to find.
+    (NORMALISATION, "c127", "zero.test", 1),
+    (NORMALISATION, "c127", "other.test", 1),
     // urlfilter's filterNegatedRules keeps a rule unless every $badfilter matching the request
     // negates it; Picket resolves each $badfilter on its own (rules.md §4).
     (MULTI_BADFILTER, "b0", "www.example.com", 1),

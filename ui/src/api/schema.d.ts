@@ -571,6 +571,29 @@ export type AlertsSettings = {
 export type AllEdges = 'all';
 
 /**
+ * The names of a file's `||name^$all` rules: what `format_options.all_as_dns` blocks in DNS too,
+ * with everything below each name and what has it as a CNAME target.
+ */
+export type AllRules = {
+    /**
+     * Rules with it: only an exception that is important too undoes one.
+     */
+    important?: number;
+    /**
+     * The first few of `important`.
+     */
+    important_samples?: Array<string>;
+    /**
+     * Rules without `$important`.
+     */
+    names?: number;
+    /**
+     * The first few of `names`.
+     */
+    samples?: Array<string>;
+};
+
+/**
  * A temporary allow core asked an edge to make.
  */
 export type AllowGrant = {
@@ -4565,6 +4588,13 @@ export type FormatInfoList = Array<FormatInfo>;
 
 export type FormatOptions = {
     /**
+     * `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
+     * CNAME target in DNS too, not in browsers alone. `$important` keeps its priority. Rules with
+     * a path or another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run
+     * counts the rules in `all_rules`.
+     */
+    all_as_dns?: boolean | null;
+    /**
      * `plain` and `adblock` formats: what a line that is only an address or a CIDR block does.
      * Other rules with an address (`||192.0.2.1^`, hosts lines) are not affected.
      */
@@ -4576,6 +4606,13 @@ export type FormatOptions = {
      * cover (`||name^`) keep it. `*.name` covers the name too with `subdomains`.
      */
     domains_as?: DomainsAs | null;
+    /**
+     * `plain`, `adblock` and `hosts` formats: block names with an `xn--` label that is no valid
+     * internationalized name as they are written. Without it they are skipped, and each run counts
+     * them as `InvalidPunycode`. Exceptions and redirects of such names are always refused, and
+     * so is every one with `strict_hostnames`.
+     */
+    literal_punycode?: boolean | null;
     /**
      * Require IDNA2008 hostname literals when parsing this feed.
      */
@@ -7203,6 +7240,10 @@ export type Page = {
  * What a run's parse found, kept on the run (the UI shows the first parse errors).
  */
 export type ParseSummary = {
+    /**
+     * The names of `||name^$all` rules, which `format_options.all_as_dns` applies to.
+     */
+    all_rules?: AllRules;
     /**
      * The lines `format_options.bare_ips` applies to, kept or ignored.
      */
@@ -16106,6 +16147,11 @@ export type ImportNewFeedData = {
     path?: never;
     query?: {
         /**
+         * The format_options.all_as_dns of an adblock list. Another than an export's, or than the
+         * feed's: 422 (field format_options).
+         */
+        all_as_dns?: boolean;
+        /**
          * The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an
          * export's, or than the feed's: 422 (field format_options).
          */
@@ -16139,6 +16185,11 @@ export type ImportNewFeedData = {
          * The new feed's id (default: the export's).
          */
         id?: string;
+        /**
+         * The format_options.literal_punycode of a plain, adblock or hosts list. Another than an
+         * export's, or than the feed's: 422 (field format_options).
+         */
+        literal_punycode?: boolean;
         /**
          * Its name (default: the export's).
          */
@@ -16649,6 +16700,11 @@ export type ImportIntoFeedData = {
     };
     query?: {
         /**
+         * The format_options.all_as_dns of an adblock list. Another than an export's, or than the
+         * feed's: 422 (field format_options).
+         */
+        all_as_dns?: boolean;
+        /**
          * The format_options.bare_ips of a plain or adblock list (keep or ignore). Another than an
          * export's, or than the feed's: 422 (field format_options).
          */
@@ -16682,6 +16738,11 @@ export type ImportIntoFeedData = {
          * feed's when importing into one: 422 (field format).
          */
         format?: 'adblock' | 'hosts' | 'plain' | 'suricata' | 'misp-warninglist';
+        /**
+         * The format_options.literal_punycode of a plain, adblock or hosts list. Another than an
+         * export's, or than the feed's: 422 (field format_options).
+         */
+        literal_punycode?: boolean;
         /**
          * replace or merge (default merge; a provider feed: merge only).
          */
@@ -21917,6 +21978,7 @@ export interface components {
     AlertType: AlertType;
     AlertsSettings: AlertsSettings;
     AllEdges: AllEdges;
+    AllRules: AllRules;
     AllowGrant: AllowGrant;
     AllowGrantPage: AllowGrantPage;
     AllowState: AllowState;
