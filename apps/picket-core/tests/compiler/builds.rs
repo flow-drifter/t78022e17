@@ -1136,43 +1136,43 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
 const ORACLE_HEADS: &[(&str, &str)] = &[
     (
         "block 1",
-        "39b9aac93ef7edfc6a9bce9bc693b9bb35d7d1caa470c4875b5c46d81a63370f",
+        "57b85504ae932a9ac416968809ed1f9c2310c38caf472517497f055166104a52",
     ),
     (
         "allow 1",
-        "2e7df9e26e206ed15f1352c40b961199ccfd4d0cff98f083073b230daa60c23d",
+        "18746b036e099e9e159e1f209bdc06709675c8d3a4b2a115f334558e4feae99b",
     ),
     (
         "block 2",
-        "204a2b51a2bab8a1a062dde5b23f3273e86241afc70e53bf1e8de8e31a399deb",
+        "f085cf00dff11126f18d5261fac813e8293cd9859cb20968010d8373b9eceed3",
     ),
     (
         "block 3",
-        "c843794c5e06cb03575a31eb3cb873705531a108a463da1dfd4eb38d896f944b",
+        "7f3f8df980a6ccafad43572f8143821b51fe7dce17ed1ddf846374fdfd9a5808",
     ),
     (
         "block 4",
-        "f442a7a5b4f2c7e7731f9594e336d1c37d5338e4778f76b5431d4f364623cb04",
+        "741a3ea8a7d6e28137322d4cd49741fa2be0e7899b010091a1342220d3398920",
     ),
     (
         "block 5",
-        "34f9207b45ba7f6134c58f24db175eb79c3604e14ef3572b20314d8d19a57868",
+        "c4e135ff052387fe4e454ceb89b08743358cd638e058a99ccccbeeff4476629a",
     ),
     (
         "block 6",
-        "297b8ad7c7e661080bf5a3c8d4fcfcbbabf0476e6dbb83137f8bc7c8f0673394",
+        "36b1bbd019fb6c2d73480acd9937ede8e508f4c4f5c52fbbd8d14552a85b12f8",
     ),
     (
         "block 7",
-        "dc6f72ebbd2f9cdff52f265442bf8f9d7f5d4123ff2d1c52381d1b1bbd394f23",
+        "9afb041367b30b1124b1656cd771416397e5ba9da1221a1220570da571c80944",
     ),
     (
         "block 8",
-        "29d5fc4010e3bd27303c6185033202421944a6829455857fa43cbaad58ab9a9e",
+        "679d226c4e208e6a2f2754582349ede84e1563bfb773dee05333c951723eca4e",
     ),
     (
         "allow 8",
-        "4cc8f1c2024dee6f67f7206c1e3cab748253730ee88f5f69c4699dd45d4490a0",
+        "8450ae11536f8c816905d0475282e0ea94127d2c0cedd959219142db85e5f818",
     ),
 ];
 
@@ -1191,7 +1191,8 @@ const ORACLE_HEADS: &[(&str, &str)] = &[
 /// `ram` (the step 5 review). The format-6 ids followed codec 2 binary IP range deltas
 /// (`PKTD\x02\x03`), and then compact flat-arena `RichSegment` / `PublicSuffixList` hints
 /// (#67: `rich.json` and `overrides.bin` `ram`/`scratch` hints only; stored-entry digests and
-/// non-rich heads unchanged).
+/// non-rich heads unchanged). Recording the effective pattern budget in each head
+/// changed all ten ids in #1697, with the stored entries unchanged.
 ///
 /// A head id does not hold the feeds' entries themselves, so those are compared as well
 /// ([`ORACLE_ENTRIES`]): every entry the feeds have stored at the end, open or closed, is what
