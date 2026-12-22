@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::config::{GuardConfig, MAX_UNIFI_NAME_LEN};
-use crate::state::{load_ledger, persist_unifi_section};
+use crate::state::{load_ledger, persist_unifi_section, record_snat_target};
 
 /// The longest one request may take, its connection included.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1464,8 +1464,10 @@ fn reconcile_nat_backstop(
 
     // Record the target before any UniFi rule can SNAT to it, so removal checks still see it after
     // the configured target changes or the backstop is disabled.
-    if !opts.dry_run && ledger.backstop_snat_targets.insert(cfg.backstop.blackhole_ipv4) {
-        save_unifi_ledger(state_path, ledger)?;
+    if !opts.dry_run
+        && let Some(path) = state_path
+    {
+        record_snat_target(path, cfg.backstop.blackhole_ipv4)?;
     }
 
     let existing_groups = list_firewall_groups(site, client)?;
@@ -2062,9 +2064,12 @@ mod tests {
     use picket_unifi::testkit::{Site, State};
 
     use super::*;
+    use crate::check::settle_backstop_snat_with;
     use crate::config::parse_config_str;
-    use crate::iptables::{parse_table_save, retained_active_snat_targets};
-    use crate::state::acquire_controller_lock;
+    use crate::iptables::{
+        BackstopSnatGaps, forget_converged_snat_targets, parse_table_save, retained_active_snat_targets,
+    };
+    use crate::state::{ControllerLock, acquire_controller_lock, try_acquire_controller_lock};
 
     /// The shared fake controller, with the one site the guard manages.
     struct FakeUnifi(State);
@@ -2500,7 +2505,9 @@ mod tests {
         assert!(ledger.resources.is_empty() && ledger.prior.is_empty());
         let recorded = BTreeSet::from([Ipv4Addr::new(192, 0, 2, 1)]);
         assert_eq!(ledger.backstop_snat_targets, recorded);
-        crate::state::forget_snat_targets(&state_path, &recorded, None).unwrap();
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        crate::state::forget_snat_targets(&lock, &state_path, &recorded, None).unwrap();
+        drop(lock);
         assert!(!state_path.try_exists().unwrap());
 
         // Second unprovision --restore-ntp with no remaining snapshot must NOT overwrite NTP
@@ -3226,7 +3233,9 @@ mod tests {
             json!("isp-original-sla")
         );
         let recorded = BTreeSet::from([cfg.backstop.blackhole_ipv4]);
-        crate::state::forget_snat_targets(&state_path, &recorded, None).unwrap();
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        crate::state::forget_snat_targets(&lock, &state_path, &recorded, None).unwrap();
+        drop(lock);
         assert!(!state_path.try_exists().unwrap_or(false));
     }
 
@@ -3284,6 +3293,89 @@ mod tests {
         let ledger = load_ledger(&state_path).unwrap();
         assert!(ledger.resources.is_empty());
         assert_eq!(ledger.backstop_snat_targets, BTreeSet::from([earlier, changed]));
+    }
+
+    #[test]
+    fn returning_to_an_earlier_snat_target_keeps_it_recorded_before_its_rule_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let target_a = Ipv4Addr::new(192, 0, 2, 1);
+        let target_b = Ipv4Addr::new(192, 0, 2, 2);
+        let (fake, local_ips) = backstop_fixture();
+        let fake = std::sync::Mutex::new(fake);
+
+        // One provision: reconcile the controller to `target`, then wait for the kernel (running
+        // `during_wait`), which shows `loaded` as the only SNAT target, and forget what it dropped.
+        let provision = |lock: ControllerLock, target: Ipv4Addr, loaded: Ipv4Addr, during_wait: &dyn Fn()| {
+            let json = format!(r#"{{"backstop":{{"blackhole_ipv4":"{target}"}}}}"#);
+            let cfg = parse_config_str(&json).unwrap();
+            provision_unifi(
+                &cfg,
+                &mut *fake.lock().unwrap(),
+                ready_opts(),
+                &local_ips,
+                Some(&state_path),
+            )
+            .unwrap();
+            let save = format!(
+                "*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n\
+                 -A UBIOS_POSTROUTING_USER_HOOK -o eth8 -j SNAT --to-source {loaded}\nCOMMIT\n"
+            );
+            let dump = parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap();
+            let wait = || {
+                during_wait();
+                let missing = (loaded != target).then(|| (None, local_ips.to_vec()));
+                BackstopSnatGaps {
+                    missing: missing.into_iter().collect(),
+                    unknown: None,
+                }
+            };
+            settle_backstop_snat_with(&state_path, target, wait, |replaced| {
+                forget_converged_snat_targets(&lock, &state_path, replaced, &dump, Some(target))
+            });
+        };
+        let recorded = || load_ledger(&state_path).unwrap().backstop_snat_targets;
+        let lock = || acquire_controller_lock(&state_path).unwrap();
+
+        provision(lock(), target_a, target_a, &|| ());
+        assert_eq!(recorded(), BTreeSet::from([target_a]));
+
+        // The change to B still holds the lock while it waits for the kernel, so the change back
+        // to A only starts after B has judged A. It is done before UniFi has loaded A's new rule.
+        std::thread::scope(|scope| {
+            let to_b = lock();
+            let back_to_a = scope.spawn(|| provision(lock(), target_a, target_b, &|| ()));
+            provision(to_b, target_b, target_b, &|| {
+                assert!(try_acquire_controller_lock(&state_path).unwrap().is_none());
+                assert_eq!(recorded(), BTreeSet::from([target_a, target_b]));
+            });
+            back_to_a.join().unwrap();
+        });
+        assert_eq!(recorded(), BTreeSet::from([target_a, target_b]));
+
+        // Once A's rule has replaced B's in the kernel, a later provision forgets B.
+        provision(lock(), target_a, target_a, &|| ());
+        assert_eq!(recorded(), BTreeSet::from([target_a]));
+    }
+
+    #[test]
+    fn replaced_snat_targets_stay_recorded_until_the_current_rules_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let current = Ipv4Addr::new(192, 0, 2, 2);
+        record_snat_target(&state_path, Ipv4Addr::new(192, 0, 2, 1)).unwrap();
+        record_snat_target(&state_path, current).unwrap();
+        let gaps = BackstopSnatGaps {
+            missing: BTreeMap::from([(None, vec![Ipv4Addr::new(198, 51, 100, 10)])]),
+            unknown: None,
+        };
+        let left = settle_backstop_snat_with(
+            &state_path,
+            current,
+            || gaps.clone(),
+            |_| panic!("judged replaced targets before the current rules loaded"),
+        );
+        assert_eq!(left, gaps);
     }
 
     #[test]

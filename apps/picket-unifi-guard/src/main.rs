@@ -21,8 +21,8 @@ use clap::{Parser, Subcommand};
 
 use crate::check::{
     BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_probe_outcome_line,
-    remove_public_status_file, run_check, run_check_ap, run_probe_connect, unknown_backstop_coverage_message,
-    wait_backstop_snat, wait_backstop_snat_gone, write_startup_failure_status,
+    remove_public_status_file, run_check, run_check_ap, run_probe_connect, settle_backstop_snat,
+    unknown_backstop_coverage_message, wait_backstop_snat_gone, write_startup_failure_status,
 };
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
@@ -40,12 +40,12 @@ use crate::iptables::{
     nat_exemption_active, print_status, remove_rules,
 };
 use crate::state::{
-    acquire_controller_lock, forget_snat_targets, load_ledger, replaced_snat_targets, retained_snat_targets,
+    ControllerLock, acquire_controller_lock, forget_snat_targets, load_ledger, retained_snat_targets,
     state_path_for,
 };
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, backstop_wan_count, cleanup_untracked_unifi_resources,
-    provision_unifi, read_api_key, unprovision_unifi,
+    HttpUnifiClient, ProvisionOptions, cleanup_untracked_unifi_resources, provision_unifi, read_api_key,
+    unprovision_unifi,
 };
 use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 
@@ -637,77 +637,57 @@ fn cmd_provision_unifi(
         force_recreate: false,
     };
     provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&state_path))?;
-    // Read, still under the controller lock, the earlier targets this run replaced and the WANs it
-    // provisioned, or with the backstop disabled every target whose rules it waits to leave the
-    // kernel.
-    let check_backstop = !dry_run && !prep_only && cfg.backstop.enabled;
-    let (replaced, provisioned_wans) = if check_backstop {
-        let replaced = replaced_snat_targets(&state_path, cfg.backstop.blackhole_ipv4);
-        (replaced, backstop_wan_count(&load_ledger(&state_path)?))
-    } else {
-        (Ok(BTreeSet::new()), 0)
+    let Some(lock) = lock.filter(|_| !prep_only) else {
+        return Ok(true);
     };
-    let retired = if !dry_run && !prep_only && !cfg.backstop.enabled {
-        Some(retained_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)?)
-    } else {
-        None
-    };
-    drop(lock);
+    if !cfg.backstop.enabled {
+        let after = "provisioning with the backstop disabled";
+        return backstop_snat_left_kernel(&lock, cfg.backstop.blackhole_ipv4, &state_path, after);
+    }
 
-    if check_backstop {
-        let desired_ips = if !cfg.backstop.gateway_ips.is_empty() {
-            &cfg.backstop.gateway_ips
-        } else {
-            &local_gateway_ips
-        };
-        let desired_set: BTreeSet<Ipv4Addr> = desired_ips.iter().copied().collect();
-        let gaps = wait_backstop_snat(&cfg, &desired_set, provisioned_wans);
-        if !gaps.missing.is_empty() {
-            eprintln!(
-                "FAIL: Layer 2 SNAT backstop rules did not appear in kernel iptables within {}s for gateway IP(s): {}",
-                BACKSTOP_SNAT_WAIT_ATTEMPTS,
-                gaps.describe_missing(),
-            );
-        }
-        // Coverage that cannot be confirmed fails like a gap, as it does in 'check'.
-        if let Some(reason) = &gaps.unknown {
-            eprintln!("FAIL: {}", unknown_backstop_coverage_message(reason));
-        }
-        if !gaps.is_complete() {
-            return Ok(false);
-        }
-        // Replaced targets still draining stay recorded until a later 'provision-unifi', or a
-        // 'check --repair' that re-provisions, finds them gone.
-        let forgotten = replaced.and_then(|replaced| {
-            forget_live_converged_snat_targets(&state_path, &replaced, Some(cfg.backstop.blackhole_ipv4))
-        });
-        if let Err(err) = forgotten {
-            eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
-        }
+    let desired_ips = if !cfg.backstop.gateway_ips.is_empty() {
+        &cfg.backstop.gateway_ips
+    } else {
+        &local_gateway_ips
+    };
+    let desired_set: BTreeSet<Ipv4Addr> = desired_ips.iter().copied().collect();
+    let gaps = settle_backstop_snat(&lock, &cfg, &desired_set, &state_path)?;
+    if !gaps.missing.is_empty() {
+        eprintln!(
+            "FAIL: Layer 2 SNAT backstop rules did not appear in kernel iptables within {}s for gateway IP(s): {}",
+            BACKSTOP_SNAT_WAIT_ATTEMPTS,
+            gaps.describe_missing(),
+        );
     }
-    if let Some(targets) = retired {
-        return backstop_snat_left_kernel(targets, &state_path, "provisioning with the backstop disabled");
+    // Coverage that cannot be confirmed fails like a gap, as it does in 'check'.
+    if let Some(reason) = &gaps.unknown {
+        eprintln!("FAIL: {}", unknown_backstop_coverage_message(reason));
     }
-    Ok(true)
+    Ok(gaps.is_complete())
 }
 
-/// Waits for UniFi to remove deleted Layer 2 SNAT rules to `targets` (the configured target and
-/// every earlier one recorded in the state ledger, read under the controller lock) from the
-/// kernel, so a `remove` or `uninstall` run straight afterwards isn't refused. The recorded
-/// targets that are gone are forgotten. `Ok(false)` (after a message) when some stay, keeping
-/// those recorded.
-fn backstop_snat_left_kernel(targets: BTreeSet<Ipv4Addr>, state_path: &Path, after: &str) -> Result<bool> {
+/// Waits for UniFi to remove the deleted Layer 2 SNAT rules, to the `configured` target and every
+/// earlier one recorded in the state ledger, from the kernel, so a `remove` or `uninstall` run
+/// straight afterwards isn't refused. The recorded targets that are gone are forgotten. `Ok(false)`
+/// (after a message) when some stay, keeping those recorded.
+fn backstop_snat_left_kernel(
+    lock: &ControllerLock,
+    configured: Ipv4Addr,
+    state_path: &Path,
+    after: &str,
+) -> Result<bool> {
+    let targets = retained_snat_targets(state_path, configured)?;
     if wait_backstop_snat_gone(&targets)
         .context("cannot read kernel iptables (*nat) to confirm the Layer 2 SNAT rules are gone")?
     {
         // The rules are gone; failing to forget them only keeps the exemption longer.
-        if let Err(err) = forget_snat_targets(state_path, &targets, None) {
+        if let Err(err) = forget_snat_targets(lock, state_path, &targets, None) {
             eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
         }
         return Ok(true);
     }
     // Forget the targets that did converge, and name only those still loaded.
-    let still_active = match forget_live_converged_snat_targets(state_path, &targets, None) {
+    let still_active = match forget_live_converged_snat_targets(lock, state_path, &targets, None) {
         Ok(still_active) => still_active,
         Err(err) => {
             eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
@@ -741,9 +721,7 @@ fn cmd_unprovision_unifi(
     let state_path = state_path_for(config_path);
     let lock = acquire_controller_lock(&state_path)?;
     unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&state_path))?;
-    let targets = retained_snat_targets(&state_path, cfg.backstop.blackhole_ipv4)?;
-    drop(lock);
-    backstop_snat_left_kernel(targets, &state_path, "unprovisioning")
+    backstop_snat_left_kernel(&lock, cfg.backstop.blackhole_ipv4, &state_path, "unprovisioning")
 }
 
 fn cleanup_unifi_orphans(

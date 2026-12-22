@@ -800,6 +800,7 @@ pub fn retained_active_snat_targets(
 /// snapshot no longer SNATs to (see [`forget_snat_targets`] for `in_use`), and returns the
 /// candidates it still SNATs to.
 pub fn forget_converged_snat_targets(
+    lock: &ControllerLock,
     state_path: &Path,
     candidates: &BTreeSet<Ipv4Addr>,
     nat_dump: &TableDump,
@@ -808,13 +809,14 @@ pub fn forget_converged_snat_targets(
     let active = active_snat_targets(nat_dump, candidates);
     let gone: BTreeSet<Ipv4Addr> = candidates.difference(&active).copied().collect();
     if !gone.is_empty() {
-        forget_snat_targets(state_path, &gone, in_use)?;
+        forget_snat_targets(lock, state_path, &gone, in_use)?;
     }
     Ok(active)
 }
 
 /// [`forget_converged_snat_targets`] against kernel IPv4 `*nat`.
 pub fn forget_live_converged_snat_targets(
+    lock: &ControllerLock,
     state_path: &Path,
     candidates: &BTreeSet<Ipv4Addr>,
     in_use: Option<Ipv4Addr>,
@@ -823,7 +825,7 @@ pub fn forget_live_converged_snat_targets(
         return Ok(BTreeSet::new());
     }
     let dump = dump_live_table(Family::V4, "nat", Some("POSTROUTING"))?;
-    forget_converged_snat_targets(state_path, candidates, &dump, in_use)
+    forget_converged_snat_targets(lock, state_path, candidates, &dump, in_use)
 }
 
 /// What `apply` does with `PICKET-EGRESS-NAT` while the backstop is disabled.
@@ -1420,7 +1422,8 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
                 // Kernel *nat no longer SNATs to these targets, so their recorded evidence can go
                 // (kept while the ledger still tracks a UniFi SNAT rule).
                 if removal_errors.is_empty()
-                    && let Err(err) = forget_snat_targets(state_path, &targets, None)
+                    && let Ok(Some(lock)) = &lock
+                    && let Err(err) = forget_snat_targets(lock, state_path, &targets, None)
                 {
                     eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
                 }
@@ -1543,13 +1546,18 @@ pub fn ensure_safe_to_remove_nat(
 pub fn remove_rules(blackhole_ipv4: Ipv4Addr, state_path: &Path, force: bool) -> Result<()> {
     // Preflight before touching either *raw or *nat so a refused remove leaves Layer 1 intact. The
     // controller lock stays held through the removal, so the preflight still holds then.
-    let (_lock, gone) = ensure_safe_to_remove_nat(blackhole_ipv4, state_path, force)?;
-    remove_guard_chains(state_path, &gone)
+    let (lock, gone) = ensure_safe_to_remove_nat(blackhole_ipv4, state_path, force)?;
+    remove_guard_chains(lock.as_ref(), state_path, &gone)
 }
 
 /// Removes the guard chains, then forgets the recorded SNAT backstop targets in `gone`. Callers
-/// run [`ensure_safe_to_remove_nat`] first and hold its lock.
-pub fn remove_guard_chains(state_path: &Path, gone: &BTreeSet<Ipv4Addr>) -> Result<()> {
+/// run [`ensure_safe_to_remove_nat`] first and pass its lock; a forced removal that could not take
+/// it forgets nothing.
+pub fn remove_guard_chains(
+    lock: Option<&ControllerLock>,
+    state_path: &Path,
+    gone: &BTreeSet<Ipv4Addr>,
+) -> Result<()> {
     let mut errors = Vec::new();
     for family in [Family::V4, Family::V6] {
         errors.extend(remove_hooks_and_chains(family, "raw", "OUTPUT", &RAW_CHAINS));
@@ -1567,8 +1575,9 @@ pub fn remove_guard_chains(state_path: &Path, gone: &BTreeSet<Ipv4Addr>) -> Resu
 
     println!("Removed PICKET-EGRESS* (*raw) and PICKET-EGRESS-NAT (*nat) chains.");
     // Kernel *nat no longer SNATs to these targets, so their recorded evidence can go.
-    if !gone.is_empty()
-        && let Err(err) = forget_snat_targets(state_path, gone, None)
+    if let Some(lock) = lock
+        && !gone.is_empty()
+        && let Err(err) = forget_snat_targets(lock, state_path, gone, None)
     {
         eprintln!("WARNING: kept recorded Layer 2 SNAT backstop targets: {err:#}");
     }
@@ -2391,7 +2400,8 @@ COMMIT
         let plan = plan_disabled_backstop_nat(configured, &state_path, Ok(nat_dump(boot)));
         let both = BTreeSet::from([earlier, configured]);
         assert_eq!(plan, DisabledBackstopNat::Remove(both.clone()));
-        crate::state::forget_snat_targets(&state_path, &both, None).unwrap();
+        let lock = acquire_controller_lock(&state_path).unwrap();
+        crate::state::forget_snat_targets(&lock, &state_path, &both, None).unwrap();
         assert!(!state_path.try_exists().unwrap());
     }
 
@@ -2443,14 +2453,14 @@ COMMIT
     }
 
     #[test]
-    fn replaced_snat_targets_are_forgotten_once_drained_but_newer_records_are_kept() {
+    fn replaced_snat_targets_are_forgotten_once_drained() {
         use crate::state::{load_ledger, replaced_snat_targets, update_ledger};
 
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join(crate::state::STATE_FILENAME);
         let earlier = Ipv4Addr::new(192, 0, 2, 1);
         let in_use = Ipv4Addr::new(192, 0, 2, 2);
-        let newer = Ipv4Addr::new(192, 0, 2, 3);
+        let lock = acquire_controller_lock(&state_path).unwrap();
         let recorded = || load_ledger(&state_path).unwrap().backstop_snat_targets;
         update_ledger(&state_path, |ledger| {
             ledger.backstop_snat_targets.extend([earlier, in_use]);
@@ -2458,16 +2468,9 @@ COMMIT
         })
         .unwrap();
 
-        // Provisioning reconciled the rules to `in_use` and read the replaced targets under the
-        // controller lock. A concurrent provision then records a newer target whose rules the kernel
-        // has not loaded yet; it is not a candidate.
+        // Provisioning reconciled the rules to `in_use`.
         let replaced = replaced_snat_targets(&state_path, in_use).unwrap();
         assert_eq!(replaced, BTreeSet::from([earlier]));
-        update_ledger(&state_path, |ledger| {
-            ledger.backstop_snat_targets.insert(newer);
-            Ok(())
-        })
-        .unwrap();
 
         // The earlier rule is still draining: it stays recorded and is reported as still loaded.
         let draining_save = "\
@@ -2479,9 +2482,10 @@ COMMIT
 COMMIT
 ";
         let draining = nat_dump(draining_save);
-        let still = forget_converged_snat_targets(&state_path, &replaced, &draining, Some(in_use)).unwrap();
+        let still =
+            forget_converged_snat_targets(&lock, &state_path, &replaced, &draining, Some(in_use)).unwrap();
         assert_eq!(still, BTreeSet::from([earlier]));
-        assert_eq!(recorded(), BTreeSet::from([earlier, in_use, newer]));
+        assert_eq!(recorded(), BTreeSet::from([earlier, in_use]));
 
         // A later run (provision-unifi, or check --repair re-provisioning) sees it gone.
         let drained_save = "\
@@ -2492,9 +2496,10 @@ COMMIT
 COMMIT
 ";
         let drained = nat_dump(drained_save);
-        let still = forget_converged_snat_targets(&state_path, &replaced, &drained, Some(in_use)).unwrap();
+        let still =
+            forget_converged_snat_targets(&lock, &state_path, &replaced, &drained, Some(in_use)).unwrap();
         assert!(still.is_empty());
-        assert_eq!(recorded(), BTreeSet::from([in_use, newer]));
+        assert_eq!(recorded(), BTreeSet::from([in_use]));
     }
 
     const GW_A: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
