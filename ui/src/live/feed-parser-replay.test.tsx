@@ -83,7 +83,7 @@ function open(first: ParserStatus) {
       path: "/feeds/allowed/parser-replay",
       body: () => {
         parser = null;
-        return { state: "running", replay: null, unreprocessed: null };
+        return { state: "running", settings: false, replay: null, unreprocessed: null };
       },
     },
   ]);
@@ -97,7 +97,7 @@ const sent = (api: ReturnType<typeof mockApi>) =>
 
 describe("a feed a Picket update reads differently", () => {
   it("shows what a held change lets through and approves exactly that run", async () => {
-    const api = open({ state: "held", replay: HELD, unreprocessed: null });
+    const api = open({ state: "held", settings: false, replay: HELD, unreprocessed: null });
     expect(await screen.findByText("A Picket update needs your approval")).toBeInTheDocument();
     expect(screen.getByText("1 of the changes would let more through")).toBeInTheDocument();
     const widened = screen.getByText("Would let more through (examples)").closest("div")!;
@@ -112,7 +112,7 @@ describe("a feed a Picket update reads differently", () => {
 
   it("offers a rejected change again without approving anything", async () => {
     const run: RunRow = { ...HELD, status: "rejected", gate: "source_missing", gate_kind: "outcome", error: null, parse: null };
-    const api = open({ state: "rejected", replay: run, unreprocessed: null });
+    const api = open({ state: "rejected", settings: false, replay: run, unreprocessed: null });
     expect(await screen.findByText("Could not read the feed again")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Approve changes" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
@@ -123,6 +123,7 @@ describe("a feed a Picket update reads differently", () => {
   it("says how long entries no line explains stay", async () => {
     open({
       state: "current",
+      settings: false,
       replay: null,
       unreprocessed: { count: { dns: 2, ip: 0, browser: 0 }, samples: ["*.old.example"], never_expire: true },
     });

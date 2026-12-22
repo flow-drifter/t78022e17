@@ -109,3 +109,37 @@ build. Other bundles are not held up.
 - Original Suricata signatures are stored as written. A replay adds the ones the parser now takes
   and, in aggregate mode, changes no stored one.
 - Replays are not new at the source, so retro-match and the provider's activity leave them out.
+
+## Settings and attachments
+
+What a feed's bundles let through changes in two more ways. Both use the review above.
+
+**A settings edit.** A feed whose accepted file reads differently with its new settings is read again
+at once, as before, unless an allow bundle or a lookup exclusion holds it. Then the run is a replay
+under the rules above: it is held if it lets more through, a start does not repeat it, a download
+made meanwhile is held too, and `POST /feeds/{id}/parser-replay` approves it.
+`FeedStatus.parser.settings` tells it from a parser change. Three things differ:
+
+- Exceptions a block bundle gains are not held. They are what the edit asks for.
+- The drop gate does not judge it, as it never judged a settings edit.
+- Once applied it is a run of kind `reingest`, so retro-match and activity count it as before.
+
+The hold ends when the edit is taken back, or when no such bundle holds the feed any more; then the
+settings apply.
+
+**An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`)
+covers names its list never gave. A save that puts one with DNS rules in an allow bundle, or in a
+bundle that a lookup provider leaves out (in its own scope or in a profile's attachment), is refused
+with `409 subdomains_review`. The answer names the feeds, their new places and some of the names.
+The same save with `accept_subdomains=true` goes through, or the feed can read its names exactly
+(`feeds/attach.rs`).
+
+- The check compares every feed's places before and after the change, in the transaction that saves
+  it. So it does not matter whether the feed, the bundle, the provider or the profile is edited last,
+  and a place accepted before is not asked for again.
+- An edit of the feed itself is held instead, since its run can show the changes. Only a feed that
+  has accepted no file yet is refused at the save.
+- What nobody is there to accept is refused: a preset install that waits for its provider's listing
+  stops and says why.
+- Rules that give their own coverage are not asked about. What a list says explicitly is what the
+  operator adds by attaching it.

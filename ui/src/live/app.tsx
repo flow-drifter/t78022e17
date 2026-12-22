@@ -103,6 +103,7 @@ import {
   SignOutFailureBanner,
 } from "./sign-in";
 import { LiveSystemStatus } from "./status";
+import { SubdomainsReviewDialog } from "./subdomains-review";
 import { LiveTimePicker } from "./time-range";
 import { LiveTrustStoreInspector, LiveTrustStoresPage } from "./trust-stores";
 import { DEFAULT_PRESET_HOURS, presetRange, type TimeSpan } from "../../console/time-span";
@@ -2193,6 +2194,7 @@ export function LiveApp({ queryClient }: Readonly<{ queryClient?: QueryClient }>
   return (
     <LiveProvider queryClient={queryClient}>
       <LiveWorkspace />
+      <SubdomainsReviewDialog />
     </LiveProvider>
   );
 }

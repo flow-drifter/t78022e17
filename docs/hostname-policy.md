@@ -60,6 +60,10 @@ address may be noise in a list of names. Two format options decide, for each fee
   Plain, and ignores bare addresses unless they are at least 80 % of its rule lines. Where the
   format was given and nothing has read the file yet, its first download decides that. The MISP
   provider writes indicators only, so its feeds keep `exact` and `keep`.
+- A feed that reads names with their subdomains asks before it joins an allow bundle or a lookup
+  exclusion, where a wider match lets something through. An edit of such a feed's settings there
+  waits for approval if it lets more through (`docs/decisions/0300-parser-replay.md`, Settings and
+  attachments).
 - In an Adblock list a dotted name with an underscore or an outer hyphen
   (`-access-logs-1.net.daraz.com`) is a name too, not text to find in other names. Text that is
   part of a URL (`_ad.png`, `-ads.js`) stays text: a name must end in a known public suffix and be

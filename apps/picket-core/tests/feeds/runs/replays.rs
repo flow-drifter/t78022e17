@@ -1105,6 +1105,131 @@ async fn a_replay_that_allows_more_waits_for_approval() {
     }
 }
 
+/// An edit of how a feed is read is one more change of what its bundles let through: in an allow
+/// bundle or a lookup exclusion the wider rules wait for approval while the entries stay, and a
+/// narrower reading or a feed that only blocks is read at once. A download made meanwhile waits too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_edit_that_allows_more_waits_for_approval() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let def = |id: &str, domains_as: &str| {
+        let mut f = feed_def(id, domains_as);
+        f["update_gates"] = json!({"max_change_ratio": 100.0, "confirm_after": "1s"});
+        f
+    };
+    *body.lock().unwrap() = "one.example.com\ntwo.example.com\ngithub.io\n".into();
+    for f in ["allowed", "blocked"] {
+        create_feed(&c, def(f, "exact")).await;
+        first_run(&c, f).await;
+    }
+    put_bundle(&c, "passes", "allow", &["allowed"]).await;
+    put_bundle(&c, "stops", "block", &["blocked"]).await;
+    common::settled(&c).await;
+    let before = open(&c, "allowed");
+
+    for f in ["allowed", "blocked"] {
+        update_feed(&c, f, def(f, "subdomains")).await;
+    }
+    wait_until("the feed that only blocks", || async {
+        open(&c, "blocked")["name:com.example.one"].flags == 3 && !c.state.feeds.is_busy("blocked")
+    })
+    .await;
+    assert_eq!(newest_run(&c, "blocked").await["kind"], "reingest");
+    let held = replayed(&c, "allowed").await;
+    assert_eq!(
+        (&held["status"], &held["gate"]),
+        (&json!("held"), &json!("parser_scope")),
+        "{held}"
+    );
+    assert!(held["error"].as_str().unwrap().contains("settings"), "{held}");
+    assert_eq!(open(&c, "allowed"), before);
+    let status = parser_status(&c, "allowed").await;
+    assert_eq!(
+        (&status["state"], &status["settings"]),
+        (&json!("held"), &json!(true))
+    );
+    let changes = &status["replay"]["parse"]["replay"];
+    assert_eq!(
+        (&changes["widened"], &changes["scope"]["bundles"]),
+        (&json!(2), &json!(["passes"]))
+    );
+    assert_eq!(changes["widened_samples"][0]["matches"], "name_and_subdomains");
+
+    // Neither a start nor a download gets past it.
+    let c = start_again(c, Some(&srv), None).await;
+    let n = runs(&c, "allowed").await;
+    *body.lock().unwrap() = "one.example.com\ntwo.example.com\nthree.example.com\n".into();
+    check_now(&c, "allowed").await;
+    let download = newest_run(&c, "allowed").await;
+    assert_eq!(
+        (&download["kind"], &download["status"], &download["gate"]),
+        (&json!("download"), &json!("held"), &json!("parser_scope")),
+        "{download}"
+    );
+    assert_eq!(runs(&c, "allowed").await, n + 1);
+    age_hold(&c, "allowed").await;
+    check_now(&c, "allowed").await;
+    assert_eq!(newest_run(&c, "allowed").await["id"], download["id"]);
+    assert_eq!(open(&c, "allowed"), before);
+
+    let (code, answer) = parser_replay(&c, "allowed", json!({"approve": held["id"]})).await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    wait_until("the approved edit", || async {
+        open(&c, "allowed")["name:com.example.one"].flags == 3 && !c.state.feeds.is_busy("allowed")
+    })
+    .await;
+    assert_eq!(open(&c, "allowed")["name:io.github"].flags, 1);
+    assert_eq!(newest_run(&c, "allowed").await["kind"], "reingest");
+    assert_eq!(parser_status(&c, "allowed").await, Value::Null);
+    assert_eq!(
+        alert_state(&c, "feed_parser_replay:allowed").await.as_deref(),
+        Some("resolved")
+    );
+
+    update_feed(&c, "allowed", def("allowed", "exact")).await;
+    wait_until("the narrower reading", || async {
+        open(&c, "allowed").values().all(|r| r.flags == 1) && !c.state.feeds.is_busy("allowed")
+    })
+    .await;
+}
+
+/// What an edit waits for ends with the bundle that needed it, and with the edit taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_settings_edit_ends_with_its_reason() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let def = |id: &str, domains_as: &str| {
+        json!({"id": id, "name": id, "provider": "manual", "format": "plain",
+               "format_options": {"domains_as": domains_as}})
+    };
+    for f in ["leaves", "returns"] {
+        create_feed(&c, def(f, "exact")).await;
+        save_and_run(&c, f, 1, "one.example.com\n".into()).await;
+    }
+    put_bundle(&c, "passes", "allow", &["leaves", "returns"]).await;
+    common::settled(&c).await;
+    for f in ["leaves", "returns"] {
+        update_feed(&c, f, def(f, "subdomains")).await;
+        assert_eq!(replayed(&c, f).await["status"], "held");
+    }
+    update_feed(&c, "returns", def("returns", "exact")).await;
+    put_bundle(&c, "passes", "allow", &["returns"]).await;
+    wait_until("the edit without the bundle", || async {
+        open(&c, "leaves")["name:com.example.one"].flags == 3 && !c.state.feeds.is_busy("leaves")
+    })
+    .await;
+    for f in ["leaves", "returns"] {
+        wait_until("nothing waits", || async {
+            alert_state(&c, &format!("feed_parser_replay:{f}"))
+                .await
+                .as_deref()
+                == Some("resolved")
+                && parser_status(&c, f).await.is_null()
+        })
+        .await;
+    }
+    assert_eq!(open(&c, "returns")["name:com.example.one"].flags, 1);
+}
+
 /// Going back to the parser that read the entries ends a wait for approval, and its alert.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_ends_a_wait_for_approval() {

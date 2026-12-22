@@ -4264,6 +4264,70 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     assert_eq!(v["added"], json!(["http-tar-mixed"]));
 }
 
+/// A new download covers the subdomains of a list's names. Adding one straight to an allow bundle
+/// is refused as a whole until the request accepts that, with exact names it asks nothing, and a
+/// preset, which nobody is there to accept, stops and says why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
+    let c = core_with(None, None).await;
+    for id in ["wide", "narrow"] {
+        let provider = json!({"id": id, "name": id, "module": "http", "enabled": false,
+                              "config": {"url": format!("https://lists.example/{id}.txt")}});
+        let (st, v) = post(&c, "/feed-providers", provider).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    let add = |extra: Value| {
+        let mut file = json!({"file": "response", "format": "plain", "bundles": ["allow-common"]});
+        file.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"add": [file]})
+    };
+    let (st, v) = post(&c, "/feed-providers/wide/files/apply", add(json!({}))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "subdomains_review", "{v}");
+    assert_eq!(
+        v["error"]["details"],
+        json!({"total": 1, "feeds": [{"feed": "wide", "names": null,
+               "places": [{"role": "allow", "bundle": "allow-common"}]}]})
+    );
+    let model = c.state.config.model().await.unwrap();
+    assert!(!model.feeds.contains_key("wide"), "nothing is added");
+    let mut accepted = add(json!({}));
+    accepted["accept_subdomains"] = json!(true);
+    let (st, v) = post(&c, "/feed-providers/wide/files/apply", accepted).await;
+    assert_eq!(
+        (st, &v["bundles_updated"]),
+        (StatusCode::OK, &json!(["allow-common"])),
+        "{v}"
+    );
+    let exact = add(json!({"feed": {"format_options": {"domains_as": "exact"}}}));
+    let (st, v) = post(&c, "/feed-providers/narrow/files/apply", exact).await;
+    assert_eq!(
+        (st, &v["bundles_updated"]),
+        (StatusCode::OK, &json!(["allow-common"])),
+        "{v}"
+    );
+
+    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
+        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        "scope": {"include_bundles": [], "exclude_bundles": ["block-common"]}});
+    let (st, v) = post(&c, "/lookup-providers", lookup).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let (st, v) = post(&c, "/feed-presets/alphamountain-threat-1000", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["pending"]["state"], "refused", "{v}");
+    assert!(
+        v["pending"]["detail"].as_str().unwrap().contains("subdomains"),
+        "{v}"
+    );
+    let model = c.state.config.model().await.unwrap();
+    let feed = &v["feeds"][0];
+    assert!(model.feeds.contains_key(feed.as_str().unwrap()), "{v}");
+    let members = &model.bundles["block-common"].feeds;
+    assert!(members.iter().all(|m| *feed != m.feed.as_str()));
+}
+
 /// A first file with nothing in it says nothing about the addresses of the one that comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_first_file_leaves_the_choice_to_the_next() {

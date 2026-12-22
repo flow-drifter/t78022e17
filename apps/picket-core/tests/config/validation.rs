@@ -2587,3 +2587,145 @@ fn lookup_budget_and_shared_scope_warnings() {
         "secret_in_self_test",
     );
 }
+
+/// A feed that reads bare names with their subdomains lets names through its list never gave: a
+/// save that puts it in an allow bundle or in what a lookup provider leaves out says so first,
+/// whichever of the entities is edited last. Saving again what is there already asks nothing.
+#[test]
+fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
+    use picket_core::config::SaveOpts;
+    use picket_core::feeds::attach::Place;
+
+    struct Edits(Cfg);
+    impl Edits {
+        fn save(&mut self, kind: EntityKind, v: &Value, accept: bool) -> Result<(), CoreError> {
+            let id = v["id"].as_str().unwrap().to_string();
+            let exists = self.0.model().entity_value(kind, &id).is_some();
+            let op = match exists {
+                true => Op::Update(id, v.clone()),
+                false => Op::Create(v.clone()),
+            };
+            let opts = SaveOpts {
+                accept_subdomains: accept,
+                ..Default::default()
+            };
+            store::with_tx(&mut self.0.conn, |tx| {
+                store::apply_with(tx, jiff::Timestamp::now(), kind, op, &Actor::cli(), opts).map(|_| ())
+            })
+        }
+
+        /// Refused for `places` of feed `wide`, then accepted, then nothing to ask.
+        #[track_caller]
+        fn asks(&mut self, kind: EntityKind, v: &Value, places: &[Place]) {
+            let was = self.0.model();
+            match self.save(kind, v, false) {
+                Err(CoreError::SubdomainsReview(r)) => {
+                    assert_eq!((r.total, r.feeds[0].feed.as_str()), (1, "wide"), "{r:?}");
+                    assert_eq!(r.feeds[0].places, places);
+                }
+                other => panic!("{v}: {other:?}"),
+            }
+            assert_eq!(self.0.model().bundles, was.bundles, "nothing is stored");
+            self.save(kind, v, true).unwrap();
+            self.save(kind, v, false).unwrap();
+        }
+    }
+    let list = |id: &str, domains_as: &str| json!({"id": id, "name": id, "format": "plain", "format_options": {"domains_as": domains_as}});
+    let holds = |id: &str, purpose: &str, feeds: &[&str]| {
+        let feeds: Vec<Value> = feeds.iter().map(|f| json!({"feed": f})).collect();
+        json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds})
+    };
+    let excluding = |id: &str, bundles: &[&str]| {
+        let mut p = provider(id);
+        p["scope"] = json!({"include_bundles": [], "exclude_bundles": bundles});
+        p
+    };
+    let attached = |bundles: &[&str]| {
+        json!({"id": "kids", "name": "Kids",
+               "lookup_providers": [{"provider": "lp", "timing": "after_answer", "exclude_bundles": bundles}]})
+    };
+    let excluded = |bundle: &str, provider: &str, profile: Option<&str>| Place::LookupExclusion {
+        bundle: bundle.into(),
+        provider: provider.into(),
+        profile: profile.map(str::to_string),
+    };
+    let allow = |bundle: &str| Place::Allow {
+        bundle: bundle.into(),
+    };
+    let mut c = Edits(Cfg::new());
+    c.save(EntityKind::Feed, &list("wide", "subdomains"), false)
+        .unwrap();
+    c.save(EntityKind::Feed, &list("narrow", "exact"), false).unwrap();
+
+    // An allow bundle, and one that becomes one. Exact names, and blocks, ask nothing.
+    c.save(EntityKind::Bundle, &holds("passes", "allow", &["narrow"]), false)
+        .unwrap();
+    c.asks(
+        EntityKind::Bundle,
+        &holds("passes", "allow", &["narrow", "wide"]),
+        &[allow("passes")],
+    );
+    c.save(EntityKind::Bundle, &holds("stops", "block", &["wide"]), false)
+        .unwrap();
+    let mut addresses = holds("addresses", "allow", &["wide"]);
+    addresses["feeds"][0]["rule_types"] = json!(["ip"]);
+    c.save(EntityKind::Bundle, &addresses, false).unwrap();
+
+    // The feed is in the bundle, then a provider or a profile leaves the bundle out.
+    c.asks(
+        EntityKind::LookupProvider,
+        &excluding("lp", &["stops"]),
+        &[excluded("stops", "lp", None)],
+    );
+    c.save(
+        EntityKind::Bundle,
+        &holds("scope", "lookup_scope", &["wide"]),
+        false,
+    )
+    .unwrap();
+    c.asks(
+        EntityKind::Profile,
+        &attached(&["scope"]),
+        &[excluded("scope", "lp", Some("kids"))],
+    );
+    // Another place is another question.
+    c.asks(
+        EntityKind::LookupProvider,
+        &excluding("other", &["stops"]),
+        &[excluded("stops", "other", None)],
+    );
+
+    // The other way round: left out already, then the feed joins.
+    c.save(
+        EntityKind::Bundle,
+        &holds("later", "lookup_scope", &["narrow"]),
+        false,
+    )
+    .unwrap();
+    c.save(
+        EntityKind::LookupProvider,
+        &excluding("lp", &["stops", "later"]),
+        false,
+    )
+    .unwrap();
+    c.save(EntityKind::Profile, &attached(&["scope", "later"]), false)
+        .unwrap();
+    c.asks(
+        EntityKind::Bundle,
+        &holds("later", "lookup_scope", &["narrow", "wide"]),
+        &[
+            excluded("later", "lp", None),
+            excluded("later", "lp", Some("kids")),
+        ],
+    );
+
+    // A feed that has read nothing yet has no changes to hold: its own edit asks.
+    c.save(EntityKind::Feed, &list("wide", "exact"), false).unwrap();
+    let places = match c.save(EntityKind::Feed, &list("wide", "subdomains"), false) {
+        Err(CoreError::SubdomainsReview(r)) => r.feeds[0].places.len(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(places, 6, "every place the feed is in");
+    c.save(EntityKind::Feed, &list("wide", "subdomains"), true)
+        .unwrap();
+}

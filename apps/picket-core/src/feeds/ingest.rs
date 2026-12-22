@@ -1498,9 +1498,11 @@ impl IngestJob {
                 Verdict::Pass => {
                     // A confirmation is counted too, for the drop gate only: it applies without
                     // the change-ratio gate, the gate it confirms (feeds.md §5).
+                    let settings_only = run.replay.as_ref().is_some_and(|r| !r.due.parser);
                     let count = !run.manual
                         && !import
                         && !run.first_run
+                        && !settings_only
                         && matches!(
                             self.work,
                             Work::Download(_)
@@ -1785,17 +1787,19 @@ impl IngestJob {
     /// join's records go: a run that is held or rejected publishes nothing). A run that reads the
     /// feed with another parser than its entries is reviewed first.
     async fn after_gates(&mut self, run: &mut Run) -> Result<Phase> {
-        let new_parser = matches!(self.work, Work::Replay { .. })
+        let reads_again = matches!(self.work, Work::Replay { .. })
             || (!matches!(self.work, Work::Import { .. } | Work::Expire)
-                && run.outdated()
+                && (run.outdated() || run.other_settings())
                 && run.outcome == Some(Outcome::Applied));
-        if new_parser
+        if reads_again
             && run.scope.is_none()
             && let Some(joined) = &run.joined
         {
-            let scope = Scope::of(&self.state.config.model().await?, &self.feed);
-            run.scope = Some(scope.clone());
-            return Ok(Phase::Review(Box::new(Review::start(joined, scope)?)));
+            let scope = Scope::of(&self.state.config.model().await?, &self.feed, run.outdated());
+            if run.outdated() || run.replay.is_some() || scope.any() {
+                run.scope = Some(scope.clone());
+                return Ok(Phase::Review(Box::new(Review::start(joined, scope)?)));
+            }
         }
         // The staged sets have been read for the last time.
         run.held_staged = None;
@@ -1839,8 +1843,12 @@ impl IngestJob {
                 };
             }
             run.new_held_since = run.held_since.or(Some(self.state.clock.now()));
+            let why = match run.outdated() {
+                true => "Picket reads this feed's lines differently since it was last applied",
+                false => "The feed's settings read its lines differently since it was last applied",
+            };
             run.outcome = Some(Outcome::Held(format!(
-                "Picket reads this feed's lines differently since it was last applied, and {} of the changes would let more through or skip more lookups ({})",
+                "{why}, and {} of the changes would let more through or skip more lookups ({})",
                 changes.widened,
                 changes.scope.bundles.join(", "),
             )));
@@ -2051,6 +2059,10 @@ impl IngestJob {
             Work::Download(_) if run.def.is_manual() => RunKind::Save,
             Work::Download(_) => RunKind::Download,
             Work::Reingest => RunKind::Reingest,
+            // An edit that is applied is one like any other.
+            Work::Replay { .. } if applied && run.replay.as_ref().is_some_and(|r| !r.due.parser) => {
+                RunKind::Reingest
+            }
             Work::Replay { .. } => RunKind::Replay,
             Work::Expire => RunKind::Expire,
             Work::Import { .. } => RunKind::Import,
@@ -2303,7 +2315,7 @@ impl IngestJob {
                     }
                 }
                 if let Some(judged) = &scope
-                    && *judged != Scope::read(tx, &modules, &feed)?
+                    && *judged != Scope::read(tx, &modules, &feed, outdated)?
                 {
                     return Err(anyhow::Error::new(StaleReplay));
                 }
@@ -2919,6 +2931,12 @@ impl Run {
         self.entries_version.is_some_and(|v| v != Some(PARSER_VERSION))
     }
 
+    /// True when the feed's entries were read with other settings than the run's.
+    fn other_settings(&self) -> bool {
+        let before = self.prev_params.as_ref();
+        before.is_some_and(|p| p.reads_differently(&self.params))
+    }
+
     /// True when every entry `listing` finds was read with the run's format settings.
     fn lines_known(&self, listing: Listing) -> bool {
         let replaced = matches!(
@@ -2957,10 +2975,11 @@ impl IngestJob {
             return;
         };
         let (alerts, now) = (state.alerts.clone(), state.clock.now_ts());
+        let modules = state.config.modules.clone();
         let error = crate::util::sanitize_for_message(&format!("{error:#}"), 1000);
         let stored = state
             .db
-            .write(move |c| replay::record_failure(c, &alerts, &def, run, &want, &error, &now))
+            .write(move |c| replay::record_failure(c, &modules, &alerts, &def, run, &want, &error, &now))
             .await;
         match stored {
             Ok(Some(ch)) => {

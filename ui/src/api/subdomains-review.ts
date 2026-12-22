@@ -1,0 +1,41 @@
+import { ApiError } from "@/api/errors";
+
+/** Where a feed's rules let something through (core's `feeds::attach::Place`). */
+export type WidePlace =
+  | { role: "allow"; bundle: string }
+  | { role: "lookup_exclusion"; bundle: string; provider: string; profile: string | null };
+
+/** Core's `409 subdomains_review` details: feeds that cover the subdomains of their names, and the places a save gives them. */
+export interface SubdomainsReview {
+  total: number;
+  feeds: {
+    feed: string;
+    places: WidePlace[];
+    names: { names: number; samples: string[] } | null;
+  }[];
+}
+
+type Ask = (review: SubdomainsReview) => Promise<boolean>;
+let ask: Ask | null = null;
+
+/** Sets who asks the operator (one dialog for the whole console); returns how to take it back. */
+export function onSubdomainsReview(next: Ask): () => void {
+  ask = next;
+  return () => {
+    if (ask === next) ask = null;
+  };
+}
+
+/**
+ * Sends a save. When core refuses it for a review of what subdomains it lets through, asks the
+ * operator and sends exactly the same save again with their answer, so it needs no form of its own.
+ */
+export async function withSubdomainsReview<T>(send: (accepted: boolean) => Promise<T>): Promise<T> {
+  try {
+    return await send(false);
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.code !== "subdomains_review" || !e.details || !ask) throw e;
+    if (await ask(e.details as unknown as SubdomainsReview)) return send(true);
+    throw new Error("Not saved. Set the feed's domain matching to the name itself, or accept its subdomains.", { cause: e });
+  }
+}

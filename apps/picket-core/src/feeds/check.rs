@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 use super::ingest::{DownloadInput, Work};
 use super::schedule::{self, learner::Obs};
 use super::store::{self, CheckRecord, FeedState, RunRow};
-use super::types::RunStatus;
+use super::types::{IngestParams, RunStatus};
 use super::{Cause, metrics, stale};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
 use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
@@ -203,6 +203,8 @@ pub(crate) struct FeedBefore {
     pub source: Option<store::StoredSource>,
     /// Another parser version read the feed's entries ([`super::replay`]).
     pub outdated: bool,
+    /// The settings they were read with.
+    pub params: Option<IngestParams>,
 }
 
 pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
@@ -216,7 +218,8 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp
         |r| r.get(0),
     )?;
     let source = store::stored_source(c, f)?;
-    let outdated = store::latest_applied(c, f)?.is_some_and(|r| super::replay::outdated(&r));
+    let head = store::latest_applied(c, f)?;
+    let outdated = head.as_ref().is_some_and(super::replay::outdated);
     Ok(FeedBefore {
         st,
         newest_download,
@@ -224,6 +227,7 @@ pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp
         mean_unchanged_bytes,
         source,
         outdated,
+        params: head.and_then(|r| r.params),
     })
 }
 
@@ -2346,15 +2350,22 @@ async fn on_unchanged(
         .filter(|r| r.status == Some(RunStatus::Held));
     // A held run is confirmed only if it is the run the source still serves, it has waited
     // `confirm_after`, and this wasn't the `http` Range rung. No wait confirms one held because the
-    // new parser lets more through, while the feed's entries are an earlier parser's and the
-    // bundles that need it are the ones it was judged by.
+    // new parser or new settings let more through, while the feed's entries are still what the
+    // earlier ones made and the bundles that need it are the ones it was judged by.
     let parser_held = match matched
         .as_ref()
         .filter(|m| m.gate.as_deref() == Some(super::ingest::PARSER_SCOPE))
     {
-        Some(m) if before.outdated => {
+        Some(m)
+            if before.outdated
+                || before
+                    .params
+                    .as_ref()
+                    .is_some_and(|p| p.reads_differently(&IngestParams::of(fc.def))) =>
+        {
             let model = state.config.model().await?;
-            m.judged_scope() == Some(&super::types::ReplayScope::of(&model, &feed))
+            let scope = super::types::ReplayScope::of(&model, &feed, before.outdated);
+            m.judged_scope() == Some(&scope)
         }
         _ => false,
     };

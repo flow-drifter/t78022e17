@@ -1407,6 +1407,11 @@
       "ApplyFilesRequest": {
         "description": "Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).",
         "properties": {
+          "accept_subdomains": {
+            "default": false,
+            "description": "The new feeds may let the subdomains of their names through in the allow bundles and lookup\nexclusions they join; refused (`409 subdomains_review`) without this.",
+            "type": "boolean"
+          },
           "add": {
             "items": {
               "$ref": "#/components/schemas/ApplyFileAdd"
@@ -15906,8 +15911,12 @@
             ],
             "description": "The replay that is `held` or was `rejected`, with what it would change (`parse.replay`)."
           },
+          "settings": {
+            "description": "The current parser read the entries, but with settings the feed no longer has: the edit is\nwhat waits, since an allow bundle or a lookup exclusion holds the feed.",
+            "type": "boolean"
+          },
           "state": {
-            "description": "`current`: the current parser read them. Otherwise another version read some, and reading\nthe accepted file again is `waiting` (it starts by itself), `running`, `held` (it would let\nmore through and waits for approval) or `rejected` (it failed; tried again after a relevant\nchange or on request).",
+            "description": "`current`: the current parser read them. Otherwise another version read some (or they were\nread with other `settings`), and reading\nthe accepted file again is `waiting` (it starts by itself), `running`, `held` (it would let\nmore through and waits for approval) or `rejected` (it failed; tried again after a relevant\nchange or on request).",
             "type": "string"
           },
           "unreprocessed": {
@@ -15923,7 +15932,8 @@
           }
         },
         "required": [
-          "state"
+          "state",
+          "settings"
         ],
         "type": "object"
       },
@@ -28014,6 +28024,15 @@
         "operationId": "createBundles",
         "parameters": [
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -28045,7 +28064,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -28196,6 +28222,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is\nrefused with `409 intent_changed` unless the bundle still has it, so nothing written since\nthat read is lost. Left out, the save is unconditional.",
             "in": "query",
             "name": "base_revision",
@@ -28252,7 +28287,7 @@
                 }
               }
             },
-            "description": "`intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -30781,6 +30816,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
             "in": "query",
             "name": "base_revision",
@@ -32024,6 +32068,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
             "in": "query",
             "name": "base_revision",
@@ -32558,7 +32611,7 @@
                 }
               }
             },
-            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -32641,7 +32694,7 @@
                 }
               }
             },
-            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`source_changed`: source_version no longer matches the provider's current source; refresh its files and apply again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -33602,6 +33655,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
             "in": "query",
             "name": "base_revision",
@@ -33649,7 +33711,7 @@
                 }
               }
             },
-            "description": "`intent_changed`: base_revision no longer matches the feed; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`intent_changed`: base_revision no longer matches the feed; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -36383,6 +36445,15 @@
         "operationId": "createLookupProviders",
         "parameters": [
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -36414,7 +36485,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -36565,6 +36643,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "`true` moves the provider's cache generation on, clearing its cached verdicts on every\nedge and core. Left out or `false`, the save keeps them, a change to the module config\nincluded: only an explicit `true` clears.",
             "in": "query",
             "name": "clear_cached_verdicts",
@@ -36605,7 +36692,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -37243,6 +37337,15 @@
         "operationId": "createProfiles",
         "parameters": [
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -37274,7 +37377,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -37426,6 +37536,15 @@
             }
           },
           {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The\nsave is refused with `409 intent_changed` unless the entity still has it, so nothing\nwritten since that read is lost. Left out, the save is unconditional.",
             "in": "query",
             "name": "base_revision",
@@ -37473,7 +37592,7 @@
                 }
               }
             },
-            "description": "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. `subdomains_review`: see `accept_subdomains`. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -37699,6 +37818,15 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Feeds that read bare names with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "in": "query",
+            "name": "accept_subdomains",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

@@ -34,6 +34,7 @@ import type {
   TrialOutcome,
   TrialResults,
 } from "../types";
+import { withSubdomainsReview } from "../subdomains-review";
 import { entityWrite, invalidateConfig, invalidateProviders, refreshConfig } from "./entities";
 import { qk } from "./keys";
 
@@ -480,7 +481,14 @@ export function useApplyProviderFiles() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: ApplyFilesRequest }) =>
       entityWrite("feed-providers", id, () =>
-        unwrap(client.POST("/api/ui/v1/feed-providers/{id}/files/apply", { params: { path: { id } }, body })),
+        withSubdomainsReview((accepted) =>
+          unwrap(
+            client.POST("/api/ui/v1/feed-providers/{id}/files/apply", {
+              params: { path: { id } },
+              body: accepted ? { ...body, accept_subdomains: true } : body,
+            }),
+          ),
+        ),
       ),
     onSettled: async (_data, _err, vars) => {
       invalidateConfig(qc, "feeds");
