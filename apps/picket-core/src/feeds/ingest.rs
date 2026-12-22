@@ -511,6 +511,29 @@ pub(super) fn spawn_parser(
     Parser { rx }
 }
 
+fn parse_config(params: &IngestParams, now: Timestamp) -> picket_rules::formats::ParseConfig {
+    let mut cfg =
+        picket_rules::formats::ParseConfig::new(params.rules_format(), params.rules_domains_as(), now);
+    cfg.strict_hostnames = params.strict_hostnames;
+    cfg
+}
+
+/// Calls `f` for each rule a run of `params` would store of the text `open` gives.
+pub(crate) fn kept_rules<R: std::io::BufRead>(
+    open: impl FnMut() -> std::io::Result<R>,
+    params: &IngestParams,
+    now: Timestamp,
+    mut f: impl FnMut(picket_rules::Entry),
+) -> std::io::Result<()> {
+    let policy = params.policy();
+    picket_rules::formats::parse_feed(open, &parse_config(params, now), |e| {
+        if params.mode(e.rule.rule_type) != Mode::Drop && policy.dropping(&e.rule).is_empty() {
+            f(e);
+        }
+    })?;
+    Ok(())
+}
+
 fn parse_thread(
     fs: &FsRef,
     staging: &std::path::Path,
@@ -520,9 +543,7 @@ fn parse_thread(
     survey: Option<&Survey>,
     tx: &tokio::sync::mpsc::Sender<Msg>,
 ) -> std::result::Result<Parsed, ParseFailed> {
-    let mut cfg =
-        picket_rules::formats::ParseConfig::new(params.rules_format(), params.rules_domains_as(), run_time);
-    cfg.strict_hostnames = params.strict_hostnames;
+    let cfg = parse_config(params, run_time);
     let policy = params.policy();
     let run_us = run_time.as_microsecond();
     let mut stage = Stage::new(fs, staging);

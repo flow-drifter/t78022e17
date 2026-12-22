@@ -27587,6 +27587,15 @@
             }
           },
           {
+            "description": "Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a\nblock bundle would make blocks of a whole top-level domain, a public suffix or most names\neffective, `details` naming them. Send it again without this once they are reviewed.",
+            "in": "query",
+            "name": "review_broad",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -27625,7 +27634,7 @@
                 }
               }
             },
-            "description": "`intent_changed`: base_revision no longer matches the bundle; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -33361,6 +33370,15 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Refuse the save with `409 broad_blocks_review` when the file would make blocks of a whole\ntop-level domain, a public suffix or most names effective in a block bundle that lists the\nfeed, `details` naming them. Send it again without this once they are reviewed.",
+            "in": "query",
+            "name": "review_broad",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

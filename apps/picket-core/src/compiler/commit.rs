@@ -62,7 +62,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let alerts = cx.alerts.clone();
     let clock = cx.clock.clone();
     let entries = cx.entries.clone();
-    let members = ctx.spec.members.clone();
+    let spec = ctx.spec.clone();
     // Per member feed, the rule types the bundle compiles from it.
     let compiled: Vec<(String, Vec<String>)> = ctx
         .spec
@@ -78,7 +78,6 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             (m.feed.clone(), types)
         })
         .collect();
-    let purpose = ctx.spec.purpose;
     // The feeds and rule types whose rules this bundle compiles as blocks: the only ones a
     // public-suffix hit can come from (#49).
     let psl_members: super::guard::PslMembers =
@@ -383,14 +382,11 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             // Alerts.
             super::guard::apply(
                 tx,
-                &entries,
+                &super::source::View::new(&entries, &spec, &runs),
                 &alerts,
                 &b,
-                purpose,
-                &members,
                 &compiled,
                 &psl_members,
-                &runs,
                 &findings,
                 &clock.now_ts(),
                 &mut ch,

@@ -1395,6 +1395,179 @@ async fn guardrails_raise_once_and_resolve() {
     assert!(open_alerts(&c, "broad_block", "fhb").await.is_empty());
 }
 
+/// A rule a `$badfilter` cancels raises no broad-block alert and is no blocked public suffix. Both
+/// follow when the cancellation leaves, though the rule itself didn't change, as when only a
+/// conditional one is left; they clear when it returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_rule_is_broad_only_while_in_force() {
+    let c = core().await;
+    manual_feed(&c, "ca", json!({})).await;
+    manual_feed(&c, "cb", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "cr1",
+        json!({"id": "cr1", "name": "cr1", "feeds": [{"feed": "ca"}, {"feed": "cb"}]}),
+    )
+    .await;
+    let blocks = "||com^\n||co.uk^\n||*^\n";
+    let cancelled = format!("{blocks}||com^$badfilter\n||co.uk^$badfilter\n||*^$badfilter\n");
+    // Another feed's cancellations don't reach these.
+    save(&c, "cb", "||net^\n||com^$badfilter\n||co.uk^$badfilter\n").await;
+    let broad = async || {
+        let mut rules: Vec<String> = open_alerts(&c, "broad_block", "cr1")
+            .await
+            .iter()
+            .map(|a| a.details["rule"].as_str().unwrap().to_string())
+            .collect();
+        rules.sort();
+        rules
+    };
+    let suffixes = async || get(&c, "/bundles/cr1/public-suffixes?feed=ca").await.1["total"].clone();
+    save(&c, "ca", &cancelled).await;
+    build(&c, "cr1").await.unwrap();
+    assert_eq!(broad().await, ["||net^"]);
+    assert_eq!(suffixes().await, 0);
+    // The cancellations leave, one for some queries only; the pattern's stays.
+    let lifted = format!("{blocks}||com^$badfilter,dnstype=AAAA\n||*^$badfilter\n");
+    save(&c, "ca", &lifted).await;
+    build(&c, "cr1").await.unwrap();
+    assert_eq!(broad().await, ["||com^", "||net^"]);
+    assert_eq!(suffixes().await, 1);
+    assert!(is_open(&alert_of(&c, &psl_key("cr1", "ca")).await));
+    // They return: neither blocks any more.
+    save(&c, "ca", &cancelled).await;
+    build(&c, "cr1").await.unwrap();
+    assert_eq!(broad().await, ["||net^"]);
+    assert_eq!(suffixes().await, 0);
+    assert!(!is_open(&alert_of(&c, &psl_key("cr1", "ca")).await));
+    // And leave again, the pattern's too: the alerts open again.
+    save(&c, "ca", blocks).await;
+    build(&c, "cr1").await.unwrap();
+    assert_eq!(broad().await, ["||*^", "||com^", "||net^"]);
+    assert!(is_open(&alert_of(&c, &psl_key("cr1", "ca")).await));
+}
+
+/// A save sent with `review_broad` is refused with the broad blocks it would make effective and
+/// changes nothing: those of the members a bundle gains, and those a manual feed's file restores
+/// by dropping their `$badfilter`. The same save without it goes through, and one that adds none
+/// isn't held up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
+    let c = core().await;
+    manual_feed(&c, "ra", json!({})).await;
+    manual_feed(&c, "rb", json!({})).await;
+    manual_feed(&c, "rc", json!({"format": "plain"})).await;
+    let restored = "||ads.example^\n||com^\n";
+    let cancelled = format!("{restored}||com^$badfilter\n");
+    save(&c, "ra", &cancelled).await;
+    save(
+        &c,
+        "rb",
+        "||net^\n|org^\n||co.uk^\n||www.co.uk^\n||city.kawasaki.jp^\n||any.kawasaki.jp^\n||github.io^\n\
+         ||*^$dnstype=AAAA\n@@||jp^\n||biz^\n||biz^$badfilter\n",
+    )
+    .await;
+    save(&c, "rc", "8.0.0.0/8\n192.0.2.0/24\n").await;
+    let bundle =
+        |purpose: &str, feeds: Value| json!({"id": "rv1", "name": "rv1", "purpose": purpose, "feeds": feeds});
+    put_entity(&c, "bundles", "rv1", bundle("block", json!([{"feed": "ra"}]))).await;
+    let send = async |path: &str, body: Value| {
+        let mut r = ui(&c, Method::PUT, path);
+        r = match body {
+            Value::String(text) => r.header("content-type", "text/plain").body(text),
+            entity => r.json(&entity),
+        };
+        let r = r.send().await.unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let rules = |v: &Value| -> Vec<(String, String, i64, String)> {
+        assert_eq!(v["error"]["code"], "broad_blocks_review", "{v}");
+        let d = &v["error"]["details"];
+        let mut out: Vec<_> = d["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let text = |k: &str| r[k].as_str().unwrap().to_string();
+                (
+                    text("feed"),
+                    text("rule"),
+                    r["line"].as_i64().unwrap(),
+                    text("breadth"),
+                )
+            })
+            .collect();
+        assert_eq!(d["total"], out.len(), "{v}");
+        out.sort();
+        out
+    };
+    let row = |feed: &str, rule: &str, line: i64, breadth: &str| {
+        (feed.to_string(), rule.to_string(), line, breadth.to_string())
+    };
+    // The bundle gains rb and rc.
+    let all = bundle("block", json!([{"feed": "ra"}, {"feed": "rb"}, {"feed": "rc"}]));
+    let (st, v) = send("/bundles/rv1?review_broad=true", all.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    let want = [
+        row("rb", "||*^$dnstype=AAAA", 8, "broad"),
+        row("rb", "||any.kawasaki.jp^", 6, "public_suffix"),
+        row("rb", "||co.uk^", 3, "public_suffix"),
+        row("rb", "||github.io^", 7, "private_suffix"),
+        row("rb", "||net^", 1, "broad"),
+        row("rc", "8.0.0.0/8", 1, "broad"),
+    ];
+    assert_eq!(rules(&v), want);
+    assert_eq!(
+        get(&c, "/bundles/rv1").await.1["feeds"].as_array().unwrap().len(),
+        1
+    );
+    // Only the rule types it gains, and only as blocks.
+    let dns_ip = |types: Value| {
+        bundle(
+            "block",
+            json!([{"feed": "ra"}, {"feed": "rb", "rule_types": types}]),
+        )
+    };
+    let (st, v) = send("/bundles/rv1?review_broad=true", dns_ip(json!(["ip"]))).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = send("/bundles/rv1?review_broad=true", dns_ip(json!(["dns", "ip"]))).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(rules(&v), want[..5]);
+    let (st, v) = send("/bundles/rv1", all.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = send("/bundles/rv1?review_broad=true", all).await;
+    assert_eq!(st, StatusCode::OK, "nothing gained: {v}");
+
+    // The file drops the cancellation.
+    let version = get(&c, "/feeds/ra/file").await.1["version"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/feeds/ra/file?base_version={version}");
+    let (st, v) = send(&format!("{path}&review_broad=true"), json!(restored)).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(rules(&v), [row("ra", "||com^", 2, "broad")]);
+    assert_eq!(get(&c, "/feeds/ra/file").await.1["version"], version.as_str());
+    let other = format!("{cancelled}||more.example^\n");
+    let (st, v) = send(&format!("{path}&review_broad=true"), json!(other)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let path = format!("/feeds/ra/file?base_version={}", v["version"].as_str().unwrap());
+    let (st, v) = send(&path, json!(restored)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // A feed no block bundle lists isn't reviewed, nor is a bundle that doesn't block.
+    manual_feed(&c, "rd", json!({})).await;
+    let (st, v) = send("/feeds/rd/file?review_broad=true", json!("||com^\n")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let allow = json!({"id": "rv2", "name": "rv2", "purpose": "allow", "feeds": []});
+    put_entity(&c, "bundles", "rv2", allow.clone()).await;
+    let mut gains = allow;
+    gains["feeds"] = json!([{"feed": "rb"}]);
+    let (st, v) = send("/bundles/rv2?review_broad=true", gains).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+}
+
 /// The cancelling rules behind `bundle`'s grouped cross-feed cancellation warnings, by rule.
 async fn cancellations(c: &Core, bundle: &str) -> BTreeMap<String, Value> {
     let (st, page) = get(c, &format!("/bundles/{bundle}/cancellations?limit=500")).await;

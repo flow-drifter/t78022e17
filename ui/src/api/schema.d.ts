@@ -12783,6 +12783,12 @@ export type PutBundlesData = {
          * that read is lost. Left out, the save is unconditional.
          */
         base_revision?: string;
+        /**
+         * Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a
+         * block bundle would make blocks of a whole top-level domain, a public suffix or most names
+         * effective, `details` naming them. Send it again without this once they are reviewed.
+         */
+        review_broad?: boolean;
     };
     url: '/api/ui/v1/bundles/{id}';
 };
@@ -12793,7 +12799,7 @@ export type PutBundlesErrors = {
      */
     401: Error;
     /**
-     * `intent_changed`: base_revision no longer matches the bundle; read it again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the bundle; read it again. `broad_blocks_review`: with `review_broad`, the broad blocks the change would make effective. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -16313,6 +16319,12 @@ export type PutFeedFileData = {
          * while the feed has no file (the first save); any other than the current one: 409.
          */
         base_version?: string;
+        /**
+         * Refuse the save with `409 broad_blocks_review` when the file would make blocks of a whole
+         * top-level domain, a public suffix or most names effective in a block bundle that lists the
+         * feed, `details` naming them. Send it again without this once they are reviewed.
+         */
+        review_broad?: boolean;
     };
     url: '/api/ui/v1/feeds/{id}/file';
 };

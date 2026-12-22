@@ -1,7 +1,7 @@
 // Regression tests for live feed imports (latest-input invalidation, reverse completion order,
 // switching to pasted text, cancelling, and error isolation) and the manual file editor (first
 // save on a new manual feed with expected 404, real load errors, and 409 version conflicts).
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { resync } from "@/api/events";
 import { qk } from "@/api/queries/keys";
@@ -441,6 +441,58 @@ describe("live manual file editor for new feeds, load errors, and version confli
       expect(puts[1]?.query.get("base_version")).toBe("ver-1");
       expect(puts[1]?.body).toBe("||first-rule.example^\n||second-rule.example^\n");
     });
+  });
+
+  it.each([
+    { from: "file", tab: "records", open: "Edit file", save: "Save file" },
+    { from: "lines", tab: "records", open: "Edit rules & comments", save: "Save changes" },
+  ])("shows the broad blocks a removed cancellation restores before saving ($from editor)", async ({ from, tab, open, save }) => {
+    const before = "||pl.ua^\n||pl.ua^$badfilter\n";
+    const api = mockApi([
+      ...manualFeedRoutes("manual-bf", "Manual corrections"),
+      {
+        method: "GET",
+        path: "/feeds/manual-bf/file",
+        body: { content: before, version: "ver-1", saved_at: "2026-12-19T12:00:00Z", size: before.length },
+      },
+      {
+        method: "PUT",
+        path: "/feeds/manual-bf/file",
+        body: (call: Call) =>
+          call.query.get("review_broad") === "true"
+            ? reply(409, {
+                error: {
+                  code: "broad_blocks_review",
+                  message: "review",
+                  details: { total: 1, rules: [{ feed: "manual-bf", rule: "||pl.ua^", line: 1, breadth: "public_suffix" }] },
+                },
+              })
+            : { version: "ver-2", saved_at: "2026-12-19T12:00:01Z", changed: true },
+      },
+    ]);
+    renderLive(`/feeds/manual-bf/${tab}`);
+    fireEvent.click(await screen.findByRole("button", { name: open }));
+    if (from === "file") {
+      const text = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+      await waitFor(() => expect(text.value).toBe(before));
+      fireEvent.change(text, { target: { value: "||pl.ua^\n" } });
+    } else {
+      const row = (await screen.findByText("||pl.ua^$badfilter")).closest("tr") as HTMLElement;
+      fireEvent.click(within(row).getByRole("button", { name: /Remove/ }));
+    }
+    fireEvent.click(screen.getByRole("button", { name: save }));
+    expect(await screen.findByText("This change makes 1 broad block effective")).toBeInTheDocument();
+    expect(screen.getAllByText("||pl.ua^", { selector: "li code" })[0]?.closest("li")).toHaveTextContent(
+      "||pl.ua^ in Manual corrections, line 1 (public suffix)",
+    );
+    expect(screen.queryByText(/changed elsewhere/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save anyway" }));
+    expect(await screen.findByText("Feed file saved")).toBeInTheDocument();
+    const puts = api.calls.filter((c) => c.method === "PUT");
+    expect(puts.map((c) => [c.query.get("base_version"), c.query.get("review_broad"), c.body])).toEqual([
+      ["ver-1", "true", "||pl.ua^\n"],
+      ["ver-1", null, "||pl.ua^\n"],
+    ]);
   });
 
   it("keeps real load errors visible, blocks saving stale cached content on reopen failure, recovers on background refetch, and rejects unexpected 404s", async () => {

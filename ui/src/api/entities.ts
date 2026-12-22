@@ -127,6 +127,8 @@ export interface SaveFlags {
   clear_cached_verdicts?: boolean;
   /** Profiles, edges, feeds, feed providers and bundles: the revision (`View.revision` or `BundleDef.revision`) the body was composed from. Core refuses the save (`409 intent_changed`) once the entity changed since. */
   base_revision?: string;
+  /** Bundles: refuse the save (`409 broad_blocks_review`) when it would make broad blocks effective. */
+  review_broad?: boolean;
 }
 
 export async function updateEntity<K extends EntityKind>(

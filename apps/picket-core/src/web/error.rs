@@ -75,6 +75,15 @@ impl ApiError {
         self.details = Some(details);
         self
     }
+    /// `409 broad_blocks_review`: a save that asked for a review would make `found` effective.
+    pub fn broad_blocks(found: &crate::compiler::broad::BroadReview) -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "broad_blocks_review",
+            "This change makes broad blocks effective. Review them, then save again without review_broad.",
+        )
+        .with_details(serde_json::to_value(found).unwrap_or_default())
+    }
     pub fn bad_request(m: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", m)
     }
