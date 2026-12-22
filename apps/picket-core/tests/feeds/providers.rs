@@ -2733,7 +2733,7 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
     );
     assert_eq!(
         globs["parse"]["bare_names"]["samples"],
-        json!(["ad*.bigmir.net", "ad.*.tbn.ru"])
+        json!(["ad*.bigmir.net", "ad.*.tbn.ru", "*.exaapi.com"])
     );
 
     wait_until("the probe", || async {

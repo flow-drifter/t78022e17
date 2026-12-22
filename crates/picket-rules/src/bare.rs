@@ -55,15 +55,16 @@ impl Glob {
         !crate::psl::bundled().trie().may_hold_suffix(&self.labels)
     }
 
-    /// The rule: a regex, since AdGuard's `*` crosses labels.
+    /// The rule: a regex, since AdGuard's `*` crosses labels. A backslash starts an escape in a
+    /// name's text form, where `\.` is a dot inside a label and no boundary.
     pub fn rule(&self, domains_as: DomainsAs) -> Rule {
         let subdomains = domains_as == DomainsAs::Subdomains && self.covers_subdomains();
         let labels: Vec<String> = self
             .labels
             .iter()
             .map(|l| match l.as_str() {
-                "*" => "[^.]+".to_string(),
-                l => l.replace('*', "[^.]*"),
+                "*" => r"[^\\.]+".to_string(),
+                l => l.replace('*', r"[^\\.]*"),
             })
             .collect();
         Rule {
@@ -71,7 +72,7 @@ impl Glob {
             kind: Kind::Regex,
             key: format!(
                 "/{}{}$/",
-                if subdomains { r"(^|\.)" } else { "^" },
+                if subdomains { r"(^|[^\\]\.)" } else { "^" },
                 labels.join(r"\.")
             ),
             flags: Flags::B_EXACT,
@@ -133,12 +134,17 @@ pub(crate) fn rule(token: &str, read: ReadOptions) -> Option<Rule> {
     Glob::parse(token, read.strict_hostnames).map(|g| g.rule(read.domains_as))
 }
 
-/// True for text that is meant as a regex and has no `/…/` around it: anchored or grouped, with an
-/// escape, which no name or Adblock pattern has. The options of an Adblock rule may have one
+/// True for text that is meant as a regex and has no `/…/` around it: it has an escape after an
+/// anchor or a group, or it ends in `$` and has regex syntax. No name or Adblock pattern does. An
+/// escaped `$` is a literal one in Adblock rules, and their options may hold a regex
 /// (`^banner^$domain=/^www\./`).
 pub(crate) fn is_undelimited_regex(text: &str) -> bool {
-    let pattern = text.split('$').next().unwrap_or(text);
-    pattern.starts_with(['^', '(', '\\']) && pattern.contains('\\')
+    let text = text.replace(r"\$", "");
+    let pattern = text.split('$').next().unwrap_or(&text);
+    (pattern.starts_with(['^', '(', '\\']) && pattern.contains('\\'))
+        || (text.strip_suffix('$') == Some(pattern)
+            && !pattern.starts_with(['/', '|', '@'])
+            && pattern.contains(['\\', '[', '(']))
 }
 
 #[cfg(test)]
@@ -290,6 +296,20 @@ mod tests {
         }
         assert!(matches("co*.uk", WIDE, "co.uk"));
         assert!(!matches("co*.uk", WIDE, "example.co.uk"));
+    }
+
+    #[test]
+    fn a_dot_inside_a_label_is_no_boundary() {
+        let hits = |read, labels: &[&[u8]]| {
+            let bundle =
+                BundleMatcher::new(BundlePurpose::Block, vec![rule("ad*.bigmir.net", read).unwrap()]);
+            bundle.match_name(labels, &QueryCtx::default()).outcome == Outcome::Block
+        };
+        for read in [LOOSE, WIDE] {
+            assert!(hits(read, &[b"ad!1", b"bigmir", b"net"]));
+            assert!(!hits(read, &[b"ad1.bigmir", b"net"]));
+            assert!(!hits(read, &[b"x.ad1", b"bigmir", b"net"]));
+        }
     }
 
     #[test]

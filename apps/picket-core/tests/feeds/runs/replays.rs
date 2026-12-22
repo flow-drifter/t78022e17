@@ -359,15 +359,15 @@ async fn version_3_corrects_what_version_2_accepted() {
             ("name:com.exaapi".to_string(), below),
             ("name:com.example.kept".to_string(), name),
             ("name:com.gvgmall".to_string(), 3),
-            (format!("regex:/{anchor}ad[^.]*\\.bigmir\\.net$/"), 1),
-            (format!("regex:/{anchor}ad\\.[^.]+\\.tbn\\.ru$/"), 1),
+            (format!("regex:/{anchor}ad[^\\\\.]*\\.bigmir\\.net$/"), 1),
+            (format!("regex:/{anchor}ad\\.[^\\\\.]+\\.tbn\\.ru$/"), 1),
         ]
     };
     assert_eq!(keys("mixed"), want("^", 2, 1));
-    assert_eq!(keys("names"), want("(^|\\.)", 3, 3));
+    assert_eq!(keys("names"), want("(^|[^\\\\]\\.)", 3, 3));
     let after = open(&c, "mixed");
     assert_eq!(
-        history(&after["regex:/^ad[^.]*\\.bigmir\\.net$/"]),
+        history(&after["regex:/^ad[^\\\\.]*\\.bigmir\\.net$/"]),
         history(&before["pattern:ad*.bigmir.net"])
     );
     let n = runs(&c, "mixed").await;
@@ -388,11 +388,24 @@ async fn a_glob_that_lets_more_through_waits_for_approval() {
     for f in feeds {
         let feed = json!({"id": f, "name": f, "provider": "manual", "format": "plain"});
         create_feed(&c, feed).await;
-        if f == "first" {
-            put_bundle(&c, "early", "allow", &[f]).await;
-        }
-        save_and_run(&c, f, 1, "ad*.bigmir.net\nkept.example\n".into()).await;
     }
+    put_bundle(&c, "early", "allow", &["first"]).await;
+    for f in feeds {
+        save_and_run(&c, f, 1, "ad*.bigmir.net\nkept.example\n".into()).await;
+        common::settled(&c).await;
+        let mut recs = testkit::records(&c.state, f);
+        recs.retain(|r| r.raw == "kept.example");
+        testkit::put(&c.state, f, None, recs).await.unwrap();
+        outdate(&c, f, 2).await;
+    }
+    // Every bundle is published without the glob: another member makes `early` build again.
+    create_feed(
+        &c,
+        json!({"id": "other", "name": "other", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    save_and_run(&c, "other", 1, "other.example\n".into()).await;
+    put_bundle(&c, "early", "allow", &["first", "other"]).await;
     put_bundle(&c, "late", "allow", &["second"]).await;
     put_bundle(&c, "stops", "block", &["blocked"]).await;
     let skips = json!({"id": "skips", "name": "skips", "purpose": "lookup_scope",
@@ -404,12 +417,6 @@ async fn a_glob_that_lets_more_through_waits_for_approval() {
                         "scope": {"exclude_bundles": ["skips"]}});
     common::bundles::put_entity(&c, "lookup-providers", "lp", lookup).await;
     common::settled(&c).await;
-    for f in feeds {
-        let mut recs = testkit::records(&c.state, f);
-        recs.retain(|r| r.raw == "kept.example");
-        testkit::put(&c.state, f, None, recs).await.unwrap();
-        outdate(&c, f, 2).await;
-    }
     let sql = "SELECT count(*) FROM bundle_versions WHERE bundle_id = ?1";
     let mut published = Vec::new();
     for (_, bundle) in HELD {

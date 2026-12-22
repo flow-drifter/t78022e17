@@ -1710,10 +1710,13 @@ function FilePreviewFacts({
       value: bare ? bareNamesText(bare) : "No lines that are only a name",
     });
     if (example) {
-      const name = escapeControl(example);
+      const name = escapeControl(example.replace(/^\*\./, ""));
+      const exact = example.startsWith("*.")
+        ? `www.${name} matches, ${name} does not`
+        : `${name} matches, www.${name} does not`;
       rows.push({
         label: "For example",
-        value: domainsAs === "subdomains" ? `${name} and www.${name} match` : `${name} matches, www.${name} does not`,
+        value: domainsAs === "subdomains" ? `${name} and www.${name} match` : exact,
       });
     }
   }
