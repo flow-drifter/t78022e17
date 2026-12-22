@@ -248,7 +248,12 @@ pub enum Stage {
     #[default]
     Query,
     Cname,
+    /// An A or AAAA address.
     AnswerIp,
+    /// An address hint of an HTTPS/SVCB record. Apart from `Svcb`: a target name can read as the
+    /// same address.
+    SvcbHint,
+    /// The target name of an HTTPS/SVCB record.
     Svcb,
 }
 
@@ -294,7 +299,8 @@ pub struct Reason {
     /// The temporary allow (kind `temp_allow`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_id: Option<String>,
-    /// The deciding value at a response-phase stage (a CNAME target, address or SVCB target).
+    /// The deciding value at a response-phase stage (a CNAME target, address, or HTTPS/SVCB hint or
+    /// target); the stage tells whether it is a name or an address.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
 }

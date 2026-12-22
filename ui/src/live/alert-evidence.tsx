@@ -85,7 +85,7 @@ const SELECTION_LABELS: Record<string, string> = {
   named_tag: "Named tag profile",
 };
 
-type ResponseStage = "cname" | "answer_ip" | "svcb";
+type ResponseStage = "cname" | "answer_ip" | "svcb_hint" | "svcb";
 
 interface AnswerTarget {
   stage: ResponseStage;
@@ -278,7 +278,7 @@ function extractTriggerAlertContext(alert: Alert, item: EvidenceRecord): Trigger
 }
 
 function asResponseStage(stage: string | undefined): ResponseStage | null {
-  if (stage === "cname" || stage === "answer_ip" || stage === "svcb") return stage;
+  if (stage === "cname" || stage === "answer_ip" || stage === "svcb_hint" || stage === "svcb") return stage;
   return null;
 }
 
@@ -292,6 +292,7 @@ function stageQtypeFor(stage: ResponseStage, target: string, originalQtype: stri
 function answerStageNoun(stage: ResponseStage): string {
   if (stage === "cname") return "CNAME target";
   if (stage === "answer_ip") return "answer IP";
+  if (stage === "svcb_hint") return "SVCB/HTTPS address hint";
   return "SVCB/HTTPS target";
 }
 

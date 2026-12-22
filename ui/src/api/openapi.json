@@ -12714,7 +12714,7 @@
             "type": "string"
           },
           "stage": {
-            "description": "The stage of the value it matched (`query`, `cname`, `answer_ip`, `svcb`).",
+            "description": "The stage of the value it matched (`query`, `cname`, `answer_ip`, `svcb_hint`, `svcb`).",
             "type": "string"
           },
           "text": {
@@ -23629,7 +23629,7 @@
             "type": "string"
           },
           "stage": {
-            "description": "The stage of its first hit (`query`, `cname`, `answer_ip`, `svcb`).",
+            "description": "The stage of its first hit (`query`, `cname`, `answer_ip`, `svcb_hint`, `svcb`).",
             "type": [
               "string",
               "null"

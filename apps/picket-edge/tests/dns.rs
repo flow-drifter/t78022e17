@@ -588,10 +588,10 @@ async fn response_checks_cname_ipv4_mapped_and_svcb_hints() {
     assert_eq!(m.ede_codes(), vec![15, 4]);
     let rec = env.q_record("v6.example").await;
     assert_eq!(rec["reason"]["stage"], "answer_ip");
-    // HTTPS hints are checked (stage svcb), and a clean one passes.
+    // HTTPS hints are checked (stage svcb_hint), and a clean one passes.
     let m = udp_q(addr, &Q::new("svc.example", 65)).await;
     assert_eq!(m.ede_codes(), vec![15]);
-    assert_eq!(env.q_record("svc.example").await["reason"]["stage"], "svcb");
+    assert_eq!(env.q_record("svc.example").await["reason"]["stage"], "svcb_hint");
     let m = udp_q(addr, &Q::new("ok.example", 65)).await;
     assert_eq!((m.rcode, m.types()), (0, vec![65]));
     // A rewritten HTTPS answer isn't checked (rules.md §6).
@@ -602,6 +602,86 @@ async fn response_checks_cname_ipv4_mapped_and_svcb_hints() {
     // Allowed at step 2: no response checks under skip_after_allow.
     let m = udp_q(addr, &Q::new("allowed.example", 1)).await;
     assert_eq!(m.ips(), vec!["198.51.100.7".parse::<std::net::IpAddr>().unwrap()]);
+    env.shutdown().await;
+}
+
+/// A hint and a target name that read the same and match the same rule, with the same key and kind,
+/// are logged at stages of their own, so core can tell which one decided: the hint first, or, where
+/// an address rule allows it, the target, after every hint. A trial's match on a hint of a
+/// rewritten answer is logged at the hint's stage too (#1671).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hint_and_a_target_with_the_same_text_log_their_own_stage() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let mut r = https(&m.qname, 1, "1.2.3.4", &["1.2.3.4", "192.0.2.1"], 60);
+        r.rtype = m.qtype;
+        Act::Answer(Ans::records(vec![r]))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["b-text"]);
+    let env = start(cfg.clone(), |_| {}).await;
+    set_bundles(
+        env.edge(),
+        vec![
+            (
+                "b-text",
+                bundle(
+                    "b-text",
+                    BundlePurpose::Block,
+                    &[
+                        r"/^1\.2\.3\.4$/",
+                        "||rw-65.example^$dnsrewrite=NOERROR;HTTPS;1 . ipv4hint=203.0.113.9",
+                        "||rw-64.example^$dnsrewrite=NOERROR;SVCB;1 . ipv4hint=203.0.113.9",
+                    ],
+                ),
+            ),
+            (
+                "t-hint",
+                bundle(
+                    "t-hint",
+                    BundlePurpose::Block,
+                    &["||203.0.113.9^$dnstype=HTTPS|SVCB"],
+                ),
+            ),
+            (
+                "a-addr",
+                bundle_fmt(
+                    "a-addr",
+                    BundlePurpose::Allow,
+                    &["1.2.3.0/24"],
+                    picket_rules::formats::Format::Plain,
+                ),
+            ),
+        ],
+    );
+    let mut keys = Vec::new();
+    for (allow, stage) in [(json!([]), "svcb_hint"), (json!(["a-addr"]), "svcb")] {
+        cfg["profiles"]["default"]["allow"] = allow;
+        env.set_config(&cfg).await;
+        for qtype in [65, 64] {
+            let name = format!("{}-{qtype}.example", stage.replace('_', "-"));
+            let m = udp_q(env.dns(), &Q::new(&name, qtype)).await;
+            assert_eq!(m.ede_codes(), vec![15], "{name}");
+            let rec = env.q_record(&name).await;
+            let reason = &rec["reason"];
+            assert_eq!(reason["stage"], stage, "{name}: {rec}");
+            assert_eq!(reason["value"], "1.2.3.4", "{name}: {rec}");
+            assert_eq!(reason["kind"], "pattern", "{name}: {rec}");
+            keys.push(reason["key"].clone());
+        }
+    }
+    assert!(keys.iter().all(|k| k.is_string() && *k == keys[0]), "{keys:?}");
+    cfg["trials"] = json!({"default": ["t-hint"]});
+    env.set_config(&cfg).await;
+    for qtype in [65, 64] {
+        let name = format!("rw-{qtype}.example");
+        let m = udp_q(env.dns(), &Q::new(&name, qtype)).await;
+        assert_eq!(m.types(), vec![qtype], "{name}");
+        let rec = env.q_record(&name).await;
+        assert_eq!(rec["decision"], "rewrite", "{name}: {rec}");
+        assert_eq!(rec["trials"][0]["bundle"], "t-hint", "{name}: {rec}");
+        assert_eq!(rec["trials"][0]["stage"], "svcb_hint", "{name}: {rec}");
+    }
     env.shutdown().await;
 }
 
@@ -7282,7 +7362,8 @@ async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
     //    - overlapping trial match on qname: allowed, logged ONCE with trial_only=true and both trials.
     //    - CNAME alias match: allowed, logged with t1 stage=cname.
     //    - Answer IP match: allowed, logged with t2 stage=answer_ip.
-    //    - HTTPS/SVCB target + IP hint match: allowed, logged ONCE with both t1 & t2 stage=svcb.
+    //    - HTTPS/SVCB target + IP hint match: allowed, logged ONCE with t1 stage=svcb_hint and
+    //      t2 stage=svcb.
     let ans = udp_q(addr, &Q::new("unrelated.example", 1)).await;
     assert_eq!(ans.rcode, 0);
     let blk = udp_q(addr, &Q::new("blocked.example", 1)).await;
@@ -7307,7 +7388,7 @@ async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
     assert!(
         svc_trials
             .iter()
-            .any(|t| t["bundle"] == "t1" && t["stage"] == "svcb")
+            .any(|t| t["bundle"] == "t1" && t["stage"] == "svcb_hint")
     );
     assert!(
         svc_trials

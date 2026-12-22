@@ -25,6 +25,7 @@ const STAGE: Record<string, string> = {
   cname: "a name the answer pointed to (CNAME)",
   answer_ip: "an address in the answer",
   ip: "an address in the answer",
+  svcb_hint: "an address hint in the answer (SVCB/HTTPS)",
   svcb: "a target in the answer (SVCB/HTTPS)",
 };
 

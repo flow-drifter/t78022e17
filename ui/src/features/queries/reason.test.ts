@@ -49,6 +49,7 @@ describe("why a query got its decision", () => {
 
   it("puts every stage in words, also one it does not know", () => {
     expect(stageText("answer_ip")).toBe("an address in the answer");
+    expect(stageText("svcb_hint")).toBe("an address hint in the answer (SVCB/HTTPS)");
     expect(stageText("svcb")).toBe("a target in the answer (SVCB/HTTPS)");
     expect(stageText("new_stage")).toBe("the new stage stage");
     expect(stageText(undefined)).toBe("the query");

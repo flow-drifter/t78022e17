@@ -562,8 +562,8 @@ pub struct TrialTargets<'a> {
 ///
 /// Only in-memory (hot) structures are checked so trial evaluation never blocks a DNS reply on
 /// cold disk reads or consumes the query's cold budget. Each matching trial bundle appears at most
-/// once (at its first matching stage: `query`, `cname`, `answer_ip`, or `svcb`), and ordinary edge
-/// metrics or health conditions are never altered.
+/// once (at its first matching stage: `query`, `cname`, `answer_ip`, `svcb_hint` or `svcb`), and
+/// ordinary edge metrics or health conditions are never altered.
 pub fn eval_trials(
     bundles: &ActiveBundles,
     profile: &ProfileRt,
@@ -652,12 +652,17 @@ fn eval_one_trial(
     }
     // 3. Answer IPs (extra rewrite/mapped IPs, then upstream A/AAAA and HTTPS/SVCB IP hints).
     for &ip in extra_ips {
-        let ctx = if ip.is_ipv4() { a_ctx } else { aaaa_ctx };
+        let (stage, ctx) = match q.qtype {
+            // The hints of an HTTPS/SVCB rewrite.
+            rtype::HTTPS | rtype::SVCB => (Stage::SvcbHint, qctx),
+            _ if ip.is_ipv4() => (Stage::AnswerIp, a_ctx),
+            _ => (Stage::AnswerIp, aaaa_ctx),
+        };
         let d = b.lookup_ip(ip, ctx);
         if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))
             && let Some(reason) = d.reason
         {
-            return Some(to_match(reason, Target::Addr(ip), Stage::AnswerIp));
+            return Some(to_match(reason, Target::Addr(ip), stage));
         }
     }
     if let Some(facts) = facts {
@@ -666,7 +671,7 @@ fn eval_one_trial(
             let (stage, ctx) = match a.source {
                 picket_wire::AddrSource::A => (Stage::AnswerIp, a_ctx),
                 picket_wire::AddrSource::Aaaa => (Stage::AnswerIp, aaaa_ctx),
-                _ => (Stage::Svcb, qctx),
+                _ => (Stage::SvcbHint, qctx),
             };
             let d = b.lookup_ip(ip, ctx);
             if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))

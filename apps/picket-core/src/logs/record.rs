@@ -342,7 +342,7 @@ impl AnswerValues {
         v.extend(self.addrs.iter().map(|(x, src)| match src {
             AddrSource::A => (Stage::AnswerIp, x, rtype::A),
             AddrSource::Aaaa => (Stage::AnswerIp, x, rtype::AAAA),
-            AddrSource::Ipv4Hint | AddrSource::Ipv6Hint => (Stage::Svcb, x, qtype),
+            AddrSource::Ipv4Hint | AddrSource::Ipv6Hint => (Stage::SvcbHint, x, qtype),
         }));
         v.extend(self.targets.iter().map(|x| (Stage::Svcb, x, qtype)));
         v
@@ -576,8 +576,8 @@ mod tests {
         assert_eq!(typed("A", "198.51.100.7"), [(Stage::AnswerIp, rtype::A)]);
         assert_eq!(typed("AAAA", "198.51.100.7"), [(Stage::AnswerIp, rtype::AAAA)]);
         assert_eq!(typed("AAAA", "2001:db8::7"), [(Stage::AnswerIp, rtype::AAAA)]);
-        assert_eq!(typed("HTTPS", "198.51.100.7"), [(Stage::Svcb, rtype::HTTPS)]);
-        assert_eq!(typed("SVCB", "2001:db8::7"), [(Stage::Svcb, rtype::SVCB)]);
+        assert_eq!(typed("HTTPS", "198.51.100.7"), [(Stage::SvcbHint, rtype::HTTPS)]);
+        assert_eq!(typed("SVCB", "2001:db8::7"), [(Stage::SvcbHint, rtype::SVCB)]);
     }
 
     /// A name that is both a CNAME chain name and a service target is checked at both stages, each
@@ -606,8 +606,8 @@ mod tests {
             let want = [
                 (Stage::Query, "app.example", t),
                 (Stage::Cname, "cdn.example", rtype::CNAME),
-                (Stage::Svcb, "198.51.100.7", t),
-                (Stage::Svcb, "2001:db8::7", t),
+                (Stage::SvcbHint, "198.51.100.7", t),
+                (Stage::SvcbHint, "2001:db8::7", t),
                 (Stage::Svcb, "cdn.example", t),
                 (Stage::Svcb, "app.example", t),
             ]

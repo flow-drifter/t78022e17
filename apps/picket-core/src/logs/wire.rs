@@ -402,15 +402,13 @@ pub fn compare(logged: &Logged<'_>, decoded: &Result<Decoded, String>) -> Vec<Ki
                     .map(|a| picket_rules::ip::canonical_ip(*a))
                     .any(|a| a == ip)
             }),
-            Stage::Svcb => {
-                targets.contains(&norm_name(value))
-                    || norm_ip(value).is_some_and(|ip| {
-                        d.hints
-                            .iter()
-                            .map(|a| picket_rules::ip::canonical_ip(*a))
-                            .any(|a| a == ip)
-                    })
-            }
+            Stage::SvcbHint => norm_ip(value).is_some_and(|ip| {
+                d.hints
+                    .iter()
+                    .map(|a| picket_rules::ip::canonical_ip(*a))
+                    .any(|a| a == ip)
+            }),
+            Stage::Svcb => targets.contains(&norm_name(value)),
             Stage::Query => true,
         };
         if !ok {

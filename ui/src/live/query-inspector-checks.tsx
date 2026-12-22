@@ -35,14 +35,12 @@ import {
   type ProfileCurrentCheckResult,
 } from "./profile-check";
 
-type ResponseStage = "cname" | "answer_ip" | "svcb";
+type ResponseStage = "cname" | "answer_ip" | "svcb_hint" | "svcb";
 
 interface QueryAnswerTarget {
   stage: ResponseStage;
   value: string;
   qtype: string;
-  /** True when `detail.answers` comes from an HTTPS/SVCB query and may contain hint IPs rather than A/AAAA answers. */
-  ambiguousAddressKind?: boolean;
 }
 
 interface QueryProfileCheckOutcome {
@@ -78,7 +76,7 @@ type CheckAvailability =
   | { available: false; severity: "info" | "warning"; reason: string; retry?: () => void };
 
 function asResponseStage(stage: string | undefined): ResponseStage | null {
-  if (stage === "cname" || stage === "answer_ip" || stage === "svcb") return stage;
+  if (stage === "cname" || stage === "answer_ip" || stage === "svcb_hint" || stage === "svcb") return stage;
   return null;
 }
 
@@ -91,9 +89,8 @@ function stageQtype(stage: ResponseStage, value: string, originalQtype: string):
 
 function stageNoun(target: QueryAnswerTarget): string {
   if (target.stage === "cname") return "CNAME target";
-  if (target.stage === "answer_ip") {
-    return target.ambiguousAddressKind ? "answer/hint address" : "answer IP";
-  }
+  if (target.stage === "answer_ip") return "answer IP";
+  if (target.stage === "svcb_hint") return "SVCB/HTTPS address hint";
   return "SVCB/HTTPS target";
 }
 
@@ -103,7 +100,6 @@ function pushUniqueTarget(
   stage: ResponseStage,
   raw: string,
   originalQtype: string,
-  ambiguousAddressKind = false,
 ) {
   const normalized = validateBundleCheckInput(raw);
   if (!normalized) return;
@@ -114,7 +110,6 @@ function pushUniqueTarget(
     stage,
     value: normalized,
     qtype: stageQtype(stage, normalized, originalQtype),
-    ...(ambiguousAddressKind ? { ambiguousAddressKind: true } : {}),
   });
 }
 
@@ -122,7 +117,8 @@ function collectQueryAnswerTargets(detail: LogDetail): QueryAnswerTarget[] {
   const out: QueryAnswerTarget[] = [];
   const seen = new Set<string>();
   const upperQtype = detail.qtype.trim().toUpperCase();
-  const answersMayContainHints = upperQtype === "HTTPS" || upperQtype === "SVCB";
+  // An HTTPS/SVCB answer's addresses are its hints.
+  const addressStage = upperQtype === "HTTPS" || upperQtype === "SVCB" ? "svcb_hint" : "answer_ip";
   const parsedReason = asReason(detail.reason);
   const reasonStage = asResponseStage(parsedReason?.stage);
   if (reasonStage && parsedReason?.value) {
@@ -132,7 +128,7 @@ function collectQueryAnswerTargets(detail: LogDetail): QueryAnswerTarget[] {
     pushUniqueTarget(out, seen, "cname", cname, detail.qtype);
   }
   for (const ans of detail.answers) {
-    pushUniqueTarget(out, seen, "answer_ip", ans, detail.qtype, answersMayContainHints);
+    pushUniqueTarget(out, seen, addressStage, ans, detail.qtype);
   }
   for (const target of detail.targets) {
     pushUniqueTarget(out, seen, "svcb", target, detail.qtype);
@@ -405,8 +401,7 @@ function QueryProfileCheckResultView({
       {outcome.answers.map(({ target, result }) => (
         <div key={`${target.stage}:${target.value}`}>
           <h4>
-            Response check · {stageNoun(target)} {displayText(target.value, flagged)}
-            {target.ambiguousAddressKind ? "" : ` (${escapeControl(result.qtype)})`}
+            Response check · {stageNoun(target)} {displayText(target.value, flagged)} ({escapeControl(result.qtype)})
           </h4>
           <output className="check-result">
             <State tone={result.formatted.tone}>{result.formatted.label}</State> {result.formatted.reason}

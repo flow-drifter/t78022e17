@@ -258,6 +258,44 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     expect(await screen.findByText("Profile or list contents changed since this check")).toBeInTheDocument();
   });
 
+  it("checks a deciding HTTPS hint once, with the question's type", async () => {
+    const recId = "2026112401_e-home_boot1_104";
+    const detail = makeDetail({
+      id: recId,
+      qname: "svc.example",
+      qtype: "HTTPS",
+      decision: "block",
+      reason: { step: 5, bundle: "block-common", key: "192.0.2.7", kind: "ip", stage: "svcb_hint", value: "192.0.2.7" },
+      answers: ["192.0.2.7"],
+      cname: [],
+      targets: [],
+    });
+    const explain = (bundle: string): Route => ({
+      method: "GET",
+      path: `/bundles/${bundle}/explain`,
+      body: (c: Call) => ({
+        bundle,
+        name: c.query.get("name"),
+        outcome: "no_match",
+        step: "query",
+        built: { status: "same" },
+        feed_runs: {},
+        represents: { kind: "current_feeds", head: null, built_at: null },
+        matches: [],
+      }),
+    });
+    const api = mockApi(inspectorRoutes(detail, [explain("allow-vip"), explain("block-common")]));
+
+    renderLive(`/queries/${recId}`);
+    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+
+    const checks = await screen.findAllByRole("heading", { name: /Response check ·/i });
+    expect(checks).toHaveLength(1);
+    expect(checks[0]).toHaveTextContent(/SVCB\/HTTPS address hint .+ \(HTTPS\)$/);
+    const hintCalls = api.calls.filter((c) => c.path === "/bundles/block-common/explain" && c.query.get("name") === "192.0.2.7");
+    expect(hintCalls.map((c) => c.query.get("qtype"))).toEqual(["HTTPS"]);
+  });
+
   it("reports removed profiles, unavailable inputs with retry, and failed bundle checks without claiming a clean result", async () => {
     const removedId = "2026112401_e-home_boot1_102";
     mockApi(
