@@ -356,8 +356,8 @@ async fn version_3_corrects_what_version_2_accepted() {
         |f: &str| -> Vec<(String, u16)> { open(&c, f).into_iter().map(|(k, r)| (k, r.flags)).collect() };
     let want = |anchor: &str, below: u16, name: u16| {
         [
-            ("name:com.example.kept".to_string(), name),
             ("name:com.exaapi".to_string(), below),
+            ("name:com.example.kept".to_string(), name),
             ("name:com.gvgmall".to_string(), 3),
             (format!("regex:/{anchor}ad[^.]*\\.bigmir\\.net$/"), 1),
             (format!("regex:/{anchor}ad\\.[^.]+\\.tbn\\.ru$/"), 1),

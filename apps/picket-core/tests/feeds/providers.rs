@@ -2616,7 +2616,7 @@ async fn newest_run(c: &Core, feed: &str) -> Value {
 }
 
 /// The bodies and formats of lists added by URL alone.
-const DETECTED: [(&str, &str, &str, &str, &str); 4] = [
+const DETECTED: [(&str, &str, &str, &str, &str); 5] = [
     (
         "names",
         "# Format: domains; version=1\n0-0-1.xyz\nx.0-0-1.xyz\ngithub.io\n77.83.39.188\n",
@@ -2632,6 +2632,13 @@ const DETECTED: [(&str, &str, &str, &str, &str); 4] = [
         "ignore",
     ),
     ("hosts", "0.0.0.0 ads.example.com\n", "hosts", "exact", ""),
+    (
+        "globs",
+        "ad*.bigmir.net\nad.*.tbn.ru\n*.exaapi.com\n(^|\\.)gvgmall\\.com$\n",
+        "plain",
+        "subdomains",
+        "ignore",
+    ),
     (
         "ips",
         "192.0.2.1\n198.51.100.0/24\n",
@@ -2717,6 +2724,17 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
             "{id}"
         );
     }
+
+    let globs = &get_json(&c, "/feed-providers/globs/listing").await["items"][0]["previews"][0];
+    assert_eq!(
+        (&globs["parse"]["errors"], &globs["parse"]["entries"]["dns"]),
+        (&json!(0), &json!(4)),
+        "{globs}"
+    );
+    assert_eq!(
+        globs["parse"]["bare_names"]["samples"],
+        json!(["ad*.bigmir.net", "ad.*.tbn.ru"])
+    );
 
     wait_until("the probe", || async {
         get_json(&c, "/feed-providers/unclear/listing").await["items"][0]["detect_outcome"] == "ambiguous"

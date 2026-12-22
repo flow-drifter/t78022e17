@@ -31,7 +31,7 @@ bundle does it (`picket_rules::matcher::pattern_admission`).
 Patterns left out are counted when a bundle is built. They are no parse errors.
 
 The cost of the list with 126 globs, read as Plain: 2.05 MiB with `subdomains`, about 17 KiB each.
-`[^.]` for a star costs up to 15% more than a class of ASCII bytes. It is kept because it is what a
+`[^.]` for a star costs 10 to 16% more than a class of ASCII bytes. It is kept because it is what a
 label can hold.
 
 The admission order is the lists' order here and the build's order in a bundle, so which patterns are
