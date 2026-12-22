@@ -663,7 +663,8 @@ impl RebuildJob {
                 // for the newest file.
                 let (replays, unread): (VecDeque<_>, VecDeque<_>) =
                     replays.into_iter().partition(|r| r.judged);
-                let unread = unread.len() as u64;
+                let read = |blob: &str| replays.iter().any(|r| r.blob == blob);
+                let unread = unread.iter().filter(|r| !read(&r.blob)).count() as u64;
                 let version = store::latest_change(&tx, &feed)?
                     .map(|r| (r.version, r.updated_at))
                     .unwrap_or((None, None));
