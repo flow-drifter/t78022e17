@@ -6504,7 +6504,7 @@ export type Match = {
      */
     rule_type: string;
     /**
-     * The stage of the value it matched (`query`, `cname`, `answer_ip`, `svcb`).
+     * The stage of the value it matched (`query`, `cname`, `answer_ip`, `svcb_hint`, `svcb`).
      */
     stage: string;
     /**
@@ -10790,7 +10790,7 @@ export type TrialName = {
     matches: Array<TrialRule>;
     name: string;
     /**
-     * The stage of its first hit (`query`, `cname`, `answer_ip`, `svcb`).
+     * The stage of its first hit (`query`, `cname`, `answer_ip`, `svcb_hint`, `svcb`).
      */
     stage?: string | null;
 };

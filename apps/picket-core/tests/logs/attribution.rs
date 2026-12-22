@@ -529,7 +529,7 @@ async fn answer_values_take_the_type_of_their_record() {
         RData::AAAA(AAAA("2001:db8::5".parse::<Ipv6Addr>().unwrap()))
     ));
     // 17. An HTTPS `ipv4hint` against `$dnstype=HTTPS`, from the wire and (18) from the preview:
-    //     would block, at the svcb stage.
+    //     would block, at the svcb_hint stage.
     let mut r17 = trial(17, "t17.example", "HTTPS");
     r17["response"] = json!(wire("t17.example", RecordType::HTTPS, hint(9)));
     let mut r18 = trial(18, "t18.example", "HTTPS");
@@ -582,12 +582,12 @@ async fn answer_values_take_the_type_of_their_record() {
     assert_eq!(would_block(16).as_deref(), Some("answer_ip"), "AAAA is AAAA");
     assert_eq!(
         would_block(17).as_deref(),
-        Some("svcb"),
+        Some("svcb_hint"),
         "a hint takes the query's type"
     );
     assert_eq!(
         would_block(18).as_deref(),
-        Some("svcb"),
+        Some("svcb_hint"),
         "a preview's hint takes the query's type"
     );
     let cold_check =
@@ -855,6 +855,145 @@ async fn names_checked_at_two_stages_are_replayed_at_both() {
         12.0,
         "one for each record"
     );
+}
+
+/// An HTTPS/SVCB hint and a target name can read the same (`1.2.3.4`) and match the same rule, so
+/// the logged value, key and match kind can't tell which one decided: the stage does. Attribution
+/// and the cold check follow the one the edge logged, past a hint an address rule allowed, and a
+/// hint given as an IPv4-mapped address is still the logged IPv4 address (#1671).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hint_and_a_target_with_the_same_text_are_told_apart() {
+    use base64::Engine as _;
+    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::rr::rdata::NULL;
+    use hickory_proto::rr::{Name, RData, Record, RecordType};
+
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    // `b-text` matches the name and the address, `b-addr` and `a-addr` the address alone; `b-cold`
+    // holds the hint between the two.
+    for (feed, def, text) in [
+        ("f-text", json!({"category": "security"}), "||3.4^\n"),
+        (
+            "f-addr",
+            json!({"category": "security", "format": "plain"}),
+            "1.2.3.0/24\n",
+        ),
+        (
+            "f-cold",
+            json!({"category": "security"}),
+            "0.0.0.0 198.51.100.7\n",
+        ),
+    ] {
+        manual_feed(&s.c, feed, def).await;
+        save(&s.c, feed, text).await;
+    }
+    let mut heads = serde_json::Map::new();
+    for (id, purpose, member) in [
+        ("b-text", "block", json!({"feed": "f-text"})),
+        ("b-addr", "block", json!({"feed": "f-addr"})),
+        ("a-addr", "allow", json!({"feed": "f-addr"})),
+        ("b-cold", "block", json!({"feed": "f-cold", "tier": "cold"})),
+    ] {
+        let def = json!({"id": id, "name": id, "purpose": purpose, "feeds": [member]});
+        put_entity(&s.c, "bundles", id, def).await;
+        let head = build(&s.c, id).await.expect("head");
+        heads.insert(id.into(), json!(short(&head)));
+    }
+    let mut config = String::new();
+    for (id, allow, block) in [
+        ("p-text", json!([]), json!(["b-text", "b-cold"])),
+        ("p-allow", json!(["a-addr"]), json!(["b-text", "b-cold"])),
+        ("p-addr", json!([]), json!(["b-addr", "b-cold"])),
+    ] {
+        let def = json!({"id": id, "name": id, "allow": allow, "block": block});
+        put_entity(&s.c, "profiles", id, def).await;
+        config = publish(&s, id).await;
+    }
+    let versions = json!({"config": short(&config), "bundles": heads});
+    let now = time.now();
+
+    let mut lines = Vec::new();
+    for (base, qtype) in [(0, RecordType::HTTPS), (100, RecordType::SVCB)] {
+        // One record, target `1.2.3.4`, decided at `stage`; its answer as the wire with `hints`, or
+        // (without them) as the preview.
+        let mut add =
+            |seq: u64, profile: &str, bundle: &str, stage: &str, key: &str, hints: Option<(&str, &str)>| {
+                let qname = format!("q{}.example", base + seq);
+                let reason = json!({"step": 5, "bundle": bundle, "key": key,
+                                "kind": if bundle == "b-addr" { "ip" } else { "subs" },
+                                "stage": stage, "value": "1.2.3.4"});
+                let mut r = rec(&s, base + seq, now, &qname, "block", reason, (profile, &versions));
+                r["qtype"] = json!(qtype.to_string());
+                r["cold_unchecked"] = json!(["b-cold"]);
+                if let Some((param, value)) = hints {
+                    let name = Name::from_ascii(format!("{qname}.")).unwrap();
+                    let params = [(param.to_string(), value.to_string())];
+                    let raw = picket_wire::svcb::rewrite_rdata(1, "1.2.3.4.", &params).unwrap();
+                    let mut msg = Message::new(1, MessageType::Response, OpCode::Query);
+                    msg.add_query(Query::query(name.clone(), qtype));
+                    msg.add_answer(Record::from_rdata(
+                        name,
+                        60,
+                        RData::Unknown {
+                            code: qtype,
+                            rdata: NULL::with(raw),
+                        },
+                    ));
+                    r["response"] =
+                        json!(base64::engine::general_purpose::STANDARD.encode(msg.to_vec().unwrap()));
+                } else {
+                    r["answers"] = json!(["1.2.3.4", "198.51.100.7"]);
+                    r["targets"] = json!(["1.2.3.4"]);
+                }
+                lines.push(r);
+            };
+        let v4 = Some(("ipv4hint", "1.2.3.4,198.51.100.7"));
+        let mapped = Some(("ipv6hint", "::ffff:1.2.3.4,::ffff:198.51.100.7"));
+        // The hint decided: nothing after it was checked.
+        add(1, "p-text", "b-text", "svcb_hint", "1.2.3.4", v4);
+        add(2, "p-text", "b-text", "svcb_hint", "1.2.3.4", mapped);
+        add(3, "p-addr", "b-addr", "svcb_hint", "1.2.3.4", v4);
+        // The target decided, after the allowed hint and the one `b-cold` holds.
+        add(11, "p-allow", "b-text", "svcb", "3.4", v4);
+        add(12, "p-allow", "b-text", "svcb", "3.4", mapped);
+        add(13, "p-allow", "b-text", "svcb", "3.4", None);
+        // No address rule explains a block at the target.
+        add(21, "p-addr", "b-addr", "svcb", "1.2.3.4", v4);
+    }
+    s.post(lines).await;
+    s.drain().await;
+
+    for (base, qtype) in [(0, "HTTPS"), (100, "SVCB")] {
+        for (seq, bundle, stage, cold) in [
+            (1, "b-text", "svcb_hint", "ok"),
+            (2, "b-text", "svcb_hint", "ok"),
+            (3, "b-addr", "svcb_hint", "ok"),
+            (11, "b-text", "svcb", "missed"),
+            (12, "b-text", "svcb", "missed"),
+            (13, "b-text", "svcb", "missed"),
+        ] {
+            let what = format!("{qtype} {seq}");
+            let (_, m) = attribution(&s, now, base + seq);
+            assert_eq!(m["self_check"], "ok", "{what}: {m}");
+            assert_eq!(m["decisive"], json!([5, bundle]), "{what}: {m}");
+            let decisive: Vec<&Value> = m["matches"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|x| x["role"] == "decisive")
+                .collect();
+            assert_eq!(decisive.len(), 1, "{what}: {m}");
+            assert_eq!(decisive[0]["stage"], stage, "{what}: {m}");
+            let got: String = s.part(
+                now,
+                &format!("SELECT cold_check FROM events WHERE seq = {}", base + seq),
+            );
+            assert_eq!(got, cold, "{what}");
+        }
+        let (_, m) = attribution(&s, now, base + 21);
+        assert_eq!(m["self_check"], "mismatch", "{qtype}: {m}");
+    }
 }
 
 /// N19 (core.md §6 step 4; README §2 Bounded): a value with more candidate rules than replay

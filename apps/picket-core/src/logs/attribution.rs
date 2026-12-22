@@ -112,7 +112,7 @@ pub struct Match {
     pub by: Option<String>,
     /// `dns` or `ip`.
     pub rule_type: String,
-    /// The stage of the value it matched (`query`, `cname`, `answer_ip`, `svcb`).
+    /// The stage of the value it matched (`query`, `cname`, `answer_ip`, `svcb_hint`, `svcb`).
     pub stage: String,
     /// The value it matched (a name as log text, or an address).
     pub value: String,
@@ -208,6 +208,7 @@ pub fn stage_str(s: Stage) -> &'static str {
         Stage::Query => "query",
         Stage::Cname => "cname",
         Stage::AnswerIp => "answer_ip",
+        Stage::SvcbHint => "svcb_hint",
         Stage::Svcb => "svcb",
     }
 }
@@ -1082,7 +1083,7 @@ mod tests {
             m(&name, "cname", "also_matched"),
             m(&ip, "answer_ip", "also_matched"),
             m(&name, "svcb", "decisive"),
-            m(&ip, "svcb", "also_matched"),
+            m(&ip, "svcb_hint", "also_matched"),
         ])
         .into_iter()
         .map(|m| (m.stage, m.role))

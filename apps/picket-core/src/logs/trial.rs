@@ -19,7 +19,7 @@
 //! - **Would-block:** a BLOCK, or a REWRITE on the query name (a `$dnsrewrite` answer or a
 //!   host-IP mapping, which also rewrites the answer, api.md §5; response checks ignore
 //!   rewrites): one `would_blocks` row per record and trial bundle, with the head and the key and
-//!   stage of the first hit (`query`, else `cname`, `answer_ip` or `svcb`), counted in
+//!   stage of the first hit (`query`, else `cname`, `answer_ip`, `svcb_hint` or `svcb`), counted in
 //!   `trial_would_block{edge, profile, bundle}` at the record's event time (the edge label lets a
 //!   trial view chart one edge; `edge=all` sums them).
 //! - **No head yet:** a trial bundle with no built head when core first checks a record leaves

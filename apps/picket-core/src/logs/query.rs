@@ -2829,7 +2829,7 @@ pub fn summary(
 pub struct TrialName {
     pub name: String,
     pub count: i64,
-    /// The stage of its first hit (`query`, `cname`, `answer_ip`, `svcb`).
+    /// The stage of its first hit (`query`, `cname`, `answer_ip`, `svcb_hint`, `svcb`).
     pub stage: Option<String>,
     /// The feeds and rules that matched (roles `would_block` or `overridden`), at most 32.
     pub matches: Vec<TrialRule>,

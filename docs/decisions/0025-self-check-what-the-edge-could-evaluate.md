@@ -115,9 +115,10 @@ The checks run in order. The first one that fails gives a `mismatch` and its rea
    Otherwise it is a block, and at step 5 it is always a block. One classifier,
    `picket_rules::matcher::host_mapping_rewrites`, decides this.
 3. **`stage`:** the stage, and at step 5 the deciding value. A step-5 address can log `exact`,
-   `subs`, `rich` or `pattern`; none of them is assumed to be `ip`. A value is replayed once, at
-   its first stage; a value that appears again at a later stage of the answer passes at any
-   stage it appears at.
+   `subs`, `rich` or `pattern`; none of them is assumed to be `ip`. A value the
+   answer holds at several stages is replayed at each, with that stage's record type. An HTTPS/SVCB hint logs `svcb_hint` and a target name `svcb` (#1671):
+   both can read `1.2.3.4` and match one rule with the same key and kind, so only the stage tells
+   which one decided.
 4. **`key`:** the responsible rule. It passes when the logged key equals replay's decisive key. It
    also passes when the logged key is a proper suffix of it and a rule holds the logged key,
    applies to subdomains and matched at the same winning level. That is the parent the compile

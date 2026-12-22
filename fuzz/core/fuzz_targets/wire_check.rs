@@ -15,9 +15,15 @@ fuzz_target!(|data: &[u8]| {
         "2001:db8::1".to_string(),
         "x".to_string(),
     ];
-    for (i, stage) in [Stage::Query, Stage::Cname, Stage::AnswerIp, Stage::Svcb]
-        .into_iter()
-        .enumerate()
+    for (i, stage) in [
+        Stage::Query,
+        Stage::Cname,
+        Stage::AnswerIp,
+        Stage::SvcbHint,
+        Stage::Svcb,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let logged = wire::Logged {
             cname: &names,

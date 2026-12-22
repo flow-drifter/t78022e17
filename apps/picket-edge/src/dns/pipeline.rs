@@ -2134,7 +2134,7 @@ impl<'a> Ctx<'a> {
             let (stage, rt) = match a.source {
                 picket_wire::AddrSource::A => (Stage::AnswerIp, rtype::A),
                 picket_wire::AddrSource::Aaaa => (Stage::AnswerIp, rtype::AAAA),
-                _ => (Stage::Svcb, self.q.qtype),
+                _ => (Stage::SvcbHint, self.q.qtype),
             };
             let lad = filter::ladder(
                 bundles,

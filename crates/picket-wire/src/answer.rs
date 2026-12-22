@@ -341,7 +341,7 @@ pub struct AnswerAddr {
 }
 
 impl AddrSource {
-    /// True for an HTTPS/SVCB hint (response-check stage `svcb`, api.md §5), false for A and
+    /// True for an HTTPS/SVCB hint (response-check stage `svcb_hint`), false for A and
     /// AAAA (stage `answer_ip`).
     pub fn is_hint(self) -> bool {
         matches!(self, Self::Ipv4Hint | Self::Ipv6Hint)
