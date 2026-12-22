@@ -303,16 +303,19 @@ pub fn check_hints(c: &Core, head_id: &str) {
 /// picket-rules' reference matcher over the bundle's rules as its feeds stand now, in bundle
 /// order.
 pub async fn reference(c: &Core, bundle: &str) -> BundleMatcher {
-    let (action, rules) = reference_rules(c, bundle).await;
-    BundleMatcher::new(action, rules).with_public_suffix_list(picket_core::psl::rules_list())
+    let (action, rules, budget) = reference_rules(c, bundle).await;
+    BundleMatcher::new(action, rules)
+        .with_regex_budget(budget)
+        .with_public_suffix_list(picket_core::psl::rules_list())
 }
 
 /// The head picket-bundle's reference compile builds from the bundle's rules as its feeds stand
 /// now, in bundle order: its `overrides`, `answers_digest` and `has_answers` don't depend on how
 /// core shards and tiers the keys (#153 §6.6), so a core head's equal them.
 pub async fn reference_head(c: &Core, bundle: &str) -> Head {
-    let (action, rules) = reference_rules(c, bundle).await;
-    let opts = picket_bundle::compile::CompileOptions::new(action, Some(picket_core::psl::rules_list()));
+    let (action, rules, budget) = reference_rules(c, bundle).await;
+    let mut opts = picket_bundle::compile::CompileOptions::new(action, Some(picket_core::psl::rules_list()));
+    opts.pattern_budget = budget;
     let compiled = picket_bundle::compile::compile_rules(&rules, &opts);
     picket_bundle::compile::build(
         &compiled,
@@ -323,10 +326,12 @@ pub async fn reference_head(c: &Core, bundle: &str) -> Head {
 }
 
 /// The bundle's action and its rules as its feeds stand now, in bundle order.
-async fn reference_rules(c: &Core, bundle: &str) -> (picket_rules::BundlePurpose, Vec<Rule>) {
+async fn reference_rules(c: &Core, bundle: &str) -> (picket_rules::BundlePurpose, Vec<Rule>, usize) {
     let model = c.state.config.model().await.unwrap();
     let def = model.bundles.get(bundle).unwrap().clone();
     let spec = Spec::of(&def, &model);
+    let action = spec.rules_action();
+    let budget = spec.pattern_budget;
     let entries = c.state.entries.clone();
     let rules: Vec<Rule> = c
         .state
@@ -341,7 +346,7 @@ async fn reference_rules(c: &Core, bundle: &str) -> (picket_rules::BundlePurpose
         })
         .await
         .unwrap();
-    (Spec::of(&def, &model).rules_action(), rules)
+    (action, rules, budget)
 }
 
 /// A query.

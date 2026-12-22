@@ -1376,7 +1376,12 @@ function buildGuardrailFacts(
       { label: "Patterns omitted", value: fmt(numVal(d, "count") ?? 0) },
       { label: "Estimated minimum for all buildable patterns", value: min == null ? "Incomplete · some costs unknown" : `${fmt(min)} MiB` },
     ];
-    if (recommended != null) rows.push({ label: "Budget to stay below 80%", value: `${fmt(recommended)} MiB` });
+    if (min != null) {
+      rows.push({
+        label: "Budget to stay below 80%",
+        value: recommended == null ? "Above the 1,024 MiB maximum" : `${fmt(recommended)} MiB`,
+      });
+    }
     return rows;
   }
   if (warning === "cancel_scan_skipped") {

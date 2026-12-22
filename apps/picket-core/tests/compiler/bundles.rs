@@ -1256,8 +1256,13 @@ async fn pattern_budget_tracks_builds_and_old_heads() {
     assert_ne!(get(&c, path).await.1["outcome"], "block");
 
     save(&c, "patterns", &lines(kept + 1)).await;
-    build(&c, "small").await.unwrap();
+    let incremental = build(&c, "small").await.unwrap();
     let one = alert_of(&c, key).await;
+    let fresh = reference_head(&c, "small").await;
+    assert_eq!(
+        load(&c, &incremental).2.segment("patterns.bin"),
+        fresh.segment("patterns.bin")
+    );
     assert_eq!(one.id, first.id);
     assert_eq!(one.details["count"], 1);
     assert_eq!(one.details["sample"].as_array().unwrap().len(), 1);

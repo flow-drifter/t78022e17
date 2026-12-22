@@ -311,6 +311,9 @@ impl Admitting {
             if spec.matches_all {
                 continue;
             }
+            let Some(source) = spec.regex.as_deref() else {
+                continue;
+            };
             let full = !self.adm.over_budget.is_empty();
             if full {
                 if self.remaining_tail == 0 {
@@ -320,9 +323,6 @@ impl Admitting {
                 }
                 self.remaining_tail -= 1;
             }
-            let Some(source) = spec.regex.as_deref() else {
-                continue;
-            };
             costed += 1;
             let Some(cost) = picket_rules::matcher::pattern_cost(source) else {
                 self.adm.too_large.push(i);
@@ -1787,9 +1787,8 @@ async fn ip_step(cx: &BuildCx, ctx: &mut Ctx, i: usize) -> Result<()> {
     Ok(())
 }
 
-/// The segments (bundles.md §2 step 5): live rich indices, then `rich.json`, and `patterns.bin`
-/// when its inputs changed (its DFA build is this step's work: picket-bundle builds the segment
-/// whole, bounded by the patterns' regex budget).
+/// Reuse unchanged segments. Building whole automata can take seconds at a
+/// large budget, so leave that work to the blocking pool.
 async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let bundle = ctx.spec.id.clone();
     let ip = ctx.ips.clone().unwrap_or_default();
@@ -1800,17 +1799,20 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     rich.retain_sets(&live);
     let rich_bytes = rich.to_bytes().map_err(|e| anyhow!("rich.json: {e}"))?;
     let rich_rules = rich.rule_count();
-    let overrides = picket_bundle::overrides::overrides_of(
-        ctx.spec.rules_action(),
-        ctx.seed,
-        &rich,
-        index.key_values(),
-        &pats.inputs,
-        &index.runs,
-    )
-    .map_err(|e| anyhow!("overrides.bin: {e}"));
-    ctx.rich = Some(rich);
-    let overrides = overrides?;
+    let (purpose, seed, budget) = (ctx.spec.rules_action(), ctx.seed, ctx.spec.pattern_budget);
+    let (overrides, inputs, index_blob) = tokio::task::spawn_blocking(move || {
+        let overrides = picket_bundle::overrides::overrides_of(
+            purpose,
+            seed,
+            &rich,
+            index.key_values(),
+            &pats.inputs,
+            &index.runs,
+        )
+        .map_err(|e| anyhow!("overrides.bin: {e}"))?;
+        Ok::<_, anyhow::Error>((overrides, pats.inputs, Blob::new(index.to_bytes())))
+    })
+    .await??;
     let rich_cost = picket_bundle::alloc::rich_cost(&rich_bytes).map_err(|e| anyhow!("rich.json: {e}"))?;
     let rich_blob = Blob::new(rich_bytes);
     let reuse = ctx.mode != Mode::Fresh
@@ -1833,21 +1835,25 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
             None => {
                 let dd = cx.data_dir.clone();
                 let id2 = id.clone();
-                let bytes = cx
-                    .db
-                    .read(move |c| crate::blobs::read(c, &dd, &id2))
+                cx.db
+                    .read(move |c| {
+                        let bytes = crate::blobs::read(c, &dd, &id2)?
+                            .ok_or_else(|| anyhow!("missing patterns.bin {id2}"))?;
+                        picket_bundle::alloc::patterns_cost(&bytes, budget)
+                            .map_err(|e| anyhow!("patterns.bin: {e}"))
+                    })
                     .await?
-                    .ok_or_else(|| anyhow!("missing patterns.bin {id}"))?;
-                picket_bundle::alloc::patterns_cost(&bytes, ctx.spec.pattern_budget)
-                    .map_err(|e| anyhow!("patterns.bin: {e}"))?
             }
         };
         (id, ctx.state.patterns_edge_memory, cost)
     } else {
-        let built = picket_bundle::patterns::build(&pats.inputs, ctx.spec.pattern_budget)
-            .map_err(|e| anyhow!("patterns.bin: {e}"))?;
-        let cost = picket_bundle::alloc::patterns_cost(&built.bytes, ctx.spec.pattern_budget)
-            .map_err(|e| anyhow!("patterns.bin: {e}"))?;
+        let (built, cost) = tokio::task::spawn_blocking(move || {
+            let built = picket_bundle::patterns::build(&inputs, budget)?;
+            let cost = picket_bundle::alloc::patterns_cost(&built.bytes, budget)?;
+            Ok::<_, picket_bundle::patterns::PatternsError>((built, cost))
+        })
+        .await?
+        .map_err(|e| anyhow!("patterns.bin: {e}"))?;
         let b = Blob::new(built.bytes);
         let id = b.id.clone();
         blobs.push(b);
@@ -1862,7 +1868,6 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         }
         None => None,
     };
-    let index_blob = Blob::new(index.to_bytes());
     let index_id = index_blob.id.clone();
     blobs.push(index_blob);
     let written = store_blobs(cx, &bundle, blobs).await?;
