@@ -45,7 +45,7 @@ use crate::state::{
 };
 use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, cleanup_untracked_unifi_resources, provision_unifi, read_api_key,
-    unprovision_unifi,
+    refresh_untracked_snat_targets, unprovision_unifi,
 };
 use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 
@@ -669,14 +669,37 @@ fn cmd_provision_unifi(
 /// Waits for UniFi to remove the deleted Layer 2 SNAT rules, to the `configured` target and every
 /// earlier one recorded in the state ledger, from the kernel, so a `remove` or `uninstall` run
 /// straight afterwards isn't refused. The recorded targets that are gone are forgotten. `Ok(false)`
-/// (after a message) when some stay, keeping those recorded.
+/// (after a message) when some stay, or when the controller still has a rule to a recorded target
+/// that the ledger does not track, keeping those recorded.
 fn backstop_snat_left_kernel(
     lock: &ControllerLock,
     configured: Ipv4Addr,
     state_path: &Path,
     after: &str,
 ) -> Result<bool> {
-    let targets = retained_snat_targets(state_path, configured)?;
+    // No use waiting for the kernel to drop a rule nobody deleted.
+    let untracked = load_ledger(state_path)?.untracked_snat_targets;
+    let mut targets = retained_snat_targets(state_path, configured)?;
+    targets.retain(|target| !untracked.contains(target));
+    let converged = deleted_snat_left_kernel(lock, targets, state_path, after)?;
+    if untracked.is_empty() {
+        return Ok(converged);
+    }
+    eprintln!(
+        "FAIL: the UniFi controller has NAT rules to {} that this guard does not track, so it did not \
+         delete them; 'remove' and 'uninstall' refuse while they are there. Delete them in UniFi, or with \
+         --yes if 'picket-unifi-guard cleanup-orphans --unifi' lists them, then run this command again.",
+        format_ip_set(&untracked)
+    );
+    Ok(false)
+}
+
+fn deleted_snat_left_kernel(
+    lock: &ControllerLock,
+    targets: BTreeSet<Ipv4Addr>,
+    state_path: &Path,
+    after: &str,
+) -> Result<bool> {
     if wait_backstop_snat_gone(&targets)
         .context("cannot read kernel iptables (*nat) to confirm the Layer 2 SNAT rules are gone")?
     {
@@ -757,6 +780,9 @@ fn cleanup_unifi_orphans(
     };
     let ledger = load_ledger(state_path)?;
     let items = cleanup_untracked_unifi_resources(&cfg, &mut client, &ledger, dry_run)?;
+    if yes {
+        refresh_untracked_snat_targets(&cfg, &mut client, &ledger, state_path)?;
+    }
     if items.is_empty() {
         println!("No untracked UniFi controller resources found.");
     } else if dry_run {

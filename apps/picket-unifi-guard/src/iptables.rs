@@ -734,17 +734,16 @@ pub fn line_targets_snat_blackhole(line: &str, blackhole_ipv4: Ipv4Addr) -> bool
     if !has_snat_jump {
         return false;
     }
-    let bh = blackhole_ipv4.to_string();
-    tokens.windows(2).any(|w| {
-        if w[0] != "--to-source" {
-            return false;
-        }
-        let target = w[1].as_str();
-        target == bh
-            || target
-                .strip_prefix(&bh)
-                .is_some_and(|rest| rest.starts_with(':') || rest.starts_with('-'))
-    })
+    tokens
+        .windows(2)
+        .any(|w| w[0] == "--to-source" && snat_source_is(&w[1], blackhole_ipv4))
+}
+
+/// Returns true iff an SNAT source (`<ip>`, `<ip>:<port>` or `<ip>-<ip>`) starts at exactly `ip`.
+pub fn snat_source_is(source: &str, ip: Ipv4Addr) -> bool {
+    source
+        .strip_prefix(&ip.to_string())
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(':') || rest.starts_with('-'))
 }
 
 /// Returns the members of `targets` that a parsed IPv4 `*nat` snapshot still SNATs to.
@@ -766,7 +765,8 @@ pub fn live_active_snat_targets(targets: &BTreeSet<Ipv4Addr>) -> Result<BTreeSet
 /// IPv4 `*nat` snapshot SNATs to, or all of them while `ledger` tracks backstop NAT rules or
 /// firewall groups on the controller. UniFi loads rules into the kernel a few seconds after the
 /// controller accepts them, and at boot only once it has started, so the kernel alone misses
-/// them. The groups cover a NAT rule whose create reply was lost: they are recorded first.
+/// them. The groups cover a NAT rule whose create reply was lost: they are recorded first. Once
+/// they are gone too, the targets of untracked controller rules still count, for the same reason.
 fn snat_targets_in_use(
     ledger: &StateLedger,
     targets: &BTreeSet<Ipv4Addr>,
@@ -779,7 +779,9 @@ fn snat_targets_in_use(
     if tracked {
         targets.clone()
     } else {
-        active_snat_targets(nat_dump, targets)
+        let mut in_use = active_snat_targets(nat_dump, targets);
+        in_use.extend(targets.intersection(&ledger.untracked_snat_targets));
+        in_use
     }
 }
 
@@ -843,7 +845,7 @@ pub fn forget_live_converged_snat_targets(
 
 /// What `apply` does with `PICKET-EGRESS-NAT` while the backstop is disabled.
 #[derive(Debug, PartialEq, Eq)]
-enum DisabledBackstopNat {
+pub(crate) enum DisabledBackstopNat {
     /// UniFi SNAT rules may still use these retained targets: keep the exemption.
     Keep(BTreeSet<Ipv4Addr>),
     /// Which targets kernel `*nat` SNATs to is unknown (this error): keep the exemption, since at
@@ -852,12 +854,12 @@ enum DisabledBackstopNat {
     /// Another command holds the controller lock and may be adding or removing UniFi SNAT rules:
     /// keep the exemption.
     KeepWhileLocked,
-    /// Kernel `*nat` SNATs to none of these retained targets and the ledger tracks no UniFi SNAT
+    /// Kernel `*nat` SNATs to none of these retained targets and the ledger records no UniFi SNAT
     /// rules: remove the exemption, then forget them.
     Remove(BTreeSet<Ipv4Addr>),
 }
 
-fn plan_disabled_backstop_nat(
+pub(crate) fn plan_disabled_backstop_nat(
     blackhole_ipv4: Ipv4Addr,
     state_path: &Path,
     nat_dump: Result<TableDump>,
@@ -1456,7 +1458,7 @@ pub fn apply_rules(cfg: &GuardConfig, uids: &ResolvedUids, state_path: &Path, dr
                 nat_kept_for_snat = true;
                 eprintln!(
                     "WARNING: backstop.enabled is false, but UniFi SNAT rules to {} are loaded in IPv4 \
-                     *nat or tracked in the state ledger. Keeping {NAT_CHAIN} active so Picket is not \
+                     *nat or recorded in the state ledger. Keeping {NAT_CHAIN} active so Picket is not \
                      blackholed; run 'provision-unifi' or 'unprovision-unifi' first, then re-run 'apply'.",
                     format_ip_set(&active)
                 );
@@ -1527,7 +1529,7 @@ pub fn evaluate_nat_removal_guard(
         Ok(active) if !active.is_empty() && !force => (
             true,
             Some(format!(
-                "UniFi SNAT rules to {} are loaded in IPv4 *nat or tracked in the state ledger; \
+                "UniFi SNAT rules to {} are loaded in IPv4 *nat or recorded in the state ledger; \
                  keeping {NAT_CHAIN} active so Picket is not blackholed. Run 'picket-unifi-guard \
                  unprovision-unifi' first (or re-run with --force to override).",
                 format_ip_set(&active)
@@ -1535,7 +1537,7 @@ pub fn evaluate_nat_removal_guard(
         ),
         Ok(active) if !active.is_empty() => {
             eprintln!(
-                "WARNING: --force specified while UniFi SNAT rules to {} are loaded or tracked; \
+                "WARNING: --force specified while UniFi SNAT rules to {} are loaded or recorded; \
                  removing {NAT_CHAIN} anyway. Run 'picket-unifi-guard unprovision-unifi' promptly.",
                 format_ip_set(&active)
             );
