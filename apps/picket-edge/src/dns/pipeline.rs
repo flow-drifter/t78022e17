@@ -1178,7 +1178,7 @@ impl<'a> Ctx<'a> {
         let ttl = self.ttl(ANY_TTL);
         let out = self.write_reply(&self.to, 512, |b| reply::write_any_minimal(b, &self.to, ttl));
         if !allowed {
-            self.eval_trials_if_needed(log, who, None, None, &[]);
+            self.eval_trials_if_needed(log, who, filter::TrialTargets::default());
         }
         self.finish_reply(log, out, true)
     }
@@ -1408,28 +1408,11 @@ impl<'a> Ctx<'a> {
     /// Evaluates active trial bundles on `self.profile` when present. Never alters the reply,
     /// firewall, or ordinary block metrics; only attaches `trials` (and sets `trial_only` when the
     /// profile's `query_log` would not otherwise keep the record).
-    fn eval_trials_if_needed(
-        &self,
-        log: &mut QLog<'_>,
-        who: &Who<'_>,
-        facts: Option<&picket_wire::AnswerFacts>,
-        extra_cname: Option<&WireName>,
-        extra_ips: &[IpAddr],
-    ) {
+    fn eval_trials_if_needed(&self, log: &mut QLog<'_>, who: &Who<'_>, targets: filter::TrialTargets<'_>) {
         if self.profile.trials.is_empty() {
             return;
         }
-        let hits = filter::eval_trials(
-            &self.active.bundles,
-            self.profile,
-            who,
-            self.q,
-            filter::TrialTargets {
-                facts,
-                extra_cname,
-                extra_ips,
-            },
-        );
+        let hits = filter::eval_trials(&self.active.bundles, self.profile, who, self.q, targets);
         if !hits.is_empty() {
             log.rec.trials = hits;
             if !log.keeps() {
@@ -1493,7 +1476,11 @@ impl<'a> Ctx<'a> {
                 if refused.is_none()
                     && let Some(who) = check_trials
                 {
-                    self.eval_trials_if_needed(log, who, Some(facts), None, &[]);
+                    let targets = filter::TrialTargets {
+                        facts: Some(facts),
+                        ..Default::default()
+                    };
+                    self.eval_trials_if_needed(log, who, targets);
                 }
                 // After the firewall: an answer it refused is kept at `query_log: blocked_and_problems` too, and
                 // its record shows what the answer was.
@@ -1685,24 +1672,22 @@ impl<'a> Ctx<'a> {
                 let out = self.write_reply(to, est, |b| {
                     reply::write_records(b, to, rcode::NOERROR, &specs, &[], &[])
                 });
-                let ips: Vec<IpAddr> = owned.iter().flat_map(OwnedRecord::addrs).collect();
+                let (ips, targets) = response_values(&owned);
                 let made = !specs.is_empty();
                 log.rewrote = made;
-                if self.wants_firewall() {
+                let refused = if self.wants_firewall() {
                     let addrs = served_addrs(out.as_ref(), ips.iter().map(|ip| (*ip, ttl)));
-                    if let Some(why) = self.firewall(log, &addrs, None).await {
-                        if log.records() {
-                            log.rec.answers = ips
-                                .iter()
-                                .take(picket_api::logs::MAX_PREVIEW)
-                                .map(|ip| picket_wire::log::ip_text(*ip))
-                                .collect();
-                        }
-                        return self.fw_servfail(log, why);
-                    }
-                }
-                if made {
-                    self.eval_trials_if_needed(log, who, None, None, &ips);
+                    self.firewall(log, &addrs, None).await
+                } else {
+                    None
+                };
+                if refused.is_none() && made {
+                    let targets = filter::TrialTargets {
+                        extra_ips: &ips,
+                        extra_targets: &targets,
+                        ..Default::default()
+                    };
+                    self.eval_trials_if_needed(log, who, targets);
                 }
                 if log.records() {
                     log.rec.answers = ips
@@ -1710,6 +1695,19 @@ impl<'a> Ctx<'a> {
                         .take(picket_api::logs::MAX_PREVIEW)
                         .map(|ip| picket_wire::log::ip_text(*ip))
                         .collect();
+                    // The targets too: a reply cut off (TC) isn't logged, and without them core would
+                    // take one that holds no address for a reply without records.
+                    log.rec.targets = targets
+                        .iter()
+                        .take(picket_api::logs::MAX_PREVIEW)
+                        .map(WireName::log_text)
+                        .collect();
+                    // All core has of such a reply is this preview: say so when it is cut.
+                    log.rec.truncated = out.as_ref().is_some_and(|(_, r)| r.tc)
+                        && ips.len().max(targets.len()) > picket_api::logs::MAX_PREVIEW;
+                }
+                if let Some(why) = refused {
+                    return self.fw_servfail(log, why);
                 }
                 self.finish_reply(log, out, made)
             }
@@ -1736,7 +1734,11 @@ impl<'a> Ctx<'a> {
                 reply::write_records(b, to, rcode::NOERROR, &[alias], &[], &[])
             });
             log.rewrote = true;
-            self.eval_trials_if_needed(log, who, None, Some(&tname), &[]);
+            let targets = filter::TrialTargets {
+                extra_cname: Some(&tname),
+                ..Default::default()
+            };
+            self.eval_trials_if_needed(log, who, targets);
             if log.records() {
                 log.rec.cname = vec![tname.log_text()];
             }
@@ -1806,7 +1808,12 @@ impl<'a> Ctx<'a> {
                     None
                 };
                 if refused.is_none() {
-                    self.eval_trials_if_needed(log, who, Some(entry.value.facts()), Some(&tname), &[]);
+                    let targets = filter::TrialTargets {
+                        facts: Some(entry.value.facts()),
+                        extra_cname: Some(&tname),
+                        ..Default::default()
+                    };
+                    self.eval_trials_if_needed(log, who, targets);
                 }
                 if log.records() {
                     log.answer(&entry, age);
@@ -1878,7 +1885,12 @@ impl<'a> Ctx<'a> {
             None
         };
         if refused.is_none() && rc == rcode::NOERROR {
-            self.eval_trials_if_needed(log, who, None, Some(tname), &addresses);
+            let targets = filter::TrialTargets {
+                extra_cname: Some(tname),
+                extra_ips: &addresses,
+                ..Default::default()
+            };
+            self.eval_trials_if_needed(log, who, targets);
         }
         if log.records() {
             log.rec.cname = vec![target.log_text()];
@@ -1926,7 +1938,11 @@ impl<'a> Ctx<'a> {
             None
         };
         if refused.is_none() {
-            self.eval_trials_if_needed(log, who, None, None, &shown);
+            let targets = filter::TrialTargets {
+                extra_ips: &shown,
+                ..Default::default()
+            };
+            self.eval_trials_if_needed(log, who, targets);
         }
         if log.records() {
             log.rec.reason = Some(filter::log_reason(h, 3, Stage::Query, None, None));
@@ -2290,20 +2306,31 @@ impl OwnedRecord {
             OwnedRecord::Raw(_, d) => d.len(),
         }
     }
+}
 
-    /// Addresses the answer carries (for the firewall and the preview).
-    fn addrs(&self) -> Vec<IpAddr> {
-        match self {
-            OwnedRecord::A(a) => vec![IpAddr::V4(*a)],
-            OwnedRecord::Aaaa(a) => vec![IpAddr::V6(*a)],
-            OwnedRecord::Raw(t, d) if *t == rtype::HTTPS || *t == rtype::SVCB => {
-                picket_wire::svcb::rdata_facts(*t, d)
-                    .map(|f| f.hints)
-                    .unwrap_or_default()
+/// The values of a rewritten answer's records that an upstream answer's facts hold too: every
+/// address (HTTPS/SVCB hints included), and each distinct HTTPS/SVCB target name but the root.
+fn response_values(records: &[OwnedRecord]) -> (Vec<IpAddr>, Vec<WireName>) {
+    let (mut ips, mut targets) = (vec![], vec![]);
+    for r in records {
+        match r {
+            OwnedRecord::A(a) => ips.push(IpAddr::V4(*a)),
+            OwnedRecord::Aaaa(a) => ips.push(IpAddr::V6(*a)),
+            OwnedRecord::Raw(t, d) => {
+                let Some(facts) = picket_wire::svcb::rdata_facts(*t, d) else {
+                    continue;
+                };
+                ips.extend(facts.hints);
+                if let Some(target) = facts.target
+                    && !targets.contains(&target)
+                {
+                    targets.push(target);
+                }
             }
-            _ => vec![],
+            _ => {}
         }
     }
+    (ips, targets)
 }
 
 /// The records of a `$dnsrewrite` answer for `qtype` (AdGuard Home answers only the values of

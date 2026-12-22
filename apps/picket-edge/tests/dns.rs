@@ -685,6 +685,136 @@ async fn a_hint_and_a_target_with_the_same_text_log_their_own_stage() {
     env.shutdown().await;
 }
 
+/// A trial matches the target names of a rewritten HTTPS/SVCB answer as it does an upstream
+/// answer's: after every hint, with the question's type, and only those of the records the answer
+/// holds. Under `query_log: none` a match is the only reason the query is logged, and the answer
+/// stays the rewrite's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trials_match_the_targets_of_a_rewritten_service_answer() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["rw"]);
+    cfg["profiles"]["default"]["query_log"] = json!("none");
+    cfg["trials"] = json!({"default": ["t-target", "t-both", "t-other-type"]});
+    let env = start(cfg.clone(), |_| {}).await;
+
+    let (mut rules, mut target_rules, mut both_rules, mut other_rules) = (vec![], vec![], vec![], vec![]);
+    for (qtype, name, other) in [(65, "HTTPS", "SVCB"), (64, "SVCB", "HTTPS")] {
+        // Each type has a target and a hint of its own, which the trials match for that type alone.
+        let (target, hint) = (
+            format!("svc.target-{qtype}.example"),
+            format!("203.0.113.{qtype}"),
+        );
+        target_rules.push(format!("||target-{qtype}.example^$dnstype={name}"));
+        both_rules.push(format!("||{hint}^$dnstype={name}"));
+        both_rules.push(format!("||target-{qtype}.example^"));
+        other_rules.push(format!("||target-{qtype}.example^$dnstype=A|AAAA|CNAME|{other}"));
+        let mut rule = |label: &str, value: &str| {
+            rules.push(format!(
+                "||{label}-{qtype}.rw.example^$dnsrewrite=NOERROR;{name};{value}"
+            ));
+        };
+        rule("target", &format!("1 {target} alpn=h2"));
+        // The hint is in the record after the target's.
+        rule("both", &format!("1 {target}"));
+        rule("both", &format!("2 . ipv4hint={hint}"));
+        rule("miss", "1 other.example ipv4hint=203.0.113.10");
+        rule("root", "1 . alpn=h2");
+        // A value that can't be encoded is left out of the answer, and so is its target.
+        rule("left-out", &format!("1 {target} port=invalid"));
+        rule("left-out", "2 . alpn=h2");
+        // Past 512 bytes together: cut off for a client without EDNS.
+        for n in 1..=3 {
+            let alpn = "x".repeat(200 + n);
+            rule("long", &format!("{n} {target} alpn={alpn}"));
+            rule("long-hints", &format!("{n} {target} alpn={alpn}"));
+        }
+        // More addresses than the record's preview holds, the trials' last.
+        for n in 1..=4 {
+            rule("long-hints", &format!("{} . ipv4hint=192.0.2.{n}", n + 3));
+        }
+        rule("long-hints", &format!("8 . ipv4hint={hint}"));
+    }
+    let block = |id: &'static str, rules: &[String]| {
+        let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+        (id, bundle(id, BundlePurpose::Block, &rules))
+    };
+    set_bundles(
+        env.edge(),
+        vec![
+            block("rw", &rules),
+            block("t-target", &target_rules),
+            block("t-both", &both_rules),
+            block("t-other-type", &other_rules),
+        ],
+    );
+
+    for (qtype, type_name) in [(65, "HTTPS"), (64, "SVCB")] {
+        let target = format!("svc.target-{qtype}.example");
+        for label in ["miss", "root", "left-out"] {
+            let m = udp_q(env.dns(), &Q::new(&format!("{label}-{qtype}.rw.example"), qtype)).await;
+            assert_eq!((m.rcode, m.types()), (0, vec![qtype]), "{label}");
+        }
+        for (label, records, both) in [
+            ("target", 1, "svcb"),
+            ("both", 2, "svcb_hint"),
+            ("long", 0, "svcb"),
+            ("long-hints", 0, "svcb_hint"),
+        ] {
+            let name = format!("{label}-{qtype}.rw.example");
+            let cut_off = records == 0;
+            let q = Q::new(&name, qtype);
+            let m = udp_q(env.dns(), &if cut_off { q.no_opt() } else { q }).await;
+            assert_eq!((m.rcode, m.tc), (0, cut_off), "{name}");
+            if !cut_off {
+                assert_eq!(m.types(), vec![qtype; records], "{name}");
+            }
+            let rec = env.q_record(&name).await;
+            assert_eq!(rec["qtype"], type_name, "{name}: {rec}");
+            assert_eq!(rec["trial_only"], true, "{name}: {rec}");
+            assert_eq!(rec["decision"], "rewrite", "{name}: {rec}");
+            assert_eq!(rec["reason"]["bundle"], "rw", "{name}: {rec}");
+            assert_eq!(rec["reason"]["stage"], "query", "{name}: {rec}");
+            // A reply cut off isn't logged: the record still says what the target was, and
+            // whether the preview holds every value.
+            assert_eq!(rec["response"].is_string(), !cut_off, "{name}: {rec}");
+            assert_eq!(rec["targets"], json!([target]), "{name}: {rec}");
+            assert_eq!(rec["truncated"], label == "long-hints", "{name}: {rec}");
+            let trials: Vec<_> = rec["trials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| (t["bundle"].as_str().unwrap(), t["stage"].as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                trials,
+                vec![("t-target", "svcb"), ("t-both", both)],
+                "{name}: {rec}"
+            );
+        }
+    }
+    // Records arrive in order, so those of the queries no trial matched would be here.
+    let logged: std::collections::BTreeSet<String> = env
+        .q_records()
+        .iter()
+        .map(|r| r["qname"].as_str().unwrap().to_owned())
+        .collect();
+    let matched = ["both", "long", "long-hints", "target"];
+    let want = matched
+        .iter()
+        .flat_map(|l| [64, 65].map(|t| format!("{l}-{t}.rw.example")));
+    assert_eq!(logged, want.collect());
+
+    // A root target is no name to check or log.
+    cfg["profiles"]["default"]["query_log"] = json!("all");
+    env.set_config(&cfg).await;
+    udp_q(env.dns(), &Q::new("root-65.rw.example", 65)).await;
+    let rec = env.q_record("root-65.rw.example").await;
+    assert_eq!(rec["targets"], json!([]), "{rec}");
+    assert!(rec["trials"].as_array().is_none_or(Vec::is_empty), "{rec}");
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rewrites_host_mappings_and_cname_rewrites() {
     let up = FakeUpstream::plain(ok_upstream()).await;

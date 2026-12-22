@@ -550,11 +550,15 @@ pub fn lookup_block_id(provider: &str, qname: &[u8]) -> BlockId {
     block_id(&[b"lookup", provider.as_bytes(), qname])
 }
 
-/// Extra answer targets passed into [`eval_trials`] alongside the query name.
+/// The answer's values passed into [`eval_trials`] alongside the query name: an upstream answer's
+/// facts, and what the edge put in the answer itself.
+#[derive(Clone, Copy, Default)]
 pub struct TrialTargets<'a> {
     pub facts: Option<&'a AnswerFacts>,
     pub extra_cname: Option<&'a WireName>,
     pub extra_ips: &'a [IpAddr],
+    /// HTTPS/SVCB target names other than the root.
+    pub extra_targets: &'a [WireName],
 }
 
 /// Evaluates every ready trial bundle on `profile` independently against an answered query and its
@@ -583,18 +587,7 @@ pub fn eval_trials(
         let Some((bid, b)) = bundles.entry(id) else {
             continue;
         };
-        if let Some(m) = eval_one_trial(
-            bid,
-            b,
-            q,
-            targets.facts,
-            targets.extra_cname,
-            targets.extra_ips,
-            &qctx,
-            &cname_ctx,
-            &a_ctx,
-            &aaaa_ctx,
-        ) {
+        if let Some(m) = eval_one_trial(bid, b, q, targets, &qctx, &cname_ctx, &a_ctx, &aaaa_ctx) {
             out.push(m);
         }
     }
@@ -609,14 +602,18 @@ fn eval_one_trial(
     bid: &Arc<str>,
     b: &Arc<Bundle>,
     q: &Query,
-    facts: Option<&AnswerFacts>,
-    extra_cname: Option<&WireName>,
-    extra_ips: &[IpAddr],
+    targets: TrialTargets<'_>,
     qctx: &QueryCtx<'_>,
     cname_ctx: &QueryCtx<'_>,
     a_ctx: &QueryCtx<'_>,
     aaaa_ctx: &QueryCtx<'_>,
 ) -> Option<TrialMatch> {
+    let TrialTargets {
+        facts,
+        extra_cname,
+        extra_ips,
+        extra_targets,
+    } = targets;
     let to_match = |reason: BundleReason, target: Target<'_>, stage: Stage| {
         let h = hit(bid, b, reason, target);
         TrialMatch {
@@ -680,17 +677,20 @@ fn eval_one_trial(
                 return Some(to_match(reason, Target::Addr(ip), stage));
             }
         }
-        // 4. HTTPS/SVCB target names.
-        for t in &facts.targets {
-            let Ok(qn) = QName::from_labels(t.as_name().labels()) else {
-                continue;
-            };
-            let d = b.lookup_name(&qn, qctx);
-            if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))
-                && let Some(reason) = d.reason
-            {
-                return Some(to_match(reason, Target::Name(&qn), Stage::Svcb));
-            }
+    }
+    // 4. HTTPS/SVCB target names (extra rewrite targets, then the upstream answer's).
+    let names = extra_targets
+        .iter()
+        .chain(facts.into_iter().flat_map(|f| f.targets.iter()));
+    for t in names {
+        let Ok(qn) = QName::from_labels(t.as_name().labels()) else {
+            continue;
+        };
+        let d = b.lookup_name(&qn, qctx);
+        if matches!(d.outcome, Outcome::Block | Outcome::HostMapping(_))
+            && let Some(reason) = d.reason
+        {
+            return Some(to_match(reason, Target::Name(&qn), Stage::Svcb));
         }
     }
     None
