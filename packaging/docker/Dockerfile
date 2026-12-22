@@ -14,7 +14,7 @@
 #   docker run --rm --network host -v <dir>:/var/lib/picket-core picket-core:<version> \
 #       init --data-dir /var/lib/picket-core
 #   docker run -d --name picket-core --network host -v <dir>:/var/lib/picket-core --read-only \
-#       --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 1g \
+#       --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --memory 2g \
 #       --log-driver local --log-opt max-size=50m --log-opt max-file=5 \
 #       --restart on-failure:5 picket-core:<version>
 #

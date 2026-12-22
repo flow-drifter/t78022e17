@@ -91,9 +91,9 @@ pub const LOG_BATCH_MAX: RangeInclusive<u32> = 1..=(crate::logs::MAX_BATCH_RECOR
 pub const CONFIG_BYTES: u64 = 4 << 20;
 /// Most JSON values (scalars, arrays and objects, at any depth) in a config object. Bytes alone
 /// don't bound memory: parsed, an empty profile costs ~500 B of `EdgeConfig` and a `0` 32 B of
-/// JSON tree, so a 4 MiB object of them would take hundreds of MiB (edge-unifi.md §6:
-/// `MemoryMax=768M`). This keeps one parse to a few tens of MiB, with ample room for a real
-/// network's clients, profiles and upstreams.
+/// JSON tree, so a 4 MiB object of them would take hundreds of MiB of the edge's
+/// memory limit (`MemoryMax` in its unit). This keeps one parse to a few tens of MiB, with ample
+/// room for a real network's clients, profiles and upstreams.
 pub const CONFIG_VALUES: usize = 65_536;
 /// Deepest nesting of arrays and objects in a config object (an `EdgeConfig` needs under 10).
 pub const CONFIG_DEPTH: usize = 32;

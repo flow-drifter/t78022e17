@@ -27,14 +27,14 @@ ReadWritePaths={{DATA_DIR}}
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 SystemCallFilter=@system-service
 LimitNOFILE=65536
-MemoryMax=768M
+MemoryMax=810M
 Environment=MALLOC_ARENA_MAX=4
 WatchdogSec=30
 Restart=always
 RestartSec=1
 OOMScoreAdjust=-900
 MemoryMin=128M
-MemoryHigh=640M
+MemoryHigh=720M
 MemorySwapMax=0
 ManagedOOMPreference=omit
 

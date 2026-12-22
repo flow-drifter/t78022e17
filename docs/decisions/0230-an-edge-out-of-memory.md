@@ -8,7 +8,7 @@ Issue: #56 (split out of #23). Related: [0180](0180-object-level-activation-and-
 
 The activation planner budgets the memory it accounts for (`bundle_budget_mib`, `BATCH_RESERVE`).
 Nothing handled an edge the kernel kills anyway: through accounting drift, other processes on the
-gateway, or the unit's `MemoryMax` (768 MiB).
+gateway, or the unit's `MemoryMax` (768 MiB then).
 
 What a kill during an activation attempt led to, checked on `main`:
 
@@ -162,7 +162,7 @@ What this leaves out:
   `unsafe`, which the workspace forbids, and the glibc tunables that return memory sooner without
   code didn't lower RSS over the plan's peak across #88's cases, so neither is added (the unit keeps
   only its existing `MALLOC_ARENA_MAX=4`).
-- **The kernel.** On UniFi, `MemoryHigh` (640 MiB) already makes the kernel reclaim page cache
+- **The kernel.** On UniFi, `MemoryHigh` already makes the kernel reclaim page cache
   (the cold pages are file-backed) before `MemoryMax`.
 
 The edge's response to memory is the cautious retry above: the smallest peaks, for the targets
