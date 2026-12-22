@@ -364,7 +364,9 @@ provenance entry. An override therefore never keeps a field of another variant (
   `system`, and `format`, which says how the file is read and never inherits.
 - **Code defaults:** they follow the format and the kind, so a format change brings its own.
   - `update_gates` and `modes`: the code's defaults.
-  - `format_options`: strict hostnames off, and `domains_as: exact` for a `plain` feed only.
+  - `format_options`: strict hostnames off and, where the format has the option,
+    `domains_as: exact` and `bare_ips: keep`. A new feed stores the two it starts with, which for
+    a downloaded one differ (`docs/hostname-policy.md`).
   - `rule_policy`: a manual list keeps all three kinds of rule; a downloaded feed drops redirects
     and client rules.
 - **Overrides:** `update_gates`, `format_options` and `rule_policy` key by key, and each of
@@ -372,7 +374,7 @@ provenance entry. An override therefore never keeps a field of another variant (
   - `null` is a value where it means one: `min_entries: null` is no lower limit.
   - `format_options.*` and `rule_policy.*` take a value. `null` there is refused, since it would
     only mean "the default": leave the key out instead.
-  - A `domains_as` set on a feed that isn't `plain` is refused (`plain_only`), as before.
+  - A format option set on a feed whose format doesn't have it is refused (`not_in_format`).
 - **Effects:** an inherited gate change applies from the feed's next run, and a held or rejected
   run is judged again, as after a gate edit. An inherited parsing change (`format_options`,
   `rule_policy`, `modes`) re-ingests the feed's latest applied file. Both are derived from durable
