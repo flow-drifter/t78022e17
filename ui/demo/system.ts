@@ -89,9 +89,9 @@ function queues(q: URLSearchParams, now: number, id?: string): Answer {
 const MIB = 1024 * 1024;
 const DEMO_CORE_DISK_SIZE = 49_000 * MIB;
 const DEMO_CORE_DISK_LOW = Math.max(2 * 1024 * MIB, Math.floor(DEMO_CORE_DISK_SIZE * 0.1));
-const DEMO_CORE_CGROUP_LIMIT = 1_024 * MIB;
+const DEMO_CORE_CGROUP_LIMIT = 2_048 * MIB;
 const DEMO_CORE_HOST_MEM = 8_192 * MIB;
-const DEMO_EDGE_CGROUP_LIMIT = 768 * MIB;
+const DEMO_EDGE_CGROUP_LIMIT = 810 * MIB;
 const DEMO_EDGE_HOST_MEM = 3_000_000_000;
 const DEMO_EDGE_MEM_LOW = 512 * MIB;
 
@@ -432,7 +432,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   core_disk_size: (q, now) => [line("core_disk_size", {}, q, now, 49_000 * MIB, flat(0))],
   core_host_mem_size: (q, now) => [line("core_host_mem_size", {}, q, now, 8_192 * MIB, flat(0))],
   core_host_mem_available: (q, now) => [line("core_host_mem_available", {}, q, now, 5_300 * MIB, flat(0.04))],
-  core_cgroup_mem_limit: (q, now) => [line("core_cgroup_mem_limit", {}, q, now, 1_024 * MIB, flat(0))],
+  core_cgroup_mem_limit: (q, now) => [line("core_cgroup_mem_limit", {}, q, now, 2_048 * MIB, flat(0))],
   core_host_cpu_count: (q, now) => [line("core_host_cpu_count", {}, q, now, 4, flat(0))],
   // A ratio of a few hundredths, which `line` would round away.
   core_host_cpu_busy_ratio: (q, now) => {

@@ -2364,8 +2364,8 @@ mod tests {
     }
 
     /// The peak RSS a worst-case object within the limits adds while it is verified and parsed:
-    /// small beside what the unit's `MemoryMax` leaves over the bundle budget. Measured in a child
-    /// process running only [`memory_probe`], so other tests' allocations don't count.
+    /// small beside what the unit's `MemoryMax` leaves over the default bundle budget. Measured in a
+    /// child process running only [`memory_probe`], so other tests' allocations don't count.
     #[test]
     fn worst_case_config_objects_parse_in_bounded_memory() {
         let exe = std::env::current_exe().unwrap();

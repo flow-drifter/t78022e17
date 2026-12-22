@@ -69,9 +69,9 @@ The edge unit's `MemoryMax` is 810 MiB (about 850 MB), with `MemoryHigh` at 720 
 the default 384 MiB budget. The unit's memory includes page cache from the bundle files the edge
 writes. A large activation can fill it up to `MemoryHigh`, and the kernel then reclaims that cache.
 What must stay below `MemoryHigh` is the process's own memory, which cannot be reclaimed without swap.
-In [the measurements](benchmarks/edge-memory-limits.md) it stayed close to the bundle budget at its
-highest, and they support a bundle budget of up to 640 MiB. If the kernel kills the edge anyway, the
-next section applies.
+It can pass the bundle budget, because the allocator keeps some freed memory.
+[The measurements](benchmarks/edge-memory-limits.md) support a budget of up to 576 MiB. Above that, an
+update can stall (#1752). If the kernel kills the edge anyway, the next section applies.
 
 ## When the edge is killed mid-attempt
 
