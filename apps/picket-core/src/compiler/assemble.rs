@@ -2269,6 +2269,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pattern_estimate_counts_the_tail_without_admitting_it() {
+        use picket_rules::classify::{Item, Line, classify_adblock_line};
+        let Line::Items(items) = classify_adblock_line("||ad*.example^", false) else {
+            panic!("expected a pattern");
+        };
+        let Item::Rule(rule) = &items[0] else {
+            panic!("expected a rule")
+        };
+        let regex = rule.pattern_spec().unwrap().regex.unwrap();
+        let cost = picket_rules::matcher::pattern_cost(&regex).unwrap();
+        let mut pass = Admitting::new(picket_rules::BundlePurpose::Block, 1);
+        pass.remaining_tail = 2;
+        assert!(!pass.step_by(4, |_| rule, 3));
+        assert_eq!(pass.estimated_bytes, Some(cost as u64 * 3));
+        assert!(pass.step_by(4, |_| rule, 1));
+        assert!(pass.estimated_bytes.is_none());
+        let admission = pass.finish();
+        assert!(admission.resident.is_empty());
+        assert_eq!(admission.over_budget, [0, 1, 2, 3]);
+    }
+
+    #[test]
     fn pattern_notice_threshold_and_incomplete_estimate() {
         use crate::alerts::Severity;
         let mut findings = super::super::guard::Findings::default();

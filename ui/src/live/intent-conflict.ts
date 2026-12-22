@@ -442,6 +442,7 @@ const BUNDLE_FIELD_LABELS: Record<string, string> = {
   purpose: "Purpose",
   feeds: "Member feeds",
   hot_max_mib: "Memory cap",
+  pattern_budget_mib: "Pattern budget",
   suricata_rules: "Suricata rules archive",
 };
 
