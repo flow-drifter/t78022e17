@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -327,62 +327,136 @@ fn spawn_probe_as_uid(uid: u32, gid: u32, target: &ProbeTarget, timeout_secs: f6
     }
 }
 
-/// Parses `ip -4 route show table all` or `ip -6 route show table all` output to collect every
-/// default-route output interface across main and policy routing tables (e.g. UniFi tables 201+).
-///
-/// A multipath default route prints a header line (`default ...`, or a bare `default`) followed
-/// by one indented `nexthop ... dev <iface>` line per path; those lines belong to the route above
-/// them.
-pub fn parse_ip_route_default_ifaces(ip_route_stdout: &str) -> Vec<String> {
-    let mut ifaces = BTreeSet::new();
-    let mut in_default_route = false;
-    for line in ip_route_stdout.lines() {
-        if !line.starts_with(char::is_whitespace) {
-            let header = line.trim_end();
-            in_default_route = header == "default" || header.starts_with("default ");
+/// The default routes of one address family, across the main and policy routing tables (e.g. UniFi
+/// tables 201+).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DefaultRoutes {
+    ifaces: BTreeSet<String>,
+    /// Ids of nexthop objects whose output interfaces are not known.
+    unresolved: BTreeSet<String>,
+}
+
+impl DefaultRoutes {
+    /// Parses `ip -4 route show table all` or `ip -6 route show table all` output.
+    ///
+    /// A multipath default route prints a header line (`default ...`, or a bare `default`) followed
+    /// by one indented `nexthop ... dev <iface>` line per path; those lines belong to the route above
+    /// them. A route through a nexthop object prints `nhid <id>`, but its devices only while the
+    /// `net.ipv4.nexthop_compat_mode` sysctl is on, so every object is left to [`Self::resolve`].
+    fn parse(ip_route_stdout: &str) -> Self {
+        let mut routes = Self::default();
+        let mut in_default_route = false;
+        for line in ip_route_stdout.lines() {
+            // Unreachable, blackhole and prohibit default routes start with their type instead.
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if !line.starts_with(char::is_whitespace) {
+                in_default_route = tokens.first() == Some(&"default");
+            }
+            if !in_default_route {
+                continue;
+            }
+            routes.ifaces.extend(devices(&tokens));
+            // Ids are numbers, unlike what could follow a table or protocol named `nhid`.
+            let id = tokens
+                .windows(2)
+                .find(|pair| pair[0] == "nhid" && pair[1].parse::<u32>().is_ok());
+            routes.unresolved.extend(id.map(|pair| pair[1].to_string()));
         }
-        if !in_default_route {
-            continue;
-        }
-        // Skip unreachable / blackhole / prohibit default routes that carry no output device.
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        for pair in tokens.windows(2) {
-            if pair[0] == "dev" && pair[1] != "lo" {
-                ifaces.insert(pair[1].to_string());
+        routes
+    }
+
+    /// Looks the unresolved objects up in `ip nexthop show` output. An object that is not listed, or
+    /// a group with such a member, stays unresolved.
+    fn resolve(&mut self, ip_nexthop_stdout: &str) {
+        let objects: BTreeMap<&str, Vec<&str>> = ip_nexthop_stdout
+            .lines()
+            .filter_map(|line| {
+                let mut tokens = line.split_whitespace();
+                (tokens.next() == Some("id")).then_some(())?;
+                Some((tokens.next()?, tokens.collect()))
+            })
+            .collect();
+        let object = |id: &str| objects.get(id).map_or(&[][..], Vec::as_slice);
+        let ids = std::mem::take(&mut self.unresolved);
+        for id in ids {
+            // A group lists its members as `10/11`, or `10,3/11` with weights. They are not groups.
+            let members: Vec<&str> = match object(&id) {
+                ["group", group, ..] => group
+                    .split('/')
+                    .map(|member| member.split(',').next().unwrap_or(member))
+                    .collect(),
+                _ => vec![id.as_str()],
+            };
+            let mut resolved = true;
+            for member in members {
+                let member = object(member);
+                let dev = member.iter().position(|token| *token == "dev");
+                match dev.and_then(|pos| member.get(pos + 1)) {
+                    Some(&"lo") => {}
+                    Some(dev) => {
+                        self.ifaces.insert(dev.to_string());
+                    }
+                    // A blackhole sends nothing out.
+                    None => resolved &= member.first() == Some(&"blackhole"),
+                }
+            }
+            if !resolved {
+                self.unresolved.insert(id);
             }
         }
     }
-    ifaces.into_iter().collect()
+
+    /// Whether the family has a default route, even one whose interface is not known.
+    fn any(&self) -> bool {
+        !self.ifaces.is_empty() || !self.unresolved.is_empty()
+    }
 }
 
-fn read_default_route_ifaces(v6: bool) -> Result<Vec<String>> {
-    let flag = if v6 { "-6" } else { "-4" };
+/// Every output device in one line of `ip route` output, except loopback. Taking all of them keeps
+/// the real one even if another field's value is named `dev`.
+fn devices(tokens: &[&str]) -> Vec<String> {
+    tokens
+        .windows(2)
+        .filter(|pair| pair[0] == "dev" && pair[1] != "lo")
+        .map(|pair| pair[1].to_string())
+        .collect()
+}
+
+fn run_ip(args: &[&str]) -> Result<String> {
+    let cmd = format!("ip {}", args.join(" "));
     let out = Command::new("ip")
-        .args([flag, "route", "show", "table", "all"])
+        .args(args)
         .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("failed executing `ip {flag} route show table all`"))?;
+        .with_context(|| format!("failed executing `{cmd}`"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!(
-            "`ip {flag} route show table all` failed ({}): {}",
-            out.status,
-            stderr.trim()
-        );
+        bail!("`{cmd}` failed ({}): {}", out.status, stderr.trim());
     }
-    Ok(parse_ip_route_default_ifaces(&String::from_utf8_lossy(
-        &out.stdout,
-    )))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub fn check_default_routes_against_lan(
+fn read_default_routes(v6: bool) -> Result<DefaultRoutes> {
+    let flag = if v6 { "-6" } else { "-4" };
+    let mut routes = DefaultRoutes::parse(&run_ip(&[flag, "route", "show", "table", "all"])?);
+    if !routes.unresolved.is_empty() {
+        match run_ip(&["nexthop", "show"]) {
+            Ok(objects) => routes.resolve(&objects),
+            // The routes stay unresolved, which fails the check.
+            Err(err) => eprintln!("WARNING: cannot list nexthop objects: {err:#}"),
+        }
+    }
+    Ok(routes)
+}
+
+fn check_default_routes_against_lan(
     lan_interfaces: &[String],
-    v4_default_ifaces: &[String],
-    v6_default_ifaces: &[String],
+    v4: &DefaultRoutes,
+    v6: &DefaultRoutes,
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    for (family, ifaces) in [("IPv4", v4_default_ifaces), ("IPv6", v6_default_ifaces)] {
-        for iface in ifaces {
+    for (family, routes) in [("IPv4", v4), ("IPv6", v6)] {
+        for iface in &routes.ifaces {
             for pat in lan_interfaces {
                 if iface_pattern_matches(pat, iface) {
                     failures.push(format!(
@@ -390,6 +464,14 @@ pub fn check_default_routes_against_lan(
                     ));
                 }
             }
+        }
+        if !routes.unresolved.is_empty() {
+            let ids: Vec<&str> = routes.unresolved.iter().map(String::as_str).collect();
+            failures.push(format!(
+                "cannot tell which interface the {family} default route through nexthop object(s) {} uses \
+                 (one matching lan_interfaces would bypass Layer 1)",
+                ids.join(", ")
+            ));
         }
     }
     failures
@@ -1893,26 +1975,16 @@ fn check_watch_service(cfg: &GuardConfig) -> WatchCheckOutcome {
 
 fn collect_route_failures(cfg: &GuardConfig) -> (Vec<String>, bool) {
     let mut route_failures = Vec::new();
-    let v4_default_ifaces = match read_default_route_ifaces(false) {
-        Ok(ifaces) => ifaces,
-        Err(err) => {
-            route_failures.push(format!("cannot inspect IPv4 routing tables: {err:#}"));
-            Vec::new()
-        }
-    };
-    let v6_default_ifaces = match read_default_route_ifaces(true) {
-        Ok(ifaces) => ifaces,
-        Err(err) => {
-            route_failures.push(format!("cannot inspect IPv6 routing tables: {err:#}"));
-            Vec::new()
-        }
-    };
-    route_failures.extend(check_default_routes_against_lan(
-        &cfg.lan_interfaces,
-        &v4_default_ifaces,
-        &v6_default_ifaces,
-    ));
-    (route_failures, !v6_default_ifaces.is_empty())
+    let v4 = read_default_routes(false).unwrap_or_else(|err| {
+        route_failures.push(format!("cannot inspect IPv4 routing tables: {err:#}"));
+        DefaultRoutes::default()
+    });
+    let v6 = read_default_routes(true).unwrap_or_else(|err| {
+        route_failures.push(format!("cannot inspect IPv6 routing tables: {err:#}"));
+        DefaultRoutes::default()
+    });
+    route_failures.extend(check_default_routes_against_lan(&cfg.lan_interfaces, &v4, &v6));
+    (route_failures, v6.any())
 }
 
 fn run_probe_suite(
@@ -2117,6 +2189,14 @@ mod tests {
         );
     }
 
+    fn default_routes(ifaces: &[&str], unresolved: &[&str]) -> DefaultRoutes {
+        let set = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+        DefaultRoutes {
+            ifaces: set(ifaces),
+            unresolved: set(unresolved),
+        }
+    }
+
     #[test]
     fn ip_route_table_all_parsing_catches_policy_table_lan_overlap() {
         let v4 = "\
@@ -2128,13 +2208,13 @@ default via 203.0.113.1 dev br0 table 201 proto static
 default via fe80::1 dev eth4 table 201 proto ra metric 1024
 2001:db8::/64 dev br0 proto kernel metric 256
 ";
-        let v4_ifaces = parse_ip_route_default_ifaces(v4);
-        let v6_ifaces = parse_ip_route_default_ifaces(v6);
-        assert_eq!(v4_ifaces, vec!["br0".to_string(), "eth4".to_string()]);
-        assert_eq!(v6_ifaces, vec!["eth4".to_string()]);
+        let v4 = DefaultRoutes::parse(v4);
+        let v6 = DefaultRoutes::parse(v6);
+        assert_eq!(v4, default_routes(&["br0", "eth4"], &[]));
+        assert_eq!(v6, default_routes(&["eth4"], &[]));
 
         // Must catch policy-table default route on br0 matching lan_interfaces ["br+"]
-        let fails = check_default_routes_against_lan(&["br+".to_string()], &v4_ifaces, &v6_ifaces);
+        let fails = check_default_routes_against_lan(&["br+".to_string()], &v4, &v6);
         assert_eq!(fails.len(), 1);
         assert!(fails[0].contains("br0"));
     }
@@ -2164,13 +2244,14 @@ default proto static metric 1024 pref medium\n\
 2001:db8:2::/64 proto static metric 1024 pref medium\n\
 \tnexthop via fe80::3 dev br9 weight 1 \n\
 ";
-        let v4_ifaces = parse_ip_route_default_ifaces(v4);
+        let v4 = DefaultRoutes::parse(v4);
         // The only IPv6 default route is multipath: it still counts (and enables the IPv6 probe).
-        let v6_ifaces = parse_ip_route_default_ifaces(v6);
-        assert_eq!(v4_ifaces, ["br0", "eth8", "eth9"]);
-        assert_eq!(v6_ifaces, ["br3", "eth8"]);
+        let v6 = DefaultRoutes::parse(v6);
+        assert_eq!(v4, default_routes(&["br0", "eth8", "eth9"], &[]));
+        assert_eq!(v6, default_routes(&["br3", "eth8"], &[]));
+        assert!(v6.any());
 
-        let fails = check_default_routes_against_lan(&["br+".to_string()], &v4_ifaces, &v6_ifaces);
+        let fails = check_default_routes_against_lan(&["br+".to_string()], &v4, &v6);
         assert_eq!(fails.len(), 2, "{fails:?}");
         assert!(fails.iter().any(|f| f.contains("br0")), "{fails:?}");
         assert!(fails.iter().any(|f| f.contains("br3")), "{fails:?}");
@@ -2180,7 +2261,94 @@ default proto static metric 1024 pref medium\n\
 default via 198.51.100.1 dev eth8 proto dhcp metric 100
 unreachable default table 202 metric 4278198272
 ";
-        assert_eq!(parse_ip_route_default_ifaces(single), ["eth8"]);
+        assert_eq!(DefaultRoutes::parse(single), default_routes(&["eth8"], &[]));
+    }
+
+    #[test]
+    fn default_routes_through_nexthop_objects_are_resolved_or_reported() {
+        // While net.ipv4.nexthop_compat_mode is on, `ip route` prints the devices beside the ids.
+        let compat = "\
+default nhid 10 via 192.0.2.1 dev eth8 \n\
+default nhid 20 table 201 \n\
+\tnexthop via 192.0.2.1 dev eth8 weight 3 \n\
+\tnexthop dev br0 weight 1 \n\
+blackhole default nhid 30 dev lo table 202 \n\
+";
+        assert_eq!(
+            DefaultRoutes::parse(compat),
+            default_routes(&["br0", "eth8"], &["10", "20"])
+        );
+
+        // With it off, only the ids. Another route's object must not count.
+        let ids_only = "\
+default nhid 10 \n\
+default nhid 20 table 201 \n\
+default via 198.51.100.1 dev ppp0 table 203 \n\
+blackhole default nhid 30 table 202 \n\
+203.0.113.0/24 nhid 99 \n\
+default nhid 42 metric 1024 pref medium\n\
+";
+        let objects = "\
+id 10 via 192.0.2.1 dev eth8 scope link proto zebra \n\
+id 12 dev br0 scope host \n\
+id 20 group 10,3/12 \n\
+id 30 blackhole \n\
+id 40 via 2001:db8::1 dev eth9 scope link \n\
+id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
+";
+        let parsed = DefaultRoutes::parse(ids_only);
+        assert_eq!(parsed, default_routes(&["ppp0"], &["10", "20", "42"]));
+
+        // Object 42 is not listed: it stays unresolved, beside the interfaces that are known.
+        let lan = ["br+".to_string()];
+        let mut v4 = parsed;
+        v4.resolve(objects);
+        assert_eq!(v4, default_routes(&["br0", "eth8", "ppp0"], &["42"]));
+        let failures = check_default_routes_against_lan(&lan, &v4, &DefaultRoutes::default());
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(failures[0].contains("'br0'"), "{failures:?}");
+        assert!(
+            failures[1].contains("IPv4 default route through nexthop object(s) 42"),
+            "{failures:?}"
+        );
+
+        // A group with an unknown member keeps the interfaces of the others.
+        let mut partial = default_routes(&[], &["20"]);
+        partial.resolve("id 10 via 192.0.2.1 dev eth8 \nid 20 group 10/12 \n");
+        assert_eq!(partial, default_routes(&["eth8"], &["20"]));
+
+        // A blackhole member sends nothing out; a group on WANs only passes.
+        let mut v6 = default_routes(&[], &["41"]);
+        v6.resolve(objects);
+        assert_eq!(v6, default_routes(&["eth9"], &[]));
+        assert!(check_default_routes_against_lan(&lan, &DefaultRoutes::default(), &v6).is_empty());
+
+        // Names that look like fields hide neither an object nor a device.
+        for (route, iface) in [
+            ("default nhid 20 table dev proto static", "eth8"),
+            ("default nhid 20 proto dev metric 1024", "eth8"),
+            ("default dev br0 table nhid proto static", "br0"),
+            (
+                "default encap seg6local action End.T table 201 dev br0 metric 1024",
+                "br0",
+            ),
+        ] {
+            let mut routes = DefaultRoutes::parse(route);
+            routes.resolve(objects);
+            assert!(routes.ifaces.contains(iface), "{route}: {routes:?}");
+            assert!(routes.unresolved.is_empty(), "{route}: {routes:?}");
+        }
+        let mut named = default_routes(&[], &["20"]);
+        named.resolve("id 10 dev group scope host \nid 11 dev dev scope host \nid 20 group 10/11 \n");
+        assert_eq!(named, default_routes(&["dev", "group"], &[]));
+
+        // An unresolved default route is still one (the IPv6 probe runs), unlike none at all.
+        let unresolved = DefaultRoutes::parse("default nhid 42 metric 1024 pref medium\n");
+        assert!(unresolved.any());
+        let none = DefaultRoutes::parse("192.0.2.0/24 nhid 10 \nblackhole default nhid 30 table 202 \n");
+        assert_eq!(none, DefaultRoutes::default());
+        assert!(!none.any());
+        assert!(check_default_routes_against_lan(&lan, &none, &none).is_empty());
     }
 
     #[test]
