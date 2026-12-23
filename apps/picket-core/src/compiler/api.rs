@@ -1321,7 +1321,7 @@ async fn explain(
                     None => None,
                 };
                 let stored = match &v {
-                    Some(v) => RewriteOrders::of(c, &entries, v, cut)?,
+                    Some(v) => RewriteOrders::of(c, &entries, &view, v, cut)?,
                     None => None,
                 };
                 match stored {

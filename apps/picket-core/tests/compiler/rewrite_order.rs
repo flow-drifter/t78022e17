@@ -136,6 +136,27 @@ async fn explain_and_replay_order_rewrites_as_the_bundle_does() {
     check(&c, "rb", &old, &values, false).await;
 }
 
+/// A build after a bundle's feeds are reordered can publish the version it had.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_orders_rewrites_after_the_feeds_are_reordered() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    block_bundle(&c, "ob", &["plain", "rewrites"]).await;
+    save(&c, "plain", "||other.example^\n").await;
+    save(&c, "rewrites", &format!("||abc.co.uk^\n{PAIR}")).await;
+    let old = build(&c, "ob").await.unwrap();
+    let feeds = json!([{"feed": "rewrites"}, {"feed": "plain"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "ob",
+        json!({"id": "ob", "name": "ob", "feeds": feeds}),
+    )
+    .await;
+    let new = build(&c, "ob").await.unwrap();
+    assert_eq!(new, old);
+    check(&c, "ob", &new, &["abc.com"], true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explain_says_when_it_does_not_know_which_rewrite_answers() {
     let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
