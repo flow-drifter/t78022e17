@@ -199,6 +199,24 @@ function collectDecisionNotes(
   return notes;
 }
 
+/** Why nothing blocks a name or an answer value that no list decided. */
+function undecidedReason(
+  decision: Extract<PreviewDecision, { kind: "none" }>,
+  steps: readonly PreviewStep[],
+  bundleName: (id: string) => string,
+): string {
+  if (decision.rewrite) {
+    return `A rewrite in ${bundleName(decision.rewrite)} ended the check of this answer value. It does not change or block the answer.`;
+  }
+  if (decision.exception) {
+    return `An exception in ${bundleName(decision.exception)} cancelled its own feed's block, and nothing else blocks the name.`;
+  }
+  const trial = steps.find((s) => s.result === "would_block");
+  return trial
+    ? `${bundleName(trial.id)} is on trial and only monitors matches.`
+    : "No blocking rule matched in this profile's saved lists.";
+}
+
 function formatProfileDecision(params: {
   name: string;
   preview: Preview;
@@ -274,25 +292,8 @@ function formatProfileDecision(params: {
         notes,
       };
     }
-    case "none": {
-      if (decision.exception) {
-        return {
-          label: "Allowed",
-          tone: "green",
-          reason: `An exception in ${bundleName(decision.exception)} cancelled its own feed's block, and nothing else blocks the name.`,
-          notes,
-        };
-      }
-      const trial = steps.find((s) => s.result === "would_block");
-      return {
-        label: "Allowed",
-        tone: "green",
-        reason: trial
-          ? `${bundleName(trial.id)} is on trial and only monitors matches.`
-          : "No blocking rule matched in this profile's saved lists.",
-        notes,
-      };
-    }
+    case "none":
+      return { label: "Allowed", tone: "green", reason: undecidedReason(decision, steps, bundleName), notes };
   }
 }
 
@@ -805,12 +806,24 @@ function evalAnswerBlockStep(
     let why = "An earlier block bundle decided.";
     if (current.kind === "allow") why = "Allow bundles are checked before block bundles.";
     else if (current.kind === "unknown") why = "An earlier bundle could not be checked.";
+    else if (current.kind === "none") why = "An earlier block bundle's rewrite ended the check of this answer value.";
     return { step: { ...base, result: "skipped", note: why }, decision: current, exception };
   }
   if (!e) return { step: { ...base, result: "unknown" }, decision: { kind: "unknown", bundle: id }, exception };
   const kind = outcomeName(e.outcome);
   if (kind === "block" || kind === "host_mapping") {
     return { step: { ...base, result: "decides" }, decision: { kind: "block", bundle: id }, exception };
+  }
+  if (kind === "rewrite") {
+    return {
+      step: {
+        ...base,
+        result: "passes",
+        note: "A rewrite does not change or block an answer value, and ends its check. Later block bundles are not read for it.",
+      },
+      decision: { kind: "none", exception: null, rewrite: id },
+      exception,
+    };
   }
   if (kind === "exception") {
     return {
@@ -829,7 +842,8 @@ function evalAnswerBlockStep(
 /**
  * Evaluates a Step 5 response-check target (CNAME, answer IP, or SVCB/HTTPS target) against the
  * profile's allow and block bundles only: no special-name defaults, forward zones, or before-answer
- * lookups apply, and only `block` or `host_mapping` outcomes block an answer (matching Edge
+ * lookups apply, only `block` or `host_mapping` outcomes block an answer, and a rewrite ends the
+ * check of the value without blocking it (matching Edge `ladder` in filter.rs and
  * `response_checks` in apps/picket-edge/src/dns/pipeline.rs).
  */
 export async function evaluateAnswerValueCurrentFeeds(params: {

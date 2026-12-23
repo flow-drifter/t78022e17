@@ -297,6 +297,78 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     expect(hintCalls.map((c) => c.query.get("value_type"))).toEqual(["address"]);
   });
 
+  it("ends the check of an answer value at a rewrite, and still checks the next value (#1719)", async () => {
+    const recId = "2026112401_e-home_boot1_105";
+    const detail = makeDetail({
+      id: recId,
+      qname: "www.example",
+      decision: "allow",
+      reason: null,
+      cname: ["alias.example", "tracker.example"],
+    });
+    const profile = {
+      id: "family", name: "Family", allow: [], block: ["a", "b", "c"], trial_bundles: [], forward_zones: [], lookup_providers: [],
+    };
+    const explain = (bundle: string, rules: Record<string, [unknown, string]>): Route => ({
+      method: "GET",
+      path: `/bundles/${bundle}/explain`,
+      body: (c: Call) => {
+        const name = c.query.get("name") ?? "";
+        const [outcome, rule] = rules[name] ?? ["none", ""];
+        return {
+          bundle, name, outcome, step: "query", built: "same", feed_runs: {},
+          represents: { kind: "current_feeds", head: null, built_at: null },
+          matches: rule ? [{ feed: "block-manual", line: 1, role: "decisive", rule }] : [],
+        };
+      },
+    });
+    mockApi(
+      inspectorRoutes(detail, [
+        { method: "GET", path: "/profiles", body: { items: [profile], next_cursor: null } },
+        {
+          method: "GET",
+          path: "/bundles",
+          body: {
+            items: ["a", "b", "c"].map((id) => ({ id, name: `Lists ${id}`, purpose: "block", feeds: [{ feed: "block-manual" }] })),
+            next_cursor: null,
+          },
+        },
+        explain("a", {
+          "alias.example": [{ rewrite: { records: [[1, { ip: "192.0.2.1" }]] } }, "||alias.example^$dnsrewrite=NOERROR;A;192.0.2.1"],
+        }),
+        explain("b", {
+          "alias.example": ["block", "||alias.example^"],
+          "tracker.example": ["block", "||tracker.example^"],
+        }),
+        // Read after the bundle that decides each value: a failure changes no result.
+        {
+          method: "GET",
+          path: "/bundles/c/explain",
+          refuses: true,
+          body: (c: Call) =>
+            c.query.get("name") === "www.example"
+              ? { bundle: "c", name: "www.example", outcome: "none", step: null, built: "same", feed_runs: {}, represents: { kind: "current_feeds", head: null, built_at: null }, matches: [] }
+              : reply(503, { error: { code: "busy", message: "busy" } }),
+        },
+      ]),
+    );
+
+    renderLive(`/queries/${recId}`);
+    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+
+    const value = async (name: RegExp) => (await screen.findByRole("heading", { name })).parentElement!;
+    const rewritten = await value(/^Response check · CNAME target alias\.example/);
+    expect(within(rewritten).getByText("Allowed")).toBeInTheDocument();
+    expect(within(rewritten).getByText(/A rewrite in Lists a ended the check of this answer value/)).toBeInTheDocument();
+    expect(within(rewritten).getAllByText("Skipped")).toHaveLength(2);
+    expect(within(rewritten).getAllByText(/An earlier block bundle's rewrite ended the check/)).toHaveLength(2);
+    expect(within(rewritten).queryByText("Blocked")).not.toBeInTheDocument();
+
+    const next = await value(/^Response check · CNAME target tracker\.example/);
+    expect(within(next).getByText(/Matched Manual block in Lists b/)).toBeInTheDocument();
+    expect(screen.queryByText("Incomplete current-profile check")).not.toBeInTheDocument();
+  });
+
   it("reports removed profiles, unavailable inputs with retry, and failed bundle checks without claiming a clean result", async () => {
     const removedId = "2026112401_e-home_boot1_102";
     mockApi(

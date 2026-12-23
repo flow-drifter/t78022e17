@@ -56,7 +56,8 @@ export type PreviewDecision =
   | { kind: "block"; bundle: string }
   /** A rewrite or a host mapping decides. `records`: it answers with records; false for an error code or an empty answer. */
   | { kind: "replace"; bundle: string; records: boolean }
-  | { kind: "none"; exception: string | null }
+  /** `rewrite`: the bundle whose rewrite ended the check of an answer's value, which it neither changes nor blocks. */
+  | { kind: "none"; exception: string | null; rewrite?: string }
   | { kind: "unknown"; bundle: string };
 
 /** Why a trial bundle's match isn't counted, by what decided the name before it. */
