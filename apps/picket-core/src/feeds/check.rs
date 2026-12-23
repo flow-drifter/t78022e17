@@ -2276,9 +2276,10 @@ async fn settle_bare_ips(fc: &FeedCtx<'_>, file: &StagedFile) -> Result<()> {
                 return Ok(());
             };
             let mut next = before.clone();
+            // Only this option: another one that is unset was reset to what feeds inherit.
             let start = FormatOptions {
-                domains_as: None,
-                ..FormatOptions::for_download(next.format, Some(found.addresses_only))
+                bare_ips: FormatOptions::for_download(next.format, Some(found.addresses_only)).bare_ips,
+                ..FormatOptions::default()
             };
             if let Some(stored) = &mut next.stored {
                 feed_live::with_starting_options(stored, &start);

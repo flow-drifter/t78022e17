@@ -56,13 +56,13 @@ export function formatRefusal(module: Partial<Module> | undefined, format: unkno
 
 type Reads = Pick<FeedDef, "format" | "format_options">;
 
-export type FormatOptionKey = "domains_as" | "bare_ips" | "literal_punycode" | "all_as_dns";
+export type FormatOptionKey = "domains_as" | "bare_ips" | "literal_punycode" | "all_as_dns" | "important_all_as_dns";
 
 /** The format options besides `strict_hostnames` that `format` has (core's `FormatInfo.options`). */
 export function formatOptionKeys(format: FeedDef["format"]): readonly FormatOptionKey[] {
   switch (format ?? "adblock") {
     case "adblock":
-      return ["domains_as", "bare_ips", "literal_punycode", "all_as_dns"];
+      return ["domains_as", "bare_ips", "literal_punycode", "all_as_dns", "important_all_as_dns"];
     case "plain":
       return ["domains_as", "bare_ips", "literal_punycode"];
     case "hosts":
@@ -82,6 +82,7 @@ export function effectiveOptions(feed: Reads): {
   bare_ips?: string;
   literal_punycode?: boolean;
   all_as_dns?: boolean;
+  important_all_as_dns?: boolean;
 } {
   const has = formatOptionKeys(feed.format);
   return {
@@ -89,6 +90,7 @@ export function effectiveOptions(feed: Reads): {
     ...(has.includes("bare_ips") ? { bare_ips: feed.format_options?.bare_ips ?? "keep" } : {}),
     ...(has.includes("literal_punycode") ? { literal_punycode: feed.format_options?.literal_punycode ?? false } : {}),
     ...(has.includes("all_as_dns") ? { all_as_dns: feed.format_options?.all_as_dns ?? false } : {}),
+    ...(has.includes("important_all_as_dns") ? { important_all_as_dns: feed.format_options?.important_all_as_dns ?? false } : {}),
   };
 }
 

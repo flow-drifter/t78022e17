@@ -24,7 +24,7 @@
 //!   dates, several times their line), else `413`. Another format, `format_options` or MISP list
 //!   `type`, or `replace` on a provider feed, is `422`; a taken id `409`; a stale `base_version`
 //!   `409`. A new feed's settings come
-//!   from the export; the query's `format`, `domains_as`, `bare_ips`, `literal_punycode`, `all_as_dns`, `category`, `safety_check_against` and `rule_policy`
+//!   from the export; the query's `format`, `domains_as`, `bare_ips`, `literal_punycode`, `all_as_dns`, `important_all_as_dns`, `category`, `safety_check_against` and `rule_policy`
 //!   switches are the admin's picks for a plain list file or a bare MISP list, and one that
 //!   differs from what an export declares is `422` naming the field ([`QuerySettings`]). A
 //!   manual target's reply carries the file's `saved_at`. A provider feed holds at most
@@ -482,6 +482,7 @@ pub struct QuerySettings {
     pub bare_ips: Option<BareIps>,
     pub literal_punycode: Option<bool>,
     pub all_as_dns: Option<bool>,
+    pub important_all_as_dns: Option<bool>,
     pub strict_hostnames: Option<bool>,
     pub category: Option<Category>,
     pub redirects: Option<PolicyOption>,
@@ -1043,6 +1044,11 @@ fn same_format(def: &FeedDef, made: &Made, target_type: Option<&str>) -> Result<
     for (option, theirs, ours) in [
         ("literal_punycode", theirs.literal_punycode, ours.literal_punycode),
         ("all_as_dns", theirs.all_as_dns, ours.all_as_dns),
+        (
+            "important_all_as_dns",
+            theirs.important_all_as_dns,
+            ours.important_all_as_dns,
+        ),
     ] {
         if theirs != ours {
             return Err(invalid(format!(
@@ -1131,6 +1137,11 @@ pub(super) fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), Sav
     for (option, query, ours) in [
         ("literal_punycode", q.literal_punycode, options.literal_punycode),
         ("all_as_dns", q.all_as_dns, options.all_as_dns),
+        (
+            "important_all_as_dns",
+            q.important_all_as_dns,
+            options.important_all_as_dns,
+        ),
     ] {
         let ours = ours.unwrap_or(false);
         if let Some(v) = query.filter(|v| *v != ours) {
@@ -1216,6 +1227,11 @@ fn new_format_options(
             &mut format_options.literal_punycode,
         ),
         ("all_as_dns", q.all_as_dns, &mut format_options.all_as_dns),
+        (
+            "important_all_as_dns",
+            q.important_all_as_dns,
+            &mut format_options.important_all_as_dns,
+        ),
     ] {
         let Some(v) = query else { continue };
         let current = slot.unwrap_or(false);
@@ -2048,6 +2064,7 @@ mod tests {
                 bare_ips: Some(BareIps::Ignore),
                 literal_punycode: Some(true),
                 all_as_dns: None,
+                important_all_as_dns: None,
                 strict_hostnames: true,
             },
             category: Category::Security,

@@ -688,7 +688,7 @@ async fn adblock_rules_inside_conditionals_are_not_kept() {
     let list = dir.path().join("ads.txt");
     std::fs::write(
         &list,
-        "[Adblock Plus 2.0]\n||a.example^\n!#if env_mobile\n||m.example^\n!#endif\n||b.example^\n",
+        "[Adblock Plus 2.0]\n||a.example^\n!#if env_mobile\n//#endif\n||m.example^\n!#endif\n//#if false\n||b.example^\n",
     )
     .unwrap();
     run(
@@ -713,6 +713,7 @@ async fn adblock_rules_inside_conditionals_are_not_kept() {
         .into_iter()
         .map(|(_, l)| l)
         .collect();
+    // Only a `!` starts a directive.
     assert_eq!(lines, ["[Adblock Plus 2.0]", "||a.example^", "||b.example^"]);
 }
 

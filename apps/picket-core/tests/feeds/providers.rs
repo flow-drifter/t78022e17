@@ -2626,9 +2626,11 @@ const DETECTED: [(&str, &str, &str, &str, &str); 5] = [
     ),
     (
         "mixed",
-        "gihub.com\n77.83.39.188\n||ads.example.com^\n",
+        "//Format: AdGuard Home / AdGuard DNS blocklist\ngihub.com\n77.83.39.188\n||ads.example.com^\n\
+         ||heroagigo.com^$all\n||cloudflare.com^$important,all\n||cloudflare.net^$important,all\n\
+         ||cloudflare.org^$important,all\n||xn--2022kirazhesapavantajlari-1p5o.ml^\n",
         "adblock",
-        "exact",
+        "subdomains",
         "ignore",
     ),
     ("hosts", "0.0.0.0 ads.example.com\n", "hosts", "exact", ""),
@@ -2685,9 +2687,10 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
         })
         .await;
         let v = get_json(&c, &format!("/feeds/{id}/resolved")).await;
-        let mut options = json!({"domains_as": domains_as, "literal_punycode": false});
+        let mut options = json!({"domains_as": domains_as, "literal_punycode": true});
         if format == "adblock" {
-            options["all_as_dns"] = json!(false);
+            options["all_as_dns"] = json!(true);
+            options["important_all_as_dns"] = json!(false);
         }
         if !bare_ips.is_empty() {
             options["bare_ips"] = json!(bare_ips);
@@ -2704,6 +2707,37 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
     assert_eq!(
         run["parse"]["bare_names"],
         json!({"names": 2, "suffixes": 1, "samples": ["0-0-1.xyz", "x.0-0-1.xyz"], "suffix_samples": ["github.io"]})
+    );
+    // The mixed list blocks four names in DNS. Its comment is no rule, and its `$important,all` rules
+    // stay in browsers until someone turns them on.
+    let run = newest_run(&c, "mixed").await;
+    assert_eq!(run["status"], "accepted", "{run}");
+    assert_eq!(
+        (
+            &run["added"]["dns"],
+            &run["parse"]["entries"],
+            &run["parse"]["warnings"]
+        ),
+        (
+            &json!(4),
+            &json!({"dns": 4, "ip": 0, "browser": 4}),
+            &json!({"BareIp": 1})
+        ),
+        "{run}"
+    );
+    let open: Vec<String> = picket_core::feeds::testkit::records(&c.state, "mixed")
+        .into_iter()
+        .filter(|r| r.is_open())
+        .map(|r| r.key)
+        .collect();
+    assert!(open.contains(&"com.heroagigo".to_string()), "{open:?}");
+    assert!(!open.iter().any(|k| k.contains("cloudflare")), "{open:?}");
+    let file = &get_json(&c, "/feed-providers/mixed/listing").await["items"][0];
+    assert_eq!(
+        file["previews"][0]["parse"]["all_rules"],
+        json!({"names": 1, "important": 3, "samples": ["heroagigo.com"],
+               "important_samples": ["cloudflare.com", "cloudflare.net", "cloudflare.org"]}),
+        "{file}"
     );
     let file = &get_json(&c, "/feed-providers/names/listing").await["items"][0];
     assert_eq!(file["previews"][0]["format"], "plain", "{file}");
@@ -2723,7 +2757,7 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
         let v = get_json(&c, &format!("/feeds/{id}/resolved")).await;
         assert_eq!(
             v["stored"]["format_options"],
-            json!({"domains_as": "subdomains", "literal_punycode": false, "bare_ips": bare_ips}),
+            json!({"domains_as": "subdomains", "literal_punycode": true, "bare_ips": bare_ips}),
             "{id}"
         );
     }
@@ -4224,7 +4258,7 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
             "name": "HTTP Tar",
             "module": "http",
             "config": {"url": format!("https://{HTTP_HOST}/bundle.tar"), "archive": "tar"},
-            "files": [{"match": "*.txt"}]
+            "files": [{"match": "*.txt", "feed": {"format_options": {"domains_as": "exact", "all_as_dns": false}}}]
         }),
     )
     .await;
@@ -4257,11 +4291,18 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     let (st, v) = post(
         &c,
         "/feed-providers/http-tar/files/apply",
-        json!({"add": [{"file": "mixed.txt", "format": "adblock"}]}),
+        json!({"add": [{"file": "mixed.txt", "format": "adblock", "feed": {"format_options": {"bare_ips": "keep"}}}]}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["added"], json!(["http-tar-mixed"]));
+    // The entry's options hold beside the request's, before what a download starts with.
+    let v = get_json(&c, "/feeds/http-tar-mixed/resolved").await;
+    assert_eq!(
+        v["stored"]["format_options"],
+        json!({"domains_as": "exact", "bare_ips": "keep", "literal_punycode": true, "all_as_dns": false,
+               "important_all_as_dns": false})
+    );
 }
 
 /// A new download covers the subdomains of a list's names. Adding one straight to an allow bundle
@@ -4385,8 +4426,12 @@ async fn an_empty_first_file_leaves_the_choice_to_the_next() {
     let options = || async { get_json(&c, "/feeds/ips/resolved").await["stored"]["format_options"].clone() };
     assert_eq!(
         options().await,
-        json!({"domains_as": "subdomains", "literal_punycode": false})
+        json!({"domains_as": "subdomains", "literal_punycode": true})
     );
+    // An option that someone resets meanwhile stays unset.
+    let def = json!({"id": "ips", "name": "ips", "format": "plain", "format_options": {"domains_as": "subdomains"}});
+    let (st, v) = put(&c, "/feeds/ips", def).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
     *body.lock().unwrap() = "192.0.2.1\n198.51.100.0/24\n";
     check_provider(&c, "ips").await;
     wait_until("the list", || async {
@@ -4395,7 +4440,7 @@ async fn an_empty_first_file_leaves_the_choice_to_the_next() {
     .await;
     assert_eq!(
         options().await,
-        json!({"domains_as": "subdomains", "literal_punycode": false, "bare_ips": "keep"})
+        json!({"domains_as": "subdomains", "bare_ips": "keep"})
     );
     assert_eq!(newest_run(&c, "ips").await["added"]["ip"], 2);
 }

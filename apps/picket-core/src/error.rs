@@ -99,6 +99,7 @@ fn reaching(r: &crate::feeds::attach::SubdomainsReview) -> String {
     let names = options.into_iter().flatten().map(|o| match o {
         ReachOption::DomainsAs => "domains_as",
         ReachOption::AllAsDns => "all_as_dns",
+        ReachOption::ImportantAllAsDns => "important_all_as_dns",
     });
     names.collect::<Vec<_>>().join(" and ")
 }

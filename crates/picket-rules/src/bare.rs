@@ -158,6 +158,7 @@ mod tests {
         strict_hostnames: false,
         literal_punycode: false,
         all_as_dns: false,
+        important_all_as_dns: false,
         downloaded: false,
     };
     const WIDE: ReadOptions = ReadOptions {

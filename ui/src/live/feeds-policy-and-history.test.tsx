@@ -649,7 +649,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     };
     const effectiveOf = (s: FeedDef): FeedDef => ({
       ...s,
-      format_options: { strict_hostnames: false, domains_as: "exact", bare_ips: "keep", literal_punycode: false, all_as_dns: false, ...s.format_options },
+      format_options: { strict_hostnames: false, domains_as: "exact", bare_ips: "keep", literal_punycode: false, all_as_dns: false, important_all_as_dns: false, ...s.format_options },
       update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
       modes: { ...CORE_MODE_DEFAULTS, ...s.modes },
     });
@@ -692,9 +692,10 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     const dns = await screen.findByRole("switch", { name: "Block $all rules in DNS too" });
     expect(dns).not.toBeChecked();
     // From the last run that read the file, not the expiry or the held download after it.
-    expect(
-      await screen.findByText(/1 \(heroagigo\.com…\) · 2 with \$important \(cloudflare\.com, cloudflare\.net…\)\. Each covers the name, everything below it and names whose CNAME leads there/),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/^In the last update: 1 \(heroagigo\.com…\)\. Each covers the name, everything below it and names whose CNAME leads there/)).toBeInTheDocument();
+    // The rules that override exceptions have their own switch and count.
+    expect(screen.getByText(/^In the last update: 2 \(cloudflare\.com, cloudflare\.net…\)\./)).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Block $important,all rules in DNS too" })).not.toBeChecked();
     expect(screen.getByText("The last update skipped 3 such names. They are not blocked.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
 

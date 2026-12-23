@@ -38,7 +38,7 @@ import {
 } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { feedFormatLabel } from "./download-url";
-import { allRulesText } from "./feed-history";
+import { allRulesOf } from "./feed-history";
 import {
   composeFeedSettingsSave,
   fetchFeedResolved,
@@ -180,7 +180,7 @@ const BARE_IPS_OPTIONS: { value: BareIps; label: string }[] = [
   { value: "ignore", label: BARE_IPS.ignore?.label ?? "Ignore the line" },
 ];
 
-/** The format options that are a switch, off by default, besides `strict_hostnames`. */
+/** The format options that are a switch, off for a feed that sets none, besides `strict_hostnames`. */
 const FORMAT_FLAGS = [
   {
     key: "literal_punycode",
@@ -190,7 +190,12 @@ const FORMAT_FLAGS = [
   {
     key: "all_as_dns",
     label: "Block $all rules in DNS too",
-    help: "A rule such as ||example.com^$all blocks a whole site, but only in browsers. With this it also blocks the name in DNS, everything below it, and any name whose CNAME leads there. Rules with $important then override ordinary exceptions. Rules with a path or other options stay in browsers.",
+    help: "A rule such as ||example.com^$all blocks a whole site, but only in browsers. With this it also blocks the name in DNS, everything below it, and any name whose CNAME leads there. Rules with $important have their own switch. Rules with a path or other options stay in browsers.",
+  },
+  {
+    key: "important_all_as_dns",
+    label: "Block $important,all rules in DNS too",
+    help: "The same for a rule such as ||example.com^$important,all, which also overrides ordinary exceptions. Look at the names first: some lists have such rules for a CDN that much of the web needs.",
   },
 ] as const satisfies readonly { key: FormatOptionKey; label: string; help: string }[];
 type FormatFlag = (typeof FORMAT_FLAGS)[number]["key"];
@@ -609,7 +614,7 @@ function applyFormatOptionsDraft(
     ...draft.formatFlags,
     strict_hostnames: draft.strictHostnames,
   };
-  for (const key of ["domains_as", "bare_ips", "literal_punycode", "all_as_dns", "strict_hostnames"] as const) {
+  for (const key of ["domains_as", "bare_ips", "literal_punycode", "all_as_dns", "important_all_as_dns", "strict_hostnames"] as const) {
     const has = key === "strict_hostnames" || allowed[key];
     const value = drafts[key];
     if (has ? value === RESET_FIELD : formatChanged) next = omitKey(next, key);
@@ -746,6 +751,7 @@ export function applyFeedSettingsDraft(
     bare_ips: applies("bare_ips"),
     literal_punycode: applies("literal_punycode"),
     all_as_dns: applies("all_as_dns"),
+    important_all_as_dns: applies("important_all_as_dns"),
   };
   const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowed, formatChanged);
   next = updateOptionalSection(next, "format_options", stored.format_options, nextFormatOptions);
@@ -1573,7 +1579,7 @@ function FeedSettingsForm({
               return Object.keys(flags).length > 0 ? { ...d, formatFlags: flags } : omitKey(d, "formatFlags");
             });
           };
-          const reach = key === "all_as_dns" ? parsed?.all_rules : undefined;
+          const reach = key === "literal_punycode" ? null : allRulesOf(parsed?.all_rules, key);
           const skipped = key === "literal_punycode" ? (parsed?.warnings?.InvalidPunycode ?? 0) : 0;
           return (
             <InheritedField
@@ -1591,11 +1597,11 @@ function FeedSettingsForm({
                   edited={edited}
                   onChange={(v) => setFlag(!stored && v === eff ? undefined : v)}
                 />
-                {reach && (reach.names || reach.important) ? (
+                {reach && (
                   <p className="muted">
-                    In the last update: {allRulesText(reach)}. Each covers the name, everything below it and names whose CNAME leads there.
+                    In the last update: {reach}. Each covers the name, everything below it and names whose CNAME leads there.
                   </p>
-                ) : null}
+                )}
                 {skipped > 0 && <p className="muted">The last update skipped {fmt(skipped)} such names. They are not blocked.</p>}
                 <FieldError message={fieldErrors[path]} />
               </div>

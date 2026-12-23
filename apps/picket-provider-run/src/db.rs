@@ -601,7 +601,7 @@ pub fn for_each_line<R: BufRead>(
         match picket_rules::formats::comment_body(rules, text) {
             Some(body) => {
                 // As picket-rules counts an adblock list's conditionals.
-                if format == FeedFormat::Adblock {
+                if format == FeedFormat::Adblock && text.starts_with('!') {
                     let d = body.trim_start();
                     if d.starts_with("#if") {
                         if_depth = if_depth.saturating_add(1);

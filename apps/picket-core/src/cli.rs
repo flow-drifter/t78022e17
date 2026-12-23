@@ -157,6 +157,9 @@ pub enum Cmd {
         /// Read ||name^$all as a DNS rule too.
         #[arg(long)]
         all_as_dns: bool,
+        /// Read ||name^$important,all as a DNS rule too.
+        #[arg(long)]
+        important_all_as_dns: bool,
         /// Read hosts rows as those of a provider's list, not of a manual feed.
         #[arg(long)]
         downloaded: bool,
@@ -293,6 +296,7 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
             bare_ips,
             literal_punycode,
             all_as_dns,
+            important_all_as_dns,
             downloaded,
             strict_hostnames,
         } => {
@@ -304,6 +308,7 @@ fn dispatch_with_modules(cli: Cli, modules: crate::modules::Catalogues) -> Resul
                     strict_hostnames,
                     literal_punycode,
                     all_as_dns,
+                    important_all_as_dns,
                     downloaded,
                 },
                 ..ParseConfig::new(format, domains_as, crate::clock::host_now())

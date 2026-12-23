@@ -26,7 +26,7 @@
 //!   `file`, `system`, and `format`, which says how the file is read and never inherits.
 //! - **Code defaults**: [`UpdateGates`]' and [`Modes`]' defaults, `format_options` (strict
 //!   hostnames off; where the format has them, `domains_as: exact`, `bare_ips: keep`,
-//!   `literal_punycode` and `all_as_dns` off; a new
+//!   `literal_punycode`, `all_as_dns` and `important_all_as_dns` off; a new
 //!   feed stores those it starts with, [`with_starting_options`]) and the rule policy a manual
 //!   or a downloaded feed takes ([`RulePolicy::resolved`]).
 //! - **Overrides**: `update_gates`, `format_options`, `rule_policy` key by key, and each rule
@@ -1115,15 +1115,15 @@ mod tests {
         for (format, want) in [
             (
                 FeedFormat::Plain,
-                json!({"domains_as": "subdomains", "bare_ips": "ignore", "literal_punycode": false}),
+                json!({"domains_as": "subdomains", "bare_ips": "ignore", "literal_punycode": true}),
             ),
             (
                 FeedFormat::Adblock,
-                json!({"domains_as": "exact", "bare_ips": "ignore", "literal_punycode": false, "all_as_dns": false}),
+                json!({"domains_as": "subdomains", "bare_ips": "ignore", "literal_punycode": true, "all_as_dns": true, "important_all_as_dns": false}),
             ),
             (
                 FeedFormat::Hosts,
-                json!({"domains_as": "exact", "literal_punycode": false}),
+                json!({"domains_as": "exact", "literal_punycode": true}),
             ),
             (FeedFormat::Suricata, json!({})),
             (FeedFormat::MispWarninglist, json!({})),
@@ -1134,7 +1134,7 @@ mod tests {
         // Nobody has seen the file yet.
         assert_eq!(
             start(FeedFormat::Plain, None),
-            json!({"domains_as": "subdomains", "literal_punycode": false})
+            json!({"domains_as": "subdomains", "literal_punycode": true})
         );
         // An existing feed that sets neither reads as it always did.
         assert_eq!(
@@ -1157,7 +1157,7 @@ mod tests {
             Some(json!({
                 "modes": {"dns": {"mode": "aggregate", "expire_after": "7d"}},
                 // What it starts with is its own, so a later default does not change it.
-                "format_options": {"bare_ips": "keep", "domains_as": "subdomains", "literal_punycode": false},
+                "format_options": {"bare_ips": "keep", "domains_as": "subdomains", "literal_punycode": true},
             }))
         );
         assert_eq!(f.update_gates, UpdateGates::default());

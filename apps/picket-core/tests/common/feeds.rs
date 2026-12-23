@@ -87,18 +87,21 @@ pub fn split(body: &Value) -> (Option<Value>, Value) {
     template.entry("format").or_insert(json!("adblock"));
     // A later `update_feed` with the same body leaves out what this one does, which is then the
     // default: a new feed starts with those here, not with a download's own.
-    let options: &[(&str, &str)] = match template["format"].as_str() {
-        Some("plain" | "adblock") => &[("domains_as", "exact"), ("bare_ips", "keep")],
-        Some("hosts") => &[("domains_as", "exact")],
-        _ => &[],
+    let options = match template["format"].as_str() {
+        Some("adblock") => {
+            json!({"domains_as": "exact", "bare_ips": "keep", "literal_punycode": false, "all_as_dns": false})
+        }
+        Some("plain") => json!({"domains_as": "exact", "bare_ips": "keep", "literal_punycode": false}),
+        Some("hosts") => json!({"domains_as": "exact", "literal_punycode": false}),
+        _ => json!({}),
     };
     if let Some(o) = template
         .entry("format_options")
         .or_insert_with(|| json!({}))
         .as_object_mut()
     {
-        for (k, v) in options {
-            o.entry(*k).or_insert(json!(v));
+        for (k, v) in options.as_object().unwrap() {
+            o.entry(k).or_insert(v.clone());
         }
     }
     files[0]["feed"] = Value::Object(template);

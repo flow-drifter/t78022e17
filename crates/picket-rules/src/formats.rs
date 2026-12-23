@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 5;
+pub const PARSER_VERSION: i64 = 6;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -80,9 +80,11 @@ pub struct ReadOptions {
     /// `adblock`, `hosts` and `plain` lists. Otherwise the name is skipped and counted
     /// ([`classify::WarnReason::InvalidPunycode`]). `strict_hostnames` refuses it either way.
     pub literal_punycode: bool,
-    /// Whether `||name^$all`, with `$important` or `$badfilter` or neither, is a DNS rule besides a
-    /// browser rule. Otherwise it is counted ([`ParseStats::all_rules`]).
+    /// Whether `||name^$all`, with `$badfilter` or not, is a DNS rule besides a browser rule.
+    /// Otherwise it is counted ([`ParseStats::all_rules`]).
     pub all_as_dns: bool,
+    /// The same for `||name^$important,all`, which an ordinary exception doesn't undo.
+    pub important_all_as_dns: bool,
     /// The list comes from a provider, not from a person who writes this feed. Hosts rows that map
     /// a name to its own computer then block it, whichever loopback address they use, and names a
     /// hosts file gives that computer (`localhost`) are skipped.
@@ -179,7 +181,8 @@ pub struct ParseStats {
     pub bare_names: BareNames,
     /// The lines [`BareIps`] applies to, kept or not.
     pub bare_ips: u64,
-    /// The rules [`ReadOptions::all_as_dns`] applies to, DNS rules too or not.
+    /// The rules [`ReadOptions::all_as_dns`] and [`ReadOptions::important_all_as_dns`] apply to, DNS
+    /// rules too or not.
     #[serde(default)]
     pub all_rules: AllRules,
     /// Rules kept that are worth a look, per reason (`BroadBrowser`): counted, never dropped.
@@ -229,7 +232,7 @@ impl BareNames {
 }
 
 /// The names of a file's `||name^$all` rules: what browsers block, and DNS too with
-/// [`ReadOptions::all_as_dns`].
+/// [`ReadOptions::all_as_dns`] or, for those with `$important`, [`ReadOptions::important_all_as_dns`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AllRules {
@@ -391,7 +394,9 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
         }
         if let Some(body) = comment {
             stats.skipped = stats.skipped.saturating_add(1);
-            if cfg.format == Format::Adblock && stats.rule_lines == 0 && stats.expires_secs.is_none() {
+            // Only a `!` starts a header or a directive: `//#if` is a comment.
+            let bang = cfg.format == Format::Adblock && text.starts_with('!');
+            if bang && stats.rule_lines == 0 && stats.expires_secs.is_none() {
                 stats.expires_secs = parse_expires_header(body);
             }
             match parse_directive(body, cfg.run_time) {
@@ -403,7 +408,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                 }
                 None => {}
             }
-            if cfg.format == Format::Adblock {
+            if bang {
                 let d = body.trim_start();
                 if d.starts_with("#if") {
                     if_depth = if_depth.saturating_add(1);
@@ -506,7 +511,7 @@ pub fn parse_expires_header(comment: &str) -> Option<u64> {
 /// (`picket-provider-run` keeps the other lines).
 pub fn comment_body(format: Format, text: &str) -> Option<&str> {
     match format {
-        Format::Adblock => text.strip_prefix('!'),
+        Format::Adblock => text.strip_prefix('!').or_else(|| slash_comment(text)),
         Format::Suricata => text.strip_prefix('#'),
         Format::Hosts => text.strip_prefix('#').or_else(|| slash_comment(text)),
         Format::Plain => text
@@ -518,10 +523,10 @@ pub fn comment_body(format: Format, text: &str) -> Option<&str> {
     }
 }
 
-/// The text of a `//` comment line of a `plain` or `hosts` list, a commented-out URL or name
-/// included. Network rules and regexes start so too (`//t100.ru^$third-party`, `//b.*/iframe/*`,
-/// `//cdn.example.com/ads.js`), and stay parse errors there: a list of them is in another format. An
-/// Adblock list has no such comments.
+/// The text of a `//` comment line of an `adblock`, `plain` or `hosts` list, a commented-out URL or
+/// name included. Network rules and regexes start so too (`//t100.ru^$third-party`,
+/// `//b.*/iframe/*`, `//cdn.example.com/ads.js`): they are rules of an Adblock list, and parse errors
+/// in the others, since a list of them is in another format.
 pub(crate) fn slash_comment(text: &str) -> Option<&str> {
     let body = text.strip_prefix("//")?;
     // A rule follows its slashes at once; what comes after its first word proves nothing, since
@@ -535,10 +540,16 @@ pub(crate) fn slash_comment(text: &str) -> Option<&str> {
         })
         && word.contains(|c: char| c.is_alphanumeric())
         && (word.contains(['^', '|', '\\'])
-            || ["$~", ".*", "*.", "/*", "*/"].iter().any(|m| word.contains(m))
+            || ["$~", "$1p", "$3p", ".*", "*.", "/*", "*/"]
+                .iter()
+                .any(|m| word.contains(m))
             || word
                 .split_once('$')
                 .is_some_and(|(_, options)| options.starts_with(|c: char| c.is_ascii_alphabetic()))
+            // A star inside a label (`//ad*server.example.com`), unlike one of `//**note**`.
+            || word.split_once('*').is_some_and(|(before, after)| {
+                before.ends_with(char::is_alphanumeric) && after.starts_with(char::is_alphanumeric)
+            })
             || word.ends_with('/')
             || word.split_once('/').is_some_and(|(host, _)| host.contains('.')));
     (!is_rule).then_some(body)
@@ -816,7 +827,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (5, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (6, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -1085,6 +1096,7 @@ mod tests {
     fn as_dns() -> ReadOptions {
         ReadOptions {
             all_as_dns: true,
+            important_all_as_dns: true,
             ..ReadOptions::default()
         }
     }
@@ -1103,6 +1115,26 @@ mod tests {
                 .into(),
         };
         assert_eq!(stats.all_rules, want);
+
+        // Each option is for its own kind.
+        for (important, keys) in [
+            (false, &["com.heroagigo"][..]),
+            (true, &["com.cloudflare", "net.cloudflare", "org.cloudflare"]),
+        ] {
+            let options = ReadOptions {
+                all_as_dns: !important,
+                important_all_as_dns: important,
+                ..ReadOptions::default()
+            };
+            let (entries, stats) = read(Format::Adblock, options, CLOUDFLARE);
+            assert_eq!(stats.all_rules, want);
+            let dns: Vec<&str> = entries
+                .iter()
+                .filter(|e| e.rule.rule_type == RuleType::Dns)
+                .map(|e| e.rule.key.as_str())
+                .collect();
+            assert_eq!(dns, keys);
+        }
 
         let (on, stats) = read(Format::Adblock, as_dns(), CLOUDFLARE);
         assert_eq!(stats.all_rules, want);
@@ -1483,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_comments_in_plain_and_hosts_lists() {
+    fn slash_comments() {
         for line in [
             "//Format: AdGuard Home / AdGuard DNS blocklist",
             "//https://example.com/lists/dns.txt",
@@ -1496,9 +1528,11 @@ mod tests {
             "//////////",
             "//***",
             "//Prices from $5",
+            "//**note**",
+            "//tracker.example.com",
         ] {
             assert!(slash_comment(line).is_some(), "{line}");
-            for format in [Format::Plain, Format::Hosts] {
+            for format in [Format::Adblock, Format::Plain, Format::Hosts] {
                 let (e, s) = run(format, DomainsAs::Exact, line);
                 assert_eq!((e.len(), s.skipped, s.errors), (0, 1, 0), "{line}");
             }
@@ -1509,6 +1543,9 @@ mod tests {
             "//b.*/iframe/*",
             "//ads[0-9]+\\.example/",
             "//banner/",
+            "//tracker.example.com$3p",
+            "//tracker.example.com$1p,script",
+            "//ad*server.example.com",
             "//cdn.example.com/ads.js",
             "//cdn.example.com/redirect?url=https://ads.example.com^",
         ] {
@@ -1518,16 +1555,22 @@ mod tests {
                 assert_eq!((s.skipped, s.errors), (0, 1), "{line}");
             }
         }
-        // An Adblock list reads all of them as before.
+        // They are rules of an Adblock list.
         for line in [
             "//t100.ru^$third-party",
             "//b.*/iframe/*",
             "//ads.example.com$script",
+            "//tracker.example.com$3p",
         ] {
             let (e, _) = run(Format::Adblock, DomainsAs::Exact, line);
             let rule = &e[0].rule;
             assert_eq!((rule.kind, rule.key.as_str()), (Kind::Network, line));
         }
+        // Headers and directives start with `!`, so this browser rule is under no condition.
+        let text = "// Expires: 30 days\n! Expires: 1 hour\n//#if false\n||ads.example.com^$script\n";
+        let (e, s) = run(Format::Adblock, DomainsAs::Exact, text);
+        assert_eq!((e.len(), s.skipped, s.warnings.total()), (1, 3, 0));
+        assert_eq!(s.expires_secs, Some(3_600));
     }
 
     #[test]

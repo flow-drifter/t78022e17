@@ -23,7 +23,8 @@ Picket deliberately validates literal A-labels with the same UTS 46 policy as Un
 Urlfilter’s eight-byte minimum misclassifies short valid labels such as `xn--9ca` (é). Picket
 classifies valid short literals as names. A block of an ASCII name with an invalid encoding is skipped
 and counted (`InvalidPunycode`), or blocks the name as written with
-`format_options.literal_punycode`. In any other place an invalid literal is a line error.
+`format_options.literal_punycode`, which new downloaded lists start with. In any other place an
+invalid literal is a line error.
 The per-feed strict hostname option adds RFC 5891–5893 validation. Both choices apply at ingestion.
 
 urlfilter reads a line that is neither a rule nor a host name as text to find anywhere in a name or
@@ -54,9 +55,10 @@ Picket reads three more lines as blocks where urlfilter finds nothing to match i
   `0.0.0.0 host/` is `0.0.0.0 host`. An exception, a rewrite, a path, or `host/` by itself in an
   Adblock list is read as before. A `$badfilter` still has to have the same text, slash included.
 - `0 name` is `0.0.0.0 name`.
-- With `format_options.all_as_dns`, off by default, `||name^$all` (with `$important` or not) is a DNS
-  rule besides the browser rule it always is. `||name^$badfilter` does not cancel it,
-  `||name^$all,badfilter` does.
+- With `format_options.all_as_dns`, which new downloaded lists start with, `||name^$all` is a DNS rule
+  besides the browser rule it always is. `format_options.important_all_as_dns`, off until someone turns
+  it on, does the same for `||name^$important,all`. `||name^$badfilter` cancels neither,
+  `||name^$all,badfilter` the first.
 
 A downloaded list differs from what a person writes in its hosts rows. The rest of `127.0.0.0/8`,
 `0.0.0.1` and `::1` block there too, and names a hosts file gives its own computer (`localhost`,
@@ -66,8 +68,15 @@ one a person wrote, which is AdGuard's reading.
 `format_options.domains_as: subdomains` makes a bare name or hostname with stars of an Adblock or
 Plain list, or a blocked name of a Hosts list, cover its subdomains too, and `*.name` its name, where
 urlfilter reads the name alone. It never does that for a single label or a public suffix (`com`,
-`github.io`). Rules that give their own coverage keep it. The default, `exact`, is AdGuard's reading,
-and the comparisons below use it.
+`github.io`). Rules that give their own coverage keep it. New downloaded Plain and Adblock lists start
+with it. `exact`, what a feed that sets nothing reads as, is AdGuard's reading, and the comparisons below
+use it.
+
+A line that starts with `//` and is no rule by its form is a comment, where urlfilter reads text to find
+in a URL: `//Format: AdGuard DNS blocklist`, `//tracker.example.com`. Rules hold a separator, an anchor, a
+wildcard path, an option or a path after a dotted host (`//t100.ru^$third-party`, `//b.*/iframe/*`). Of
+the 13 Adblock lists looked at (EasyList, EasyPrivacy, uBlock Origin's and AdGuard's among them), six
+lines start with `//`. All six are rules and stay rules.
 
 ## 1. The differential test (`tests/urlfilter_parity.rs`)
 

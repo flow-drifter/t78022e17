@@ -681,11 +681,15 @@ pub struct FormatOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub literal_punycode: Option<bool>,
     /// `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
-    /// CNAME target in DNS too, not in browsers alone. `$important` keeps its priority. Rules with
-    /// a path or another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run
-    /// counts the rules in `all_rules`.
+    /// CNAME target in DNS too, not in browsers alone. Rules with `$important` have their own option,
+    /// and rules with a path or another option (`$all,domain=…`, `$third-party`) stay browser rules.
+    /// Each run counts the rules in `all_rules`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_as_dns: Option<bool>,
+    /// `adblock` format: the same for `||name^$important,all`. Such a block keeps its priority: only
+    /// an exception that is important too undoes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub important_all_as_dns: Option<bool>,
 }
 
 /// An option of [`FormatOptions`] that makes DNS rules reach further than their lines say.
@@ -696,6 +700,8 @@ pub enum ReachOption {
     DomainsAs,
     /// `all_as_dns`: `||name^$all`, else a browser rule, covers the name and what is below it.
     AllAsDns,
+    /// `important_all_as_dns`: the same for `||name^$important,all`.
+    ImportantAllAsDns,
 }
 
 impl FormatOptions {
@@ -712,6 +718,7 @@ impl FormatOptions {
             literal_punycode: matches!(format, Plain | Adblock | Hosts)
                 .then(|| self.literal_punycode.unwrap_or(false)),
             all_as_dns: (format == Adblock).then(|| self.all_as_dns.unwrap_or(false)),
+            important_all_as_dns: (format == Adblock).then(|| self.important_all_as_dns.unwrap_or(false)),
         }
     }
 
@@ -724,12 +731,17 @@ impl FormatOptions {
     }
 
     /// What a new downloaded feed starts with where nothing says otherwise. A list of domains is
-    /// published to block what is below them; a mixed or hosts list is not known to be. Addresses
-    /// among names are often noise, but not in a list of nothing else (`addresses_only`): left out
-    /// while that is not known.
+    /// published to block what is below them, also where some of its lines are Adblock rules; a hosts
+    /// row means its one name. `$all` rules and names with an invalid `xn--` label block in DNS, as
+    /// the list says, but not `$important,all`: a public list has it for names that much of the web
+    /// has as a CNAME target (`||cloudflare.net^$important,all`). Addresses among names are often
+    /// noise, but not in a list of nothing else (`addresses_only`): left out while that is not known.
     pub fn for_download(format: FeedFormat, addresses_only: Option<bool>) -> FormatOptions {
         let start = FormatOptions {
-            domains_as: (format == FeedFormat::Plain).then_some(DomainsAs::Subdomains),
+            domains_as: matches!(format, FeedFormat::Plain | FeedFormat::Adblock)
+                .then_some(DomainsAs::Subdomains),
+            literal_punycode: Some(true),
+            all_as_dns: Some(true),
             ..FormatOptions::default()
         }
         .effective(format);
@@ -746,7 +758,8 @@ impl FormatOptions {
         let read = self.effective(format);
         let domains = (read.domains_as == Some(DomainsAs::Subdomains)).then_some(ReachOption::DomainsAs);
         let all = (read.all_as_dns == Some(true)).then_some(ReachOption::AllAsDns);
-        domains.into_iter().chain(all).collect()
+        let important = (read.important_all_as_dns == Some(true)).then_some(ReachOption::ImportantAllAsDns);
+        domains.into_iter().chain(all).chain(important).collect()
     }
 
     /// The options that are set, by name.
@@ -773,6 +786,7 @@ impl FormatOptions {
             strict_hostnames: self.strict_hostnames,
             literal_punycode: self.literal_punycode.unwrap_or(false),
             all_as_dns: self.all_as_dns.unwrap_or(false),
+            important_all_as_dns: self.important_all_as_dns.unwrap_or(false),
             downloaded,
         }
     }

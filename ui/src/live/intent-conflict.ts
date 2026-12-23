@@ -406,6 +406,7 @@ const FEED_FIELD_LABELS: Record<string, string> = {
   "format_options.bare_ips": "Lines with only an address",
   "format_options.literal_punycode": "Invalid xn-- names",
   "format_options.all_as_dns": "Block $all rules in DNS",
+  "format_options.important_all_as_dns": "Block $important,all rules in DNS",
   "format_options.strict_hostnames": "Strict hostnames",
   "update_gates.max_change_ratio": "Change limit (%)",
   "update_gates.min_change_allowance": "Changes always allowed",

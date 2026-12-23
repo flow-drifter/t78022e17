@@ -143,12 +143,13 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     };
     const preview = (format: "plain" | "adblock", domains_as: "exact" | "subdomains", bare_ips: number, sample = "gihub.com") => ({
       format,
-      format_options: { domains_as, bare_ips: "ignore" as const },
+      format_options: { domains_as, bare_ips: "ignore" as const, ...(format === "adblock" ? { all_as_dns: true, important_all_as_dns: false } : {}) },
       parse: {
         rule_lines: 12,
         errors: 0,
         bare_ips,
         bare_names: { names: 9, suffixes: 1, samples: [sample], suffix_samples: ["github.io"] },
+        ...(format === "adblock" ? { all_rules: { names: 4, important: 3, samples: ["heroagigo.com"], important_samples: ["cloudflare.net"] } } : {}),
       },
     });
     const files = [
@@ -187,6 +188,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const mixed = screen.getByRole("region", { name: "Preview of mixed.txt" });
     expect(mixed).toHaveTextContent("gihub.com matches, www.gihub.com does not");
     expect(mixed).toHaveTextContent("2 ignored");
+    expect(mixed).toHaveTextContent(/\$all rules blocked in DNS too\s*4 \(heroagigo\.com…\)/);
+    expect(mixed).toHaveTextContent(/\$important,all rules blocked in browsers only\s*3 \(cloudflare\.net…\)/);
     expect(mixed).toHaveTextContent("1 single labels or public suffixes, always matched exactly (github.io…)");
     expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("exaapi.com and www.exaapi.com match");
     expect(screen.queryByRole("region", { name: "Preview of ids.rules" })).toBeNull();

@@ -2824,7 +2824,6 @@ struct ResolvedApplyAdd {
     idx: usize,
     file: String,
     format: crate::config::model::FeedFormat,
-    template: Value,
     existing_feed: Option<crate::config::model::FeedFormat>,
     explicit_format: Option<crate::config::model::FeedFormat>,
     explicit_feed: Option<serde_json::Map<String, Value>>,
@@ -3124,13 +3123,10 @@ fn resolve_apply_adds(
             }
             None => None,
         };
-        let mut tpl = explicit_feed.clone().unwrap_or_default();
-        tpl.insert("format".into(), Value::String(fmt.as_str().into()));
         resolved.push(ResolvedApplyAdd {
             idx,
             file: item.file.clone(),
             format: fmt,
-            template: Value::Object(tpl),
             existing_feed,
             explicit_format,
             explicit_feed,
@@ -3195,33 +3191,40 @@ fn apply_prospective_add(
     md: Option<&dyn crate::modules::download::DownloadModule>,
     item: &ResolvedApplyAdd,
 ) {
-    let Some(existing_fmt) = item.existing_feed else {
-        select_file(
-            model_after_remove,
-            p_next,
-            &item.file,
-            Some(item.template.clone()),
-        );
-        return;
-    };
-    let changes_format = item.explicit_format.is_some_and(|f| f != existing_fmt);
-    let has_custom_fields = item
-        .explicit_feed
-        .as_ref()
-        .is_some_and(|obj| obj.iter().any(|(k, _)| k != "format"));
     let glob_escaped = crate::modules::download::glob::escape(&item.file);
     p_next.exclude.retain(|x| x != &item.file && *x != glob_escaped);
-    if !changes_format && !has_custom_fields {
-        return;
+    if let Some(existing_fmt) = item.existing_feed {
+        let changes_format = item.explicit_format.is_some_and(|f| f != existing_fmt);
+        let has_custom_fields = item
+            .explicit_feed
+            .as_ref()
+            .is_some_and(|obj| obj.iter().any(|(k, _)| k != "format"));
+        if !changes_format && !has_custom_fields {
+            return;
+        }
     }
+    // What the provider's entry for the file sets, then what the request does, option by option.
     let mut merged = md
         .and_then(|m| super::select::selects(p_next, m, &item.file).flatten())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if let Some(extra) = &item.explicit_feed {
-        merged.extend(extra.clone());
-    }
     merged.insert("format".into(), Value::String(item.format.as_str().into()));
+    super::select::drop_foreign_options(&mut merged);
+    for (key, value) in item
+        .explicit_feed
+        .iter()
+        .flatten()
+        .filter(|(k, _)| *k != "format")
+    {
+        match (merged.get_mut(key), value) {
+            (Some(Value::Object(set)), Value::Object(more)) if key == "format_options" => {
+                set.extend(more.clone());
+            }
+            _ => {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+    }
     select_file(
         model_after_remove,
         p_next,
@@ -4085,6 +4088,10 @@ pub struct ImportSettingsQuery {
     /// feed's: 422 (field format_options).
     #[serde(default, deserialize_with = "query_bool")]
     pub all_as_dns: Option<bool>,
+    /// The format_options.important_all_as_dns of an adblock list. Another than an export's, or than
+    /// the feed's: 422 (field format_options).
+    #[serde(default, deserialize_with = "query_bool")]
+    pub important_all_as_dns: Option<bool>,
     /// Apply IDNA2008 validation to the feed’s literal hostnames.
     #[serde(default, deserialize_with = "query_bool")]
     pub strict_hostnames: Option<bool>,
@@ -4118,6 +4125,7 @@ impl ImportSettingsQuery {
             bare_ips: self.bare_ips,
             literal_punycode: self.literal_punycode,
             all_as_dns: self.all_as_dns,
+            important_all_as_dns: self.important_all_as_dns,
             strict_hostnames: self.strict_hostnames,
             category: self.category,
             redirects: self.redirects,
