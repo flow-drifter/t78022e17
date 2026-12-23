@@ -41,7 +41,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { ruleReach } from "@/features/bundles/rule";
-import { feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
+import { feedState, FEED_STATE, hasHeldOrRejected, importMismatch, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
@@ -115,8 +115,8 @@ const CATEGORY_OPTIONS: { value: Category; label: string }[] = [
 ];
 
 function stateToneForFeed(state: ReturnType<typeof feedState>): string {
-  if (state === "failing" || state === "rejected") return "red";
-  if (state === "held" || state === "retry") return "amber";
+  if (state === "failing" || state === "rejected" || state === "change_rejected") return "red";
+  if (state === "held" || state === "change_held" || state === "retry") return "amber";
   if (state === "busy") return "blue";
   if (state === "ok") return "green";
   return "gray";
@@ -747,8 +747,8 @@ function asFeedCategoryFilter(value: string | undefined): FeedCategoryFilter {
 }
 
 function feedNeedsAttention(feed: FeedDef, status: FeedStatus | undefined): boolean {
-  const st = feedState(feed, status);
-  return st === "failing" || st === "rejected" || st === "held" || st === "retry";
+  const tone = stateToneForFeed(feedState(feed, status));
+  return tone === "red" || tone === "amber";
 }
 
 function feedEmptyListMessage(params: {
@@ -848,9 +848,7 @@ export function LiveFeedsPage({
           if (showFilter === "manual" && f.provider) return false;
           if (showFilter === "unused" && usedFeedIds.has(id)) return false;
           if (showFilter === "attention" && !feedNeedsAttention(f, st)) return false;
-          if (showFilter === "held" && st?.pending_update?.status !== "held" && st?.pending_update?.status !== "rejected") {
-            return false;
-          }
+          if (showFilter === "held" && !hasHeldOrRejected(st)) return false;
           if (categoryFilter && (f.category ?? "mixed") !== categoryFilter) return false;
           if (!needle) return true;
           return (
