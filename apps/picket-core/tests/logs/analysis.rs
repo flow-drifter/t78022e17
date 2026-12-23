@@ -1191,18 +1191,19 @@ async fn replies_are_rebuilt_as_the_client_got_them() {
 
 /// The tiering dry run: a tier change replays the window's blocks against the proposed split and
 /// reports how many would have come from cold. A hot feed's `$badfilter` of a rule only a cold
-/// feed has doesn't list the key: the dry run, the build and attribution all place it cold.
+/// feed has doesn't list the key: the dry run, the build and attribution all place it cold. Nor does
+/// a rule there that the build leaves out for its `$denyallow` entity, the ninth, keep the key hot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tiering_dry_run_counts_blocks_from_cold() {
     let s = Setup::new(None).await;
     // This test runs the dry run itself.
     s.c.state.compiler.set_dry_runs_paused(true);
-    save(
-        &s.c,
-        "f-sec",
-        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||sec-only.example^\n",
-    )
-    .await;
+    let entities: String = (1..=8)
+        .map(|i| format!("||e{i}.entity.example^$denyallow=x{i}.*\n"))
+        .collect();
+    let rules = "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n||sec-only.example^\n";
+    let past = "||sec-only.example^$denyallow=ninth.*\n";
+    save(&s.c, "f-sec", &format!("{rules}{entities}{past}")).await;
     save(
         &s.c,
         "f-priv",
