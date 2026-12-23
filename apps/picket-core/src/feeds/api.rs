@@ -3610,7 +3610,9 @@ fn apply_provider_files_tx(
     let bundles_updated = attach_apply_bundles_tx(tx, ctx, &resolved_adds, &mut outcome)?;
     let mut after =
         crate::config::store::load_selected(tx, None, ctx.modules).map_err(crate::error::CoreError::Other)?;
-    super::attach::check(tx, &before, &after, ctx.accept_subdomains)?;
+    // A feed that takes the id of one this request removes is another feed: what was accepted for
+    // the old one says nothing about it.
+    super::attach::check(tx, &model_after_remove, &after, ctx.accept_subdomains)?;
     if after.count(EntityKind::Feed) < before.count(EntityKind::Feed) {
         let retried =
             super::select::retry_capacity_in(tx, ctx.now, &mut after, before.count(EntityKind::Feed))

@@ -4437,6 +4437,60 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
     assert!(members.iter().all(|m| *feed != m.feed.as_str()));
 }
 
+/// A request that removes a feed and adds one puts a new feed in the bundle, also when both get one
+/// id, as `list.txt` and `list.csv` do, or the same file twice: it asks like any new feed. Adding a
+/// file whose feed is there already asks nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_that_replaces_another_under_its_id_is_asked_about() {
+    use picket_provider_sdk::testkit::tar;
+
+    let server = TestServer::start(&["lists.example"], |_req| {
+        Reply::ok(tar(&[
+            (b"list.txt", 0, b"one.example\n"),
+            (b"list.csv", 0, b"two.example\n"),
+        ]))
+    })
+    .await;
+    let c = core_with(Some(&server), None).await;
+    let provider = json!({"id": "p", "name": "p", "module": "http",
+        "config": {"url": "https://lists.example/lists.tar", "archive": "tar"}});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    check_provider(&c, "p").await;
+    settle(&c, "p").await;
+    let path = "/feed-providers/p/files/apply";
+    let add = |file: &str| json!({"file": file, "format": "plain", "bundles": ["allow-common"]});
+    let asked = async |mut body: Value| {
+        let (st, v) = post(&c, path, body.clone()).await;
+        assert_eq!(
+            (st, &v["error"]["details"]["feeds"][0]["places"]),
+            (
+                StatusCode::CONFLICT,
+                &json!([{"role": "allow", "bundle": "allow-common"}])
+            ),
+            "{v}"
+        );
+        let accept = common::accept_of(&v);
+        body["accept_subdomains"] = json!(accept);
+        let (st, v) = post(&c, path, body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["added"], json!(["p-list"]));
+        accept
+    };
+    let accepted = asked(json!({"add": [add("list.txt")]})).await;
+    let (st, v) = post(&c, path, json!({"add": [add("list.txt")]})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    // What was accepted for the one file is not accepted for the other.
+    let other = json!({"remove": ["p-list"], "add": [add("list.csv")], "accept_subdomains": accepted});
+    let (st, v) = post(&c, path, other).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    for file in ["list.csv", "list.csv"] {
+        asked(json!({"remove": ["p-list"], "add": [add(file)]})).await;
+    }
+    let model = c.state.config.model().await.unwrap();
+    assert_eq!(model.feeds["p-list"].file.as_deref(), Some("list.csv"));
+}
+
 /// A first file with nothing in it says nothing about the addresses of the one that comes.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_empty_first_file_leaves_the_choice_to_the_next() {
