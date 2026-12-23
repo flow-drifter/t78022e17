@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use picket_bundle::compile::{CompiledPattern, conditions, takes_part};
+use picket_bundle::compile::{CompiledPattern, admit_once, conditions, takes_part};
 use picket_bundle::head::IpPatternClass;
 use picket_bundle::patterns::PatternAdmit;
 use picket_bundle::runs::IpRuleInput;
@@ -246,10 +246,10 @@ pub struct Patterns {
     pub rows: Vec<Row>,
 }
 
-/// The digest a pattern admission is cached under: the pattern rows in bundle order, the purpose
-/// and the budget.
-pub fn admission_digest(purpose: BundlePurpose, rows: &[Row], budget: usize) -> String {
-    let mut s = format!("{purpose:?}|{budget}\n");
+/// The digest a pattern admission is cached under: the pattern rows in bundle order, the purpose,
+/// whether `$badfilter` rules cancel only their own feed's, and the budget.
+pub fn admission_digest(purpose: BundlePurpose, isolates: bool, rows: &[Row], budget: usize) -> String {
+    let mut s = format!("{purpose:?}|{isolates}|{budget}\n");
     for r in rows {
         s.push_str(&format!("{:?}\n", r.order));
     }
@@ -303,22 +303,10 @@ pub fn compile_patterns(
     // included, as it holds them).
     let adm = cached.unwrap_or_else(|| {
         let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-        pattern_admission_of(wide.purpose.0, &rules, wide.isolates(), budget)
+        let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
+        pattern_admission_of(wide.purpose.0, &rules, wide.isolates().then_some(&feeds), budget)
     });
-    let resident: HashMap<usize, usize> = adm.resident.iter().copied().collect();
-    let over: HashSet<usize> = adm.over_budget.iter().copied().collect();
-    let large: HashSet<usize> = adm.too_large.iter().copied().collect();
-    for p in patterns.iter_mut() {
-        p.admit = if let Some(&cost) = resident.get(&p.rule) {
-            PatternAdmit::Resident { cost }
-        } else if over.contains(&p.rule) {
-            PatternAdmit::OverBudget
-        } else if large.contains(&p.rule) {
-            PatternAdmit::TooLarge
-        } else {
-            PatternAdmit::Free
-        };
-    }
+    let patterns = admit_once(patterns, &adm);
     Ok(Patterns {
         patterns,
         admission: adm,
@@ -655,8 +643,9 @@ fn entities_within(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use picket_rules::badfilter::resolve;
     use picket_rules::classify::{Item, Line, classify_adblock_line};
-    use picket_rules::matcher::pattern_admission;
+    use picket_rules::matcher::{pattern_admission, pattern_copies};
 
     fn rows(lines: &[&str]) -> Vec<Row> {
         let mut out = Vec::new();
@@ -749,6 +738,9 @@ mod tests {
         for i in 0..300 {
             lines.push(format!("/[a-z]{{{}}}x[0-9]{{1,{}}}/", 3 + i % 50, 2 + i % 40));
             lines.push(format!("||ad{i}*.example^"));
+            if i % 5 == 4 {
+                lines.push(format!("||ad{}*.example^", i / 2));
+            }
             // Exceptions late in the bundle: admitted before every block pattern (#153 §6.7).
             if i % 7 == 6 {
                 lines.push(format!("@@/[a-z]{{{}}}y[0-9]{{1,{}}}/", 2 + i % 30, 1 + i % 20));
@@ -760,9 +752,12 @@ mod tests {
         for (budget, per) in [(1 << 20, 3usize), (64 << 10, 7), (32 << 20, 1000), (4 << 10, 1)] {
             let want = pattern_admission(BundlePurpose::Block, &rules, budget);
             let mut a = super::super::assemble::Admitting::new(BundlePurpose::Block, budget);
-            while !a.step(&rules, per) {}
-            let got = a.finish();
+            let copies = pattern_copies(BundlePurpose::Block, false, &rules, &resolve(&rules));
+            while !a.step(&rules, &copies, per) {}
+            let got = a.finish(&copies);
             assert_eq!(got.resident, want.resident, "budget {budget}");
+            assert_eq!(got.copies, want.copies, "budget {budget}");
+            assert_eq!(got.copies.is_empty(), budget < 1 << 20, "budget {budget}");
             assert_eq!(got.over_budget, want.over_budget, "budget {budget}");
             assert_eq!(got.too_large, want.too_large, "budget {budget}");
             // No exception is over the budget while a block pattern is resident.

@@ -19,7 +19,8 @@
 //! - the IP-text pattern classes (`ip_pattern_classes`, [`picket_rules::compile::can_match_ip_text`]);
 //! - pattern admission: the reference matcher's ([`picket_rules::matcher::pattern_admission`]),
 //!   so the bundle drops exactly the patterns core's reference drops (past the budget, or over the
-//!   NFA limit), listed for `bundle_guardrail` (review round 1, B3).
+//!   NFA limit), listed for `bundle_guardrail` (review round 1, B3). Equal patterns, whatever feeds
+//!   list them, are one entry and are charged once ([`picket_rules::matcher::pattern_copies`]).
 //!
 //! [`build`] then assigns parts (only plain blocks may go cold), prunes subsumed keys
 //! ([`picket_rules::compile::is_subsumed`], a hot parent covering hot and cold keys, a cold parent
@@ -27,7 +28,7 @@
 //! writes every base, the segments and `head.json`. Core's incremental build uses the same pieces
 //! through [`crate::writer`]; this path is its from-scratch equivalent (and the parity tests').
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use picket_rules::Flags;
@@ -101,7 +102,7 @@ pub struct CompiledPattern {
 pub struct Compiled {
     /// Reversed name → merged value (rich rules with entities expanded and orders set).
     pub keys: BTreeMap<String, KeyValue>,
-    /// Patterns in bundle order, with the rule each came from and its admission.
+    /// Patterns in bundle order, each once, with the first rule it came from and its admission.
     pub patterns: Vec<CompiledPattern>,
     /// The reference matcher's pattern admission over the bundle's rules (rule indices): what
     /// core raises `bundle_guardrail` for.
@@ -377,24 +378,39 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
     out.ip_pattern_classes = classes.into_iter().collect();
     // The reference's admission, over its own pattern list (badfiltered and entity-refused rules
     // included, as it holds them), applied to the patterns kept here.
-    let adm = pattern_admission_of(opts.purpose, rules, opts.feeds.is_some(), opts.pattern_budget);
-    let resident: BTreeMap<usize, usize> = adm.resident.iter().copied().collect();
-    let over: BTreeSet<usize> = adm.over_budget.iter().copied().collect();
-    let large: BTreeSet<usize> = adm.too_large.iter().copied().collect();
-    for p in out.patterns.iter_mut() {
-        p.admit = if let Some(&cost) = resident.get(&p.rule) {
-            PatternAdmit::Resident { cost }
-        } else if over.contains(&p.rule) {
-            PatternAdmit::OverBudget
-        } else if large.contains(&p.rule) {
-            PatternAdmit::TooLarge
-        } else {
-            PatternAdmit::Free
-        };
-    }
+    let adm = pattern_admission_of(opts.purpose, rules, opts.feeds, opts.pattern_budget);
+    out.patterns = admit_once(std::mem::take(&mut out.patterns), &adm);
     out.pattern_admission = adm;
     out.pattern_budget = opts.pattern_budget;
     out
+}
+
+/// Merges equal `patterns`, those that `$badfilter` rules and exceptions leave in bundle order, and
+/// sets what `adm` decided for each. The first of them left is kept. It may repeat one that its own
+/// feed cancelled, whose cost it then has.
+pub fn admit_once(patterns: Vec<CompiledPattern>, adm: &PatternAdmission) -> Vec<CompiledPattern> {
+    let resident: HashMap<usize, usize> = adm.resident.iter().copied().collect();
+    let first: HashMap<usize, usize> = adm.copies.iter().copied().collect();
+    let over: HashSet<usize> = adm.over_budget.iter().copied().collect();
+    let large: HashSet<usize> = adm.too_large.iter().copied().collect();
+    let mut seen: HashSet<PatternSpec> = HashSet::new();
+    patterns
+        .into_iter()
+        .filter(|p| seen.insert(p.spec.clone()))
+        .map(|p| {
+            let held = first.get(&p.rule).unwrap_or(&p.rule);
+            let admit = if let Some(&cost) = resident.get(held) {
+                PatternAdmit::Resident { cost }
+            } else if over.contains(&p.rule) {
+                PatternAdmit::OverBudget
+            } else if large.contains(&p.rule) {
+                PatternAdmit::TooLarge
+            } else {
+                PatternAdmit::Free
+            };
+            CompiledPattern { admit, ..p }
+        })
+        .collect()
 }
 
 /// Each `$dnsrewrite` rule's stored order (#153 §6.6): urlfilter's filing, its `seq` the rule's
