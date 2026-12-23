@@ -2428,4 +2428,16 @@ mod tests {
         assert!(!host_mapping_rewrites(16, &[v4, v6], true), "TXT");
         assert!(!host_mapping_rewrites(1, &[v4], false), "another block response");
     }
+
+    /// A bundle matches patterns on addresses too; a lookup scope takes DNS rules only.
+    #[test]
+    fn address_patterns_are_patterns_outside_lookup_scopes() {
+        let [dns, address] = rules(&["||ads*.example^", "1.2.3.4^"]).try_into().unwrap();
+        assert_eq!((dns.rule_type, address.rule_type), (RuleType::Dns, RuleType::Ip));
+        for purpose in [BundlePurpose::Block, BundlePurpose::Allow] {
+            assert!(is_pattern(purpose, false, &dns) && is_pattern(purpose, false, &address));
+        }
+        assert!(is_pattern(BundlePurpose::LookupScope, false, &dns));
+        assert!(!is_pattern(BundlePurpose::LookupScope, false, &address));
+    }
 }

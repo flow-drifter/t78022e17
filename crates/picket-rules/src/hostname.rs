@@ -513,4 +513,44 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn strict_hosts_reach_suricata_names_domain_lists_and_cosmetic_rules() {
+        let sig = r#"alert dns any any -> any any (dns.query; content:"ab--cd.example"; startswith; endswith; sid:1;)"#;
+        assert!(matches!(item(Format::Suricata, sig, false), Item::Rule(_)));
+        assert!(!matches!(item(Format::Suricata, sig, true), Item::Rule(_)));
+        for line in ["||site.example^$domain=ab--cd.example", "ab--cd.example##.ad"] {
+            assert!(
+                matches!(item(Format::Adblock, line, false), Item::Rule(_)),
+                "{line}"
+            );
+            assert_eq!(
+                item(Format::Adblock, line, true),
+                Item::Error(ErrorReason::BadName),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_hosts_check_service_labels_and_characters_in_context() {
+        for (name, ok) in [
+            ("_a-b.example.com", true),
+            ("_.example.com", false),
+            ("_-a.example.com", false),
+            ("_a-.example.com", false),
+            ("_a_b.example.com", false),
+            // RFC 5892, appendix A: characters allowed only beside certain others.
+            ("l\u{b7}a.example", false),
+            ("\u{375}\u{3b1}.example", true),
+            ("\u{375}a.example", false),
+            ("\u{5d0}\u{5f3}.example", true),
+            ("\u{628}\u{5f3}.example", false),
+            ("\u{628}\u{661}.example", true),
+            ("\u{628}\u{6f1}.example", true),
+        ] {
+            let got = matches!(item(Format::Plain, name, true), Item::Rule(_));
+            assert_eq!(got, ok, "{name}");
+        }
+    }
 }

@@ -844,4 +844,59 @@ mod tests {
         assert_eq!(n, 100_000);
         assert_eq!(s.errors, 0);
     }
+
+    #[test]
+    fn misp_json_is_read_as_serde_json_reads_it() {
+        let entries = |json: &str| {
+            let time = Timestamp::UNIX_EPOCH;
+            let mut cfg = ParseConfig::new(Format::MispWarninglist, DomainsAs::Exact, time);
+            cfg.max_line_len = 100;
+            let mut out = Vec::new();
+            let s = parse_misp(|| Ok(json.as_bytes()), &cfg, |e| out.push(e.raw)).unwrap();
+            (out, s.errors)
+        };
+        let max = "a".repeat(100);
+        for s in [
+            r#"\"\\\/\b\f\n\r\t."#,
+            r"b\u00fccher.example",
+            r"\ud83d\ude00.example",
+            r"\udbff\udfff",
+            "\u{e01}\u{e44}\u{e17}\u{e22}",
+            "\u{d55c}\u{ad6d}",
+            "\u{d7ff}",
+            "\u{10ffff}",
+            max.as_str(),
+            // Refused.
+            r"\ud83d",
+            r"\ud83dx",
+            r"\ud83d\n",
+            r"\ud83d\u0041",
+            r"\ude00",
+            r"\x",
+            r"\u00g0",
+            "\t",
+        ] {
+            // As a value of the list, and as a key and a value that are skipped.
+            for json in [
+                format!(r#"{{"type":"substring","list":["{s}"]}}"#),
+                format!(r#"{{"x":{{"{s}":["{s}"]}},"type":"substring","list":["b"]}}"#),
+            ] {
+                let want = match serde_json::from_str::<serde_json::Value>(&json) {
+                    Ok(v) => (vec![v["list"][0].as_str().unwrap().to_string()], 0),
+                    Err(_) => (vec![], 1),
+                };
+                assert_eq!(entries(&json), want, "{json}");
+            }
+        }
+        for v in ["[1}", "[[1}]", "{\"a\":1]"] {
+            assert!(
+                entries(&format!(r#"{{"x":{v},"type":"substring","list":["b"]}}"#))
+                    .0
+                    .is_empty(),
+                "{v}"
+            );
+        }
+        let over = format!(r#"{{"type":"substring","list":["{max}a","b"]}}"#);
+        assert_eq!(entries(&over), (vec!["b".to_string()], 1));
+    }
 }

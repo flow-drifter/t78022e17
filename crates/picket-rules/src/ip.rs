@@ -424,6 +424,11 @@ mod tests {
             IpRange::parse("::ffff:1.2.3.0/120").unwrap().to_text(),
             "1.2.3.0/24"
         );
+        // Host bits of a shorter one reach past IPv4: it isn't 0.0.0.0/0.
+        assert!(!IpRange::parse("::ffff:192.0.2.1/90").unwrap().v4);
+        for bad in ["192.0.2.0/+8", "192.0.2.0/0024"] {
+            assert_eq!(IpRange::parse(bad), None, "{bad}");
+        }
         assert!(IpRange::parse("01.2.3.4").is_none());
         assert!(IpRange::parse("fe80::1%eth0/64").is_none());
         // `to_text` reads back, ranges included.
@@ -442,6 +447,7 @@ mod tests {
         }
         assert!(IpRange::from_text("1.2.3.6-1.2.3.4").is_none());
         assert!(IpRange::from_text("1.2.3.4-::1").is_none());
+        assert!(IpRange::from_text("fe80::1-fe80::2%eth0").is_none());
     }
 
     #[test]
@@ -456,5 +462,6 @@ mod tests {
         assert!(!is_broad_range(&IpRange::parse("2a00::/17").unwrap()));
         assert!(!is_broad_range(&IpRange::parse("fc00::/7").unwrap()));
         assert!(!is_broad_range(&IpRange::parse("2002::/16").unwrap()));
+        assert!(!is_broad_range(&IpRange::parse("100::/8").unwrap()));
     }
 }

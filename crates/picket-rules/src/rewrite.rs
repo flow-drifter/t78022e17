@@ -644,4 +644,19 @@ mod tests {
         assert_eq!(left, (0..2000).collect::<Vec<_>>());
         assert!(removed.is_empty());
     }
+
+    #[test]
+    fn a_type_without_a_value_of_its_own() {
+        let ns = p("NOERROR;NS;a.example");
+        assert!(!ns.returns_records());
+        let cands = [false, true].map(|exception| RewriteCandidate {
+            rewrite: &ns,
+            important: false,
+            exception,
+        });
+        assert!(
+            apply_rewrite_exceptions(&cands).0.is_empty(),
+            "the same value cancels"
+        );
+    }
 }

@@ -2567,4 +2567,62 @@ mod tests {
         assert!(re.is_match(&runes[runes.len() / 2].to_string()));
         assert!(!re.is_match("\u{4E01}"));
     }
+
+    #[test]
+    fn posix_classes_and_escapes_as_go() {
+        for (class, inside, outside) in [
+            ("[[:alnum:]]", "7", "-"),
+            ("[[:ascii:]]", "~", "é"),
+            ("[[:blank:]]", " ", "a"),
+            ("[[:cntrl:]]", "\u{7f}", "a"),
+            ("[[:graph:]]", "~", " "),
+            ("[[:lower:]]", "a", "1"),
+            ("[[:print:]]", " ", "\u{7f}"),
+            ("[[:punct:]]", "_", "a"),
+            ("[[:space:]]", "\u{b}", "a"),
+            ("[[:upper:]]", "A", "1"),
+            ("[[:xdigit:]]", "f", "g"),
+            (r"\r", "\r", "r"),
+            (r"\t", "\t", "t"),
+            (r"\v", "\u{b}", "v"),
+            (r"\p{LC}", "a", "1"),
+            (r"[^\x{80}-\x{10FFFF}]", "a", "é"),
+            ("a{0,0}b", "b", "ab"),
+        ] {
+            let whole = format!("^(?:{class})$");
+            assert!(m(&whole, inside), "{class} matches {inside:?}");
+            assert!(!m(&whole, outside), "{class} doesn't match {outside:?}");
+        }
+        for bad in ["(?P<>a)", "(?P<a-b>a)", "(a{501,}){2,}"] {
+            assert!(translate(bad).is_err(), "Go refuses {bad}");
+        }
+    }
+
+    /// Verdicts from Go's `regexp`: branches that share a prefix, merge into one class or nest repeats.
+    #[test]
+    fn alternations_and_repeats_match_as_go() {
+        for (go, text, want) in [
+            ("(?i)^(ab)+$", "abab", true),
+            ("(?i)^([0-9]+)?ads$", "ads", true),
+            ("(?i)^(?:k|a|k)$", "a", true),
+            ("(?i)^(?:b|.|b)$", "a", true),
+            (r"(?i)^(?:\dx|\d|.)$", "a", true),
+            (r"(?i)^(?:\dx|\d|b)$", "b", true),
+            (r"(?i)^(?:[ab]x|[ab]|\pN)$", "1", true),
+            ("(?i)^(?:a|(?s:.))$", "b", true),
+            ("(?i)^(?:a{2}|a{2})$", "", false),
+            ("(?i)^(?:[ab]{2}|[ab]{1,2})$", "a", true),
+            ("(?i)^(?:[^a]x|[^a]|a)$", "a", true),
+            ("(?i)^(?:[^a]x|[^a]|[^k])$", "a", true),
+            (r"(?i)^(?:[^a]x|[^a]|\D)$", "a", true),
+            ("(?i)^(?:(?:[ab])[^a]y|[^a])$", " ", true),
+            ("(?i)^(?:[ab]{2}x|[ab]{2,})$", "aaa", true),
+            ("^(?:A|a|b)$", "b", true),
+            ("^(?:(?i:a)|A)$", "a", true),
+            ("(?i)^ab[Cc]$", "abc", true),
+            ("^ab[Cc]$", "abc", true),
+        ] {
+            assert_eq!(m(go, text), want, "{go} on {text:?}");
+        }
+    }
 }

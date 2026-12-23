@@ -900,6 +900,8 @@ mod tests {
         assert!(bad("browser", "network", "||x^", Flags::B_EXACT, "{}"));
         assert!(bad("dns", "network", "||x^", Flags::NONE, "{}"));
         assert!(bad("dns", "ip_literal", "1.2.3.4", Flags::B_EXACT, "{}"));
+        assert!(Rule::from_stored("ip", "ip_range", "garbage", 1, "{}").is_err());
+        assert!(Rule::from_stored("dns", "pattern", "a*b", 1, r#"{"hosts_ip":"192.0.2.1"}"#).is_err());
         assert!(Rule::from_stored("ip", "pattern", "||2001:db8::1^", 1, "{}").is_ok());
         // An empty pattern stands only with a restriction (fuzz/rules adblock_line found
         // `$client=…` lines that didn't rebuild, so the compiler skipped them).
