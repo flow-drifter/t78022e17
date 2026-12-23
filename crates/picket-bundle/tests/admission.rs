@@ -272,3 +272,115 @@ fn shared_patterns_agree_at_any_budget() {
         }
     }
 }
+
+/// The blocks counted for their exclusions at a name are those its compiled value holds.
+#[test]
+fn exclusions_at_a_name_are_those_it_compiles_to() {
+    use picket_bundle::compile::exclusions_at;
+    use picket_bundle::rich::is_conditional;
+    use picket_rules::badfilter::resolve_by_feed;
+    use picket_rules::exclusion::{LocalExceptions, is_local_exception};
+
+    let parts: [&[&str]; 2] = [
+        &[
+            "||a.test^",
+            "||a.test^$important",
+            "||a.test^$dnstype=A",
+            "||a.test^$badfilter",
+            "||a.test^$badfilter,dnstype=A",
+            "@@||test^|",
+            "@@||test^|$important",
+            "@@||a.test^|",
+            "@@||x.a.test^",
+        ],
+        &["||a.test^$important", "|a.test^", "@@||y.a.test^"],
+    ];
+    let mut held = 0;
+    for chosen in 0..1u32 << (parts[0].len() + parts[1].len()) {
+        let all = parts[0]
+            .iter()
+            .map(|l| ("x", *l))
+            .chain(parts[1].iter().map(|l| ("y", *l)));
+        let own = all.enumerate().filter(|(i, _)| chosen >> i & 1 == 1);
+        let (feeds, lines): (Vec<&str>, Vec<String>) = own.map(|(_, (f, l))| (f, l.to_string())).unzip();
+        let rules = parse_rules(&lines);
+        assert_eq!(rules.len(), lines.len());
+        let mut co = CompileOptions::new(BundlePurpose::Block, Some(psl()));
+        co.feeds = Some(&feeds);
+        let compiled = compile_rules(&rules, &co);
+        let want: Vec<_> = compiled
+            .keys
+            .get("test.a")
+            .map(|kv| kv.rich.iter().filter(|r| !is_conditional(r)).cloned().collect())
+            .unwrap_or_default();
+        let effects = resolve_by_feed(&rules, &feeds);
+        let of = |feed: &str| {
+            let own = rules.iter().zip(&effects).zip(&feeds);
+            LocalExceptions::of(
+                own.filter(|((r, _), f)| **f == feed && is_local_exception(r))
+                    .map(|(r, _)| r),
+            )
+        };
+        let local = [("x", of("x")), ("y", of("y"))];
+        let exceptions = |f: &str| {
+            local
+                .iter()
+                .find(|(l, e)| *l == f && !e.is_empty())
+                .map(|(_, e)| e)
+        };
+        let at_name = (0..rules.len()).filter(|&i| rules[i].name().is_some_and(|n| n.reversed() == "test.a"));
+        let mut got = Vec::new();
+        for (_, r) in exclusions_at(
+            "test.a",
+            at_name.map(|i| (&rules[i], &effects[i], exceptions(feeds[i]))),
+        ) {
+            if !got.contains(&r) {
+                got.push(r);
+            }
+        }
+        assert_eq!(got, want, "{lines:?}");
+        held += got.len();
+    }
+    assert!(held > 500, "{held}");
+}
+
+/// One feed whose blocks carry an exclusion each, below as many names as it has conditions: each name
+/// has another two. What is left of them can be written.
+#[test]
+fn combinations_of_an_exclusion_and_a_condition_can_be_written() {
+    const N: usize = 513;
+    let mut lines: Vec<String> = (0..N).map(|j| format!("@@||d{j}.test^|")).collect();
+    for (i, j) in (0..N * N).map(|n| (n / N, n % N)) {
+        lines.push(format!("||c{i}.d{j}.test^"));
+        lines.push(format!("||c{i}.d{j}.test^$important,denyallow=a{i}.aa"));
+    }
+    let rules = parse_rules(&lines);
+    let feeds = vec!["x"; rules.len()];
+    let mut co = CompileOptions::new(BundlePurpose::Block, Some(psl()));
+    co.feeds = Some(&feeds);
+    let c = compile_rules(&rules, &co);
+    build(&c, &BuildOptions::new("adm", BundlePurpose::Block)).unwrap();
+    assert!((1..N * N).contains(&c.past_rich.len()), "{}", c.past_rich.len());
+}
+
+/// Beside other rules that nearly fill the segment, the same combinations leave out nothing while the
+/// bundle can still be written with them.
+#[test]
+fn combinations_that_can_still_be_written_are_all_kept() {
+    let names: String = (0..500).map(|i| format!("|k{i}.aa")).collect();
+    let mut lines: Vec<String> = (0..1_015)
+        .map(|i| format!("||r{i}.example^$denyallow=z{i}.aa{names},dnsrewrite=10.0.0.1"))
+        .collect();
+    lines.extend((0..120).map(|j| format!("@@||d{j}.test^|")));
+    for (i, j) in (0..14_400).map(|n| (n / 120, n % 120)) {
+        lines.push(format!("||c{i}.d{j}.test^"));
+        lines.push(format!("||c{i}.d{j}.test^$important,denyallow=a{i}.aa"));
+    }
+    let rules = parse_rules(&lines);
+    let feeds = vec!["x"; rules.len()];
+    let mut co = CompileOptions::new(BundlePurpose::Block, Some(psl()));
+    co.feeds = Some(&feeds);
+    let c = compile_rules(&rules, &co);
+    assert!(c.past_rich.is_empty() && c.cuts.is_empty());
+    build(&c, &BuildOptions::new("adm", BundlePurpose::Block)).unwrap();
+}

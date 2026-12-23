@@ -590,12 +590,17 @@ impl LocalExceptions {
         self.by_name.keys().flat_map(|k| ancestors(k))
     }
 
+    /// The names whose exceptions the blocks below them carry.
+    pub fn carried_from(&self) -> impl Iterator<Item = &str> {
+        let carries = |n: &Named| matches!(n.reach, Reach::Ordinary(_) | Reach::Glob { .. });
+        let names = self.by_name.iter().filter(move |(_, v)| v.iter().any(carries));
+        names.map(|(k, _)| k.as_str())
+    }
+
     /// The conditions of the blocks that carry exclusions only from exceptions above them, which all
     /// the blocks below one exception's name share.
     pub fn carried_below(&self) -> impl Iterator<Item = RichRule> + '_ {
-        let carries = |n: &Named| matches!(n.reach, Reach::Ordinary(_) | Reach::Glob { .. });
-        let names = self.by_name.iter().filter(move |(_, v)| v.iter().any(carries));
-        names.flat_map(move |(k, _)| {
+        self.carried_from().flat_map(move |k| {
             // No name has this label, so no exception is at it or below it.
             let below = format!("{k}.\0");
             [
