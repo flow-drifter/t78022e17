@@ -75,6 +75,23 @@ pub fn register(reg: &AdminRegistry) {
     });
 }
 
+/// Each listener with the certificate it serves now: a certificate changes without a listener pass,
+/// so its state isn't kept with the listeners'.
+fn listeners(edge: &Edge) -> Vec<Value> {
+    edge.dns
+        .listeners
+        .status()
+        .iter()
+        .map(|l| {
+            let mut v = json!(l);
+            if let Some(slot) = edge.dns.certs.slot(&l.id) {
+                v["tls"] = slot.status();
+            }
+            v
+        })
+        .collect()
+}
+
 /// `picket-edge status`: versions, core session, listeners, bundles, memory, spool, firewall.
 pub fn status(edge: &Edge) -> Value {
     let state = edge.state.get();
@@ -111,7 +128,7 @@ pub fn status(edge: &Edge) -> Value {
         "ready_version": state.ready_version,
         "core": &**edge.session.load(),
         "convergence": convergence,
-        "listeners": &*edge.dns.listeners.status(),
+        "listeners": listeners(edge),
         "upstreams": edge.dns.pool.status(),
         "dns_cache": {
             "entries": edge.dns.resolver.cache.len(),

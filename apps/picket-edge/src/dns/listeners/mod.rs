@@ -74,8 +74,6 @@ pub struct ListenerStatus {
     pub state: ListenerState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tls: Option<serde_json::Value>,
 }
 
 /// What each listener allows its clients.
@@ -675,15 +673,6 @@ impl ListenerManager {
     }
 }
 
-fn tls_status(slot: Option<&Arc<CertSlot>>) -> Option<serde_json::Value> {
-    let served = slot?.served();
-    let mut v = serde_json::to_value(&*served.info).unwrap_or_default();
-    if let Some(o) = v.as_object_mut() {
-        o.insert("has_cert".into(), served.key.is_some().into());
-    }
-    Some(v)
-}
-
 /// The workers' count (edge.md §1: `min(ncpu, 4)`), one UDP socket each.
 pub fn workers() -> usize {
     tokio::runtime::Handle::try_current()
@@ -1255,7 +1244,6 @@ fn bind_desired_listeners(
             local: None,
             state: ListenerState::Bound,
             error: None,
-            tls: tls_status(slots.get(&spec.id)),
         };
         let Some(addr) = effective_bind(edge, spec) else {
             st.state = ListenerState::Failed;

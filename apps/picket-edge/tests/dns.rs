@@ -2307,6 +2307,12 @@ async fn managed_certificates_renew_and_survive_restarts() {
         })
         .await
     );
+    // `status` shows the certificate served now, though no listener was bound again since.
+    let status = picket_edge::commands::status(&edge);
+    let tls = &status["listeners"][1]["tls"];
+    assert_eq!(tls["has_cert"], true, "{tls}");
+    assert_eq!(tls["not_before"], "2026-11-01T00:00:00+00:00", "{tls}");
+    assert!(status["listeners"][0].get("tls").is_none(), "plain DNS has none");
     let n = env.core.with(|s| s.csrs.len());
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(
