@@ -12,9 +12,9 @@
 //! `safety_finding` (per reference bundle and feed) or `allow_override` (per allow and block
 //! bundle). It resolves on its own once any of these stops holding ([`holds`]): its block bundle
 //! exists and holds the feed taking the entry's rule type (or the feed remains unassigned);
-//! the feed lists the entry; `settings.safety_checks` selects the reference bundle for the feed's
-//! category (or some profile pairs the allow bundle with the block bundle); some feed of the
-//! reference or allow bundle matches it.
+//! the feed lists the entry, and the build compiles it ([`Compiled`]); `settings.safety_checks`
+//! selects the reference bundle for the feed's category (or some profile pairs the allow bundle
+//! with the block bundle); some feed of the reference or allow bundle matches it.
 //!
 //! **When:** a block bundle's build checks every key it changed and, when IP rules may have
 //! changed, its IP rules ([`WarnCheck`], build steps before assembly); after the build, a build
@@ -39,8 +39,8 @@
 //!
 //! Matching reads the warn or allow bundle's keyed rules into memory (at most
 //! [`MAX_MATCHER_KEYS`]; past it the check is skipped and logged), its patterns through the
-//! reference matcher, and its IP rules as a range index. `$badfilter` inside a warninglist is not
-//! applied (a warninglist only warns).
+//! reference matcher, and its IP rules as a range index. `$badfilter` inside such a bundle applies
+//! to its patterns only, not to its keyed rules and addresses: a warninglist only warns.
 //!
 //! **Whether a check ran** (UI need A-42; core.db `safety_checks`): a build's check, once it has
 //! checked every changed key, and a re-check, once it has checked a warn or allow bundle against
@@ -51,20 +51,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::BuildHasher;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use picket_rules::badfilter::BadfilterEffect;
+use picket_rules::exclusion::next_left;
 use picket_rules::ip::IpRange;
 use picket_rules::name::reverse_dotted;
-use picket_rules::{BundleMatcher, Flags, Kind};
+use picket_rules::{BundleMatcher, Flags, Kind, Rule};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
 use super::BuildCx;
 use super::compile::EntityCut;
 use super::keyset::BuildKeys;
-use super::source::View;
+use super::source::{LocalByFeed, Row, View, badfilter_effects};
 use super::spec::{self, Member, Runs, Spec};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::{BundlePurpose, FeedFormat, Model, Tier};
@@ -728,6 +729,93 @@ pub fn concerned(model: &Model, bundle: &str) -> (BTreeMap<String, BTreeSet<Stri
     (warn, allow)
 }
 
+/// Which of a block bundle's rules its build compiles: not a rule that a `$badfilter` rule or an
+/// exception of its feed cancels whole, nor one whose `$denyallow` entity doesn't fit.
+struct Compiled {
+    local: Option<Arc<LocalByFeed>>,
+    entities: EntityCut,
+}
+
+impl Compiled {
+    fn of(view: &View<'_>, c: &Connection) -> Result<Compiled> {
+        let mut compiled = Compiled {
+            local: view.local_exceptions(c, &mut 0)?.map(|(l, _)| Arc::new(l)),
+            entities: EntityCut::default(),
+        };
+        // Feeds in no bundle share no cap.
+        if view.spec.id != UNASSIGNED_TARGET {
+            compiled.entities = EntityCut::of(view, c)?;
+        }
+        Ok(compiled)
+    }
+
+    /// The blocks of names or of addresses (`by`) the build compiles, for some queries at least, of
+    /// `rows`: every rule of the feeds it is asked about at one key. A rule for one address is both,
+    /// and an exception can lift one and leave the other.
+    fn blocks(&self, spec: &Spec, by: By, rows: Vec<Row>) -> Vec<Row> {
+        let past = self.entities.left_out(spec.purpose, &rows);
+        let effects = badfilter_effects(spec.isolates_feeds(), &rows);
+        rows.into_iter()
+            .zip(effects)
+            .enumerate()
+            .filter(|(i, (r, effect))| {
+                !(r.rule.is_badfilter()
+                    || r.rule.is_exception()
+                    || past.contains(i)
+                    || matches!(effect, BadfilterEffect::Removed { .. }))
+                    && self.stands(&r.rule, &r.feed, by)
+            })
+            .map(|(_, (r, _))| r)
+            .collect()
+    }
+
+    /// True when `rule` blocks a name or an address (`by`) that no exception of its feed exempts.
+    fn stands(&self, rule: &Rule, feed: &str, by: By) -> bool {
+        let own = self.local.as_ref().and_then(|l| l.get(feed));
+        match by {
+            By::Name => rule
+                .fold()
+                .is_some_and(|f| own.is_none_or(|e| e.apply(rule, &f.key, f.rich).is_some())),
+            By::Address => rule.ip_range().is_some_and(|range| {
+                own.zip(rule.level())
+                    .is_none_or(|(e, level)| rule.is_rewrite() || next_left(e.exempt(level), range).is_some())
+            }),
+        }
+    }
+}
+
+/// How a reference or allow bundle meets a block.
+#[derive(Clone, Copy)]
+enum By {
+    Name,
+    Address,
+}
+
+/// A block bundle as a check reads it.
+#[derive(Clone)]
+struct Held {
+    spec: Spec,
+    /// Its feeds' current runs, kept readable.
+    snapshot: entries::Snapshot,
+    compiled: Arc<Compiled>,
+}
+
+impl Held {
+    fn of(c: &Connection, entries: &Entries, spec: Spec) -> Result<Held> {
+        let snapshot = spec::snapshot(entries, &spec);
+        let compiled = Arc::new(Compiled::of(&View::new(entries, &spec, &snapshot.runs), c)?);
+        Ok(Held {
+            spec,
+            snapshot,
+            compiled,
+        })
+    }
+
+    fn view(&self, entries: &Entries) -> View<'_> {
+        View::new(entries, &self.spec, &self.snapshot.runs)
+    }
+}
+
 /// Where a block bundle's IP rules are being read: member index (among those taking `ip`
 /// rules) and the place in its IP rules.
 #[derive(Clone, Debug)]
@@ -820,6 +908,7 @@ pub struct WarnCheck {
     ip_at: IpAt,
     model: Arc<Model>,
     ordered: Option<OrderedEntries>,
+    compiled: Arc<Compiled>,
 }
 
 impl WarnCheck {
@@ -833,6 +922,15 @@ impl WarnCheck {
         if warn.is_empty() && allow.is_empty() {
             return Ok(None);
         }
+        let (entries, spec, runs) = (cx.entries.clone(), ctx.spec.clone(), ctx.runs.clone());
+        let entities = cx
+            .db
+            .read(move |c| EntityCut::of(&View::new(&entries, &spec, &runs), c))
+            .await?;
+        let compiled = Compiled {
+            local: ctx.wide.local.clone(),
+            entities,
+        };
         let mut ids: Vec<String> = warn.keys().cloned().collect();
         ids.extend(allow.into_iter().filter(|a| !warn.contains_key(a)));
         Ok(Some(WarnCheck {
@@ -848,10 +946,12 @@ impl WarnCheck {
             sources: Vec::new(),
             cursor: String::new(),
             keys_done: false,
-            ip_too: ctx.touched.ip || ctx.mode != super::build::Mode::Incremental,
+            // As the build's own IP pass: another entity cut can add or remove an address rule.
+            ip_too: ctx.touched.ip || ctx.wide_changed || ctx.mode != super::build::Mode::Incremental,
             ip_at: IpAt::START,
             model: Arc::new(model),
             ordered: None,
+            compiled: Arc::new(compiled),
         }))
     }
 }
@@ -920,7 +1020,7 @@ async fn check_keys_step(
     let keyset = cx.keys.clone();
     let fresh = ctx.mode == super::build::Mode::Fresh;
     let ordered_in = w.ordered.take();
-    let open = w.open.clone();
+    let (open, compiled) = (w.open.clone(), w.compiled.clone());
     let (ops, last, ordered_back) = cx
         .db
         .read(move |c| {
@@ -936,7 +1036,7 @@ async fn check_keys_step(
                     None => ordered.insert(view.open_ordered()?),
                 };
                 for k in &keys {
-                    check_key_ordered(c, ord, &view, &matchers, &warn, &open, k, &mut ops)?;
+                    check_key_ordered(c, ord, &view, &compiled, &matchers, &warn, &open, k, &mut ops)?;
                 }
             }
             let last = (keys.len() >= KEYS_PER_STEP)
@@ -969,11 +1069,11 @@ async fn check_ips_step(
     w: &mut WarnCheck,
     matchers: Arc<BTreeMap<String, Option<Matcher>>>,
 ) -> Result<bool> {
-    let (spec, runs, bundle) = (ctx.spec.clone(), ctx.runs.clone(), ctx.spec.id.clone());
+    let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
     let entries = cx.entries.clone();
     let warn = w.warn.clone();
     let at = w.ip_at.clone();
-    let open = w.open.clone();
+    let (open, compiled) = (w.open.clone(), w.compiled.clone());
     let (ops, next) = cx
         .db
         .read(move |c| {
@@ -981,7 +1081,7 @@ async fn check_ips_step(
             let (rows, next) = ip_rules_page(c, &view, at)?;
             let ms: Vec<&Matcher> = matchers.values().flatten().collect();
             let mut ops = Vec::new();
-            check_ip_rows(c, &view, &bundle, &ms, &warn, &open, &rows, &mut ops)?;
+            check_ip_rows(c, &view, &compiled, &ms, &warn, &open, &rows, &mut ops)?;
             Ok::<_, anyhow::Error>((ops, next))
         })
         .await?;
@@ -1442,24 +1542,19 @@ async fn apply_ops(cx: &BuildCx, ops: Vec<WarnOp>) -> Result<()> {
     Ok(())
 }
 
-/// Collects live block rows with an IP range (`IpLiteral` or `IpRange`) for `value` per feed.
+/// The blocks of an address or range among the rules stored as `value` that the build compiles, one
+/// per feed.
 fn ip_rows_for_value(
-    src: &mut OrderedEntries,
+    c: &Connection,
     view: &View<'_>,
+    compiled: &Compiled,
     value: &str,
-) -> Result<BTreeMap<String, super::source::Row>> {
-    let mut bad = 0u64;
-    let mut out: BTreeMap<String, super::source::Row> = BTreeMap::new();
-    src.at_key(value, false, &mut |_, e| {
-        if let Some(row) = view.row_of(e, &mut bad)
-            && !row.rule.is_badfilter()
-            && !row.rule.is_exception()
-            && row.rule.ip_range().is_some()
-        {
-            out.entry(row.feed.clone()).or_insert(row);
-        }
-        ControlFlow::Continue(())
-    })?;
+) -> Result<BTreeMap<String, Row>> {
+    let rows = compiled.blocks(view.spec, By::Address, view.stored_at(c, value, None, &mut 0)?);
+    let mut out: BTreeMap<String, Row> = BTreeMap::new();
+    for row in rows {
+        out.entry(row.feed.clone()).or_insert(row);
+    }
     Ok(out)
 }
 
@@ -1473,6 +1568,7 @@ fn check_key_ordered(
     c: &Connection,
     src: &mut OrderedEntries,
     view: &View<'_>,
+    compiled: &Compiled,
     matchers: &BTreeMap<String, Option<Matcher>>,
     warn: &BTreeMap<String, BTreeSet<String>>,
     open: &OpenWarnings,
@@ -1493,17 +1589,14 @@ fn check_key_ordered(
         return Ok(());
     }
     let mut bad = 0u64;
-    let rows = view.key_rules_ordered(src, key, &mut bad)?;
-    // Feeds listing the key with a keyed block (not an exception).
-    let mut listing: BTreeMap<String, &super::source::Row> = BTreeMap::new();
+    let rows = compiled.blocks(view.spec, By::Name, view.key_rules_ordered(src, key, &mut bad)?);
+    // Feeds with a keyed block of the key.
+    let mut listing: BTreeMap<String, &Row> = BTreeMap::new();
     for r in &rows {
-        if r.rule.is_badfilter() || r.rule.is_exception() {
-            continue;
-        }
         listing.entry(r.feed.clone()).or_insert(r);
     }
     let ip_listing = if hits.iter().any(|(_, _, _, ip)| ip.is_some()) {
-        ip_rows_for_value(src, view, &value)?
+        ip_rows_for_value(c, view, compiled, &value)?
     } else {
         BTreeMap::new()
     };
@@ -1545,50 +1638,38 @@ fn check_key_ordered(
     Ok(())
 }
 
-enum IpKeyedOutcome {
-    /// Row `r` itself (`Kind::IpLiteral`) matches `m` by domain key.
-    HoldOwn(String),
-    /// Another keyed entry in the same feed matches `m` for `value`: keep it without overwriting `raw`.
-    KeepOther,
-    /// No keyed match exists for `value` in `r.feed`.
-    NoMatch,
+/// One feed's rules for one address or range: those the build compiles, by entry id.
+struct AddressGroup {
+    feed: String,
+    /// The key they are stored under.
+    key: String,
+    modes: ListedModes,
+    names: HashSet<i64>,
+    addresses: HashSet<i64>,
 }
 
-/// Checks whether a row in `check_ip_rows` also has a valid keyed match against `m` (either because
-/// the row itself is `Kind::IpLiteral`, or because the same feed also lists a keyed rule at `value`).
-fn ip_row_keyed_outcome(
-    c: &Connection,
-    view: &View<'_>,
-    m: &Matcher,
-    r: &super::source::Row,
-    range: &IpRange,
-    value: &str,
-) -> Result<IpKeyedOutcome> {
-    let keyed_domain = if range.v4 && range.first == range.last {
-        Some(reverse_dotted(value))
-    } else {
-        picket_rules::RuleName::parse(value).ok().map(|n| n.reversed())
-    };
-    let Some(by_feed) = keyed_domain.and_then(|k| m.matches_key(&k)) else {
-        return Ok(IpKeyedOutcome::NoMatch);
-    };
-    if r.rule.kind == Kind::IpLiteral {
-        return Ok(IpKeyedOutcome::HoldOwn(by_feed));
+impl AddressGroup {
+    /// The group of row `r`, whose range is written `value`.
+    fn of(
+        c: &Connection,
+        view: &View<'_>,
+        compiled: &Compiled,
+        r: &Row,
+        value: &str,
+    ) -> Result<AddressGroup> {
+        let rows = view.stored_at(c, &r.order.key, Some(&r.feed), &mut 0)?;
+        let ids = |by, rows| {
+            let blocks = compiled.blocks(view.spec, by, rows);
+            blocks.into_iter().map(|b| b.entry_id).collect()
+        };
+        Ok(AddressGroup {
+            feed: r.feed.clone(),
+            key: r.order.key.clone(),
+            modes: listed_modes(c, view, compiled, &r.feed, value)?,
+            names: ids(By::Name, rows.clone()),
+            addresses: ids(By::Address, rows),
+        })
     }
-    let Some(member) = view.spec.member(&r.feed) else {
-        return Ok(IpKeyedOutcome::NoMatch);
-    };
-    let types = view.spec.compiled_types(member);
-    let run = view
-        .feeds()
-        .find_map(|(f, run)| (f == r.feed).then_some(run))
-        .unwrap_or(0);
-    let modes = listed_modes(&view.entries().open(c), &r.feed, run, value, &types)?;
-    Ok(if modes.keyed {
-        IpKeyedOutcome::KeepOther
-    } else {
-        IpKeyedOutcome::NoMatch
-    })
 }
 
 /// A page of the block bundle's IP rules against the matchers' ranges. A rule that left its feed
@@ -1596,21 +1677,22 @@ fn ip_row_keyed_outcome(
 /// [`check_key_ordered`].
 #[expect(
     clippy::too_many_arguments,
-    reason = "check step's connection, view, bundle, matchers, open warnings, rows and ops"
+    reason = "check step's connection, view, matchers, open warnings, rows and ops"
 )]
 fn check_ip_rows(
     c: &Connection,
     view: &View<'_>,
-    bundle: &str,
+    compiled: &Compiled,
     matchers: &[&Matcher],
     warn: &BTreeMap<String, BTreeSet<String>>,
     open: &OpenWarnings,
-    rows: &[super::source::Row],
+    rows: &[Row],
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
     if matchers.iter().all(|m| m.ips.is_empty()) {
         return Ok(());
     }
+    let mut group: Option<AddressGroup> = None;
     for r in rows {
         if r.rule.is_badfilter() || r.rule.is_exception() {
             continue;
@@ -1625,11 +1707,24 @@ fn check_ip_rows(
             // A keyed match comes first, then an address match: the precedence of
             // [`check_key_ordered`], so a recheck and an incremental build of either rule type
             // name the same feed of the warn or allow bundle (#64).
-            let hit = match ip_row_keyed_outcome(c, view, m, r, &range, &value)? {
-                IpKeyedOutcome::HoldOwn(by_feed) => Some(by_feed),
-                IpKeyedOutcome::KeepOther => continue,
-                IpKeyedOutcome::NoMatch => m.matches_ip(&range),
+            let by_name = value_key(&value).and_then(|k| m.matches_key(&k));
+            let by_address = m.matches_ip(&range);
+            if by_name.is_none() && by_address.is_none() && !open.has(m, &value, &r.feed) {
+                continue;
+            }
+            // Rules for one address follow one another, and a page can part them: read whole, once.
+            let at = match &group {
+                Some(g) if g.feed == r.feed && g.key == r.order.key => g,
+                _ => group.insert(AddressGroup::of(c, view, compiled, r, &value)?),
             };
+            let (hit, stands) = match by_name {
+                Some(f) if at.modes.keyed => (Some(f), &at.names),
+                _ => (by_address.filter(|_| at.modes.ip), &at.addresses),
+            };
+            if hit.is_some() && !stands.contains(&r.entry_id) {
+                // Another rule of the feed holds the warning.
+                continue;
+            }
             match hit {
                 Some(by_feed) => {
                     let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
@@ -1640,7 +1735,7 @@ fn check_ip_rows(
                         value,
                         feed: r.feed.clone(),
                         raw,
-                        bundle: bundle.to_string(),
+                        bundle: view.spec.id.clone(),
                     });
                 }
                 None if open.has(m, &value, &r.feed) => ops.push(WarnOp::Clear {
@@ -1648,7 +1743,7 @@ fn check_ip_rows(
                     by_bundle: id.clone(),
                     value,
                     feed: r.feed.clone(),
-                    bundle: bundle.to_string(),
+                    bundle: view.spec.id.clone(),
                 }),
                 None => {}
             }
@@ -2117,8 +2212,8 @@ pub struct RecheckJob {
     /// How loading the current warn or allow bundle ended, recorded for its block bundles once
     /// they are checked (A-42).
     outcome: Option<Checked>,
-    /// The block bundle being checked: its spec and snapshot.
-    block: Option<(Spec, entries::Snapshot)>,
+    /// The block bundle being checked.
+    block: Option<Held>,
     /// Persistent ordered reader reused across `RStage::Keyed` steps for the active block bundle.
     keyed_src: Option<OrderedEntries>,
 }
@@ -2165,14 +2260,14 @@ impl RecheckJob {
     }
 
     /// The block bundle `b` of matcher `m`, with its snapshot taken when it starts.
-    fn block(&mut self, m: usize, b: usize) -> Result<Option<(Spec, Runs, String)>> {
+    async fn block(&mut self, m: usize, b: usize) -> Result<Option<Held>> {
         let Some((by, bs)) = self.ids.get(m) else {
             return Ok(None);
         };
         let Some(id) = bs.get(b).cloned() else {
             return Ok(None);
         };
-        if self.block.as_ref().is_none_or(|(s, _)| s.id != id) {
+        if self.block.as_ref().is_none_or(|h| h.spec.id != id) {
             let model = self.model()?;
             let spec = if id == UNASSIGNED_TARGET {
                 let feeds = eligible_unassigned_warn_feeds(&model, by);
@@ -2186,10 +2281,10 @@ impl RecheckJob {
                 };
                 Spec::of(def, &model)
             };
-            let snapshot = spec::snapshot(&self.cx.entries, &spec);
-            self.block = Some((spec, snapshot));
+            let entries = self.cx.entries.clone();
+            self.block = Some(self.cx.db.read(move |c| Held::of(c, &entries, spec)).await?);
         }
-        Ok(self.block.clone().map(|(s, r)| (s, r.runs, id)))
+        Ok(self.block.clone())
     }
 
     /// The stage after block bundle `b` of matcher `m`.
@@ -2211,7 +2306,7 @@ impl RecheckJob {
     fn recheck_keyed_batch(
         c: &Connection,
         view: &View<'_>,
-        block: &str,
+        compiled: &Compiled,
         matcher: &Matcher,
         warn: &BTreeMap<String, BTreeSet<String>>,
         mut ordered: Option<OrderedEntries>,
@@ -2244,7 +2339,7 @@ impl RecheckJob {
                     KEYS_PER_STEP - checked,
                 )?;
                 for d in &page {
-                    check_key_one_ordered(c, ord, view, block, matcher, warn, d, &mut ops)?;
+                    check_key_one_ordered(c, ord, view, compiled, matcher, warn, d, &mut ops)?;
                 }
                 checked += page.len();
                 below = next;
@@ -2258,7 +2353,7 @@ impl RecheckJob {
                     Some(o) => o,
                     None => ordered.insert(view.open_ordered()?),
                 };
-                check_key_one_ordered(c, ord, view, block, matcher, warn, k, &mut ops)?;
+                check_key_one_ordered(c, ord, view, compiled, matcher, warn, k, &mut ops)?;
             }
             checked += 1;
             after = k.clone();
@@ -2271,7 +2366,7 @@ impl RecheckJob {
     fn recheck_patterns_batch(
         c: &Connection,
         view: &View<'_>,
-        block: &str,
+        compiled: &Compiled,
         matcher: &Matcher,
         warn: &BTreeMap<String, BTreeSet<String>>,
         (feed, cursor): (usize, Option<KeyCursor>),
@@ -2315,7 +2410,7 @@ impl RecheckJob {
             if key == prev_key {
                 continue;
             }
-            check_key_one(c, view, block, matcher, warn, &key, &mut ops)?;
+            check_key_one(c, view, compiled, matcher, warn, &key, &mut ops)?;
             prev_key = key;
         }
         let next = match page.next {
@@ -2419,7 +2514,7 @@ impl RecheckJob {
                 }
             }
             RStage::Keyed { m, b, after, below } => {
-                let Some((spec, runs, block)) = self.block(m, b)? else {
+                let Some(held) = self.block(m, b).await? else {
                     let next = self.next_block(m, b);
                     return Ok(self.set(next));
                 };
@@ -2431,12 +2526,12 @@ impl RecheckJob {
                     .cx
                     .db
                     .read(move |c| {
-                        let view = View::new(&entries, &spec, &runs);
-                        let (warn, _) = concerned_for(&model, &block);
+                        let view = held.view(&entries);
+                        let (warn, _) = concerned_for(&model, &held.spec.id);
                         Self::recheck_keyed_batch(
                             c,
                             &view,
-                            &block,
+                            &held.compiled,
                             &matcher,
                             &warn,
                             ordered_in,
@@ -2470,7 +2565,7 @@ impl RecheckJob {
                 }
             }
             RStage::Patterns { m, b, feed, cursor } => {
-                let Some((spec, runs, block)) = self.block(m, b)? else {
+                let Some(held) = self.block(m, b).await? else {
                     let next = self.next_block(m, b);
                     return Ok(self.set(next));
                 };
@@ -2481,9 +2576,16 @@ impl RecheckJob {
                     .cx
                     .db
                     .read(move |c| {
-                        let view = View::new(&entries, &spec, &runs);
-                        let (warn, _) = concerned_for(&model, &block);
-                        Self::recheck_patterns_batch(c, &view, &block, &matcher, &warn, (feed, cursor))
+                        let view = held.view(&entries);
+                        let (warn, _) = concerned_for(&model, &held.spec.id);
+                        Self::recheck_patterns_batch(
+                            c,
+                            &view,
+                            &held.compiled,
+                            &matcher,
+                            &warn,
+                            (feed, cursor),
+                        )
                     })
                     .await?;
                 apply_ops(
@@ -2503,7 +2605,7 @@ impl RecheckJob {
                 }
             }
             RStage::Ips { m, b, at } => {
-                let Some((spec, runs, block)) = self.block(m, b)? else {
+                let Some(held) = self.block(m, b).await? else {
                     let next = self.next_block(m, b);
                     return Ok(self.set(next));
                 };
@@ -2518,13 +2620,22 @@ impl RecheckJob {
                     .cx
                     .db
                     .read(move |c| {
-                        let view = View::new(&entries, &spec, &runs);
-                        let (warn, _) = concerned_for(&model, &block);
+                        let view = held.view(&entries);
+                        let (warn, _) = concerned_for(&model, &held.spec.id);
                         let (rows, next) = ip_rules_page(c, &view, at)?;
                         let mut ops = Vec::new();
                         // Holds only: the resolve stage ends the open warnings that went.
                         let none = OpenWarnings::default();
-                        check_ip_rows(c, &view, &block, &[&*matcher], &warn, &none, &rows, &mut ops)?;
+                        check_ip_rows(
+                            c,
+                            &view,
+                            &held.compiled,
+                            &[&*matcher],
+                            &warn,
+                            &none,
+                            &rows,
+                            &mut ops,
+                        )?;
                         Ok::<_, anyhow::Error>((ops, next))
                     })
                     .await?;
@@ -2573,12 +2684,7 @@ impl RecheckJob {
                         let last = (open.len() >= OPEN_PER_STEP)
                             .then(|| open.last().map(|o| o.id))
                             .flatten();
-                        let mut ops = Vec::new();
-                        for o in open {
-                            if !holds(c, &entries, &model, Some(matcher.as_deref()), &o)? {
-                                ops.push(o.clear());
-                            }
-                        }
+                        let ops = ended(c, &entries, &model, Some(matcher.as_deref()), open)?;
                         Ok::<_, anyhow::Error>((ops, last))
                     })
                     .await?;
@@ -2600,16 +2706,12 @@ impl RecheckJob {
                         .cx
                         .db
                         .read(move |c| {
-                            let open = open_page(c, "by_bundle_id", None, cursor)?;
+                            let mut open = open_page(c, "by_bundle_id", None, cursor)?;
                             let last = (open.len() >= OPEN_PER_STEP)
                                 .then(|| open.last().map(|o| o.id))
                                 .flatten();
-                            let mut ops = Vec::new();
-                            for o in open {
-                                if !checked.contains(&o.by_bundle) && !holds(c, &entries, &model, None, &o)? {
-                                    ops.push(o.clear());
-                                }
-                            }
+                            open.retain(|o| !checked.contains(&o.by_bundle));
+                            let ops = ended(c, &entries, &model, None, open)?;
                             Ok::<_, anyhow::Error>((ops, last))
                         })
                         .await?;
@@ -2742,12 +2844,7 @@ impl ResolveJob {
                 let last = (open.len() >= OPEN_PER_STEP)
                     .then(|| open.last().map(|o| o.id))
                     .flatten();
-                let mut ops = Vec::new();
-                for o in open {
-                    if !holds(c, &entries, &model, None, &o)? {
-                        ops.push(o.clear());
-                    }
-                }
+                let ops = ended(c, &entries, &model, None, open)?;
                 Ok::<_, anyhow::Error>((ops, last))
             })
             .await?;
@@ -2845,17 +2942,38 @@ fn open_page(
     }
 }
 
-/// True while an open warning still holds (bundles.md §3): its block bundle exists and holds the
-/// feed with the entry's rule type, the feed lists the entry, the feed's `safety_check_against` names the warn
-/// bundle (or some profile pairs the allow bundle with the block bundle), and the warn or allow
-/// bundle matches it. `m`: `None` skips the match (a structural re-check); `Some(None)` when the
-/// bundle is gone or too large to load; `Some(Some(m))` its matcher.
+/// The ends of those among the `open` warnings that no longer hold; `m`: as [`holds`] takes it. One
+/// block bundle's rules are held at a time.
+fn ended(
+    c: &Connection,
+    entries: &Entries,
+    model: &Model,
+    m: Option<Option<&Matcher>>,
+    mut open: Vec<OpenWarning>,
+) -> Result<Vec<WarnOp>> {
+    open.sort_by(|a, b| (&a.bundle, &a.feed).cmp(&(&b.bundle, &b.feed)));
+    let (mut ops, mut read) = (Vec::new(), None);
+    for o in open {
+        if !holds(c, entries, model, m, &o, &mut read)? {
+            ops.push(o.clear());
+        }
+    }
+    Ok(ops)
+}
+
+/// True while an open warning still holds: its block bundle exists and holds the feed with the
+/// entry's rule type, the feed lists the entry and the build compiles it, the settings check the
+/// feed's category against the warn bundle (or some profile pairs the allow bundle with the block
+/// bundle), and the warn or allow bundle matches it. `m`: `None` skips the match (a structural
+/// re-check); `Some(None)` when the bundle is gone or too large to load; `Some(Some(m))` its matcher.
+/// `read`: the last block bundle read.
 fn holds(
     c: &Connection,
     entries: &Entries,
     model: &Model,
     m: Option<Option<&Matcher>>,
     o: &OpenWarning,
+    read: &mut Option<(String, Held)>,
 ) -> Result<bool> {
     let Some(bundle) = o.bundle.as_deref() else {
         return Ok(false);
@@ -2872,24 +2990,14 @@ fn holds(
     {
         return Ok(false);
     }
-    let types: Vec<picket_rules::RuleType> = if bundle == UNASSIGNED_TARGET {
+    let spec = if bundle == UNASSIGNED_TARGET {
         if o.kind != "warn" {
             return Ok(false);
         }
         if !eligible_unassigned_warn_feeds(model, &o.by_bundle).contains(&o.feed) {
             return Ok(false);
         }
-        let Some(fdef) = model.feeds.get(&o.feed) else {
-            return Ok(false);
-        };
-        let mut ts = Vec::new();
-        if fdef.modes.dns.mode != crate::config::model::Mode::Drop {
-            ts.push(picket_rules::RuleType::Dns);
-        }
-        if fdef.modes.ip.mode != crate::config::model::Mode::Drop {
-            ts.push(picket_rules::RuleType::Ip);
-        }
-        ts
+        unassigned_spec(model, &BTreeSet::from([o.feed.clone()]))
     } else {
         let Some(def) = model
             .bundles
@@ -2908,13 +3016,19 @@ fn holds(
             return Ok(false);
         }
         // The block bundle holds the feed, with the rule types it takes from it.
-        let spec = Spec::of(def, model);
-        let Some(member) = spec.member(&o.feed) else {
-            return Ok(false);
-        };
-        spec.compiled_types(member)
+        Spec::of(def, model)
     };
-    let modes = listed_modes(&entries.open(c), &o.feed, entries::HEAD, &o.value, &types)?;
+    if spec.member(&o.feed).is_none() {
+        return Ok(false);
+    }
+    // Each unassigned feed is read alone.
+    let alone = (bundle == UNASSIGNED_TARGET).then_some(o.feed.as_str());
+    let id = format!("{bundle}/{}", alone.unwrap_or_default());
+    let held = match read {
+        Some((read_id, held)) if *read_id == id => held,
+        _ => &mut read.insert((id, Held::of(c, entries, spec)?)).1,
+    };
+    let modes = listed_modes(c, &held.view(entries), &held.compiled, &o.feed, &o.value)?;
     if !modes.any() {
         return Ok(false);
     }
@@ -2927,16 +3041,7 @@ fn holds(
         return Ok(true);
     };
     let ip_match = modes.ip && IpRange::from_text(&o.value).is_some_and(|r| m.matches_ip(&r).is_some());
-    let key_match = modes.keyed
-        && picket_rules::RuleName::parse(&o.value)
-            .ok()
-            .map(|n| n.reversed())
-            .or_else(|| {
-                IpRange::from_text(&o.value)
-                    .filter(|r| r.v4 && r.first == r.last)
-                    .map(|_| reverse_dotted(&o.value))
-            })
-            .is_some_and(|k| m.matches_key(&k).is_some());
+    let key_match = modes.keyed && value_key(&o.value).is_some_and(|k| m.matches_key(&k).is_some());
     Ok(ip_match || key_match)
 }
 
@@ -2944,13 +3049,13 @@ fn holds(
 /// reader.
 #[expect(
     clippy::too_many_arguments,
-    reason = "re-check step's connection, persistent reader, view, bundle, matcher and ops"
+    reason = "re-check step's connection, persistent reader, view, matcher and ops"
 )]
 fn check_key_one_ordered(
     c: &Connection,
     src: &mut OrderedEntries,
     view: &View<'_>,
-    bundle: &str,
+    compiled: &Compiled,
     m: &Matcher,
     warn: &BTreeMap<String, BTreeSet<String>>,
     key: &str,
@@ -2959,11 +3064,11 @@ fn check_key_one_ordered(
     let hit = m.matches_key(key);
     let Some(by_feed) = hit else { return Ok(()) };
     let mut bad = 0u64;
-    let rows = view.key_rules_ordered(src, key, &mut bad)?;
+    let rows = compiled.blocks(view.spec, By::Name, view.key_rules_ordered(src, key, &mut bad)?);
     let value = reverse_dotted(key);
     let mut seen = BTreeSet::new();
     for r in &rows {
-        if r.rule.is_badfilter() || r.rule.is_exception() || !seen.insert(r.feed.clone()) {
+        if !seen.insert(r.feed.clone()) {
             continue;
         }
         if m.kind == "warn" && !warn.get(&m.bundle).is_some_and(|fs| fs.contains(&r.feed)) {
@@ -2977,7 +3082,7 @@ fn check_key_one_ordered(
             value: value.clone(),
             feed: r.feed.clone(),
             raw,
-            bundle: bundle.to_string(),
+            bundle: view.spec.id.clone(),
         });
     }
     Ok(())
@@ -2987,7 +3092,7 @@ fn check_key_one_ordered(
 fn check_key_one(
     c: &Connection,
     view: &View<'_>,
-    bundle: &str,
+    compiled: &Compiled,
     m: &Matcher,
     warn: &BTreeMap<String, BTreeSet<String>>,
     key: &str,
@@ -2996,11 +3101,11 @@ fn check_key_one(
     let hit = m.matches_key(key);
     let Some(by_feed) = hit else { return Ok(()) };
     let mut bad = 0u64;
-    let rows = view.key_rules(c, key, &mut bad)?;
+    let rows = compiled.blocks(view.spec, By::Name, view.key_rules(c, key, &mut bad)?);
     let value = reverse_dotted(key);
     let mut seen = BTreeSet::new();
     for r in &rows {
-        if r.rule.is_badfilter() || r.rule.is_exception() || !seen.insert(r.feed.clone()) {
+        if !seen.insert(r.feed.clone()) {
             continue;
         }
         if m.kind == "warn" && !warn.get(&m.bundle).is_some_and(|fs| fs.contains(&r.feed)) {
@@ -3014,7 +3119,7 @@ fn check_key_one(
             value: value.clone(),
             feed: r.feed.clone(),
             raw,
-            bundle: bundle.to_string(),
+            bundle: view.spec.id.clone(),
         });
     }
     Ok(())
@@ -3032,63 +3137,34 @@ impl ListedModes {
     }
 }
 
-/// Which match modes `feed` at `run` supports for `value` as an open block entry of one of `types`
-/// (not an exception or a `$badfilter`): `keyed` (`Name` / `HostMapping` / `IpLiteral`) and/or `ip`
-/// (`IpLiteral` / `IpRange`).
+/// The key a warning's value has as a name: a name's, or a single IPv4 address's text.
+fn value_key(value: &str) -> Option<String> {
+    let name = picket_rules::RuleName::parse(value).ok().map(|n| n.reversed());
+    name.or_else(|| {
+        IpRange::from_text(value)
+            .filter(|r| r.v4 && r.first == r.last)
+            .map(|_| reverse_dotted(value))
+    })
+}
+
+/// Which match modes `feed` supports for `value` with a block the build compiles: `keyed` (`Name` /
+/// `HostMapping` / `IpLiteral`) and/or `ip` (`IpLiteral` / `IpRange`).
 fn listed_modes(
-    src: &impl EntrySource,
+    c: &Connection,
+    view: &View<'_>,
+    compiled: &Compiled,
     feed: &str,
-    run: i64,
     value: &str,
-    types: &[picket_rules::RuleType],
 ) -> Result<ListedModes> {
     let mut modes = ListedModes::default();
-    let scan = |modes: &mut ListedModes,
-                k: &str,
-                allow_ip: bool,
-                allow_name: bool,
-                want_keyed: bool|
-     -> Result<()> {
-        src.at_key(&[(feed, run)], k, false, &mut |_, e| {
-            if e.kind == Kind::Badfilter
-                || e.flags & entries::ALLOW_FLAGS != 0
-                || !types.contains(&e.rule_type)
-            {
-                return ControlFlow::Continue(());
-            }
-            match e.kind {
-                Kind::IpRange if allow_ip => modes.ip = true,
-                Kind::IpLiteral if allow_ip => {
-                    modes.ip = true;
-                    modes.keyed = true;
-                }
-                Kind::Name | Kind::HostMapping if allow_name => modes.keyed = true,
-                _ => {}
-            }
-            if (!allow_ip || modes.ip) && (!want_keyed || modes.keyed) {
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(())
-        })?;
-        Ok(())
-    };
-    let ip = IpRange::from_text(value);
-    let ipv4_single = ip.is_some_and(|r| r.v4 && r.first == r.last);
-    let rev = picket_rules::RuleName::parse(value)
-        .ok()
-        .map(|n| n.reversed())
-        .or_else(|| ipv4_single.then(|| reverse_dotted(value)));
-    if ip.is_some() {
-        let same_key = rev.as_deref() == Some(value);
-        // Keep scanning for a co-located `Kind::IpLiteral` on single IPv4 values even after
-        // seeing a newer `Kind::IpRange` at the same key.
-        scan(&mut modes, value, true, same_key, ipv4_single || same_key)?;
+    if IpRange::from_text(value).is_some() {
+        let rows = view.stored_at(c, value, Some(feed), &mut 0)?;
+        modes.ip = !compiled.blocks(view.spec, By::Address, rows).is_empty();
     }
-    if let Some(rev) = rev
-        && !modes.keyed
-        && !(ip.is_some() && rev == value)
-    {
-        scan(&mut modes, &rev, false, true, true)?;
+    if let Some(key) = value_key(value) {
+        let rows = view.key_rules(c, &key, &mut 0)?;
+        let blocks = compiled.blocks(view.spec, By::Name, rows);
+        modes.keyed = blocks.iter().any(|r| r.feed == feed);
     }
     Ok(modes)
 }
@@ -3201,17 +3277,21 @@ mod tests {
         let block = spec("b", BundlePurpose::Block, &["f1", "f2"]);
         let runs = Runs::from([("f1".into(), 1), ("f2".into(), 1)]);
         let view = View::new(&entries, &block, &runs);
+        let compiled = Compiled::of(&view, &c).unwrap();
 
         let check = |open: &OpenWarnings| {
             let mut ops = Vec::new();
             let mut src = view.open_ordered().unwrap();
             for key in ["example.gone", "example.hit", "example.miss"] {
-                check_key_ordered(&c, &mut src, &view, &matchers, &warn, open, key, &mut ops).unwrap();
+                check_key_ordered(
+                    &c, &mut src, &view, &compiled, &matchers, &warn, open, key, &mut ops,
+                )
+                .unwrap();
             }
             let (rows, _) = ip_rules_page(&c, &view, IpAt::START).unwrap();
             assert_eq!(rows.len(), 2);
             let ms: Vec<&Matcher> = matchers.values().flatten().collect();
-            check_ip_rows(&c, &view, "b", &ms, &warn, open, &rows, &mut ops).unwrap();
+            check_ip_rows(&c, &view, &compiled, &ms, &warn, open, &rows, &mut ops).unwrap();
             let mut holds = Vec::new();
             let mut clears = Vec::new();
             for op in ops {
