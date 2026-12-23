@@ -5,7 +5,7 @@
 // errors, failures that aren't blocks, history, the time from allow to a working page, and the
 // share of blocked loads that get the block page.
 
-import type { BlockMode, FakeEdge, Hit } from './harness/edge';
+import type { BlockMode, BlockRule, FakeEdge, Hit } from './harness/edge';
 import { eventually, expect, setUp, test, type Session, type Tab } from './harness/fixtures';
 import type { Targets } from './harness/targets';
 import { scaled } from './harness/time';
@@ -90,31 +90,38 @@ test.describe('block page', () => {
 
   test('the second attempt 2 s later when the first reload still gets the blocked answer', async ({ ext, edge, targets }) => {
     await setUp(ext, edge);
-    // One more blocked answer after the allow, as a browser's stale cached answer would be.
-    edge.block('stale.test', { mode: { type: 'nxdomain' }, bundle: 'ads', staleAfterAllow: 1 });
+    // Firefox can issue multiple A queries during one reload. Keep all of them stale
+    // until the browser reports that the reload failed.
+    const rule: BlockRule = { mode: { type: 'nxdomain' }, bundle: 'ads', staleAfterAllow: true };
+    edge.block('stale.test', rule);
     const tab = await ext.newTab();
     const url = targets.url('stale.test', '/');
     await tab.goto(url);
     await tab.waitForUrl(isBlockPage(ext));
     const page = tab.surface();
     await page.click('#subdomains');
+    const before = (await ext.navEvents()).length;
+    const events = async () => (await ext.navEvents()).slice(before).filter((e) => e.tabId === tab.id && e.frameId === 0);
     const clicked = Date.now();
     await page.click('#durations button:nth-child(2)');
+    const failedAt = await eventually('the first reload to fail', async () =>
+      (await events()).find((e) => e.event === 'onErrorOccurred' && e.url === url)?.at ?? 0,
+    );
+    rule.staleAfterAllow = false;
     await waitForPage(tab, url);
     const ms = Date.now() - clicked;
-    console.log(`${ext.kind}: allow → working page with one stale answer in ${String(ms)} ms`);
-    // The reload got the blocked answer, then a second load the page; no second block page.
-    // On Firefox the second load is the extension's attempt 2 s after the failure. On Chromium
-    // the error page starts the failed URL again by itself about 1 s after it, which loads the
-    // page first (this test passes on Chromium without the extension's attempt; not on Firefox).
+    console.log(`${ext.kind}: allow → working page after a stale reload in ${String(ms)} ms`);
     const after = edge.lookups('stale.test').filter((h) => h.at > clicked && h.qtype === 1);
-    expect(after.map((h) => h.blocked)).toEqual([true, false]);
-    const gap = (after[1]?.at ?? 0) - (after[0]?.at ?? 0);
+    expect(after[0]?.blocked).toBe(true);
+    expect(after.at(-1)?.blocked).toBe(false);
+
+    // Firefox waits for the extension's retry. Chromium can reload its own error page first.
+    const loads = await events();
     if (ext.kind === 'firefox') {
-      expect(gap).toBeGreaterThanOrEqual(1900);
+      const retry = loads.find((e) => e.event === 'onBeforeNavigate' && e.url === url && e.at > failedAt);
+      expect((retry?.at ?? 0) - failedAt).toBeGreaterThanOrEqual(1900);
     }
-    const blockPages = (await ext.navEvents()).filter((e) => e.tabId === tab.id && e.frameId === 0 && e.event === 'onCommitted' && isBlockPage(ext)(e.url) && e.at > clicked);
-    expect(blockPages).toEqual([]);
+    expect(loads.filter((e) => e.event === 'onCommitted' && isBlockPage(ext)(e.url))).toEqual([]);
     const patch = edge.apiCalls('PATCH')[0];
     const body = patch?.body as { subdomains?: boolean; expires_at: number }[];
     expect(body[0]?.subdomains).toBe(true);
