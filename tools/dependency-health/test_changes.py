@@ -1,11 +1,11 @@
 """Offline policy checks for both pull requests and main pushes."""
-from contextlib import redirect_stdout, redirect_stderr
-from io import StringIO
 import json
 import os
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-import unittest
 from unittest.mock import patch
 
 import changes

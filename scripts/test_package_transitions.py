@@ -1,6 +1,4 @@
-#!/usr/bin/env python3
 """Unit tests for transport hardening in scripts/package-transitions.py."""
-# ruff: noqa: S603, S607 (openssl makes the test certificates)
 
 from __future__ import annotations
 
@@ -212,7 +210,8 @@ class CoreCertificateTests(TestCase):
 
     def _core_curl(self, tls_dir: str, *args: str) -> subprocess.CompletedProcess:
         env = {"PATH": os.environ.get("PATH", ""), "PICKET_CORE_TLS": str(self.dir / tls_dir)}
-        return subprocess.run(["sh", str(CORE_CURL), *args], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run(["sh", str(CORE_CURL), *args], env=env, check=False, capture_output=True, text=True,
+                              timeout=30)
 
     def test_core_curl_checks_the_certificates_name(self) -> None:
         for tls_dir, code, want in (("tls", 0, "picket.home.arpa"), ("tls-name", 0, "other.home.arpa"), ("tls-ip", 2, "")):

@@ -432,11 +432,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install ShellCheck, actionlint and hadolint (pinned prebuilts)
+      - name: Install ShellCheck, actionlint, hadolint and Ruff (pinned prebuilts)
         run: |
           scripts/install-ci-tool.sh shellcheck
           scripts/install-ci-tool.sh actionlint
           scripts/install-ci-tool.sh hadolint
+          scripts/install-ci-tool.sh ruff
 
       - name: ShellCheck (tracked shell scripts)
         shell: bash
@@ -454,6 +455,10 @@ jobs:
       - name: hadolint (Dockerfiles)
         shell: bash
         run: git ls-files -z '*Dockerfile*' | xargs -0 -r hadolint
+
+      # The rules are in pyproject.toml.
+      - name: Ruff (Python scripts)
+        run: ruff check --output-format=github
 
       # Last, so this job's own failure steps run first. On a PR, a failed job cancels the rest of
       # the run so its queued and running jobs free their runners for other runs; the `ci` gate

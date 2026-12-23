@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for scripts/ci-test-report.py."""
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ assert SPEC is not None
 assert SPEC.loader is not None
 MOD = importlib.util.module_from_spec(SPEC)
 import sys
+
 sys.modules["ci_test_report"] = MOD
 SPEC.loader.exec_module(MOD)
 

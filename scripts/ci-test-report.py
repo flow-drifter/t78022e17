@@ -19,7 +19,7 @@ import sys
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from typing import Iterable
+from collections.abc import Iterable
 
 STRESS_SUFFIX = re.compile(r"@stress-\d+$")
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")

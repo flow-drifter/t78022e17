@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Exercise the installed updater through the edge's actual local stream protocol."""
 
 import json

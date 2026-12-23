@@ -103,7 +103,7 @@ its workflow changes. GitHub gives a fork PR a read-only token and no secrets ei
 Actions are pinned to commit SHAs, checkout does not retain Git credentials, and Dependabot
 maintains those pins. Tool binaries (`cargo-machete`, `cargo-deny`, `cargo-zigbuild`,
 `cargo-nextest`, `cargo-llvm-cov`, `cargo-auditable`, `typos`, `zizmor`, `shellcheck`,
-`actionlint`, `hadolint`, `osv-scanner`, and `uv`) are downloaded at pinned versions and checked
+`actionlint`, `hadolint`, `osv-scanner`, `ruff`, and `uv`) are downloaded at pinned versions and checked
 against pinned SHA-256 sums (`scripts/install-ci-tool.sh`). `scripts/ci-versions.env` pins Zig,
 `cargo-deb` and the browser tests' image, and `scripts/renovate-image.env` pins Renovate's.
 `scripts/check-deny.sh` enforces advisories, licenses, bans and sources on the root workspace plus
