@@ -588,10 +588,10 @@ mod tests {
         h.segments.insert("other".into(), id('f'));
         assert!(Head::from_bytes(&h.to_bytes()).is_err());
         let mut h = sample();
-        h.format = 9;
+        h.format = FORMAT + 1;
         assert!(matches!(
             Head::from_bytes(&h.to_bytes()),
-            Err(HeadError::Format(9))
+            Err(HeadError::Format(v)) if v == FORMAT + 1
         ));
         let mut h = sample();
         h.ip_shards.push(h.ip_shards[0].clone());

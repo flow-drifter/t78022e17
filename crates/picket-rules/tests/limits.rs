@@ -208,10 +208,7 @@ fn shared_pattern_admission_matches_the_reference() {
     );
     for (r, c) in &a.resident {
         let spec = rs[*r].pattern_spec().unwrap();
-        assert_eq!(
-            picket_rules::matcher::pattern_cost(spec.regex.as_deref().unwrap()),
-            Some(*c)
-        );
+        assert_eq!(picket_rules::matcher::pattern_cost(&spec), Some(*c));
     }
 }
 

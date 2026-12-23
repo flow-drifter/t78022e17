@@ -93,7 +93,12 @@ fn agreement_across_budgets() {
     ls.insert(10, "/^ad00011[a-z]+\\./$badfilter".to_string());
     ls.insert(20, "||*^$dnstype=MX".to_string());
     ls.insert(30, "/(?:a|b)*a(?:a|b){12}/".to_string());
-    let one = picket_rules::matcher::pattern_cost("^ad00000[a-z]+\\.").unwrap();
+    // Text rules take their places in the same order, at a small part of a regex's cost.
+    for i in 0..60 {
+        ls.insert(i * 3, format!("||txt{i:02}*.example^"));
+    }
+    ls.push("@@||txt07*.example^".to_string());
+    let one = picket_rules::matcher::regex_source_cost("^ad00000[a-z]+\\.").unwrap();
     for budget in [1, one * 2, one * 30, one * 61, one * 100, DEFAULT_BUDGET] {
         let (b, r, c) = at_budget(&ls, budget);
         assert_eq!(
@@ -110,6 +115,11 @@ fn agreement_across_budgets() {
         assert!(over <= c.pattern_admission.over_budget.len());
         for i in (0..120).step_by(7).chain([11, 119]) {
             let name = format!("ad{i:05}q.example");
+            let (got, want) = outcome_both(&b, &r, &name);
+            assert_eq!(got, want, "budget {budget}: {name}");
+        }
+        for i in 0..60 {
+            let name = format!("www.txt{i:02}a.example");
             let (got, want) = outcome_both(&b, &r, &name);
             assert_eq!(got, want, "budget {budget}: {name}");
         }
@@ -167,7 +177,7 @@ fn agreed(b: &picket_bundle::Bundle, r: &BundleMatcher, name: &str) -> Outcome {
 /// What each of [`lines`] costs.
 fn cost_of_one() -> usize {
     let spec = parse_rules(&lines(1))[0].pattern_spec().unwrap();
-    picket_rules::matcher::pattern_cost(&spec.regex.unwrap()).unwrap()
+    picket_rules::matcher::pattern_cost(&spec).unwrap()
 }
 
 /// A list that two feeds have takes the room of one. What the second adds has the rest of the budget.

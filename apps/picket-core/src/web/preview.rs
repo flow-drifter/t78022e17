@@ -1702,7 +1702,7 @@ mod tests {
         let c = crate::store::control::tests::db();
         let entries = testkit::memory(&c).unwrap();
         let patterns = |prefix: &str| -> Vec<String> {
-            (0..300)
+            (0..2000)
                 .map(|i| format!("||{prefix}{i}x*.pattern.test^"))
                 .collect()
         };

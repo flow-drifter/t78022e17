@@ -3381,10 +3381,10 @@ async fn a_fetch_failure_mid_activation_leaves_the_running_bundles_loaded() {
 /// The X1 pair (#153 step 0, plan §3.1): a block and the exception that overrides it below it.
 const X1_RULES: [&str; 2] = ["||exc.demo^", "@@||safe.exc.demo^"];
 
-/// The X1 pair, `n` unrelated blocks, and `||added.demo^` when `added`.
-fn x1_rules(n: usize, added: bool) -> Vec<String> {
+/// The X1 pair, `n` unrelated blocks whose names start with `fill`, and `||added.demo^` when `added`.
+fn x1_rules(fill: char, n: usize, added: bool) -> Vec<String> {
     let mut v: Vec<String> = X1_RULES.iter().map(|r| (*r).to_owned()).collect();
-    v.extend((0..n).map(|i| format!("||f{i}.demo^")));
+    v.extend((0..n).map(|i| format!("||{fill}{i}.demo^")));
     if added {
         v.push("||added.demo^".to_owned());
     }
@@ -3413,9 +3413,11 @@ fn x1_layout(added: bool) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
     };
     // `exc` is short enough that its child's name starts differently, so the two can part.
     let (block, exception) = ("demo.exc", "demo.exc.safe");
-    for cap in 2..=4 {
+    // Names lie elsewhere under each bundle format.
+    for (cap, fill) in (2..=4).flat_map(|cap| ('f'..='z').map(move |fill| (cap, fill))) {
         for (na, nb) in (1..32).flat_map(|a| (1..32).map(move |b| (a, b))) {
-            let (first, old, new) = (x1_rules(na, false), x1_rules(nb, false), x1_rules(nb, added));
+            let rules = |n, added| x1_rules(fill, n, added);
+            let (first, old, new) = (rules(na, false), rules(nb, false), rules(nb, added));
             let (d1, d2) = (dir(&first, cap), dir(&new, cap));
             // A number both directories name holds the new shard, which holds a key only when
             // its new range does; any other number still holds the old shard.
@@ -14714,7 +14716,7 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
 async fn gateway_uses_the_published_pattern_budget_without_raising_the_layer_limit() {
     use picket_bundle::compile::{BuildOptions, build};
     use picket_bundle::patterns::PatternAdmit;
-    let mut compiled = compile(&["||parent.example^", "@@||shop*.parent.example^"]);
+    let mut compiled = compile(&["||parent.example^", "@@/^shop[0-9]+\\.parent\\.example$/"]);
     // A synthetic admission cost exercises the boundary with one small automaton.
     compiled.pattern_budget = 40 << 20;
     compiled.patterns[0].admit = PatternAdmit::Resident { cost: 25 << 20 };

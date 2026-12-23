@@ -7,6 +7,7 @@
 //! [`Rule::pattern_spec`] and [`Rule::ip_spec`] give picket-bundle what it serialises (keys and
 //! flags, `patterns.bin` entries, IP runs and `rich.json` rules) without parsing internals.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
@@ -21,6 +22,7 @@ use crate::ip::{IpRange, go_ip_string};
 use crate::modifiers::{ClientCond, DnsTypeCond, NameSemantics, QueryCtx, TagCond, denyallow_permits};
 use crate::name::{RuleName, reverse_dotted};
 use crate::rewrite::DnsRewrite;
+use crate::wildcard::TextPattern;
 
 /// The rule type (rules.md §2). Every parsed rule has exactly one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -544,15 +546,13 @@ impl Rule {
         let exact = self.flags.exact().union(self.flags.subs_as_exact());
         let nothing = self.spec.matches_nothing;
         Some(PatternSpec {
-            regex: if nothing {
-                None
+            form: if nothing {
+                PatternForm::Nothing
             } else {
-                adguard::pattern_rust_regex(&source).ok()
+                PatternForm::of(&source)
             },
             target: adguard::match_target(&source),
             shortcut: adguard::shortcut(&source),
-            matches_all: !nothing
-                && (adguard::matches_all(&source) || adguard::pattern_to_go_regex(&source) == ".*"),
             flags: if rich.is_some() { Flags::HAS_RICH } else { exact },
             rich: rich.map(|mut r| {
                 r.flags = exact;
@@ -601,25 +601,70 @@ pub struct Folded {
     pub rich: Option<RichRule>,
 }
 
+/// How a pattern rule decides on a text that holds its shortcut.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternForm {
+    /// Text with stars, separators and anchors, matched as it is.
+    Text(#[serde(skip)] TextPattern),
+    /// A regex rule: the equivalent Rust regex (`(?i)` included).
+    Regex(String),
+    /// It matches every text; urlfilter skips the regex.
+    All,
+    /// It matches nothing: a bare `^`, or a regex that Go refuses.
+    Nothing,
+}
+
+impl PatternForm {
+    /// True when the pattern `source` matches every text.
+    pub fn is_all(source: &str) -> bool {
+        adguard::matches_all(source) || adguard::pattern_to_go_regex(source) == ".*"
+    }
+
+    fn of(source: &str) -> PatternForm {
+        if PatternForm::is_all(source) {
+            return PatternForm::All;
+        }
+        if let Some(text) = TextPattern::new(source) {
+            return PatternForm::Text(text);
+        }
+        adguard::pattern_rust_regex(source).map_or(PatternForm::Nothing, PatternForm::Regex)
+    }
+}
+
 /// A wildcard or regex rule as `patterns.bin` holds it (bundles.md §4).
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct PatternSpec {
     /// The AdGuard pattern (`||ads*.example^`, `/regex/`).
     pub source: String,
-    /// The equivalent Rust regex (`(?i)` included). `None` when Go refuses the regex: the rule
-    /// matches nothing, as in AdGuard.
-    pub regex: Option<String>,
-    /// What the regex runs against.
+    pub form: PatternForm,
+    /// What it runs against.
     pub target: MatchTarget,
     /// urlfilter's shortcut: a literal that must occur in `"http://"` + text for the rule to match.
     /// It doubles as the Aho-Corasick prefilter literal; a rule without one runs on every query.
     pub shortcut: Option<String>,
-    /// urlfilter skips the regex: the rule matches every text (that holds its shortcut).
-    pub matches_all: bool,
     /// `_EXACT` level bits, or `HAS_RICH` alone when `rich` is set.
     pub flags: Flags,
     /// Conditions and answer, with the level bits in `rich.flags`.
     pub rich: Option<RichRule>,
+}
+
+impl PatternSpec {
+    /// The regex that decides as this pattern does, for analyses that need one: a text rule's is
+    /// built when asked for. `None` for a pattern that matches everything or nothing.
+    pub fn regex(&self) -> Option<Cow<'_, str>> {
+        match &self.form {
+            PatternForm::Text(_) => adguard::pattern_rust_regex(&self.source).ok().map(Cow::Owned),
+            PatternForm::Regex(regex) => Some(Cow::Borrowed(regex)),
+            PatternForm::All | PatternForm::Nothing => None,
+        }
+    }
+
+    /// True for a pattern that takes a part of a bundle's pattern budget
+    /// ([`crate::matcher::pattern_cost`]): not one that matches everything or nothing.
+    pub fn is_charged(&self) -> bool {
+        matches!(self.form, PatternForm::Text(_) | PatternForm::Regex(_))
+    }
 }
 
 /// An IP rule as an IP shard holds it (bundles.md §4).

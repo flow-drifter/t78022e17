@@ -1462,6 +1462,46 @@ async fn pattern_budget_tracks_builds_and_old_heads() {
         .unwrap();
 }
 
+/// Text rules and regexes share one budget, in one order: the build, an edge, the reference matcher and
+/// a replay hold the same rules of a list that doesn't fit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn text_rules_and_regexes_share_a_small_budget() {
+    let c = core().await;
+    manual_feed(&c, "patterns", json!({})).await;
+    let lines: Vec<String> = (0..3_000)
+        .map(|i| match i % 30 {
+            0 => format!(r"/^ad{i:05}[a-z]+\./"),
+            _ => format!("||ad{i:05}*.example^"),
+        })
+        .collect();
+    save(&c, "patterns", &lines.join("\n")).await;
+    let def = json!({"id": "tb", "name": "tb", "pattern_budget_mib": 1, "feeds": [{"feed": "patterns"}]});
+    put_entity(&c, "bundles", "tb", def).await;
+    let head = build(&c, "tb").await.unwrap();
+    let (bundle, pages, _) = load(&c, &head);
+    let kept = bundle.patterns().patterns.len();
+    assert!((100..2_900).contains(&kept), "{kept}");
+    let reference = reference(&c, "tb").await;
+    // Each rule's own name, the last held and the first left out among them.
+    let names: Vec<String> = (0..3_000)
+        .filter(|i| i % 97 == 0 || usize::abs_diff(*i, kept) < 3)
+        .map(|i| format!("ad{i:05}x.example"))
+        .collect();
+    let edge: Vec<String> = names
+        .iter()
+        .map(|n| decide(&bundle, &pages, &Q::name(n)))
+        .collect();
+    let want: Vec<String> = names
+        .iter()
+        .map(|n| decide_ref(&reference, &Q::name(n)))
+        .collect();
+    assert_eq!(edge, want);
+    let held = |n: &String| n[2..7].parse::<usize>().unwrap() < kept;
+    let blocked: Vec<bool> = edge.iter().map(|o| o == "block").collect();
+    assert_eq!(blocked, names.iter().map(held).collect::<Vec<_>>());
+    assert_eq!(super::rich_limit::replayed_in(&c, "tb", &head, names).await, edge);
+}
+
 /// Compile alerts: `broad_block` once per rule (resolved when it leaves), the public-suffix
 /// guardrail, exceptions a block bundle can't carry (one warning per feed), and a recorded FireHOL
 /// level 1 file raising none.
