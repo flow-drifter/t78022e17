@@ -330,7 +330,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 .unwrap_or(key);
             let ap = crate::util::sanitize_for_message(ap, 64);
             if c.kind == "ap_guard_left_behind" {
-                format!("AP guard is still on {ap}, which no longer needs it")
+                format!("AP guard may still be on {ap}, which is no longer a target for it")
             } else {
                 format!("AP guard deployment failed for {ap}")
             }
@@ -447,9 +447,10 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
                 .into(),
         ),
         "ap_guard_left_behind" => Some(
-            "The edge tries to remove it every hour for about a week, then stops and this message goes. \
-             If the access point was reset, nothing is left to do. Otherwise connect it, or remove the guard \
-             by hand, over SSH as root: /data/picket-unifi-guard/picket-unifi-guard uninstall && \
+            "The edge checks every hour. While UniFi lists the access point as adopted, make sure it is \
+             connected and that Device SSH Authentication is enabled. If UniFi no longer lists it, the edge \
+             stops after about a week and this message goes: if the access point was reset, nothing is left \
+             to do; otherwise remove the guard by hand, over SSH as root: /data/picket-unifi-guard/picket-unifi-guard uninstall && \
              rm -rf /data/picket-unifi-guard"
                 .into(),
         ),

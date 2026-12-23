@@ -969,7 +969,9 @@ pub mod condition_kind {
     /// Automated AP guard deploy or update to a supported AP failed. Key is the AP MAC address;
     /// cleared once a deploy/update succeeds or the AP is no longer targeted.
     pub const AP_GUARD_DEPLOY_FAILED: &str = "ap_guard_deploy_failed";
-    /// An access point that is no target of the AP guard any more still has it.
+    /// An access point that is no target of the AP guard any more may still have it. Key is the AP
+    /// MAC address; cleared once the guard is off it, it is a target again, or the edge stops looking
+    /// for one that is gone from UniFi.
     pub const AP_GUARD_LEFT_BEHIND: &str = "ap_guard_left_behind";
 }
 
