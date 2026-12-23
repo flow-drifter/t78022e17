@@ -6,6 +6,7 @@ use super::replays::{outdate, parser_replay, parser_status, put_bundle, replayed
 use super::*;
 use common::bundles::{Q, decide, load, settle};
 use picket_core::feeds::testkit;
+use picket_rules::formats::PARSER_VERSION;
 
 /// The bundle's decision for `name`, asked for A and for CNAME records. The edge asks the same of a
 /// CNAME target.
@@ -205,6 +206,121 @@ async fn an_invalid_punycode_name_blocks_as_written_on_request() {
     def["format_options"]["strict_hostnames"] = json!(true);
     reingested(&c, "literal", def).await;
     assert_eq!(open_keys(&c, "literal"), ["dns:example.plain"]);
+}
+
+/// A name with a label IDNA refuses, which a list blocks as written, can be allowed in one click: a
+/// manual feed takes an exception for it as it is. It lets through that name and what is below it, no
+/// other. A feed with strict hostnames refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_blocked_as_written_can_be_allowed() {
+    const NAME: &str = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    let c = core_with(None, None).await;
+    let def = json!({"id": "mine", "name": "mine", "provider": "manual", "format": "adblock"});
+    create_feed(&c, def.clone()).await;
+    let mut strict = def;
+    strict["id"] = json!("strict");
+    strict["format_options"] = json!({"strict_hostnames": true});
+    create_feed(&c, strict).await;
+    put_bundle(&c, "lets", "allow", &["mine"]).await;
+    let add = async |feed: &str| {
+        let path = format!("/feeds/{feed}/file/lines?expect_action=allow&expect_rule_type=dns");
+        let r = ui(&c, Method::POST, &path)
+            .json(&json!({"lines": [format!("@@||{NAME}^")]}))
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.text().await.unwrap())
+    };
+    let (code, answer) = add("strict").await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    let (code, answer) = add("mine").await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    wait_until("the exception", || async { open_keys(&c, "mine").len() == 1 }).await;
+    let child = format!("www.{NAME}");
+    let names = [
+        (NAME, "allowed"),
+        (child.as_str(), "allowed"),
+        ("example.com", "none"),
+    ];
+    check(&c, "lets", &names).await;
+}
+
+/// What a list lets through or keeps from lookups by such names waits for approval: an exception that
+/// the parser before this one refused, in an allow bundle and in a block bundle, and a block that
+/// turning the option on adds to a lookup exclusion.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_taken_as_written_wait_where_they_let_more_through() {
+    const NAME: &str = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    let (srv, body) = list_server().await;
+    *body.lock().unwrap() = format!("@@||{NAME}^\n||example.com^\n||{NAME}^\n@@||kept.example^\n");
+    let c = core_with(Some(&srv), None).await;
+    let skipped = |on: bool| {
+        let mut f = download("skipped", "adblock");
+        f["format_options"] = json!({"literal_punycode": on});
+        f
+    };
+    for (id, purpose) in [
+        ("passed", "allow"),
+        ("stopped", "block"),
+        ("skipped", "lookup_scope"),
+    ] {
+        let def = if id == "skipped" {
+            skipped(false)
+        } else {
+            download(id, "adblock")
+        };
+        create_feed(&c, def).await;
+        first_run(&c, id).await;
+        put_bundle(&c, &format!("b-{id}"), purpose, &[id]).await;
+    }
+    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
+        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        "scope": {"exclude_bundles": ["b-skipped"]}});
+    common::bundles::put_entity(&c, "lookup-providers", "lp", lookup).await;
+    common::settled(&c).await;
+    let before = open_keys(&c, "skipped");
+    update_feed(&c, "skipped", skipped(true)).await;
+    let held = replayed(&c, "skipped").await;
+    assert_eq!(
+        (
+            &held["status"],
+            &held["gate"],
+            &held["parse"]["replay"]["widened"]
+        ),
+        (&json!("held"), &json!("parser_scope"), &json!(1)),
+        "{held}"
+    );
+    assert_eq!(open_keys(&c, "skipped"), before);
+
+    // What the parser before this one had: no exception for the name.
+    for id in ["passed", "stopped"] {
+        let recs = testkit::records(&c.state, id)
+            .into_iter()
+            .filter(|r| !r.raw.starts_with("@@||xn--"))
+            .collect();
+        testkit::put(&c.state, id, None, recs).await.unwrap();
+        outdate(&c, id, PARSER_VERSION - 1).await;
+    }
+    let c = start_again(c, Some(&srv), None).await;
+    for id in ["passed", "stopped"] {
+        let held = replayed(&c, id).await;
+        assert_eq!(
+            (
+                &held["status"],
+                &held["gate"],
+                &held["parse"]["replay"]["widened"]
+            ),
+            (&json!("held"), &json!("parser_scope"), &json!(1)),
+            "{id}: {held}"
+        );
+        let (code, answer) = parser_replay(&c, id, json!({"approve": held["id"]})).await;
+        assert_eq!(code, StatusCode::OK, "{answer}");
+        wait_until("the approved replay", || async {
+            let taken = testkit::records(&c.state, id);
+            taken.iter().any(|r| r.raw.starts_with("@@||xn--")) && !c.state.feeds.is_busy(id)
+        })
+        .await;
+    }
 }
 
 /// Version 3 reads a hosts file that version 2 accepted: rows with other loopback addresses block,

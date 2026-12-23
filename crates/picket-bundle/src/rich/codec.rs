@@ -1081,7 +1081,7 @@ fn decode_denyallow(c: &mut Cursor<'_>) -> Option<Vec<RuleName>> {
     let n = c.varint()?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        out.push(RuleName::parse(c.str()?).ok()?);
+        out.push(RuleName::parse_kept(c.str()?).ok()?);
     }
     Some(out)
 }

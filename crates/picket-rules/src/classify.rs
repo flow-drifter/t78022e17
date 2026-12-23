@@ -285,7 +285,8 @@ fn strip_note(line: &str) -> &str {
         .unwrap_or(rule)
         .strip_prefix("||")
         .and_then(|r| r.strip_suffix("$important").unwrap_or(r).strip_suffix('^'));
-    if host.is_some_and(|h| h.contains('.') && crate::name::is_adguard_host_name(h)) {
+    let named = |h: &str| crate::name::is_adguard_host_name(h) || crate::name::literal_ace(h).is_some();
+    if host.is_some_and(|h| h.contains('.') && named(h)) {
         rule
     } else {
         line
@@ -607,7 +608,8 @@ pub(crate) fn host_rule_items(line: &str, read: ReadOptions, rows: DomainsAs) ->
     Some(rest.iter().map(item).collect())
 }
 
-/// The name of a block rule: normalised, or as written where the feed takes invalid `xn--` labels.
+/// The name of a block rule or an exception: normalised, or as written where `read` takes invalid
+/// `xn--` labels.
 pub(crate) fn block_name(text: &str, read: ReadOptions) -> Result<RuleName, NameError> {
     RuleName::parse_with(text, read.strict_hostnames).or_else(|e| {
         (e == NameError::Idna && read.literal_punycode && !read.strict_hostnames)
@@ -910,6 +912,15 @@ fn literal_operand(pattern: &str) -> &str {
     }
 }
 
+/// True when `pattern` matches the host it names from its first label to its end (`||host^`,
+/// `|https://host/`), and not a longer label that holds it (`host^`) or starts with it (`||host`).
+fn is_bounded(pattern: &str) -> bool {
+    let host = literal_operand(pattern);
+    pattern.starts_with('|')
+        && !host.is_empty()
+        && pattern.split_once(host).is_some_and(|(_, end)| !end.is_empty())
+}
+
 /// The item of a rule whose pattern names a host that is refused; `blocks` for a block of the name.
 fn refused_host(pattern: &str, blocks: bool, read: ReadOptions) -> Option<Item> {
     let host = literal_operand(pattern);
@@ -972,14 +983,19 @@ fn classify_network_inner(
     };
     let options = read_options(&text.options, strict);
     // A block of a whole site, or an exception to one: no redirect, nor what else a browser rule may
-    // do. Only the block may take the name as written.
+    // do. Only these may take the name as written: a block where the feed says so, and an exception of
+    // the whole name always, since it lifts only what is blocked under that very name.
     let whole = match &options {
         OptionsOutcome::Dns(d) => d.spec.dnsrewrite.is_none(),
         OptionsOutcome::Browser { all, .. } => all.is_some(),
         _ => false,
     };
     let blocks = whole && !text.exception;
-    read.literal_punycode &= blocks;
+    read.literal_punycode = whole
+        && match text.exception {
+            true => is_bounded(&text.pattern),
+            false => read.literal_punycode,
+        };
     // Check the host before options can reclassify the rule or a path becomes a pattern.
     if let Some(item) = refused_host(&text.pattern, blocks, read) {
         return item;

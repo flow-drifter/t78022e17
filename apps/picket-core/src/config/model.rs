@@ -676,8 +676,8 @@ pub struct FormatOptions {
     pub bare_ips: Option<BareIps>,
     /// `plain`, `adblock` and `hosts` formats: block names with an `xn--` label that is no valid
     /// internationalized name as they are written. Without it they are skipped, and each run counts
-    /// them as `InvalidPunycode`. Exceptions and redirects of such names are always refused, and
-    /// so is every one with `strict_hostnames`.
+    /// them as `InvalidPunycode`. An exception of the name (`@@||name^`) takes it either way, a redirect never
+    /// does, and `strict_hostnames` refuses every one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub literal_punycode: Option<bool>,
     /// `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a

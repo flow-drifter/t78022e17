@@ -48,6 +48,19 @@ impl RuleName {
         Self::parse_with(text, false)
     }
 
+    /// A name as a rule that was read holds it: [`RuleName::parse`], or as written where only an `xn--`
+    /// label that IDNA refuses keeps it from being one. Blocks and exceptions can name those.
+    pub fn parse_kept(text: &str) -> Result<RuleName, NameError> {
+        // Before IDNA, which takes memory in proportion to the text.
+        if text.is_ascii() && text.strip_suffix('.').unwrap_or(text).len() > MAX_NAME_LEN {
+            return Err(NameError::TooLong);
+        }
+        Self::parse(text).or_else(|e| match e {
+            NameError::Idna => literal_ace(text).ok_or(e),
+            e => Err(e),
+        })
+    }
+
     /// [`RuleName::parse`] returning a borrowed slice when `text` is already normalised ASCII
     /// lowercase without Punycode labels or a trailing dot (zero allocation on canonical input).
     pub fn parse_cow(text: &str) -> Result<std::borrow::Cow<'_, str>, NameError> {
@@ -123,7 +136,7 @@ impl fmt::Display for RuleName {
 impl TryFrom<String> for RuleName {
     type Error = NameError;
     fn try_from(s: String) -> Result<Self, Self::Error> {
-        RuleName::parse(&s)
+        RuleName::parse_kept(&s)
     }
 }
 

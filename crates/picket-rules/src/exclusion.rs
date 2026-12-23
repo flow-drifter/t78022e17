@@ -351,7 +351,7 @@ pub fn anchor(rule: &Rule) -> Option<RuleName> {
             let body = rule.key.strip_prefix('|')?;
             let body = body.strip_prefix('|').unwrap_or(body);
             let body = body.strip_suffix("^|").or_else(|| body.strip_suffix('^'))?;
-            RuleName::parse(body).ok().filter(|n| n.as_str() == body)
+            RuleName::parse_kept(body).ok().filter(|n| n.as_str() == body)
         }
         _ => None,
     }
@@ -752,8 +752,7 @@ fn narrow(reach: &Reach, same: bool, key: &str, flags: &mut Flags, kept: &mut Ve
         Reach::Exact(_) => {}
         // A key's labels are ordinary, so the key is exempt, and a name below it is when its
         // labels below the key are. The block carries the exception's own name, not the key's: every
-        // block below one exception then shares one rule, and `literal_punycode` lets a key hold a
-        // name that no exclusion can.
+        // block below one exception then shares one rule.
         Reach::Ordinary(_) => {
             *flags = flags.without(Flags::ALL_EXACT);
             if flags.intersects(Flags::ALL_SUBS) {

@@ -2814,10 +2814,11 @@ impl<'de> Visitor<'de> for RuleNameItemSeed<'_, '_> {
         let temp_charge = label_vecs.saturating_add(str_scratch);
         self.budget.charge::<E>(temp_charge)?;
         let res = (|| -> Result<(), E> {
-            let norm = RuleName::parse_cow(v).map_err(de::Error::custom)?;
+            let norm = RuleName::parse_kept(v).map_err(de::Error::custom)?;
+            let norm = norm.as_str();
             let need = varint_len(norm.len()).saturating_add(norm.len());
             reserve_charged(&mut self.out.bytes, need, self.budget)?;
-            put_str(&mut self.out.bytes, &norm);
+            put_str(&mut self.out.bytes, norm);
             self.out.count = self.out.count.saturating_add(1);
             Ok(())
         })();
