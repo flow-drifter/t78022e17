@@ -121,10 +121,20 @@ fn load_stored_edge_config(layout: &DataLayout) -> Result<Option<(EdgeConfig, Ve
 }
 
 /// Whether this edge has nothing in UniFi to clean up: no controller in its config, and no object
-/// tracked. A state that can't be read is an error, not "nothing".
+/// tracked. A state that can't be read is an error, not "nothing", and so is a missing config after
+/// the service moved a damaged state aside ([`StateStore::load_or_reset`]).
 pub fn nothing_to_clean(layout: &DataLayout) -> Result<bool> {
     let ledger = StateLedger::load(&layout.unifi_state_json(), ManagedOwner::Edge)?;
-    let controller = load_stored_edge_config(layout)?.is_some_and(|(cfg, _)| cfg.unifi.controller.is_some());
+    let config = load_stored_edge_config(layout)?;
+    let damaged = layout.state_json().with_extension("json.bad");
+    if config.is_none() && damaged.try_exists()? {
+        bail!(
+            "{} was damaged, and this edge has no config from Core since, so what it made in UniFi isn't \
+             known; pass --controller-url and --api-key-file",
+            damaged.display()
+        );
+    }
+    let controller = config.is_some_and(|(cfg, _)| cfg.unifi.controller.is_some());
     Ok(ledger.resources.is_empty() && !controller)
 }
 
@@ -780,18 +790,25 @@ pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Pat
             "UniFi didn't list the rules this edge tracks, so they weren't deleted".into(),
         ));
     }
-    let mut left: Vec<&str> = report
+    let mut left: Vec<String> = report
         .tracked_nat_skipped_modified
         .iter()
         .chain(&report.tracked_nat_released)
-        .map(|r| r.unifi_id.as_str())
+        .map(|r| format!("{:?} ({})", r.name.as_deref().unwrap_or_default(), r.unifi_id))
         .collect();
     if !opts.include_untracked {
-        left.extend(report.untracked_nat.iter().map(|u| u.unifi_id.as_str()));
+        left.extend(
+            report
+                .untracked_nat
+                .iter()
+                .map(|u| format!("{:?} ({})", u.name, u.unifi_id)),
+        );
     }
     Ok((!left.is_empty()).then(|| {
         format!(
-            "NAT rules Picket won't delete may still send DNS to this edge: {}. Delete them in UniFi",
+            "these NAT rules may still send DNS to this edge, and Picket won't delete them because \
+             somebody changed them or it doesn't track them: {}. Look at each in UniFi and delete it if it \
+             points to this gateway's edge",
             left.join(", ")
         )
     }))
@@ -1144,7 +1161,9 @@ mod tests {
         assert!(nothing_to_clean(&layout).unwrap());
         std::fs::write(layout.state_json(), "{").unwrap();
         nothing_to_clean(&layout).unwrap_err();
-        std::fs::remove_file(layout.state_json()).unwrap();
+        std::fs::rename(layout.state_json(), tmp.path().join("state.json.bad")).unwrap();
+        nothing_to_clean(&layout).unwrap_err();
+        std::fs::remove_file(tmp.path().join("state.json.bad")).unwrap();
 
         let state_path = layout.unifi_state_json();
         let opts = CleanupOptions::default();

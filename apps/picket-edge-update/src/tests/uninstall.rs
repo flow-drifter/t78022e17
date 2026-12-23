@@ -89,6 +89,7 @@ fn a_preview_names_everything_and_changes_nothing() {
         "/data/picket\n",
         "user and group picket-helper",
         "UniFi's own resolver answers",
+        "goes with its members. --keep-profile-objects",
         "Nothing was changed",
     ] {
         assert!(text.contains(want), "{want}: {text}");
