@@ -8147,6 +8147,10 @@
           "entries": {
             "items": {
               "properties": {
+                "conditional": {
+                  "description": "Present and true when the line by itself would also give a browser rule that the feed doesn't have: an import reads it as one between `!#if` and `!#endif`, where it keeps only its DNS or IP rule.",
+                  "type": "boolean"
+                },
                 "first_seen_at": {
                   "type": "string"
                 },

@@ -4142,6 +4142,10 @@ export type FeedDraft = {
  */
 export type FeedExport = {
     entries?: Array<{
+        /**
+         * Present and true when the line by itself would also give a browser rule that the feed doesn't have: an import reads it as one between `!#if` and `!#endif`, where it keeps only its DNS or IP rule.
+         */
+        conditional?: boolean;
         first_seen_at?: string;
         kind?: string;
         last_seen_at?: string;

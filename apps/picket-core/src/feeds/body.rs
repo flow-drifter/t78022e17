@@ -574,11 +574,13 @@ pub struct ExportBody {
     pub entries: u64,
 }
 
-/// One entry of a JSON export as import reads it: its `raw` line and `first_seen_at`
-/// (feeds.md §4: everything else is derived again from the line).
+/// One entry of a JSON export as import reads it: its `raw` line and `first_seen_at`, and whether
+/// the line is read as one between `!#if` and `!#endif`. Everything else is derived again from the
+/// line.
 pub struct ExportEntry<'a> {
     pub raw: &'a str,
     pub first_seen_at: Option<&'a str>,
+    pub conditional: bool,
 }
 
 /// Reads a JSON import body as it streams: a feed export (first key `picket_feed_export`, else
@@ -643,6 +645,7 @@ pub fn parse_export<R: Read>(
                     p.expect(b'{')?;
                     let mut raw: Option<Vec<u8>> = None;
                     let mut fs: Option<Vec<u8>> = None;
+                    let mut conditional = false;
                     p.skip_ws()?;
                     if p.peek()? == Some(b'}') {
                         p.peeked = None;
@@ -687,6 +690,11 @@ pub fn parse_export<R: Read>(
                                         p.skip_value(0)?;
                                     }
                                 }
+                                "conditional" => {
+                                    p.skip_ws()?;
+                                    conditional = p.peek()? == Some(b't');
+                                    p.skip_value(0)?;
+                                }
                                 _ => p.skip_value(0)?,
                             }
                             p.skip_ws()?;
@@ -721,6 +729,7 @@ pub fn parse_export<R: Read>(
                     on_entry(ExportEntry {
                         raw: &raw,
                         first_seen_at: fs.as_deref(),
+                        conditional,
                     })?;
                     n += 1;
                     p.skip_ws()?;
