@@ -278,6 +278,77 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
     );
 }
 
+/// Few conditions in very many combinations take room too, one for each: past it, core and the
+/// reference compile leave out the same rules, and another feed's block is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn combinations_of_conditions_take_room() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let mut big = rewrites(1_000);
+    for i in 0..15_000 {
+        let (a, b) = (i / 120, i % 120);
+        writeln!(
+            big,
+            "||c{i}.test^$denyallow=a{a}.aa\n||c{i}.test^$denyallow=b{b}.aa"
+        )
+        .unwrap();
+    }
+    set(&lists, &c, "big", &big).await;
+    set(&lists, &c, "other", "||second.example^\n").await;
+    bundle(&c, &["big", "other"]).await;
+    let head = build(&c, "rb").await.unwrap();
+    let (spec, rows) = reference_rows(&c, "rb").await;
+    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
+    let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
+    let mut opts = CompileOptions::new(spec.rules_action(), Some(picket_core::psl::rules_list()));
+    opts.feeds = Some(&feeds);
+    let compiled = compile_rules(&rules, &opts);
+    let first = *compiled.past_rich.first().unwrap();
+    let cut = (first - 1_000).div_ceil(2);
+    assert!((1..14_000).contains(&cut), "{cut}");
+    let (b, pages, _) = load(&c, &head);
+    for (name, blocked) in [
+        ("c0.test".to_string(), true),
+        (format!("c{}.test", cut - 1), true),
+        (format!("c{cut}.test"), false),
+        ("c14999.test".into(), false),
+        ("second.example".into(), true),
+    ] {
+        assert_eq!(decide(&b, &pages, &Q::name(&name)) == "block", blocked, "{name}");
+    }
+    let alerts = open_alerts(&c, "bundle_guardrail", "rb").await;
+    let alert = alerts
+        .iter()
+        .find(|a| a.dedupe_key.ends_with(":too_many_conditions"))
+        .unwrap();
+    assert_eq!(alert.details["count"], compiled.past_rich.len());
+}
+
+/// A bundle holds 100,000 rules that name an entity. An exception that names one is none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_that_name_an_entity_past_the_limit_are_left_out() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let mut big = "@@||ok.example^$denyallow=supp.*\n".to_string();
+    for i in 0..100_002 {
+        writeln!(big, "||e{i}.test^$denyallow=supp.*").unwrap();
+    }
+    set(&lists, &c, "big", &big).await;
+    set(&lists, &c, "other", "||second.example^\n").await;
+    bundle(&c, &["big", "other"]).await;
+    let head = build(&c, "rb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    for (name, blocked) in [
+        ("e0.test", true),
+        ("e99999.test", true),
+        ("e100000.test", false),
+        ("e100001.test", false),
+        ("second.example", true),
+    ] {
+        assert_eq!(decide(&b, &pages, &Q::name(name)) == "block", blocked, "{name}");
+    }
+}
+
 /// A rewrite added before the others gives each a new place in their order, so none of the previous
 /// version's rules is used again. `rich.json` has no room for as many places twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

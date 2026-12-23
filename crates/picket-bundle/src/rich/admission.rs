@@ -6,17 +6,40 @@
 //! ([`RichAdmission::cut`]), as pattern admission does. The cut depends on the bundle's rules alone,
 //! not on the order they are offered in, so whoever decides from those rules finds the same one.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use picket_rules::mem::{alloc_bytes, vec_bytes};
 use picket_rules::rule::RichRule;
 
-use super::{MAX_RICH_MEMORY, MAX_RULES, rich_rule_heap_bytes};
+use super::{MAX_RICH_MEMORY, MAX_RULES, MAX_SET_ELEMENTS, MAX_SETS, rich_rule_heap_bytes};
+use smallvec::SmallVec;
 
 /// What is kept free for the entity table: more than eight entities of the whole public suffix list
 /// take.
 const ENTITY_RESERVE: usize = 12 * 1024 * 1024;
+
+/// The most rules a bundle holds that name a `$denyallow` entity. Core holds them all to expand them.
+pub const MAX_ENTITY_RULES: usize = 100_000;
+
+/// True for a rule whose conditions name a `$denyallow` entity.
+pub fn names_entity(r: &RichRule) -> bool {
+    !r.denyallow_entities.is_empty() || r.unless.iter().any(|s| !s.denyallow_entities.is_empty())
+}
+
+/// The most rules at one name that are compared to tell sets apart.
+const MAX_NOTED: usize = 1024;
+
+/// False for a rule that is one only for its exclusions.
+pub fn is_conditional(r: &RichRule) -> bool {
+    let exclusions = RichRule {
+        flags: r.flags,
+        except: r.except.clone(),
+        ..RichRule::default()
+    };
+    exclusions != *r
+}
 
 /// Bytes of a hash table with room for `n` entries of `entry` bytes.
 fn table_bytes(n: usize, entry: usize) -> usize {
@@ -25,33 +48,49 @@ fn table_bytes(n: usize, entry: usize) -> usize {
 }
 
 /// True when a segment of `rules` distinct rules, whose heap takes `heap` bytes in all, is sure to be
-/// within the reader's and [`RichBuilder::from_previous`]'s limits, each rule a set of its own.
+/// within the reader's and [`RichBuilder::from_previous`]'s limits. Each rule is a set of its own, and
+/// there are `shared` sets of several.
 ///
-/// The builder holds every rule twice, in a list and as a key of a table. The table's old half is
-/// still there while it grows, or the sets are read next. The encoded rules take less than their heap.
+/// The builder holds every rule twice, in a list and as a key of a table, and so every set. A table's
+/// old half is still there while it grows. The encoded rules take less than their heap.
 ///
 /// [`RichBuilder::from_previous`]: super::RichBuilder::from_previous
-fn fits(rules: usize, heap: usize) -> bool {
+fn fits(rules: usize, heap: usize, shared: usize) -> bool {
+    let sets = rules.saturating_add(shared);
     let entry = std::mem::size_of::<(RichRule, u32)>();
     let table = table_bytes(rules, entry);
-    let sets = vec_bytes::<[usize; 12]>(rules).saturating_add(table_bytes(rules, 32));
+    let set_table = table_bytes(sets, 32);
+    let set_bytes = vec_bytes::<[usize; 12]>(sets).saturating_add(set_table);
+    // Growing the sets' table counts once there are more of them than rules.
+    let growth = if shared == 0 { 0 } else { set_table / 2 };
     let bytes = vec_bytes::<RichRule>(rules)
         .saturating_add(table)
-        .saturating_add(sets.max(table / 2))
-        .saturating_add(vec_bytes::<[usize; 4]>(rules))
+        .saturating_add(set_bytes.saturating_add(growth).max(table / 2))
+        .saturating_add(vec_bytes::<[usize; 4]>(sets))
         .saturating_add(heap.saturating_mul(3))
         .saturating_add(ENTITY_RESERVE);
-    rules <= MAX_RULES && bytes <= MAX_RICH_MEMORY
+    rules <= MAX_RULES && sets <= MAX_SETS && bytes <= MAX_RICH_MEMORY
 }
+
+/// A rule's place in bundle order. A rule on an address has two forms, for the address's name and for
+/// its range (`true`).
+type Place<K> = (K, bool);
 
 /// The rules with conditions a bundle holds. `K` is a rule's place in bundle order.
 #[derive(Debug)]
 pub struct RichAdmission<K> {
-    /// Each distinct rule held, at the first place it is found. A rule on an address has two forms,
-    /// for the address's name and for its range.
-    held: BTreeMap<(K, bool), Arc<RichRule>>,
-    first: HashMap<Arc<RichRule>, (K, bool)>,
+    /// Each distinct rule held, at the first place it is found.
+    held: BTreeMap<Place<K>, Arc<RichRule>>,
+    first: HashMap<Arc<RichRule>, Place<K>>,
     heap: usize,
+    /// The rules held of names with several different ones.
+    shared: BTreeSet<Place<K>>,
+    /// The rules held that name a `$denyallow` entity.
+    entities: BTreeSet<K>,
+    /// The different rules noted at each name, all hashed.
+    names: HashMap<u64, SmallVec<[u64; 1]>>,
+    /// Some name has more than [`MAX_NOTED`]: its sets aren't told apart.
+    crowded: bool,
     cut: Option<K>,
 }
 
@@ -61,52 +100,145 @@ impl<K> Default for RichAdmission<K> {
             held: BTreeMap::new(),
             first: HashMap::new(),
             heap: 0,
+            shared: BTreeSet::new(),
+            entities: BTreeSet::new(),
+            names: HashMap::new(),
+            crowded: false,
             cut: None,
         }
     }
+}
+
+fn hash_of(x: impl Hash) -> u64 {
+    let mut h = DefaultHasher::new();
+    x.hash(&mut h);
+    h.finish()
 }
 
 impl<K: Ord + Clone> RichAdmission<K> {
     /// Takes in `rule` as the rule at `at` compiles to it (`by_address`: for its address range).
     /// Rules can come in any order. A `$dnsrewrite` rule must carry an `order` of its own.
     pub fn offer(&mut self, at: &K, by_address: bool, rule: &RichRule) {
-        if self.cut.as_ref().is_some_and(|c| at >= c) {
+        if self.is_past(at) {
             return;
         }
         let place = (at.clone(), by_address);
-        let rule = match self.first.get_key_value(rule) {
-            Some((_, first)) if *first <= place => return,
+        let known = self
+            .first
+            .get_key_value(rule)
+            .map(|(r, first)| (r.clone(), first.clone()));
+        let rule = match known {
+            Some((_, first)) if first <= place => None,
             Some((r, first)) => {
-                self.held.remove(first);
-                r.clone()
+                self.held.remove(&first);
+                Some(r)
             }
             None => {
                 // A clone's buffers are as long as what they hold, so equal rules cost the same.
                 let r = Arc::new(rule.clone());
                 self.heap = self.heap.saturating_add(rich_rule_heap_bytes(&r));
-                r
+                Some(r)
             }
         };
-        self.first.insert(rule.clone(), place.clone());
-        self.held.insert(place, rule);
-        while !fits(self.held.len(), self.heap) {
-            let Some(((at, _), rule)) = self.held.pop_last() else {
+        if let Some(rule) = rule {
+            self.first.insert(rule.clone(), place.clone());
+            self.held.insert(place, rule);
+        }
+        self.make_fit();
+    }
+
+    /// Takes in that the rule at `at` names a `$denyallow` entity, also where its feed's exceptions
+    /// leave nothing of it.
+    pub fn offer_entity(&mut self, at: &K) {
+        if !self.is_past(at) {
+            self.entities.insert(at.clone());
+            self.make_fit();
+        }
+    }
+
+    /// Notes `rule` as one with conditions of its own at `name`, for the set it is in. A block that is
+    /// a rule only for its exclusions isn't noted: finding those at a name means reading every block,
+    /// and it takes several feeds made for it to have many sets with them.
+    pub fn note(&mut self, name: &str, by_address: bool, rule: &RichRule) {
+        let (name, rule) = (hash_of((name, by_address)), hash_of(rule));
+        let rules = self.names.entry(name).or_default();
+        if let Err(i) = rules.binary_search(&rule) {
+            self.crowded |= rules.len() >= MAX_NOTED;
+            if rules.len() < MAX_NOTED {
+                rules.insert(i, rule);
+            }
+        }
+    }
+
+    /// The sets of several rules, and the rules in them all.
+    fn sets(&self) -> (usize, usize) {
+        let mut seen: HashSet<&[u64]> = HashSet::new();
+        let several = self.names.values().filter(|r| r.len() > 1 && seen.insert(r));
+        several.fold((0, 0), |(sets, all), rules| {
+            (sets.saturating_add(1), all.saturating_add(rules.len()))
+        })
+    }
+
+    /// True when the sets of the rules noted may not all fit, or some rule doesn't. Each rule noted is
+    /// then to be offered again with [`Self::offer_shared`].
+    pub fn needs_shared(&self) -> bool {
+        self.cut.is_some() || !self.has_room_for(std::iter::empty())
+    }
+
+    /// Takes in that the rule at `at` is one of those noted at `name`. One of a set of several takes
+    /// room for one more: the rules before it may be the ones left.
+    pub fn offer_shared(&mut self, at: &K, name: &str, by_address: bool) {
+        let name = hash_of((name, by_address));
+        let several = self.names.get(&name).is_some_and(|r| r.len() > 1);
+        if several && !self.is_past(at) {
+            self.shared.insert((at.clone(), by_address));
+            self.make_fit();
+        }
+    }
+
+    fn is_past(&self, at: &K) -> bool {
+        self.cut.as_ref().is_some_and(|c| at >= c)
+    }
+
+    /// Leaves out the last rules until the others fit.
+    fn make_fit(&mut self) {
+        while !fits(self.held.len(), self.heap, self.shared.len()) || self.entities.len() > MAX_ENTITY_RULES {
+            let last = [
+                self.held.last_key_value().map(|(p, _)| &p.0),
+                self.shared.last().map(|p| &p.0),
+                self.entities.last(),
+            ];
+            let Some(at) = last.into_iter().flatten().max().cloned() else {
                 return;
             };
-            self.first.remove(&rule);
-            self.heap = self.heap.saturating_sub(rich_rule_heap_bytes(&rule));
+            while let Some(e) = self.held.last_entry().filter(|e| e.key().0 >= at) {
+                let rule = e.remove();
+                self.first.remove(&rule);
+                self.heap = self.heap.saturating_sub(rich_rule_heap_bytes(&rule));
+            }
+            while self.shared.last().is_some_and(|p| p.0 >= at) {
+                self.shared.pop_last();
+            }
+            while self.entities.last().is_some_and(|p| *p >= at) {
+                self.entities.pop_last();
+            }
             self.cut = Some(at);
         }
     }
 
-    /// True when `rules` would fit too, wherever they are.
+    /// True when everything fits as it is with the sets of the rules noted, and `rules` would too,
+    /// wherever they are.
     pub fn has_room_for(&self, rules: impl Iterator<Item = RichRule>) -> bool {
+        let (sets, elements) = self.sets();
         let (mut n, mut heap) = (self.held.len(), self.heap);
         self.cut.is_none()
+            && !self.crowded
+            && elements <= MAX_SET_ELEMENTS / 2
+            && fits(n, heap, sets)
             && rules.into_iter().all(|r| {
                 n = n.saturating_add(1);
                 heap = heap.saturating_add(rich_rule_heap_bytes(&r));
-                fits(n, heap)
+                fits(n, heap, sets)
             })
     }
 
@@ -206,6 +338,67 @@ mod tests {
             a.offer(at, false, &rule(*i, 0));
         }
         assert_eq!(a.cut(), one);
+    }
+
+    /// Few rules, a different two for each name: their sets fill the segment.
+    #[test]
+    fn combinations_are_within_the_writers_limits() {
+        let rules = |i: u32| [rule(i / 520, 0), rule(1_000 + i % 520, 0)];
+        let cut = |names: &[u32]| {
+            let mut a = RichAdmission::default();
+            for &i in names {
+                for (at, r) in (2 * i..).zip(rules(i)) {
+                    a.offer(&at, false, &r);
+                    a.note(&i.to_string(), false, &r);
+                }
+            }
+            if a.needs_shared() {
+                for &i in names {
+                    a.offer_shared(&(2 * i), &i.to_string(), false);
+                    a.offer_shared(&(2 * i + 1), &i.to_string(), false);
+                }
+            }
+            a.cut()
+        };
+        let write = |names: u32| {
+            let mut b = RichBuilder::new();
+            for i in 0..names {
+                b.set(&rules(i));
+            }
+            b.to_bytes().map(|_| ())
+        };
+        let mut names: Vec<u32> = (0..270_000).collect();
+        assert_eq!(cut(&names[..135_000]), None);
+        write(135_000).unwrap();
+        assert!(matches!(write(270_000), Err(RichError::Limits)));
+        let one = cut(&names).expect("more than fits");
+        assert!((200_000..270_000).contains(&one), "{one}");
+        write(one / 2).unwrap();
+        names.reverse();
+        assert_eq!(cut(&names), Some(one));
+    }
+
+    /// The same rules at every name make one set, whatever number of names there are.
+    #[test]
+    fn equal_combinations_take_one_place() {
+        let mut a = RichAdmission::default();
+        for i in 0..300_000u32 {
+            for (at, r) in [(i, 0), (300_000 + i, 1)] {
+                a.offer(&at, false, &rule(r, 0));
+                a.note(&i.to_string(), false, &rule(r, 0));
+            }
+        }
+        assert!(!a.needs_shared());
+        assert_eq!(a.cut(), None);
+    }
+
+    #[test]
+    fn rules_that_name_an_entity_are_counted_each() {
+        let mut a = RichAdmission::default();
+        for i in (0..MAX_ENTITY_RULES + 5).rev() {
+            a.offer_entity(&i);
+        }
+        assert_eq!(a.cut(), Some(MAX_ENTITY_RULES));
     }
 
     #[test]

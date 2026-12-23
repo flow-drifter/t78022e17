@@ -31,6 +31,7 @@ use std::sync::Arc;
 use picket_bundle::compile::{CompiledPattern, admit_once, conditions, takes_part};
 use picket_bundle::head::IpPatternClass;
 use picket_bundle::patterns::PatternAdmit;
+use picket_bundle::rich::names_entity;
 use picket_bundle::runs::IpRuleInput;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppressors};
 use picket_rules::compile::{KeyValue, can_match_ip_text};
@@ -114,10 +115,6 @@ pub struct CompileCounts {
     pub suppressors: SuppressorCopies,
 }
 
-fn has_entities(r: &RichRule) -> bool {
-    !r.denyallow_entities.is_empty() || r.unless.iter().any(|s| !s.denyallow_entities.is_empty())
-}
-
 /// A rule's effective rich rule after `$badfilter`, rewrite order and entities: `None` when it
 /// doesn't take part, `Some(None)` for a plain rule, `Some(Some(rich))` for a rich one. Refused
 /// past the build's cap on suppressor copies.
@@ -145,7 +142,7 @@ fn effective(
                 seq: u32::MAX,
             }));
         }
-        if has_entities(rr) {
+        if names_entity(rr) {
             if wide.refused.contains(&row.order) {
                 counts.entity_refused += 1;
                 return Ok(None);
@@ -521,7 +518,7 @@ pub fn entity_candidates_at<'k>(
             return Ok(None);
         }
         let found = conditional_rules(purpose, isolate, &rows, copies)?;
-        out.extend(found.into_iter().filter(|(_, rich)| has_entities(rich)));
+        out.extend(found.into_iter().filter(|(_, rich)| names_entity(rich)));
     }
     Ok(Some(out))
 }
@@ -558,9 +555,6 @@ impl LeftOutRules {
         local: Option<&LocalByFeed>,
         work: &mut usize,
     ) -> anyhow::Result<Option<LeftOutRules>> {
-        let Some(entities) = entities_within(view, c, work)? else {
-            return Ok(None);
-        };
         let rich_cut = match local {
             Some(l) => l.rich_cut.clone(),
             None if view.spec.isolates_feeds() => {
@@ -568,7 +562,8 @@ impl LeftOutRules {
             }
             None => super::rich_cut::find(view, c, &LocalByFeed::default(), &mut 0)?,
         };
-        Ok(Some(LeftOutRules { entities, rich_cut }))
+        Ok(entities_within(view, c, rich_cut.as_ref(), work)?
+            .map(|entities| LeftOutRules { entities, rich_cut }))
     }
 
     /// False when no rule is left out.
@@ -609,35 +604,39 @@ impl LeftOutRules {
 fn entities_within(
     view: &View<'_>,
     c: &rusqlite::Connection,
+    cut: Option<&OrderKey>,
     work: &mut usize,
 ) -> anyhow::Result<Option<Option<BTreeSet<String>>>> {
     let mut bad = 0u64;
-    let cap = super::build::MAX_WIDE_RULES.min(*work);
-    let Ok(rules) = view.entity_rules(c, cap, &mut bad)? else {
-        let past_work = cap == *work;
-        *work = work.saturating_sub(cap);
-        return Ok((!past_work).then_some(None));
-    };
-    *work = work.saturating_sub(rules.len());
-    let named: HashSet<&str> = rules
-        .iter()
-        .flat_map(|r| &r.rule.spec.denyallow_entities)
-        .map(String::as_str)
-        .collect();
+    let mut past_work = false;
+    let (mut named, mut keys) = (BTreeSet::new(), BTreeSet::new());
+    view.entity_rules(c, cut, &mut bad, |r| {
+        past_work = *work == 0;
+        if past_work {
+            return ControlFlow::Break(());
+        }
+        *work = work.saturating_sub(1);
+        named.extend(r.rule.spec.denyallow_entities);
+        keys.insert(r.order.key);
+        ControlFlow::Continue(())
+    })?;
+    if past_work {
+        return Ok(None);
+    }
     if named.len() <= MAX_ENTITIES_PER_BUNDLE {
         return Ok(Some(None));
     }
-    let keys: BTreeSet<&String> = rules.iter().map(|r| &r.order.key).collect();
     let mut copies = SuppressorCopies::default();
-    let mut candidates = match entity_candidates_at(view, c, keys, &mut copies, work, &mut bad) {
+    let mut candidates = match entity_candidates_at(view, c, &keys, &mut copies, work, &mut bad) {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(None),
         Err(e) if e.is::<TooManySuppressors>() => return Ok(Some(None)),
         Err(e) => return Err(e),
     };
+    candidates.retain(|(order, _)| cut.is_none_or(|cut| order < cut));
     let (table, refused) = expand_entities(crate::psl::rules_list(), &mut candidates);
-    let cut = (!refused.is_empty()).then(|| table.prefixes().map(str::to_owned).collect());
-    Ok(Some(cut))
+    let fit = (!refused.is_empty()).then(|| table.prefixes().map(str::to_owned).collect());
+    Ok(Some(fit))
 }
 
 #[cfg(test)]

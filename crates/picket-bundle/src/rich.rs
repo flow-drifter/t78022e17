@@ -66,7 +66,7 @@ use picket_rules::rule::{RichRule, Suppressor};
 use serde::Serialize;
 use smallvec::SmallVec;
 
-pub use self::admission::RichAdmission;
+pub use self::admission::{MAX_ENTITY_RULES, RichAdmission, is_conditional, names_entity};
 pub use self::codec::DnsRewriteRef;
 use self::codec::{
     BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,
