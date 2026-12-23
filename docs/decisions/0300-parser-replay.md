@@ -139,6 +139,8 @@ an edit back that was never applied would then lose entries.
   join, or the import kept aside until the edit ends. An admin who can import can also approve the
   edit or take it back, so the refusal costs little.
 - A feed that has only imports has no file to read again, so it still takes imports after an edit.
+  If its entries are then of several settings, its first accepted download replaces them all, also
+  when the edit was taken back.
 
 **An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`), or
 `||name^$all` in DNS too (`all_as_dns`), covers names its list never gave DNS. A save that puts one with DNS rules in an allow bundle, or in a
