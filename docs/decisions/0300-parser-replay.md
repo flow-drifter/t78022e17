@@ -137,6 +137,12 @@ made meanwhile is held too, and `POST /feeds/{id}/parser-replay` approves it.
 The hold ends when the edit is taken back, or when no such bundle holds the feed any more; then the
 settings apply.
 
+An edit that no such bundle holds up can still fail, as when the file has too many errors in the new
+format. The feed then keeps its entries as the old settings read them, and `FeedStatus.parser` names
+the failed `reingest` run as it names a rejected replay, whatever bundles hold the feed by then,
+until the edit is applied or taken back. The same request tries it again, and so does a check that
+restores a missing file.
+
 **An import meanwhile.** While a provider feed's accepted file has not been read with its current format and
 format options, an import into the feed is refused with `409 edit_waits`: while the edit waits for
 approval, before its run, and after that run was rejected. The import would be read with the new

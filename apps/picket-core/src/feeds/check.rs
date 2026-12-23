@@ -2119,8 +2119,9 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
                             "restoring a feed's stored download failed"
                         );
                     } else if repaired {
-                        // A parser replay that had no file to read has one now.
-                        retry = super::replay::forget_failure(&tx, &f)?;
+                        // A parser replay or a settings edit that had no file to read has one now.
+                        super::replay::forget_failure(&tx, &f)?;
+                        retry = true;
                     }
                 }
                 tx.commit()?;

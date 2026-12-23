@@ -7471,12 +7471,13 @@ export type ParseSummary = {
  */
 export type ParserStatus = {
     /**
-     * The replay that is `held` or was `rejected`, with what it would change (`parse.replay`).
+     * The replay that is `held` or was `rejected`, with what it would change (`parse.replay`); the
+     * `reingest` run that was, for an edit no bundle needs a review of.
      */
     replay?: RunRow | null;
     /**
      * The current parser read the entries, but with settings the feed no longer has: the edit is
-     * what waits, since an allow bundle or a lookup exclusion holds the feed.
+     * what waits, since an allow bundle or a lookup exclusion holds the feed, or what failed.
      */
     settings: boolean;
     /**

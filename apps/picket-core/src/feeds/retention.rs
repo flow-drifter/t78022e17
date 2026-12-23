@@ -12,7 +12,8 @@
 //!   export and builds read, `compiler::spec::snapshot`), the run the provider's `last` names
 //!   (its newest download, held included) and the latest applied source run (a download, a save,
 //!   or a re-ingest of either; never an import), the newest parser replay and the newest
-//!   applied one (a failed one says what not to try again), the last full replacement, held runs still waiting, open runs, and every run a bundle version records with the
+//!   applied one (a failed one says what not to try again), the newest re-ingest (a failed one says
+//!   that an edit is not applied), the last full replacement, held runs still waiting, open runs, and every run a bundle version records with the
 //!   newest applied run at or before it (a recorded expiry sweep's entries were read by that
 //!   run, whose parameters name their format, `logs::replay`).
 //! - **Raw downloads** (docs/decisions/0003-feed-storage.md, Raw downloads). The entries'
@@ -209,6 +210,8 @@ impl RetentionHook for FeedRetention {
                                    AND x.kind = 'replay'), -1)
                              AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id
                                    AND x.kind = 'replay'), -1)
+                             AND r.id <> coalesce((SELECT max(id) FROM feed_runs x WHERE x.feed_id = r.feed_id
+                                   AND x.kind = 'reingest'), -1)
                              AND r.status <> 'held'
                              AND NOT EXISTS (SELECT 1 FROM feed_runs_open o WHERE o.run_id = r.id)
                              AND r.id NOT IN (SELECT value FROM json_each(?3))
