@@ -4368,6 +4368,7 @@ pub(crate) mod tests {
             convergence: arc_swap::ArcSwap::from_pointee(ConvergenceStatus::default()),
             fetch_now: Arc::new(tokio::sync::Notify::new()),
             heartbeat_now: Arc::new(tokio::sync::Notify::new()),
+            reported_networks: Default::default(),
             guard: Arc::new(arc_swap::ArcSwapOption::empty()),
             secrets,
             update_result: None,

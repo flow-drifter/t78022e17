@@ -218,6 +218,9 @@ async fn session(
     // After every (re)connect: fetch the config object, and drain the spool now.
     edge.fetch_now.notify_one();
     edge.log_control.core_reachable();
+    // The last session's final heartbeat may never have reached core, and the hello doesn't carry
+    // all of it (the networks' DNS status): report now.
+    edge.heartbeat_now.notify_one();
 
     let mut hb = tokio::time::interval_at(tokio::time::Instant::now() + t.heartbeat, t.heartbeat);
     hb.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

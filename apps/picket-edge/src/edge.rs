@@ -2,8 +2,8 @@
 //! `ArcSwap` cells (edge.md §16: a panic can't poison a lock).
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -187,6 +187,10 @@ pub struct Edge {
     pub fetch_now: Arc<Notify>,
     /// Wakes the session loop to send a heartbeat now (tests, `status` freshness).
     pub heartbeat_now: Arc<Notify>,
+    /// The network status core was last told: what the last heartbeat sampled, or what one was
+    /// woken for since ([`crate::network_dns::report_heartbeat`]). Core may never have got it when
+    /// the session ended; each session starts with a heartbeat.
+    pub reported_networks: Mutex<Vec<picket_api::unifi_nat::NetworkStatus>>,
     /// `bin/update-result.json`, written by the updater (`root:picket`, 0640).
     pub update_result: Option<PathBuf>,
     /// A clean stop began: no activation attempt is marked under way from then (#56,
