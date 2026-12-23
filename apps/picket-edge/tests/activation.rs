@@ -3524,6 +3524,8 @@ async fn renumbered_head_activates(added: bool) {
     let served = r.edge.active().bundles.get("b").cloned().unwrap();
     assert_eq!(served.head(), id2, "the head step is done");
     assert_eq!(served.hot_dir(), &d1, "the running directory still serves");
+    let unfinished = || picket_edge::report::have(&r.edge).unfinished_attempt;
+    assert!(unfinished(), "what is served can still be undone");
     // Held, it would hold the shards the group replaces, which the next step waits for.
     drop(served);
     assert!(
@@ -3536,6 +3538,7 @@ async fn renumbered_head_activates(added: bool) {
     core.with(|s| s.unavailable.retain(|k| !saved.contains(k)));
     wait_live(&r, &cfg2).await;
     wait_head(&r, "b", &id2).await;
+    assert!(!unfinished(), "the config swap completed it");
     let served = r.edge.active().bundles.get("b").cloned().unwrap();
     assert_eq!(served.hot_dir().entries(), b2.head.shard_dir.as_slice());
     assert!(!blocked(&r, "safe.exc.demo").await);

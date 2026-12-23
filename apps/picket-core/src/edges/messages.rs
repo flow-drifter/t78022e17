@@ -178,6 +178,7 @@ pub fn sanitize_have(h: &mut Have) {
         fetched,
         release_receipt: _,
         activation,
+        unfinished_attempt: _,
         secrets,
         secrets_key,
         assignment,

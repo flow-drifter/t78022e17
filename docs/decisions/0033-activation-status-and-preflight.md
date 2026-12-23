@@ -81,6 +81,9 @@ fetching it again returns the same bytes. It was retried forever; it is now a pe
   scheduled (`failure.retry_at`). `blocked`: the object can't run until core sends another, or has
   a file it lost again ([0150](0150-activation-budget-planner.md)); `failure.retry_at` is then the
   next check.
+- `have.unfinished_attempt` says that what the edge serves was published by an attempt that hasn't
+  completed, so it can still be undone. The status can't tell that: it describes the newest object,
+  not the state served.
 - A fetch that only confirms the object (304) doesn't touch it. `have.in_progress.config` is now
   set for every object being activated, config change or not, and `have.in_progress.bundles`
   keeps a bundle whose head moved while parts of the older one are still active.
