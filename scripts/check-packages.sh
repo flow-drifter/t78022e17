@@ -16,6 +16,8 @@
 #                                             the .deb and verify clean-install browser extensions
 #   scripts/check-packages.sh edge-install    D: the edge release on a host set up as a UniFi gateway (root)
 #   scripts/check-packages.sh edge-update     E1: signed updates, refusal, rollback, interruption (root)
+#   scripts/check-packages.sh edge-uninstall  D: the uninstall after edge-install and edge-update: the
+#                                             host is as it was before the install (root)
 #   scripts/check-packages.sh core-offline    E2: an enrolled edge filtering; core updated while the
 #                                             edge is offline; the operator's edge update (root)
 #   scripts/check-packages.sh core-rollback   E2: core rolled back while the edge runs the newer
@@ -1504,7 +1506,7 @@ edge_install() {
 	evidence_paths="/data/picket /etc/systemd/system"
 	edge_core_pid=""
 	trap 'collect_evidence; [ -z "$edge_core_pid" ] || { kill "$edge_core_pid" 2>/dev/null || true; wait "$edge_core_pid" 2>/dev/null || true; };
-		[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || as_root systemctl stop picket-e2-upstream.service picket-e2-controller.service 2>/dev/null || true;
+		[ "${PICKET_PACKAGES_EDGE_DNS:-}" != 1 ] || as_root systemctl stop picket-e2-upstream.service 2>/dev/null || true;
 		[ ! -f "$work/core.log" ] || [ ! -d "$out/evidence/$stage" ] || cp "$work/core.log" "$out/evidence/$stage/local-core.log" 2>/dev/null || true;
 		rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
 	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
@@ -1518,6 +1520,7 @@ edge_install() {
 	fi
 	unpack_release >"$work/rel"
 	rel=$(cat "$work/rel")
+	host_state > "$out/host-before.txt" || die "can't record the host's state"
 	check "install" as_root "$rel/picket-edge-update" install
 	check "binaries installed as root:picket 0750 and current points to $v" installed_release "$v"
 	for b in picket-edge picket-edge-helper picket-edge-update; do
@@ -1544,6 +1547,24 @@ edge_install() {
 	if [ "${PICKET_PACKAGES_EDGE_DNS:-}" = 1 ]; then
 		edge_install_dns
 	fi
+}
+
+# What installing the edge changes on a host: files, units, accounts, firewall and ipsets. Counters
+# are left out, and so is /run/xtables.lock, which iptables may not have made yet.
+host_state() {
+	as_root sh -c '
+		set -e
+		find /data /etc/systemd/system -printf "%p %y %m %U:%G %l\n" | sort
+		sha256sum /etc/passwd /etc/group /etc/shadow /etc/gshadow
+		for family in iptables ip6tables; do
+			for table in filter nat; do
+				echo "$family $table"
+				$family-save -t $table | sed -e "/^#/d" -e "s/ \\[[0-9]*:[0-9]*\\]//"
+			done
+		done
+		echo "ipsets: $(ipset list -n | sort | tr "\n" " ")"
+		echo "units: $(systemctl list-units --all --no-legend --plain "picket-edge*")"
+		for d in /run/picket /run/picket-helper; do [ ! -e "$d" ] || echo "$d"; done'
 }
 
 # The request picket-edge makes (as picket) when a default route comes up with the clock
@@ -1817,6 +1838,54 @@ edge_update() {
 		cat '$work/install-ssd.log' >&2; grep -q 'SSD:' '$work/install-ssd.log'"
 	check "SSD absent: no marker written, edge active" sh -c "
 		[ ! -e /mnt/picket-ssd/picket/.picket-ssd ] && systemctl is-active --quiet picket-edge.service"
+}
+
+# --- D: edge uninstall ---------------------------------------------------------------------------
+
+uninstall_stops() { # reason, then the command
+	reason=$1
+	shift
+	if "$@" > "$work/refused" 2>&1; then say "it went on"; return 1; fi
+	cat "$work/refused" >&2
+	grep -Fq "$reason" "$work/refused"
+}
+
+as_before_install() {
+	host_state > "$work/host-after.txt" && diff "$out/host-before.txt" "$work/host-after.txt" >&2
+}
+
+# After edge-install and edge-update, which leave an ssd_dir on no drive and, with
+# PICKET_PACKAGES_EDGE_DNS, a stored UniFi controller that still runs.
+edge_uninstall() {
+	require_disposable
+	check_manifest
+	[ -s "$out/host-before.txt" ] || die "no $out/host-before.txt: run the edge-install stage first"
+	work=$(mktemp -d)
+	evidence_units="$EDGE_UNITS"
+	evidence_paths="/data /etc/systemd/system"
+	controller=picket-e2-controller.service
+	trap 'collect_evidence; as_root systemctl stop "$controller" 2>/dev/null || true; rm -rf "$work"; [ -z "${rel_root:-}" ] || as_root rm -rf "$rel_root"' EXIT
+	bin=/data/picket/bin/current
+	check "uninstall stops at an SSD that isn't mounted" uninstall_stops "isn't mounted" as_root "$bin/picket-edge-update" uninstall --yes
+	check "and leaves the edge running" all_active picket-edge.service picket-edge-helper.service
+	check "the SSD is given up" as_root "$bin/picket-edge" setup --ssd-dir none
+	check "a preview succeeds" as_root "$bin/picket-edge-update" uninstall
+	check "and leaves the edge running" all_active picket-edge.service picket-edge-helper.service
+	if systemctl is-active --quiet "$controller"; then
+		as_root systemctl kill --signal=SIGSTOP "$controller"
+		check "a controller that doesn't answer stops it" uninstall_stops "were kept" as_root "$bin/picket-edge-update" uninstall --yes
+		as_root systemctl kill --signal=SIGCONT "$controller"
+		check "the edge is stopped, its data and the helper stay" sh -c "
+			! systemctl is-active --quiet picket-edge.service && systemctl is-active --quiet picket-edge-helper.service &&
+			$SUDO test -s /data/picket/var/state.json"
+		check "clients' DNS skips the redirects meanwhile" sh -c "$SUDO iptables-save -t nat | grep -q -- '-A PREROUTING -j PICKET-DNSBYPASS'"
+	fi
+	check "uninstall" as_root "$bin/picket-edge-update" uninstall --yes
+	check "the host is as it was before the install" as_before_install
+	check "iptables' lock file is root's alone again" test "$(stat -c '%a %U:%G' /run/xtables.lock)" = "600 root:root"
+	unpack_release > "$work/rel"
+	check "a second uninstall, from the unpacked release, succeeds" as_root "$(cat "$work/rel")/picket-edge-update" uninstall --yes
+	check "and changes nothing" as_before_install
 }
 
 # --- E2: core offline, core rollback --------------------------------------------------------------
@@ -2228,7 +2297,8 @@ EOF
 	kill "$edge_core_pid" 2>/dev/null || true
 	wait "$edge_core_pid" 2>/dev/null || true
 	edge_core_pid=""
-	as_root systemctl stop picket-e2-upstream.service picket-e2-controller.service 2>/dev/null || true
+	# The controller stays for edge-uninstall.
+	as_root systemctl stop picket-e2-upstream.service 2>/dev/null || true
 	as_root rm -f "$E2_UPSTREAM_LOG" /data/picket/etc/edge.json
 }
 
@@ -3071,6 +3141,7 @@ core-reboot) core_reboot ;;
 core-container) core_container ;;
 edge-install) edge_install ;;
 edge-update) edge_update ;;
+edge-uninstall) edge_uninstall ;;
 core-offline) core_offline ;;
 core-rollback) core_rollback ;;
 pending) pending ;;
