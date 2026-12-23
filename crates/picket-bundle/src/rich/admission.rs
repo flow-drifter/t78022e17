@@ -77,6 +77,34 @@ fn fits(rules: usize, heap: usize, shared: usize) -> bool {
 /// its range (`true`).
 type Place<K> = (K, bool);
 
+/// Sets that a bundle may have beside those noted: how many at most, the rules in them all, and the most
+/// in one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoreSets {
+    pub sets: usize,
+    pub elements: usize,
+    pub largest: usize,
+}
+
+impl MoreSets {
+    /// `sets` of up to `each` rules.
+    pub fn of(sets: usize, each: usize) -> MoreSets {
+        MoreSets {
+            sets,
+            elements: sets.saturating_mul(each),
+            largest: each,
+        }
+    }
+
+    pub fn and(self, other: MoreSets) -> MoreSets {
+        MoreSets {
+            sets: self.sets.saturating_add(other.sets),
+            elements: self.elements.saturating_add(other.elements),
+            largest: self.largest.max(other.largest),
+        }
+    }
+}
+
 /// The rules with conditions a bundle holds. `K` is a rule's place in bundle order.
 #[derive(Debug)]
 pub struct RichAdmission<K> {
@@ -158,8 +186,8 @@ impl<K: Ord + Clone> RichAdmission<K> {
     }
 
     /// Notes `rule` as one at `name`, for the set it is in. A block that is a rule only for its
-    /// exclusions is noted only at a name with a rule that has conditions of its own
-    /// ([`crate::compile::exclusions_at`]): finding every other means reading every block.
+    /// exclusions is noted at a name with a rule that has conditions of its own
+    /// ([`crate::compile::exclusions_at`]), and with [`Self::note_set`] at any other.
     pub fn note(&mut self, name: &str, by_address: bool, rule: &RichRule) {
         let (name, rule) = (hash_of((name, by_address)), hash_of(rule));
         let rules = self.names.entry(name).or_default();
@@ -169,6 +197,29 @@ impl<K: Ord + Clone> RichAdmission<K> {
                 rules.insert(i, rule);
             }
         }
+    }
+
+    /// Notes the set `rules` of a name whose only rules are blocks with exclusions: once, however many
+    /// names have it.
+    pub fn note_set<'a>(&mut self, rules: impl Iterator<Item = &'a RichRule>) {
+        let mut set: SmallVec<[u64; 1]> = rules.map(hash_of).collect();
+        set.sort_unstable();
+        set.dedup();
+        self.crowded |= set.len() > MAX_NOTED;
+        set.truncate(MAX_NOTED);
+        self.names.entry(hash_of(&set)).or_insert(set);
+    }
+
+    /// The sets at `names`, should each have up to `each` rules more than are noted there.
+    pub fn grown<'a>(&self, names: impl Iterator<Item = &'a String>, each: usize) -> MoreSets {
+        let noted = names.map(|name| {
+            self.names
+                .get(&hash_of((name.as_str(), false)))
+                .map_or(0, SmallVec::len)
+        });
+        noted
+            .map(|n| MoreSets::of(1, n.saturating_add(each)))
+            .fold(MoreSets::default(), MoreSets::and)
     }
 
     /// The sets of several rules, and the rules in them all.
@@ -183,15 +234,21 @@ impl<K: Ord + Clone> RichAdmission<K> {
     /// True when the sets of the rules noted may not all fit, or some rule doesn't. Each rule noted is
     /// then to be offered again with [`Self::offer_shared`].
     pub fn needs_shared(&self) -> bool {
-        self.cut.is_some() || !self.has_room_for(std::iter::empty(), 0, 0)
+        self.cut.is_some() || !self.has_room_for(std::iter::empty(), MoreSets::default())
     }
 
     /// Takes in that the rule at `at` is one of those noted at `name`. One of a set of several takes
     /// room for one more: the rules before it may be the ones left.
     pub fn offer_shared(&mut self, at: &K, name: &str, by_address: bool) {
         let name = hash_of((name, by_address));
-        let several = self.names.get(&name).is_some_and(|r| r.len() > 1);
-        if several && !self.is_past(at) {
+        if self.names.get(&name).is_some_and(|r| r.len() > 1) {
+            self.offer_several(at, by_address);
+        }
+    }
+
+    /// [`Self::offer_shared`] for a rule of a set of several noted with [`Self::note_set`].
+    pub fn offer_several(&mut self, at: &K, by_address: bool) {
+        if !self.is_past(at) {
             self.shared.insert((at.clone(), by_address));
             self.make_fit();
         }
@@ -269,24 +326,15 @@ impl<K: Ord + Clone> RichAdmission<K> {
     }
 
     /// True when everything fits as it is with the sets of the rules noted, and `rules` would too,
-    /// wherever they are, with `names` more sets that each hold up to `each` more rules.
-    pub fn has_room_for(&self, rules: impl Iterator<Item = RichRule>, names: usize, each: usize) -> bool {
+    /// wherever they are, with `more` sets.
+    pub fn has_room_for(&self, rules: impl Iterator<Item = RichRule>, more: MoreSets) -> bool {
         let (sets, elements) = self.sets();
-        // Such a set also holds the rules noted at its name, which may be too many to compare then.
-        let (noted, most) = if names == 0 {
-            (elements, 0)
-        } else {
-            let noted = self.names.values().map(SmallVec::len);
-            noted.fold((0usize, 0usize), |(all, most), n| {
-                (all.saturating_add(n), most.max(n.saturating_add(each)))
-            })
-        };
-        let sets = sets.saturating_add(names);
-        let elements = noted.saturating_add(names.saturating_mul(each));
+        let sets = sets.saturating_add(more.sets);
+        let elements = elements.saturating_add(more.elements);
         let (mut n, mut heap) = (self.held.len(), self.heap);
         self.cut.is_none()
             && !self.crowded
-            && most <= MAX_NOTED
+            && more.largest <= MAX_NOTED
             && elements <= MAX_SET_ELEMENTS / 2
             && fits(n, heap, sets)
             && rules.into_iter().all(|r| {
@@ -478,7 +526,14 @@ mod tests {
             a.note("crowd", false, &rule(i, 0));
         }
         assert!(!a.needs_shared());
-        assert!(!a.has_room_for(std::iter::empty(), 1, 1));
+        let names = ["crowd".to_string()];
+        assert!(a.has_room_for(std::iter::empty(), a.grown(names.iter(), 0)));
+        assert!(!a.has_room_for(std::iter::empty(), a.grown(names.iter(), 1)));
+        // What is noted at other names takes no more room.
+        for i in 0..600_000 {
+            a.note(&i.to_string(), false, &rule(0, 0));
+        }
+        assert!(a.has_room_for(std::iter::empty(), MoreSets::of(8, 2)));
     }
 
     #[test]

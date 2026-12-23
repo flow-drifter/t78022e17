@@ -28,6 +28,7 @@ binary_id(=picket-core::integration) & (
   test(=compiler::bundles::parity_corpus_end_to_end) |
   test(=compiler::builds::ip_overlays_count_against_the_overlay_budget) |
   test(=compiler::browser_lists::lists_follow_their_triggers) |
+  test(=compiler::rich_limit::combinations_with_exclusions_are_cut_as_the_reference_does) |
   test(=logs::attribution::capped_replays_are_incomplete_and_skip_the_self_check) |
   test(=storage::store_crash::a_feed_run_interrupted_anywhere_is_whole_or_absent) |
   test(=storage::store_crash::a_full_build_of_a_damaged_key_set_interrupted_anywhere_is_whole_or_absent) |
@@ -53,6 +54,12 @@ slow-timeout = { period = "120s", terminate-after = 5 }
 # step 5 review, 2): over a minute on a CI runner. Twice the limit.
 [[profile.default.overrides]]
 filter = 'test(=compiler::bundles::allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning)'
+slow-timeout = { period = "120s", terminate-after = 5 }
+
+# A list of half a million rules, the least that `rich.json` can't hold for its combinations: about three
+# minutes on a CI runner. Twice the limit.
+[[profile.default.overrides]]
+filter = 'test(=compiler::rich_limit::combinations_with_exclusions_are_cut_as_the_reference_does)'
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 # The activation gates at their long seed counts (`scripts/activation-gates-live.sh`: 48 seeds

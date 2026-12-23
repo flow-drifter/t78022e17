@@ -345,22 +345,33 @@ fn exclusions_at_a_name_are_those_it_compiles_to() {
 }
 
 /// One feed whose blocks carry an exclusion each, below as many names as it has conditions: each name
-/// has another two. What is left of them can be written.
+/// has another two. What is left of them can be written. Combinations of exclusions alone, which take no
+/// more room, move the cut no further.
 #[test]
 fn combinations_of_an_exclusion_and_a_condition_can_be_written() {
     const N: usize = 513;
-    let mut lines: Vec<String> = (0..N).map(|j| format!("@@||d{j}.test^|")).collect();
-    for (i, j) in (0..N * N).map(|n| (n / N, n % N)) {
-        lines.push(format!("||c{i}.d{j}.test^"));
-        lines.push(format!("||c{i}.d{j}.test^$important,denyallow=a{i}.aa"));
-    }
-    let rules = parse_rules(&lines);
-    let feeds = vec!["x"; rules.len()];
-    let mut co = CompileOptions::new(BundlePurpose::Block, Some(psl()));
-    co.feeds = Some(&feeds);
-    let c = compile_rules(&rules, &co);
-    build(&c, &BuildOptions::new("adm", BundlePurpose::Block)).unwrap();
-    assert!((1..N * N).contains(&c.past_rich.len()), "{}", c.past_rich.len());
+    let past = |alone: usize| {
+        let mut lines = vec!["@@||p.test^|$important".to_string()];
+        for i in 0..alone {
+            lines.push(format!("||x{i}.p.test^"));
+            lines.push(format!("||x{i}.p.test^$important"));
+        }
+        lines.extend((0..N).map(|j| format!("@@||d{j}.test^|")));
+        for (i, j) in (0..N * N).map(|n| (n / N, n % N)) {
+            lines.push(format!("||c{i}.d{j}.test^"));
+            lines.push(format!("||c{i}.d{j}.test^$important,denyallow=a{i}.aa"));
+        }
+        let rules = parse_rules(&lines);
+        let feeds = vec!["x"; rules.len()];
+        let mut co = CompileOptions::new(BundlePurpose::Block, Some(psl()));
+        co.feeds = Some(&feeds);
+        let c = compile_rules(&rules, &co);
+        build(&c, &BuildOptions::new("adm", BundlePurpose::Block)).unwrap();
+        c.past_rich.len()
+    };
+    let none = past(0);
+    assert!((1..N * N).contains(&none), "{none}");
+    assert!(past(5_000).abs_diff(none) < 10);
 }
 
 /// Beside other rules that nearly fill the segment, the same combinations leave out nothing while the
@@ -383,4 +394,53 @@ fn combinations_that_can_still_be_written_are_all_kept() {
     let c = compile_rules(&rules, &co);
     assert!(c.past_rich.is_empty() && c.cuts.is_empty());
     build(&c, &BuildOptions::new("adm", BundlePurpose::Block)).unwrap();
+}
+
+/// One feed whose blocks carry exclusions and nothing else. At each of `groups` names it has an exception
+/// of its own beside an important one that all share, and below it twelve names, each with another subset
+/// of four blocks that has an ordinary one.
+fn exclusions_alone(groups: usize) -> Vec<String> {
+    let mut lines = vec!["@@||ad*.p.test^$important".to_string()];
+    for k in 0..groups {
+        lines.push(format!("@@||zz*.g{k}.p.test^"));
+        for m in (1..16usize).filter(|m| m & 3 != 0) {
+            let name = format!("x{m}.g{k}.p.test^");
+            let blocks = [
+                format!("||{name}"),
+                format!("*.{name}"),
+                format!("||{name}$important"),
+                format!("*.{name}$important"),
+            ];
+            lines.extend(
+                blocks
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(i, _)| m >> i & 1 == 1)
+                    .map(|b| b.1),
+            );
+        }
+    }
+    lines
+}
+
+/// How many blocks of `exclusions_alone(groups)` keep whole in its compile, which can be written.
+fn kept_whole(groups: usize) -> usize {
+    let rules = parse_rules(&exclusions_alone(groups));
+    let feeds = vec!["x"; rules.len()];
+    let mut co = CompileOptions::new(BundlePurpose::Block, Some(psl()));
+    co.feeds = Some(&feeds);
+    let c = compile_rules(&rules, &co);
+    build(&c, &BuildOptions::new("adm", BundlePurpose::Block)).unwrap();
+    c.cuts.values().filter(|cut| cut.is_empty()).count()
+}
+
+#[test]
+fn combinations_of_exclusions_alone_can_be_written() {
+    assert!((1..560_000).contains(&kept_whole(20_000)));
+}
+
+/// A little below the writer's limit no exclusion is lost.
+#[test]
+fn combinations_of_exclusions_that_fit_are_all_kept() {
+    assert_eq!(kept_whole(19_000), 0);
 }

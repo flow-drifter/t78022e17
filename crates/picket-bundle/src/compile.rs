@@ -264,6 +264,36 @@ pub fn exclusions_at<'a>(
     out
 }
 
+/// The rules at each name ([`set_name`]).
+fn by_name(rules: &[Rule]) -> BTreeMap<String, Vec<usize>> {
+    let mut at: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, r) in rules.iter().enumerate() {
+        if let Some(name) = set_name(r) {
+            at.entry(name).or_default().push(i);
+        }
+    }
+    at
+}
+
+/// Notes the sets of blocks with exclusions alone, one for each name. Returns the places of those in sets
+/// of several.
+fn note_alone(
+    admission: &mut RichAdmission<usize>,
+    names: impl Iterator<Item = Vec<(usize, RichRule)>>,
+) -> Vec<usize> {
+    let mut several = Vec::new();
+    for found in names.filter(|found| !found.is_empty()) {
+        admission.note_set(found.iter().map(|(_, rich)| rich));
+        if found
+            .iter()
+            .any(|(_, rich)| found.first().is_some_and(|(_, first)| rich != first))
+        {
+            several.extend(found.iter().map(|(i, _)| *i));
+        }
+    }
+    several
+}
+
 /// The first rule that `rich.json` has no room for ([`RichAdmission`]).
 fn rich_cut(
     rules: &[Rule],
@@ -309,35 +339,52 @@ fn rich_cut(
     if admission.is_cut() {
         return admission.cut();
     }
-    // The blocks with exclusions at the same names are in the same sets. They leave out rules only where
-    // the bundle can't be written with them.
-    let mut at: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    for (_, name, by_address) in &named {
-        if !by_address && !local.is_empty() {
-            at.entry(name.clone()).or_default();
-        }
-    }
-    for (i, r) in rules.iter().enumerate() {
-        if let Some(own) = set_name(r).and_then(|name| at.get_mut(&name)) {
-            own.push(i);
-        }
-    }
-    for (name, own) in at {
+    // Blocks with exclusions are in sets too: first those with rules with conditions at the same name, then
+    // those alone. Each leaves out rules only where the bundle can't be written and nothing else is left out.
+    let mut at = if local.is_empty() {
+        BTreeMap::new()
+    } else {
+        by_name(rules)
+    };
+    let exclusions = |name: &str, own: &[usize]| -> Vec<(usize, RichRule)> {
         let own: Vec<_> = own
             .iter()
             .filter_map(|&i| Some((i, rules.get(i)?, effects.get(i)?)))
             .collect();
         let exceptions = |i: usize| opts.feeds.and_then(|f| f.get(i)).and_then(|f| local.get(f));
         let rows = own.iter().map(|&(i, r, effect)| (r, effect, exceptions(i)));
-        for (n, rich) in exclusions_at(&name, rows) {
+        let found = exclusions_at(name, rows).into_iter();
+        found
+            .filter_map(|(n, rich)| Some((own.get(n)?.0, rich)))
+            .collect()
+    };
+    let conditional: BTreeSet<String> = named
+        .iter()
+        .filter(|(.., by_address)| !by_address)
+        .map(|(_, name, _)| name.clone())
+        .collect();
+    for name in conditional {
+        for (i, rich) in exclusions(&name, &at.remove(&name).unwrap_or_default()) {
             admission.note(&name, false, &rich);
-            named.extend(own.get(n).map(|(i, ..)| (*i, name.clone(), false)));
+            named.push((i, name.clone(), false));
         }
     }
-    if admission.needs_shared() && admission.is_refused() {
+    let share = |admission: &mut RichAdmission<usize>| {
         for (i, name, by_address) in &named {
             admission.offer_shared(i, name, *by_address);
         }
+    };
+    if admission.needs_shared() && admission.is_refused() {
+        share(&mut admission);
+    }
+    if admission.is_cut() {
+        return admission.cut();
+    }
+    let alone = at.iter().map(|(name, own)| exclusions(name, own));
+    let several = note_alone(&mut admission, alone);
+    if admission.needs_shared() && admission.is_refused() {
+        share(&mut admission);
+        several.iter().for_each(|i| admission.offer_several(i, false));
     }
     admission.cut()
 }

@@ -6,13 +6,13 @@
 //! ([`super::source::LocalByFeed::apply`]).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use picket_bundle::compile::{
     MAX_EXCLUSIONS_AT, conditions, exclusions_at, rich_forms, set_name, takes_part,
 };
-use picket_bundle::rich::{RichAdmission, is_conditional, names_entity};
+use picket_bundle::rich::{MoreSets, RichAdmission, is_conditional, names_entity};
 use picket_rules::RuleType;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies};
 use picket_rules::exclusion::LocalExceptions;
@@ -37,18 +37,136 @@ pub fn find(
     if !view.spec.has_edge_bundle() {
         return Ok(None);
     }
-    let mut admission = RichAdmission::default();
     let scan = Scan::new(view, c, local, bad)?;
-    let near = Near::of(local);
-    // The names of rules with conditions where a block can carry exclusions.
+    let FirstScan {
+        mut admission,
+        mixed,
+        mut alone,
+    } = first_scan(&scan, bad)?;
+    // Any other block shares its exclusions with those below the same exception. Which come first
+    // matters only when they may not all fit.
+    let below = || {
+        local
+            .feeds()
+            .flat_map(|(_, e)| e.carried_below().map(|(_, rule)| rule))
+    };
+    let mut read_blocks = |admission: &mut RichAdmission<OrderKey>| {
+        scan.blocks(bad, &mut |r, found| {
+            if let Found::Rule(by_address, rule) = found {
+                admission.offer(&r.order, by_address, rule);
+            }
+        })
+    };
+    let all_read = !admission.has_room_for(below(), MoreSets::default());
+    if all_read {
+        read_blocks(&mut admission)?;
+    }
+    let share = |admission: &mut RichAdmission<OrderKey>| {
+        scan.conditions(&mut 0, &mut |r, found| {
+            if let Found::Rule(by_address, rule) = found
+                && let Some(name) = set_name(&r.rule).filter(|_| is_conditional(rule))
+            {
+                admission.offer_shared(&r.order, &name, by_address);
+            }
+        })
+    };
+    if admission.needs_shared() {
+        share(&mut admission)?;
+    }
+    if admission.is_cut() {
+        return Ok(admission.cut());
+    }
+    // Blocks with exclusions are in sets too: at `mixed` with rules with conditions, elsewhere alone. They are
+    // read only when those sets may not fit. Each kind leaves out rules only where the bundle can't be
+    // written and nothing else is left out.
+    alone.retain(|name| !mixed.contains(name));
+    let each = local.feeds().count().saturating_mul(MAX_EXCLUSIONS_AT);
+    // The exclusions carried below exceptions fit here, so they can all be held.
+    let elsewhere = (!all_read).then(|| sets_below(local));
+    if let Some(elsewhere) = elsewhere {
+        let found = admission
+            .grown(mixed.iter(), each)
+            .and(MoreSets::of(alone.len(), each));
+        if admission.has_room_for(below(), found.and(elsewhere)) {
+            return Ok(None);
+        }
+    }
+    scan.exclusions(&mixed, &mut |name, rules| {
+        rules
+            .iter()
+            .for_each(|(_, rule)| admission.note(name, false, rule));
+    })?;
+    let mut blocks_read = all_read;
+    if !blocks_read && !admission.has_room_for(below(), MoreSets::default()) {
+        read_blocks(&mut admission)?;
+        blocks_read = true;
+    }
+    let share_mixed = |admission: &mut RichAdmission<OrderKey>| {
+        share(admission)?;
+        scan.exclusions(&mixed, &mut |name, rules| {
+            for (row, _) in rules {
+                admission.offer_shared(&row.order, name, false);
+            }
+        })
+    };
+    if admission.needs_shared() && admission.is_refused() {
+        share_mixed(&mut admission)?;
+    }
+    if admission.is_cut() {
+        return Ok(admission.cut());
+    }
+    scan.exclusions(&alone, &mut |_, rules| {
+        admission.note_set(rules.iter().map(|(_, rule)| rule));
+    })?;
+    if elsewhere.is_some_and(|elsewhere| admission.has_room_for(below(), elsewhere)) {
+        return Ok(None);
+    }
+    if !blocks_read {
+        read_blocks(&mut admission)?;
+    }
+    scan.exclusions_elsewhere(&mixed, &mut |_, rules| {
+        admission.note_set(rules.iter().map(|(_, rule)| rule));
+    })?;
+    if admission.needs_shared() && admission.is_refused() {
+        share_mixed(&mut admission)?;
+        let mut offer = |_: &str, rules: &[(&Row, RichRule)]| {
+            if are_several(rules) {
+                rules
+                    .iter()
+                    .for_each(|(row, _)| admission.offer_several(&row.order, false));
+            }
+        };
+        scan.exclusions(&alone, &mut offer)?;
+        scan.exclusions_elsewhere(&mixed, &mut offer)?;
+    }
+    Ok(admission.cut())
+}
+
+/// What the scans that every bundle needs find.
+struct FirstScan {
+    admission: RichAdmission<OrderKey>,
+    /// The names of rules with conditions where a block can carry exclusions.
+    mixed: BTreeSet<String>,
+    /// The names of the blocks with exclusions alone.
+    alone: BTreeSet<String>,
+}
+
+/// Offers the rules with conditions, and the blocks at the names of exceptions and above them.
+fn first_scan(scan: &Scan<'_, '_>, bad: &mut u64) -> entries::Result<FirstScan> {
+    let mut admission = RichAdmission::default();
+    let near = Near::of(scan.local);
     let mut mixed: BTreeSet<String> = BTreeSet::new();
+    let mut alone: BTreeSet<String> = BTreeSet::new();
     let mut take = |admission: &mut RichAdmission<OrderKey>, row: &Row, by_address: bool, rule: &RichRule| {
         admission.offer(&row.order, by_address, rule);
-        if let Some(name) = set_name(&row.rule).filter(|_| is_conditional(rule)) {
-            admission.note(&name, by_address, rule);
-            if !by_address && near.may_carry(&name) {
-                mixed.insert(name);
-            }
+        let Some(name) = set_name(&row.rule) else { return };
+        if !is_conditional(rule) {
+            alone.insert(name);
+            return;
+        }
+        admission.note(&name, by_address, rule);
+        if !by_address && near.may_carry(&name) {
+            mixed.insert(name);
         }
     };
     let mut rewrites = 0u32;
@@ -77,49 +195,11 @@ pub fn find(
     };
     scan.conditions(bad, &mut |r, found| offer(&mut admission, r, found))?;
     scan.near_exceptions(&near, bad, &mut |r, found| offer(&mut admission, r, found))?;
-    // Any other block shares its exclusions with those below the same exception. Which come first
-    // matters only when they may not all fit.
-    let below = || local.feeds().flat_map(|(_, e)| e.carried_below());
-    let mut read_blocks = |admission: &mut RichAdmission<OrderKey>| {
-        scan.blocks(bad, &mut |r, found| {
-            if let Found::Rule(by_address, rule) = found {
-                admission.offer(&r.order, by_address, rule);
-            }
-        })
-    };
-    let all_read = !admission.has_room_for(below(), 0, 0);
-    if all_read {
-        read_blocks(&mut admission)?;
-    }
-    let share = |admission: &mut RichAdmission<OrderKey>| {
-        scan.conditions(&mut 0, &mut |r, found| {
-            if let Found::Rule(by_address, rule) = found
-                && let Some(name) = set_name(&r.rule).filter(|_| is_conditional(rule))
-            {
-                admission.offer_shared(&r.order, &name, by_address);
-            }
-        })
-    };
-    if admission.needs_shared() {
-        share(&mut admission)?;
-    }
-    // The blocks with exclusions at `mixed` are in the sets there. They are read only when those may not
-    // fit, and leave out rules only where the bundle can't be written with them.
-    let each = local.feeds().count().saturating_mul(MAX_EXCLUSIONS_AT);
-    if admission.is_cut() || admission.has_room_for(below(), mixed.len(), each) {
-        return Ok(admission.cut());
-    }
-    scan.exclusions(&mixed, &mut |_, name, rule| admission.note(name, false, rule))?;
-    if !all_read && !admission.has_room_for(below(), 0, 0) {
-        read_blocks(&mut admission)?;
-    }
-    if admission.needs_shared() && admission.is_refused() {
-        share(&mut admission)?;
-        scan.exclusions(&mixed, &mut |r, name, _| {
-            admission.offer_shared(&r.order, name, false)
-        })?;
-    }
-    Ok(admission.cut())
+    Ok(FirstScan {
+        admission,
+        mixed,
+        alone,
+    })
 }
 
 /// What a bundle loses past its limit.
@@ -158,6 +238,39 @@ pub fn lost(
     Ok(out)
 }
 
+/// True when not all of `rules` are the same.
+fn are_several(rules: &[(&Row, RichRule)]) -> bool {
+    rules
+        .iter()
+        .any(|(_, rule)| rules.first().is_some_and(|(_, first)| rule != first))
+}
+
+/// The most sets that blocks with exclusions make alone at the names below exceptions, but for those at a
+/// name of an exception or above one. Below the same exceptions each feed's blocks carry the same.
+fn sets_below(local: &LocalByFeed) -> MoreSets {
+    let mut at: HashMap<&str, Vec<(&str, RichRule)>> = HashMap::new();
+    for (feed, exceptions) in local.feeds() {
+        for (name, rule) in exceptions.carried_below() {
+            at.entry(name).or_default().push((feed, rule));
+        }
+    }
+    let most = |name: &&str| {
+        let (mut feeds, mut rules) = (HashSet::new(), HashSet::new());
+        let above = name.rmatch_indices('.').filter_map(|(i, _)| name.get(..i));
+        for own in std::iter::once(*name).chain(above).filter_map(|n| at.get(n)) {
+            // What a feed's blocks carry below its nearest exception has those above it too.
+            let new = own.iter().filter(|(feed, _)| !feeds.contains(feed));
+            rules.extend(new.map(|(_, rule)| rule));
+            feeds.extend(own.iter().map(|(feed, _)| *feed));
+        }
+        let sets = u32::try_from(rules.len())
+            .ok()
+            .and_then(|n| 1usize.checked_shl(n));
+        MoreSets::of(sets.unwrap_or(usize::MAX), rules.len())
+    };
+    at.keys().map(most).fold(MoreSets::default(), MoreSets::and)
+}
+
 /// Where the blocks of a bundle can carry exclusions, as reversed names.
 struct Near<'a> {
     /// The names of the feeds' exceptions and those above them.
@@ -190,6 +303,9 @@ enum Found<'r> {
 }
 
 type OnFound<'f> = dyn FnMut(&Row, Found<'_>) + 'f;
+
+/// Takes a name, and the blocks there that are rules of `rich.json` only for their exclusions.
+type OnExclusions<'f> = dyn FnMut(&str, &[(&Row, RichRule)]) + 'f;
 
 /// Reads the rules of a bundle that compile to one of `rich.json`.
 struct Scan<'s, 'v> {
@@ -294,25 +410,46 @@ impl<'s, 'v> Scan<'s, 'v> {
         Ok(())
     }
 
-    /// The blocks at `names` that are rules of `rich.json` only for their exclusions, each with its name.
-    fn exclusions(
-        &self,
-        names: &BTreeSet<String>,
-        f: &mut dyn FnMut(&Row, &str, &RichRule),
-    ) -> entries::Result<()> {
+    /// The blocks at each of `names` that are rules of `rich.json` only for their exclusions.
+    fn exclusions(&self, names: &BTreeSet<String>, f: &mut OnExclusions<'_>) -> entries::Result<()> {
         let src = self.view.entries().open(self.c);
-        for name in names {
-            let rows = self.view.key_rules_from(&src, name, &mut 0)?;
-            let effects = badfilter_effects(self.view.spec.isolates_feeds(), &rows);
-            let rules = rows.iter().zip(&effects);
-            let rules = rules.map(|(row, effect)| (&row.rule, effect, self.local.get(&row.feed)));
-            for (i, rule) in exclusions_at(name, rules) {
-                if let Some(row) = rows.get(i) {
-                    f(row, name, &rule);
-                }
-            }
+        names
+            .iter()
+            .try_for_each(|name| self.exclusions_of(&src, name, f))
+    }
+
+    fn exclusions_of(
+        &self,
+        src: &impl EntrySource,
+        name: &str,
+        f: &mut OnExclusions<'_>,
+    ) -> entries::Result<()> {
+        let rows = self.view.key_rules_from(src, name, &mut 0)?;
+        let effects = badfilter_effects(self.view.spec.isolates_feeds(), &rows);
+        let rules = rows.iter().zip(&effects);
+        let rules = rules.map(|(row, effect)| (&row.rule, effect, self.local.get(&row.feed)));
+        let found: Vec<(&Row, RichRule)> = exclusions_at(name, rules)
+            .into_iter()
+            .filter_map(|(i, rule)| Some((rows.get(i)?, rule)))
+            .collect();
+        if !found.is_empty() {
+            f(name, &found);
         }
         Ok(())
+    }
+
+    /// [`Self::exclusions`] at the name of every block that [`Self::blocks`] finds, but for `skip`.
+    fn exclusions_elsewhere(&self, skip: &BTreeSet<String>, f: &mut OnExclusions<'_>) -> entries::Result<()> {
+        let src = self.view.entries().open(self.c);
+        let (mut last, mut done) = (String::new(), Ok(()));
+        self.blocks(&mut 0, &mut |row, _| {
+            let name = set_name(&row.rule).filter(|name| *name != last && !skip.contains(name));
+            if let (Ok(()), Some(name)) = (&done, name) {
+                done = self.exclusions_of(&src, &name, f);
+                last = name;
+            }
+        })?;
+        done
     }
 
     /// Every other block of the feeds that have exceptions.

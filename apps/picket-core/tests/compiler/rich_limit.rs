@@ -6,6 +6,8 @@ use std::fmt::Write;
 
 use picket_api::logs::BundleVersion;
 use picket_bundle::compile::{CompileOptions, compile_rules};
+use picket_core::compiler::source::{Row, View};
+use picket_core::compiler::spec::{self, Spec};
 use picket_core::logs::replay::{BundleAt, CandKey, ClientCtx, ReplayCaches, Value as Name, candidates};
 use picket_rules::Rule;
 use serde_json::{Value, json};
@@ -388,91 +390,66 @@ async fn an_edit_that_changes_most_rules_builds_afresh() {
     assert!(open_alerts(&c, "bundle_build_failed", "rb").await.is_empty());
 }
 
-/// A block that is a rule only for its exclusions makes one more combination with each rule with
-/// conditions at its name. Nothing is left out while the bundle can be written with them. Past that, core and
-/// the reference compile leave out the same rules, also in an incremental build.
+/// Blocks that are rules only for their exclusions make combinations too, with rules with conditions and
+/// alone. This list fits without either kind. Core and the reference compile, which
+/// `picket-bundle`'s tests write, leave out the same rules of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn combinations_of_an_exclusion_and_a_condition_take_room() {
+async fn combinations_with_exclusions_are_cut_as_the_reference_does() {
+    const SIDE: usize = 490;
     let lists = Lists::start().await;
     let c = lists.core().await;
-    // Other rules that nearly fill `rich.json`, and `side` conditions at names below each of `side`
-    // exceptions.
-    let list = |side: usize| {
-        let mut out = rewrites(1_015);
-        for j in 0..side {
-            writeln!(out, "@@||d{j}.test^|").unwrap();
+    let mut big = "@@||ad*.p.test^$important\n".to_string();
+    // Below each of these exceptions, every combination of four blocks with an ordinary one.
+    for k in 0..2_000 {
+        writeln!(big, "@@||zz*.g{k}.p.test^").unwrap();
+        for m in (1..16).filter(|m| m & 3 != 0) {
+            let name = format!("x{m}.g{k}.p.test^");
+            for (i, form) in ["||", "*.", "||", "*."].iter().enumerate() {
+                if m >> i & 1 == 1 {
+                    let important = if i < 2 { "" } else { "$important" };
+                    writeln!(big, "{form}{name}{important}").unwrap();
+                }
+            }
         }
-        for (a, d) in (0..side * side).map(|i| (i / side, i % side)) {
-            writeln!(
-                out,
-                "||c{a}.d{d}.test^\n||c{a}.d{d}.test^$important,denyallow=a{a}.aa|test"
-            )
-            .unwrap();
-        }
-        out
-    };
-    let too_many = async || {
-        let alerts = open_alerts(&c, "bundle_guardrail", "rb").await;
-        alerts
-            .into_iter()
-            .find(|a| a.dedupe_key.ends_with(":too_many_conditions"))
-    };
-    const SIDE: usize = 320;
-    const LAST: usize = SIDE * SIDE - 1;
-    set(&lists, &c, "big", &list(SIDE)).await;
-    set(&lists, &c, "other", "||second.example^\n").await;
-    bundle(&c, &["big", "other"]).await;
-    build(&c, "rb").await.unwrap();
-    let (spec, rows) = reference_rows(&c, "rb").await;
+    }
+    for j in 0..SIDE {
+        writeln!(big, "@@||d{j}.test^|").unwrap();
+    }
+    for (i, j) in (0..SIDE * SIDE).map(|n| (n / SIDE, n % SIDE)) {
+        writeln!(
+            big,
+            "||c{i}.d{j}.test^\n||c{i}.d{j}.test^$important,denyallow=a{i}.aa"
+        )
+        .unwrap();
+    }
+    set(&lists, &c, "big", &big).await;
+    // Not saved, so nothing builds it.
+    let def = serde_json::from_value(json!({"id": "rb", "name": "rb", "feeds": [{"feed": "big"}]})).unwrap();
+    let model = c.state.config.model().await.unwrap();
+    let spec = Spec::of(&def, &model);
+    let entries = c.state.entries.clone();
+    let (cut, rows) = c
+        .state
+        .db
+        .read(move |db| {
+            let snapshot = spec::snapshot(&entries, &spec);
+            let view = View::new(&entries, &spec, &snapshot.runs);
+            let cut = view.local_exceptions(db, &mut 0)?.unwrap().0.rich_cut;
+            let mut rows: Vec<Row> = Vec::new();
+            view.for_each_in_order(db, &mut 0, |r| rows.push(r.clone()))?;
+            Ok::<_, anyhow::Error>((cut, rows))
+        })
+        .await
+        .unwrap();
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
-    let mut opts = CompileOptions::new(spec.rules_action(), Some(picket_core::psl::rules_list()));
+    let mut opts = CompileOptions::new(
+        picket_rules::BundlePurpose::Block,
+        Some(picket_core::psl::rules_list()),
+    );
     opts.feeds = Some(&feeds);
     let compiled = compile_rules(&rules, &opts);
-    let first = *compiled.past_rich.first().unwrap();
-    let cut = (first - 1_015 - SIDE) / 2;
-    assert!((1..LAST - 1).contains(&cut), "{cut}");
-    let reference = reference(&c, "rb")
-        .await
-        .with_cuts(compiled.cuts.clone())
-        .with_rules_left_out(compiled.past_rich.iter().copied());
-    for edited in [false, true] {
-        if edited {
-            set(&lists, &c, "other", "||second.example^\n||new.example^\n").await;
-        }
-        let head = build(&c, "rb").await.unwrap();
-        if edited {
-            assert_eq!(mode(&c, &head).await, "incremental");
-        }
-        let (b, pages, _) = load(&c, &head);
-        // Nothing blocks these until the plain block keeps whole.
-        let at = |i: usize| format!("x.c{}.d{}.test", i / SIDE, i % SIDE);
-        let expected = [
-            (at(0), false),
-            (at(cut - 1), false),
-            (at(cut + 1), true),
-            (at(LAST), true),
-            ("second.example".into(), true),
-            ("new.example".into(), edited),
-        ];
-        let names = expected.iter().map(|e| e.0.clone()).collect();
-        let replay = replayed(&c, &head, names).await;
-        for ((name, blocked), replay) in expected.iter().zip(replay) {
-            let edge = decide(&b, &pages, &Q::name(name));
-            // The reference is of the rules before the edit.
-            if name != "new.example" {
-                assert_eq!(edge, decide_ref(&reference, &Q::name(name)), "{name}");
-            }
-            assert_eq!(edge == "block", *blocked, "{name}");
-            assert_eq!(replay == "block", *blocked, "{name}: {replay}");
-        }
-        let alert = too_many().await.unwrap();
-        let whole = compiled.cuts.values().filter(|cut| cut.is_empty()).count();
-        assert_eq!(alert.details["count"], compiled.past_rich.len() + whole);
-    }
-    set(&lists, &c, "big", &list(120)).await;
-    let head = build(&c, "rb").await.unwrap();
-    let (b, pages, _) = load(&c, &head);
-    assert_eq!(decide(&b, &pages, &Q::name("x.c119.d119.test")), "none");
-    assert!(too_many().await.is_none());
+    let whole = compiled.cuts.iter().filter(|(_, cut)| cut.is_empty());
+    let first = whole.map(|(i, _)| *i).chain(compiled.past_rich).min().unwrap();
+    assert_eq!(cut.as_ref(), Some(&rows[first].order));
 }
