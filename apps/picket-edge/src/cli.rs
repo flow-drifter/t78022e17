@@ -184,6 +184,14 @@ pub enum Cmd {
         #[arg(long)]
         pin_sha256: Option<String>,
     },
+    /// Preview or remove picket-unifi-guard from the access points this edge installed it on.
+    RemoveApGuards {
+        #[command(flatten)]
+        common: Common,
+        /// Actually remove it (default is a preview that contacts only the UniFi controller).
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -431,6 +439,7 @@ async fn dispatch(cmd: Cmd) -> Result<()> {
             )
             .await
         }
+        Cmd::RemoveApGuards { common, yes } => remove_ap_guards(&common, yes).await,
     }
 }
 
@@ -627,14 +636,14 @@ async fn cleanup_unifi(
     opts: crate::controller::cleanup::CleanupOptions,
     overrides: crate::controller::cleanup::ClientOverrides,
 ) -> Result<()> {
-    if opts.yes && admin::call(&common.socket(), "status", json!({})).await.is_ok() {
-        bail!(
-            "picket-edge is still running (admin socket {} answered); \
-             stop picket-edge.service before running `cleanup-unifi --yes`",
-            common.socket().display()
-        );
+    if opts.yes {
+        refuse_while_running(common, "cleanup-unifi --yes").await?;
     }
     let (_, _, layout) = layout_for(common)?;
+    if overrides.controller_url.is_none() && crate::controller::cleanup::nothing_to_clean(&layout)? {
+        println!("This edge has no UniFi controller and tracks nothing in UniFi.");
+        return Ok(());
+    }
     let client = crate::controller::cleanup::build_cleanup_client(&layout, &overrides)?;
     let state_path = layout.unifi_state_json();
     let known_profiles = crate::controller::cleanup::load_stored_known_profiles(&layout);
@@ -655,8 +664,53 @@ async fn cleanup_unifi(
     }
     if opts.yes {
         print_cleanup_applied(&report, opts);
+        if let Some(why) = crate::controller::cleanup::unfinished(&report, opts, &state_path)? {
+            bail!("{why}");
+        }
     } else {
         print_cleanup_dry_run(&report, opts);
+    }
+    Ok(())
+}
+
+/// The running edge would put back what these commands remove.
+async fn refuse_while_running(common: &Common, what: &str) -> Result<()> {
+    if admin::call(&common.socket(), "status", json!({})).await.is_ok() {
+        bail!(
+            "picket-edge is still running (admin socket {} answered); \
+             stop picket-edge.service before running `{what}`",
+            common.socket().display()
+        );
+    }
+    Ok(())
+}
+
+async fn remove_ap_guards(common: &Common, yes: bool) -> Result<()> {
+    if yes {
+        refuse_while_running(common, "remove-ap-guards --yes").await?;
+    }
+    let (_, local, layout) = layout_for(common)?;
+    let aps = crate::ap_guard::remove::run(&layout, &local.ap_guard, yes).await?;
+    if aps.is_empty() {
+        println!("This edge has picket-unifi-guard on no access point.");
+    }
+    let mut failed = 0;
+    for ap in &aps {
+        let name = ap.name.as_deref().unwrap_or("access point");
+        match &ap.result {
+            Ok(()) if yes => println!("  removed picket-unifi-guard from {name} ({})", ap.mac),
+            Ok(()) => println!("  [dry-run] remove picket-unifi-guard from {name} ({})", ap.mac),
+            Err(why) => {
+                failed += 1;
+                println!(
+                    "  can't remove picket-unifi-guard from {name} ({}): {why}",
+                    ap.mac
+                );
+            }
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} access point(s) can't be cleaned");
     }
     Ok(())
 }

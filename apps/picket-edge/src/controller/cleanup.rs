@@ -102,28 +102,43 @@ pub struct ClientOverrides {
     pub pin_sha256: Option<String>,
 }
 
-fn load_stored_edge_config(layout: &DataLayout) -> Option<(EdgeConfig, Vec<String>)> {
-    let store = StateStore::load(&layout.state_json()).ok()?;
+/// The stored edge config and its secrets envelopes; `None` if the edge never stored one.
+fn load_stored_edge_config(layout: &DataLayout) -> Result<Option<(EdgeConfig, Vec<String>)>> {
+    let store = StateStore::load(&layout.state_json())?;
     let st = store.get();
-    let cfg_entry = st.configs.first()?;
+    let Some(cfg_entry) = st.configs.first() else {
+        return Ok(None);
+    };
     if !is_object_id(&cfg_entry.hash) {
-        return None;
+        bail!("state.json names an invalid edge config");
     }
     let cfg_path = layout.config_dir().join(format!("{}.json", cfg_entry.hash));
-    let bytes = fsutil::read_nofollow_bounded(&cfg_path, MAX_CONFIG_BYTES).ok()?;
-    let parsed: EdgeConfig = serde_json::from_slice(&bytes).ok()?;
-    Some((parsed, st.secrets.clone()))
+    let bytes = fsutil::read_nofollow_bounded(&cfg_path, MAX_CONFIG_BYTES)
+        .with_context(|| format!("reading {}", cfg_path.display()))?;
+    let parsed: EdgeConfig =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", cfg_path.display()))?;
+    Ok(Some((parsed, st.secrets.clone())))
+}
+
+/// Whether this edge has nothing in UniFi to clean up: no controller in its config, and no object
+/// tracked. A state that can't be read is an error, not "nothing".
+pub fn nothing_to_clean(layout: &DataLayout) -> Result<bool> {
+    let ledger = StateLedger::load(&layout.unifi_state_json(), ManagedOwner::Edge)?;
+    let controller = load_stored_edge_config(layout)?.is_some_and(|(cfg, _)| cfg.unifi.controller.is_some());
+    Ok(ledger.resources.is_empty() && !controller)
 }
 
 /// Returns the profile IDs known to this edge's stored config (empty when none is stored).
 pub fn load_stored_known_profiles(layout: &DataLayout) -> BTreeSet<String> {
     load_stored_edge_config(layout)
+        .ok()
+        .flatten()
         .map(|(cfg, _)| cfg.profiles.into_keys().collect())
         .unwrap_or_default()
 }
 
 fn load_stored_controller_config(layout: &DataLayout) -> Option<(ControllerConfig, Vec<String>)> {
-    let (parsed, secrets) = load_stored_edge_config(layout)?;
+    let (parsed, secrets) = load_stored_edge_config(layout).ok().flatten()?;
     let ctrl = parsed.unifi.controller?;
     Some((ctrl, secrets))
 }
@@ -244,7 +259,7 @@ async fn optional_get<T: serde::de::DeserializeOwned>(
     }
 }
 
-async fn resolve_single_site(client: &ControllerClient) -> Result<String> {
+pub(crate) async fn resolve_single_site(client: &ControllerClient) -> Result<String> {
     let sp = sites_path();
     let sites: Vec<WSite> = client
         .get::<Legacy<WSite>>(&sp, MAX_META_BYTES)
@@ -753,6 +768,35 @@ pub async fn run_cleanup(
     Ok(report)
 }
 
+/// Why a cleanup that deleted all it may still isn't finished: a NAT rule that can send clients'
+/// DNS to this edge is left, or an endpoint that didn't answer hides tracked objects.
+pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Path) -> Result<Option<String>> {
+    let ledger = StateLedger::load(state_path, ManagedOwner::Edge)?;
+    let hidden = |kind| ledger.resources.iter().any(|r| r.kind == kind);
+    if (report.nat_endpoint_unavailable && hidden(ResourceKind::NatRule))
+        || (report.firewall_endpoint_unavailable && hidden(ResourceKind::FirewallPolicy))
+    {
+        return Ok(Some(
+            "UniFi didn't list the rules this edge tracks, so they weren't deleted".into(),
+        ));
+    }
+    let mut left: Vec<&str> = report
+        .tracked_nat_skipped_modified
+        .iter()
+        .chain(&report.tracked_nat_released)
+        .map(|r| r.unifi_id.as_str())
+        .collect();
+    if !opts.include_untracked {
+        left.extend(report.untracked_nat.iter().map(|u| u.unifi_id.as_str()));
+    }
+    Ok((!left.is_empty()).then(|| {
+        format!(
+            "NAT rules Picket won't delete may still send DNS to this edge: {}. Delete them in UniFi",
+            left.join(", ")
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1089,6 +1133,63 @@ mod tests {
         let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
         assert_eq!(after.resources.len(), 1);
         assert!(after.resources[0].released);
+    }
+
+    /// Uninstall goes on only after a cleanup that leaves no redirect to the edge, and never takes
+    /// an unreadable state for "nothing to clean".
+    #[test]
+    fn a_redirect_left_in_unifi_is_unfinished_and_a_broken_state_is_not_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = DataLayout::new(tmp.path().to_path_buf());
+        assert!(nothing_to_clean(&layout).unwrap());
+        std::fs::write(layout.state_json(), "{").unwrap();
+        nothing_to_clean(&layout).unwrap_err();
+        std::fs::remove_file(layout.state_json()).unwrap();
+
+        let state_path = layout.unifi_state_json();
+        let opts = CleanupOptions::default();
+        let done = |r: &CleanupReport, o| unfinished(r, o, &state_path).unwrap().is_none();
+        let unavailable = CleanupReport {
+            nat_endpoint_unavailable: true,
+            ..Default::default()
+        };
+        assert!(done(&CleanupReport::default(), opts) && done(&unavailable, opts));
+
+        let rule = TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat1".into(),
+            name: None,
+            site: Some("default".into()),
+            marker: None,
+            released: true,
+            extra: BTreeMap::new(),
+        };
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.record_resource(rule.clone());
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+        assert!(!nothing_to_clean(&layout).unwrap());
+        assert!(!done(&unavailable, opts));
+        let released = CleanupReport {
+            tracked_nat_released: vec![rule],
+            ..Default::default()
+        };
+        assert!(!done(&released, opts));
+        let untracked = CleanupReport {
+            untracked_nat: vec![UntrackedResource {
+                kind: ResourceKind::NatRule,
+                unifi_id: "nat2".into(),
+                name: "PicketEdge:DNS[x]".into(),
+                site: None,
+            }],
+            ..Default::default()
+        };
+        assert!(!done(&untracked, opts));
+        let delete_them = CleanupOptions {
+            include_untracked: true,
+            ..opts
+        };
+        assert!(done(&untracked, delete_them));
     }
 
     #[tokio::test]
