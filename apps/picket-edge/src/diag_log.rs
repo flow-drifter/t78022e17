@@ -277,7 +277,7 @@ fn start() -> Option<Global> {
 /// `line` as it may be written anywhere (#418): redacted ([`picket_lookup::secrets::redact_line`]),
 /// so the file, the journal and every reader get the same text, and at most
 /// [`picket_api::diag::MAX_LINE`] bytes of it.
-fn redacted(line: &[u8]) -> Vec<u8> {
+pub fn redacted(line: &[u8]) -> Vec<u8> {
     let text = picket_lookup::secrets::redact_line(&String::from_utf8_lossy(line));
     picket_api::diag::capped(text).into_bytes()
 }
@@ -871,6 +871,23 @@ mod tests {
 
     fn ts(s: &str) -> Timestamp {
         picket_api::time::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_credential_at_the_cut_is_redacted() {
+        let url = "https://ann:hunter2@feeds.example/";
+        // The cut would fall between the password and its `@`.
+        let line = format!(
+            "{}{url}{}\n",
+            " ".repeat(picket_api::diag::MAX_LINE - 23),
+            "x".repeat(100)
+        );
+        let out = String::from_utf8(redacted(line.as_bytes())).unwrap();
+        assert!(
+            !out.contains("ann:") && out.ends_with("…\n"),
+            "{}",
+            out.trim_start()
+        );
     }
 
     #[test]

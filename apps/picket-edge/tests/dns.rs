@@ -1593,7 +1593,11 @@ async fn logged_for_hostile_clients(filter: &str) -> String {
         assert_ne!(n, 0, "closed before the PING was answered");
     }
     env.shutdown().await;
-    std::fs::read_to_string(log.path()).unwrap()
+    // Each line as the edge's writer sends it on.
+    let raw = std::fs::read_to_string(log.path()).unwrap();
+    raw.split_inclusive('\n')
+        .map(|l| String::from_utf8(picket_edge::diag_log::redacted(l.as_bytes())).unwrap())
+        .collect()
 }
 
 /// An unauthenticated client can't put lines in the log by default (#1871). On one thread, so

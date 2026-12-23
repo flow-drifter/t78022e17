@@ -338,13 +338,18 @@ pub fn scrub_credentials(text: &str) -> std::borrow::Cow<'_, str> {
 
 /// A diagnostic line as it may be written anywhere (stderr, a file, the UI, an export): resolved
 /// secret values replaced by their references ([`redact_resolved`]), then credentials of known
-/// shapes scrubbed ([`scrub_credentials`]).
+/// shapes scrubbed ([`scrub_credentials`]). A newline at its end stays, so the next line never
+/// joins it (a private-key block without its end is scrubbed to the end of the text).
 pub fn redact_line(text: &str) -> String {
     let resolved = redact_resolved(text);
-    match scrub_credentials(&resolved) {
+    let mut line = match scrub_credentials(&resolved) {
         std::borrow::Cow::Borrowed(_) => resolved,
         std::borrow::Cow::Owned(s) => s,
+    };
+    if text.ends_with('\n') && !line.ends_with('\n') {
+        line.push('\n');
     }
+    line
 }
 
 /// The same config with each reference replaced by a placeholder, for validating a stored config
@@ -951,6 +956,10 @@ mod tests {
         assert_eq!(
             redact_line("x a-resolved-value-91 authorization: Basic q"),
             "x ${secret:probe} authorization: [redacted]"
+        );
+        assert_eq!(
+            redact_line("cut -----BEGIN PRIVATE KEY-----\\nMIIE\n"),
+            "cut [redacted private key]\n"
         );
     }
 }
