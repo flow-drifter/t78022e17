@@ -457,12 +457,20 @@ impl Evaluator<'_> {
             };
             let matcher = self.proposed_matcher(bundle, &spec, &rows, cut, left_out);
             let r = self.ctx.eval_with(&matcher, value, qt);
-            // Only a build knows the order. An answer's check and a provider's scope treat every
-            // rewrite alike.
+            // Only a build knows the order. An answer's check and a provider's scope use only whether
+            // a rewrite matches, which the order decides for a rewrite of a name to itself, or where
+            // one exception cancels another. Lists often share a rewrite: equal ones answer alike.
+            let mut distinct = HashSet::new();
             let applied = r
                 .matches
                 .iter()
-                .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
+                .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter))
+                .filter(|m| {
+                    let rule = rows.get(m.rule).map(|r| &r.rule);
+                    rule.is_some_and(|r| {
+                        distinct.insert((r.is_exception(), r.is_important(), r.spec.dnsrewrite.as_ref()))
+                    })
+                });
             if stage == PreviewStage::Query && matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
                 self.incomplete(format!(
                     "Several rewrite rules in the proposed bundle {bundle} match, and which one answers is only known once it is built"

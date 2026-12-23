@@ -497,7 +497,8 @@ async fn a_changed_bundles_rewrites_are_undecided_where_their_order_counts() {
                  ||one.preview.demo^$dnsrewrite=REFUSED\n\
                  ||merged.preview.demo^$dnsrewrite=192.0.2.70\n||merged.preview.demo^$dnsrewrite=192.0.2.71\n\
                  ||refused.preview.demo^$dnsrewrite=192.0.2.70\n||refused.preview.demo^$dnsrewrite=REFUSED\n\
-                 ||lifted.preview.demo^$dnsrewrite=REFUSED\n@@||lifted.preview.demo^$dnsrewrite=REFUSED\n";
+                 ||lifted.preview.demo^$dnsrewrite=REFUSED\n@@||lifted.preview.demo^$dnsrewrite=REFUSED\n\
+                 ||same.preview.demo^$dnsrewrite=REFUSED\n|same.preview.demo^$dnsrewrite=REFUSED\n";
     save(&c, rules).await;
     let changed = async |name: &str, sample: Value| {
         let mut b = body(&edge, name);
@@ -517,7 +518,7 @@ async fn a_changed_bundles_rewrites_are_undecided_where_their_order_counts() {
         r["after"]["unknowns"].to_string().contains("rewrite rules"),
         "{r}"
     );
-    let names = ["one", "merged", "refused", "lifted"].map(|n| format!("{n}.preview.demo"));
+    let names = ["one", "merged", "refused", "lifted", "same"].map(|n| format!("{n}.preview.demo"));
     for name in names {
         let r = changed(&name, Value::Null).await;
         assert_ne!(r["before"]["outcome"], "unknown", "{r}");
