@@ -84,3 +84,29 @@ have only the others. A scan takes up to 1.0 s for a list.
 Saving a list by hand runs the same scan. For AdGuard's 208,616 rules it raises Core's memory by
 138 MiB while it runs, about 690 bytes a rule. A file with more than 500,000 rules and any exception is
 refused before the scan.
+
+## Updates of a list
+
+For #1765 and #1754. After an update, core looks for the exceptions the bundle can't apply. Before, an
+incremental build looked at all of the bundle's exceptions, but met those it can't look up by name
+(regexes, wildcards) only with the keys that had changed. Now it looks only at the lists that changed,
+against all of their rules.
+
+The 114 lists in one bundle, built by commit `29df0748` (before) and by the change. Each row is one
+incremental build, in milliseconds. The runs overlapped with other work on the machine, so only the
+direction counts.
+
+| Update | Before | Now | Of which the scan |
+|---|---:|---:|---:|
+| AdGuard's list (208,624 lines) loses 200 lines | 4,893 | 2,848 | 1,401 |
+| A list of 467,196 lines loses 200 | 4,991 | 2,126 | 1,144 |
+| A list of 144,115 lines loses 100 | 4,103 | 1,733 | 688 |
+| A list of 40,025 lines loses 10 | 2,939 | 1,602 | 53 |
+| A list without exceptions gains 5,000 names | 5,050 | 2,180 | 1 |
+
+- **Counts stay right.** Before, `@@||smartpixel.tv` went from 97,600 cancelled blocks to 3 when its list
+  lost 200 other lines.
+- **The first build** scans in 4.0 s of about 380 s. Its work limit still stops it, so counts are lower
+  bounds.
+- **Own names.** Three exceptions are marked as blocked at their own name, before two: the third is
+  `@@||smartpixel.tv`, which a scan that stopped early missed. 43 are left undecided, before 53.

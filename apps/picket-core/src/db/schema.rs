@@ -228,9 +228,10 @@ pub struct Schema {
 /// (`feed_state.unreprocessed_*`).
 /// Version 87: `bundle_versions.compiler` and `left_out` say how a version read its feeds' rules
 /// and how many exceptions it couldn't apply.
+/// Version 89: `bundle_cancellers.scan_cut` tells which rules an incomplete scan didn't check in full.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 88,
+    version: 89,
     sql: CORE_SQL,
 };
 
@@ -2505,7 +2506,8 @@ CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, icann
 -- the warning has shown this rule; a row not alerted reopens a warning resolved by hand. In a block
 -- bundle the rows are instead the exceptions that leave blocks of their own feed in place, cancelled
 -- and sample_json being those blocks. own_name: the two rules meet at a name one of them names, not
--- only at names both patterns reach.
+-- only at names both patterns reach. scan_cut: the scan stopped before it met every rule this one may
+-- cancel, so the bundle's warning on an incomplete scan stands.
 CREATE TABLE bundle_cancellers (
     bundle_id TEXT NOT NULL,
     feed_id TEXT NOT NULL,
@@ -2516,6 +2518,7 @@ CREATE TABLE bundle_cancellers (
     exhaustive INTEGER NOT NULL,
     sample_json TEXT NOT NULL,
     own_name INTEGER NOT NULL,
+    scan_cut INTEGER NOT NULL DEFAULT 0,
     alerted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bundle_id, feed_id, rule_hash)
 ) STRICT, WITHOUT ROWID;

@@ -53,6 +53,9 @@ pub struct BuildState {
     /// The feeds none of whose exceptions apply, for their number
     /// ([`super::source::LeftOutExceptions::feeds`]).
     pub exceptions_left_out: Vec<String>,
+    /// The last scan for cancelling rules was skipped, for their number
+    /// ([`super::guard::MAX_CANCELLERS`]): the next one is due for every feed.
+    pub exceptions_unscanned: bool,
     /// The head's side index ([`super::side_index`]): the blob its next build applies its
     /// changes to. `None`: none yet (the next build of an edge bundle is a fresh one).
     pub override_index: Option<String>,

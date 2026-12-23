@@ -671,3 +671,142 @@ async fn exceptions_past_the_cap_are_reported_where_a_block_has_them() {
         assert_eq!(alerts.len() as i64, want, "{blocks}: {alerts:?}");
     }
 }
+
+/// What a bundle reports of the exceptions it leaves out: its rows, their number as its version
+/// has it, and its open alerts, without the bundle's own name.
+async fn report(c: &Core, bundle: &str) -> Value {
+    let head = build(c, bundle).await.unwrap();
+    let sql =
+        format!("SELECT left_out FROM bundle_versions WHERE bundle_id = '{bundle}' AND head_id = '{head}'");
+    let mut alerts: Vec<Value> = open_alerts(c, "bundle_guardrail", bundle)
+        .await
+        .into_iter()
+        .map(|a| {
+            let text = json!([a.dedupe_key, a.title, a.severity, a.details]).to_string();
+            serde_json::from_str(&text.replace(bundle, "BUNDLE")).unwrap()
+        })
+        .collect();
+    alerts.sort_by_key(Value::to_string);
+    json!({"rows": left_out(c, bundle).await, "left_out": count(c, sql).await, "alerts": alerts})
+}
+
+/// After an update of a list, an incremental build reports the exceptions left out as a fresh bundle
+/// of the same lists does; what it reports of the other list stands.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_incremental_build_reports_what_a_fresh_one_does() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let cond = "||cond.example^\n@@||cond.example^$dnstype=A\n@@/^never\\.test$/\n";
+    lists
+        .set(&c, "other", &format!("/^ads/\n@@||*.2.1^|\n{cond}"))
+        .await;
+    let ads = "/^ads/\n||x.example^\n@@||*.2.1^|\n";
+    let pixel = "||pixel.example^\n||one.test^\n||two.test^\n@@/pixel\\./\n";
+    let cases = [
+        (
+            "cancelled",
+            cond,
+            format!("{cond}@@||cond.example^$badfilter\n"),
+            0,
+        ),
+        ("block gone", ads, ads.replace("/^ads/\n", ""), 0),
+        ("block cancelled", ads, format!("{ads}/^ads/$badfilter\n"), 0),
+        ("another block gone", pixel, pixel.replace("||two.test^\n", ""), 1),
+        ("a block more", pixel, format!("{pixel}||three.test^\n"), 1),
+        (
+            "own block gone",
+            pixel,
+            pixel.replace("||pixel.example^\n", ""),
+            1,
+        ),
+        (
+            "exception back",
+            &format!("{cond}@@||cond.example^$badfilter\n"),
+            cond.into(),
+            1,
+        ),
+    ];
+    for (i, (what, before, after, rows)) in cases.iter().enumerate() {
+        let list = format!("l{i}");
+        lists.set(&c, &list, before).await;
+        let feeds = [(list.as_str(), "hot"), ("other", "hot")];
+        for (id, feeds) in [("inc", &feeds[..]), ("one", &feeds[..1])] {
+            bundle(&c, &format!("{id}{i}"), feeds).await;
+            build(&c, &format!("{id}{i}")).await.unwrap();
+        }
+        lists.set(&c, &list, after).await;
+        for (id, feeds) in [("inc", &feeds[..]), ("one", &feeds[..1])] {
+            let got = report(&c, &format!("{id}{i}")).await;
+            let fresh = format!("new-{id}{i}");
+            bundle(&c, &fresh, feeds).await;
+            assert_eq!(got, report(&c, &fresh).await, "{what}: {id}");
+            if id == "one" {
+                assert_eq!(got["left_out"], *rows, "{what}");
+            }
+        }
+    }
+    // With its last unsupported exception gone, the bundle can be a lookup exclusion.
+    let provider = json!({
+        "id": "lp", "name": "LP", "module": "http_json", "recheck": {"enabled": false},
+        "scope": {"exclude_bundles": ["one0"]},
+        "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+    });
+    let r = ui(&c, reqwest::Method::POST, "/lookup-providers")
+        .json(&provider)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{}", r.text().await.unwrap());
+}
+
+/// The warning on a scan that left something unchecked stands while the feed it left it in hasn't been
+/// scanned in full, whichever other feed a build scans. After a skipped scan every feed is due, even
+/// with its warning deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feeds_unchecked_exceptions_are_kept_in_mind() {
+    use picket_core::compiler::guard::{BELOW_PER_CANCELLER, MAX_CANCELLERS, aggregate_key, incomplete_key};
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let warns = async |bundle: &str, key: &str| {
+        let open = open_alerts(&c, "bundle_guardrail", bundle).await;
+        open.into_iter().find(|a| a.dedupe_key == key)
+    };
+    let small = "||cond.example^\n@@||cond.example^$dnstype=A\n";
+    // Lines that stay, so that no update drops too much of a list.
+    let kept: String = (0..300).map(|i| format!("@@||e{i}.test^\n")).collect();
+    let names: String = (0..=BELOW_PER_CANCELLER)
+        .map(|i| format!("||k{i}.example.org^\n"))
+        .collect();
+    let wide = format!("{kept}@@||example.org^$dnstype=A\n");
+    lists.set(&c, "la", &format!("{wide}{names}")).await;
+    lists.set(&c, "lb", small).await;
+    bundle(&c, "xb", &[("la", "hot"), ("lb", "hot")]).await;
+    build(&c, "xb").await.unwrap();
+    let cut = incomplete_key("xb");
+    assert!(warns("xb", &cut).await.is_some());
+    for text in ["||cond.example^\n||more.example^\n", small] {
+        lists.set(&c, "lb", text).await;
+        build(&c, "xb").await.unwrap();
+        assert!(warns("xb", &cut).await.is_some(), "{text}");
+    }
+    lists.set(&c, "la", &format!("{wide}||k0.example.org^\n")).await;
+    build(&c, "xb").await.unwrap();
+    assert!(warns("xb", &cut).await.is_none());
+    assert_eq!(left_out(&c, "xb").await.len(), 2);
+
+    // Too many exceptions: none is scanned, and what the other list holds isn't known.
+    let many: String = (0..=MAX_CANCELLERS)
+        .map(|i| format!("@@||e{i}.test^\n"))
+        .collect();
+    lists.set(&c, "lc", &many).await;
+    bundle(&c, "yb", &[("lc", "hot"), ("lb", "hot")]).await;
+    build(&c, "yb").await.unwrap();
+    assert!(left_out(&c, "yb").await.is_empty());
+    let skipped = warns("yb", &aggregate_key("yb", "cancel_scan")).await.unwrap();
+    let path = format!("/alerts/{}", skipped.id);
+    let r = ui(&c, reqwest::Method::DELETE, &path).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    lists.set(&c, "lc", &kept).await;
+    build(&c, "yb").await.unwrap();
+    assert_eq!(left_out(&c, "yb").await.len(), 1);
+}

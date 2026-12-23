@@ -99,6 +99,13 @@ with only the others raises an informational alert.
 The scan has a work limit. Whatever it stops before, it still checks each exception's own name, so
 one that stays blocked there is always marked and a manual save with one is always refused.
 
+An exception depends on the rules of its own feed alone. An incremental build therefore scans all of
+the exceptions of the feeds that changed, against all of those feeds' rules, and replaces their rows:
+the report equals that of a fresh bundle, unless one of the scan's limits, which the feeds share,
+cuts it: its work, or the rules it reads for the exceptions. The rows of the other feeds stand.
+`bundle_cancellers.scan_cut` marks a row whose scan stopped early, so the warning on an incomplete
+scan stays until every such feed has been scanned in full.
+
 A manual feed is held to the same rules. A save, or a change to the feed or a bundle, is refused
 when it would leave out an exception
 

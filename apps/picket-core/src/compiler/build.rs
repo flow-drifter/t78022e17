@@ -115,9 +115,24 @@ pub struct Touched {
     /// The member feeds whose changed exceptions may have put broad blocks back in force
     /// ([`super::broad::may_lift`]).
     pub lifted: BTreeSet<String>,
+    /// The member feeds with a changed rule the bundle compiles (in an incremental build): the
+    /// scan of a block bundle's exceptions looks at these alone.
+    pub feeds: BTreeSet<String>,
     /// The member feeds that lost a compiled rule: the cross-feed scan's counts of what they
     /// held may have dropped.
     pub removed_from: BTreeSet<String>,
+}
+
+impl Touched {
+    /// Notes a changed rule of `feed` that the bundle compiles.
+    fn rule_of(&mut self, feed: &str, added: bool) {
+        if !self.feeds.contains(feed) {
+            self.feeds.insert(feed.to_string());
+        }
+        if !added && !self.removed_from.contains(feed) {
+            self.removed_from.insert(feed.to_string());
+        }
+    }
 }
 
 /// The previous version a build continues from.
@@ -1163,9 +1178,7 @@ impl BuildJob {
             if !compiled.contains(&rt) {
                 continue;
             }
-            if !added && !ctx.touched.removed_from.contains(&m.feed) {
-                ctx.touched.removed_from.insert(m.feed.clone());
-            }
+            ctx.touched.rule_of(&m.feed, added);
             let t = source::touch(kind, key, rt.as_str(), flags, value_json);
             if let Some(k) = t.key {
                 keys.push(k);

@@ -37,7 +37,9 @@
 //!   ([`picket_rules::exclusion::carries`]). Each such rule is kept in
 //!   `bundle_cancellers` with what it was found to cancel ("at least" that when the scan's
 //!   candidates were cut), or as "may cancel" when the bounded scan couldn't prove it
-//!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]). The alert shows how many
+//!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]). An exception of a block bundle
+//!   depends on its own feed alone, so an incremental build scans the feeds that changed, as a fresh
+//!   one would, and what it finds replaces their rows ([`Coverage::Feeds`]). The alert shows how many
 //!   rules cancel, how many rules they cancel and the first [`CANCEL_PREVIEW`] of them;
 //!   `GET bundles/{id}/cancellations` lists them all. A scan of the whole bundle that checked
 //!   everything replaces the rows; any other scan only adds and updates them, so what it didn't
@@ -237,7 +239,7 @@ fn scan(isolated: bool, rules: &[Rule], feeds: &[&str], work: u64) -> CrossFeedR
 }
 
 /// How much of the bundle a build's cross-feed scan covered.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Coverage {
     /// No scan: nothing a cancellation depends on changed, so the stored rows stand as they are.
     #[default]
@@ -245,8 +247,11 @@ pub enum Coverage {
     /// A scan that left something unchecked or met only the changed keys: a stored row it didn't
     /// check stays, its count no longer exact.
     Partial,
-    /// The whole bundle with everything checked (or nothing that could cancel): the stored rows
-    /// it didn't find go.
+    /// Every exception of these feeds of a block bundle, those it couldn't check in full reported
+    /// as such: their stored rows it didn't find go, and those of the other feeds stand as they are.
+    Feeds(BTreeSet<String>),
+    /// The whole bundle with everything checked (or nothing that could cancel, or a block bundle,
+    /// as for [`Coverage::Feeds`]): the stored rows it didn't find go.
     Whole,
 }
 
@@ -652,8 +657,14 @@ pub struct CancelScan {
     sweep: Option<Sweep>,
     /// The sweep reads every keyed block of the bundle, not only the changed keys: an exception
     /// pattern was added in an incremental build, or the scan before it was skipped (the keys
-    /// they may cancel needn't have changed).
+    /// they may cancel needn't have changed). Always so in a block bundle, where it reads only the
+    /// feeds with exception patterns.
     all_keys: bool,
+    /// The feeds of a block bundle whose exceptions the scan takes; `None`: every feed.
+    feeds: Option<BTreeSet<String>>,
+    /// The bundle as the scan reads it: of a block bundle, whose exceptions meet the rules of their
+    /// own feed alone, only the members with some.
+    spec: Spec,
     /// The keys the scan meets cover the whole bundle (fresh and full builds; an incremental
     /// build sweeping every key, or without exception patterns): a complete scan then resolves
     /// the incomplete-scan warning, where one covering only the changed keys leaves it standing.
@@ -682,6 +693,8 @@ struct Pending {
     count: u64,
     /// Every rule it may cancel was checked so far (among the keys the sweep reads).
     complete: bool,
+    /// [`Found::cut`].
+    cut: bool,
     /// [`picket_rules::badfilter::CancellerReport::own_name`].
     own_name: bool,
     sample: Vec<String>,
@@ -690,6 +703,12 @@ struct Pending {
 }
 
 impl Pending {
+    /// The scan stopped before it met every rule it may cancel.
+    fn cut(&mut self) {
+        self.complete = false;
+        self.cut = true;
+    }
+
     fn add(&mut self, (count, own_name, mut sample): Hits) {
         self.count = self.count.saturating_add(count);
         if own_name && !self.own_name {
@@ -721,6 +740,7 @@ impl Pending {
             count: self.count,
             proven: self.count > 0,
             exhaustive: self.complete && whole,
+            cut: self.cut,
             merge: false,
             own_name: self.own_name,
             sample: self.sample,
@@ -759,7 +779,9 @@ const SWEEP_TYPES: [RuleType; 2] = [RuleType::Dns, RuleType::Ip];
 /// and the IP rules when one is an IP rule) within [`SCAN_WORK_PER_STEP`], out of [`SCAN_WORK`]
 /// for the whole scan. An exception pattern can cancel a keyed block at any key, so it meets the
 /// patterns in its chunk and then every changed key (every key in a fresh or full build, or in
-/// an incremental build that added one) in a sweep of [`SWEEP_KEYS_PER_STEP`] keys a step.
+/// an incremental build that added one) in a sweep of [`SWEEP_KEYS_PER_STEP`] keys a step. In a block
+/// bundle it meets every key of its own feed, and an incremental build scans the exceptions of the
+/// feeds that changed ([`Coverage::Feeds`]).
 ///
 /// What the scan couldn't check is never shown as an absence: a canceller left unchecked is
 /// reported as "may cancel", one whose candidates were cut as cancelling "at least" what was
@@ -779,27 +801,34 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             return Ok(true);
         }
         // Nothing a cancellation depends on changed: the warnings stand as they are.
-        if ctx.mode == super::build::Mode::Incremental
-            && ctx.stats.changed_keys == 0
-            && !ctx.touched.pattern
-            && !ctx.touched.ip
-        {
+        let incremental = ctx.mode == super::build::Mode::Incremental;
+        let unchanged = if isolated {
+            ctx.touched.feeds.is_empty()
+        } else {
+            ctx.stats.changed_keys == 0 && !ctx.touched.pattern && !ctx.touched.ip
+        };
+        if incremental && unchanged {
             return Ok(true);
         }
-        let (spec, runs, skip) = (ctx.spec.clone(), ctx.runs.clone(), skip_key.clone());
+        let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
-        let (read, was_skipped) = cx
+        let b2 = bundle.clone();
+        let (read, cut_feeds) = cx
             .db
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
                 let mut bad = 0u64;
                 let cancellers = view.cancellers(c, MAX_CANCELLERS, &mut bad)?;
-                let was_skipped = c
-                    .prepare_cached("SELECT 1 FROM alerts WHERE dedupe_key = ?1 AND state = 'open'")?
-                    .exists([&skip])?;
-                Ok::<_, anyhow::Error>((cancellers, was_skipped))
+                let cut_feeds = c
+                    .prepare_cached(
+                        "SELECT DISTINCT feed_id FROM bundle_cancellers WHERE bundle_id = ?1 AND scan_cut = 1",
+                    )?
+                    .query_map([&b2], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok::<_, anyhow::Error>((cancellers, cut_feeds))
             })
             .await?;
+        let was_skipped = std::mem::replace(&mut ctx.state.exceptions_unscanned, read.is_err());
         match read {
             Err(n) => {
                 // A skipped scan says so in its own warning.
@@ -820,17 +849,28 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                 );
                 return Ok(true);
             }
-            Ok(cancellers) => {
+            Ok(mut cancellers) => {
                 ctx.findings.condition(skip_key, None);
+                // After a skipped scan every feed is due.
+                let feeds =
+                    (isolated && incremental && !was_skipped).then(|| std::mem::take(&mut ctx.touched.feeds));
+                // What the scans before left unchecked in the other feeds stands.
+                let rest_cut = feeds
+                    .as_ref()
+                    .is_some_and(|feeds| cut_feeds.iter().any(|f| !feeds.contains(f)));
+                if let Some(feeds) = &feeds {
+                    cancellers.retain(|r| feeds.contains(&r.feed));
+                }
                 if cancellers.is_empty() {
-                    ctx.findings.condition(incomplete_key(&bundle), None);
-                    ctx.findings.cancel_coverage = Coverage::Whole;
+                    if !rest_cut {
+                        ctx.findings.condition(incomplete_key(&bundle), None);
+                    }
+                    ctx.findings.cancel_coverage = feeds.map_or(Coverage::Whole, Coverage::Feeds);
                     return Ok(true);
                 }
-                let incremental = ctx.mode == super::build::Mode::Incremental;
                 // An exception pattern added, or a skipped scan before (no unchanged key was
                 // met by its exception patterns): the keys they may cancel needn't have changed.
-                let all_keys = incremental && (ctx.touched.pattern_exception || was_skipped);
+                let all_keys = isolated || incremental && (ctx.touched.pattern_exception || was_skipped);
                 let any_pattern = cancellers.iter().any(|r| is_pattern_exception(&r.rule));
                 // Sort cancellers deterministically by their primary lookup key (tie-broken by
                 // bundle order) so chunks walk feed segments in ascending key order. When the scan
@@ -847,6 +887,11 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                     .collect();
                 keyed_cancellers.sort_by(|(ka, a), (kb, b)| ka.cmp(kb).then_with(|| a.order.cmp(&b.order)));
                 let cancellers: Vec<Row> = keyed_cancellers.into_iter().map(|(_, r)| r).collect();
+                let mut spec = ctx.spec.clone();
+                if isolated {
+                    let with: HashSet<&str> = cancellers.iter().map(|r| r.feed.as_str()).collect();
+                    spec.members.retain(|m| with.contains(m.feed.as_str()));
+                }
                 ctx.cancel = Some(CancelScan {
                     cancellers,
                     next: 0,
@@ -855,7 +900,9 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                     pending: Vec::new(),
                     sweep: None,
                     all_keys,
-                    covers_all: !incremental || all_keys || !any_pattern,
+                    feeds,
+                    spec,
+                    covers_all: !rest_cut && (!incremental || all_keys || !any_pattern),
                     gaps: BTreeSet::new(),
                     ordered: None,
                     patterns: None,
@@ -869,7 +916,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let end = (scan.next + CANCELLERS_PER_STEP).min(scan.cancellers.len());
         let chunk: Vec<Row> = scan.cancellers[scan.next..end].to_vec();
         scan.next = end;
-        let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
+        let (spec, runs) = (scan.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
         let work = scan.work_left.min(SCAN_WORK_PER_STEP);
         let mut ordered = scan.ordered.take();
@@ -899,7 +946,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         // The exception patterns against the block patterns, a chunk per step with its own work.
         let end = CANCELLERS_PER_STEP.min(scan.unscanned.len());
         let chunk: Vec<Row> = scan.unscanned.drain(..end).collect();
-        let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
+        let (spec, runs) = (scan.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
         let work = scan.work_left.min(SCAN_WORK_PER_STEP);
         let mut patterns = scan.patterns.take();
@@ -951,10 +998,10 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         if scan.work_left == 0 {
             scan.gaps.insert(gap::WORK);
             for p in &mut scan.pending {
-                p.complete = false;
+                p.cut();
             }
         } else {
-            let (spec, runs, b2) = (ctx.spec.clone(), ctx.runs.clone(), bundle.clone());
+            let (spec, runs, b2) = (scan.spec.clone(), ctx.runs.clone(), bundle.clone());
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
             let pats: Vec<(Rule, String)> = scan
                 .pending
@@ -1008,7 +1055,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                     if capped {
                         scan.gaps.insert(gap::WORK);
                         for p in &mut scan.pending {
-                            p.complete = false;
+                            p.cut();
                         }
                     }
                     for (p, found) in scan.pending.iter_mut().zip(hits) {
@@ -1032,17 +1079,13 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         }
     }
     // Done: the exception patterns' findings, and whether the scan was complete.
-    let whole = scan.covers_all;
+    let isolated = ctx.spec.isolates_feeds();
+    let whole = isolated || scan.covers_all;
     for p in std::mem::take(&mut scan.pending) {
         let ident = Identity::from_row(&p.row);
         // Met only the changed keys: added rules can't lower what it was counted to cancel
         // before, but ones of other feeds that left may have been what it counted.
-        let isolated = ctx.spec.isolates_feeds();
-        let left = ctx
-            .touched
-            .removed_from
-            .iter()
-            .any(|f| (*f == ident.feed) == isolated);
+        let left = ctx.touched.removed_from.iter().any(|f| *f != ident.feed);
         match p.into_found(whole) {
             Some(f) => ctx.findings.cancellers.push(Found {
                 merge: !whole && !left,
@@ -1053,7 +1096,9 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             None => {}
         }
     }
-    ctx.findings.cancel_coverage = if whole && scan.gaps.is_empty() {
+    ctx.findings.cancel_coverage = if let Some(feeds) = scan.feeds.take() {
+        Coverage::Feeds(feeds)
+    } else if isolated || scan.covers_all && scan.gaps.is_empty() {
         Coverage::Whole
     } else {
         Coverage::Partial
@@ -1146,6 +1191,9 @@ pub struct Found {
     count: u64,
     proven: bool,
     exhaustive: bool,
+    /// The scan stopped, or left candidates out, before it met every rule this one may cancel: a
+    /// cause of the incomplete-scan warning ([`gap`]).
+    cut: bool,
     merge: bool,
     /// [`picket_rules::badfilter::CancellerReport::own_name`].
     own_name: bool,
@@ -1160,6 +1208,7 @@ impl Found {
             count: 0,
             proven: false,
             exhaustive: false,
+            cut: true,
             merge: false,
             own_name: false,
             sample: Vec::new(),
@@ -1301,23 +1350,13 @@ fn scan_chunk(
                 ip_cancellers.push(r.order.clone());
             }
         }
-        if !lookup_keys.is_empty() || !below_keys.is_empty() {
+        if !lookup_keys.is_empty() {
             let ord = match ordered {
                 Some(o) => o,
                 None => ordered.insert(view.open_ordered()?),
             };
             for k in &lookup_keys {
                 fits &= add_related(&mut rows, view.key_rules_ordered(ord, k, &mut bad)?);
-            }
-            for (k, orders) in &below_keys {
-                // One more than it keeps tells a full page from an omission.
-                let mut below = view.below_ordered(c, ord, k, BELOW_PER_CANCELLER + 1, &mut bad)?;
-                if below.len() > BELOW_PER_CANCELLER {
-                    below.truncate(BELOW_PER_CANCELLER);
-                    out.gaps.insert(gap::BELOW);
-                    cut.extend(orders.iter().cloned());
-                }
-                fits &= add_related(&mut rows, below);
             }
         }
         match patterns {
@@ -1345,6 +1384,23 @@ fn scan_chunk(
                     out.gaps.insert(gap::IPS);
                     cut.extend(ip_cancellers);
                 }
+            }
+        }
+        // Last: they may be many, and must not take the place of what can block a canceller's own name.
+        if !below_keys.is_empty() {
+            let ord = match ordered {
+                Some(o) => o,
+                None => ordered.insert(view.open_ordered()?),
+            };
+            for (k, orders) in &below_keys {
+                // One more than it keeps tells a full page from an omission.
+                let mut below = view.below_ordered(c, ord, k, BELOW_PER_CANCELLER + 1, &mut bad)?;
+                if below.len() > BELOW_PER_CANCELLER {
+                    below.truncate(BELOW_PER_CANCELLER);
+                    out.gaps.insert(gap::BELOW);
+                    cut.extend(orders.iter().cloned());
+                }
+                fits &= add_related(&mut rows, below);
             }
         }
         if !fits {
@@ -1411,6 +1467,7 @@ fn scan_chunk(
                 count: rep.count,
                 proven: rep.proven,
                 exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
+                cut: report.capped || cut.contains(&row.order),
                 merge: false,
                 own_name: rep.own_name,
                 sample,
@@ -1544,6 +1601,7 @@ fn scan_patterns(
             row,
             count,
             complete: complete && decided,
+            cut: !complete || undecided,
             own_name,
             sample,
             own_key: None,
@@ -2159,17 +2217,20 @@ pub fn retire_public_suffix(
 
 /// Stores a cancelling rule the scan found, replacing what its row said.
 const CANCELLER_UPSERT: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
-       cancelled, proven, exhaustive, sample_json, own_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+       cancelled, proven, exhaustive, sample_json, own_name, scan_cut)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET cancelled = excluded.cancelled,
-       own_name = excluded.own_name, proven = excluded.proven, exhaustive = excluded.exhaustive, sample_json = excluded.sample_json";
+       own_name = excluded.own_name, proven = excluded.proven, exhaustive = excluded.exhaustive,
+       sample_json = excluded.sample_json, scan_cut = excluded.scan_cut";
 
 /// Adds what a sweep of the changed keys found to a row whose count still holds (no rule of
 /// another feed left): the larger count, as a lower bound, proven once either read proved it.
 const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
-       cancelled, proven, exhaustive, sample_json, own_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+       cancelled, proven, exhaustive, sample_json, own_name, scan_cut)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET exhaustive = 0,
        proven = proven OR excluded.proven, cancelled = max(cancelled, excluded.cancelled),
-       own_name = own_name OR excluded.own_name,
+       own_name = own_name OR excluded.own_name, scan_cut = scan_cut OR excluded.scan_cut,
        sample_json = CASE WHEN proven = 0 OR sample_json = '[]' OR excluded.own_name > own_name THEN excluded.sample_json
                      ELSE sample_json END";
 
@@ -2228,6 +2289,7 @@ fn apply_cancellations(
             f.exhaustive,
             serde_json::to_string(&f.sample).unwrap_or_else(|_| "[]".into()),
             f.own_name,
+            f.cut,
         ])?;
         found.insert((f.ident.feed.clone(), hash));
     }
@@ -2240,12 +2302,12 @@ fn apply_cancellations(
     };
     for (feed, hash, ij) in rows {
         let checked = found.contains(&(feed.clone(), hash.clone()));
-        let keep = if findings.cancel_coverage == Coverage::Whole {
-            checked
-        } else {
+        let keep = match &findings.cancel_coverage {
+            Coverage::Whole => checked,
+            Coverage::Feeds(scanned) if scanned.contains(&feed) => checked,
             // Kept while the bundle still compiles the rule: its feed is a member the bundle
             // compiles the rule's type from, and the rule is still in the feed.
-            match serde_json::from_str::<Identity>(&ij) {
+            _ => match serde_json::from_str::<Identity>(&ij) {
                 Ok(i) => {
                     compiled
                         .iter()
@@ -2253,7 +2315,7 @@ fn apply_cancellations(
                         && entry_present(src, runs, &i)?
                 }
                 Err(_) => false,
-            }
+            },
         };
         if !keep {
             tx.execute(
@@ -2717,6 +2779,7 @@ mod tests {
             row: row("@@/^ads\\./", "b"),
             count,
             complete,
+            cut: !complete,
             own_key: None,
             own_name: false,
             sample: Vec::new(),
