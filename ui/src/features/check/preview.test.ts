@@ -3,7 +3,7 @@
 // pipeline.rs); core's query preview (API-NEEDS A-16, #183) is to answer the same table.
 import { describe, expect, it } from "vitest";
 import type { Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
-import { answersWithRecords, bundlesToExplain, headline, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, validateBundleCheckInput, validateDomainInput, wireName, type Built, type LookupScope, type Preview } from "./preview";
+import { answersWithRecords, bundlesToExplain, headline, isAddress, isLocalZone, outcomeName, previewFromLists, underZone, validateBundleCheckInput, validateDomainInput, validateRecordedName, wireName, type Built, type LookupScope, type Preview } from "./preview";
 
 const explained = (
   outcome: unknown,
@@ -403,6 +403,14 @@ describe("what is asked", () => {
     for (const bad of badDomains) {
       expect(validateDomainInput(bad), `domain should be rejected: ${bad}`).toBeNull();
     }
+
+    // A record can hold a name spelled like an IPv4 address; the syntax and length checks stay.
+    const numericNames = ["192.0.2.1", "999.999.999.999"];
+    for (const name of numericNames) expect(validateRecordedName(name)).toBe(name);
+    for (const bad of badDomains.filter((d) => !numericNames.includes(d))) {
+      expect(validateRecordedName(bad), `recorded name should be rejected: ${bad}`).toBeNull();
+    }
+    expect(validateRecordedName(" Ads.Example.NET. ")).toBe("ads.example.net");
 
     expect(validateBundleCheckInput("ads.example.net")).toBe("ads.example.net");
     expect(validateBundleCheckInput("192.0.2.1")).toBe("192.0.2.1");

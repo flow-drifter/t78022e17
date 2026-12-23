@@ -20,7 +20,9 @@ import {
   bundlesToExplain,
   outcomeName,
   previewFromLists,
+  validateBundleCheckInput,
   validateDomainInput,
+  validateRecordedName,
   type LookupScope,
   type Preview,
   type PreviewDecision,
@@ -40,9 +42,34 @@ export interface FormattedProfileDecision {
   notes: string[];
 }
 
+/** The stages of the edge's checks of an answer. */
+export type ResponseStage = "cname" | "answer_ip" | "svcb_hint" | "svcb";
+
+export function asResponseStage(stage: string | undefined): ResponseStage | null {
+  if (stage === "cname" || stage === "answer_ip" || stage === "svcb_hint" || stage === "svcb") return stage;
+  return null;
+}
+
+/** The record type the edge checks an answer's value with, from its stage and the question's type. */
+export function stageQtype(stage: ResponseStage, value: string, originalQtype: string): string {
+  if (stage === "cname") return "CNAME";
+  const upper = originalQtype.trim().toUpperCase();
+  if (stage === "answer_ip") {
+    // An AAAA answer can hold an IPv4-mapped address, logged in dotted form and checked as AAAA.
+    if (upper === "A" || upper === "AAAA") return upper;
+    return value.includes(":") ? "AAAA" : "A";
+  }
+  return upper === "SVCB" || upper === "HTTPS" ? upper : "HTTPS";
+}
+
 /** What the values of a record's `reason.stage` are: a CNAME or service target can be spelled like an address. */
 export function stageValueType(stage: string | undefined): ExplainValueType {
   return stage === "answer_ip" || stage === "svcb_hint" ? "address" : "name";
+}
+
+/** A recorded value of `stage` as Explain takes it, or null when it can't be checked. */
+export function validateStageValue(stage: ResponseStage, value: string): string | null {
+  return stageValueType(stage) === "address" ? validateBundleCheckInput(value) : validateRecordedName(value);
 }
 
 export interface ExplainContext {
@@ -701,7 +728,7 @@ export async function evaluateProfileCurrentFeeds(params: {
   lookupScopes?: ProfileLookupScopes;
   signal: AbortSignal;
   isCurrent: () => boolean;
-  ctx?: ExplainContext;
+  ctx?: Omit<ExplainContext, "valueType">;
 }): Promise<ProfileCurrentCheckResult | null> {
   const { name, profile, zones, groups, bundles, feeds, providers, lookupScopes, signal, isCurrent, ctx } = params;
   const qtype = ctx?.qtype?.trim() || "A";
@@ -730,7 +757,7 @@ export async function evaluateProfileCurrentFeeds(params: {
 
   const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
   const bundleIds = bundlesToExplain(profile, scopeBundleIds);
-  const explained = await explainProfileBundles(bundleIds, name, signal, isCurrent, ctx);
+  const explained = await explainProfileBundles(bundleIds, name, signal, isCurrent, { ...ctx, valueType: "name" });
   if (!explained) return null;
 
   const preview = previewFromLists(

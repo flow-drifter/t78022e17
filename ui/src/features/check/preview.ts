@@ -128,14 +128,23 @@ export function wireName(text: string): string | null {
 
 const DOMAIN_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
 
-/** Normalizes and validates a DNS domain name, rejecting empty or oversized labels, >253 chars, IP addresses, and malformed syntax. */
-export function validateDomainInput(input: string): string | null {
-  const trimmed = input.trim();
+/**
+ * Normalizes and validates a name a record holds, rejecting empty or oversized labels, >253 chars and malformed
+ * syntax. Text such as `192.0.2.7` is a name here: the record says it was asked for or answered as one.
+ */
+export function validateRecordedName(recorded: string): string | null {
+  const trimmed = recorded.trim();
   if (!trimmed || trimmed.includes(":") || trimmed.endsWith("..")) return null;
   const name = wireName(trimmed);
-  if (!name || isAddress(name) || isIpAddress(name) || name.length > 253) return null;
+  if (!name || name.length > 253) return null;
   if (name.split(".").some((label) => !DOMAIN_LABEL.test(label))) return null;
   return name;
+}
+
+/** Validates a domain name someone typed: as a recorded one, but an IP address is refused. */
+export function validateDomainInput(input: string): string | null {
+  const name = validateRecordedName(input);
+  return name && !isAddress(name) && !isIpAddress(name) ? name : null;
 }
 
 /** Validates a bundle Check a name target: either a valid domain name or a strict IPv4/IPv6 address. */

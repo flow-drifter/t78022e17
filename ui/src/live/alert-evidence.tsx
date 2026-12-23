@@ -31,10 +31,7 @@ import type {
   UpstreamGroupDef,
   WireExample,
 } from "@/api/types";
-import {
-  validateBundleCheckInput,
-  validateDomainInput,
-} from "@/features/check/preview";
+import { validateRecordedName } from "@/features/check/preview";
 import { asReason, reasonWords, stageText, type Reason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
@@ -54,6 +51,7 @@ import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { DecodedDnsMessage } from "./dns-message";
 import {
+  asResponseStage,
   evaluateAnswerValueCurrentFeeds,
   evaluateProfileCurrentFeeds,
   prerequisiteError,
@@ -67,10 +65,13 @@ import {
   projectScopedFeeds,
   responseCheckSkipReason,
   shouldRunResponseChecks,
+  stageQtype,
   stageValueType,
+  validateStageValue,
   useAsyncCheckRunner,
   type AnswerCheckResult,
   type ProfileCurrentCheckResult,
+  type ResponseStage,
 } from "./profile-check";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 
@@ -84,8 +85,6 @@ const SELECTION_LABELS: Record<string, string> = {
   named_group: "Named group profile",
   named_tag: "Named tag profile",
 };
-
-type ResponseStage = "cname" | "answer_ip" | "svcb_hint" | "svcb";
 
 interface AnswerTarget {
   stage: ResponseStage;
@@ -275,22 +274,6 @@ function extractTriggerAlertContext(alert: Alert, item: EvidenceRecord): Trigger
   };
 }
 
-function asResponseStage(stage: string | undefined): ResponseStage | null {
-  if (stage === "cname" || stage === "answer_ip" || stage === "svcb_hint" || stage === "svcb") return stage;
-  return null;
-}
-
-function stageQtypeFor(stage: ResponseStage, target: string, originalQtype: string): string {
-  if (stage === "cname") return "CNAME";
-  const upper = originalQtype.trim().toUpperCase();
-  if (stage === "answer_ip") {
-    // An AAAA answer can hold an IPv4-mapped address, checked as AAAA.
-    if (upper === "A" || upper === "AAAA") return upper;
-    return target.includes(".") ? "A" : "AAAA";
-  }
-  return upper === "SVCB" || upper === "HTTPS" ? upper : "HTTPS";
-}
-
 function answerStageNoun(stage: ResponseStage): string {
   if (stage === "cname") return "CNAME target";
   if (stage === "answer_ip") return "answer IP";
@@ -302,9 +285,9 @@ function resolveAnswerTarget(alert: Alert, item: EvidenceRecord): AnswerTarget |
   const parsedReason = asReason(item.reason);
   const reasonStage = asResponseStage(parsedReason?.stage);
   if (reasonStage && parsedReason?.value) {
-    const normalized = validateBundleCheckInput(parsedReason.value);
+    const normalized = validateStageValue(reasonStage, parsedReason.value);
     if (!normalized) return null;
-    return { stage: reasonStage, value: normalized, qtype: stageQtypeFor(reasonStage, normalized, item.qtype) };
+    return { stage: reasonStage, value: normalized, qtype: stageQtype(reasonStage, normalized, item.qtype) };
   }
 
   // Core records the stage the triggering record's value matched at; a match on the query name
@@ -312,16 +295,16 @@ function resolveAnswerTarget(alert: Alert, item: EvidenceRecord): AnswerTarget |
   const retro = extractTriggerAlertContext(alert, item).retroRule;
   const retroStage = asResponseStage(retro?.stage);
   if (!retroStage || !retro?.value) return null;
-  const normalized = validateBundleCheckInput(retro.value);
+  const normalized = validateStageValue(retroStage, retro.value);
   if (!normalized) return null;
-  return { stage: retroStage, value: normalized, qtype: stageQtypeFor(retroStage, normalized, item.qtype) };
+  return { stage: retroStage, value: normalized, qtype: stageQtype(retroStage, normalized, item.qtype) };
 }
 
 function resolveCopyCheckSpec(alert: Alert, item: EvidenceRecord): CopyCheckSpec {
   return {
     key: `copy:${item.id}`,
     qname: item.qname,
-    normalizedQname: validateDomainInput(item.qname),
+    normalizedQname: validateRecordedName(item.qname),
     qtype: item.qtype.trim() || "A",
     profileId: item.profile?.trim() || null,
     refusal: item.refusal?.trim() || null,
