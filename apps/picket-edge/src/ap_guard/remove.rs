@@ -10,7 +10,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use picket_unifi::api::WDevice;
 
 use super::{
-    ApDeployStateFile, ApGuardConfig, DIR_NAME, TokenStore, host_key_alias, known_hosts_has_alias,
+    ApDeployStateFile, ApGuardConfig, DIR_NAME, SshAuth, TokenStore, host_key_alias, known_hosts_has_alias,
     read_devices, read_mgmt, run_ssh_command, ssh_auth,
 };
 use crate::fsutil;
@@ -20,7 +20,7 @@ use crate::paths::DataLayout;
 #[derive(Debug)]
 pub struct Removal {
     pub mac: String,
-    /// Its name in UniFi, while the controller lists it.
+    /// Its name in UniFi, or the one it had when the guard was deployed.
     pub name: Option<String>,
     /// Whether the guard is gone (or, in a preview, can be removed); else why not.
     pub result: Result<(), String>,
@@ -51,6 +51,8 @@ fn removal_cmd(dir: &str, systemd_dir: &str) -> String {
 struct Recorded {
     device_id: Option<String>,
     token: String,
+    /// Its name when the guard was deployed.
+    name: String,
 }
 
 /// The access points this edge deployed to, or began to (a token is stored before a deploy, its
@@ -70,20 +72,27 @@ fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Recorded>> {
         .map(|(mac, rec)| {
             let r = Recorded {
                 device_id: rec.device_id,
-                token: String::new(),
+                // A former target's token is kept here.
+                token: rec
+                    .former
+                    .and_then(|f| f.token)
+                    .map_or_else(String::new, |t| t.token),
+                name: rec.name,
             };
             (mac, r)
         })
         .collect();
     // The token is the newer of the two after a re-adoption, and `known_hosts` goes with it.
     let tokens = TokenStore::load(base.join("tokens.json"))?;
-    aps.extend(tokens.by_mac.into_iter().map(|(mac, rec)| {
+    for (mac, rec) in tokens.by_mac {
+        let name = aps.remove(&mac).map_or_else(String::new, |r| r.name);
         let r = Recorded {
             device_id: rec.device_id,
             token: rec.token,
+            name,
         };
-        (mac, r)
-    }));
+        aps.insert(mac, r);
+    }
     Ok(aps)
 }
 
@@ -103,7 +112,7 @@ fn forget(layout: &DataLayout, mac: &str) -> Result<()> {
 
 /// Where to reach `mac` over SSH: the address the controller gives it now, with the host key the
 /// edge pinned when it deployed.
-fn locate(
+pub(super) fn locate(
     device: Option<&WDevice>,
     mac: &str,
     device_id: Option<&str>,
@@ -147,19 +156,29 @@ pub async fn run(layout: &DataLayout, cfg: &ApGuardConfig, yes: bool) -> Result<
         Err(e) => return Ok(none_reached(aps, &e)),
     };
     let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
-    let cmd = removal_cmd("/data/picket-unifi-guard", "/etc/systemd/system");
     Ok(remove_each(layout, &devices, aps, yes, async |ip, alias, token| {
-        run_ssh_command(ip, alias, &auth, &known_hosts, &cmd, token.as_bytes()).await
+        uninstall_over_ssh(ip, alias, &auth, &known_hosts, token).await
     })
     .await)
 }
 
+pub(super) async fn uninstall_over_ssh(
+    ip: Ipv4Addr,
+    alias: &str,
+    auth: &SshAuth,
+    known_hosts: &Path,
+    token: &str,
+) -> Result<()> {
+    let cmd = removal_cmd("/data/picket-unifi-guard", "/etc/systemd/system");
+    run_ssh_command(ip, alias, auth, known_hosts, &cmd, token.as_bytes()).await
+}
+
 fn none_reached(aps: BTreeMap<String, Recorded>, why: &anyhow::Error) -> Vec<Removal> {
     let result = Err(crate::diag::cap_chain(why));
-    aps.into_keys()
-        .map(|mac| Removal {
+    aps.into_iter()
+        .map(|(mac, rec)| Removal {
             mac,
-            name: None,
+            name: Some(rec.name).filter(|n| !n.is_empty()),
             result: result.clone(),
         })
         .collect()
@@ -185,7 +204,9 @@ async fn remove_each(
             Err(e) => Err(e),
         };
         out.push(Removal {
-            name: device.and_then(|d| d.name.clone()),
+            name: device
+                .and_then(|d| d.name.clone())
+                .or(Some(rec.name).filter(|n| !n.is_empty())),
             mac,
             result: result.map_err(|e| crate::diag::cap_chain(&e)),
         });

@@ -969,6 +969,8 @@ pub mod condition_kind {
     /// Automated AP guard deploy or update to a supported AP failed. Key is the AP MAC address;
     /// cleared once a deploy/update succeeds or the AP is no longer targeted.
     pub const AP_GUARD_DEPLOY_FAILED: &str = "ap_guard_deploy_failed";
+    /// An access point that is no target of the AP guard any more still has it.
+    pub const AP_GUARD_LEFT_BEHIND: &str = "ap_guard_left_behind";
 }
 
 /// Activation attempts on the same targets the edge may not live through before it refuses

@@ -27354,6 +27354,7 @@
                 "edge_external_health_failed",
                 "edge_external_health_repaired",
                 "edge_ap_guard_deploy_failed",
+                "edge_ap_guard_left_behind",
                 "guard_missing",
                 "network_cleanup_failed",
                 "dns_redirect_repaired",
