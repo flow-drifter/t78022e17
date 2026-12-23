@@ -709,6 +709,11 @@ async fn remove_ap_guards(common: &Common, yes: bool) -> Result<()> {
             }
         }
     }
+    if aps.len() > failed {
+        println!(
+            "  Bluetooth, which the guard turned off, stays off on an access point until it is restarted."
+        );
+    }
     if failed > 0 {
         bail!("{failed} access point(s) can't be cleaned");
     }

@@ -33,7 +33,8 @@ server first and add `--ignore-gateway-guard`, or remove the guard as
 4. `picket-edge remove-ap-guards --yes`: on each access point the edge put `picket-unifi-guard` on,
    the guard's own `uninstall` over SSH, then `/data/picket-unifi-guard`. The access point must be
    connected, still adopted as the same device, and have the SSH host key and the report token the
-   edge recorded: a guard somebody else installed there stays.
+   edge recorded: a guard somebody else installed there stays. The guard turned Bluetooth off, and
+   it stays off until the access point is restarted; uninstalling restarts nothing.
 5. `picket-edge-helper wait-redirects-gone`: UniFi takes deleted redirects out of the kernel a little
    later. If one is still there after 30 seconds, it stops, with the bypass in place.
    Then `picket-edge-helper remove`: Picket's firewall rules, chains and ipsets, the bypass included.
@@ -74,3 +75,5 @@ By hand, on an access point (over SSH, as root):
 ```sh
 /data/picket-unifi-guard/picket-unifi-guard uninstall && rm -rf /data/picket-unifi-guard
 ```
+
+Bluetooth comes back once the access point is restarted.
