@@ -1769,3 +1769,63 @@ async fn every_kind_of_build_ends_the_warnings_that_no_longer_hold() {
         assert_eq!(open.collect::<Vec<_>>(), ["10.1.0.0/16", "hit.example"], "{mode}");
     }
 }
+
+/// A re-check of everything, held at any of its steps while a reference bundle changes and the
+/// re-check that change asks for runs to its end, leaves the warnings as that one did: it neither
+/// opens again what the bundle no longer lists nor ends what it lists now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_held_across_a_reference_change_leaves_its_warnings_right() {
+    use picket_core::compiler::warn::RecheckJob;
+    use picket_core::scheduler::{HeavyJob, Step};
+    let c = core().await;
+    manual_feed(&c, "rf", json!({"format": "plain"})).await;
+    manual_feed(&c, "bf", json!({"category": "security"})).await;
+    let reference = json!({"id": "rb", "name": "rb", "purpose": "reference", "feeds": [{"feed": "rf"}]});
+    put_entity(&c, "bundles", "rb", reference).await;
+    let block = json!({"id": "bb", "name": "bb", "feeds": [{"feed": "bf"}]});
+    put_entity(&c, "bundles", "bb", block).await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"safety_checks": {"security": ["rb"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let both = "x.example\ny.example\n";
+    save(&c, "rf", both).await;
+    save(&c, "bf", "||x.example^\n||y.example^\n").await;
+    build(&c, "bb").await.unwrap();
+    idle(&c).await;
+    let open = async || -> Vec<String> {
+        let found = open_findings(&c).await;
+        found.into_iter().map(|(_, value, ..)| value).collect()
+    };
+    assert_eq!(open().await, ["x.example", "y.example"]);
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    for (listed, want) in [
+        ("y.example\n", &["y.example"][..]),
+        (both, &["x.example", "y.example"]),
+    ] {
+        // One job held after each number of steps.
+        let mut held = Vec::new();
+        'steps: for n in 1.. {
+            let mut job = RecheckJob::new(cx.clone(), None);
+            for _ in 0..n {
+                if job.step().await.unwrap() == Step::Done {
+                    break 'steps;
+                }
+            }
+            held.push(job);
+        }
+        assert!(held.len() > 4, "{}", held.len());
+        save(&c, "rf", listed).await;
+        build(&c, "rb").await;
+        idle(&c).await;
+        assert_eq!(open().await, want, "after the change's own re-check");
+        for (i, mut job) in held.into_iter().enumerate() {
+            while job.step().await.unwrap() == Step::More {}
+            assert_eq!(open().await, want, "held after step {}", i + 1);
+            let (_, st) = get(&c, "/bundles/bb/status").await;
+            assert_eq!(st["safety_checks"][0]["names"], want.len(), "{st}");
+        }
+    }
+}
