@@ -2269,6 +2269,69 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
     assert!(switched_st["suricata_rules_state"]["revision"].is_null());
 }
 
+/// A `$badfilter` rule that rewrites is in the bundle as a rewrite, so the Suricata coverage names it
+/// where it omits it, as a name, a pattern or an address. One that only cancels is not listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_coverage_lists_badfilter_rules_that_rewrite() {
+    let c = core().await;
+    manual_feed(&c, "bf", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "bf-b",
+        json!({
+            "id": "bf-b",
+            "name": "bf-b",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "bf"}]
+        }),
+    )
+    .await;
+    save(
+        &c,
+        "bf",
+        "||name.example^$badfilter,dnsrewrite=192.0.2.1\n\
+         ||rw*.example^$badfilter,dnsrewrite=192.0.2.1\n\
+         ||192.0.2.7^$badfilter,dnsrewrite=192.0.2.1\n\
+         ||name.example^$badfilter\n\
+         ||rw*.example^$badfilter\n\
+         ||192.0.2.7^$badfilter\n",
+    )
+    .await;
+    build(&c, "bf-b").await.unwrap();
+    picket_core::lists::build_suricata_rules(&c.state, "bf-b")
+        .await
+        .unwrap();
+    let (code, cov) = get(&c, "/bundles/bf-b/suricata-coverage").await;
+    assert_eq!(code, 200, "{cov}");
+    let mut listed: Vec<[&str; 3]> = cov["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| ["reason", "feed_id", "rule"].map(|k| i[k].as_str().unwrap()))
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed,
+        [
+            [
+                "rewrite_pattern",
+                "bf",
+                "||rw*.example^$badfilter,dnsrewrite=192.0.2.1"
+            ],
+            ["rich_domain", "bf", "||192.0.2.7^$badfilter,dnsrewrite=192.0.2.1"],
+            [
+                "rich_domain",
+                "bf",
+                "||name.example^$badfilter,dnsrewrite=192.0.2.1"
+            ],
+            ["rich_ip", "bf", "||192.0.2.7^$badfilter,dnsrewrite=192.0.2.1"],
+        ],
+        "{cov}"
+    );
+}
+
 /// `compiled_totals.browser_rules` drops immediately to 0 when a bundle no longer takes browser
 /// rules, even before the debounced `browser_lists` cleanup removes its old row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
