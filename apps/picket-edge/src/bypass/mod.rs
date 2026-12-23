@@ -3200,56 +3200,40 @@ impl Bypass {
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held_in(&active);
         let (ifs, seen) = edge.dns.interfaces.snapshot_and_seen();
-        let judge =
-            |ifs: &Snapshot| evaluate_allow_policy(edge, &active, ifs, &rt, &a, &key, mac, src, &snap);
-        let (current, lim) = judge(&ifs);
+        // Networks of the device whose address was in no table yet are judged as if it were there:
+        // the allow waits only if they permit it too.
+        let was: Vec<IpAddr> = a
+            .addresses
+            .iter()
+            .filter_map(|x| x.parse().ok())
+            .chain(src)
+            .collect();
+        let awaited = held.as_ref().and_then(|h| {
+            with_awaited_networks(&ifs, &seen, &h.assignment, &policy_addrs(&snap, &key, None), &was)
+        });
+        let judged = awaited.as_ref().unwrap_or(&ifs);
+        let (current, lim) = evaluate_allow_policy(edge, &active, judged, &rt, &a, &key, mac, src, &snap);
+        drop(active);
         let Some(l) = lim else {
             // A device is judged by its MAC on its link. With no neighbour entry of its own (it is
             // asleep or away, or the table isn't read yet) or no interface known at all (a restart)
-            // it can't: the allow waits for the device's own neighbour event, or its end. So does
-            // one the assignment permits, once its device's network has the address it lacked in
-            // every table so far. Its queries are refused meanwhile. Without an assignment that
-            // grants, every allow ends.
+            // it can't: the allow waits for the device's own neighbour event, or its end. Its
+            // queries are refused meanwhile. Without an assignment that grants, every allow ends.
             let no_links = ifs.last_table().addrs.is_empty();
-            let awaited = || {
-                let was: Vec<IpAddr> = a
-                    .addresses
-                    .iter()
-                    .filter_map(|x| x.parse().ok())
-                    .chain(src)
-                    .collect();
-                let owned = policy_addrs(&snap, &key, None);
-                held.as_ref()
-                    .and_then(|h| with_awaited_networks(&ifs, &seen, &h.assignment, &owned, &was))
-                    .and_then(|next| judge(&next).1)
-            };
             let unseen =
                 |m| !snap.by_mac.contains_key(&m) || !edge.neighbours.snapshot().by_mac.contains_key(&m);
-            if let Some(m) = mac
-                && crate::assignment::in_use(edge).is_some()
-            {
+            if mac.is_some_and(|m| no_links || unseen(m)) && crate::assignment::in_use(edge).is_some() {
                 if no_links {
                     self.defer_to_next_table(edge, ifs.last_table());
-                    return true;
                 }
-                if let Some(l) = awaited() {
-                    self.defer_to_next_table(edge, ifs.last_table());
-                    let max_end = ends_by(now, l.max_duration);
-                    if a.expires_at > max_end {
-                        let mut n = a.clone();
-                        n.expires_at = max_end;
-                        Self::stage_change(acc, &a, n, None, true, false);
-                    }
-                    return true;
-                }
-                if unseen(m) {
-                    return true;
-                }
+                return true;
             }
             acc.revoke.push(a);
             return true;
         };
-        drop(active);
+        if awaited.is_some() {
+            self.defer_to_next_table(edge, ifs.last_table());
+        }
         let mut n = a.clone();
         let mut expanded = false;
         let max_end = ends_by(now, l.max_duration);
@@ -3258,8 +3242,10 @@ impl Bypass {
             n.expires_at = max_end;
         }
         let mut retained = None;
+        // While a network is awaited, an IP allow gets no new address.
         if a.kind == AllowKind::Ip
             && scope != Scope::All
+            && awaited.is_none()
             && let Some(m) = mac
         {
             let cached = CachedPolicy {
@@ -10028,6 +10014,42 @@ pub(crate) mod tests {
                 let after = after_recheck(kind, a, &[at], tables).await;
                 assert!(after.is_none(), "{kind:?}: {why}");
             }
+        }
+    }
+
+    /// A device on br0 and on a link that has no address yet: its allow waits only if both
+    /// networks permit it, also once br0's was read. It ends if nothing tells which network the
+    /// other link is on.
+    #[tokio::test]
+    async fn an_allow_waits_only_if_every_awaited_network_permits_it() {
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let (early, br0_read) = (&[][..], &["192.168.1.1/24"][..]);
+        for (why, on_br0, iot, overlap, kept) in [
+            ("both permit it", early, "lan", false, true),
+            ("both permit it, one read", br0_read, "lan", false, true),
+            ("one permits none", early, "strict", false, false),
+            ("the one not read permits none", br0_read, "strict", false, false),
+            ("one link fits two networks", early, "strict", true, false),
+        ] {
+            let mut cfg = test_bypass_cfg(true, false);
+            cfg.profiles.insert("strict".into(), Default::default());
+            let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+            let mut a = lan_and_iot(Some("lan"), Some(iot));
+            if overlap {
+                let mut wide = a.networks[1].clone();
+                wide.id = "wide".into();
+                wide.subnets = vec!["192.168.16.1/20".into()];
+                a.networks.push(wide);
+            }
+            crate::testkit::hold(&edge, a, CONFIG);
+            edge.dns.interfaces.set(table_without_br0(on_br0));
+            edge.neighbours.replace_on(&[
+                ("192.168.1.10".parse().unwrap(), mac, 2),
+                ("192.168.20.10".parse().unwrap(), mac, 3),
+            ]);
+            edge.allows.upsert(waiting_allow(AllowKind::Dns)).unwrap();
+            bypass.recheck_all(&edge).await;
+            assert_eq!(!edge.allows.list().is_empty(), kept, "{why}");
         }
     }
 
