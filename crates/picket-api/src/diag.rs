@@ -13,7 +13,7 @@ pub const PAGE_RECORDS: usize = 200;
 /// session message even when every character needs escaping.
 pub const PAGE_BYTES: usize = 128 << 10;
 /// The longest line text in a page; a longer line is cut, marked with `…`. Also the longest line
-/// core and the edge log ([`capped_line`]). Picket's own longest lines are lists of ids: every
+/// core and the edge log ([`capped`]), without the time the edge's log file adds. Picket's own longest lines are lists of ids: every
 /// bundle an edge holds (512 ids of at most 64 bytes, about 34 KB) or the feeds a provider's
 /// listing added (about 14 KB at the default `feeds.max_per_provider`). Only a core line that
 /// names many hundreds of feeds loses the end of its list.
@@ -24,24 +24,29 @@ pub const MAX_QUERY_TEXT: usize = 256;
 /// How a cut line ends.
 const CUT: &str = "…\n";
 
-/// Writes the line `format` formats to `out`, stopping `format` once the line is over
-/// [`MAX_LINE`] bytes: it is cut at a character boundary and ends in `…`. For the log's event
-/// formatters, so text a dependency logs (a client may have chosen it) is never held whole.
+/// How much of a line is formatted: past [`MAX_LINE`], so that redaction, which comes next, sees
+/// whole any secret around the final cut ([`capped`]) and none is left in part.
+const MAX_FORMATTED: usize = 2 * MAX_LINE;
+
+/// Writes the line `format` formats to `out`, stopping `format` once the line is over twice
+/// [`MAX_LINE`]: it is cut at a character boundary and ends in `…`. For the log's event
+/// formatters, so text a dependency logs (a client may have chosen it) is never held whole. The
+/// line is then redacted and cut to [`MAX_LINE`] ([`capped`]).
 pub fn capped_line(
     out: &mut dyn fmt::Write,
     format: impl FnOnce(&mut CappedWriter<'_>) -> fmt::Result,
 ) -> fmt::Result {
     let mut w = CappedWriter {
         out,
-        room: MAX_LINE - CUT.len(),
+        room: MAX_FORMATTED - CUT.len(),
         cut: false,
     };
     let formatted = format(&mut w);
     if w.cut { w.out.write_str(CUT) } else { formatted }
 }
 
-/// `line` cut as [`capped_line`] cuts: for a line redacted after it was formatted, which can make
-/// it longer (`[redacted]` in place of a shorter value).
+/// `line`, already redacted, cut to at most [`MAX_LINE`] bytes at a character boundary, ending
+/// in `…`.
 pub fn capped(mut line: String) -> String {
     if line.len() > MAX_LINE {
         line.truncate(line.floor_char_boundary(MAX_LINE - CUT.len()));
@@ -206,8 +211,23 @@ mod tests {
             }
         })
         .unwrap();
-        assert!(pieces <= MAX_LINE / 6 + 1, "the formatter is stopped: {pieces}");
-        assert!(out.len() <= MAX_LINE && out.len() > MAX_LINE - 8, "{}", out.len());
+        assert!(
+            pieces <= MAX_FORMATTED / 6 + 1,
+            "the formatter is stopped: {pieces}"
+        );
+        assert!(
+            out.len() <= MAX_FORMATTED && out.len() > MAX_FORMATTED - 8,
+            "{}",
+            out.len()
+        );
         assert!(out.ends_with("é…\n"));
+
+        let line = capped(out);
+        assert!(
+            line.len() <= MAX_LINE && line.len() > MAX_LINE - 8,
+            "{}",
+            line.len()
+        );
+        assert!(line.ends_with("é…\n"));
     }
 }

@@ -838,6 +838,18 @@ pub fn client_tls(ca_pem: &str, alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     client_tls_versions(ca_pem, alpn, rustls::DEFAULT_VERSIONS)
 }
 
+/// A fixed time (2026-12-01) at which the certificates the tests' signers issue are valid.
+#[derive(Debug)]
+struct TestTime;
+
+impl rustls::time_provider::TimeProvider for TestTime {
+    fn current_time(&self) -> Option<rustls_pki_types::UnixTime> {
+        Some(rustls_pki_types::UnixTime::since_unix_epoch(Duration::from_secs(
+            1_796_083_200,
+        )))
+    }
+}
+
 /// [`client_tls`] offering only `versions` (a TLS 1.2-only client: `&[&rustls::version::TLS12]`).
 pub fn client_tls_versions(
     ca_pem: &str,
@@ -848,12 +860,14 @@ pub fn client_tls_versions(
     for c in CertificateDer::pem_slice_iter(ca_pem.as_bytes()) {
         roots.add(c.unwrap()).unwrap();
     }
-    let mut cfg =
-        rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_protocol_versions(versions)
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let mut cfg = rustls::ClientConfig::builder_with_details(
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        Arc::new(TestTime),
+    )
+    .with_protocol_versions(versions)
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     cfg.alpn_protocols = alpn.iter().map(|a| a.to_vec()).collect();
     Arc::new(cfg)
 }

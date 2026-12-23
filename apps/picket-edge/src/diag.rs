@@ -2,8 +2,8 @@
 //! the service has one that passes its checks ([`crate::diag_log`]); [`DEFAULT_LOG_FILTER`] by
 //! default, `RUST_LOG` overrides. Never per-query lines or client data by default.
 //!
-//! Every `tracing` line, a dependency's included, is cut at [`picket_api::diag::MAX_LINE`] as it
-//! is formatted, whatever the filter.
+//! Every `tracing` line, a dependency's included, is bounded as it is formatted and cut at
+//! [`picket_api::diag::MAX_LINE`] once redacted, whatever the filter.
 //!
 //! Every error text that reaches a journal line, an `event` record or an admin reply goes through
 //! [`cap`], so a huge serde or I/O error can't produce an oversized line (a line over 64 KiB is
@@ -47,7 +47,7 @@ pub fn init_tracing() {
     };
 }
 
-/// The edge's subscriber: the events `filter` lets through, one capped line each.
+/// The edge's subscriber: the events `filter` lets through, one bounded line each.
 pub fn subscriber<T, W>(
     filter: EnvFilter,
     format: Format<Full, T>,
@@ -66,7 +66,8 @@ where
         .finish()
 }
 
-/// `tracing`'s own format, each line cut at [`picket_api::diag::MAX_LINE`] as it is formatted.
+/// `tracing`'s own format, each line bounded as it is formatted
+/// ([`picket_api::diag::capped_line`]).
 struct Capped<T>(Format<Full, T>);
 
 impl<S, N, T> FormatEvent<S, N> for Capped<T>

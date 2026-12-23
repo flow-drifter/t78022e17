@@ -4,8 +4,8 @@
 //!   stderr (journald, Docker's log), the buffer and every reader get the same text: resolved
 //!   secret values become their references and credentials of known shapes are scrubbed
 //!   ([`picket_provider_sdk::secrets::redact_line`]).
-//! - **Capped while formatted.** A line, a dependency's included, is cut at
-//!   [`picket_api::diag::MAX_LINE`], whatever the filter.
+//! - **Capped.** A line, a dependency's included, is bounded as it is formatted and cut at
+//!   [`picket_api::diag::MAX_LINE`] once redacted, whatever the filter.
 //! - **The buffer.** Beside stderr, unchanged, each line is kept in memory, newest
 //!   [`BUFFER_BYTES`], as plain text (no ANSI sequences or control characters) for the UI's
 //!   diagnostics viewer ([`Buffer::page`]). Core reads neither the host's journal nor Docker's
@@ -513,7 +513,7 @@ pub fn init() {
     let _ = subscriber(filter, Redacting).try_init();
 }
 
-/// Core's subscriber: the events `filter` lets through, one capped line each to `writer` and to
+/// Core's subscriber: the events `filter` lets through, one bounded line each to `writer` and to
 /// [`BUFFER`].
 fn subscriber<W>(filter: EnvFilter, writer: W) -> impl tracing::Subscriber + Send + Sync
 where
@@ -536,7 +536,8 @@ where
         )
 }
 
-/// `tracing`'s own format, each line cut at [`picket_api::diag::MAX_LINE`] as it is formatted.
+/// `tracing`'s own format, each line bounded as it is formatted
+/// ([`picket_api::diag::capped_line`]).
 struct Capped<T>(Format<Full, T>);
 
 impl<S, N, T> FormatEvent<S, N> for Capped<T>
