@@ -17,7 +17,9 @@
 use std::io::BufRead;
 
 use picket_rules::badfilter::{BadfilterEffect, ScanLimits, left_out_exceptions_within, resolve};
-use picket_rules::exclusion::{LocalExceptions, Reach, Unsupported, is_local_exception, unsupported_cause};
+use picket_rules::exclusion::{
+    LocalExceptions, Reach, Unsupported, exempt_addresses, is_local_exception, unsupported_cause,
+};
 use picket_rules::{Kind, Rule, RuleType};
 
 use super::types::IngestParams;
@@ -162,7 +164,8 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)]) -> Vec<LeftOut> {
         .filter(|c| c.proven)
         .filter_map(|c| {
             let exception = kept.get(c.canceller)?;
-            if !c.own_name && Reach::of(exception).is_ok() {
+            let carried = Reach::of(exception).is_ok() || exempt_addresses(exception).is_some();
+            if !c.own_name && carried {
                 return None;
             }
             pair(c.canceller, *c.sample.first()?, unsupported_cause(exception))
@@ -322,6 +325,8 @@ mod tests {
                 Unsupported::Conditional,
             ),
             ("||ads.example.com\n@@||example.com^\n", Unsupported::PatternBlock),
+            ("||2001:db8::1^|\n@@||2001:db8::1^\n", Unsupported::PatternBlock),
+            ("/^2001:/\n@@2001:db8::1\n", Unsupported::PatternBlock),
         ] {
             let l = check(text);
             assert_eq!(l.len(), 1, "{text}: {l:?}");
@@ -338,6 +343,8 @@ mod tests {
             "||ads*.example.com^\n@@||other.example.org^\n",
             "||ads*.example.com^\n||ads*.example.com^$badfilter\n@@||ads1.example.com^\n",
             "||192.0.2.1^\n@@||192.0.2.1^\n",
+            "192.0.2.0/24\n||192.0.2.1^\n||192.0.2.10^\n/ads/\n@@192.0.2.1\n",
+            "2001:db8::/32\n||2001:db8::1^\n||192.0.2.1^\n/ads/\n@@||2001:db8::1^\n",
             "||a.example.com^$dnstype=AAAA\n@@||a.example.com^$dnstype=A\n",
             "@@/^anything/\n@@||x.example.com^$client=kid\n",
             "||direct.example\n/^ads[0-9]+\\./\n@@||ok.example.com^|\n@@||ok.example.org^\n",

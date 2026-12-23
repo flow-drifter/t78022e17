@@ -242,6 +242,9 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
             }
             Kind::IpRange => push_ip(&mut out, i, r, rich.as_ref(), exceptions),
             Kind::Pattern | Kind::Regex => {
+                if exceptions.is_some_and(|e| e.cancels_pattern(r)) {
+                    continue;
+                }
                 let Some(mut spec) = r.pattern_spec() else {
                     continue;
                 };

@@ -37,7 +37,16 @@ const HOT: [&str; 2] = ["hot", "hot"];
 const COLD: [&str; 2] = ["hot", "cold"];
 /// Every key can be cold, and without a `hot_max_mib` those of `a` are hot.
 const AUTO: [&str; 2] = ["auto", "cold"];
-const ADDRESSES: &[&str] = &["192.0.2.0", "192.0.2.1", "192.0.2.7", "192.0.2.255", "192.0.3.1"];
+const ADDRESSES: &[&str] = &[
+    "192.0.2.0",
+    "192.0.2.1",
+    "192.0.2.7",
+    "192.0.2.255",
+    "192.0.3.1",
+    "2001:db8::1",
+    "2001:db8::2",
+    "2001:db8::9",
+];
 
 /// One revision of the feeds, as `inc` published it.
 struct Revision {
@@ -391,7 +400,56 @@ async fn edits(tiers: [&str; 2]) {
     const NO_API: &str = "@@||api-v*.nero.com^|$badfilter";
     const ONE: &str = "||192.0.2.1^";
     const SEVEN: &str = "||192.0.2.7^";
-    let revisions: [(&[&str], &[&str]); 9] = [
+    const V6: &str = "2001:db8::/126";
+    const NINE: &str = "||2001:db8::9^";
+    const THREE: &str = "192.0.3.0/31";
+    const AS_NAME: &str = "@@://192.0.3.1^";
+    let revisions: [(&[&str], &[&str]); 15] = [
+        (&[PARENT, EXEMPT, ONE, SEVEN], &[CHILD, SEVEN]),
+        // An IPv6 range and address that stay while their exceptions come, are cancelled and go.
+        (&[PARENT, EXEMPT, ONE, SEVEN, V6, NINE, THREE], &[SEVEN]),
+        // Nothing else changes with an address exception that is stored as a name.
+        (&[PARENT, EXEMPT, ONE, SEVEN, V6, NINE, THREE, AS_NAME], &[SEVEN]),
+        (
+            &[
+                PARENT,
+                EXEMPT,
+                ONE,
+                SEVEN,
+                V6,
+                NINE,
+                THREE,
+                AS_NAME,
+                "@@://192.0.3.1^$badfilter",
+            ],
+            &[SEVEN],
+        ),
+        (
+            &[
+                PARENT,
+                ONE,
+                SEVEN,
+                V6,
+                NINE,
+                "@@||2001:db8::1^",
+                "@@||2001:db8::9^",
+                "@@192.0.2.1",
+            ],
+            &[SEVEN],
+        ),
+        (
+            &[
+                PARENT,
+                EXEMPT,
+                ONE,
+                SEVEN,
+                V6,
+                NINE,
+                "@@||2001:db8::1^",
+                "@@||2001:db8::1^$badfilter",
+            ],
+            &[SEVEN],
+        ),
         (&[PARENT, EXEMPT, ONE, SEVEN], &[CHILD, SEVEN]),
         // B stops blocking the name: A's exception stands alone.
         (&[PARENT, EXEMPT, ONE, SEVEN, "@@||192.0.2.1^"], &[SEVEN]),
@@ -426,7 +484,13 @@ async fn edits(tiers: [&str; 2]) {
     p.check_versions();
     p.check_policies().await;
     let one = |i: usize| p.revisions[i].blocks["192.0.2.1"];
-    assert!(one(0) && !one(1), "A's address, and its exemption");
+    assert!(one(0) && !one(7), "A's address, and its exemption");
+    let v6 = |i: usize| ["2001:db8::1", "2001:db8::2", "2001:db8::9"].map(|ip| p.revisions[i].blocks[ip]);
+    assert_eq!(v6(1), [true; 3]);
+    assert_eq!(v6(4), [false, true, false]);
+    assert!(one(3) && !one(4), "an exception without anchors");
+    let three = [1, 2, 3].map(|i: usize| p.revisions[i].blocks["192.0.3.1"]);
+    assert_eq!(three, [true, false, true]);
     checked(tiers, between, open);
 }
 

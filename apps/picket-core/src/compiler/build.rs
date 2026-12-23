@@ -42,7 +42,7 @@ use picket_bundle::hash::{KeyHash, bundle_hash_seed};
 use picket_bundle::rich::RichBuilder;
 use picket_bundle::shard_dir::ShardDir;
 use picket_rules::compile::{KeyValue, Part, covering_subs, is_subsumed};
-use picket_rules::exclusion::anchor;
+use picket_rules::exclusion::{address_text, anchor};
 use picket_rules::{Flags, RuleType};
 
 use super::BuildCx;
@@ -1634,11 +1634,14 @@ impl Ctx {
         if super::broad::may_lift(rule) {
             self.touched.lifted.insert(feed.to_string());
         }
+        // `@@||2001:db8::1^` exempts the address from the feed's ranges.
+        self.touched.ip |=
+            rule.key_kind() == picket_rules::Kind::Pattern && address_text(&rule.key).is_some();
         let name = anchor(rule)?;
         // The feed's own blocks at the name, above it and below it.
         let key = name.reversed();
         self.above.add(&key);
-        // `@@|192.0.2.1^|` exempts the address from the feed's ranges too.
+        // So does `@@://192.0.2.1^`, a name's exception.
         self.touched.ip |= name.as_str().parse::<std::net::Ipv4Addr>().is_ok();
         Some(key)
     }

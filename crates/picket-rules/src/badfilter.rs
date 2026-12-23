@@ -28,7 +28,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
 use crate::analysis::{Budget, Exhausted, KeyMatcher, Overlap, patterns_overlap};
-use crate::exclusion::{carries, is_below, is_local_exception, misses_address};
+use crate::exclusion::{address_text, carries, is_below, is_local_exception, misses_address};
 use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
 use crate::matcher::IpIndex;
@@ -1220,7 +1220,10 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                                             && is_below(&labels, name.as_str()))
                                 })
                             };
-                            let at = own.contains(&ci) || spelled();
+                            // An exception for an address meets longer texts than its own.
+                            let at = own.contains(&ci)
+                                && !(pr.is_exception() && address_text(&pr.key).is_some())
+                                || spelled();
                             c.add(CancelKind::Exception, canceller, cancelled, at);
                         }
                     }
@@ -1266,8 +1269,10 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                         }
                         let Some(oe) = auto.get_mut(ci) else { continue };
                         if patterns_overlap(oe, &mut ob, budget)? {
-                            let own = match (spelled.get(&e), rules.get(b)) {
-                                (Some(name), Some(br)) => {
+                            let name = spelled.get(&e);
+                            let address = rules.get(e).and_then(|r| address_text(&r.key));
+                            let own = match rules.get(b) {
+                                Some(br) if name.is_some() || address.is_some() => {
                                     if block.is_none() {
                                         budget.spend(ob.nfa_states())?;
                                     }
@@ -1277,7 +1282,9 @@ fn keyed_pattern_cancellations<F: PartialEq>(
                                             vec![unconditional(br)],
                                         )
                                     });
-                                    !m.match_key_any(name).matches.is_empty()
+                                    let ctx = crate::modifiers::QueryCtx::default();
+                                    name.is_some_and(|n| !m.match_key_any(n).matches.is_empty())
+                                        || address.is_some_and(|ip| !m.match_ip(ip, &ctx).matches.is_empty())
                                 }
                                 _ => false,
                             };

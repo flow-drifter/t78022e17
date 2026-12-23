@@ -31,7 +31,7 @@ use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
 use crate::analysis::build_regex;
 use crate::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use crate::entity::EntityExpansion;
-use crate::exclusion::{Reach, carries, is_local_exception};
+use crate::exclusion::{Reach, address_text, carries, exempt_addresses, is_local_exception, same_pattern};
 use crate::flags::{Flags, Level};
 use crate::ip::{canonical_ip, go_ip_string};
 use crate::modifiers::{NameSemantics, QueryCtx};
@@ -616,8 +616,28 @@ struct Local {
     feeds: Vec<usize>,
     /// The exception patterns an indexed block can carry, by the reversed name they are held at.
     patterns: HashMap<String, Vec<(usize, Reach)>>,
+    /// Every exception pattern, by its kind and text: it cancels a block of the same text.
+    texts: HashMap<(Kind, String), Vec<usize>>,
+    /// The exception patterns that spell out an address ([`address_text`]).
+    addresses: HashMap<IpAddr, Vec<usize>>,
     /// Blocks past [`crate::exclusion::MAX_EXCLUSIONS`] ([`BundleMatcher::with_cuts`]).
     cuts: HashMap<usize, String>,
+}
+
+impl Local {
+    /// Takes in rule `i`, the exception pattern `r`.
+    fn add_pattern(&mut self, i: usize, r: &Rule) {
+        self.texts.entry((r.kind, r.key.clone())).or_default().push(i);
+        if let Some(ip) = address_text(&r.key) {
+            self.addresses.entry(ip).or_default().push(i);
+        }
+        if let Ok(Some(reach)) = Reach::of(r) {
+            self.patterns
+                .entry(reach.anchor().reversed())
+                .or_default()
+                .push((i, reach));
+        }
+    }
 }
 
 /// A candidate before roles.
@@ -669,6 +689,8 @@ impl BundleMatcher {
                 })
                 .collect(),
             patterns: HashMap::new(),
+            texts: HashMap::new(),
+            addresses: HashMap::new(),
             cuts: HashMap::new(),
         };
         BundleMatcher::with_effects(purpose, rules, effects, Some(local))
@@ -721,12 +743,7 @@ impl BundleMatcher {
                     if let Some(l) = local.as_mut()
                         && is_local_exception(r)
                     {
-                        if let Ok(Some(reach)) = Reach::of(r) {
-                            l.patterns
-                                .entry(reach.anchor().reversed())
-                                .or_default()
-                                .push((i, reach));
-                        }
+                        l.add_pattern(i, r);
                         continue;
                     }
                     // The same filter as `pattern_admission`, so both see one pattern list.
@@ -1062,8 +1079,24 @@ impl BundleMatcher {
                 cands.push(c);
             }
         }
+        let exempt = self.local.as_ref().and_then(|l| l.addresses.get(&ip));
+        self.push_patterns(exempt, &mut cands);
         self.pattern_cands(text, &mut cands);
         cands
+    }
+
+    /// Adds these exception patterns, found by their text.
+    fn push_patterns(&self, rules: Option<&Vec<usize>>, out: &mut Vec<Cand>) {
+        for &rule in rules.into_iter().flatten() {
+            let Some(r) = self.rules.get(rule) else { continue };
+            out.push(Cand {
+                rule,
+                applying: r.flags.exact().union(r.flags.subs_as_exact()),
+                how: MatchHow::Pattern,
+                depth: 0,
+                removed: None,
+            });
+        }
     }
 
     fn keyed_cands(&self, labels: &[&[u8]], text: &str, out: &mut Vec<Cand>) {
@@ -1187,6 +1220,9 @@ impl BundleMatcher {
             };
             if hit {
                 let Some(r) = self.rules.get(p.rule) else { continue };
+                if let Some(l) = &self.local {
+                    self.push_patterns(l.texts.get(&(r.kind, r.key.clone())), out);
+                }
                 let applying = r.flags.exact().union(r.flags.subs_as_exact());
                 out.push(Cand {
                     rule: p.rule,
@@ -1301,7 +1337,7 @@ impl BundleMatcher {
             for b in others {
                 let by = exceptions
                     .iter()
-                    .filter(|e| self.exempts(local, e, &b))
+                    .filter(|e| self.exempts(local, e, &b, labels, text))
                     .collect::<Vec<_>>();
                 match best_of_refs(&by, &rank_of) {
                     None => active.push(b),
@@ -1516,8 +1552,9 @@ impl BundleMatcher {
         }
     }
 
-    /// True when exception `e` cancels `b`, a rule of the same feed that both met this value.
-    fn exempts(&self, local: &Local, e: &Cand, b: &Cand) -> bool {
+    /// True when exception `e` cancels `b`, a rule of the same feed that met this value. An exception
+    /// pattern can have met it by its text alone, which counts for a block of that text only.
+    fn exempts(&self, local: &Local, e: &Cand, b: &Cand, labels: &[&[u8]], text: &str) -> bool {
         let (Some(er), Some(br)) = (self.rules.get(e.rule), self.rules.get(b.rule)) else {
             return false;
         };
@@ -1528,6 +1565,16 @@ impl BundleMatcher {
             && !br.is_rewrite()
             && self.effects.get(e.rule) == Some(&BadfilterEffect::Kept)
             && carries(er, br, b.how == MatchHow::IpRange)
+            && if b.how == MatchHow::IpRange {
+                let ip = text.parse::<IpAddr>().ok();
+                exempt_addresses(er).zip(ip).is_some_and(|(r, ip)| r.contains(ip))
+            } else {
+                same_pattern(er, br)
+                    || Reach::of(er)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|r| r.covers(labels, text))
+            }
             && local.cuts.get(&b.rule).is_none_or(|cut| {
                 // An address range is cut by every exception there is.
                 !cut.is_empty()
