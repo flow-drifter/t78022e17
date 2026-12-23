@@ -8,6 +8,8 @@ import type { FeedRunItem, FeedStatus, RunDetail, RunRow, SaveResult } from "@/a
 
 export interface ManualFileSnapshot {
   content: string;
+  /** The lines Core reads as comments; left out for our own save until Core's answer to it is read. */
+  commentLines?: readonly number[];
   version: string | undefined;
   savedAt: string | null;
   statusVersion: string | null | undefined;
@@ -113,12 +115,19 @@ export function useManualFileSession(
     } else if (fileQuery.isSuccess) {
       setSnapshot({
         content: fileQuery.data.content,
+        commentLines: fileQuery.data.comment_lines,
         version: fileQuery.data.version,
         savedAt: fileQuery.data.saved_at,
         statusVersion: status?.version,
         statusSavedAt: status?.saved_at,
       });
     }
+  }
+
+  // Core's own reading of what we saved, once it is there.
+  const read = fileQuery.data;
+  if (snapshot && !snapshot.commentLines && read?.comment_lines && read.version === snapshot.version) {
+    setSnapshot({ ...snapshot, commentLines: read.comment_lines });
   }
 
   // Subscribe to relevant events while a snapshot is open, avoiding full-file downloads on unrelated runs.
@@ -207,6 +216,7 @@ export function useManualFileSession(
         if (res.data) {
           setSnapshot({
             content: res.data.content,
+            commentLines: res.data.comment_lines,
             version: res.data.version,
             savedAt: res.data.saved_at,
             statusVersion: status?.version,
@@ -241,6 +251,7 @@ export function useManualFileSession(
       qc.setQueryData(qk.manualFile(feedId), (prev: Record<string, unknown> | undefined) => ({
         ...prev,
         content,
+        comment_lines: undefined,
         version: result.version,
         saved_at: result.saved_at,
       }));

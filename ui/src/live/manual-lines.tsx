@@ -446,7 +446,8 @@ export function ManualLinesEditor({
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
   const content = session.snapshot?.content ?? "";
   const byteSize = useMemo(() => new TextEncoder().encode(content).byteLength, [content]);
-  const parsed = useMemo(() => sourceRows(content, format), [content, format]);
+  const commentLines = session.snapshot?.commentLines;
+  const parsed = useMemo(() => sourceRows(content, format, commentLines), [content, format, commentLines]);
   const tooLarge = byteSize > MAX_INLINE_FILE_BYTES || parsed.rows.length > MAX_INLINE_ROWS;
   const rows = editedRows ?? parsed.rows;
   const dirty = editedRows !== null;

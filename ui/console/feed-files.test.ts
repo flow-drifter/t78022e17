@@ -24,6 +24,32 @@ describe("console feed-files parsing and source preservation", () => {
     ]);
   });
 
+  it("takes the comment lines Core gives, and writes an edited // comment with the format's own marker", () => {
+    const raw = "// my notes\nads.example.com\n//t100.ru^$third-party\n  //tracker.example.com\n";
+    const parsed = sourceRows(raw, "plain", [1, 4]);
+    expect(parsed.rows.map((r) => [r.comment, r.text])).toEqual([
+      [true, "my notes"],
+      [false, "ads.example.com"],
+      [false, "//t100.ru^$third-party"],
+      [true, "tracker.example.com"],
+    ]);
+    expect(writeSource(parsed.rows, "plain", parsed)).toBe(raw);
+    const edited = parsed.rows.map((r, i) => (i === 0 ? { ...r, text: "t100.ru^$third-party" } : i === 3 ? { ...r, comment: false } : r));
+    expect(writeSource(edited, "plain", parsed)).toBe(
+      "# t100.ru^$third-party\nads.example.com\n//t100.ru^$third-party\n  tracker.example.com\n",
+    );
+    const note = sourceRows("#note\n", "adblock");
+    expect(writeSource(note.rows.map((r) => ({ ...r, text: "@#.ad" })), "adblock", note)).toBe("! @#.ad\n");
+    // Nor does an edit make a directive of a comment, which would switch off the browser rules after it.
+    const off = sourceRows("//#if false\n! note\n!#endif\n", "adblock", [1, 2, 3]);
+    expect(writeSource(off.rows, "adblock", off)).toBe("//#if false\n! note\n!#endif\n");
+    expect(writeSource(off.rows.map((r) => ({ ...r, text: "#if enabled" })), "adblock", off)).toBe(
+      "# #if enabled\n# #if enabled\n# #if enabled\n",
+    );
+    // Before Core has read a file, a // line is not taken for a comment.
+    expect(sourceRows(raw, "plain").rows.map((r) => r.comment)).toEqual([false, false, false, false]);
+  });
+
   it("handles valid inline comments, tabs, missing markers, and long malformed lines in linear time", () => {
     // Valid comments with spaces, tabs, NBSP, and end-of-line markers.
     expect(ruleValue("0.0.0.0 example.org # hosts note", "hosts")).toBe("0.0.0.0 example.org");

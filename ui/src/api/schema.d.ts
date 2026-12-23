@@ -4150,6 +4150,10 @@ export type FeedExport = {
  */
 export type FeedFile = {
     /**
+     * The lines (the first is 1) the feed's format reads as comments. Not every line that starts like one is: `//t100.ru^$third-party` is a rule.
+     */
+    comment_lines: Array<number>;
+    /**
      * The file; bytes that aren't UTF-8 read as U+FFFD.
      */
     content: string;

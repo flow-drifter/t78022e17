@@ -15,6 +15,8 @@ export type SourceRow = {
   text: string;
   comment?: boolean;
   marker?: string;
+  /** The line as it stood, trimmed. */
+  original?: string;
   prefix?: string;
   indent?: string;
   tail?: string;
@@ -22,11 +24,23 @@ export type SourceRow = {
 };
 
 export function isFeedComment(text: string, format: FeedFormat): boolean {
-  if (format === "adblock" && text.startsWith("##")) return false;
+  // Cosmetic rules without a domain: ##, #@#, #?#, #$#, #%# and their combinations.
+  if (format === "adblock" && /^#[@?$%]*#/.test(text)) return false;
   return /^[!#]/.test(text) || (format === "plain" && text.startsWith(";"));
 }
 
-export function sourceRows(source: string, format: FeedFormat) {
+/** `!` before text like `#if` makes a directive of a comment. */
+const DIRECTIVE = /^!\s*#\w/;
+
+/** The marker of a comment line, with the spaces after it. */
+const COMMENT_MARKER = /^(?:\/\/|[!#;])\s*/;
+
+/**
+ * The rows of a line-based source. `commentLines` are the lines Core reads as comments
+ * (`FeedFile.comment_lines`); without it, a `//` line counts as a rule, since only some of them are not.
+ */
+export function sourceRows(source: string, format: FeedFormat, commentLines?: readonly number[]) {
+  const comments = commentLines && new Set(commentLines);
   const rows: SourceRow[] = [];
   const eol = /\r?\n/.exec(source)?.[0] ?? "\n";
   const header = source.startsWith("\ufeff") ? "\ufeff" : "";
@@ -40,11 +54,13 @@ export function sourceRows(source: string, format: FeedFormat) {
       continue;
     }
     const indent = raw.indexOf(value);
-    const marker = isFeedComment(value, format) ? /^.\s*/.exec(value)?.[0] : undefined;
+    const isComment = comments ? comments.has(lineNo) : isFeedComment(value, format);
+    const marker = isComment ? COMMENT_MARKER.exec(value)?.[0] : undefined;
     rows.push({
       text: value.slice(marker?.length ?? 0),
       comment: Boolean(marker),
       marker,
+      original: value,
       prefix,
       indent: raw.slice(0, indent),
       tail: raw.slice(indent + value.length),
@@ -61,14 +77,16 @@ export function writeSource(
   format: FeedFormat,
   { header, eol, footer }: ReturnType<typeof sourceRows>,
 ): string {
-  const marker = format === "adblock" ? "! " : "# ";
+  const usual = format === "adblock" ? "! " : "# ";
   return (
     header +
     rows
       .map((r, i) => {
-        // An Adblock comment beginning with another # would become a cosmetic rule.
-        const original = r.marker && isFeedComment(r.marker + r.text, format) ? r.marker : marker;
-        const start = r.comment ? original : "";
+        // An Adblock comment beginning with another # would become a cosmetic rule, and an edited // line could too.
+        const line = r.marker && r.marker + r.text;
+        const keeps = line && (line === r.original || (isFeedComment(line, format) && !DIRECTIVE.test(line)));
+        const marker = DIRECTIVE.test(usual + r.text) ? "# " : usual;
+        const start = r.comment ? (keeps && r.marker) || marker : "";
         let tail = r.tail ?? eol;
         // Any row followed by another row (or trailing footer text) must terminate its line so
         // appending or reordering after a file lacking a trailing newline never merges two rules.

@@ -1085,6 +1085,7 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
         info.size
     );
     let (data_dir, blob) = (s.data_dir.clone(), info.blake3.clone());
+    let format = super::types::IngestParams::of(&def).rules_format();
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         if tx.blocking_send(Ok(Bytes::from(prefix))).is_err() {
@@ -1128,12 +1129,24 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
         if !carry.is_empty() {
             tail.push_str(&escape_json(&String::from_utf8_lossy(&carry)));
         }
-        tail.push_str("\"}");
+        tail.push('"');
+        if tx.blocking_send(Ok(Bytes::from(tail))).is_err() {
+            return;
+        }
+        if tx
+            .blocking_send(Ok(Bytes::from_static(b",\"comment_lines\":[")))
+            .is_err()
+        {
+            return;
+        }
+        let end = crate::blobs::open_text(&data_dir, &blob)
+            .and_then(|f| comment_lines(f, format, |part| tx.blocking_send(Ok(Bytes::from(part))).is_ok()))
+            .map(|()| Bytes::from_static(b"]}"));
         #[expect(
             clippy::let_underscore_must_use,
             reason = "best-effort channel send; receiver may have dropped"
         )]
-        let _ = tx.blocking_send(Ok(Bytes::from(tail)));
+        let _ = tx.blocking_send(end);
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|x| (x, rx)) });
     Ok((
@@ -1141,6 +1154,46 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
         axum::body::Body::from_stream(stream),
     )
         .into_response())
+}
+
+/// The numbers, from 1, of the lines of `text` that a feed of `format` reads as comments, separated by
+/// commas and given to `send` a bounded part at a time until it says to stop.
+fn comment_lines(
+    text: impl std::io::Read,
+    format: picket_rules::formats::Format,
+    mut send: impl FnMut(String) -> bool,
+) -> std::io::Result<()> {
+    use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, is_comment, read_bounded_line};
+    use std::fmt::Write as _;
+    // One JSON document, without comments.
+    if format == Format::MispWarninglist {
+        return Ok(());
+    }
+    let mut text = std::io::BufReader::new(text);
+    let (mut line, mut number) = (Vec::new(), 0u64);
+    let (mut part, mut comma) = (String::new(), "");
+    loop {
+        let read = read_bounded_line(&mut text, &mut line, DEFAULT_MAX_LINE_LEN)?;
+        number = number.saturating_add(1);
+        match read {
+            ReadLine::Eof => {
+                if !part.is_empty() {
+                    send(part);
+                }
+                return Ok(());
+            }
+            // An error to the parser, whatever it starts with.
+            ReadLine::TooLong => continue,
+            ReadLine::Line => {}
+        }
+        if is_comment(format, &String::from_utf8_lossy(&line)) {
+            write!(part, "{comma}{number}").map_err(std::io::Error::other)?;
+            comma = ",";
+            if part.len() >= 64 * 1024 && !send(std::mem::take(&mut part)) {
+                return Ok(());
+            }
+        }
+    }
 }
 
 /// The valid UTF-8 prefix of `b` (invalid sequences as U+FFFD) and an incomplete trailing
@@ -1827,7 +1880,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/feeds/{id}/file",
                 "getFeedFile",
-                "A manual feed's file: {version, saved_at, size, content}",
+                "A manual feed's file: {version, saved_at, size, content, comment_lines}",
                 "feeds",
             )
             .ok_with(feed_file_schema),
@@ -1967,9 +2020,14 @@ fn feed_file_schema(c: &mut Components) -> Value {
                 "version": {"type": "string", "description": "Pass as base_version when saving an edit of it."},
                 "saved_at": {"type": "string"},
                 "size": {"type": "integer"},
-                "content": {"type": "string", "description": "The file; bytes that aren't UTF-8 read as U+FFFD."}
+                "content": {"type": "string", "description": "The file; bytes that aren't UTF-8 read as U+FFFD."},
+                "comment_lines": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "The lines (the first is 1) the feed's format reads as comments. Not every line that starts like one is: `//t100.ru^$third-party` is a rule."
+                }
             },
-            "required": ["version", "saved_at", "size", "content"]
+            "required": ["version", "saved_at", "size", "content", "comment_lines"]
         })
     })
 }

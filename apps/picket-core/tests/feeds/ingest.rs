@@ -1898,6 +1898,32 @@ async fn append_lines_avoids_duplicating_existing_permanent_rules() {
     );
 }
 
+/// The file of a manual feed comes with the lines its format reads as comments, so an editor need
+/// not tell a `//` note from a rule that starts so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_file_says_which_lines_are_comments() {
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let text =
+        "// my notes\nads.example.com\n\n  //tracker.example.com\n//t100.ru^$third-party\n; note\n# last";
+    for (format, comments) in [("plain", json!([1, 4, 6, 7])), ("adblock", json!([1, 4, 7]))] {
+        let def = json!({"id": format, "name": format, "provider": "manual", "format": format,
+            "update_gates": {"max_parse_error_ratio": 1.0}});
+        create_feed(&c, def).await;
+        let r = put_file(&c, format, text, None).await;
+        assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+        let file = get_json(&c, &format!("/feeds/{format}/file")).await;
+        assert_eq!(file["content"], text, "{format}");
+        assert_eq!(file["comment_lines"], comments, "{format}");
+    }
+    // More of them than one part of the answer holds.
+    let def = json!({"id": "many", "name": "many", "provider": "manual", "format": "hosts"});
+    create_feed(&c, def).await;
+    let r = put_file(&c, "many", &"#\n".repeat(30_000), None).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let file = get_json(&c, "/feeds/many/file").await;
+    assert_eq!(file["comment_lines"], json!((1..=30_000).collect::<Vec<u64>>()));
+}
+
 async fn put_file(c: &Core, feed: &str, content: &str, base: Option<&str>) -> reqwest::Response {
     ui(c, Method::PUT, &format!("/feeds/{feed}/file"))
         .base_version(base)

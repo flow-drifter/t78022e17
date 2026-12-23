@@ -382,7 +382,7 @@ fn posix_class_len(s: &str) -> Option<usize> {
 }
 
 /// urlfilter `isComment`: `!…`, or `#…` that isn't a cosmetic rule without domains.
-fn is_adguard_comment(line: &str) -> bool {
+pub(crate) fn is_adguard_comment(line: &str) -> bool {
     if line.starts_with('!') {
         return true;
     }

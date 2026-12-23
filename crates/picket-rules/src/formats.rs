@@ -525,6 +525,12 @@ pub fn comment_body(format: Format, text: &str) -> Option<&str> {
     }
 }
 
+/// True when line `text` of a list is a comment, which the parser reads no rule from.
+pub fn is_comment(format: Format, text: &str) -> bool {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    comment_body(format, text).is_some() || (format == Format::Adblock && classify::is_adguard_comment(text))
+}
+
 /// The text of a `//` comment line of an `adblock`, `plain` or `hosts` list, a commented-out URL or
 /// name included. Network rules and regexes start so too (`//t100.ru^$third-party`,
 /// `//b.*/iframe/*`, `//cdn.example.com/ads.js`): they are rules of an Adblock list, and parse errors
@@ -1612,10 +1618,15 @@ mod tests {
         ] {
             assert!(slash_comment(line).is_some(), "{line}");
             for format in [Format::Adblock, Format::Plain, Format::Hosts] {
+                assert!(is_comment(format, line), "{line}");
                 let (e, s) = run(format, DomainsAs::Exact, line);
                 assert_eq!((e.len(), s.skipped, s.errors), (0, 1, 0), "{line}");
             }
         }
+        assert!(is_comment(
+            Format::Hosts,
+            "\u{feff}  # first line of a file with a BOM"
+        ));
         for line in [
             "//t100.ru^$third-party",
             "//t100.ru$third-party # note",
@@ -1629,7 +1640,9 @@ mod tests {
             "//cdn.example.com/redirect?url=https://ads.example.com^",
         ] {
             assert_eq!(slash_comment(line), None, "{line}");
+            assert!(!is_comment(Format::Adblock, line), "{line}");
             for format in [Format::Plain, Format::Hosts] {
+                assert!(!is_comment(format, line), "{line}");
                 let (_, s) = run(format, DomainsAs::Exact, line);
                 assert_eq!((s.skipped, s.errors), (0, 1), "{line}");
             }
