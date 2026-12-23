@@ -223,7 +223,8 @@ pub fn revision_hex(r: [u8; 16]) -> String {
     r.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What [`parse_revision`] takes, as the API's schema states it.
+/// The revisions [`parse_revision`] is meant for, as the API's schema states them. The parser also
+/// takes a `+` for the first digit of a pair, which core never writes.
 pub const REVISION_PATTERN: &str = "^[0-9A-Fa-f]{32}$";
 
 /// A revision the API sent back; `None` when it isn't one.
