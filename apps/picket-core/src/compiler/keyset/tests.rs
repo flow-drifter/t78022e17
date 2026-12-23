@@ -1108,6 +1108,68 @@ fn op_upserts_release_changed_cold_drop_and_ip_spills_match_oracle() {
     );
 }
 
+/// A fresh build reads the staged names once a window of shards that hold names. Empty shards,
+/// which a bundle of names that start alike has, cost no read and don't drop the window.
+#[test]
+fn empty_shards_cost_a_fresh_build_no_scan() {
+    let mem = MemFs::new();
+    mem.create_dir_all(Path::new("/d/staging")).unwrap();
+    let fs: FsRef = Arc::new(mem);
+    let work_dir = tempfile::tempdir().unwrap();
+    let core = crate::store::control::tests::db();
+    let keys = Keys::new(KeyRegistry::new(fs, Path::new("/d")), work_dir.path());
+    let seed = bundle_hash_seed(B);
+    let dir = ShardDir::new(
+        (0..=255u32)
+            .map(|i| ShardEntry {
+                prefix: i,
+                prefix_bits: 8,
+                shard: i + 1,
+            })
+            .collect(),
+    )
+    .unwrap();
+    let kv = keys.build(&core, B, true);
+    // One start a part: at most eight of its 256 shards hold names.
+    let parts = [(Part::Cold, "com.cold"), (Part::Hot, "com.hot")];
+    let mut want: BTreeMap<(usize, u32), Vec<String>> = BTreeMap::new();
+    let mut ops = Vec::new();
+    for (p, (part, start)) in parts.into_iter().enumerate() {
+        for i in 0..200 {
+            let key = format!("{start}{i:04}");
+            let hash = KeyHash::of(seed, key.as_bytes());
+            want.entry((p, dir.shard_of(hash))).or_default().push(key.clone());
+            ops.push(Op {
+                key,
+                hash128: hash.0.to_be_bytes(),
+                old: None,
+                new: Some((part, PROVISIONAL + u32::from(hash.dir_index()), 1)),
+                tier: None,
+                rank_at: None,
+            });
+        }
+    }
+    kv.write(&ops).unwrap();
+    assert!(want.len() >= 10, "names in several shards: {}", want.len());
+    let mut got: BTreeMap<(usize, u32), Vec<String>> = BTreeMap::new();
+    for (p, (part, _)) in parts.into_iter().enumerate() {
+        for e in dir.entries() {
+            let at = i64::from(PROVISIONAL) + i64::from(e.prefix);
+            kv.renumber_staged(part, at, at + 1, e.shard).unwrap();
+        }
+        for e in dir.entries() {
+            kv.shard_keys(part, &[e.shard], &mut |k, _| {
+                got.entry((p, e.shard)).or_default().push(k.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+    assert_eq!(got, want);
+    let (_, _, scans, _) = keys.scratch.work_of(B).test_counters();
+    assert_eq!(scans, 2, "one scan a part");
+}
+
 #[test]
 fn tiered_compaction_scan_counts_and_safety_guards() {
     use crate::store::fs::{Fault, Op as FsOp};
@@ -1173,7 +1235,7 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
         let kv = keys.build(&core, B, true);
         let ops: Vec<Op> = (0..400usize)
             .map(|i| {
-                let k = format!("com.fresh20.host{i:04}");
+                let k = format!("com.{i:04}.fresh20");
                 let h = KeyHash::of(seed, k.as_bytes());
                 Op {
                     key: k,

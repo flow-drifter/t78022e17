@@ -25,6 +25,16 @@ impl Revision {
     }
 }
 
+/// A name of the pool: half start differently and spread over the shards, half start alike
+/// (`test.fee`) and crowd into the eight directory slots of one start.
+fn pool_name(i: usize) -> String {
+    if i.is_multiple_of(2) {
+        format!("n{i}.test")
+    } else {
+        format!("n{i}.feed.test")
+    }
+}
+
 pub struct Transition {
     pub old: Revision,
     pub new: Revision,
@@ -73,7 +83,7 @@ impl Transition {
                 }
             }
             for i in 0..32 {
-                let name = format!("n{i}.feed.test");
+                let name = pool_name(i);
                 let form = rng.pick(&[
                     "",
                     "",
@@ -110,8 +120,8 @@ impl Transition {
                                 "tag.test",
                             ])
                             .to_string(),
-                        1 => format!("sub.n{}.feed.test", rng.below(32)),
-                        _ => format!("n{}.feed.test", rng.below(32)),
+                        1 => format!("sub.{}", pool_name(rng.below(32))),
+                        _ => pool_name(rng.below(32)),
                     };
                     let form = rng.pick(&[
                         "@@||D^",

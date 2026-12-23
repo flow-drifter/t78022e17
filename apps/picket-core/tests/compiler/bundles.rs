@@ -1172,6 +1172,108 @@ async fn alert(c: &Core, key: &str) -> Option<(String, Value)> {
     })
 }
 
+/// Names that all start alike share eight of the 256 directory slots. In the hot and the cold
+/// part alike they split eight ways past empty shards, and past that raise `cant_split`; a build
+/// that doesn't change how many names a slot holds keeps the directory, a fresh one included; and
+/// once most names are gone the shards merge and the warning resolves. Every name decides as
+/// listed throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crowded_start_splits_warns_and_merges_in_both_parts() {
+    use picket_bundle::head::{Manifest, ShardRef};
+    const NAMES: usize = 80;
+    let c = core().await;
+    manual_feed(&c, "crh", json!({})).await;
+    manual_feed(&c, "crc", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "crowd",
+        json!({"id": "crowd", "name": "crowd", "max_shard_keys": 5,
+               "feeds": [{"feed": "crh"}, {"feed": "crc", "tier": "cold"}]}),
+    )
+    .await;
+    let text =
+        |p: &str, n: usize| -> String { (0..n).map(|i| format!("||{p}{i}.crowd.example^\n")).collect() };
+    let keys = |c: &Core, shards: &[ShardRef]| -> Vec<u64> {
+        use picket_bundle::compile::BlobSource;
+        let blobs = DirBlobs(c.dir.path().to_path_buf());
+        shards
+            .iter()
+            .map(|s| Manifest::from_bytes(&blobs.blob(&s.base).unwrap()).unwrap().keys)
+            .collect()
+    };
+    let check = |c: &Core, head: &str, hot: usize, cold: usize| {
+        let (b, pages, _) = load(c, head);
+        for (p, listed) in [("h", hot), ("c", cold)] {
+            for i in 0..NAMES + 5 {
+                let want = if i < listed { "block" } else { "none" };
+                let name = format!("{p}{i}.crowd.example");
+                assert_eq!(decide(&b, &pages, &Q::name(&name)), want, "{name}");
+            }
+        }
+        check_hints(c, head);
+    };
+
+    save(&c, "crh", &text("h", NAMES)).await;
+    save(&c, "crc", &text("c", NAMES)).await;
+    let first = build(&c, "crowd").await.unwrap();
+    check(&c, &first, NAMES, NAMES);
+    let h1 = load(&c, &first).2;
+    for (part, shards) in [("hot", &h1.shards), ("cold", &h1.cold_shards)] {
+        let n = keys(&c, shards);
+        assert_eq!(n.iter().filter(|&&n| n > 0).count(), 8, "{part}: {n:?}");
+        assert_eq!(n.iter().filter(|&&n| n == 0).count(), 5, "{part}: {n:?}");
+        assert_eq!(n.iter().sum::<u64>(), NAMES as u64, "{part}: {n:?}");
+    }
+    let key = "bundle_guardrail:crowd:cant_split";
+    assert_eq!(alert(&c, key).await.unwrap().0, "open");
+
+    // A value changes, no name comes or goes: the same directories and counters.
+    let edited = text("h", NAMES).replace("||h0.crowd.example^", "||h0.crowd.example^$important");
+    save(&c, "crh", &edited).await;
+    let second = build(&c, "crowd").await.unwrap();
+    assert_ne!(first, second);
+    check(&c, &second, NAMES, NAMES);
+    let h2 = load(&c, &second).2;
+    // The key set found damaged: a fresh build of the same names, empty shards among them.
+    let mut events = c.state.compiler.events();
+    assert!(
+        c.state
+            .keys
+            .registry()
+            .mark_damaged("crowd", "a test found the key set damaged")
+    );
+    let e = common::wait::next_build(&c, &mut events, "crowd").await;
+    assert!(
+        matches!(e, picket_core::compiler::BuildEvent::Built { .. }),
+        "{e:?}"
+    );
+    let fresh = settle(&c, "crowd").await.unwrap();
+    check(&c, &fresh, NAMES, NAMES);
+    let h3 = load(&c, &fresh).2;
+    assert!(h3.shards.iter().all(|s| s.deltas.is_empty()));
+    let layout = |h: &picket_bundle::Head| {
+        (
+            h.shard_dir.clone(),
+            h.cold_shard_dir.clone(),
+            h.next_shard,
+            h.next_cold_shard,
+        )
+    };
+    assert_eq!(layout(&h2), layout(&h1), "an incremental build");
+    assert_eq!(layout(&h3), layout(&h1), "a fresh build");
+    assert_eq!(alert(&c, key).await.unwrap().0, "open");
+
+    // Most names go: each part merges, and nothing is over the cap.
+    save(&c, "crh", &text("h", 2)).await;
+    save(&c, "crc", &text("c", 2)).await;
+    let last = build(&c, "crowd").await.unwrap();
+    check(&c, &last, 2, 2);
+    let h4 = load(&c, &last).2;
+    assert_eq!((h4.shards.len(), h4.cold_shards.len()), (1, 1));
+    assert_eq!(alert(&c, key).await.unwrap().0, "resolved");
+}
+
 #[tokio::test]
 async fn pattern_budget_tracks_builds_and_old_heads() {
     use picket_core::alerts::Severity;

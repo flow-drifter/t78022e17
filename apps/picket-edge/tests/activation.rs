@@ -2354,10 +2354,10 @@ async fn a_whole_head_past_the_overlay_budget_stops_at_the_part_that_passes_it()
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let v1: Vec<String> = (0..64).map(|i| format!("||k{i}.overlay.demo^")).collect();
+    let v1: Vec<String> = (0..64).map(|i| format!("||k{i}.demo^")).collect();
     let b1 = build_sharded("b", &str_refs(&v1), None, 16);
     assert!(b1.head.shards.len() >= 2, "several hot shards");
-    let v2: Vec<String> = (0..256).map(|i| format!("||k{i}.overlay.demo^")).collect();
+    let v2: Vec<String> = (0..256).map(|i| format!("||k{i}.demo^")).collect();
     let (h2, s2, _, _) = incremental(
         &b1.head,
         &b1.blobs,
@@ -3084,7 +3084,8 @@ fn built(
     .unwrap()
 }
 
-/// `n` names that share no structure, as block rules.
+/// `n` names that share no structure, as block rules. They start differently, so they spread over
+/// the shards.
 fn spread(p: &str, seed: u64, n: usize) -> Vec<String> {
     let mut x = seed;
     (0..n)
@@ -3092,7 +3093,7 @@ fn spread(p: &str, seed: u64, n: usize) -> Vec<String> {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            format!("||{p}{}-{:012x}.example^", i, x >> 16)
+            format!("||{:012x}-{p}{i}.example^", x >> 16)
         })
         .collect()
 }
@@ -3287,12 +3288,12 @@ async fn a_fetch_failure_mid_activation_leaves_the_running_bundles_loaded() {
 }
 
 /// The X1 pair (#153 step 0, plan §3.1): a block and the exception that overrides it below it.
-const X1_RULES: [&str; 2] = ["||except.demo^", "@@||safe.except.demo^"];
+const X1_RULES: [&str; 2] = ["||exc.demo^", "@@||safe.exc.demo^"];
 
 /// The X1 pair, `n` unrelated blocks, and `||added.demo^` when `added`.
 fn x1_rules(n: usize, added: bool) -> Vec<String> {
     let mut v: Vec<String> = X1_RULES.iter().map(|r| (*r).to_owned()).collect();
-    v.extend((0..n).map(|i| format!("||f{i}.feed.demo^")));
+    v.extend((0..n).map(|i| format!("||f{i}.demo^")));
     if added {
         v.push("||added.demo^".to_owned());
     }
@@ -3310,7 +3311,7 @@ fn str_refs(v: &[String]) -> Vec<&str> {
 /// directories, the new directory numbers a shard the old one doesn't (so some shards swap at
 /// once), and a shard number the new directory gives another range hides the exception: at the
 /// end of the per-shard swaps, were the shards paired by number under the old directory,
-/// `demo.except.safe` would be missing while `demo.except` still serves. Returns `first`, `old`,
+/// `demo.exc.safe` would be missing while `demo.exc` still serves. Returns `first`, `old`,
 /// `new` and the shard cap.
 fn x1_layout(added: bool) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
     use picket_bundle::shard_dir::ShardDir;
@@ -3319,7 +3320,8 @@ fn x1_layout(added: bool) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
     let dir = |rules: &[String], cap: u64| {
         picket_bundle::compile::shard_dir_for(compile(&str_refs(rules)).keys.keys(), seed, cap).0
     };
-    let (block, exception) = ("demo.except", "demo.except.safe");
+    // `exc` is short enough that its child's name starts differently, so the two can part.
+    let (block, exception) = ("demo.exc", "demo.exc.safe");
     for cap in 2..=4 {
         for (na, nb) in (1..32).flat_map(|a| (1..32).map(move |b| (a, b))) {
             let (first, old, new) = (x1_rules(na, false), x1_rules(nb, false), x1_rules(nb, added));
@@ -3343,12 +3345,12 @@ fn x1_layout(added: bool) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
 /// #153 step 0 (X1; plan §3.1, §3.11): a head built without the previous head's shard numbering
 /// (a lost head blob, a bundle recreated under its id) gives a shard number another hash range.
 /// Paired by number and swapped alone under the running directory, that shard would serve its
-/// number's old range: `@@||safe.except.demo^` unreachable while `||except.demo^` (another shard)
-/// still serves, so `safe.except.demo` answered Block though neither revision blocks it. A shard
+/// number's old range: `@@||safe.exc.demo^` unreachable while `||exc.demo^` (another shard)
+/// still serves, so `safe.exc.demo` answered Block though neither revision blocks it. A shard
 /// swaps alone only while its directory entry is unchanged; the renumbered ones swap at once with
 /// the new directory. Both a fresh build of the same revision and of a changed one: the shards
 /// swapped at once are held (their new files withheld), so the state every per-shard swap left
-/// is served, and must leave `safe.except.demo` unblocked; released, the head completes.
+/// is served, and must leave `safe.exc.demo` unblocked; released, the head completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_shard_number_naming_another_range_swaps_with_the_new_directory() {
     for added in [false, true] {
@@ -3381,8 +3383,8 @@ async fn renumbered_head_activates(added: bool) {
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "b", &id1).await;
-    assert!(blocked(&r, "except.demo").await);
-    assert!(!blocked(&r, "safe.except.demo").await);
+    assert!(blocked(&r, "exc.demo").await);
+    assert!(!blocked(&r, "safe.exc.demo").await);
 
     // The new head, with the domains.fst of every shard whose number the running directory
     // doesn't name withheld: those shards swap at once, after every shard that swaps alone.
@@ -3432,10 +3434,10 @@ async fn renumbered_head_activates(added: bool) {
     // Held, it would hold the shards the group replaces, which the next step waits for.
     drop(served);
     assert!(
-        !blocked(&r, "safe.except.demo").await,
+        !blocked(&r, "safe.exc.demo").await,
         "an exception both revisions keep is still reachable after the per-shard swaps (added: {added})"
     );
-    assert!(blocked(&r, "except.demo").await);
+    assert!(blocked(&r, "exc.demo").await);
 
     // Released: the head completes, in the new directory.
     core.with(|s| s.unavailable.retain(|k| !saved.contains(k)));
@@ -3443,9 +3445,9 @@ async fn renumbered_head_activates(added: bool) {
     wait_head(&r, "b", &id2).await;
     let served = r.edge.active().bundles.get("b").cloned().unwrap();
     assert_eq!(served.hot_dir().entries(), b2.head.shard_dir.as_slice());
-    assert!(!blocked(&r, "safe.except.demo").await);
-    assert!(blocked(&r, "except.demo").await);
-    assert!(blocked(&r, "x.except.demo").await);
+    assert!(!blocked(&r, "safe.exc.demo").await);
+    assert!(blocked(&r, "exc.demo").await);
+    assert!(blocked(&r, "x.exc.demo").await);
     assert_eq!(blocked(&r, "added.demo").await, added);
     r.shutdown().await;
 }
@@ -6197,16 +6199,17 @@ async fn a_key_and_a_pattern_overriding_each_other_stay_unblocked_both_ways() {
 
 /// Names for the cycle: parents `px`, `py` hashing to one hot shard of a head capped at two keys
 /// per shard, their children `c.px`, `c.py` to another, with a filler on each side so the
-/// directory splits there.
+/// directory splits there. The parents' labels are short, so a child starts differently from its
+/// parent and can go to another shard.
 fn cycle_names() -> [String; 6] {
     use picket_bundle::hash::KeyHash;
     use picket_rules::name::reverse_dotted;
-    for i in 0..4096u32 {
-        let px = format!("x{i}.cycle.demo");
-        let py = format!("y{i}.cycle.demo");
+    for i in 0..100u32 {
+        let px = format!("x{i}.demo");
+        let py = format!("y{i}.demo");
         let (cx, cy) = (format!("c.{px}"), format!("c.{py}"));
         for j in 0..64u32 {
-            let (f0, f1) = (format!("f{j}a.cycle.demo"), format!("f{j}b.cycle.demo"));
+            let (f0, f1) = (format!("a{j}.demo"), format!("b{j}.demo"));
             let old = [
                 format!("||{px}^"),
                 format!("@@||{cx}^"),
@@ -7264,7 +7267,7 @@ fn overlaid(b1: &picket_bundle::compile::BuiltBundle, lines1: &[String], p: &str
     let mut n = 2_000usize;
     for _ in 0..6 {
         let mut lines = lines1.to_vec();
-        lines.extend((0..n).map(|i| format!("||{p}{i}.overlay.demo^")));
+        lines.extend((0..n).map(|i| format!("||{p}{i}.demo^")));
         let (head, store, hot, cold) = incremental(
             &b1.head,
             &b1.blobs,
@@ -7301,13 +7304,13 @@ fn an_edge_at_60_percent_of_its_overlay_budget_plans_a_routine_delta_as_normal()
     use std::collections::{BTreeMap, HashMap};
 
     let budget = 1usize << 20;
-    let base: Vec<String> = (0..64).map(|i| format!("||k{i}.overlay.demo^")).collect();
+    let base: Vec<String> = (0..64).map(|i| format!("||k{i}.demo^")).collect();
     let b1 = build_sharded("b", &str_refs(&base), None, 8);
     assert!(b1.head.shards.len() >= 6, "several hot shards");
     let o = overlaid(&b1, &base, "n", budget * 6 / 10);
     // The routine delta: a key or two more in most shards.
     let mut lines = o.lines.clone();
-    lines.extend((0..64).map(|i| format!("||routine{i}.overlay.demo^")));
+    lines.extend((0..64).map(|i| format!("||r{i}.demo^")));
     let (t, ts, _, _) = incremental(&o.head, &o.store, &o.hot, &o.cold, &str_refs(&lines), None, 2);
     let touched = t.shards.iter().filter(|s| s.seq == 2).count();
     assert!(
@@ -7437,8 +7440,8 @@ async fn a_bundle_added_while_another_compacts_fits_beside_the_compacted_overlay
         "{:#?}",
         events(&core, "activation_failed")
     );
-    assert!(blocked(&r, "a5.overlay.demo").await);
-    assert!(blocked(&r, "b5.overlay.demo").await);
+    assert!(blocked(&r, "a5.demo").await);
+    assert!(blocked(&r, "b5.demo").await);
     r.shutdown().await;
 }
 
@@ -8402,8 +8405,16 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let lines = cold_lines(0..48);
-    let b1 = build_sharded("b", &str_refs(&lines), Some(&cold_if(&["cold"])), 8);
+    let mut lines: Vec<String> = (0..48).map(|i| format!("||c{i}.demo^")).collect();
+    lines.push("||hot.example^".into());
+    let place = |k: &str, _: picket_rules::Flags| {
+        if k.starts_with("demo.c") {
+            picket_rules::compile::Part::Cold
+        } else {
+            picket_rules::compile::Part::Hot
+        }
+    };
+    let b1 = build_sharded("b", &str_refs(&lines), Some(&place), 8);
     assert!(b1.head.cold_shards.len() >= 3, "{:?}", b1.head.cold_shard_dir);
     let n = b1.head.cold_shards[0].shard;
     let (h2, s2) = split_cold(&b1, n);
@@ -8412,7 +8423,7 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
     let label = (0..48)
         .map(|i| format!("c{i}"))
         .find(|c| {
-            let key = picket_rules::name::reverse_dotted(&format!("{c}.cold.demo"));
+            let key = picket_rules::name::reverse_dotted(&format!("{c}.demo"));
             dir.shard_of(KeyHash::of(b1.head.hash_seed, key.as_bytes())) == n
         })
         .expect("a key in the shard");
@@ -8433,8 +8444,7 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
     assert_eq!(old.len(), 1, "only the split shard's page file goes: {old:?}");
     let readable = || {
         let pages = held.bundles.pages.as_deref().expect("a page reader");
-        let x = held.bundles.bundles["b"]
-            .lookup_cold_labels(&[label.as_bytes(), b"cold".as_slice(), b"demo".as_slice()], pages);
+        let x = held.bundles.bundles["b"].lookup_cold_labels(&[label.as_bytes(), b"demo".as_slice()], pages);
         x.matched.is_some() && !x.failed
     };
     assert!(readable(), "read before the split");
@@ -8454,7 +8464,7 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
         wait_until(T, || r.edge.bundles.pages.get(&old[0]).is_none()).await,
         "unregistered once freed"
     );
-    assert!(blocked(&r, &format!("{label}.cold.demo")).await);
+    assert!(blocked(&r, &format!("{label}.demo")).await);
     r.shutdown().await;
 }
 

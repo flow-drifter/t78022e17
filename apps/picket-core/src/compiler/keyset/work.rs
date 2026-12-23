@@ -917,8 +917,17 @@ impl FreshStage {
         let Some(run) = self.runs.first() else {
             return Ok(());
         };
-        let want: BTreeSet<u32> = sources.iter().copied().collect();
         let pi = part_idx(part);
+        // Only shards that hold keys: a read for an empty one would scan the whole base and drop
+        // the spools of the shards still to come.
+        let want: BTreeSet<u32> = sources
+            .iter()
+            .copied()
+            .filter(|s| self.staged_counts[pi].get(s).is_some_and(|&n| n > 0))
+            .collect();
+        if want.is_empty() {
+            return Ok(());
+        }
         let live_shards = self.staged_counts[pi].values().filter(|&&n| n > 0).count();
         if live_shards <= 1 {
             #[cfg(test)]
