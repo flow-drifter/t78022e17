@@ -1364,16 +1364,16 @@ function genericGuardrailFacts(
   const mappings = numVal(d, "mappings");
   const count = numVal(d, "count");
   const limit = numVal(d, "limit") ?? numVal(d, "cap");
-  const shards = numVal(d, "shards");
-  const part = strVal(d, "part");
   const rule = strVal(d, "rule");
   const detail = strVal(d, "detail");
   if (patterns !== undefined) rows.push({ label: "Patterns", value: fmt(patterns) });
   if (mappings !== undefined) rows.push({ label: "Host-IP mappings", value: fmt(mappings) });
   if (count !== undefined) rows.push({ label: "Measured count", value: fmt(count) });
   if (limit !== undefined) rows.push({ label: "Limit", value: fmt(limit) });
-  if (shards !== undefined) rows.push({ label: "Shards", value: fmt(shards) });
-  if (part) rows.push({ label: "Bundle part", value: escapeControl(part) });
+  for (const [key, label] of [["hot_shards", "Hot shards"], ["cold_shards", "Cold shards"]] as const) {
+    const shards = d[key];
+    if (Array.isArray(shards) && shards.length > 0) rows.push({ label, value: escapeControl(shards.join(", ")) });
+  }
   if (rule) rows.push({ label: "Rule", value: <code>{displayText(rule, flagged)}</code> });
   if (detail) rows.push({ label: "Detail", value: escapeControl(detail) });
   return rows;
