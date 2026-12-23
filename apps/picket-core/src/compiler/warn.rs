@@ -318,6 +318,9 @@ enum LoadStage {
     },
 }
 
+/// The members of a warn or allow bundle and the runs that last changed their feeds.
+type Source = (Spec, Runs);
+
 /// A [`Matcher`] read a page of keyed rules or IP rules per step (core.md §3), at one snapshot.
 pub struct MatcherLoad {
     id: String,
@@ -325,6 +328,8 @@ pub struct MatcherLoad {
     entries: Entries,
     spec: Spec,
     runs: Runs,
+    /// The runs that last changed the feeds, up to `runs`.
+    changed_runs: Runs,
     /// Keeps the feeds readable at `runs` while the matcher loads.
     _pin: entries::Pin,
     stage: LoadStage,
@@ -352,13 +357,18 @@ impl MatcherLoad {
         if kind == "allow" {
             s.members.retain(|m| m.downloaded);
         }
-        let entries::Snapshot { runs, pin, .. } = spec::snapshot(entries, spec);
+        let entries::Snapshot {
+            runs,
+            changed_runs,
+            pin,
+        } = spec::snapshot(entries, spec);
         MatcherLoad {
             id: spec.id.clone(),
             kind,
             entries: entries.clone(),
             spec: s,
             runs,
+            changed_runs,
             _pin: pin,
             stage: LoadStage::Entities(Box::new(spec.clone())),
             entities: EntityCut::default(),
@@ -369,9 +379,9 @@ impl MatcherLoad {
         }
     }
 
-    /// The members and the feed runs it reads.
-    fn source(&self) -> (Spec, Runs) {
-        (self.spec.clone(), self.runs.clone())
+    /// What it reads. A listing read from another source is out of date.
+    fn source(&self) -> Source {
+        (self.spec.clone(), self.changed_runs.clone())
     }
 
     /// One step: `Some(Ok(m))` when loaded, `Some(Err(_))` when the bundle is too large to check,
@@ -802,6 +812,8 @@ pub struct WarnCheck {
     open_at: Option<i64>,
     /// How loading each warn or allow bundle ended, recorded once the check is done.
     outcomes: Vec<(String, Checked)>,
+    /// What each was read from (`None`: it was gone).
+    sources: Vec<(String, Option<Source>)>,
     cursor: String,
     keys_done: bool,
     ip_too: bool,
@@ -833,6 +845,7 @@ impl WarnCheck {
             open: Arc::default(),
             open_at: Some(0),
             outcomes: Vec::new(),
+            sources: Vec::new(),
             cursor: String::new(),
             keys_done: false,
             ip_too: ctx.touched.ip || ctx.mode != super::build::Mode::Incremental,
@@ -848,26 +861,27 @@ async fn load_next_matcher(cx: &BuildCx, w: &mut WarnCheck) -> Result<()> {
     let model = w.model.clone();
     let loading = w.loading.take();
     let entries = cx.entries.clone();
-    let (loading, done) = cx
+    let (loading, source, done) = cx
         .db
         .read(move |c| {
             let mut l = match loading {
                 Some(l) => l,
                 None => match MatcherLoad::new(&entries, &model, &id) {
                     Some(l) => l,
-                    None => return Ok::<_, anyhow::Error>((None, Some(None))),
+                    None => return Ok::<_, anyhow::Error>((None, None, Some(None))),
                 },
             };
             let r = l.step(c)?;
             Ok(match r {
-                Some(m) => (None, Some(Some(m))),
-                None => (Some(l), None),
+                Some(m) => (None, Some(l.source()), Some(Some(m))),
+                None => (Some(l), None, None),
             })
         })
         .await?;
     w.loading = loading;
     if let Some(m) = done {
         let id = w.ids[w.next].clone();
+        w.sources.push((id.clone(), source));
         w.outcomes.push((id.clone(), Checked::of(&m)));
         w.loaded.insert(id, m.and_then(Result::ok));
         w.next += 1;
@@ -984,6 +998,26 @@ async fn check_ips_step(
     }
 }
 
+/// Asks for a re-check of each warn or allow bundle that changed since `w` read it, and of block bundle
+/// `bundle`'s open warnings when one no longer concerns the same feeds of it: a re-check may have run
+/// meanwhile, and the build then judged its keys as things were.
+async fn recheck_changed(cx: &BuildCx, bundle: &str, w: &WarnCheck) -> Result<()> {
+    let model = cx.config.model().await?;
+    let (warn, allow) = concerned(&model, bundle);
+    let mut unpaired = false;
+    for (id, source) in &w.sources {
+        let paired = warn.contains_key(id) || allow.contains(id);
+        unpaired |= !paired || warn.get(id) != w.warn.get(id);
+        if paired && *source != MatcherLoad::new(&cx.entries, &model, id).map(|l| l.source()) {
+            request(cx, Target::By(id.clone())).await;
+        }
+    }
+    if unpaired {
+        request(cx, Target::Block(bundle.to_string())).await;
+    }
+    Ok(())
+}
+
 /// One step of a build's warning check; `Ok(true)` when it is done.
 pub async fn check_step(cx: &BuildCx, ctx: &mut super::build::Ctx) -> Result<bool> {
     let Some(mut w) = ctx.warn.take() else {
@@ -1010,7 +1044,9 @@ pub async fn check_step(cx: &BuildCx, ctx: &mut super::build::Ctx) -> Result<boo
     } else {
         check_ips_step(cx, ctx, &mut w, matchers).await?
     };
-    if !done {
+    if done {
+        recheck_changed(cx, &ctx.spec.id, &w).await?;
+    } else {
         ctx.warn = Some(w);
     }
     Ok(done)
@@ -2077,9 +2113,7 @@ pub struct RecheckJob {
     loading: Option<MatcherLoad>,
     matcher: Option<Arc<Matcher>>,
     /// What the matcher was read from, or what was too large to load; `None`: the bundle was gone.
-    source: Option<(Spec, Runs)>,
-    /// The matcher is loaded again for the resolve stage alone.
-    reload: bool,
+    source: Option<Source>,
     /// How loading the current warn or allow bundle ended, recorded for its block bundles once
     /// they are checked (A-42).
     outcome: Option<Checked>,
@@ -2113,7 +2147,6 @@ impl RecheckJob {
             loading: None,
             matcher: None,
             source: None,
-            reload: false,
             outcome: None,
             block: None,
             keyed_src: None,
@@ -2365,7 +2398,7 @@ impl RecheckJob {
                     None => RStage::Load { m },
                     Some(Some(Ok(matcher))) => {
                         self.matcher = Some(Arc::new(matcher));
-                        if std::mem::take(&mut self.reload) || self.ids[m].1.is_empty() {
+                        if self.ids[m].1.is_empty() {
                             RStage::Resolve { m, cursor: 0 }
                         } else {
                             RStage::Keyed {
@@ -2380,7 +2413,6 @@ impl RecheckJob {
                     // be checked (a deleted bundle's all go; a too-large one's stay while
                     // paired).
                     Some(None) | Some(Some(Err(_))) => {
-                        self.reload = false;
                         self.matcher = None;
                         RStage::Resolve { m, cursor: 0 }
                     }
@@ -2506,16 +2538,15 @@ impl RecheckJob {
                 let Some((by, blocks)) = self.ids.get(m).cloned() else {
                     return Ok(self.finish_matchers());
                 };
-                // A re-check of this bundle alone may have run since the matcher was loaded, and ended
-                // warnings that the pages checked with it then opened again: they are judged on what
-                // the bundle holds now. What it gained is for the re-check its own build asks for.
+                // A re-check of this bundle alone may have run since the matcher was loaded, and the
+                // pages checked with it then opened ended warnings again, or named a feed that no
+                // longer lists the entry: the bundle is checked again as it is now.
                 let now = Arc::new(self.cx.config.model().await?);
                 self.model = Some(now.clone());
                 if self.source.is_some()
                     && self.source != MatcherLoad::new(&self.cx.entries, &now, &by).map(|l| l.source())
                 {
-                    // One too large to load was checked against no block bundle yet.
-                    self.reload = self.matcher.take().is_some();
+                    self.matcher = None;
                     return Ok(self.set(RStage::Load { m }));
                 }
                 if let Some(o) = self.outcome.take() {
