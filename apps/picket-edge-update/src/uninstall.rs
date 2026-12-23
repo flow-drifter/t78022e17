@@ -351,6 +351,12 @@ impl Run<'_> {
             if let Err(e) = self.cleanup_unifi(say) {
                 failed.push(e.to_string());
             }
+            if !self.opts.keep_profile_objects {
+                say(
+                    "  A Picket:Default: or Picket:Allow: group or tag listed for deletion goes with its \
+                     members. --keep-profile-objects keeps them all.",
+                );
+            }
             say("On access points:");
             if let Err(e) = self.edge("remove-ap-guards", &[], say) {
                 failed.push(e.to_string());

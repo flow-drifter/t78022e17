@@ -59,7 +59,7 @@ units are gone it can also be run from an unpacked release.
 | Problem | What to do |
 |---|---|
 | UniFi doesn't answer | Try again later. If the stored API key no longer works, run `picket-edge cleanup-unifi --yes --include-profile-objects --api-key-file <file>` by hand, then uninstall with `--ignore-unifi-errors` |
-| A NAT rule stays that Picket won't delete | Delete it in UniFi: it may send DNS to the edge that is gone. `--ignore-unifi-errors` goes on without that |
+| A NAT rule stays that Picket won't delete | Look at it in UniFi, by the name in the message. Delete it if it sends DNS to this edge; if it only looks like Picket's, go on with `--ignore-unifi-errors` |
 | An access point can't be cleaned | Connect it and try again, or go on with `--ignore-ap-errors` and clean it by hand |
 | The SSD isn't mounted | Mount it, or run `picket-edge setup --ssd-dir none` to leave Picket's data on it |
 | You want to keep Picket after all | Run `picket-edge-update install`, then `picket-edge-helper dns-bypass off` |
