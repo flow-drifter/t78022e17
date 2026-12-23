@@ -8,7 +8,7 @@ import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, Rotat
 import { ActionHint, Action, PanelAction, HeldActions, QuickActions, UnavailableAction } from "./actions";
 import { Pagination, useListPage } from "./table";
 import { saveFile } from "./recovery";
-import { CheckLists, CurrentLists, manualDnsFeedIssue } from "./query";
+import { CheckLists, CurrentLists, manualDnsFeedIssue, RuleReachDetails } from "./query";
 import { assignmentAtQuery, matchesUpdate, fmt, type Data } from "./model";
 import {
   FeedLink,
@@ -25,7 +25,6 @@ import {
   Note,
   State,
   ProfileLabel,
-  ProfileList,
   withUniqueKeys,
   type FactRow,
 } from "./shared";
@@ -879,22 +878,11 @@ function ManualBlockSuggestionAction({
           <FactList
             rows={[
               { label: "Save to", value: status.target.name },
-              {
-                label: "Used by",
-                value: (
-                  <ProfileList
-                    data={data}
-                    ids={status.reach.profiles.flatMap(({ profile }) => profile.id ?? [])}
-                    label={"Profiles using " + status.target.name}
-                    empty="No profiles"
-                  />
-                ),
-              },
             ]}
           />
+          <RuleReachDetails data={data} action="block" block reach={status.reach} uncovered={[]} />
           <p>
-            This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
-            review.
+            The rule covers the domain and its subdomains. Resolve the alert separately after review.
           </p>
         </>
       )}

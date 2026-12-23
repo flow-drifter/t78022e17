@@ -405,7 +405,7 @@ describe("rewrite precedence in query Block action", () => {
     const noFeedsBtn = screen.getByRole("button", { name: "Block" });
     expect(noFeedsBtn).toHaveAttribute("aria-disabled", "true");
     act(() => noFeedsBtn.focus());
-    expect(screen.getByRole("tooltip")).toHaveTextContent("No compatible manual feed covers this profile.");
+    expect(screen.getByRole("tooltip")).toHaveTextContent("No compatible manual feed can block this name for this profile.");
   });
 
   it("excludes a feed whose own exception would cancel the rule and rechecks on submit when bundle order changes", () => {

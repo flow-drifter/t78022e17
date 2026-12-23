@@ -330,6 +330,68 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
   });
 });
 
+describe("permanent block in a feed that an allow bundle holds too", () => {
+  const feeds: FeedDef[] = [
+    { id: "both", name: "Both ways", format: "adblock", enabled: true },
+    { id: "manual-block", name: "Manual block", format: "adblock", enabled: true },
+  ];
+  const bundles: BundleDef[] = [
+    { id: "deny", name: "Deny", purpose: "block", feeds: [{ feed: "both" }, { feed: "manual-block" }] },
+    { id: "names", name: "Names", purpose: "allow", feeds: [{ feed: "both", rule_types: ["dns"] }] },
+  ];
+  const profiles: ProfileDef[] = [
+    { id: "home", name: "Home", allow: [], block: ["deny"] },
+    { id: "kids", name: "Kids", allow: ["names"], block: ["deny"] },
+  ];
+  const offered = (profile: string | undefined, ruleType: "dns" | "ip") =>
+    resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log: profile ? { profile } : undefined,
+      ruleType,
+    }).choices.map((c) => [c.feed.id, c.effectiveBundles, c.effectiveProfiles]);
+
+  it("offers it only where the line blocks for the profile, with the reach Core checks", () => {
+    const plain = ["manual-block", ["deny"], ["home", "kids"]];
+    expect(offered("kids", "dns")).toEqual([plain]);
+    expect(offered("home", "dns")).toEqual([plain, ["both", ["deny", "names"], ["home", "kids"]]]);
+    expect(offered(undefined, "dns")).toEqual([plain, ["both", ["deny", "names"], ["home", "kids"]]]);
+    // The allow bundle takes no addresses from the feed.
+    expect(offered("kids", "ip")).toEqual([plain, ["both", ["deny"], ["home", "kids"]]]);
+  });
+
+  it("shows whom the line allows the name for, and refuses once the profile itself uses the allow bundle", async () => {
+    let homeAllow: string[] = [];
+    const api = mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds.slice(0, 1), next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: () => ({ items: [{ ...profiles[0], allow: homeAllow }, profiles[1]], next_cursor: null }),
+      },
+      { method: "GET", path: "/bundles/deny/explain", body: makeExplanation("deny", "target.example", "none") },
+    ]);
+    render(
+      <LiveProvider queryClient={makeQueryClient({ retry: false })}>
+        <LivePermanentRule action="block" name="target.example" log={{ profile: "home", decision: "allow", qtype: "A" }} />
+      </LiveProvider>,
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-haspopup", "dialog"));
+    fireEvent.click(screen.getByRole("button", { name: "Block" }));
+    const label = await screen.findByText("Allows the name instead in");
+    expect(label.closest("dl")).toHaveTextContent(/Names.*Kids/);
+
+    homeAllow = ["names"];
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add block rule" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/uses the allow bundle Names.*allows the name/);
+    expect(api.calls.some((c) => c.method === "POST")).toBe(false);
+  });
+});
+
 describe("live query inspector and permanent-rule Block rewrite precedence (#1102)", () => {
   it("forwards query context to Explain, keeps earlier-bundle destinations, excludes overridden ones, and appends to effective destination", async () => {
     const { feeds, bundles, profiles } = makeFixtureEntities();
@@ -537,7 +599,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
     expect(btn3).toHaveAttribute("aria-disabled", "true");
     act(() => btn3.focus());
     expect(await screen.findByRole("tooltip")).toHaveTextContent(
-      "No compatible enabled manual Adblock feed covers this profile.",
+      "No compatible enabled manual Adblock feed can block this name for this profile.",
     );
     expect(api3.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
   });

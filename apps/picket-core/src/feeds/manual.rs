@@ -737,7 +737,8 @@ fn check_append_precondition(
     };
     let mut bundles: Vec<String> = Vec::new();
     let mut profiles: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let action = pre.action.as_deref();
+    // Whatever the action, the line works in both kinds: in an allow bundle a block line allows the name,
+    // and in a block bundle an allow line lifts its own feed's blocks.
     for b in model.bundles.values() {
         if !matches!(b.purpose, BundlePurpose::Allow | BundlePurpose::Block) {
             continue;
@@ -747,14 +748,6 @@ fn check_append_precondition(
         };
         let bundle_takes_rt = bf.rule_types.as_ref().is_none_or(|rts| rts.contains(&model_rt));
         if !bundle_takes_rt {
-            continue;
-        }
-        let relevant = match action {
-            Some("allow") => matches!(b.purpose, BundlePurpose::Allow | BundlePurpose::Block),
-            Some("block") => b.purpose == BundlePurpose::Block,
-            _ => true,
-        };
-        if !relevant {
             continue;
         }
         bundles.push(b.id.clone());

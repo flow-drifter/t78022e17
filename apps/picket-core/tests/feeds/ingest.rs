@@ -2123,6 +2123,62 @@ async fn an_appended_line_may_be_two_rules() {
     .await;
 }
 
+/// In an allow bundle a block line allows the name, so the reach reviewed for a block holds the allow
+/// bundles that take the rule type, and their profiles.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_is_reviewed_with_the_allow_bundles_that_hold_its_feed() {
+    let c = core_with(None, None).await;
+    create_feed(&c, json!({"id": "mine", "name": "Mine", "format": "adblock"})).await;
+    let create = async |kind: &str, body: Value| {
+        let r = ui(&c, Method::POST, &format!("/{kind}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    };
+    let append = async |rule_type: &str, bundles: &str, profiles: &str| {
+        let path = format!(
+            "/feeds/mine/file/lines?expect_action=block&expect_rule_type={rule_type}&expect_bundles={bundles}&expect_profiles={profiles}"
+        );
+        let line = if rule_type == "ip" {
+            "192.0.2.7"
+        } else {
+            "||target.example^"
+        };
+        ui(&c, Method::POST, &path)
+            .json(&json!({"lines": [line]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    create(
+        "bundles",
+        json!({"id": "deny", "name": "Deny", "purpose": "block", "feeds": [{"feed": "mine"}]}),
+    )
+    .await;
+    create("profiles", json!({"id": "one", "name": "One", "block": ["deny"]})).await;
+    assert_eq!(append("dns", "deny", "one").await, StatusCode::OK);
+
+    create(
+        "bundles",
+        json!({"id": "names", "name": "Names", "purpose": "allow",
+               "feeds": [{"feed": "mine", "rule_types": ["dns"]}]}),
+    )
+    .await;
+    create(
+        "profiles",
+        json!({"id": "two", "name": "Two", "allow": ["names"]}),
+    )
+    .await;
+    assert_eq!(append("dns", "deny", "one").await, StatusCode::CONFLICT);
+    assert_eq!(append("dns", "deny,names", "one").await, StatusCode::CONFLICT);
+    assert_eq!(append("dns", "deny,names", "one,two").await, StatusCode::OK);
+    // The allow bundle takes no addresses from the feed.
+    assert_eq!(append("ip", "deny", "one").await, StatusCode::OK);
+}
+
 /// #136: a save or an append that waits for its feed's save lock while the feed is deleted, or
 /// deleted and created again with its id, publishes nothing: `404` for a feed that is gone,
 /// `409` for the new one, which keeps no file; no `manual_files` row is left for the deleted id

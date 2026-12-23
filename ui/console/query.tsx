@@ -386,7 +386,7 @@ function rewriteBlockedReason(rewrite: ActiveRewrite) {
   return `The rewrite rule in ${rewriteSourceLabel(rewrite)} takes precedence over block rules in available destinations. Edit or remove that rewrite rule${editTarget} instead.`;
 }
 
-function RuleReachDetails({
+export function RuleReachDetails({
   data,
   action,
   block,
@@ -412,9 +412,9 @@ function RuleReachDetails({
         );
       })}
       {reach.elsewhere.map(({ bundle, what, profiles }) =>
-        !block && (bundle.purpose ?? "block") === "block" ? (
+        (bundle.purpose ?? "block") === "block" || bundle.purpose === "allow" ? (
           <FactList key={bundle.id} rows={[
-            { label: "Lifts this feed's own blocks in", value: bundle.name },
+            { label: block ? "Allows the name instead in" : "Lifts this feed's own blocks in", value: bundle.name },
             { label: "Used by", value: <ProfileList data={data} ids={profiles.flatMap((profile) => profile.id ?? [])} label={"Profiles using " + (bundle.name ?? "this bundle")} empty="No profiles" /> },
           ]} />
         ) : <p key={bundle.id}>{bundle.name} · {what}</p>
@@ -464,7 +464,9 @@ function unavailableDestinationReason(
 ) {
   if (!ruleSafe(name)) return "This name cannot be added as a rule.";
   if (block && rewrite && overriddenCount > 0) return rewriteBlockedReason(rewrite);
-  return "No compatible manual feed covers this profile.";
+  return block
+    ? "No compatible manual feed can block this name for this profile. A feed that is also in one of its allow bundles would allow the name."
+    : "No compatible manual feed covers this profile.";
 }
 
 function RuleDestinationField({

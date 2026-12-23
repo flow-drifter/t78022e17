@@ -40,7 +40,8 @@ describe("bundle rule helpers", () => {
 
     const blockReach = ruleReach("block", "manual", bundles, profiles);
     expect(blockReach.bundles.map((b) => b.id)).toEqual(["b-block"]);
-    expect(blockReach.elsewhere[0]?.what).toBe("a block line does nothing in an allow bundle");
+    expect(blockReach.profiles).toEqual([]);
+    expect(blockReach.elsewhere[0]?.what).toBe("every line allows there: a block line lets the name through");
     expect(blockReach.elsewhere[0]?.profiles).toEqual([profiles[0]]);
   });
 });
