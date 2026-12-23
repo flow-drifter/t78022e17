@@ -8,7 +8,9 @@
 //!   a `picket-first-seen` directive before each run of entries that share a date and
 //!   `picket-first-seen: none` at the end; a `misp-warninglist` feed as a MISP list with a
 //!   `picket_first_seen` map and a `picket_feed` object. Both are streamed from a dedicated
-//!   read connection, never held in RAM.
+//!   read connection, never held in RAM. A line like `@@||host/`, which gives a DNS rule and a
+//!   browser rule but between `!#if` and `!#endif` only the first, is marked `conditional` in the
+//!   first and stands between them in the second when the feed doesn't have the browser rule.
 //! - **Import** takes a JSON export (`Content-Type: application/json`, first key
 //!   `picket_feed_export`) or a file as it is (`text/plain` or `application/octet-stream`: a file
 //!   export, a MISP list or MISP export, or a plain list; read as a manual save reads its body,
@@ -144,6 +146,34 @@ pub fn comment(format: FeedFormat) -> &'static str {
     }
 }
 
+/// What opens or closes a `!#if` block of an `adblock` file before a line, given whether one is
+/// `open` and whether the line is `conditional`. The feed's own condition isn't known any more; a
+/// blocker that reads the file takes this one as false.
+fn condition(open: &mut bool, conditional: bool) -> &'static str {
+    match (std::mem::replace(open, conditional), conditional) {
+        (false, true) => "!#if picket_unknown_condition\n",
+        (true, false) => "!#endif\n",
+        _ => "",
+    }
+}
+
+/// True when `line` of an `adblock` file gives a browser rule and another one, of which only the
+/// browser rule goes between `!#if` and `!#endif`. A `$all` line loses both there.
+fn condition_drops_browser_rule(line: &str, read: picket_rules::formats::ReadOptions) -> bool {
+    use picket_rules::classify::{Item, Line};
+    let gives = |conditional: bool, browser: bool| {
+        let format = picket_rules::formats::Format::Adblock;
+        let Line::Items(items) = picket_rules::formats::parse_line_with(format, read, line, conditional)
+        else {
+            return false;
+        };
+        items.iter().any(
+            |i| matches!(i, Item::Rule(r) if (r.rule_type == picket_rules::RuleType::Browser) == browser),
+        )
+    };
+    gives(false, true) && gives(true, false)
+}
+
 /// What an export sends: its content type, file name and body.
 pub struct Export {
     pub content_type: &'static str,
@@ -229,18 +259,41 @@ pub async fn export(
                 })?),
                 None => None,
             };
-            let each = |f: &mut dyn FnMut(super::browse::Line) -> Result<(), ()>| -> Result<(), ()> {
+            // `f` takes each entry, and whether its line is conditional: read by itself it would
+            // also give a browser rule, which the feed doesn't have with it and a condition drops.
+            let each = |f: &mut dyn FnMut(super::browse::Line, bool) -> Result<(), ()>| -> Result<(), ()> {
                 let Some(listed) = &listed else { return Ok(()) };
                 let mut lines = listed.lines().map_err(|_| ())?;
-                while let Some(mut line) = lines.pull().map_err(|_| ())? {
-                    // The file may become a manual feed, which reads some rows differently.
-                    if !def.is_manual()
-                        && matches!(format, FeedFormat::Adblock | FeedFormat::Hosts)
-                        && let Cow::Owned(row) = picket_rules::classify::portable_line(&line.raw)
-                    {
-                        line.raw = row;
+                let mut lines = std::iter::from_fn(|| lines.pull().transpose()).peekable();
+                while let Some(line) = lines.next() {
+                    // The entries of one line are listed one after the other.
+                    let mut of_line = vec![line.map_err(|_| ())?];
+                    while let Some(more) = lines.next_if(|n| {
+                        n.as_ref().is_ok_and(|n| {
+                            of_line
+                                .first()
+                                .is_some_and(|l| (&l.raw, l.first_seen) == (&n.raw, n.first_seen))
+                        })
+                    }) {
+                        of_line.push(more.map_err(|_| ())?);
                     }
-                    f(line)?;
+                    let conditional = format == FeedFormat::Adblock
+                        && of_line
+                            .iter()
+                            .all(|l| l.rule_type != picket_rules::RuleType::Browser)
+                        && of_line.first().is_some_and(|l| {
+                            condition_drops_browser_rule(&l.raw, settings.format_options.read(false))
+                        });
+                    for mut line in of_line {
+                        // The file may become a manual feed, which reads some rows differently.
+                        if !def.is_manual()
+                            && matches!(format, FeedFormat::Adblock | FeedFormat::Hosts)
+                            && let Cow::Owned(row) = picket_rules::classify::portable_line(&line.raw)
+                        {
+                            line.raw = row;
+                        }
+                        f(line, conditional)?;
+                    }
                 }
                 Ok(())
             };
@@ -284,19 +337,22 @@ pub async fn export(
                 out.put(h.as_bytes())?;
                 let mut first = true;
                 let mut seen_sigs = std::collections::HashSet::new();
-                each(&mut |l| {
+                each(&mut |l, conditional| {
                     if format == FeedFormat::Suricata
                         && let Some(sig) = picket_rules::suricata::parse_original_signature(&l.raw)
                     {
                         seen_sigs.insert((sig.gid, sig.sid, sig.rev));
                     }
-                    let e = json!({
+                    let mut e = json!({
                         "raw": l.raw,
                         "rule_type": l.rule_type.as_str(),
                         "kind": l.kind.as_str(),
                         "first_seen_at": ts_us(l.first_seen),
                         "last_seen_at": ts_us(l.last_seen),
                     });
+                    if conditional && let Some(e) = e.as_object_mut() {
+                        e.insert("conditional".into(), Value::Bool(true));
+                    }
                     if !first {
                         out.put(b",")?;
                     }
@@ -327,7 +383,7 @@ pub async fn export(
                 );
                 out.put(head.as_bytes())?;
                 let mut first = true;
-                each(&mut |l| {
+                each(&mut |l, _| {
                     if !first {
                         out.put(b",")?;
                     }
@@ -336,7 +392,7 @@ pub async fn export(
                 })?;
                 out.put(b"],\"picket_first_seen\":{")?;
                 first = true;
-                each(&mut |l| {
+                each(&mut |l, _| {
                     if !first {
                         out.put(b",")?;
                     }
@@ -350,8 +406,9 @@ pub async fn export(
                 let header = header_lines(c, &settings, &now);
                 out.put(header.as_bytes())?;
                 let mut current: Option<String> = None;
+                let mut in_condition = false;
                 let mut seen_sigs = std::collections::HashSet::new();
-                each(&mut |l| {
+                each(&mut |l, conditional| {
                     if format == FeedFormat::Suricata
                         && let Some(sig) = picket_rules::suricata::parse_original_signature(&l.raw)
                     {
@@ -362,6 +419,7 @@ pub async fn export(
                         out.put(format!("{c} picket-first-seen: {fs}\n").as_bytes())?;
                         current = Some(fs);
                     }
+                    out.put(condition(&mut in_condition, conditional).as_bytes())?;
                     out.put(l.raw.as_bytes())?;
                     out.put(b"\n")
                 })?;
@@ -373,6 +431,7 @@ pub async fn export(
                     out.put(raw.as_bytes())?;
                     out.put(b"\n")
                 })?;
+                out.put(condition(&mut in_condition, false).as_bytes())?;
                 out.put(format!("{c} picket-first-seen: none\n").as_bytes())?;
             }
             out.flush()
@@ -557,6 +616,7 @@ struct Making {
     declared: Option<serde_json::Map<String, Value>>,
     fmt: Option<FeedFormat>,
     current: Option<Option<String>>,
+    in_condition: bool,
     first_value: bool,
     first_date: bool,
     started: bool,
@@ -607,6 +667,9 @@ impl Making {
             }
             self.current = Some(want);
         }
+        let conditional = e.conditional && format == FeedFormat::Adblock;
+        self.w
+            .write(condition(&mut self.in_condition, conditional).as_bytes())?;
         self.w.write(e.raw.as_bytes())?;
         self.w.write(b"\n")
     }
@@ -642,6 +705,7 @@ fn from_export(
         declared: None,
         fmt: format,
         current: None,
+        in_condition: false,
         first_value: true,
         first_date: true,
         started: false,
@@ -683,6 +747,8 @@ fn from_export(
         copy(map.path(), &mut m.w, max)?;
         m.w.write(b"}}").map_err(werr)?;
     } else {
+        m.w.write(condition(&mut m.in_condition, false).as_bytes())
+            .map_err(werr)?;
         // Lines appended later keep the default date.
         m.w.write(format!("{} picket-first-seen: none\n", comment(format)).as_bytes())
             .map_err(werr)?;

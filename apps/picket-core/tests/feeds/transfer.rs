@@ -473,6 +473,114 @@ async fn adblock_round_trips_through_both_exports() {
     );
 }
 
+/// How many browser rules the feed's last run left out as conditional (between `!#if` and `!#endif`).
+async fn conditional(c: &Core, feed: &str) -> i64 {
+    let sql = "SELECT coalesce(json_extract(parse_json, '$.warnings.Conditional'), 0)
+               FROM feed_runs WHERE feed_id = ?1 ORDER BY id DESC LIMIT 1";
+    count(c, sql, feed).await
+}
+
+/// `@@||host/` is a DNS exception and a browser exception, and only the first between `!#if` and
+/// `!#endif`. Both exports keep that: importing one as a new feed, or merging it into a feed, gives
+/// the rules the exported feed has, and a line appended after it isn't taken for a duplicate of a
+/// conditional one.
+#[tokio::test(flavor = "multi_thread")]
+async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
+    let c = core_with(None).await;
+    // A feed keeps browser rules only where its modes say so.
+    let feed = |id: &str| {
+        json!({"id": id, "name": id, "format": "adblock",
+               "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "replace"}, "browser": {"mode": "replace"}}})
+    };
+    create_feed(&c, feed("src")).await;
+    save(
+        &c,
+        "src",
+        "@@||both.example/\n!#if adguard\n@@||example.com/\n||block.example^\n@@||twice.example/\n!#endif\n\
+         ! picket-first-seen: 2021-06-01\n@@||twice.example/\n@@||old.example/\n",
+    )
+    .await;
+    runs_done(&c, "src", 1).await;
+    let src = entries(&c, "src");
+    let types = |v: &[(String, String, String)], raw: &str| -> Vec<String> {
+        v.iter().filter(|e| e.1 == raw).map(|e| e.0.clone()).collect()
+    };
+    assert_eq!(types(&src, "@@||example.com/"), ["dns"]);
+    assert_eq!(types(&src, "@@||both.example/"), ["browser", "dns"], "{src:?}");
+    assert_eq!(types(&src, "@@||twice.example/"), ["browser", "dns"]);
+    assert_eq!(src.len(), 8, "{src:?}");
+
+    for (form, query) in [("file", "?as=file"), ("json", "")] {
+        let r = get(&c, &format!("/feeds/src/export{query}")).await;
+        let export = r.bytes().await.unwrap().to_vec();
+        let copy = format!("copy-{form}");
+        let (st, v) = import(&c, &format!("/feeds/import?id={copy}"), export.clone()).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        runs_done(&c, &copy, 1).await;
+        assert_eq!(entries(&c, &copy), src, "{form}");
+        assert_eq!(conditional(&c, &copy).await, 1, "{form}: only example.com's");
+
+        // Merged between a feed's own lines, neither side's rules change.
+        let into = format!("into-{form}");
+        create_feed(&c, feed(&into)).await;
+        save(&c, &into, "!#if adguard\n@@||own.example/\n!#endif\n").await;
+        runs_done(&c, &into, 1).await;
+        let base = get_json(&c, &format!("/feeds/{into}/file")).await["version"].clone();
+        let path = format!(
+            "/feeds/{into}/import?mode=merge&base_version={}",
+            base.as_str().unwrap()
+        );
+        let (st, v) = import(&c, &path, export).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        runs_done(&c, &into, 2).await;
+        let merged = entries(&c, &into);
+        assert_eq!(types(&merged, "@@||own.example/"), ["dns"], "{form}");
+        let imported: Vec<_> = merged.into_iter().filter(|e| e.1 != "@@||own.example/").collect();
+        assert_eq!(imported, src, "{form}");
+
+        // The same lines appended outside any condition add their browser rules.
+        let r = ui(&c, Method::POST, &format!("/feeds/{into}/file/lines"))
+            .json(
+                &json!({"lines": ["@@||example.com/", "!#if adguard", "@@||late.example/", "!#endif",
+                                    "@@||late.example/"]}),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        runs_done(&c, &into, 3).await;
+        let appended = entries(&c, &into);
+        for raw in ["@@||example.com/", "@@||late.example/"] {
+            assert_eq!(types(&appended, raw), ["browser", "dns"], "{form}: {raw}");
+        }
+    }
+
+    // A feed that takes no browser rules has none to export either. A `$all` line would give nothing
+    // between `!#if` and `!#endif`, so it stays outside and its DNS rule isn't lost.
+    let options = json!({"all_as_dns": true});
+    create_feed(
+        &c,
+        json!({"id": "names", "name": "names", "format": "adblock", "format_options": options}),
+    )
+    .await;
+    save(&c, "names", "@@||both.example/\n||all.example^$all\n").await;
+    runs_done(&c, "names", 1).await;
+    let r = get(&c, "/feeds/names/export").await;
+    let (st, v) = import(
+        &c,
+        "/feeds/import?id=names-copy",
+        r.bytes().await.unwrap().to_vec(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    runs_done(&c, "names-copy", 1).await;
+    for (feed, all) in [("names", vec!["dns"]), ("names-copy", vec!["browser", "dns"])] {
+        let e = entries(&c, feed);
+        assert_eq!(types(&e, "@@||both.example/"), ["dns"], "{feed}");
+        assert_eq!(types(&e, "||all.example^$all"), all, "{feed}");
+    }
+}
+
 /// A hosts line with several names is one line per name in both exports: each holds its own rule
 /// and no other, so importing one doesn't bring back a name the feed's line has since lost.
 #[tokio::test(flavor = "multi_thread")]

@@ -1058,11 +1058,13 @@ fn stage_deduped_batch(
     feed: &str,
     max: u64,
     pre_check: Option<(&AppendPrecondition, picket_rules::formats::ReadOptions)>,
+    track_conditionals: bool,
 ) -> Result<Option<DedupBatch>, SaveError> {
     let mut lines = stage_sync_in(staging, feed, max).map_err(anyhow::Error::from)?;
     let mut rule_err: Option<SaveError> = None;
     let mut candidate_hashes = std::collections::HashSet::new();
     let mut max_candidate_len = 0usize;
+    let mut if_depth = 0usize;
     let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |l| {
         if let Some((pre, read)) = pre_check
             && rule_err.is_none()
@@ -1075,7 +1077,18 @@ fn stage_deduped_batch(
         {
             rule_err = Some(e);
         }
-        if let Some((key, len)) = line_dedup_key(l) {
+        if track_conditionals && let Some(d) = l.trim_ascii().strip_prefix(b"!") {
+            let d = d.trim_ascii_start();
+            if d.starts_with(b"#if") {
+                if_depth = if_depth.saturating_add(1);
+            } else if d.starts_with(b"#endif") {
+                if_depth = if_depth.saturating_sub(1);
+            }
+        }
+        // A line between `!#if` and `!#endif` may give fewer rules than the same line outside.
+        if if_depth == 0
+            && let Some((key, len)) = line_dedup_key(l)
+        {
             if candidate_hashes.contains(&key) {
                 return Ok(());
             }
@@ -1176,6 +1189,7 @@ fn stage_append_file(p: AppendStageParams) -> Result<Option<StagedFile>, SaveErr
         &p.feed,
         p.max,
         p.pre_check.as_ref().map(|pre| (pre, p.read)),
+        p.track_conditionals,
     )?
     else {
         return Ok(None);

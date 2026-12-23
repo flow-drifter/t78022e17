@@ -1967,7 +1967,8 @@ fn feed_export_schema(c: &mut Components) -> Value {
                 "feed": settings,
                 "entries": {"type": "array", "items": {"type": "object", "properties": {
                     "raw": {"type": "string"}, "rule_type": {"type": "string"}, "kind": {"type": "string"},
-                    "first_seen_at": {"type": "string"}, "last_seen_at": {"type": "string"}
+                    "first_seen_at": {"type": "string"}, "last_seen_at": {"type": "string"},
+                    "conditional": {"type": "boolean", "description": "Present and true when the line by itself would also give a browser rule that the feed doesn't have: an import reads it as one between `!#if` and `!#endif`, where it keeps only its DNS or IP rule."}
                 }}}
             }
         })
