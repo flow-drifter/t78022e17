@@ -121,6 +121,8 @@ pub struct Op {
     public: bool,
     /// Path parameters the handler parses as `i64`; the others are strings.
     int_params: Vec<&'static str>,
+    /// String path parameters with the pattern the handler takes.
+    pattern_params: Vec<(&'static str, &'static str)>,
 }
 
 impl Op {
@@ -147,12 +149,19 @@ impl Op {
             uses: Vec::new(),
             public: false,
             int_params: Vec::new(),
+            pattern_params: Vec::new(),
         }
     }
 
     /// The path parameter `name` is an integer (the handler's `ApiPath` reads it as `i64`).
     pub fn int_param(mut self, name: &'static str) -> Self {
         self.int_params.push(name);
+        self
+    }
+
+    /// The path parameter `name` is a string the handler refuses unless it matches `pattern`.
+    pub fn pattern_param(mut self, name: &'static str, pattern: &'static str) -> Self {
+        self.pattern_params.push((name, pattern));
         self
     }
 
@@ -302,6 +311,8 @@ impl Op {
             .map(|name| {
                 let schema = if self.int_params.contains(&name) {
                     json!({"type": "integer", "format": "int64"})
+                } else if let Some((_, pattern)) = self.pattern_params.iter().find(|(n, _)| *n == name) {
+                    json!({"type": "string", "pattern": pattern})
                 } else {
                     json!({"type": "string"})
                 };
@@ -649,8 +660,8 @@ fn resolve(defs: &Map<String, Value>, s: &Value) -> Value {
 
 /// A query parameter's schema as a query string holds it: its type without `null` (left out is
 /// what an `Option` means here), its closed set of values as an `enum` (a Rust enum's variants
-/// too), and its bounds. Formats and descriptions are left out (the description is the
-/// parameter's).
+/// too), its bounds, and a string's format and pattern. A number's format and the description are
+/// left out (the description is the parameter's).
 fn param_schema(defs: &Map<String, Value>, s: &Value) -> Value {
     let s = resolve(defs, s);
     let mut out = Map::new();
@@ -690,7 +701,29 @@ fn param_schema(defs: &Map<String, Value>, s: &Value) -> Value {
             out.insert(k.into(), v.clone());
         }
     }
+    if out.get("type").is_some_and(|t| t == "string") {
+        for k in ["format", "pattern"] {
+            if let Some(v) = s.get(k) {
+                out.insert(k.into(), v.clone());
+            }
+        }
+    }
     Value::Object(out)
+}
+
+/// Gives every `uint32` in `v` without a `maximum` the type's own: schemars states it for the
+/// smaller integers only.
+fn bound_uint32(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            if o.get("format").is_some_and(|f| f == "uint32") {
+                o.entry("maximum").or_insert_with(|| json!(u32::MAX));
+            }
+            o.values_mut().for_each(bound_uint32);
+        }
+        Value::Array(a) => a.iter_mut().for_each(bound_uint32),
+        _ => {}
+    }
 }
 
 /// A schemars transform (`#[schemars(transform = sent_always)]`) for a response type that sends
@@ -831,6 +864,8 @@ fn document_of(routes: &Routes) -> Value {
         item[op.method.key()] = rendered;
     }
     let error = c.define("Error", crate::web::error::error_schema);
+    let mut schemas = Value::Object(c.into_map());
+    bound_uint32(&mut schemas);
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -840,7 +875,7 @@ fn document_of(routes: &Routes) -> Value {
         },
         "paths": paths,
         "components": {
-            "schemas": c.into_map(),
+            "schemas": schemas,
             "parameters": {
                 "UiMutationHeader": {
                     "name": "X-Picket-UI",
@@ -1571,6 +1606,105 @@ mod tooltip_tests {
             p("k"),
             serde_json::json!({"type": "number", "minimum": 0.1, "maximum": 50.0})
         );
+    }
+
+    /// The document states the limits core checks request values against, and none it doesn't.
+    #[test]
+    fn request_values_state_the_limits_core_enforces() {
+        fn unbounded(v: &serde_json::Value) -> bool {
+            match v {
+                serde_json::Value::Object(o) => {
+                    (o.get("format").is_some_and(|f| f == "uint32")
+                        && o.get("maximum")
+                            .and_then(serde_json::Value::as_u64)
+                            .is_none_or(|m| m > u64::from(u32::MAX)))
+                        || o.values().any(unbounded)
+                }
+                serde_json::Value::Array(a) => a.iter().any(unbounded),
+                _ => false,
+            }
+        }
+        let d = super::document();
+        assert!(!unbounded(&d), "a uint32 without its maximum");
+        let revision =
+            serde_json::json!({"type": "string", "pattern": crate::config::layers::REVISION_PATTERN});
+        let (mut times, mut revisions) = (0, 0);
+        for (path, item) in d["paths"].as_object().unwrap() {
+            for op in item.as_object().unwrap().values() {
+                for p in op["parameters"].as_array().into_iter().flatten() {
+                    let s = &p["schema"];
+                    match p["name"].as_str() {
+                        // Days, which core compares as text.
+                        Some("from" | "to") if path.ends_with("summaries") => {
+                            assert_eq!(*s, serde_json::json!({"type": "string"}), "{path}");
+                        }
+                        Some("from" | "to") => {
+                            times += 1;
+                            assert_eq!(s["format"], "date-time", "{path}");
+                        }
+                        Some("base_revision" | "bundle_revision") => {
+                            revisions += 1;
+                            assert_eq!(*s, revision, "{path}");
+                        }
+                        Some("fp") => {
+                            assert_eq!(s["pattern"], picket_api::ids::FINGERPRINT_PATH_PATTERN, "{path}");
+                        }
+                        // Core reads an empty one as left out.
+                        Some("q" | "qtype" | "name") => assert!(s["minLength"].is_null(), "{path}: {p}"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(
+            times >= 44 && revisions >= 12,
+            "{times} times, {revisions} revisions"
+        );
+        let kind = &d["paths"]["/api/ui/v1/bundles/{id}/suricata-coverage"]["get"]["parameters"];
+        let kind = kind
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "kind")
+            .unwrap();
+        assert_eq!(kind["schema"]["enum"], serde_json::json!(["omitted", "narrowed"]));
+        let c = &d["components"]["schemas"]["ControllerBody"]["properties"];
+        let bounds = |f: &str| (c[f]["minimum"].clone(), c[f]["maximum"].clone());
+        assert_eq!(bounds("refresh_s"), (60.into(), 3600.into()));
+        assert_eq!(bounds("max_age_s"), (900.into(), 604_800.into()));
+    }
+
+    /// The patterns the document gives a revision and a key hash agree with their parsers.
+    #[test]
+    fn patterns_agree_with_the_parsers() {
+        use crate::config::layers::{REVISION_PATTERN, parse_revision, revision_hex};
+        use picket_api::ids::{FINGERPRINT_PATH_PATTERN, fingerprint_path, parse_fingerprint_path};
+        let revision = regex::Regex::new(REVISION_PATTERN).unwrap();
+        let hex = revision_hex([0xab; 16]);
+        for s in [
+            &hex,
+            &hex.to_uppercase(),
+            &hex[1..],
+            &format!("{hex}0"),
+            &"g".repeat(32),
+            "",
+        ] {
+            assert_eq!(revision.is_match(s), parse_revision(s).is_some(), "{s}");
+        }
+        let key = regex::Regex::new(FINGERPRINT_PATH_PATTERN).unwrap();
+        let hash = fingerprint_path(&[0xff; 32]);
+        let ends = ('0'..='9')
+            .chain('A'..='Z')
+            .chain('a'..='z')
+            .chain(['-', '_', '+', '=']);
+        for s in ends.map(|c| format!("{}{c}", &hash[..42])).chain([
+            hash.clone(),
+            format!("{hash}="),
+            hash[1..].into(),
+            String::new(),
+        ]) {
+            assert_eq!(key.is_match(&s), parse_fingerprint_path(&s).is_some(), "{s}");
+        }
     }
 
     /// The UI follow-ups F1, F2, F4, F6, F8, F9 and F10 (api.md §7: the UI's types are generated

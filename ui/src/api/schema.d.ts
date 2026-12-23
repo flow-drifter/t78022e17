@@ -13662,7 +13662,7 @@ export type ListBundleSuricataCoverageData = {
         /**
          * Filter by coverage kind: `omitted` or `narrowed`.
          */
-        kind?: string;
+        kind?: 'omitted' | 'narrowed';
         /**
          * Page size (default 50, 1 to 500; else 400).
          */
