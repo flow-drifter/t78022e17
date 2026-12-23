@@ -2203,6 +2203,7 @@ async fn an_edge_takes_a_version_by_itself_once_the_file_core_lost_is_back() {
     let id1 = publish(&core, &b1.head, &b1.blobs);
     let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
     let mut t = tuning(&d, true);
+    t.convergence.retry_min = Duration::from_millis(1);
     t.convergence.retry_max = Duration::from_millis(100);
     let r = start(&d, t).await;
     wait_live(&r, &cfg1).await;
@@ -2232,16 +2233,25 @@ async fn an_edge_takes_a_version_by_itself_once_the_file_core_lost_is_back() {
     let failure = status().failure.unwrap();
     assert_eq!(failure.stage, "fetch");
     assert!(failure.reason.contains("404"), "{failure:?}");
+    let wait = failure.retry_at.unwrap().duration_since(failure.at);
+    assert!(
+        wait >= jiff::SignedDuration::from_millis(100),
+        "the longest wait from the first check on: {wait:?}"
+    );
     assert_eq!(events_soon(&core, "activation_failed").await.len(), 1);
 
     // Several checks later: only the lost file was asked for, and no attempt was made.
     let gets = || core.with(|s| s.object_gets.clone());
+    let checks = || core.with(|s| s.object_heads.get(&lost).copied().unwrap_or(0));
     let before = gets();
+    let first = checks();
     assert!(
-        wait_until(T, || gets()[&lost] >= before[&lost] + 3).await,
+        wait_until(T, || checks() >= first + 3).await,
         "asked for again: {:?}",
         status()
     );
+    // The first request was the attempt's download; every later one only asks.
+    assert!(gets()[&lost] <= checks() + 1, "never downloaded again");
     let blobs = |g: &std::collections::HashMap<String, u32>| -> std::collections::BTreeMap<String, u32> {
         g.iter()
             .filter(|(k, _)| **k != lost && (k.starts_with("blobs/") || k.starts_with("bundles/")))

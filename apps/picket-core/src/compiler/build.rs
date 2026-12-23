@@ -713,7 +713,7 @@ impl BuildJob {
         // gone) can't give the build its `overrides.bin` and `answers_digest` from the changes
         // alone: the build stages every key again.
         let no_index = spec.has_edge_bundle() && prev.as_ref().is_some_and(|p| p.override_index.is_none());
-        if no_index && has_state {
+        if no_index && has_state && lost_file.is_none() {
             tracing::info!(bundle = %self.bundle, "the bundle's side index is missing; this build is a fresh one");
         }
         if let Some(file) = &lost_file {
