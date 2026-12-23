@@ -718,12 +718,7 @@ impl FakeUpstream {
                     let svc = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
                         let (s, h) = (Arc::clone(&s), Arc::clone(&h));
                         async move {
-                            let body = req
-                                .into_body()
-                                .collect()
-                                .await
-                                .map(|b| b.to_bytes())
-                                .unwrap_or_default();
+                            let body = req.into_body().collect().await?.to_bytes();
                             let r = act(&h, &s, "doh", &body).await;
                             let resp = match r {
                                 Some(r) => hyper::Response::builder()
@@ -736,7 +731,7 @@ impl FakeUpstream {
                                     .body(Full::new(Bytes::new()))
                                     .unwrap(),
                             };
-                            Ok::<_, std::convert::Infallible>(resp)
+                            Ok::<_, hyper::Error>(resp)
                         }
                     });
                     #[expect(

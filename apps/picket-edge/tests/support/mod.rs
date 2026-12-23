@@ -514,12 +514,13 @@ fn manifest_response(cfg: Vec<u8>, inm: Option<&str>) -> Response<Body> {
         .unwrap()
 }
 
+/// Answers `req`; an error, without recording it, when its body breaks off.
 async fn handle(
     req: Request<Incoming>,
     st: Arc<Mutex<MockState>>,
     changed: broadcast::Sender<SessionMessage>,
     kick: broadcast::Sender<()>,
-) -> Result<Response<Body>, std::convert::Infallible> {
+) -> Result<Response<Body>, hyper::Error> {
     let path = req.uri().path().to_owned();
     if path == "/v1/session" {
         if let Some(code) = st.lock().unwrap().session_status {
@@ -549,12 +550,7 @@ async fn handle(
             .unwrap());
     }
     if path == "/v1/logs" {
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
+        let body = req.into_body().collect().await?.to_bytes();
         let mut text = String::new();
         if flate2::read::GzDecoder::new(&body[..])
             .read_to_string(&mut text)
@@ -719,12 +715,7 @@ async fn handle(
         if !ct_ok || !gz_ok {
             return Ok(resp(400, ""));
         }
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
+        let body = req.into_body().collect().await?.to_bytes();
         if body.len() > picket_api::unifi::MAX_INVENTORY_BYTES {
             return Ok(resp(413, ""));
         }
@@ -770,12 +761,7 @@ async fn handle(
         return Ok(resp(200, ack.to_string()));
     }
     if path == "/v1/csr" {
-        let body = req
-            .into_body()
-            .collect()
-            .await
-            .map(|b| b.to_bytes())
-            .unwrap_or_default();
+        let body = req.into_body().collect().await?.to_bytes();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         let (signer, fail) = {
             let mut g = st.lock().unwrap();

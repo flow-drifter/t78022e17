@@ -1124,7 +1124,8 @@ impl Server {
     }
 }
 
-/// `None`: the connection closes without a reply ([`State::lose_write_reply`]).
+/// `None`: the connection closes without a reply ([`State::lose_write_reply`], or a request whose
+/// body breaks off, which isn't logged either).
 async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Full<Bytes>>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -1135,13 +1136,8 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Fu
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let authorised = api_key.as_deref() == Some(KEY);
-    let body: Value = req
-        .into_body()
-        .collect()
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
-        .unwrap_or(Value::Null);
+    let body = req.into_body().collect().await.ok()?.to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let mut lost = false;
     let mut malformed = false;
     let answer = {
