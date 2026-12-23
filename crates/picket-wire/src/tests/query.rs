@@ -324,3 +324,11 @@ fn counter_names_cover_every_error() {
     ];
     assert_eq!(all.map(|e| e.counter()), QueryError::COUNTERS);
 }
+
+#[test]
+fn longest_name_is_accepted() {
+    let l = "a".repeat(63);
+    let name = format!("{l}.{l}.{l}.{}", "b".repeat(61));
+    let q = check_query(&Msg::query(7, &name, rtype::A).build()).unwrap();
+    assert_eq!((q.qname().wire().len(), q.question().len()), (255, 259));
+}
