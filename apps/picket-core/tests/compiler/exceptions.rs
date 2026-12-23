@@ -230,6 +230,15 @@ async fn count(c: &Core, sql: String) -> i64 {
         .unwrap()
 }
 
+async fn write(c: &Core, sql: &'static str) {
+    let n = c
+        .state
+        .db
+        .write(move |db| Ok::<_, anyhow::Error>(db.execute(sql, [])?))
+        .await;
+    assert!(n.unwrap() > 0);
+}
+
 /// Puts `body` and returns the status and answer.
 async fn try_put(c: &Core, path: &str, body: Value) -> (u16, Value) {
     let r = ui(c, reqwest::Method::PUT, path)
@@ -307,13 +316,34 @@ async fn manual_exceptions_are_refused_at_their_source() {
     refused(st, &v, "line 2: @@||ads1.example^");
 }
 
+/// Whether each name is in `bundle` for a lookup scope; `undecided`: the answer when it can't tell.
+async fn in_scope_bundle(c: &Core, bundle: &str, names: &[&'static str], undecided: bool) -> Vec<bool> {
+    let entries = c.state.entries.clone();
+    let model = c.state.config.model().await.unwrap();
+    let (bundle, names) = (bundle.to_string(), names.to_vec());
+    c.state
+        .db
+        .read(move |db| {
+            names
+                .iter()
+                .map(|n| {
+                    picket_core::lookups::scope::in_bundle(db, &entries, &model, &bundle, n, undecided)
+                        .map_err(anyhow::Error::from)
+                })
+                .collect::<anyhow::Result<Vec<bool>>>()
+        })
+        .await
+        .unwrap()
+}
+
 /// A block bundle that leaves exceptions out blocks names its feeds don't: it can't become a lookup
-/// exclusion, and one that is an exclusion keeps its version when a list would make it so.
+/// exclusion, and one that is an exclusion keeps its version when a list would make it so. Lookups
+/// follow the version that stays, and the refusal names the exceptions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
     let lists = Lists::start().await;
     let c = lists.core().await;
-    let lossy = "||ads*.example^\n@@||ads1.example^\n";
+    let lossy = "||ads*.example^\n@@||ads1.example^\n||192.0.2.7^\n";
     lists.set(&c, "lx", lossy).await;
     bundle(&c, "xb", &[("lx", "hot")]).await;
     build(&c, "xb").await.unwrap();
@@ -336,7 +366,9 @@ async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
     let (st, v) = post(&provider).await;
     assert_eq!(st, 422, "{v}");
     assert!(v.to_string().contains("scope_unsupported_exceptions"), "{v}");
-    lists.set(&c, "lx", "||plain.example^\n").await;
+    lists
+        .set(&c, "lx", "||plain.example^\n||gone*.example^\n||192.0.2.7^\n")
+        .await;
     let good = build(&c, "xb").await.unwrap();
     let (st, v) = post(&provider).await;
     assert_eq!(st, 201, "{v}");
@@ -350,6 +382,45 @@ async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
         build_row(&c, "xb").await.unwrap().1.as_deref(),
         Some(good.as_str())
     );
+    let names = ["plain.example", "gone1.example", "ads1.example", "ads2.example"];
+    let published = [true, true, false, false];
+    assert_eq!(in_scope_bundle(&c, "xb", &names, true).await, published);
+    let alert = open_alerts(&c, "bundle_build_failed", "xb").await.remove(0);
+    let error = alert.details["error"].as_str().unwrap().to_owned();
+    assert!(
+        error.ends_with(": @@||ads1.example^ (feed lx)")
+            && error.contains("the changes of all its feeds wait"),
+        "{error}"
+    );
+    // Nor does a new definition count, whose build is refused as well.
+    lists.set(&c, "ly", "||other.example^\n").await;
+    let feeds = json!([{"feed": "lx", "rule_types": ["dns"]}, {"feed": "ly"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "xb",
+        json!({"id": "xb", "name": "xb", "feeds": feeds}),
+    )
+    .await;
+    let names = ["192.0.2.7", "other.example"];
+    assert_eq!(in_scope_bundle(&c, "xb", &names, true).await, [true, false]);
+    // A version whose feed runs are gone leaves the answer to the caller.
+    write(
+        &c,
+        "UPDATE bundle_versions SET feed_runs_json = '{\"lx\": 999999}'",
+    )
+    .await;
+    for undecided in [true, false] {
+        assert_eq!(in_scope_bundle(&c, "xb", &names, undecided).await, [undecided; 2]);
+    }
+    // A bundle with no version yet holds nothing, as on the edge.
+    c.state.compiler.fail_next_build("nb", "injected failure");
+    bundle(&c, "nb", &[("ly", "hot")]).await;
+    wait("the first build to fail", || async {
+        build_row(&c, "nb").await.is_some_and(|r| r.0 == "failed")
+    })
+    .await;
+    assert_eq!(in_scope_bundle(&c, "nb", &names, true).await, [false; 2]);
 }
 
 /// Two Adblock lists with an exception, a cancellation and an `$all` rule between them: one shared

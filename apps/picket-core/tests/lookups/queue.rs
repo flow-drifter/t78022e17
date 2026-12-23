@@ -642,7 +642,7 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
     .await;
     common::bundles::manual_feed(&s.c, "px", json!({})).await;
     common::bundles::save(&s.c, "px", "||pat*.example.org^\n").await;
-    let bundle = |types: Value| json!({"id": "pxb", "name": "pxb", "purpose": "block", "feeds": [{"feed": "px", "rule_types": types}]});
+    let bundle = |types: Value| json!({"id": "pxb", "name": "pxb", "purpose": "lookup_scope", "feeds": [{"feed": "px", "rule_types": types}]});
     common::bundles::put_entity(&s.c, "bundles", "pxb", bundle(json!(["ip"]))).await;
     common::bundles::put_entity(
         &s.c,
@@ -713,7 +713,7 @@ async fn a_scope_bundle_past_the_pattern_cap_answers_toward_no_call() {
         &s.c,
         "bundles",
         "manyb",
-        json!({"id": "manyb", "name": "manyb", "purpose": "block", "feeds": [{"feed": "many"}]}),
+        json!({"id": "manyb", "name": "manyb", "purpose": "lookup_scope", "feeds": [{"feed": "many"}]}),
     )
     .await;
     wait_for("the runtime to see the bundle", 10, || async {

@@ -144,6 +144,16 @@ pub fn live_build_row(c: &Connection, bundle: &str) -> rusqlite::Result<Option<B
     Ok(build_row(c, bundle)?.filter(|r| r.incarnation == inc))
 }
 
+/// The head of the version `bundle` publishes, as defined now ([`live_build_row`]).
+pub fn published_head(c: &Connection, bundle: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(
+        "SELECT r.head_id FROM bundle_builds r JOIN bundles b ON b.id = r.bundle_id AND b.incarnation = r.incarnation
+         WHERE r.bundle_id = ?1 AND r.head_id IS NOT NULL",
+    )?
+    .query_row([bundle], |r| r.get(0))
+    .optional()
+}
+
 /// Every bundle's build row.
 pub fn build_rows(c: &Connection) -> rusqlite::Result<BTreeMap<String, BuildRow>> {
     let ids: Vec<String> = {

@@ -1,12 +1,17 @@
-//! Scope checks on core (core.md §7; edge.md §10 "Scope"): whether a name is in a bundle (a
+//! Scope checks on core: whether a name is in a bundle (a
 //! profile's allow bundles, a provider's or attachment's scope bundles), in one of a profile's
 //! forward zones, and in a provider's and attachment's scope.
 //!
-//! A bundle's current rules decide, read from the entry source at the member feeds' current runs and
-//! matched by picket-rules' reference matcher, the semantics the edge's matcher is tested against
-//! (bundles.md §6): the key rules at each suffix of the name, plus the bundle's patterns. The
-//! patterns and a matcher built from them alone are cached per bundle, effective definition and
-//! runs (a few bundles at a time), so a name without key rules (most names) costs the key
+//! A block bundle is read as its published version: that version's definition and feed runs. A name
+//! excluded from lookups because the bundle holds it is one it blocks, so rules that aren't
+//! published (a refused or failed build, or a run waiting for its build) exclude nothing yet. Any
+//! other bundle is read at its current definition and its member feeds' current runs: it blocks
+//! nothing, and an edit of a scope counts at once.
+//!
+//! The rules are matched by picket-rules' reference matcher, the semantics the edge's matcher is
+//! tested against: the key rules at each suffix of the name, plus the bundle's patterns. The
+//! patterns and a matcher built from them alone are cached per bundle and version, or definition
+//! and runs (a few bundles at a time), so a name without key rules (most names) costs the key
 //! lookups and one match; only a name with key rules builds a matcher of its own. A name is in a
 //! bundle when it would be blocked by a block bundle, allowed by an allow bundle, or in scope of
 //! a scope bundle.
@@ -21,18 +26,75 @@ use picket_api::edge_config::LookupAttachment;
 use picket_rules::{BundleMatcher, Outcome, QueryCtx, Rule};
 
 use crate::compiler::source::{View, matcher_by_feed};
-use crate::compiler::spec::{self, Spec};
+use crate::compiler::spec::{self, Runs, Spec};
+use crate::compiler::store;
 use crate::config::Model;
-use crate::config::model::{LookupProviderDef, ProfileDef};
+use crate::config::model::{BundleDef, LookupProviderDef, ProfileDef};
 use crate::config::validate::{Issue, Severity};
-use crate::entries::Entries;
+use crate::entries::{Entries, Pin};
+use crate::logs::replay;
 
 /// Pattern rules read per bundle at most (README §2 Bounded).
 const MAX_PATTERNS: usize = 200_000;
 /// Bundles whose patterns stay cached (allow bundles, scope bundles of providers and attachments).
 const CACHED: usize = 16;
 
-/// A bundle's patterns at its current runs, and the matcher of the patterns alone.
+/// What a scope check reads of a bundle (module docs).
+struct Reading {
+    spec: Spec,
+    runs: Runs,
+    /// The version read, or the definition and runs: what the cached patterns belong to.
+    key: String,
+    /// Holds current runs readable; a version's are kept with it.
+    _pin: Option<Pin>,
+}
+
+/// What `in_bundle` reads of a bundle.
+enum Read {
+    Rules(Box<Reading>),
+    /// A block bundle with no published version: edges hold nothing of it.
+    Unpublished,
+    /// The published version's rules can't be read any more.
+    Unreadable,
+}
+
+fn read(
+    c: &rusqlite::Connection,
+    entries: &Entries,
+    model: &Model,
+    def: &BundleDef,
+) -> crate::entries::Result<Read> {
+    if !spec::isolates_feeds(def.purpose) {
+        let spec = Spec::of(def, model);
+        let now = spec::snapshot(entries, &spec);
+        return Ok(Read::Rules(Box::new(Reading {
+            // The effective definition decides which rows the view reads (each member's rule
+            // types) and the matcher's action, so an edit that leaves the runs as they were still
+            // misses (#170).
+            key: format!("{}|{:?}", spec.def_hash, now.runs),
+            spec,
+            runs: now.runs,
+            _pin: Some(now.pin),
+        })));
+    }
+    let Some(head) = store::published_head(c, &def.id)? else {
+        return Ok(Read::Unpublished);
+    };
+    Ok(match replay::load_version(c, entries, &def.id, &head, model)? {
+        Ok(v) => Read::Rules(Box::new(Reading {
+            key: v.head_id,
+            spec: v.spec,
+            runs: v.runs,
+            _pin: None,
+        })),
+        Err(why) => {
+            tracing::debug!(bundle = %def.id, reason = %why.reason, "a lookup scope bundle's published version can't be read; no call is made for names it could exclude");
+            Read::Unreadable
+        }
+    })
+}
+
+/// A bundle's patterns as read, and the matcher of the patterns alone.
 struct Patterns {
     rules: Arc<[Rule]>,
     /// Each rule's member position.
@@ -58,24 +120,30 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
     })
 }
 
-/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing. A bundle with
-/// more than [`MAX_PATTERNS`] pattern rules can't be decided, and answers `past_cap`: each
-/// caller passes the answer that makes no call (a name may be in an exclude or allow bundle, and
-/// may be outside an include bundle).
+/// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing, nor does a block
+/// bundle with no published version, as on the edge. A bundle with more than [`MAX_PATTERNS`]
+/// pattern rules, or whose published version can no longer be read (a rebuild of a feed's store
+/// ended its runs, or another compiler version built it) until its next build, can't be decided and
+/// answers `undecided`: each caller passes the answer that makes no call (a name may be in an
+/// exclude or allow bundle, and may be outside an include bundle).
 pub fn in_bundle(
     c: &rusqlite::Connection,
     entries: &Entries,
     model: &Model,
     bundle: &str,
     name: &str,
-    past_cap: bool,
+    undecided: bool,
 ) -> crate::entries::Result<bool> {
     let Some(def) = model.bundles.get(bundle) else {
         return Ok(false);
     };
-    let spec = Spec::of(def, model);
-    let crate::entries::Snapshot { runs, pin: _pin, .. } = spec::snapshot(entries, &spec);
-    let view = View::new(entries, &spec, &runs);
+    let read = match read(c, entries, model, def)? {
+        Read::Rules(r) => r,
+        Read::Unpublished => return Ok(false),
+        Read::Unreadable => return Ok(undecided),
+    };
+    let Reading { spec, runs, key, .. } = &*read;
+    let view = View::new(entries, spec, runs);
     let mut bad = 0u64;
     let mut rules: Vec<Rule> = Vec::new();
     let mut feeds: Vec<u32> = Vec::new();
@@ -95,10 +163,7 @@ pub fn in_bundle(
             rules.push(r.rule);
         }
     }
-    // The effective definition decides which rows the view reads (each member's rule types)
-    // and the matcher's action, so an edit that leaves the runs as they were still misses
-    // (#170).
-    let key = format!("{bundle}|{}|{runs:?}", spec.def_hash);
+    let key = format!("{bundle}|{key}");
     let cached = cache()
         .lock()
         .ok()
@@ -145,7 +210,7 @@ pub fn in_bundle(
         }
     };
     let Ok(patterns) = &*cached else {
-        return Ok(past_cap);
+        return Ok(undecided);
     };
     let ctx = QueryCtx {
         qtype: 1,
