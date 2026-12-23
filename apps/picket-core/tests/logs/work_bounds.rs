@@ -168,8 +168,10 @@ fn retro_pattern_cap_applies_to_kept_blocks_and_counts_omissions() {
             &db,
             &ReplayCaches::new(entries),
             &RV::name_from_log("bad1.example").unwrap(),
+            usize::MAX,
             &mut 0,
         )
+        .unwrap()
         .unwrap();
     assert_eq!(hits.len(), 1, "omissions counted: {}", m.patterns_left_out);
     assert_eq!(m.patterns_left_out, 0);
@@ -218,8 +220,10 @@ fn retro_key_sets_are_complete_or_not_used() {
             &db,
             &ReplayCaches::new(entries),
             &RV::name_from_log("target.example").unwrap(),
+            usize::MAX,
             &mut 0,
         )
+        .unwrap()
         .unwrap();
     assert_eq!(hits.len(), 1, "the key past the loader's limit is still found");
 }

@@ -30,22 +30,25 @@
 //!   are kept (`retro_values`). Only then, if any, the hour's answered records before the run are
 //!   read in pages and their values checked against those hits, with each entry's conditions
 //!   evaluated for the record.
-//! - **Bounded matching:** a step looks each value up once and compiles each matching entry once,
-//!   aggregates its matches as it finds them (per feed run and per alert key, never one per
+//! - **Bounded matching:** a step looks each value up once and compiles a run's entries at it
+//!   once, aggregates its matches as it finds them (per feed run and per alert key, never one per
 //!   match), and counts its work against [`STEP_WORK`]: every index probe and row a value's
 //!   lookup reads, every pattern it tests (hit or miss) and every (record, entry) evaluation. A
 //!   step of the value phases stops after the value that brings its work to the cap, a late or
 //!   record step after the record that does, its cursor there; the next step resumes after it.
-//!   A record whose matching keeps failing is skipped and counted after
-//!   [`super::analysis::MAX_ATTEMPTS`] steps (`analysis_skipped{work="retro"}`), as is an alert
-//!   key whose raise keeps failing (README §2: a bad item never stalls the receiver).
+//!   What it keeps of its lookups is bounded too ([`STEP_BYTES`]): it is dropped when a value needs
+//!   the room, and a record that alone needs more is skipped and counted at once. A record whose
+//!   matching keeps failing is skipped and counted after [`super::analysis::MAX_ATTEMPTS`] steps
+//!   (`analysis_skipped{work="retro"}`), as is an alert key whose raise keeps failing: a bad item
+//!   never stalls the others.
 //! - **Counting:** an added entry counts for a record only if it would block the answer: a block
 //!   rule (not an exception, `$badfilter`, rewrite or host mapping) of a feed and rule type that
 //!   a bundle in the record's profile's `block` list takes (that list as in the record's config
 //!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record, and which no
-//!   exception or `$badfilter` rule of the same feed lifts there. A value the
-//!   edge checks at several stages is checked with each stage's record type, and an entry
-//!   counts once per value. Each match counts in `retro_hits{feed}` at the time of the run, and
+//!   exception or `$badfilter` rule of the same feed lifts there. An exception lifts what the
+//!   compiler lets it, up to its limits on the exceptions of one block and of one feed
+//!   ([`ReplayCaches::local_at`]). A value the edge checks at several stages is checked with each
+//!   stage's record type, and an entry counts once per value. Each match counts in `retro_hits{feed}` at the time of the run, and
 //!   raises `category_answered` (keyed on the feed, the record's device on its edge and the
 //!   registrable domain) for profiles whose
 //!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
@@ -62,8 +65,10 @@ use std::sync::Arc;
 use jiff::{SignedDuration, Timestamp};
 use picket_api::logs::Stage;
 use picket_rules::badfilter::cancels;
+use picket_rules::exclusion::is_local_exception;
+use picket_rules::matcher::Role;
 use picket_rules::rule::PatternSpec;
-use picket_rules::{Kind, Outcome, Rule};
+use picket_rules::{BundleMatcher, Kind, Rule};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -73,10 +78,10 @@ use super::attribution::{Env, stage_str};
 use super::evidence::EvidenceRule;
 use super::partition::{Partition, hour_key};
 use super::record::Rec;
-use super::replay::{ClientCtx, Lifting, ReplayCaches, Value};
+use super::replay::{ClientCtx, ReplayCaches, Value, names_client, row_bytes};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
 use crate::clock::Clock;
-use crate::compiler::source::Row;
+use crate::compiler::source::{Row, cuts};
 use crate::config::model::{BundlePurpose, Model};
 use crate::entries::{Added as AddedBy, Entries, Entry, EntrySource};
 use crate::metrics::outbox::{self, Item};
@@ -107,6 +112,10 @@ const MAX_HIT_VALUES: usize = 50_000;
 /// value phases) or the record (late records, the record phase) it is on, its cursor there; the
 /// next step goes on from there.
 pub const STEP_WORK: usize = 100_000;
+/// Bytes one retro step keeps of the entries, exceptions and matches it finds ([`StepMatch`]). It
+/// forgets what it found for earlier values when a value needs the room; a record that still needs
+/// more is skipped and counted (`analysis_skipped{work="retro"}`).
+const STEP_BYTES: usize = 64 * 1024 * 1024;
 /// Applied runs late records are matched against, at most (newest first).
 const LATE_RUNS: usize = 2_000;
 
@@ -120,6 +129,27 @@ pub struct Added {
     pub raw: String,
     pub line: Option<i64>,
 }
+
+impl Added {
+    /// Bytes it takes, approximately: its rule's text and conditions are part of the line.
+    fn bytes(&self) -> usize {
+        size_of::<Added>()
+            .saturating_add(self.feed.len())
+            .saturating_add(self.raw.len().saturating_mul(4))
+    }
+
+    /// Bytes a list with this entry takes. The [`RunMatcher`] holds the patterns.
+    fn listed_bytes(&self) -> usize {
+        let own = match self.rule.key_kind() {
+            Kind::Pattern | Kind::Regex => 0,
+            _ => self.bytes(),
+        };
+        own.saturating_add(LISTED)
+    }
+}
+
+/// Bytes a list and the index beside it take per entry.
+const LISTED: usize = 128;
 
 /// A run core has seen, with when it saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,7 +443,7 @@ pub struct RunMatcher {
     /// [`RUN_IPS`]; else lookups.
     ip_firsts: Option<HashSet<[u8; 16]>>,
     /// The added block patterns (at most [`RUN_PATTERNS`] in all).
-    patterns: Vec<(Added, PatternSpec)>,
+    patterns: Vec<(Arc<Added>, PatternSpec)>,
     /// Patterns past [`RUN_PATTERNS`], left out.
     pub patterns_left_out: usize,
 }
@@ -498,7 +528,8 @@ impl RunMatcher {
                 }
                 ControlFlow::Continue(())
             })?;
-            m.patterns.extend(kept.into_values());
+            m.patterns
+                .extend(kept.into_values().map(|(a, spec)| (Arc::new(a), spec)));
             m.patterns_left_out = m.patterns_left_out.saturating_add(left_out);
         }
         m.pairs = m.runs.values().map(|r| (r.feed.clone(), r.id)).collect();
@@ -506,21 +537,25 @@ impl RunMatcher {
         Ok(m)
     }
 
-    /// The block entries the runs added that can match `value` (their conditions aside); adds
-    /// the lookup's work to `work` ([`STEP_WORK`]).
+    /// The block entries the runs added that can match `value` (their conditions aside), or `None`
+    /// when a list of them takes more than `room` bytes; adds the lookup's work to `work`
+    /// ([`STEP_WORK`]).
     pub fn entries_for(
         &self,
         c: &Connection,
         caches: &ReplayCaches,
         value: &Value,
+        room: usize,
         work: &mut usize,
-    ) -> crate::entries::Result<Vec<Added>> {
+    ) -> crate::entries::Result<Option<Vec<Arc<Added>>>> {
         let mut out = Vec::new();
+        let mut bytes = 0usize;
         self.visit(c, caches, value, work, &mut |a| {
+            bytes = bytes.saturating_add(a.listed_bytes());
             out.push(a);
-            true
+            bytes <= room
         })?;
-        Ok(out)
+        Ok((bytes <= room).then_some(out))
     }
 
     /// True when some block entry the runs added can match `value` (stops at the first); adds
@@ -549,14 +584,14 @@ impl RunMatcher {
         caches: &ReplayCaches,
         value: &Value,
         work: &mut usize,
-        f: &mut dyn FnMut(Added) -> bool,
+        f: &mut dyn FnMut(Arc<Added>) -> bool,
     ) -> crate::entries::Result<()> {
         if !self.adds {
             return Ok(());
         }
         let mut seen: HashSet<i64> = HashSet::new();
         // Returns false once `f` asks to stop.
-        let mut keep = |a: Added| -> bool {
+        let mut keep = |a: Arc<Added>| -> bool {
             if self.runs.contains_key(&a.run) && blocks(&a.rule) && seen.insert(a.entry) {
                 return f(a);
             }
@@ -578,7 +613,7 @@ impl RunMatcher {
                         *work = work.saturating_add(1);
                         if added_at(i, &e)
                             && let Some(a) = added_from(e)
-                            && !keep(a)
+                            && !keep(Arc::new(a))
                         {
                             stop = true;
                             return ControlFlow::Break(());
@@ -605,7 +640,7 @@ impl RunMatcher {
                         }
                         if added_at(i, &e)
                             && let Some(a) = added_from(e)
-                            && !keep(a)
+                            && !keep(Arc::new(a))
                         {
                             stop = true;
                             return ControlFlow::Break(());
@@ -631,22 +666,32 @@ impl RunMatcher {
     }
 }
 
+/// A run's blocks at one value, with what its feed lifts of them there.
+struct RunBlocks {
+    /// The blocks' entry ids, and whether each turns on who the client was; the first rules of
+    /// `matcher`, in this order.
+    blocks: Vec<(i64, bool)>,
+    /// Its regexes come from replay's one pattern budget.
+    matcher: BundleMatcher,
+}
+
 /// The matching of one step (see the module docs): the runs' additions looked up once per value
-/// and compiled once per entry, every match aggregated into a [`Tally`] as it is found, the work
-/// counted against [`STEP_WORK`].
+/// and compiled once per run and value, every match aggregated into a [`Tally`] as it is found, the
+/// work counted against [`STEP_WORK`] and what is kept against [`STEP_BYTES`].
 struct StepMatch<'a> {
     env: &'a Env<'a>,
     m: &'a RunMatcher,
     /// Per canonical value, the entries that can match it (their conditions aside).
     memo: HashMap<Value, Arc<[Arc<Added>]>>,
-    /// Per entry and canonical value, the entry with what its feed lifts of it there (their
-    /// regexes from replay's one pattern budget).
-    evals: HashMap<(i64, Value), Arc<super::replay::Candidates>>,
-    /// Per run and canonical value, what of the feed can lift its blocks there.
-    lifts: HashMap<(i64, Value), Arc<Lifting>>,
+    /// Per run and canonical value, the run's blocks there.
+    blocks: HashMap<(i64, Value), Arc<RunBlocks>>,
     tally: Tally,
     /// Work done ([`STEP_WORK`]).
     work: usize,
+    /// Bytes `memo` and `blocks` take, approximately.
+    kept: usize,
+    /// Bytes `kept` and the record's matches may take ([`STEP_BYTES`]).
+    max_bytes: usize,
 }
 
 impl<'a> StepMatch<'a> {
@@ -655,78 +700,133 @@ impl<'a> StepMatch<'a> {
             env,
             m,
             memo: HashMap::new(),
-            evals: HashMap::new(),
-            lifts: HashMap::new(),
+            blocks: HashMap::new(),
             tally: Tally::default(),
             work: 0,
+            kept: 0,
+            max_bytes: STEP_BYTES,
         }
     }
 
-    /// The entries that can match `v`, looked up once per step (the lookup's probes, rows and
-    /// pattern tests count as work, at least one).
-    fn entries(&mut self, v: &Value) -> anyhow::Result<Arc<[Arc<Added>]>> {
+    /// The entries that can match `v`, looked up once while they are kept (the lookup's probes, rows
+    /// and pattern tests count as work, at least one). `None`: no room beside `held` bytes.
+    fn entries(&mut self, v: &Value, held: usize) -> anyhow::Result<Option<Arc<[Arc<Added>]>>> {
         let vk = v.canonical();
         if let Some(e) = self.memo.get(&vk) {
-            return Ok(e.clone());
+            return Ok(Some(e.clone()));
         }
         let mut work = 0usize;
-        let found: Arc<[Arc<Added>]> = self
+        let own = vk.heap_bytes().saturating_add(LISTED);
+        let room = self.room(held).saturating_sub(own);
+        let found = self
             .m
-            .entries_for(self.env.c, self.env.caches, &vk, &mut work)?
-            .into_iter()
-            .map(Arc::new)
-            .collect();
+            .entries_for(self.env.c, self.env.caches, &vk, room, &mut work)?;
         self.work = self.work.saturating_add(work.max(1));
+        let Some(found) = found else { return Ok(None) };
+        let bytes = found.iter().map(|a| a.listed_bytes()).sum::<usize>();
+        self.kept = self.kept.saturating_add(own).saturating_add(bytes);
+        let found: Arc<[Arc<Added>]> = found.into();
         self.memo.insert(vk, found.clone());
-        Ok(found)
+        Ok(Some(found))
     }
 
-    /// `entry` with the exceptions and `$badfilter` rules of its feed that can lift it at `value`,
-    /// at the run that added it, compiled once per step.
-    fn eval_of(&mut self, entry: &Added, value: &Value) -> anyhow::Result<Arc<super::replay::Candidates>> {
-        let key = (entry.entry, value.canonical());
-        if let Some(c) = self.evals.get(&key) {
-            return Ok(c.clone());
+    fn room(&self, held: usize) -> usize {
+        self.max_bytes.saturating_sub(self.kept).saturating_sub(held)
+    }
+
+    /// The blocks of `run` among `entries`, those that can match `value`, with the exceptions and
+    /// `$badfilter` rules of its feed that can lift one there, compiled once while they are kept.
+    /// `None`: no room beside `held` bytes.
+    fn blocks_of(
+        &mut self,
+        run: i64,
+        entries: &[Arc<Added>],
+        value: &Value,
+        held: usize,
+    ) -> anyhow::Result<Option<Arc<RunBlocks>>> {
+        let key = (run, value.canonical());
+        if let Some(b) = self.blocks.get(&key) {
+            return Ok(Some(b.clone()));
         }
-        let caches = self.env.caches;
-        let mut rows = vec![Row::alone(entry.feed.clone(), entry.rule.clone(), entry.entry)];
-        let at = (entry.run, key.1.clone());
-        let lifts = match self.lifts.get(&at) {
-            Some(l) => l.clone(),
-            None => {
-                let l = caches.lifting(self.env.c, &entry.feed, entry.run, &key.1, &mut self.work)?;
-                let l = Arc::new(l);
-                self.lifts.insert(at, l.clone());
-                l
-            }
+        let (c, caches) = (self.env.c, self.env.caches);
+        let own: Vec<&Arc<Added>> = entries.iter().filter(|a| a.run == run).collect();
+        let Some(feed) = own.first().map(|a| a.feed.as_str()) else {
+            return Ok(None);
         };
-        rows.extend(lifts.exceptions.iter().cloned());
-        rows.extend(
-            lifts
-                .badfilters
-                .iter()
-                .filter(|b| cancels(&b.rule, &entry.rule))
-                .cloned(),
-        );
-        let versions = vec![0; rows.len()];
-        let matcher = caches.matcher(BundlePurpose::Block, &rows, &versions);
-        let c = Arc::new(super::replay::Candidates {
-            formats: vec![None; rows.len()],
-            rows,
-            matcher,
-            partial: false,
-            left_out: Vec::new(),
-            cuts: HashMap::new(),
-            versions,
-            heads: Vec::new(),
-        });
-        self.evals.insert(key, c.clone());
-        Ok(c)
+        // The matcher copies each rule and indexes it: about the row again.
+        let twice = |n: usize| n.saturating_mul(2);
+        let fixed = key.1.heap_bytes().saturating_add(LISTED);
+        let bytes = twice(own.iter().map(|a| a.bytes()).sum()).saturating_add(fixed);
+        let room = self.room(held);
+        if bytes > room {
+            return Ok(None);
+        }
+        let rules: Vec<&Rule> = own.iter().map(|a| &a.rule).collect();
+        let left = room.saturating_sub(bytes) / 2;
+        let Some(lifts) = caches.lifting(c, feed, run, &key.1, &rules, left, &mut self.work)? else {
+            return Ok(None);
+        };
+        let bytes = bytes.saturating_add(twice(lifts.iter().map(row_bytes).sum()));
+        let blocks = names_clients(&rules, &lifts);
+        let blocks = own.iter().map(|a| a.entry).zip(blocks).collect();
+        let mut rows: Vec<Row> = Vec::with_capacity(own.len().saturating_add(lifts.len()));
+        for a in &own {
+            let mut row = Row::alone(a.feed.clone(), a.rule.clone(), a.entry);
+            row.order.line_no = a.line.unwrap_or(0);
+            rows.push(row);
+        }
+        let excepted = lifts.iter().any(|r| is_local_exception(&r.rule));
+        let local = excepted.then(|| caches.local_at(c, feed, run)).transpose()?;
+        rows.extend(lifts);
+        let mut matcher = caches.matcher(BundlePurpose::Block, &rows, &vec![0; rows.len()]);
+        if let Some(local) = local {
+            matcher = matcher.with_cuts(cuts(&local, &rows));
+        }
+        let b = Arc::new(RunBlocks { blocks, matcher });
+        self.kept = self.kept.saturating_add(bytes);
+        self.blocks.insert(key, b.clone());
+        Ok(Some(b))
     }
 
-    /// Does `entry` count for record `r` at value `value`, checked with record type `vt`? (see
-    /// the module docs).
-    fn counts(&mut self, r: &Rec, entry: &Added, vt: u16, value: &Value) -> anyhow::Result<bool> {
+    /// The entries that count for record `r` (of time `t`) at value `value`, checked with record type
+    /// `vt` (see the module docs). `None`: no room beside `held` bytes.
+    fn matches(
+        &mut self,
+        r: &Rec,
+        t: Timestamp,
+        value: &Value,
+        vt: u16,
+        held: usize,
+    ) -> anyhow::Result<Option<Vec<Arc<Added>>>> {
+        let Some(entries) = self.entries(value, held)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::new();
+        // Per run, the entries that block the value for this record.
+        let mut blocking: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for a in entries.iter() {
+            if self.m.runs.get(&a.run).is_none_or(|run| run.at <= t) {
+                continue;
+            }
+            self.work = self.work.saturating_add(1);
+            if !self.taken(r, a)? {
+                continue;
+            }
+            if !blocking.contains_key(&a.run) {
+                let Some(b) = self.blocks_of(a.run, &entries, value, held)? else {
+                    return Ok(None);
+                };
+                blocking.insert(a.run, b.blocking(&ClientCtx::of(r), value, vt));
+            }
+            if blocking.get(&a.run).is_some_and(|b| b.contains(&a.entry)) {
+                out.push(a.clone());
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Does a bundle in the `block` list of record `r`'s profile take `entry`'s feed and rule type?
+    fn taken(&self, r: &Rec, entry: &Added) -> anyhow::Result<bool> {
         let env = self.env;
         let Some(versions) = super::replay::parse_versions(&r.versions_json) else {
             return Ok(false);
@@ -737,7 +837,7 @@ impl<'a> StepMatch<'a> {
         let Some(profile) = r.profile.as_ref().and_then(|p| cfg.profiles.get(p)) else {
             return Ok(false);
         };
-        let takes = profile.block.iter().any(|b| {
+        Ok(profile.block.iter().any(|b| {
             env.model.bundles.get(b).is_some_and(|def| {
                 def.purpose == BundlePurpose::Block
                     && def.feeds.iter().any(|f| {
@@ -753,61 +853,93 @@ impl<'a> StepMatch<'a> {
                             })
                     })
             })
-        });
-        if !takes {
-            return Ok(false);
-        }
-        // The entry's conditions for this record: `$client`, `$ctag`, `$dnstype` (rules.md §4).
-        let client = ClientCtx::of(r);
-        let cands = self.eval_of(entry, value)?;
-        // A rule that turns on who the client was, which the record doesn't keep, isn't counted.
-        if client.undetermined(&cands) {
-            return Ok(false);
-        }
-        let res = client.eval(&cands, value, vt);
-        Ok(matches!(res.outcome, Outcome::Block))
+        }))
     }
 
     /// Matches answered record `r` against the runs (each run's additions after the record's
     /// event time), testing only `want`ed values. Its matches go into the tally only once the
-    /// whole record is matched, so a record that fails leaves nothing behind.
-    fn record(&mut self, r: &Arc<Rec>, want: &dyn Fn(&Value) -> bool) -> anyhow::Result<()> {
-        let Some(t) = r.time() else { return Ok(()) };
+    /// whole record is matched, so a record that fails leaves nothing behind, nor does one that
+    /// needs more than [`STEP_BYTES`]: false for that.
+    fn record(&mut self, r: &Arc<Rec>, want: &dyn Fn(&Value) -> bool) -> anyhow::Result<bool> {
+        let Some(t) = r.time() else { return Ok(true) };
         if !self.m.runs.values().any(|run| run.at > t) {
-            return Ok(());
+            return Ok(true);
         }
-        let mut found: Vec<(SeenRun, Arc<Added>, Stage, Value)> = Vec::new();
+        let mut found: Vec<(Arc<Added>, Stage, Arc<Value>)> = Vec::new();
         // An entry counts once per value, at the first stage it matches, however many stages the
         // value is checked at.
-        let mut counted: HashSet<(i64, Value)> = HashSet::new();
+        let mut counted: HashMap<Value, HashSet<i64>> = HashMap::new();
+        // Bytes `found` and `counted` take.
+        let mut held = 0usize;
         for (stage, v, vt) in r.checked_values(true) {
             if !want(&v) {
                 continue;
             }
-            for a in self.entries(&v)?.iter() {
-                let Some(run) = self.m.runs.get(&a.run) else {
-                    continue;
-                };
-                if run.at <= t {
-                    continue;
-                }
-                self.work = self.work.saturating_add(1);
-                if self.counts(r, a, vt, &v)? && counted.insert((a.entry, v.canonical())) {
-                    found.push((run.clone(), a.clone(), stage, v.clone()));
+            let mut matches = self.matches(r, t, &v, vt, held)?;
+            if matches.is_none() && self.kept > 0 {
+                self.memo.clear();
+                self.blocks.clear();
+                self.kept = 0;
+                matches = self.matches(r, t, &v, vt, held)?;
+            }
+            let Some(matches) = matches else {
+                return Ok(false);
+            };
+            held = held.saturating_add(v.heap_bytes().saturating_add(LISTED).saturating_mul(2));
+            let v = Arc::new(v);
+            let counted = counted.entry(v.canonical()).or_default();
+            for a in matches {
+                if counted.insert(a.entry) {
+                    held = held.saturating_add(a.listed_bytes());
+                    found.push((a, stage, v.clone()));
                 }
             }
         }
-        for (run, a, stage, v) in found {
-            self.tally.add(self.env.model, &run, &a, r, stage, &v);
+        for (a, stage, v) in found {
+            if let Some(run) = self.m.runs.get(&a.run) {
+                self.tally.add(self.env.model, run, &a, r, stage, &v);
+            }
         }
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Matches `recs` (in rowid order) through `sm`, each record on its own (README §2: a bad item
-/// never stalls the receiver): a record whose matching fails fails the step while it has
+/// Whether each of `blocks` turns on who the client was, itself or through a `$badfilter` rule of
+/// `lifts` on it or on an exception.
+fn names_clients(blocks: &[&Rule], lifts: &[Row]) -> Vec<bool> {
+    let named: Vec<&Rule> = lifts
+        .iter()
+        .map(|r| &r.rule)
+        .filter(|r| r.is_badfilter() && names_client(r))
+        .collect();
+    let cancelled = |r: &Rule| named.iter().any(|b| cancels(b, r));
+    let shared = lifts.iter().any(|r| cancelled(&r.rule));
+    blocks
+        .iter()
+        .map(|r| shared || names_client(r) || cancelled(r))
+        .collect()
+}
+
+impl RunBlocks {
+    /// The entries whose block of `value` stands for `client` and record type `vt`. One that turns on
+    /// who the client was, when the record doesn't keep it, isn't among them.
+    fn blocking(&self, client: &ClientCtx, value: &Value, vt: u16) -> HashSet<i64> {
+        let matches = client.eval_with(&self.matcher, value, vt).matches;
+        matches
+            .iter()
+            .filter(|m| matches!(m.role, Role::Decisive | Role::AlsoMatched))
+            .filter_map(|m| self.blocks.get(m.rule))
+            .filter(|(_, by_name)| client.identity_known || !by_name)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+/// Matches `recs` (in rowid order) through `sm`, each record on its own (a bad item never stalls
+/// the others): a record whose matching fails fails the step while it has
 /// attempts left ([`super::analysis::MAX_ATTEMPTS`], counted across steps), then is skipped and
-/// counted (`analysis_skipped{work="retro"}`). Stops after the record that brings the work to
+/// counted (`analysis_skipped{work="retro"}`), as is at once one that needs more than
+/// [`STEP_BYTES`]. Stops after the record that brings the work to
 /// [`STEP_WORK`] (the test's cap when set). Returns (the last rowid done, whether it stopped
 /// early, records skipped).
 fn match_records(
@@ -828,7 +960,13 @@ fn match_records(
             sm.record(r, &|v| want(r, v))
         }));
         let failed = match one {
-            Ok(Ok(())) => None,
+            Ok(Ok(true)) => None,
+            Ok(Ok(false)) => {
+                tracing::warn!(hour = %hour, edge = %r.edge, boot = %r.boot, seq = r.seq,
+                    "log record skipped by retro-match: too many rules match it");
+                skipped += 1;
+                None
+            }
             Ok(Err(e)) => Some(format!("{e:#}")),
             Err(_) => Some("the retro-match panicked".to_string()),
         };
@@ -1696,8 +1834,8 @@ mod tests {
         };
         let matcher = RunMatcher::load(&c, &entries, &ip_run).unwrap();
         let mut sm = StepMatch::new(&env, &matcher);
-        assert!(sm.entries(&name).unwrap().is_empty());
-        let ip_hits = sm.entries(&ip).unwrap();
+        assert!(sm.entries(&name, 0).unwrap().unwrap().is_empty());
+        let ip_hits = sm.entries(&ip, 0).unwrap().unwrap();
         assert_eq!(
             ip_hits.len(),
             1,
@@ -1725,14 +1863,203 @@ mod tests {
         };
         let matcher = RunMatcher::load(&c, &entries, &dns_run).unwrap();
         let mut sm = StepMatch::new(&env, &matcher);
-        assert!(sm.entries(&ip).unwrap().is_empty());
-        let name_hits = sm.entries(&name).unwrap();
+        assert!(sm.entries(&ip, 0).unwrap().unwrap().is_empty());
+        let name_hits = sm.entries(&name, 0).unwrap().unwrap();
         assert_eq!(
             name_hits.len(),
             1,
             "name lookup must not reuse empty address memo under the same text"
         );
         assert_eq!(name_hits[0].raw, "||3.4^");
+    }
+
+    /// What retro-match finds of a feed whose run 1 added `lines`, for records of profile `p1`.
+    struct OneFeed {
+        c: Connection,
+        caches: ReplayCaches,
+        model: Model,
+        run: SeenRun,
+    }
+
+    impl OneFeed {
+        fn new(lines: &[String]) -> OneFeed {
+            use crate::feeds::testkit;
+            use crate::store::record::tests::run;
+            let c = crate::store::control::tests::db();
+            let entries = testkit::memory(&c).unwrap();
+            let recs = (1u64..)
+                .zip(lines)
+                .map(|(id, l)| testkit::rule(id, &adblock_rule(l), l, run(1)))
+                .collect();
+            testkit::seed(&c, entries.registry(), "f", Some(1), recs).unwrap();
+            c.execute(
+                "INSERT INTO edge_configs(config_id, edge_id, published_at, body_json) VALUES ('ab', 'e1', '', ?1)",
+                [r#"{"profiles": {"p1": {"block": ["b1"]}}}"#],
+            )
+            .unwrap();
+            let mut model = Model::default();
+            let bundle = json!({"id": "b1", "name": "b1", "feeds": [{"feed": "f"}]});
+            model
+                .bundles
+                .insert("b1".into(), serde_json::from_value(bundle).unwrap());
+            OneFeed {
+                c,
+                caches: ReplayCaches::new(entries),
+                model,
+                run: SeenRun {
+                    id: 1,
+                    feed: "f".into(),
+                    at: Timestamp::from_second(1_800_000_000).unwrap(),
+                },
+            }
+        }
+
+        fn matcher(&self) -> RunMatcher {
+            RunMatcher::load(&self.c, &self.caches.entries, &self.run).unwrap()
+        }
+
+        fn env(&self) -> Env<'_> {
+            Env {
+                c: &self.c,
+                caches: &self.caches,
+                model: &self.model,
+            }
+        }
+    }
+
+    fn adblock_rule(text: &str) -> Rule {
+        match picket_rules::classify::classify_adblock_line(text, false) {
+            picket_rules::classify::Line::Items(items) => match items.as_slice() {
+                [picket_rules::classify::Item::Rule(r)] => r.clone(),
+                other => panic!("expected rule, got {other:?}"),
+            },
+            other => panic!("expected rule, got {other:?}"),
+        }
+    }
+
+    /// A record of an answered query for `qname`, before every run.
+    fn answered(qname: &str) -> Arc<Rec> {
+        Arc::new(Rec {
+            edge: "e1".into(),
+            ts: "2026-12-01T10:00:00.000000Z".into(),
+            versions_json: r#"{"config": "ab", "bundles": {}}"#.into(),
+            profile: Some("p1".into()),
+            qname: qname.into(),
+            qtype: "A".into(),
+            decision: "allow".into(),
+            ..Default::default()
+        })
+    }
+
+    /// The blocks retro-match counts are those the compiled feed keeps past the limit of exceptions on
+    /// one block.
+    #[test]
+    fn a_block_past_its_exceptions_counts_as_compiled() {
+        use picket_rules::exclusion::MAX_EXCLUSIONS;
+        let mut lines = vec!["||wide.example^".to_string()];
+        lines.extend((0..=MAX_EXCLUSIONS).map(|i| format!("@@||n{i:04}.wide.example^")));
+        let rules: Vec<Rule> = lines.iter().map(|l| adblock_rule(l)).collect();
+        let feeds = vec!["f"; rules.len()];
+        let mut opts = picket_bundle::compile::CompileOptions::new(
+            picket_rules::BundlePurpose::Block,
+            Some(crate::psl::rules_list()),
+        );
+        opts.feeds = Some(&feeds);
+        let cuts = picket_bundle::compile::compile_rules(&rules, &opts).cuts;
+        let compiled =
+            picket_rules::BundleMatcher::by_feed(picket_rules::BundlePurpose::Block, rules, &feeds)
+                .with_cuts(cuts);
+
+        let feed = OneFeed::new(&lines);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        for (name, blocked) in [
+            ("n0000.wide.example", false),
+            ("n1023.wide.example", false),
+            ("n1024.wide.example", true),
+            ("www.wide.example", true),
+        ] {
+            let edge = compiled
+                .match_dotted(name, &picket_rules::QueryCtx::default())
+                .outcome;
+            assert_eq!(edge == picket_rules::Outcome::Block, blocked, "{name}: {edge:?}");
+            let mut sm = StepMatch::new(&env, &matcher);
+            assert!(sm.record(&answered(name), &|_| true).unwrap());
+            assert_eq!(sm.tally.hits, usize::from(blocked), "{name}");
+        }
+    }
+
+    /// None of the exceptions of a feed with too many applies.
+    #[test]
+    fn a_feed_past_its_exceptions_counts_every_block() {
+        use crate::compiler::source::MAX_LOCAL_EXCEPTIONS;
+        for (n, hits) in [(MAX_LOCAL_EXCEPTIONS, 0), (MAX_LOCAL_EXCEPTIONS + 1, 1)] {
+            let mut lines = vec!["||wide.example^".to_string()];
+            lines.push("@@||ok.wide.example^".into());
+            lines.extend((1..n).map(|i| format!("@@||n{i}.other.example^")));
+            let feed = OneFeed::new(&lines);
+            let (env, matcher) = (feed.env(), feed.matcher());
+            let mut sm = StepMatch::new(&env, &matcher);
+            assert!(sm.record(&answered("ok.wide.example"), &|_| true).unwrap());
+            assert_eq!(sm.tally.hits, hits, "{n} exceptions");
+        }
+    }
+
+    /// `n` blocks that all match `wide.example`, each with an exception of the same text but the last.
+    fn wide(n: usize) -> Vec<String> {
+        let block = |i: usize| format!("/x{i}|wide\\.example$/");
+        let exceptions = (1..n).map(|i| format!("@@{}", block(i - 1)));
+        (0..n).map(block).chain(exceptions).collect()
+    }
+
+    /// A name's blocks share the exceptions that match it: what is kept grows with their number, not
+    /// with each pair of them.
+    #[test]
+    fn blocks_of_one_name_share_its_exceptions() {
+        let kept = |n: usize| {
+            let feed = OneFeed::new(&wide(n));
+            let (env, matcher) = (feed.env(), feed.matcher());
+            let mut sm = StepMatch::new(&env, &matcher);
+            assert!(sm.record(&answered("www.wide.example"), &|_| true).unwrap());
+            assert_eq!(sm.tally.hits, 1, "the block without an exception");
+            let rules: usize = sm.blocks.values().map(|b| b.matcher.rules().len()).sum();
+            assert_eq!(rules, 2 * n - 1);
+            sm.kept
+        };
+        let (few, many) = (kept(50), kept(400));
+        assert!(many < few * 9, "{few} bytes for 50 blocks, {many} for 400");
+    }
+
+    /// A record whose values don't fit together is matched whole, a value at a time. One with a value
+    /// that doesn't fit by itself is skipped and counted, and nothing of it is.
+    #[test]
+    fn a_step_keeps_no_more_than_its_bytes() {
+        let feed = OneFeed::new(&wide(40));
+        let (env, matcher) = (feed.env(), feed.matcher());
+        let rec = |rowid: i64, qname: &str, cname: &[&str]| {
+            let mut r = Rec::clone(&answered(qname));
+            r.rowid = rowid;
+            r.cname = cname.iter().map(|n| n.to_string()).collect();
+            Arc::new(r)
+        };
+        let recs = [
+            rec(1, "a.wide.example", &["b.wide.example", "c.wide.example"]),
+            rec(2, "other.example", &[]),
+            rec(3, "a.wide.example", &["other.example"]),
+        ];
+        let an = super::super::analysis::Analysis::default();
+        let run = |max_bytes: usize| {
+            let mut sm = StepMatch::new(&env, &matcher);
+            sm.max_bytes = max_bytes;
+            let done = match_records(&an, feed.run.at, &mut sm, &recs, &|_, _| true).unwrap();
+            assert!(sm.kept <= max_bytes);
+            (done, sm.tally.hits, sm.kept)
+        };
+        let (done, hits, all) = run(usize::MAX);
+        assert_eq!((done, hits), ((Some(3), false, 0), 4));
+        let (done, hits, _) = run(all / 2);
+        assert_eq!((done, hits), ((Some(3), false, 0), 4), "a value at a time");
+        let (done, hits, _) = run(all / 5);
+        assert_eq!((done, hits), ((Some(3), false, 2), 0), "the wide names don't fit");
     }
 
     #[test]
