@@ -176,8 +176,13 @@ two never open a pull request for the same version:
   `browser-extension/test/ci.test.ts` rejects a mismatch. A security update of those two packages
   still comes from Dependabot, and then needs the image changed in the same PR.
 
-It waits 3 days after a release too. Playwright's registry gives no release dates, so its npm packages
-decide when that group moves.
+Neither bot updates `typescript-native`, the alias (`npm:typescript@…`) of the TypeScript 7 type
+checker in `ui` and `browser-extension`: Dependabot skips `npm:` aliases, and Renovate's npm manager
+is off except for Playwright. It is updated by hand. The weekly dependency health report lists new
+versions, as `typescript`.
+
+Renovate waits 3 days after a release too. Playwright's registry gives no release dates, so its npm
+packages decide when that group moves.
 
 It uses the built-in GitHub token, which can't change files in `.github/workflows`: keep a version it
 should update out of the workflows. The repository must allow **Settings → Actions → General → Allow
