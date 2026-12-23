@@ -3457,6 +3457,19 @@ impl BundleManager {
             .unwrap_or_else(PoisonError::into_inner)
             .ran
             .push(ran);
+        // The heads the config runs with, which a start from disk needs. A staged assignment stores
+        // its config in `state.json` right below, so they are saved first: a stop between the two
+        // still starts the running config, whose own heads and files the record keeps until the
+        // config swap.
+        self.lock_record().push_config(ConfigMaps {
+            hash: t.config_hash.clone(),
+            object: t.object_id.clone(),
+            bundles: stored.clone(),
+            verdict_sets: cfg.verdict_sets.clone(),
+        });
+        if t.assignment.is_some() {
+            self.persist(edge).await;
+        }
         let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
         // A bundle whose layer or retained version the swap drops goes on as a copy that reads the
         // same page files: a later swap that replaces the copy waits for this version too.
@@ -3505,9 +3518,9 @@ impl BundleManager {
         {
             let mut r = self.lock_record();
             r.object = Some(t.object_id.clone());
-            r.bundles = stored.clone();
-            r.verdict_sets = cfg.verdict_sets.clone();
             r.heads.retain(|b, _| stored.contains_key(b));
+            r.bundles = stored;
+            r.verdict_sets = cfg.verdict_sets.clone();
             r.sets.retain(|p, _| cfg.verdict_sets.contains_key(p));
             // The config swap ends every leftover: nothing is held any more (#153 §3.7).
             r.clear_held();
@@ -3516,12 +3529,6 @@ impl BundleManager {
                     e.parts = Some(v);
                 }
             }
-            r.push_config(ConfigMaps {
-                hash: t.config_hash.clone(),
-                object: t.object_id.clone(),
-                bundles: stored,
-                verdict_sets: cfg.verdict_sets.clone(),
-            });
         }
         self.complete_heads(edge, &cfg, cold_ok, &heads);
         // The target is complete: no leftover to go back from, but the one a start from disk
