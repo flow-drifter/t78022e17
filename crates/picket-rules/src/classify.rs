@@ -922,10 +922,11 @@ fn refused_host(pattern: &str, blocks: bool, read: ReadOptions) -> Option<Item> 
     })
 }
 
-/// What goes with a browser rule: the DNS rule of a `$all` block with the options `all`, or a notice
+/// What goes with a browser rule: the DNS rule of a `$all` rule with the options `all`, or a notice
 /// that it applies to most requests.
 fn beside_browser_rule(
     pattern: &str,
+    exception: bool,
     restricted: bool,
     all: Option<DnsOptions>,
     read: ReadOptions,
@@ -933,9 +934,10 @@ fn beside_browser_rule(
     if !restricted && adguard::is_pattern_too_wide(pattern) {
         return Some(Item::Notice(NoticeReason::BroadBrowser));
     }
-    let rule = all_rule(pattern, &all?, read)?;
+    let rule = all_rule(pattern, exception, &all?, read)?;
+    // An important exception undoes blocks of both kinds.
     let in_dns = match rule.is_important() {
-        true => read.important_all_as_dns,
+        true => read.important_all_as_dns || exception && read.all_as_dns,
         false => read.all_as_dns,
     };
     Some(if in_dns {
@@ -946,7 +948,7 @@ fn beside_browser_rule(
 }
 
 /// The item of a network rule, and in `more` what goes with it: a notice, or the DNS rule of a
-/// `$all` rule.
+/// `$all` rule or of an exception `@@||host/`.
 fn classify_network_inner(
     line: &str,
     in_conditional: bool,
@@ -969,14 +971,14 @@ fn classify_network_inner(
         return Item::Error(ErrorReason::Syntax);
     };
     let options = read_options(&text.options, strict);
-    // Only a block of the name may take it as written: no exception or redirect, nor what else a
-    // browser rule may do.
-    let blocks = !text.exception
-        && match &options {
-            OptionsOutcome::Dns(d) => d.spec.dnsrewrite.is_none(),
-            OptionsOutcome::Browser { all, .. } => all.is_some(),
-            _ => false,
-        };
+    // A block of a whole site, or an exception to one: no redirect, nor what else a browser rule may
+    // do. Only the block may take the name as written.
+    let whole = match &options {
+        OptionsOutcome::Dns(d) => d.spec.dnsrewrite.is_none(),
+        OptionsOutcome::Browser { all, .. } => all.is_some(),
+        _ => false,
+    };
+    let blocks = whole && !text.exception;
     read.literal_punycode &= blocks;
     // Check the host before options can reclassify the rule or a path becomes a pattern.
     if let Some(item) = refused_host(&text.pattern, blocks, read) {
@@ -990,7 +992,7 @@ fn classify_network_inner(
         OptionsOutcome::Browser { restricted, all } => {
             let item = browser_item();
             if matches!(item, Item::Rule(_)) {
-                *more = beside_browser_rule(&text.pattern, restricted, all.filter(|_| blocks), read);
+                *more = beside_browser_rule(&text.pattern, text.exception, restricted, all, read);
             }
             return item;
         }
@@ -1013,7 +1015,7 @@ fn classify_network_inner(
         };
     }
     let pattern = adguard::normalize_pattern(&text.pattern);
-    let site = blocks.then(|| root_path_block(&pattern)).flatten();
+    let site = whole.then(|| root_path_block(&pattern)).flatten();
     let form = analyse_pattern(
         site.as_deref().unwrap_or(&pattern),
         text.exception,
@@ -1116,6 +1118,12 @@ fn classify_network_inner(
             spec,
         }
     };
+    // `@@||host/` lifts what browsers block of the site as well; for some browsers alone, it is a DNS
+    // rule as the block is.
+    if text.exception && site.is_some() && !in_conditional {
+        *more = Some(Item::Rule(rule));
+        return browser_item();
+    }
     Item::Rule(rule)
 }
 
@@ -1128,7 +1136,7 @@ fn root_path_block(pattern: &str) -> Option<String> {
 
 /// The DNS rule of a `$all` rule with `opts` whose pattern is a name and nothing more: `||name^`,
 /// or `||name/`.
-fn all_rule(pattern: &str, opts: &DnsOptions, read: ReadOptions) -> Option<Rule> {
+fn all_rule(pattern: &str, exception: bool, opts: &DnsOptions, read: ReadOptions) -> Option<Rule> {
     let site = root_path_block(pattern);
     let name = site.as_deref().unwrap_or(pattern);
     let Form::Keyed {
@@ -1139,6 +1147,11 @@ fn all_rule(pattern: &str, opts: &DnsOptions, read: ReadOptions) -> Option<Rule>
     else {
         return None;
     };
+    let flags = if opts.important {
+        flags.with_important()
+    } else {
+        flags
+    };
     Some(Rule {
         rule_type: RuleType::Dns,
         kind: if opts.badfilter {
@@ -1147,11 +1160,7 @@ fn all_rule(pattern: &str, opts: &DnsOptions, read: ReadOptions) -> Option<Rule>
             Kind::Name
         },
         key: name.reversed(),
-        flags: if opts.important {
-            flags.with_important()
-        } else {
-            flags
-        },
+        flags: if exception { flags.as_exception() } else { flags },
         spec: RuleSpec {
             pattern: Some(pattern_key(pattern)),
             target: opts.badfilter.then_some(Kind::Name),

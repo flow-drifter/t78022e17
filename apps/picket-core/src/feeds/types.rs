@@ -357,13 +357,13 @@ pub struct BareNames {
     pub suffix_samples: Vec<String>,
 }
 
-/// The names of a file's `||name^$all` rules: what `format_options.all_as_dns` and
-/// `important_all_as_dns` block in DNS too, with everything below each name and what has it as a
-/// CNAME target.
+/// The names of a file's `||name^$all` rules, exceptions included: what `format_options.all_as_dns` and
+/// `important_all_as_dns` block or exempt in DNS too, with everything below each name and what has it as
+/// a CNAME target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AllRules {
-    /// Rules without `$important` (`all_as_dns`).
+    /// Rules without `$important`, and exceptions (`all_as_dns`).
     pub names: u64,
     /// Rules with it (`important_all_as_dns`): only an exception that is important too undoes one.
     pub important: u64,

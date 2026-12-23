@@ -188,8 +188,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const mixed = screen.getByRole("region", { name: "Preview of mixed.txt" });
     expect(mixed).toHaveTextContent("gihub.com matches, www.gihub.com does not");
     expect(mixed).toHaveTextContent("2 ignored");
-    expect(mixed).toHaveTextContent(/\$all rules blocked in DNS too\s*4 \(heroagigo\.com…\)/);
-    expect(mixed).toHaveTextContent(/\$important,all rules blocked in browsers only\s*3 \(cloudflare\.net…\)/);
+    expect(mixed).toHaveTextContent(/\$all rules applied in DNS too\s*4 \(heroagigo\.com…\)/);
+    expect(mixed).toHaveTextContent(/\$important,all rules applied in browsers only\s*3 \(cloudflare\.net…\)/);
     expect(mixed).toHaveTextContent("1 single labels or public suffixes, always matched exactly (github.io…)");
     expect(screen.getByRole("region", { name: "Preview of names.txt" })).toHaveTextContent("exaapi.com and www.exaapi.com match");
     expect(screen.queryByRole("region", { name: "Preview of ids.rules" })).toBeNull();

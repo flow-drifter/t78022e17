@@ -571,9 +571,9 @@ export type AlertsSettings = {
 export type AllEdges = 'all';
 
 /**
- * The names of a file's `||name^$all` rules: what `format_options.all_as_dns` and
- * `important_all_as_dns` block in DNS too, with everything below each name and what has it as a
- * CNAME target.
+ * The names of a file's `||name^$all` rules, exceptions included: what `format_options.all_as_dns` and
+ * `important_all_as_dns` block or exempt in DNS too, with everything below each name and what has it as
+ * a CNAME target.
  */
 export type AllRules = {
     /**
@@ -585,7 +585,7 @@ export type AllRules = {
      */
     important_samples?: Array<string>;
     /**
-     * Rules without `$important` (`all_as_dns`).
+     * Rules without `$important`, and exceptions (`all_as_dns`).
      */
     names?: number;
     /**
@@ -4645,9 +4645,10 @@ export type FormatInfoList = Array<FormatInfo>;
 export type FormatOptions = {
     /**
      * `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
-     * CNAME target in DNS too, not in browsers alone. Rules with `$important` have their own option,
-     * and rules with a path or another option (`$all,domain=…`, `$third-party`) stay browser rules.
-     * Each run counts the rules in `all_rules`.
+     * CNAME target in DNS too, not in browsers alone, and `@@||name^$all` exempts them there. Rules with
+     * `$important` have their own option, but either turns on an exception with it. Rules with a path or
+     * another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run counts the rules in
+     * `all_rules`.
      */
     all_as_dns?: boolean | null;
     /**

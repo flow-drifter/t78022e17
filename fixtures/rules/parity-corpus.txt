@@ -714,7 +714,7 @@ r @@||ok.root.test/
 r ||path.test/ads
 e root.test block
 e www.root.test block
-e ok.root.test block
+e ok.root.test exception
 e notroot.test none
 e cdn.test block
 e row.test block

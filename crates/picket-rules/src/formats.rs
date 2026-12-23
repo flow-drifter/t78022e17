@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 6;
+pub const PARSER_VERSION: i64 = 7;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -80,8 +80,9 @@ pub struct ReadOptions {
     /// `adblock`, `hosts` and `plain` lists. Otherwise the name is skipped and counted
     /// ([`classify::WarnReason::InvalidPunycode`]). `strict_hostnames` refuses it either way.
     pub literal_punycode: bool,
-    /// Whether `||name^$all`, with `$badfilter` or not, is a DNS rule besides a browser rule.
-    /// Otherwise it is counted ([`ParseStats::all_rules`]).
+    /// Whether `||name^$all`, with `$badfilter` or not, and an exception written so, with `$important`
+    /// or not, is a DNS rule besides a browser rule. Otherwise it is counted
+    /// ([`ParseStats::all_rules`]).
     pub all_as_dns: bool,
     /// The same for `||name^$important,all`, which an ordinary exception doesn't undo.
     pub important_all_as_dns: bool,
@@ -233,10 +234,11 @@ impl BareNames {
 
 /// The names of a file's `||name^$all` rules: what browsers block, and DNS too with
 /// [`ReadOptions::all_as_dns`] or, for those with `$important`, [`ReadOptions::important_all_as_dns`].
+/// Exceptions count, as an allow bundle allows their names, and all as those without `$important`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AllRules {
-    /// Rules without `$important`.
+    /// Rules without `$important`, and exceptions.
     pub names: u64,
     /// Rules with it, which an exception without it doesn't undo.
     pub important: u64,
@@ -252,7 +254,7 @@ impl AllRules {
         if rule.is_badfilter() {
             return;
         }
-        let (count, samples) = if rule.is_important() {
+        let (count, samples) = if rule.is_important() && !rule.is_exception() {
             (&mut self.important, &mut self.important_samples)
         } else {
             (&mut self.names, &mut self.samples)
@@ -827,7 +829,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (6, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (7, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -982,7 +984,8 @@ mod tests {
             "||host.example.com/$third-party",
             "||host.example.com/$dnsrewrite=192.0.2.1",
             "||192.0.2.1/",
-            "@@||host.example.com/",
+            "@@||host.example.com/$third-party",
+            "@@||host.example.com/ads",
             "|https://host.example.com/ads/",
             "https://host.example.com/a/",
             "host.example.com/",
@@ -1183,7 +1186,8 @@ mod tests {
             "|https://host.example.com^$all",
             "host.example.com^$all",
             "||192.0.2.1^$all",
-            "@@||host.example.com^$all",
+            "@@||host.example.com^$all,third-party",
+            "@@||host.example.com/ads$all",
             "||host.example.com^$all,domain=~example.org",
             "||host.example.com^$all,third-party",
             "||host.example.com^$all,to=~cloudflare.net",
@@ -1239,6 +1243,81 @@ mod tests {
                 let stored = Rule::from_stored("dns", r.kind.as_str(), &r.key, r.flags.0, &r.value_json());
                 assert_eq!(stored.as_ref(), Ok(r));
             }
+        }
+    }
+
+    /// `@@||name/` and, with `all_as_dns`, `@@||name^$all` are read as the blocks they undo.
+    #[test]
+    fn exceptions_are_read_as_the_blocks_of_their_form() {
+        use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
+        let rules = |text: &str, options: ReadOptions| -> Vec<Rule> {
+            let (entries, stats) = read(Format::Adblock, options, text);
+            assert_eq!(stats.errors, 0, "{text}");
+            entries
+                .into_iter()
+                .map(|e| e.rule)
+                .filter(|r| r.rule_type == RuleType::Dns)
+                .collect()
+        };
+        let sub = |rules: Vec<Rule>| {
+            BundleMatcher::new(BundlePurpose::Block, rules)
+                .match_dotted("x.a.example.com", &Default::default())
+                .outcome
+        };
+        for (block, exception, want) in [
+            ("^$all", "^$all", Outcome::Exception),
+            ("/$all", "^$all", Outcome::Exception),
+            ("^$all,important", "^$all", Outcome::Block),
+            ("^$all,important", "^$important,all", Outcome::Exception),
+            ("/", "/", Outcome::Exception),
+            ("/$important", "/", Outcome::Block),
+            ("/$important", "/$important", Outcome::Exception),
+            ("^", "/", Outcome::Exception),
+            ("^", "/$dnstype=AAAA", Outcome::Block),
+        ] {
+            let text = format!("||a.example.com{block}\n@@||a.example.com{exception}");
+            let read = rules(&text, as_dns());
+            assert_eq!(read.len(), 2, "{text}");
+            for r in &read {
+                let stored = Rule::from_stored("dns", r.kind.as_str(), &r.key, r.flags.0, &r.value_json());
+                assert_eq!(stored.as_ref(), Ok(r));
+            }
+            assert_eq!(sub(read), want, "{text}");
+        }
+        // Without the option neither `$all` rule acts in DNS, and a cancelled exception undoes nothing.
+        let all = "||a.example.com^\n@@||a.example.com^$all\n";
+        assert_eq!(sub(rules(all, ReadOptions::default())), Outcome::Block);
+        for (text, undone) in [("^$all", "$all,badfilter"), ("/", "/$badfilter")] {
+            let undone = undone.trim_start_matches('/');
+            let form = text.trim_end_matches("$all");
+            let text = format!("||a.example.com^\n@@||a.example.com{text}\n@@||a.example.com{form}{undone}");
+            assert_eq!(sub(rules(&text, as_dns())), Outcome::Block, "{text}");
+        }
+        // With one option on, an exception is read where it can undo a block that is.
+        let one = |all, important| ReadOptions {
+            all_as_dns: all,
+            important_all_as_dns: important,
+            ..ReadOptions::default()
+        };
+        for (exception, all, important) in [("^$all", true, false), ("^$important,all", true, true)] {
+            let line = format!("@@||a.example.com{exception}");
+            assert_eq!(!rules(&line, one(true, false)).is_empty(), all, "{line}");
+            assert_eq!(!rules(&line, one(false, true)).is_empty(), important, "{line}");
+            assert_eq!(rules(&line, one(false, false)), [], "{line}");
+        }
+        // For some browsers alone, `||name/` blocks in DNS and its exception counts there too.
+        let text = "!#if env_mobile\n||a.example.com/\n@@||a.example.com/\n!#endif";
+        assert_eq!(sub(rules(text, as_dns())), Outcome::Exception);
+        // Each stays a browser rule too, and the option's count has the one it applies to.
+        for (exception, counted) in [
+            ("@@||a.example.com^$all", 1),
+            ("@@||a.example.com^$important,all", 1),
+            ("@@||a.example.com/", 0),
+        ] {
+            let (entries, stats) = read(Format::Adblock, as_dns(), exception);
+            let types: Vec<_> = entries.iter().map(|e| e.rule.rule_type).collect();
+            assert_eq!(types, [RuleType::Browser, RuleType::Dns], "{exception}");
+            assert_eq!(stats.all_rules.names, counted, "{exception}");
         }
     }
 

@@ -123,8 +123,8 @@ An export writes a row that blocks with one of the other addresses as `0.0.0.0 n
 a manual feed too.
 
 One slash after a name says nothing more than the name: `0.0.0.0 millida.net/`, `millida.net/` in a
-Plain or Hosts list, and `||millida.net/` block `millida.net`. `||host/ads`, `@@||host/` and URLs keep
-their meaning.
+Plain or Hosts list, and `||millida.net/` block `millida.net`. `@@||millida.net/` exempts it, in DNS and
+in browsers. `||host/ads` and URLs keep their meaning.
 
 ## Names that are not valid Punycode
 
@@ -161,8 +161,10 @@ look at the names: the preview of a provider's file and the feed's settings have
 each kind, with examples.
 
 Only `||name^$all` and `||name^$important,all` count, in either order. A rule with a path, a wildcard, a
-port or any other option (`$all,domain=…`, `$third-party`, `$xhr`), an exception, and a rule between
-`!#if` and `!#endif` stay in browsers. `||name^$all,badfilter` takes back the rule it names.
+port or any other option (`$all,domain=…`, `$third-party`, `$xhr`), and a rule between `!#if` and
+`!#endif` stay in browsers. `||name^$all,badfilter` takes back the rule it names. An exception
+`@@||name^$all` counts with `all_as_dns` as well: it exempts the name in DNS too, and in an allow bundle
+it allows it. `@@||name^$important,all` undoes blocks of both kinds, so either option turns it on.
 
 ## Which format a list has
 
