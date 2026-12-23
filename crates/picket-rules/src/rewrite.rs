@@ -346,6 +346,14 @@ pub enum RewriteAnswer {
     Records(Vec<(u16, RewriteValue)>),
 }
 
+impl DnsRewrite {
+    /// True when the rewrite answers alone where it comes first: a CNAME, or an rcode other than
+    /// NOERROR ([`merge_rewrites`]).
+    pub fn answers_alone(&self) -> bool {
+        self.cname.is_some() || self.rcode != rcodes::NOERROR
+    }
+}
+
 /// Merges the rewrites left, in order: the first CNAME or non-NOERROR rewrite answers alone;
 /// otherwise every value merges (AdGuard Home `processDNSRewrites`). Returns the answer and the
 /// indices (into `left`) of the rules that shaped it.

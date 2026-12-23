@@ -3984,6 +3984,12 @@ export type Explanation = {
      */
     partial: boolean;
     represents: Represents;
+    /**
+     * True when two or more matching rewrites could answer and it isn't known which does, so the
+     * outcome and the roles can be wrong: the order is stored with a built version, and core has none
+     * of the evaluated content, or can no longer read it.
+     */
+    rewrite_order_unknown: boolean;
     step?: string | null;
 };
 

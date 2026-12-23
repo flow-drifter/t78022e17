@@ -33,6 +33,10 @@ export type StepKind = "special_name" | "forward_zone" | "allow_bundle" | "block
 export const PARTIAL_EXPLANATION =
   "This bundle has too many wildcard and regular expression rules to check here. None of them was checked, so the result can be wrong.";
 
+/** What to say of an Explain answer whose `rewrite_order_unknown` is true. */
+export const REWRITE_ORDER_UNKNOWN =
+  "Several rewrite rules match, and which one answers is only known for a published version that Core can still read. The result shown can be wrong.";
+
 /** How a bundle's built version relates to what Explain read (current feed content). */
 export type Built = BuiltMatch;
 

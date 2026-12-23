@@ -40,6 +40,7 @@ function makeExplanation(
     represents: { kind: "current_feeds", head: null, built_at: null },
     matches,
     partial: false,
+    rewrite_order_unknown: false,
     block_cancelled_in: blockCancelledIn,
   };
 }

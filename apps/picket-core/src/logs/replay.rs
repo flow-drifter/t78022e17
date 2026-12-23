@@ -46,12 +46,14 @@ use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_copies};
 use picket_rules::name::OwnedName;
+use picket_rules::order::MatchOrder;
 use picket_rules::rule::{PatternForm, PatternSpec};
 use picket_rules::{BundleMatcher, Kind, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::compile::{LeftOutRules, standing};
+use crate::compiler::rewrite_order::RewriteOrders;
 use crate::compiler::source::{
     LocalByFeed, MAX_LOCAL_EXCEPTIONS, OrderKey, Row, View, badfilter_effects, cuts, matcher_by_feed,
 };
@@ -78,6 +80,8 @@ pub const PATTERN_ROW_BYTES: usize = 64 * 1024 * 1024;
 const LOCAL_ENTRIES: usize = 32;
 /// Memory of the feed runs' own exceptions kept ([`ReplayCaches::local_at`]).
 const RUN_LOCAL_BYTES: usize = 128 * 1024 * 1024;
+/// Memory of the versions' rewrite orders kept ([`ReplayCaches::rewrite_orders`]).
+const REWRITE_ORDER_BYTES: usize = 16 * 1024 * 1024;
 /// Published configs and versions kept; re-read after [`META_TTL`] so retention is seen.
 const META_ENTRIES: usize = 512;
 const META_TTL: Duration = Duration::from_secs(300);
@@ -870,14 +874,16 @@ pub struct Candidates {
     pub formats: Vec<Option<String>>,
     pub matcher: BundleMatcher,
     /// Some rules couldn't be read or were cut by a cap (a feed run with too many patterns, more
-    /// than [`MAX_CANDIDATES`] rules for the value, more parts than replay reads): the result may
-    /// miss them, so the attribution is `incomplete` and skips the self-check (core.md §6).
+    /// than [`MAX_CANDIDATES`] rules for the value, more parts than replay reads), or the version's
+    /// order of two rewrites for the value couldn't: the result may miss them, so the attribution is `incomplete` and skips the self-check (core.md §6).
     pub partial: bool,
     /// The rows (indices) the version's compile left out, which match nothing: past the pattern budget
     /// ([`ReplayCaches::admission_cut`]) or one of its limits ([`ReplayCaches::past_limits`]).
     pub left_out: Vec<usize>,
     /// The blocks (indices) that carry only part of their feed's exceptions ([`cuts`]).
     pub cuts: HashMap<usize, String>,
+    /// The rewrites' orders in the version they were read at, where which one answers turns on it.
+    pub orders: HashMap<usize, MatchOrder>,
     /// Which of `heads` each row was read at.
     pub versions: Vec<usize>,
     /// The heads of the versions the rows come from, for a bundle whose feeds keep their
@@ -899,6 +905,7 @@ impl Candidates {
         let mut formats = Vec::new();
         let mut left_out = Vec::new();
         let mut cuts = HashMap::new();
+        let mut orders = HashMap::new();
         let mut versions = Vec::new();
         for (i, r) in self.rows.iter().enumerate() {
             if drop(r) {
@@ -910,6 +917,9 @@ impl Candidates {
             if let Some(cut) = self.cuts.get(&i) {
                 cuts.insert(rows.len(), cut.clone());
             }
+            if let Some(order) = self.orders.get(&i) {
+                orders.insert(rows.len(), *order);
+            }
             rows.push(r.clone());
             formats.push(self.formats.get(i).cloned().flatten());
             versions.push(self.versions.get(i).copied().unwrap_or(0));
@@ -918,6 +928,11 @@ impl Candidates {
             .matcher(purpose, &rows, &versions)
             .with_rules_left_out(left_out.iter().copied())
             .with_cuts(cuts.clone());
+        let matcher = if orders.is_empty() {
+            matcher
+        } else {
+            matcher.with_rewrite_orders(&orders)
+        };
         Candidates {
             rows,
             formats,
@@ -925,6 +940,7 @@ impl Candidates {
             partial: self.partial,
             left_out,
             cuts,
+            orders,
             versions,
             heads: self.heads.clone(),
         }
@@ -995,6 +1011,8 @@ pub struct ReplayCaches {
     /// Per version (bundle, head), the rules its limits on entities and conditions leave out
     /// ([`ReplayCaches::past_limits`]).
     limits: Mutex<Lru<(String, String), Arc<LeftOutRules>>>,
+    /// Per version (bundle, head), its rewrites' stored orders ([`ReplayCaches::rewrite_orders`]).
+    orders: Mutex<Lru<(String, String), Arc<RewriteOrders>>>,
     /// Each regex's resident cost ([`picket_rules::matcher::regex_source_cost`]; `None`: it
     /// doesn't build), for the admissions.
     costs: Mutex<Lru<String, Option<usize>>>,
@@ -1029,6 +1047,7 @@ impl ReplayCaches {
             locals: Mutex::new(Lru::new(LOCAL_ENTRIES, usize::MAX)),
             run_locals: Mutex::new(Lru::new(LOCAL_ENTRIES, RUN_LOCAL_BYTES)),
             limits: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
+            orders: Mutex::new(Lru::new(META_ENTRIES, REWRITE_ORDER_BYTES)),
             costs: Mutex::new(Lru::new(COST_ENTRIES, COST_BYTES)),
             hits: Default::default(),
             misses: Default::default(),
@@ -1065,6 +1084,9 @@ impl ReplayCaches {
             m.clear();
         }
         if let Ok(mut m) = self.limits.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.orders.lock() {
             m.clear();
         }
         if let Ok(mut m) = self.costs.lock() {
@@ -1119,6 +1141,25 @@ impl ReplayCaches {
             m.insert(k, l.clone(), bytes.min(RUN_LOCAL_BYTES));
         }
         Ok(l)
+    }
+
+    /// The order version `v` answers its rewrites in; `None` when it can't be read.
+    fn rewrite_orders(&self, c: &Connection, v: &VersionInfo) -> Result<Option<Arc<RewriteOrders>>> {
+        let k = (v.bundle.clone(), v.head_id.clone());
+        if let Ok(mut m) = self.orders.lock()
+            && let Some(o) = m.get(&k)
+        {
+            return Ok(Some(o));
+        }
+        let local = self.local(c, v)?;
+        let cut = local.as_ref().and_then(|l| l.rich_cut.as_ref());
+        let Some(o) = RewriteOrders::of(c, &self.entries, v, cut)?.map(Arc::new) else {
+            return Ok(None);
+        };
+        if let Ok(mut m) = self.orders.lock() {
+            m.insert(k, o.clone(), o.weight().saturating_add(1024));
+        }
+        Ok(Some(o))
     }
 
     /// The indices of the rules among `rows`, read at version `v`, that its compile left out for
@@ -2355,13 +2396,28 @@ pub fn candidates(
         }
         matcher = matcher.with_cuts(cut.clone());
     }
+    let mut partial = g.partial;
+    let mut orders = HashMap::new();
+    if matcher.rewrite_order_matters(0..rows.len()) {
+        for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.rule.is_rewrite()) {
+            let Some(v) = versions.get(i).and_then(|&n| g.versions.get(n)) else {
+                continue;
+            };
+            match caches.rewrite_orders(c, v)? {
+                Some(stored) => orders.extend(stored.get(row).map(|o| (i, o))),
+                None => partial = true,
+            }
+        }
+        matcher = matcher.with_rewrite_orders(&orders);
+    }
     let cands = Arc::new(Candidates {
         rows,
         formats,
         matcher,
-        partial: g.partial,
+        partial,
         left_out,
         cuts: cut,
+        orders,
         versions,
         heads: g.versions.iter().map(|v| v.head_id.clone()).collect(),
     });
