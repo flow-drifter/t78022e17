@@ -48,8 +48,8 @@ fn replace_blocks() {
 fn held(env: &[(&str, &str)]) -> usize {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "replaced_shards_go_back_to_the_system", "--nocapture"])
-        .env_remove("GLIBC_TUNABLES")
-        .env_remove("MALLOC_MMAP_THRESHOLD_")
+        // Only the unit's settings: any other of glibc's in the environment could change the result.
+        .env_clear()
         .envs(env.iter().copied())
         .env(CHILD, "1")
         .output()
