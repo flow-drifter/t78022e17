@@ -313,7 +313,7 @@ function activationSummaryText(open: boolean, resolvedByHand: boolean, clearedBy
   }
   if (resolvedByHand) return "Resolved manually.";
   if (clearedByEdgeDeleted) return "Deleting the gateway cleared this alert automatically.";
-  return "The gateway runs this version or its replacement, or no longer needs it. Core resolved this alert automatically.";
+  return "The gateway ran this version or its replacement, or no longer needed it. Core resolved this alert automatically.";
 }
 
 function alertStateLabel(open: boolean, resolvedByHand: boolean, short = false): string {

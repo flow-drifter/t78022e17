@@ -79,7 +79,8 @@ diagnosis.
 - A kill mid-attempt also fails the next attempt on those targets with stage `killed`.
   - The failure names the config when the config changes. Otherwise it names the first bundle or
     verdict set whose head changes. So `edge_activation_failed` stays open until that head or its
-    replacement runs, not just until a heartbeat names the same config.
+    replacement runs, or core no longer names one for the edge, not just until a heartbeat names the
+    same config.
   - `have.activation` shows `retrying` or `blocked`, so the rollout status shows it too.
   - Another object with the same targets (a flush request, a release offer) reports nothing new.
 
