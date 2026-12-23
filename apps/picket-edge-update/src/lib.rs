@@ -72,6 +72,7 @@ pub mod result;
 pub mod snapshot;
 pub mod system;
 pub mod systemd;
+pub mod uninstall;
 pub mod units;
 pub mod update;
 

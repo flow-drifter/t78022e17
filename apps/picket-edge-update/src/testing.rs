@@ -614,6 +614,29 @@ impl System for FakeSystem {
             .ok_or_else(|| RunError::Io(io::Error::other("no units output registered")))
     }
 
+    /// The release's programs do nothing but succeed; `userdel` deletes the user and its group.
+    /// [`FakeSystem::fail`] matches `<program> <args>`.
+    fn run(&self, program: &Path, args: &[&str], user: Option<(u32, u32)>) -> io::Result<CmdOutput> {
+        let name = program.file_name().unwrap_or_default().to_string_lossy();
+        let line = format!("{name} {}", args.join(" "));
+        let by = user.map(|(u, g)| format!(" as {u}:{g}")).unwrap_or_default();
+        self.st.borrow_mut().calls.push(format!("{line}{by}"));
+        if program.is_absolute() && !program.is_file() {
+            return Err(io::Error::from(io::ErrorKind::NotFound));
+        }
+        if self.take_failure(&line) {
+            return out(1, "", "injected failure");
+        }
+        if let ("userdel", [account]) = (&*name, args) {
+            for db in ["/etc/passwd", "/etc/group"] {
+                let text = std::fs::read_to_string(self.real(db))?;
+                let kept = text.lines().filter(|l| !l.starts_with(&format!("{account}:")));
+                std::fs::write(self.real(db), kept.map(|l| format!("{l}\n")).collect::<String>())?;
+            }
+        }
+        out(0, "", "")
+    }
+
     fn is_root(&self) -> bool {
         self.st.borrow().is_root
     }

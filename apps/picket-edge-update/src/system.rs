@@ -70,6 +70,9 @@ pub trait System {
     /// Runs `<exe> units` as root: 10 s timeout, 1 MiB output cap (edge.md §14
     /// step 3). Returns stdout of a successful run.
     fn run_units(&self, exe: &Path) -> Result<Vec<u8>, RunError>;
+    /// Runs `program`, as `user` (a UID and GID, with no other group) if given: one of the
+    /// release's own programs, or a system tool. `Err` only if it couldn't run or timed out.
+    fn run(&self, program: &Path, args: &[&str], user: Option<(u32, u32)>) -> io::Result<CmdOutput>;
     /// Effective UID 0.
     fn is_root(&self) -> bool;
     /// The system was booted with systemd (`/run/systemd/system` is a directory, as `sd_booted`).
@@ -110,6 +113,8 @@ pub const SAFE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/
 /// Timeouts and caps for the commands the real system runs.
 pub const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(300);
 pub const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+/// For [`System::run`]: `remove-ap-guards` may wait a minute or two for each access point.
+pub const RUN_TIMEOUT: Duration = Duration::from_secs(1800);
 pub const MODEL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UNITS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UNITS_OUTPUT_CAP: usize = 1024 * 1024;
@@ -217,6 +222,19 @@ impl System for RealSystem {
             ))));
         }
         Ok(out.stdout)
+    }
+
+    fn run(&self, program: &Path, args: &[&str], user: Option<(u32, u32)>) -> io::Result<CmdOutput> {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = tool(&program.to_string_lossy());
+        cmd.args(args);
+        if let Some((uid, gid)) = user {
+            // As root, std also clears the supplementary groups.
+            cmd.uid(uid).gid(gid);
+        }
+        run_bounded(cmd, RUN_TIMEOUT, OUTPUT_CAP)
+            .map(to_output)
+            .map_err(run_err_to_io)
     }
 
     fn is_root(&self) -> bool {

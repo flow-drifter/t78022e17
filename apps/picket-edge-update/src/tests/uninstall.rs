@@ -1,0 +1,317 @@
+//! `picket-edge-update uninstall`: the order of its steps, a failure and a crash at each, and what
+//! it must leave alone.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use super::mode;
+use crate::testing::{Crash, World, mkdir_mode, write_mode};
+use crate::uninstall::{UninstallOptions, uninstall};
+use crate::units::{EDGE, HELPER};
+
+/// Every path below the fake root with its kind and contents, but not the parents of units.
+fn tree(w: &World) -> BTreeMap<PathBuf, String> {
+    fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<PathBuf, String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let what = if m.is_dir() {
+                walk(&p, base, out);
+                "dir".to_owned()
+            } else if m.is_symlink() {
+                format!("-> {}", std::fs::read_link(&p).unwrap().display())
+            } else {
+                String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned()
+            };
+            out.insert(p.strip_prefix(base).unwrap().to_path_buf(), what);
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(&w.real("/"), &w.real("/"), &mut out);
+    out
+}
+
+/// A gateway before and after the install, with an SSD and things beside Picket's.
+fn installed() -> (World, BTreeMap<PathBuf, String>) {
+    let w = World::new();
+    write_mode(w.real("/volume1/photo"), "mine", 0o644);
+    write_mode(w.real("/etc/systemd/system/picket-core.service"), "other", 0o644);
+    write_mode(w.real("/run/xtables.lock"), "", 0o600);
+    for b in crate::release::BINARIES {
+        w.write_src_binary("/src", b, format!("#!{b} 1.4.0\n"));
+    }
+    std::fs::remove_dir_all(w.real("/data/picket")).unwrap();
+    let before = tree(&w);
+    mkdir_mode(&w.root, "/data/picket/etc", 0o755);
+    w.write_edge_json(Some("/volume1/.picket"));
+    w.install("1.4.0", false).unwrap();
+    w.sys.set_owner("/run/xtables.lock", 0, 881);
+    write_mode(w.real("/data/picket/var/state.json"), "{}", 0o640);
+    write_mode(w.real("/volume1/.picket/spool/log"), "queries", 0o640);
+    w.sys.clear_calls();
+    (w, before)
+}
+
+fn run(w: &World, opts: UninstallOptions) -> (Result<(), String>, String) {
+    let mut text = String::new();
+    let r = uninstall(&w.root, &w.sys, &opts, &mut |l| {
+        text.push_str(l);
+        text.push('\n');
+    });
+    (r.map_err(|e| e.to_string()), text)
+}
+
+fn yes() -> UninstallOptions {
+    UninstallOptions {
+        yes: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_preview_names_everything_and_changes_nothing() {
+    let (w, _) = installed();
+    let before = tree(&w);
+    let (r, text) = run(&w, UninstallOptions::default());
+    r.unwrap();
+    assert_eq!(tree(&w), before);
+    assert_eq!(
+        w.sys.calls(),
+        [
+            "picket-edge cleanup-unifi --include-profile-objects as 880:880",
+            "picket-edge remove-ap-guards as 880:880",
+        ]
+    );
+    for want in [
+        "/etc/systemd/system/picket-edge.service",
+        "/volume1/.picket",
+        "/data/picket/var",
+        "/data/picket\n",
+        "user and group picket-helper",
+        "UniFi's own resolver answers",
+        "Nothing was changed",
+    ] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    w.sys.fail("picket-edge remove-ap-guards", 1);
+    let (r, _) = run(&w, UninstallOptions::default());
+    assert!(r.unwrap_err().contains("would stop"));
+    assert_eq!(tree(&w), before);
+}
+
+#[test]
+fn it_restores_the_state_before_the_install_in_an_order_that_keeps_dns_working() {
+    let (w, before) = installed();
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    assert_eq!(tree(&w), before, "{text}");
+    assert_eq!(w.sys.owner_of("/run/xtables.lock"), (0, 0));
+    assert_eq!(mode(&w.real("/run/xtables.lock")), 0o600);
+    let calls: Vec<String> = w
+        .sys
+        .calls()
+        .into_iter()
+        .filter(|c| !c.starts_with("checkpoint "))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "systemctl start picket-edge-helper.service",
+            "picket-edge-helper dns-bypass on",
+            "systemctl disable --now picket-edge-accounts.service",
+            "systemctl disable --now picket-edge-timesync.path",
+            "systemctl disable --now picket-edge-timesync.service",
+            "systemctl disable --now picket-edge-update.path",
+            "systemctl stop picket-edge-update.service",
+            "systemctl disable --now picket-edge.service",
+            "picket-edge cleanup-unifi --include-profile-objects --yes as 880:880",
+            "picket-edge remove-ap-guards --yes as 880:880",
+            "systemctl disable --now picket-edge-helper.service",
+            "picket-edge-helper remove --state-dir /data/picket/helper",
+            "chown /run/xtables.lock 0:0",
+            "systemctl daemon-reload",
+            "userdel picket-helper",
+            "userdel picket",
+        ]
+    );
+    // Again: nothing to do, and nothing run.
+    w.sys.clear_calls();
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    assert!(text.contains("nothing to remove"), "{text}");
+    assert_eq!(w.sys.calls(), Vec::<String>::new());
+    assert_eq!(tree(&w), before);
+}
+
+/// Each step fails once: the run stops with the program that finishes the job still there, and the
+/// next run leaves the state before the install.
+#[test]
+fn a_failure_at_any_step_is_finished_by_the_next_run() {
+    // (the step, whether the units and the edge's data must still be there after it failed)
+    for (step, kept) in [
+        ("systemctl start picket-edge-helper.service", true),
+        ("picket-edge-helper dns-bypass on", true),
+        ("systemctl stop picket-edge-update.service", true),
+        ("systemctl disable --now picket-edge.service", true),
+        ("picket-edge cleanup-unifi", true),
+        ("picket-edge remove-ap-guards", true),
+        ("systemctl disable --now picket-edge-helper.service", true),
+        ("picket-edge-helper remove", true),
+        ("systemctl daemon-reload", false),
+        ("userdel picket-helper", false),
+        ("userdel picket", false),
+    ] {
+        let (w, before) = installed();
+        w.sys.fail(step, 1);
+        let (r, _) = run(&w, yes());
+        r.expect_err(step);
+        assert!(w.exists("/data/picket/bin/1.4.0/picket-edge-update"), "{step}");
+        if kept {
+            assert!(w.exists("/data/picket/var/state.json"), "{step}");
+            assert!(w.exists("/volume1/.picket/spool/log"), "{step}");
+            assert!(
+                w.unit_text(EDGE).is_some() && w.unit_text(HELPER).is_some(),
+                "{step}"
+            );
+        }
+        if step.starts_with("picket-edge-helper dns-bypass") {
+            assert_eq!(w.sys.state(EDGE), "active", "DNS would stop with it");
+        }
+        let (r, text) = run(&w, yes());
+        r.unwrap_or_else(|e| panic!("{step}: {e}"));
+        assert_eq!(tree(&w), before, "{step}: {text}");
+    }
+}
+
+#[test]
+fn a_run_cut_short_while_deleting_is_finished_by_the_next() {
+    for at in ["uninstall_ssd", "uninstall_data", "uninstall_dirs"] {
+        let (w, before) = installed();
+        w.sys.st.borrow_mut().crash_at = Some((at.into(), 1));
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&w, yes()))).unwrap_err();
+        assert!(crash.is::<Crash>());
+        // The fake keeps owners by path, so it loses this one's at the rename.
+        w.sys.set_owner("/data/picket/var.uninstalled", 880, 880);
+        let (r, text) = run(&w, yes());
+        r.unwrap();
+        assert_eq!(tree(&w), before, "{at}: {text}");
+    }
+}
+
+#[test]
+fn only_the_matching_flag_goes_on_without_unifi_or_an_access_point() {
+    for (step, unifi) in [
+        ("picket-edge cleanup-unifi", true),
+        ("picket-edge remove-ap-guards", false),
+    ] {
+        let opts = |ignore_unifi_errors, ignore_ap_errors| UninstallOptions {
+            ignore_unifi_errors,
+            ignore_ap_errors,
+            ..yes()
+        };
+        let (w, before) = installed();
+        w.sys.fail(step, 2);
+        let (r, _) = run(&w, opts(!unifi, unifi));
+        let e = r.unwrap_err();
+        assert!(e.contains("unfiltered") && e.contains("were kept"), "{e}");
+        let (r, text) = run(&w, opts(unifi, !unifi));
+        r.unwrap();
+        assert!(text.contains("WARNING"), "{text}");
+        assert_eq!(tree(&w), before);
+    }
+}
+
+#[test]
+fn the_gateways_own_guard_keeps_the_account_it_exempts() {
+    let (w, _) = installed();
+    mkdir_mode(&w.root, "/data/picket-unifi-guard", 0o755);
+    write_mode(
+        w.real("/etc/systemd/system/picket-unifi-guard.service"),
+        "g",
+        0o644,
+    );
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    let db = |f: &str| std::fs::read_to_string(w.real(f)).unwrap();
+    assert!(db("/etc/passwd").contains("picket:") && db("/etc/group").contains("picket:"));
+    assert!(!db("/etc/passwd").contains("picket-helper"));
+    assert!(w.exists("/data/picket-unifi-guard"));
+    assert!(w.unit_text("picket-unifi-guard.service").is_some());
+    assert!(
+        text.contains("blocks what UniFi's own resolver forwards"),
+        "{text}"
+    );
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    assert!(text.contains("nothing to remove"), "{text}");
+}
+
+#[test]
+fn an_unmounted_ssd_stops_it_before_any_change() {
+    let (w, _) = installed();
+    let before = tree(&w);
+    let mounts = crate::testing::DEFAULT_MOUNTINFO.lines().take(2);
+    w.sys.st.borrow_mut().mountinfo = mounts.map(|l| format!("{l}\n")).collect();
+    let (r, _) = run(&w, yes());
+    assert!(r.unwrap_err().contains("--ssd-dir none"));
+    assert_eq!(tree(&w), before);
+    assert_eq!(w.sys.calls(), Vec::<String>::new());
+}
+
+#[test]
+fn links_mounts_and_foreign_directories_are_left_and_named() {
+    // Another gateway's drive.
+    let (w, _) = installed();
+    std::fs::write(w.real("/volume1/.picket/.picket-ssd"), "0".repeat(32)).unwrap();
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    assert!(w.exists("/volume1/.picket/spool/log"));
+    assert!(text.contains("Left: /volume1/.picket"), "{text}");
+
+    // A mount inside the data directory.
+    let (w, _) = installed();
+    w.sys.st.borrow_mut().mountinfo += "50 30 8:1 / /data/picket/var/bundles rw - ext4 /dev/sda1 rw\n";
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    assert!(w.exists("/data/picket/var/state.json"));
+    assert!(
+        text.contains("Left: /data/picket/var: something is mounted"),
+        "{text}"
+    );
+
+    // The data directory swapped for a link, and a file of somebody else's beside Picket's.
+    let (w, _) = installed();
+    std::fs::rename(w.real("/data/picket/var"), w.real("/data/elsewhere")).unwrap();
+    std::os::unix::fs::symlink("../elsewhere", w.real("/data/picket/var")).unwrap();
+    write_mode(w.real("/data/picket/notes"), "mine", 0o644);
+    let (r, text) = run(&w, yes());
+    r.unwrap();
+    assert!(w.exists("/data/elsewhere/state.json") && w.exists("/data/picket/notes"));
+    assert!(text.contains("Left: /data/picket,"), "{text}");
+    assert!(text.contains("data directory is missing"), "{text}");
+
+    // An account with Picket's name but not its IDs, a masked unit and a drop-in.
+    let (w, _) = installed();
+    let passwd = std::fs::read_to_string(w.real("/etc/passwd")).unwrap();
+    std::fs::write(
+        w.real("/etc/passwd"),
+        passwd.replace("picket:x:880", "picket:x:1000"),
+    )
+    .unwrap();
+    std::fs::remove_file(w.real("/etc/systemd/system/picket-edge-timesync.path")).unwrap();
+    std::os::unix::fs::symlink(
+        "/dev/null",
+        w.real("/etc/systemd/system/picket-edge-timesync.path"),
+    )
+    .unwrap();
+    mkdir_mode(&w.root, "/etc/systemd/system/picket-edge.service.d", 0o755);
+    let (r, _) = run(&w, yes());
+    r.unwrap();
+    assert!(
+        std::fs::read_to_string(w.real("/etc/passwd"))
+            .unwrap()
+            .contains("picket:x:1000")
+    );
+    assert!(w.exists("/etc/systemd/system/picket-edge.service.d"));
+    assert!(w.exists("/etc/systemd/system/picket-edge-timesync.path"));
+}
