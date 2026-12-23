@@ -133,6 +133,9 @@ fn it_restores_the_state_before_the_install_in_an_order_that_keeps_dns_working()
             "picket-edge-helper remove --state-dir /data/picket/helper",
             "chown /run/xtables.lock 0:0",
             "systemctl daemon-reload",
+            "systemctl reset-failed picket-edge-accounts.service picket-edge-helper.service \
+             picket-edge-timesync.path picket-edge-timesync.service picket-edge-update.path \
+             picket-edge-update.service picket-edge.service",
             "userdel picket-helper",
             "userdel picket",
         ]
