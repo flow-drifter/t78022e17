@@ -36,7 +36,12 @@ class Patterns(unittest.TestCase):
         def server(handler: str) -> str:
             return f"let s = TestServer::start(&[HOST], move |_| {{\n  {handler}\n}})\n.await;\n"
 
-        for wait in ("rx.lock().unwrap().recv().unwrap();", "rx.recv_timeout(d).ok();", "thread::sleep(d);"):
+        for wait in (
+            "rx.lock().unwrap().recv().unwrap();",
+            "rx.recv_timeout(d).ok();",
+            "thread::sleep(d);",
+            "barrier.wait();",
+        ):
             self.assertEqual(lines("rust-blocking-handler", server(wait)), [1], wait)
         held = server('Reply::ok("a").held(&release)') + "rx.recv_timeout(d).unwrap();"
         self.assertEqual(lines("rust-blocking-handler", held), [])

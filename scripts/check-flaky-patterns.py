@@ -77,7 +77,7 @@ PATTERNS = {
         ("apps/**/*.rs", "crates/**/*.rs"),
         # A handler is a plain closure, so the call's own `.await` is the first one after it.
         re.compile(r"\bTestServer::start\s*\((?:(?!\.await\b).)*?"
-                   r"(?:\brecv\s*\(\s*\)|\brecv_timeout\s*\(|\bsleep\s*\()", re.DOTALL),
+                   r"(?:\brecv\s*\(\s*\)|\brecv_timeout\s*\(|\bsleep\s*\(|\.wait\s*\()", re.DOTALL),
         "hold the reply with Reply::held, or with a ReplyBody that waits",
     ),
     "ui-sleep": Pattern(

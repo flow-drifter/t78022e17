@@ -105,10 +105,11 @@ impl Reply {
 
     /// Sends nothing of this reply, not even its status, until `release` is cancelled.
     pub fn held(mut self, release: &CancellationToken) -> Self {
-        if let ReplyBody::Bytes(chunk) = self.body {
-            let release = release.clone();
-            self.body = ReplyBody::Held { chunk, release };
-        }
+        let ReplyBody::Bytes(chunk) = self.body else {
+            panic!("only a plain body can be held: {:?}", self.body);
+        };
+        let release = release.clone();
+        self.body = ReplyBody::Held { chunk, release };
         self
     }
 
