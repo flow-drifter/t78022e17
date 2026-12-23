@@ -369,6 +369,11 @@ impl MatcherLoad {
         }
     }
 
+    /// The members and the feed runs it reads.
+    fn source(&self) -> (Spec, Runs) {
+        (self.spec.clone(), self.runs.clone())
+    }
+
     /// One step: `Some(Ok(m))` when loaded, `Some(Err(_))` when the bundle is too large to check,
     /// `None` while there is more to read.
     pub fn step(&mut self, c: &Connection) -> Result<Option<std::result::Result<Matcher, TooLarge>>> {
@@ -2071,6 +2076,10 @@ pub struct RecheckJob {
     ids: Vec<(String, Vec<String>)>,
     loading: Option<MatcherLoad>,
     matcher: Option<Arc<Matcher>>,
+    /// What the matcher was read from, or what was too large to load; `None`: the bundle was gone.
+    source: Option<(Spec, Runs)>,
+    /// The matcher is loaded again for the resolve stage alone.
+    reload: bool,
     /// How loading the current warn or allow bundle ended, recorded for its block bundles once
     /// they are checked (A-42).
     outcome: Option<Checked>,
@@ -2103,6 +2112,8 @@ impl RecheckJob {
             ids: Vec::new(),
             loading: None,
             matcher: None,
+            source: None,
+            reload: false,
             outcome: None,
             block: None,
             keyed_src: None,
@@ -2328,7 +2339,7 @@ impl RecheckJob {
                 let model = self.model()?;
                 let loading = self.loading.take();
                 let entries = self.cx.entries.clone();
-                let (loading, done) = self
+                let (loading, source, done) = self
                     .cx
                     .db
                     .read(move |c| {
@@ -2336,16 +2347,17 @@ impl RecheckJob {
                             Some(l) => l,
                             None => match MatcherLoad::new(&entries, &model, &id) {
                                 Some(l) => l,
-                                None => return Ok::<_, anyhow::Error>((None, Some(None))),
+                                None => return Ok::<_, anyhow::Error>((None, None, Some(None))),
                             },
                         };
                         Ok(match l.step(c)? {
-                            Some(r) => (None, Some(Some(r))),
-                            None => (Some(l), None),
+                            Some(r) => (None, Some(l.source()), Some(Some(r))),
+                            None => (Some(l), None, None),
                         })
                     })
                     .await?;
                 self.loading = loading;
+                self.source = source;
                 if let Some(d) = &done {
                     self.outcome = Some(Checked::of(d));
                 }
@@ -2353,7 +2365,7 @@ impl RecheckJob {
                     None => RStage::Load { m },
                     Some(Some(Ok(matcher))) => {
                         self.matcher = Some(Arc::new(matcher));
-                        if self.ids[m].1.is_empty() {
+                        if std::mem::take(&mut self.reload) || self.ids[m].1.is_empty() {
                             RStage::Resolve { m, cursor: 0 }
                         } else {
                             RStage::Keyed {
@@ -2368,6 +2380,7 @@ impl RecheckJob {
                     // be checked (a deleted bundle's all go; a too-large one's stay while
                     // paired).
                     Some(None) | Some(Some(Err(_))) => {
+                        self.reload = false;
                         self.matcher = None;
                         RStage::Resolve { m, cursor: 0 }
                     }
@@ -2493,6 +2506,18 @@ impl RecheckJob {
                 let Some((by, blocks)) = self.ids.get(m).cloned() else {
                     return Ok(self.finish_matchers());
                 };
+                // A re-check of this bundle alone may have run since the matcher was loaded, and ended
+                // warnings that the pages checked with it then opened again: they are judged on what
+                // the bundle holds now. What it gained is for the re-check its own build asks for.
+                let now = Arc::new(self.cx.config.model().await?);
+                self.model = Some(now.clone());
+                if self.source.is_some()
+                    && self.source != MatcherLoad::new(&self.cx.entries, &now, &by).map(|l| l.source())
+                {
+                    // One too large to load was checked against no block bundle yet.
+                    self.reload = self.matcher.take().is_some();
+                    return Ok(self.set(RStage::Load { m }));
+                }
                 if let Some(o) = self.outcome.take() {
                     // Every target it concerns was checked against it (or it was skipped).
                     let model = self.model()?;
@@ -2596,6 +2621,7 @@ impl RecheckJob {
     /// The stage after matcher `m`: the next matcher, or the orphans.
     fn after_matcher(&mut self, m: usize) -> RStage {
         self.matcher = None;
+        self.source = None;
         self.outcome = None;
         self.block = None;
         self.keyed_src = None;
