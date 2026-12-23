@@ -267,6 +267,15 @@ impl ColdPart {
         self.previous.as_ref()
     }
 
+    /// The head of the previous half's shard that held shard `n`'s range (for a merged shard, the
+    /// start of it).
+    fn previous_head(&self, n: u32) -> Option<&Arc<str>> {
+        let previous = self.previous.as_ref()?;
+        let (start, _) = self.dir.entry(n)?.index_range()?;
+        let i = previous.dir.position_for_index(u8::try_from(start).ok()?);
+        previous.shards.get(i).map(|s| &s.head)
+    }
+
     /// The part without its previous half (the move is complete).
     pub fn settled(&self) -> ColdPart {
         ColdPart {
@@ -1084,19 +1093,18 @@ impl Bundle {
         plain &= hot_nums == self.head_layout.shards;
         if let Cold::Loaded(c) = &self.cold {
             plain &= c.previous.is_none();
-            let prev_head = c
-                .previous
-                .as_ref()
-                .and_then(|p| p.shards.first())
-                .map(|s| s.head.clone());
             let mut nums = Vec::new();
             for s in &c.shards {
                 nums.push(s.number);
-                let from = s.moving_from.clone().or_else(|| prev_head.clone());
+                // A shard the head left unchanged is at this head in the previous half too.
+                let from = s
+                    .moving_from
+                    .as_ref()
+                    .or_else(|| c.previous_head(s.number).filter(|h| **h != s.head));
                 let v = match from {
                     Some(f) => {
                         plain = false;
-                        ColdShardVersion::Moving([short(&f), short(&s.head)])
+                        ColdShardVersion::Moving([short(f), short(&s.head)])
                     }
                     None => {
                         plain &= *s.head == *self.head;
