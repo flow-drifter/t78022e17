@@ -176,13 +176,12 @@ The other had no cold shards and kept all of them in memory. Both blocked as exp
 
 ## Not covered
 
-- Rollback at this scale. The activation gates in CI cover it with small bundles.
 - A temporary exception layer over its own 32 MiB limit at this scale. A block bundle no longer needs a
   layer for its exceptions. An edge test covers the limit
   (`gateway_uses_the_published_pattern_budget_without_raising_the_layer_limit`).
 - A first build with cold storage while its dry run is pending, a restart with cold storage and drive
   failure (#1755).
-- Core's safety checks, regex recompilation, lookup scopes and historical attribution at this scale
-  (#1756, with rollback).
+- Rollback, Core's safety checks, regex recompilation, lookup scopes and historical attribution at this scale.
+  They were measured later, with generated names ([results](full-size-checks.md)).
 - Everything else that needs a gateway (#1755).
 - Two full-size bundles. They are measured with the edge's [allocator setting](edge-allocator.md) (#1752).
