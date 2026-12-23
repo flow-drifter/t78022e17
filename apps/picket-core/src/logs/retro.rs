@@ -42,7 +42,8 @@
 //! - **Counting:** an added entry counts for a record only if it would block the answer: a block
 //!   rule (not an exception, `$badfilter`, rewrite or host mapping) of a feed and rule type that
 //!   a bundle in the record's profile's `block` list takes (that list as in the record's config
-//!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record. A value the
+//!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record, and which no
+//!   exception or `$badfilter` rule of the same feed lifts there. A value the
 //!   edge checks at several stages is checked with each stage's record type, and an entry
 //!   counts once per value. Each match counts in `retro_hits{feed}` at the time of the run, and
 //!   raises `category_answered` (keyed on the feed, the record's device on its edge and the
@@ -60,6 +61,7 @@ use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
 use picket_api::logs::Stage;
+use picket_rules::badfilter::cancels;
 use picket_rules::rule::PatternSpec;
 use picket_rules::{Kind, Outcome, Rule};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -71,7 +73,7 @@ use super::attribution::{Env, stage_str};
 use super::evidence::EvidenceRule;
 use super::partition::{Partition, hour_key};
 use super::record::Rec;
-use super::replay::{ClientCtx, ReplayCaches, Value};
+use super::replay::{ClientCtx, Lifting, ReplayCaches, Value};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
 use crate::clock::Clock;
 use crate::compiler::source::Row;
@@ -637,9 +639,11 @@ struct StepMatch<'a> {
     m: &'a RunMatcher,
     /// Per canonical value, the entries that can match it (their conditions aside).
     memo: HashMap<Value, Arc<[Arc<Added>]>>,
-    /// Per entry, its one-rule candidate set (the regex, if a pattern, from replay's one pattern
-    /// budget, core.md §6).
-    evals: HashMap<i64, Arc<super::replay::Candidates>>,
+    /// Per entry and canonical value, the entry with what its feed lifts of it there (their
+    /// regexes from replay's one pattern budget).
+    evals: HashMap<(i64, Value), Arc<super::replay::Candidates>>,
+    /// Per run and canonical value, what of the feed can lift its blocks there.
+    lifts: HashMap<(i64, Value), Arc<Lifting>>,
     tally: Tally,
     /// Work done ([`STEP_WORK`]).
     work: usize,
@@ -652,6 +656,7 @@ impl<'a> StepMatch<'a> {
             m,
             memo: HashMap::new(),
             evals: HashMap::new(),
+            lifts: HashMap::new(),
             tally: Tally::default(),
             work: 0,
         }
@@ -676,25 +681,47 @@ impl<'a> StepMatch<'a> {
         Ok(found)
     }
 
-    /// The one-rule candidate set of `entry`, compiled once per step.
-    fn eval_of(&mut self, entry: &Added) -> Arc<super::replay::Candidates> {
-        if let Some(c) = self.evals.get(&entry.entry) {
-            return c.clone();
+    /// `entry` with the exceptions and `$badfilter` rules of its feed that can lift it at `value`,
+    /// at the run that added it, compiled once per step.
+    fn eval_of(&mut self, entry: &Added, value: &Value) -> anyhow::Result<Arc<super::replay::Candidates>> {
+        let key = (entry.entry, value.canonical());
+        if let Some(c) = self.evals.get(&key) {
+            return Ok(c.clone());
         }
-        let rows = vec![Row::alone(entry.feed.clone(), entry.rule.clone(), entry.entry)];
-        let matcher = self.env.caches.matcher(BundlePurpose::Block, &rows, &[0]);
+        let caches = self.env.caches;
+        let mut rows = vec![Row::alone(entry.feed.clone(), entry.rule.clone(), entry.entry)];
+        let at = (entry.run, key.1.clone());
+        let lifts = match self.lifts.get(&at) {
+            Some(l) => l.clone(),
+            None => {
+                let l = caches.lifting(self.env.c, &entry.feed, entry.run, &key.1, &mut self.work)?;
+                let l = Arc::new(l);
+                self.lifts.insert(at, l.clone());
+                l
+            }
+        };
+        rows.extend(lifts.exceptions.iter().cloned());
+        rows.extend(
+            lifts
+                .badfilters
+                .iter()
+                .filter(|b| cancels(&b.rule, &entry.rule))
+                .cloned(),
+        );
+        let versions = vec![0; rows.len()];
+        let matcher = caches.matcher(BundlePurpose::Block, &rows, &versions);
         let c = Arc::new(super::replay::Candidates {
+            formats: vec![None; rows.len()],
             rows,
-            formats: vec![None],
             matcher,
             partial: false,
             left_out: Vec::new(),
             cuts: HashMap::new(),
-            versions: vec![0],
+            versions,
             heads: Vec::new(),
         });
-        self.evals.insert(entry.entry, c.clone());
-        c
+        self.evals.insert(key, c.clone());
+        Ok(c)
     }
 
     /// Does `entry` count for record `r` at value `value`, checked with record type `vt`? (see
@@ -732,7 +759,7 @@ impl<'a> StepMatch<'a> {
         }
         // The entry's conditions for this record: `$client`, `$ctag`, `$dnstype` (rules.md §4).
         let client = ClientCtx::of(r);
-        let cands = self.eval_of(entry);
+        let cands = self.eval_of(entry, value)?;
         // A rule that turns on who the client was, which the record doesn't keep, isn't counted.
         if client.undetermined(&cands) {
             return Ok(false);

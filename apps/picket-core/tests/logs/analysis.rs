@@ -671,6 +671,54 @@ async fn retro_match_raises_category_answered_for_the_enforcing_profile() {
     assert_eq!(s.alert(&key).await.unwrap()["count"], 3);
 }
 
+/// An added rule doesn't count where its own feed lifts it: a name under an exception, exact or with
+/// a wildcard, an address, and a rule the feed cancels. A `$badfilter` on another rule changes
+/// nothing, whoever the client was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retro_match_skips_what_the_feed_itself_lifts() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let then = time.now() - jiff::SignedDuration::from_mins(150);
+    let answered = |seq, ip: &str| {
+        let mut r = s.q("b-l", seq, then, "host.example", "allow", Value::Null);
+        r["answers"] = json!([ip]);
+        r
+    };
+    let names = [
+        "ok.x.example",
+        "api-v2.x.example",
+        "gone.example",
+        "ads.x.example",
+    ];
+    let mut recs: Vec<Value> = (1..)
+        .zip(names)
+        .map(|(seq, n)| s.q("b-l", seq, then, n, "allow", Value::Null))
+        .collect();
+    recs.extend([answered(5, "203.0.113.9"), answered(6, "203.0.113.10")]);
+    s.post(recs).await;
+    s.drain().await;
+    let state = &s.c.state;
+    picket_core::logs::analysis::drain_retro(state).await.unwrap();
+    save(
+        &s.c,
+        "f-sec",
+        "||x.example^\n@@||ok.x.example^\n@@||api-v*.x.example^|\n||gone.example^\n||gone.example^$badfilter\n\
+         203.0.113.0/24\n@@||203.0.113.9^\n||x.example^$client=kid,badfilter\n||ads*.other.example^$client=kid,badfilter\n",
+    )
+    .await;
+    // `ads.x.example` and 203.0.113.10.
+    assert_eq!(picket_core::logs::analysis::drain_retro(state).await.unwrap(), 2);
+    assert_eq!(s.metric_total("retro_hits", "\"feed\":\"f-sec\"").await, 2.0);
+    // A late record is matched the same way.
+    s.post(vec![
+        s.q("b-l", 7, then, "www.ok.x.example", "allow", Value::Null),
+        s.q("b-l", 8, then, "www.x.example", "allow", Value::Null),
+    ])
+    .await;
+    s.drain().await;
+    assert_eq!(picket_core::logs::analysis::drain_retro(state).await.unwrap(), 1);
+}
+
 /// The query-log API (core.md §12, api.md §7): filters and cursor paging, the top panels,
 /// devices, the device and profile views; results kept across a restart, and a restart
 /// mid-analysis loses nothing and stores nothing twice.
