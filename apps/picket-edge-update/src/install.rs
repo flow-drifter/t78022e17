@@ -932,7 +932,7 @@ fn write_if_different(
 }
 
 /// A marker id: 32 lowercase hex digits.
-fn parse_id(bytes: &[u8]) -> Option<String> {
+pub(crate) fn parse_id(bytes: &[u8]) -> Option<String> {
     let s = std::str::from_utf8(bytes).ok()?.trim();
     (s.len() == 32
         && s.bytes()

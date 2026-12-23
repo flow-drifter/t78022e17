@@ -1,0 +1,71 @@
+# Removing the edge from a gateway
+
+One command takes the edge off a UniFi gateway, with what it made in UniFi and on access points.
+Run it as root on the gateway:
+
+```sh
+/data/picket/bin/current/picket-edge-update uninstall        # shows what it would remove
+/data/picket/bin/current/picket-edge-update uninstall --yes  # removes it
+```
+
+Without `--yes` it changes nothing. It asks the UniFi controller what is there, but doesn't
+connect to the access points.
+
+## What clients use for DNS afterwards
+
+The DNS server their network gives them. For most networks that is the gateway, where UniFi's own
+resolver answers, without filtering. Devices set to one of Picket's DoH or DoT names need another
+DNS setting.
+
+If `picket-unifi-guard` is installed on the gateway itself and enforces its rules, it blocks what
+UniFi's own resolver forwards. Give clients an outside DNS server first, or remove the guard as
+[its README](../apps/picket-unifi-guard/README.md) says.
+
+## What it does, in order
+
+1. `picket-edge-helper dns-bypass on`: clients' DNS goes past the redirects in UniFi to the
+   gateway's own resolver, so DNS doesn't stop with the edge.
+2. Stops the edge, which would put back what the next steps remove.
+3. `picket-edge cleanup-unifi --yes --include-profile-objects`: the firewall policies, NAT rules,
+   and the `Picket:Default:` and `Picket:Allow:` groups and tags of Core's profiles, with their
+   members. `--keep-profile-objects` keeps the groups and tags, for a later reinstall.
+4. `picket-edge remove-ap-guards --yes`: on each access point the edge put `picket-unifi-guard` on,
+   the guard's own `uninstall` over SSH, then `/data/picket-unifi-guard`. The access point must be
+   connected, still adopted as the same device, and have the SSH host key the edge recorded.
+5. `picket-edge-helper remove`: Picket's firewall rules, chains and ipsets.
+6. The `picket-edge*` units, and the owner and mode of `/run/xtables.lock`.
+7. Picket's directory on the SSD, `/data/picket`, and the accounts `picket` and `picket-helper`.
+
+Then delete the edge in Core, and its API key in UniFi.
+
+## What it leaves
+
+It names each of these in its output:
+
+- A `picket-unifi-guard` on the gateway itself, and then the account `picket`, which that guard
+  exempts.
+- A directory that isn't plainly this edge's: a link, one with something mounted on or in it, one
+  that belongs to another account, or an SSD directory with another gateway's `.picket-ssd`.
+- Anything else in `/data/picket`, masks and drop-ins of the units, and accounts with other IDs.
+- UniFi rules the edge doesn't track, or that somebody took over by removing their marker.
+
+## When a step fails
+
+It stops, says why, and keeps the edge's units and data: the stored keys are needed to try again.
+Clients' DNS meanwhile goes to the gateway's own resolver, unfiltered. Fix the cause and run the
+same command again; it finishes what is left, and changes nothing once all is gone. After the
+units are gone it can also be run from an unpacked release.
+
+| Problem | What to do |
+|---|---|
+| UniFi doesn't answer | Try again later. If the stored API key no longer works, run `picket-edge cleanup-unifi --yes --include-profile-objects --api-key-file <file>` by hand, then uninstall with `--ignore-unifi-errors` |
+| A NAT rule stays that Picket won't delete | Delete it in UniFi: it may send DNS to the edge that is gone. `--ignore-unifi-errors` goes on without that |
+| An access point can't be cleaned | Connect it and try again, or go on with `--ignore-ap-errors` and clean it by hand |
+| The SSD isn't mounted | Mount it, or run `picket-edge setup --ssd-dir none` to leave Picket's data on it |
+| You want to keep Picket after all | Run `picket-edge-update install`, then `picket-edge-helper dns-bypass off` |
+
+By hand, on an access point (over SSH, as root):
+
+```sh
+/data/picket-unifi-guard/picket-unifi-guard uninstall && rm -rf /data/picket-unifi-guard
+```

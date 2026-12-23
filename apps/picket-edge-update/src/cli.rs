@@ -3,6 +3,7 @@
 //! ```text
 //! picket-edge-update [--data-dir <dir>]   apply the pending release (the service only)
 //! picket-edge-update install [--force]
+//! picket-edge-update uninstall [--yes]
 //! picket-edge-update units
 //! ```
 //!
@@ -17,6 +18,7 @@ use crate::fsx::Root;
 use crate::install::{InstallOptions, install};
 use crate::platform::{LAYOUT, Purpose, load_settings};
 use crate::system::System;
+use crate::uninstall::{UninstallOptions, uninstall};
 use crate::update::{self, Env, RunEnd};
 use crate::{log, units};
 
@@ -24,6 +26,7 @@ use crate::{log, units};
 pub enum Command {
     Update { data_dir: Option<String> },
     Install { force: bool },
+    Uninstall(UninstallOptions),
     Units,
     Help,
     Version,
@@ -33,6 +36,10 @@ pub const USAGE: &str = "\
 usage:
   picket-edge-update [--data-dir <dir>]   apply the pending release; run by picket-edge-update.service only
   picket-edge-update install [--force]    as root: install or repair binaries, accounts, directories and units
+  picket-edge-update uninstall [--yes]    as root: show what removing the edge would do; with --yes, remove it
+      --keep-profile-objects              leave the Picket:Default: and Picket:Allow: groups and tags in UniFi
+      --ignore-unifi-errors               go on when UniFi can't be cleaned up
+      --ignore-ap-errors                  go on when an access point can't be cleaned
   picket-edge-update units                print the unit files this version writes, as JSON; changes nothing
 ";
 
@@ -42,11 +49,12 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
     let (sub, rest) = match args.first().copied() {
         Some("-h" | "--help" | "help") => return Ok(Command::Help),
         Some("-V" | "--version") => return Ok(Command::Version),
-        Some(s @ ("install" | "units")) => (Some(s), &args[1..]),
+        Some(s @ ("install" | "uninstall" | "units")) => (Some(s), &args[1..]),
         _ => (None, &args[..]),
     };
     let mut data_dir = None;
     let mut force = false;
+    let mut un = UninstallOptions::default();
     let mut it = rest.iter();
     while let Some(&a) = it.next() {
         let dir = if sub.is_none() && a == "--data-dir" {
@@ -63,6 +71,16 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
             data_dir = Some(d.to_string());
         } else if a == "--force" && sub == Some("install") {
             force = true;
+        } else if sub == Some("uninstall")
+            && let Some(flag) = match a {
+                "--yes" => Some(&mut un.yes),
+                "--keep-profile-objects" => Some(&mut un.keep_profile_objects),
+                "--ignore-unifi-errors" => Some(&mut un.ignore_unifi_errors),
+                "--ignore-ap-errors" => Some(&mut un.ignore_ap_errors),
+                _ => None,
+            }
+        {
+            *flag = true;
         } else if sub.is_none() && !a.starts_with('-') {
             return Err(format!("unknown command {a:?}"));
         } else {
@@ -71,6 +89,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
     }
     Ok(match sub {
         Some("install") => Command::Install { force },
+        Some("uninstall") => Command::Uninstall(un),
         Some("units") => Command::Units,
         _ => Command::Update { data_dir },
     })
@@ -157,6 +176,19 @@ pub fn run<S: AsRef<str>>(
                 }
             }
         }
+        Command::Uninstall(opts) => {
+            let mut say = |line: &str| {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort CLI output write")]
+                let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+            };
+            match uninstall(root, sys, &opts, &mut say) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("picket-edge-update uninstall: {e}");
+                    1
+                }
+            }
+        }
         Command::Update { data_dir } => {
             if !sys.is_root() {
                 log("must run as root (by picket-edge-update.service)");
@@ -198,6 +230,18 @@ mod tests {
             parse(&["install", "--force"]),
             Ok(Command::Install { force: true })
         );
+        let un = |yes, ignore_ap_errors| {
+            Ok(Command::Uninstall(UninstallOptions {
+                yes,
+                ignore_ap_errors,
+                ..Default::default()
+            }))
+        };
+        assert_eq!(parse(&["uninstall"]), un(false, false));
+        assert_eq!(
+            parse(&["uninstall", "--yes", "--ignore-ap-errors"]),
+            un(true, true)
+        );
         assert_eq!(parse(&["units"]), Ok(Command::Units));
         assert_eq!(parse(&["--help"]), Ok(Command::Help));
         assert_eq!(parse(&["--version"]), Ok(Command::Version));
@@ -206,6 +250,8 @@ mod tests {
             &["--force"],
             &["update"],
             &["install", "extra"],
+            &["install", "--yes"],
+            &["uninstall", "--force"],
             &["--data-dir"],
             &["--data-dir", "/a", "--data-dir", "/b"],
             &["install", "--data-dir", "/a"],

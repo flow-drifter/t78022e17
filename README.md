@@ -402,7 +402,9 @@ The package workflow runs the following stages.
   and known allowed/blocked DNS answers, followed by E1 updates and `core-reboot` on Debian 13
   (`trixie`) arm64 against the workflow-built arm64 `.deb`. Then come releases signed with a key
   made for the run: a bad signature, a readiness failure that rolls back, an update killed mid-run
-  that a later run recovers, and an absent SSD.
+  that a later run recovers, and an absent SSD. Last, `edge-uninstall` removes the edge
+  ([docs/edge-uninstall.md](docs/edge-uninstall.md)): files, units, accounts, firewall and ipsets must be as they were before the
+  install, and a second run must change nothing.
 - **E2** (a third runner): core and an edge of the same version, the edge enrolled and approved,
   with a policy whose answers are known: a local resolver answers an allowed name, and a blocked
   name is in the manual block list. Both answers are checked at the edge before and after each

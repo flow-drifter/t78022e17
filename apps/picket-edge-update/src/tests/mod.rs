@@ -3,6 +3,7 @@
 
 mod cli;
 mod install;
+mod uninstall;
 mod update;
 
 /// The calls after the first one that starts with `marker`.
