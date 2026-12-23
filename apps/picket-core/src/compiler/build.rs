@@ -1828,7 +1828,7 @@ impl WidePass {
             }
             WideAt::Rewrites => {
                 let cut = self.rich_cut.clone();
-                let (rewrites, bad) = cx
+                let (rewrites, cancellers, bad) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
@@ -1836,10 +1836,12 @@ impl WidePass {
                         let r = view
                             .rewrites(c, cut.as_ref(), MAX_WIDE_RULES, &mut bad)?
                             .map_err(|n| anyhow!("more than {n} $dnsrewrite rules"))?;
-                        Ok::<_, anyhow::Error>((r, bad))
+                        let cancellers = super::guard::rewrite_cancellations(c, &view, &r)?;
+                        Ok::<_, anyhow::Error>((r, cancellers, bad))
                     })
                     .await?;
                 ctx.bad_rows += bad;
+                ctx.findings.rewrite_cancellers = cancellers;
                 self.exact = compile::rewrites_may_overlap(&rewrites);
                 // urlfilter's exact filing needs the whole bundle in bundle order: the order
                 // phase streams it in bounded steps ([`OrderPass`]); otherwise ranks among the

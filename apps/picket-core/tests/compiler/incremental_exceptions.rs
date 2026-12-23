@@ -330,7 +330,7 @@ impl Pair {
     }
 }
 
-async fn stats(c: &Core, bundle: &str, head: &str) -> Value {
+pub async fn stats(c: &Core, bundle: &str, head: &str) -> Value {
     let (b, h) = (bundle.to_string(), head.to_string());
     let s: String = c
         .state

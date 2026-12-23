@@ -8,7 +8,7 @@
 //! | `GET bundles/{id}/versions` | its versions, newest first (cursor pagination) |
 //! | `GET bundles/{id}/warnings?feed=…&kind=…` | its open guardrail alerts and compile-time warnings, with counts by kind (UI need A-40) |
 //! | `GET bundles/{id}/public-suffixes?feed=…` | every public suffix the bundle blocks below the top level, per feed, with its rules and lines (the full list behind each grouped warning, #49; cursor pagination) |
-//! | `GET bundles/{id}/cancellations?feed=…` | every exception or `$badfilter` rule that cancels rules of other feeds of the bundle, per feed, with its line, count and sample (the full list behind each grouped warning, #1345; cursor pagination) |
+//! | `GET bundles/{id}/cancellations?feed=…&warning=…` | every exception or `$badfilter` rule that cancels rules of other feeds of the bundle, and every exception a block bundle can't carry, per feed, with its line, count and sample (the full list behind each grouped warning, `warning=…` for one kind; cursor pagination) |
 //! | `POST bundles/{id}/build` | build now (heavy lane, P0) |
 //! | `GET bundles/{id}/explain?name=…&value_type=…&qtype=…&source_addr=…&client=…&tags=…` | how the bundle's current rules decide a name or address, with picket-rules' reference matcher |
 //!
@@ -249,6 +249,8 @@ pub struct PublicSuffixes {
 pub struct CancellationsQuery {
     /// Only this feed's cancelling rules.
     pub feed: Option<String>,
+    /// Only the rules behind this warning.
+    pub warning: Option<CancellationWarning>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -257,8 +259,19 @@ pub struct CancellationsQuery {
     pub limit: Option<usize>,
 }
 
+/// The grouped warnings whose rules are listed, as their alerts' details name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CancellationWarning {
+    /// Rules that cancel rules of other feeds.
+    CrossFeedCancellation,
+    /// Exceptions of a block bundle that leave blocks of their own feed in place.
+    UnsupportedException,
+}
+
 /// One exception or `$badfilter` rule of a feed that cancels rules of other feeds of the bundle,
-/// or may (the scan couldn't prove it within its limits).
+/// or may (the scan couldn't prove it within its limits); with a `cause`, an exception that leaves
+/// blocks of its own feed in place.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct CancellerView {
     /// Names the rule among the bundle's cancelling rules (opaque).
@@ -279,18 +292,18 @@ pub struct CancellerView {
     /// It meets one of them at a name one of the two rules names, and not only at other names that
     /// both reach, such as `ads.ok.example` for `@@||ok.example^` and `/^ads\./`.
     pub own_name: bool,
-    /// Set in a block bundle, whose exceptions act on their own feed only: the rule is an
-    /// exception that no block of the bundle can carry, `cancelled` and `sample` are the blocks of
-    /// its feed that stay, and this is why.
+    /// Set for an exception of a block bundle that acts on its own feed only and that no block of the
+    /// bundle can carry: `cancelled` and `sample` are the blocks of its feed that stay, and this is
+    /// why. A block bundle's `@@…$dnsrewrite` rules act across its feeds and have none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cause: Option<picket_rules::exclusion::Unsupported>,
 }
 
-/// The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by
-/// feed, then those that meet a rule at an own name, then most cancelled first.
+/// The rules behind a bundle's grouped warnings on cancellations across feeds and on unsupported
+/// exceptions, ordered by feed, then those that meet a rule at an own name, then most cancelled first.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct Cancellations {
-    /// Cancelling rules in all, over every page.
+    /// Rules in all, over every page.
     pub total: u64,
     pub items: Vec<CancellerView>,
     /// Pass as `cursor` for the next page; null on the last page.
@@ -880,8 +893,8 @@ async fn public_suffix_rules(
     Ok(Json(Page { items, next_cursor }))
 }
 
-/// The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, a page at a
-/// time, ordered by feed, then most cancelled first.
+/// The rules behind a bundle's grouped warnings on cancellations across feeds and on unsupported
+/// exceptions, a page at a time, ordered by feed, then most cancelled first.
 async fn cancellations(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
@@ -911,10 +924,7 @@ async fn cancellations(
         None => None,
     };
     let feed = q.feed.clone();
-    let isolated = model
-        .bundles
-        .get(&id)
-        .is_some_and(|b| spec::isolates_feeds(b.purpose));
+    let only = q.warning.map(|w| w == CancellationWarning::UnsupportedException);
     let entries = s.entries.clone();
     let (total, items, next_cursor, scanned) = s
         .db
@@ -924,8 +934,9 @@ async fn cancellations(
             let c = &c.unchecked_transaction()?;
             let scanned = scanned(c, &id)?;
             let total: i64 = c.query_row(
-                "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)",
-                rusqlite::params![id, feed],
+                "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)
+                    AND (?3 IS NULL OR unsupported = ?3)",
+                rusqlite::params![id, feed, only],
                 |r| r.get(0),
             )?;
             let (af, ao, an, ah) = match &after {
@@ -933,17 +944,18 @@ async fn cancellations(
                 None => (None, 0, 0, ""),
             };
             let mut st = c.prepare(
-                "SELECT feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json, own_name
+                "SELECT feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json, own_name,
+                        unsupported
                    FROM bundle_cancellers
-                  WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)
+                  WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2) AND (?8 IS NULL OR unsupported = ?8)
                     AND (?3 IS NULL OR feed_id > ?3 OR (feed_id = ?3
                          AND (own_name < ?7 OR (own_name = ?7
                               AND (cancelled < ?4 OR (cancelled = ?4 AND rule_hash > ?5))))))
                   ORDER BY feed_id, own_name DESC, cancelled DESC, rule_hash LIMIT ?6",
             )?;
-            type CancellerRow = (String, String, String, i64, bool, bool, String, bool);
+            type CancellerRow = (String, String, String, i64, bool, bool, String, bool, bool);
             let mut rows: Vec<CancellerRow> = st
-                .query_map(rusqlite::params![id, feed, af, an, ah, limit + 1, ao], |r| {
+                .query_map(rusqlite::params![id, feed, af, an, ah, limit + 1, ao, only], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -953,6 +965,7 @@ async fn cancellations(
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<_>>()?;
@@ -963,7 +976,7 @@ async fn cancellations(
                 .flatten();
             let src = entries.open(c);
             let mut items = Vec::with_capacity(rows.len());
-            for (feed, id, ij, cancelled, proven, exhaustive, sample, own_name) in rows {
+            for (feed, id, ij, cancelled, proven, exhaustive, sample, own_name, unsupported) in rows {
                 let (rule, line) = listed_now(&src, &ij)?.unwrap_or_default();
                 items.push(CancellerView {
                     id,
@@ -975,7 +988,7 @@ async fn cancellations(
                     exhaustive,
                     sample: serde_json::from_str(&sample).unwrap_or_default(),
                     own_name,
-                    cause: isolated.then(|| super::guard::cause_of(&ij)).flatten(),
+                    cause: unsupported.then(|| super::guard::cause_of(&ij)).flatten(),
                 });
             }
             Ok::<_, anyhow::Error>((total, items, next_cursor, scanned))
@@ -1421,7 +1434,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/bundles/{id}/cancellations",
                 "listBundleCancellations",
-                "The exception and $badfilter rules that cancel rules of other feeds of the bundle, by feed and most cancelled first, each with its line, count and a sample of what it cancels (the full list behind its grouped cross_feed_cancellation alerts)",
+                "The exception and $badfilter rules that cancel rules of other feeds of the bundle (in a block bundle, only its $dnsrewrite exceptions do) and, with a cause, a block bundle's exceptions that leave blocks of their own feed in place, by feed and most cancelled first, each with its line, count and a sample of those rules (the full lists behind its grouped cross_feed_cancellation and unsupported_exception alerts)",
                 "bundles",
             )
             .query::<CancellationsQuery>()

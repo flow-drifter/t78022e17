@@ -589,7 +589,8 @@ impl<'a> View<'a> {
 
     /// The rules the cancellation guardrail scans: every exception (any `@@` level) and
     /// `$badfilter` rule; in a bundle that isolates its feeds ([`Spec::isolates_feeds`]), the
-    /// exceptions its feeds' `$badfilter` rules leave, for some queries at least.
+    /// exceptions its feeds' `$badfilter` rules leave, for some queries at least. Its
+    /// `@@…$dnsrewrite` rules aren't among them ([`super::guard::rewrite_cancellations`]).
     pub fn cancellers(
         &self,
         c: &Connection,

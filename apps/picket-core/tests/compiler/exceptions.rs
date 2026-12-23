@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 
 use crate::common::bundles::*;
 use crate::common::{Core, start_core};
-use picket_core::compiler::guard::unsupported_key;
+use crate::compiler::incremental_exceptions::stats;
+use picket_core::compiler::BuildCx;
+use picket_core::compiler::guard::{cancel_key, unsupported_key};
 
 /// The bundle's decisions for `names`, from its published head read as an edge reads it, checked
 /// against core's own reference matcher.
@@ -1105,4 +1107,196 @@ async fn wildcard_exceptions_do_not_count_as_patterns() {
         })
         .await
         .unwrap();
+}
+
+/// Builds `inc` on from its last version and `fresh` from scratch, and returns the cancellations of
+/// `inc`, the same in both, with those behind each of the two warnings as `(feed, rule)`.
+async fn built_alike(c: &Core) -> (Value, [Vec<(String, String)>; 2]) {
+    // The builds that the changes started end first: one of `fresh` could commit after it is retired.
+    let _suppress = c.state.feeds.dirty().suppress_dispatch();
+    crate::common::idle(c).await;
+    let head = build(c, "inc").await.unwrap();
+    assert_eq!(stats(c, "inc", &head).await["mode"], "incremental");
+    picket_core::compiler::retire(&BuildCx::of(&c.state), "fresh", None)
+        .await
+        .unwrap();
+    let head = build(c, "fresh").await.unwrap();
+    assert_eq!(stats(c, "fresh", &head).await["mode"], "fresh");
+    let mut all = Vec::new();
+    for id in ["inc", "fresh"] {
+        all.push(get(c, &format!("/bundles/{id}/cancellations")).await.1);
+    }
+    assert_eq!(all[0], all[1]);
+    let mut kinds = [Vec::new(), Vec::new()];
+    for (rules, warning) in kinds
+        .iter_mut()
+        .zip(["cross_feed_cancellation", "unsupported_exception"])
+    {
+        let (_, v) = get(c, &format!("/bundles/inc/cancellations?warning={warning}")).await;
+        for i in v["items"].as_array().unwrap() {
+            let text = |k: &str| i[k].as_str().unwrap().to_string();
+            assert_eq!(i["cause"].is_null(), warning == "cross_feed_cancellation", "{i}");
+            rules.push((text("feed"), text("rule")));
+        }
+        assert_eq!(v["total"], rules.len(), "{v}");
+        rules.sort();
+        for id in ["inc", "fresh"] {
+            let mut feeds: Vec<String> = open_alerts(c, "bundle_guardrail", id)
+                .await
+                .iter()
+                .filter(|a| a.details["warning"] == warning)
+                .map(|a| a.details["feed"].as_str().unwrap().to_string())
+                .collect();
+            feeds.sort();
+            let mut listed: Vec<String> = rules.iter().map(|r| r.0.clone()).collect();
+            listed.dedup();
+            assert_eq!(feeds, listed, "{id}: {warning}");
+        }
+    }
+    (all.swap_remove(0), kinds)
+}
+
+const REWRITES: &str =
+    "||use-application-dns.net^$dnsrewrite=NXDOMAIN;;\n||mask.example^$dnsrewrite=REFUSED;;\n";
+const REWRITE_EXCEPTIONS: &str =
+    "@@||use-application-dns.net^$dnsrewrite\n@@||mask.example^$dnsrewrite=REFUSED;;\n";
+
+/// `inc` and `fresh`, built from the lists `ra` ([`REWRITES`]) and `rb` (`text`).
+async fn rewrite_lists(text: &str) -> (Lists, Core) {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "ra", REWRITES).await;
+    lists.set(&c, "rb", text).await;
+    for id in ["inc", "fresh"] {
+        bundle(&c, id, &[("ra", "hot"), ("rb", "hot")]).await;
+        build(&c, id).await.unwrap();
+    }
+    (lists, c)
+}
+
+fn rules_of(feed: &str, rules: &[&str]) -> Vec<(String, String)> {
+    rules.iter().map(|r| (feed.to_string(), r.to_string())).collect()
+}
+
+/// [`REWRITE_EXCEPTIONS`] as [`built_alike`] lists them.
+fn both_exceptions() -> Vec<(String, String)> {
+    let mut v = rules_of("rb", &REWRITE_EXCEPTIONS.lines().collect::<Vec<_>>());
+    v.sort();
+    v
+}
+
+/// A rewrite's exception acts across the feeds of a block bundle, and is listed with its warning
+/// while it cancels another feed's rewrite. A change of either feed brings it in or takes it out of
+/// the next build, as of a fresh one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_exception_that_cancels_another_feeds_rewrite_is_reported() {
+    let (lists, c) = rewrite_lists("||b.example^\n").await;
+    let answered = async || {
+        let head = build(&c, "inc").await.unwrap();
+        let (b, pages, _) = load(&c, &head);
+        ["use-application-dns.net", "mask.example"].map(|n| decide(&b, &pages, &Q::name(n)) != "none")
+    };
+    assert_eq!(answered().await, [true, true]);
+    lists.set(&c, "rb", REWRITE_EXCEPTIONS).await;
+    let (all, kinds) = built_alike(&c).await;
+    assert_eq!(kinds, [both_exceptions(), vec![]]);
+    assert_eq!(answered().await, [false, false]);
+    let first = &all["items"][0];
+    assert_eq!(
+        (&first["cancelled"], &first["exhaustive"]),
+        (&json!(1), &json!(true))
+    );
+    let samples: Vec<&str> = all["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["sample"][0].as_str().unwrap())
+        .collect();
+    assert!(
+        samples.contains(&"||mask.example^$dnsrewrite=REFUSED;; (ra)"),
+        "{all}"
+    );
+    let alerts = open_alerts(&c, "bundle_guardrail", "inc").await;
+    let alert = alerts.iter().find(|a| a.dedupe_key == cancel_key("inc", "rb"));
+    assert_eq!(alert.unwrap().details["cancellers"], 2);
+    // Only the rewrites' feed changes.
+    let mask = "||mask.example^$dnsrewrite=REFUSED;;";
+    lists.set(&c, "ra", &format!("{mask}\n")).await;
+    let left = rules_of("rb", &[&format!("@@{mask}")]);
+    assert_eq!(built_alike(&c).await.1, [left, vec![]]);
+    lists.set(&c, "ra", "||a.example^\n").await;
+    assert_eq!(built_alike(&c).await.1, [vec![], vec![]]);
+}
+
+/// A feed's cancelled rewrites and its unsupported exceptions are listed apart, and each kind goes on
+/// its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_feed_has_rewrite_cancellations_and_unsupported_exceptions() {
+    let wild = "||ads*.example^\n@@||ads1.example^\n";
+    let (lists, c) = rewrite_lists(wild).await;
+    let own = rules_of("rb", &["@@||ads1.example^"]);
+    lists.set(&c, "rb", &format!("{REWRITE_EXCEPTIONS}{wild}")).await;
+    assert_eq!(built_alike(&c).await.1, [both_exceptions(), own.clone()]);
+    lists.set(&c, "ra", "||a.example^\n").await;
+    assert_eq!(built_alike(&c).await.1, [vec![], own]);
+    lists.set(&c, "ra", REWRITES).await;
+    lists.set(&c, "rb", REWRITE_EXCEPTIONS).await;
+    assert_eq!(built_alike(&c).await.1, [both_exceptions(), vec![]]);
+}
+
+/// The feeds of a pair join and leave the bundle: the build of the new definition reports what an
+/// incremental one after it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rewrite_cancellations_follow_the_bundles_feeds() {
+    let (lists, c) = rewrite_lists(REWRITE_EXCEPTIONS).await;
+    // An exception as one of `rb`, which has no rewrite left to cancel.
+    let same = "||c.example^\n@@||mask.example^$dnsrewrite=REFUSED;;\n";
+    lists.set(&c, "rc", same).await;
+    for (feeds, want) in [
+        (&["ra", "rb", "rc"][..], both_exceptions()),
+        (&["rb", "rc"][..], vec![]),
+    ] {
+        let members: Vec<(&str, &str)> = feeds.iter().map(|f| (*f, "hot")).collect();
+        for id in ["inc", "fresh"] {
+            bundle(&c, id, &members).await;
+        }
+        build(&c, "inc").await.unwrap();
+        let (_, v) = get(&c, "/bundles/inc/cancellations").await;
+        assert_eq!(v["total"], want.len(), "{feeds:?}: {v}");
+        let alerts = open_alerts(&c, "bundle_guardrail", "inc").await;
+        let open = alerts.iter().any(|a| a.dedupe_key == cancel_key("inc", "rb"));
+        assert_eq!(open, !want.is_empty(), "{feeds:?}");
+        let text = format!("{REWRITE_EXCEPTIONS}||pad{}.example^\n", feeds.len());
+        lists.set(&c, "rb", &text).await;
+        assert_eq!(built_alike(&c).await.1, [want, vec![]], "{feeds:?}");
+    }
+}
+
+/// A rewrite cancelled across feeds is no exception left out: the bundle can be a lookup exclusion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_rewrite_leaves_a_lookup_exclusion_allowed() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists
+        .set(&c, "ea", "||mask.example^$dnsrewrite=REFUSED;;\n")
+        .await;
+    let b = "@@||mask.example^$dnsrewrite\n||b.example^\n";
+    lists.set(&c, "eb", b).await;
+    bundle(&c, "xc", &[("ea", "hot"), ("eb", "hot")]).await;
+    build(&c, "xc").await.unwrap();
+    assert_eq!(get(&c, "/bundles/xc/cancellations").await.1["total"], 1);
+    let provider = json!({
+        "id": "lp", "name": "LP", "module": "http_json", "recheck": {"enabled": false},
+        "scope": {"exclude_bundles": ["xc"]},
+        "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+    });
+    let r = ui(&c, reqwest::Method::POST, "/lookup-providers")
+        .json(&provider)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 201, "{}", r.text().await.unwrap());
+    // A build that finds it again isn't refused.
+    lists.set(&c, "eb", &format!("{b}||b2.example^\n")).await;
+    build(&c, "xc").await.unwrap();
 }
