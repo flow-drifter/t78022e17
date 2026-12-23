@@ -184,7 +184,6 @@ export const SAFETY_CHECK_PENDING: Terms = {
 
 /** What passed its limit when a safety check was skipped (`SafetyCheck.over`). */
 export const SAFETY_CHECK_OVER: Terms = {
-  names: { label: "names" },
   patterns: { label: "patterns" },
   ip_rules: { label: "IP rules" },
 };

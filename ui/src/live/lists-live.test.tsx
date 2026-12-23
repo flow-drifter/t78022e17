@@ -574,7 +574,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
               kind: "warn",
               state: "skipped",
               limit: 2000000,
-              over: "names",
+              over: "ip_rules",
               reason: "reference bundle exceeded limit",
             },
           ],

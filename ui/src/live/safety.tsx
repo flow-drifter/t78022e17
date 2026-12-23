@@ -692,7 +692,7 @@ function SafetyCheckRow({
         {check.state === "checked" && check.checked_at && relativeTime(check.checked_at)}
         {check.state === "pending" && (pendingReason ?? "Waiting")}
         {check.state === "skipped" &&
-          (overLabel ? `Over ${overLabel} limit (${fmt(check.limit)})` : escapeControl(check.reason ?? "Skipped"))}
+          (overLabel ? `Over ${overLabel} limit (${fmt(check.limit ?? 0)})` : escapeControl(check.reason ?? "Skipped"))}
       </small>
     </div>
   );

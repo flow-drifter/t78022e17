@@ -9871,17 +9871,16 @@ export type SafetyCheck = {
      */
     kind: string;
     /**
-     * The limit of `over` when skipped, else the names limit (2,000,000).
+     * The limit of `over` when skipped; null otherwise.
      */
-    limit: number;
+    limit?: number | null;
     /**
-     * The names the reference bundle held at the newest recorded check; skipped over `names`,
-     * how many it had read when it passed the limit; null when never checked or skipped over
-     * something else.
+     * The names the reference bundle held at the newest recorded check, of any number; null when never
+     * checked or skipped.
      */
     names?: number | null;
     /**
-     * With `reason`: what passed its limit, `names`, `patterns` or `ip_rules`.
+     * With `reason`: what passed its limit, `patterns` or `ip_rules`.
      */
     over?: string | null;
     /**

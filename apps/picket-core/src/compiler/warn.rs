@@ -32,14 +32,15 @@
 //! digest other than the stored one re-checks everything ([`resume`]).
 //!
 //! **Bounded steps** (core.md §3): matchers load a page of keyed rules or IP rules per step
-//! ([`MatcherLoad`], IP ranges merged in sorted pages), checks take a page of keys or IP rules
+//! ([`MatcherLoad`], names only counted, IP ranges merged in sorted pages), checks take a page of keys or IP rules
 //! per step, and every step applies the warning changes it found in its own transaction, so no
 //! check drops or caps keys (a warning reflects the feeds, not a version: a build that fails later
 //! leaves correct warnings).
 //!
-//! Matching reads the warn or allow bundle's keyed rules into memory (at most
-//! [`MAX_MATCHER_KEYS`]; past it the check is skipped and logged), its patterns through the
-//! reference matcher, and its IP rules as a range index. `$badfilter` inside such a bundle applies
+//! Matching looks the warn or allow bundle's names up in its feeds' stored entries ([`Names`]), whatever
+//! their number, and reads its patterns through the reference matcher and its IP rules as a range index
+//! (at most [`super::build::MAX_PATTERN_RULES`] and [`MAX_MATCHER_IPS`]; past either the check is skipped
+//! and logged). `$badfilter` inside such a bundle applies
 //! to its patterns only, not to its keyed rules and addresses: a warninglist only warns.
 //!
 //! **Whether a check ran** (UI need A-42; core.db `safety_checks`): a build's check, once it has
@@ -51,14 +52,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::BuildHasher;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Result, anyhow};
 use picket_rules::badfilter::BadfilterEffect;
 use picket_rules::exclusion::next_left;
 use picket_rules::ip::IpRange;
 use picket_rules::name::reverse_dotted;
-use picket_rules::{BundleMatcher, Flags, Kind, Rule};
+use picket_rules::{BundleMatcher, Flags, Rule};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
@@ -67,15 +68,16 @@ use super::compile::LeftOutRules;
 use super::keyset::BuildKeys;
 use super::source::{LocalByFeed, Row, View, badfilter_effects};
 use super::spec::{self, Member, Runs, Spec};
+use super::warn_names::{Count, Names};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::{BundlePurpose, FeedFormat, Model, Tier};
 use crate::entries::seg::{NUMERIC_PREPARE_PER_STEP, OrderedEntries};
 use crate::entries::{self, Entries, EntrySource, KeyCursor, KeyFilter};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
 
-/// Keyed rules one warn or allow bundle may hold in memory for matching.
-pub const MAX_MATCHER_KEYS: usize = 2_000_000;
-/// Feed entries one step reads while loading a matcher's keyed rules.
+/// IP rules one warn or allow bundle may hold in memory for matching.
+pub const MAX_MATCHER_IPS: usize = 2_000_000;
+/// Names one step counts while loading a matcher.
 pub const MATCHER_ROWS_PER_STEP: usize = 100_000;
 /// Keys (or candidates) one check step looks at.
 pub const KEYS_PER_STEP: usize = 2_000;
@@ -207,7 +209,7 @@ impl IpAcc {
 /// had read when it did, and the limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooLarge {
-    /// `names`, `patterns` or `ip_rules`.
+    /// `patterns` or `ip_rules`.
     pub over: &'static str,
     pub count: u64,
     pub limit: u64,
@@ -218,9 +220,11 @@ pub struct Matcher {
     pub bundle: String,
     /// `warn` or `allow`.
     pub kind: &'static str,
-    /// Reversed name → (union of level flags, the first feed listing it), in key order (the
-    /// inverted re-check walks it from a cursor).
-    keys: BTreeMap<String, (Flags, String)>,
+    /// Its keyed rules, looked up where they are stored.
+    names: Mutex<Names>,
+    count: u64,
+    /// Keeps its feeds readable at the runs `names` reads.
+    _pin: entries::Pin,
     patterns: Option<BundleMatcher>,
     pattern_feeds: Vec<String>,
     ips: IpIndex,
@@ -238,33 +242,38 @@ impl Matcher {
         }
     }
 
+    fn names(&self) -> Result<MutexGuard<'_, Names>> {
+        self.names.lock().map_err(|_| anyhow!("a warning check stopped"))
+    }
+
     /// The feed of this bundle that matches the key's name, if any.
-    pub fn matches_key(&self, key: &str) -> Option<String> {
-        let mut applying = Flags::NONE;
-        let mut feed: Option<&str> = None;
-        if let Some((f, fd)) = self.keys.get(key) {
-            if !f.exact().is_empty() {
-                feed = Some(fd);
-            }
-            applying = applying.union(f.exact());
-        }
-        let mut s: &str = key;
-        while let Some(i) = s.rfind('.') {
-            s = &s[..i];
-            if let Some((f, fd)) = self.keys.get(s) {
-                if !f.subs().is_empty() && feed.is_none() {
-                    feed = Some(fd);
-                }
-                applying = applying.union(f.subs_as_exact());
+    pub fn matches_key(&self, key: &str) -> Result<Option<String>> {
+        let mut names = self.names()?;
+        let (mut above, mut own) = ((Flags::NONE, None), None);
+        for (at, named) in names.path(key)? {
+            let Some((flags, feed)) = *named else { continue };
+            if at == key {
+                own = (!flags.exact().is_empty()).then_some((flags.exact(), feed));
+            } else if !flags.subs().is_empty() {
+                // The nearest name above comes last.
+                above = (above.0.union(flags.subs_as_exact()), Some(feed));
             }
         }
+        let applying = own.map_or(above.0, |(flags, _)| above.0.union(flags));
         let keyed = match applying.top_level() {
             None => false,
             Some(level) => self.kind == "allow" || !level.is_allow(),
         };
         if keyed {
-            return feed.map(str::to_string);
+            let feed = own.map(|(_, feed)| feed).or(above.1);
+            return Ok(feed.and_then(|f| names.feed(f)).map(str::to_string));
         }
+        drop(names);
+        Ok(self.matches_pattern(key))
+    }
+
+    /// The feed of this bundle whose pattern matches the key's name, if any.
+    fn matches_pattern(&self, key: &str) -> Option<String> {
         let p = self.patterns.as_ref()?;
         let name = picket_rules::RuleName::from_reversed(key).ok()?;
         let r = p.match_key_any(&name);
@@ -285,22 +294,13 @@ impl Matcher {
         self.ips.find(range).map(str::to_string)
     }
 
-    /// The first keyed rule after `after` (reversed name, flags), for the inverted re-check.
-    fn keyed_after(&self, after: &str) -> Option<(&String, Flags)> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        self.keys
-            .range::<str, _>((Excluded(after), Unbounded))
-            .next()
-            .map(|(k, (f, _))| (k, *f))
+    /// How many names it holds.
+    pub fn count(&self) -> u64 {
+        self.count
     }
 
     fn has_patterns(&self) -> bool {
         self.patterns.is_some()
-    }
-
-    /// The names it holds (its keyed rules).
-    pub fn names(&self) -> u64 {
-        self.keys.len() as u64
     }
 }
 
@@ -308,8 +308,8 @@ impl Matcher {
 enum LoadStage {
     /// The cut at the cap on `$denyallow` entities, over every member.
     Entities(Box<Spec>),
-    /// Keyed rules of the members taking `dns` rules: member index and the place in its keys.
-    Keys { feed: usize, cursor: Option<KeyCursor> },
+    /// Counting the names, unless their number is known.
+    Names(Box<(Names, Count)>),
     /// The patterns, in one step (at most [`super::build::MAX_PATTERN_RULES`] rows).
     Patterns,
     /// IP rules of the members taking `ip` rules: member index and the place in its IP rules.
@@ -320,7 +320,7 @@ enum LoadStage {
 }
 
 /// The members of a warn or allow bundle and the runs that last changed their feeds.
-type Source = (Spec, Runs);
+pub(crate) type Source = (Spec, Runs);
 
 /// A [`Matcher`] read a page of keyed rules or IP rules per step (core.md §3), at one snapshot.
 pub struct MatcherLoad {
@@ -331,11 +331,12 @@ pub struct MatcherLoad {
     runs: Runs,
     /// The runs that last changed the feeds, up to `runs`.
     changed_runs: Runs,
-    /// Keeps the feeds readable at `runs` while the matcher loads.
-    _pin: entries::Pin,
+    /// Keeps the feeds readable at `runs`.
+    pin: entries::Pin,
     stage: LoadStage,
     left_out: LeftOutRules,
-    keys: BTreeMap<String, (Flags, String)>,
+    /// How many names it holds, once known.
+    count: Option<u64>,
     patterns: Option<BundleMatcher>,
     pattern_feeds: Vec<String>,
     ips: IpAcc,
@@ -370,19 +371,47 @@ impl MatcherLoad {
             spec: s,
             runs,
             changed_runs,
-            _pin: pin,
+            pin,
             stage: LoadStage::Entities(Box::new(spec.clone())),
             left_out: LeftOutRules::default(),
-            keys: BTreeMap::new(),
+            count: None,
             patterns: None,
             pattern_feeds: Vec::new(),
             ips: IpAcc::default(),
         }
     }
 
+    /// The names of the members whose `dns` rules the bundle takes (bundles.md §1 rule_types): one
+    /// selected only for its IP rules contributes none.
+    fn names(&self) -> Result<Names> {
+        let view = View::new(&self.entries, &self.spec, &self.runs);
+        let feeds = feeds_taking(&self.spec, &view, picket_rules::RuleType::Dns);
+        Names::open(
+            &self.entries,
+            &self.spec,
+            &self.runs,
+            &feeds,
+            self.left_out.clone(),
+        )
+    }
+
     /// What it reads. A listing read from another source is out of date.
     fn source(&self) -> Source {
         (self.spec.clone(), self.changed_runs.clone())
+    }
+
+    /// Takes the number of names from the last check that read the same.
+    fn counted(mut self, compiler: &super::Compiler) -> Self {
+        self.count = compiler.names_of(&self.id, &self.source());
+        self
+    }
+
+    /// What it read, and has the number of names kept for the next check.
+    fn remember(&self, compiler: &super::Compiler) -> Source {
+        if let Some(n) = self.count {
+            compiler.remember_names(&self.id, self.source(), n);
+        }
+        self.source()
     }
 
     /// One step: `Some(Ok(m))` when loaded, `Some(Err(_))` when the bundle is too large to check,
@@ -393,54 +422,18 @@ impl MatcherLoad {
         match &mut self.stage {
             LoadStage::Entities(whole) => {
                 self.left_out = LeftOutRules::of(&View::new(&self.entries, whole, &self.runs), c, None)?;
-                self.stage = LoadStage::Keys {
-                    feed: 0,
-                    cursor: None,
+                self.stage = match self.count {
+                    Some(_) => LoadStage::Patterns,
+                    None => LoadStage::Names(Box::new((self.names()?, Count::default()))),
                 };
                 Ok(None)
             }
-            LoadStage::Keys { feed, cursor } => {
-                // The members whose `dns` rules the bundle takes (bundles.md §1 rule_types): a
-                // member selected only for its IP rules contributes no names.
-                let feeds = feeds_taking(&self.spec, &view, picket_rules::RuleType::Dns);
-                let Some((f, run)) = feeds.get(*feed) else {
+            LoadStage::Names(at) => {
+                let (names, count) = &mut **at;
+                if names.count_step(c, count, MATCHER_ROWS_PER_STEP)? {
+                    self.count = Some(count.names);
                     self.stage = LoadStage::Patterns;
-                    return Ok(None);
-                };
-                let page = self.entries.open(c).feed_keys(
-                    (f, *run),
-                    picket_rules::RuleType::Dns,
-                    None,
-                    KeyFilter::All,
-                    cursor.as_ref(),
-                    MATCHER_ROWS_PER_STEP,
-                )?;
-                for e in page.entries {
-                    if !matches!(e.kind, Kind::Name | Kind::HostMapping) {
-                        continue;
-                    }
-                    if self.left_out.cuts()
-                        && let Some(row) = view.row_of(e.clone(), &mut bad)
-                        && !self.left_out.left_out(self.spec.purpose, &[row]).is_empty()
-                    {
-                        continue;
-                    }
-                    let flags = Flags(e.flags).and(Flags::ALL_LEVELS);
-                    if self.keys.len() >= MAX_MATCHER_KEYS && !self.keys.contains_key(&e.key) {
-                        tracing::warn!(bundle = %self.id, limit = MAX_MATCHER_KEYS, "warn/allow bundle too large to check");
-                        return Ok(Some(Err(TooLarge {
-                            over: "names",
-                            count: self.keys.len() as u64 + 1,
-                            limit: MAX_MATCHER_KEYS as u64,
-                        })));
-                    }
-                    let slot = self.keys.entry(e.key).or_insert((Flags::NONE, f.clone()));
-                    slot.0 = slot.0.union(flags);
                 }
-                if page.next.is_none() {
-                    *feed += 1;
-                }
-                *cursor = page.next;
                 Ok(None)
             }
             LoadStage::Patterns => {
@@ -482,7 +475,9 @@ impl MatcherLoad {
                     return Ok(Some(Ok(Matcher {
                         bundle: self.id.clone(),
                         kind: self.kind,
-                        keys: std::mem::take(&mut self.keys),
+                        names: Mutex::new(self.names()?),
+                        count: self.count.unwrap_or_default(),
+                        _pin: self.pin.clone(),
                         patterns: self.patterns.take(),
                         pattern_feeds: std::mem::take(&mut self.pattern_feeds),
                         ips: std::mem::take(&mut self.ips).finish(),
@@ -496,12 +491,12 @@ impl MatcherLoad {
                     .filter(|(i, r)| !r.rule.is_badfilter() && !left_out.contains(i))
                     .filter_map(|(_, r)| r.rule.ip_range().map(|ip| (ip, r.feed.as_str())))
                     .collect();
-                if self.ips.len() + page.len() > MAX_MATCHER_KEYS {
-                    tracing::warn!(bundle = %self.id, limit = MAX_MATCHER_KEYS, "warn/allow bundle has too many IP rules to check");
+                if self.ips.len() + page.len() > MAX_MATCHER_IPS {
+                    tracing::warn!(bundle = %self.id, limit = MAX_MATCHER_IPS, "warn/allow bundle has too many IP rules to check");
                     return Ok(Some(Err(TooLarge {
                         over: "ip_rules",
                         count: (self.ips.len() + page.len()) as u64,
-                        limit: MAX_MATCHER_KEYS as u64,
+                        limit: MAX_MATCHER_IPS as u64,
                     })));
                 }
                 self.ips.add_page(page);
@@ -958,20 +953,20 @@ async fn load_next_matcher(cx: &BuildCx, w: &mut WarnCheck) -> Result<()> {
     let id = w.ids[w.next].clone();
     let model = w.model.clone();
     let loading = w.loading.take();
-    let entries = cx.entries.clone();
+    let (entries, compiler) = (cx.entries.clone(), cx.compiler.clone());
     let (loading, source, done) = cx
         .db
         .read(move |c| {
             let mut l = match loading {
                 Some(l) => l,
                 None => match MatcherLoad::new(&entries, &model, &id) {
-                    Some(l) => l,
+                    Some(l) => l.counted(&compiler),
                     None => return Ok::<_, anyhow::Error>((None, None, Some(None))),
                 },
             };
             let r = l.step(c)?;
             Ok(match r {
-                Some(m) => (None, Some(l.source()), Some(Some(m))),
+                Some(m) => (None, Some(l.remember(&compiler)), Some(Some(m))),
                 None => (Some(l), None, None),
             })
         })
@@ -1163,7 +1158,7 @@ enum Checked {
 impl Checked {
     fn of(m: &Option<std::result::Result<Matcher, TooLarge>>) -> Checked {
         match m {
-            Some(Ok(m)) => Checked::Names(m.names()),
+            Some(Ok(m)) => Checked::Names(m.count()),
             Some(Err(t)) => Checked::TooLarge(*t),
             None => Checked::Gone,
         }
@@ -1210,14 +1205,13 @@ pub struct SafetyCheck {
     /// `reference_too_large` when the newest recorded check was skipped (with `pending` too: how
     /// the check before the waiting one ended); null otherwise.
     pub reason: Option<String>,
-    /// With `reason`: what passed its limit, `names`, `patterns` or `ip_rules`.
+    /// With `reason`: what passed its limit, `patterns` or `ip_rules`.
     pub over: Option<String>,
-    /// The names the reference bundle held at the newest recorded check; skipped over `names`,
-    /// how many it had read when it passed the limit; null when never checked or skipped over
-    /// something else.
+    /// The names the reference bundle held at the newest recorded check, of any number; null when never
+    /// checked or skipped.
     pub names: Option<u64>,
-    /// The limit of `over` when skipped, else the names limit (2,000,000).
-    pub limit: u64,
+    /// The limit of `over` when skipped; null otherwise.
+    pub limit: Option<u64>,
     /// When the newest recorded check ended; null when the pair was never checked.
     pub checked_at: Option<String>,
     /// The feeds compared with the reference bundle: against a reference bundle, those eligible
@@ -1334,9 +1328,7 @@ pub fn safety_checks(
                 (None, false) => SafetyState::Checked,
             };
             let over = row.and_then(|r| r.1.clone()).filter(|_| skipped);
-            let names = row
-                .filter(|_| !skipped || over.as_deref() == Some("names"))
-                .map(|r| crate::util::nonneg(r.2));
+            let names = row.filter(|_| !skipped).map(|r| crate::util::nonneg(r.2));
             let unassigned = block == UNASSIGNED_TARGET;
             SafetyCheck {
                 bundle: (!unassigned).then_some(block),
@@ -1348,9 +1340,7 @@ pub fn safety_checks(
                 reason: skipped.then(|| "reference_too_large".to_string()),
                 over,
                 names,
-                limit: row
-                    .filter(|_| skipped)
-                    .map_or(MAX_MATCHER_KEYS as u64, |r| crate::util::nonneg(r.3)),
+                limit: row.filter(|_| skipped).map(|r| crate::util::nonneg(r.3)),
                 checked_at: row.map(|r| r.4.clone()),
                 feeds,
             }
@@ -1420,7 +1410,7 @@ async fn record_checks(
                         tx.execute("DELETE FROM safety_checks WHERE reference_id = ?1", [&reference])?;
                         continue;
                     }
-                    Checked::Names(n) => ("checked", None, n, MAX_MATCHER_KEYS as u64),
+                    Checked::Names(n) => ("checked", None, n, 0),
                     Checked::TooLarge(t) => ("skipped", Some(t.over), t.count, t.limit),
                 };
                 tx.execute(
@@ -1580,9 +1570,9 @@ fn check_key_ordered(
         .filter_map(|(id, m)| m.as_ref().map(|m| (id, m)))
         .map(|(id, m)| {
             let ip_hit = ip_range.as_ref().and_then(|r| m.matches_ip(r));
-            (id, m, m.matches_key(key), ip_hit)
+            Ok((id, m, m.matches_key(key)?, ip_hit))
         })
-        .collect();
+        .collect::<Result<_>>()?;
     if !open.any(&value) && hits.iter().all(|(_, _, k, ip)| k.is_none() && ip.is_none()) {
         return Ok(());
     }
@@ -1705,7 +1695,7 @@ fn check_ip_rows(
             // A keyed match comes first, then an address match: the precedence of
             // [`check_key_ordered`], so a recheck and an incremental build of either rule type
             // name the same feed of the warn or allow bundle (#64).
-            let by_name = value_key(&value).and_then(|k| m.matches_key(&k));
+            let by_name = value_key(&value).map_or(Ok(None), |k| m.matches_key(&k))?;
             let by_address = m.matches_ip(&range);
             if by_name.is_none() && by_address.is_none() && !open.has(m, &value, &r.feed) {
                 continue;
@@ -2354,18 +2344,20 @@ impl RecheckJob {
                 below = next;
                 continue;
             }
-            let Some((k, f)) = matcher.keyed_after(&after) else {
+            let next = matcher.names()?.after(&after)?;
+            let Some((k, f)) = next else {
                 return Ok((ops, None, ordered));
             };
-            if matcher.matches_key(k).is_some() {
+            checked += 1;
+            after = k;
+            let Some(f) = f else { continue };
+            if matcher.matches_key(&after)?.is_some() {
                 let ord = match ordered.as_mut() {
                     Some(o) => o,
                     None => ordered.insert(view.open_ordered()?),
                 };
-                check_key_one_ordered(c, ord, view, compiled, matcher, warn, k, &mut ops)?;
+                check_key_one_ordered(c, ord, view, compiled, matcher, warn, &after, &mut ops)?;
             }
-            checked += 1;
-            after = k.clone();
             if !f.subs().is_empty() {
                 below = Some(String::new());
             }
@@ -2475,7 +2467,7 @@ impl RecheckJob {
                 };
                 let model = self.model()?;
                 let loading = self.loading.take();
-                let entries = self.cx.entries.clone();
+                let (entries, compiler) = (self.cx.entries.clone(), self.cx.compiler.clone());
                 let (loading, source, done) = self
                     .cx
                     .db
@@ -2483,12 +2475,12 @@ impl RecheckJob {
                         let mut l = match loading {
                             Some(l) => l,
                             None => match MatcherLoad::new(&entries, &model, &id) {
-                                Some(l) => l,
+                                Some(l) => l.counted(&compiler),
                                 None => return Ok::<_, anyhow::Error>((None, None, Some(None))),
                             },
                         };
                         Ok(match l.step(c)? {
-                            Some(r) => (None, Some(l.source()), Some(Some(r))),
+                            Some(r) => (None, Some(l.remember(&compiler)), Some(Some(r))),
                             None => (Some(l), None, None),
                         })
                     })
@@ -3059,7 +3051,10 @@ fn holds(
         return Ok(true);
     };
     let ip_match = modes.ip && IpRange::from_text(&o.value).is_some_and(|r| m.matches_ip(&r).is_some());
-    let key_match = modes.keyed && value_key(&o.value).is_some_and(|k| m.matches_key(&k).is_some());
+    let key_match = match value_key(&o.value).filter(|_| modes.keyed) {
+        Some(k) => m.matches_key(&k)?.is_some(),
+        None => false,
+    };
     Ok(ip_match || key_match)
 }
 
@@ -3079,8 +3074,9 @@ fn check_key_one_ordered(
     key: &str,
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
-    let hit = m.matches_key(key);
-    let Some(by_feed) = hit else { return Ok(()) };
+    let Some(by_feed) = m.matches_key(key)? else {
+        return Ok(());
+    };
     let mut bad = 0u64;
     let rows = compiled.blocks(view.spec, By::Name, view.key_rules_ordered(src, key, &mut bad)?);
     let value = reverse_dotted(key);
@@ -3116,8 +3112,9 @@ fn check_key_one(
     key: &str,
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
-    let hit = m.matches_key(key);
-    let Some(by_feed) = hit else { return Ok(()) };
+    let Some(by_feed) = m.matches_key(key)? else {
+        return Ok(());
+    };
     let mut bad = 0u64;
     let rows = compiled.blocks(view.spec, By::Name, view.key_rules(c, key, &mut bad)?);
     let value = reverse_dotted(key);

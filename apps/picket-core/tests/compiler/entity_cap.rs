@@ -118,9 +118,9 @@ async fn warned(c: &Core) -> Vec<bool> {
             let m = picket_core::compiler::warn::Matcher::load(&entries, db, &spec)?;
             let hit = |n: &&str| {
                 let key: Vec<&str> = n.rsplit('.').collect();
-                m.matches_key(&key.join(".")).is_some()
+                Ok(m.matches_key(&key.join("."))?.is_some())
             };
-            Ok::<_, anyhow::Error>(NAMES.iter().map(hit).collect())
+            NAMES.iter().map(hit).collect::<anyhow::Result<_>>()
         })
         .await
         .unwrap()
