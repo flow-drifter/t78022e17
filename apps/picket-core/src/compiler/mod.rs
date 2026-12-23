@@ -67,6 +67,7 @@ pub mod keyset;
 pub mod major;
 pub mod publication;
 pub mod retention;
+pub mod rewrite_order;
 pub mod rich_cut;
 pub mod side_index;
 pub mod source;

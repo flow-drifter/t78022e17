@@ -63,7 +63,7 @@ use picket_rules::order::MatchOrder;
 use picket_rules::psl::PublicSuffixTrie;
 use picket_rules::rewrite::{DnsRewrite, RewriteValue};
 use picket_rules::rule::{RichRule, Suppressor};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 pub use self::admission::{MAX_ENTITY_RULES, RichAdmission, is_conditional, names_entity};
@@ -520,6 +520,28 @@ impl RichBuilder {
         let _ = RichBuilder::from_previous(&b)?;
         Ok(b)
     }
+}
+
+/// The orders stored with the `$dnsrewrite` rules of a `rich.json` ([`RichRule::order`]), reading
+/// nothing else of it.
+pub fn stored_orders(data: &[u8]) -> Result<Vec<MatchOrder>, RichError> {
+    #[derive(Deserialize)]
+    struct File {
+        format: u32,
+        rules: Vec<Stored>,
+    }
+    #[derive(Deserialize)]
+    struct Stored {
+        order: Option<MatchOrder>,
+    }
+    if data.len() > MAX_RICH_BYTES {
+        return Err(RichError::TooLarge);
+    }
+    let file: File = serde_json::from_slice(data)?;
+    if file.format != FORMAT {
+        return Err(RichError::Format(file.format));
+    }
+    Ok(file.rules.into_iter().filter_map(|r| r.order).collect())
 }
 
 /// A borrowed view of one rule inside a [`RichSegment`]'s flat byte arena.

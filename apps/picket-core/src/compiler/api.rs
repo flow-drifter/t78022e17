@@ -25,11 +25,12 @@ use rusqlite::OptionalExtension;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::rewrite_order::RewriteOrders;
 use super::source::{LocalByFeed, Row, View};
 use super::spec::{self, Spec};
-use picket_rules::Role;
 use picket_rules::classify::{Item, Line};
 use picket_rules::formats::{Format, ReadOptions, parse_line_with};
+use picket_rules::matcher::{OverriddenBy, Role};
 
 use crate::entries::{Entries, EntrySource, HEAD};
 use crate::logs::replay::Value;
@@ -41,8 +42,6 @@ use crate::web::openapi::{self, Op, Routes};
 
 /// The most pattern rules an explanation reads; of a bundle with more it reads none.
 const EXPLAIN_MAX_PATTERNS: usize = 200_000;
-/// The most IP rules an explanation reads; of a bundle with more it reads those that cover the address.
-const EXPLAIN_MAX_IP_RULES: usize = 200_000;
 
 /// One bundle's detail.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -395,6 +394,10 @@ pub struct Explanation {
     pub block_cancelled_in: Vec<String>,
     /// The feed runs read (the feeds as they stand now, or the version's with `head=`).
     pub feed_runs: BTreeMap<String, i64>,
+    /// True when two or more matching rewrites could answer and it isn't known which does, so the
+    /// outcome and the roles can be wrong: the order is stored with a built version, and core has none
+    /// of the evaluated content, or can no longer read it.
+    pub rewrite_order_unknown: bool,
     /// Whether the bundle's currently built version already holds the evaluated content.
     pub built: BuiltMatch,
     pub represents: Represents,
@@ -1042,6 +1045,8 @@ struct ExplainTarget {
     runs: spec::Runs,
     built: BuiltMatch,
     represents: Represents,
+    /// The built version that holds the content, if one does.
+    version: Option<String>,
     _pin: Option<crate::entries::Pin>,
 }
 
@@ -1083,6 +1088,7 @@ fn load_explain_target(
                     BuiltMatch::Differs
                 };
                 Ok(Ok(ExplainTarget {
+                    version: Some(v.head_id.clone()),
                     spec: v.spec,
                     runs: v.runs,
                     built,
@@ -1115,6 +1121,9 @@ fn load_explain_target(
                 }
             };
             Ok(Ok(ExplainTarget {
+                version: build_row
+                    .and_then(|r| r.head_id)
+                    .filter(|_| built == BuiltMatch::Same),
                 spec: current,
                 runs,
                 built,
@@ -1231,6 +1240,7 @@ async fn explain(
                 runs,
                 built,
                 represents,
+                version,
                 _pin,
             } = match load_explain_target(c, &bundle, head.as_deref(), current, &model, &entries, now)? {
                 Ok(t) => t,
@@ -1255,13 +1265,9 @@ async fn explain(
                 rows.extend(view.key_rules(c, &key, &mut bad)?);
             }
             if let Some(ip) = ip {
-                // Those that don't cover it still have a part in the order of its rewrites.
-                rows.extend(match view.ip_rules(c, EXPLAIN_MAX_IP_RULES, &mut bad)? {
-                    Ok(all) => all,
-                    Err(_) => {
-                        crate::logs::replay::ip_rules_covering(c, &entries, &spec, &runs, ip, &mut bad)?
-                    }
-                });
+                rows.extend(crate::logs::replay::ip_rules_covering(
+                    c, &entries, &spec, &runs, ip, &mut bad,
+                )?);
             }
             let patterns = view.patterns_and_exceptions(c, EXPLAIN_MAX_PATTERNS, &mut bad)?;
             let partial = patterns.is_err();
@@ -1275,7 +1281,7 @@ async fn explain(
                 .unwrap_or_default();
             let left_out =
                 super::compile::LeftOutRules::of(&view, c, local.as_ref())?.left_out(spec.purpose, &rows);
-            let matcher = super::source::reference_matcher(spec.purpose, &rows)
+            let mut matcher = super::source::reference_matcher(spec.purpose, &rows)
                 .with_cuts(cuts)
                 .with_rules_left_out(left_out)
                 .with_regex_budget(spec.pattern_budget)
@@ -1298,10 +1304,39 @@ async fn explain(
                 client_names: &client,
                 client_tags: &tag_refs,
             };
-            let r = match ip {
+            let decide = |matcher: &picket_rules::BundleMatcher| match ip {
                 Some(ip) => matcher.match_ip(ip, &ctx),
                 None => matcher.match_dotted(&name, &ctx),
             };
+            let mut r = decide(&matcher);
+            let applied = r
+                .matches
+                .iter()
+                .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
+            let mut rewrite_order_unknown = false;
+            if matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
+                let cut = local.as_ref().and_then(|l| l.rich_cut.as_ref());
+                let v = match &version {
+                    Some(h) => crate::logs::replay::load_version(c, &entries, &bundle, h, &model)?.ok(),
+                    None => None,
+                };
+                let stored = match &v {
+                    Some(v) => RewriteOrders::of(c, &entries, v, cut)?,
+                    None => None,
+                };
+                match stored {
+                    Some(stored) => {
+                        let orders = rows
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, row)| Some((i, stored.get(row)?)))
+                            .collect();
+                        matcher = matcher.with_rewrite_orders(&orders);
+                        r = decide(&matcher);
+                    }
+                    None => rewrite_order_unknown = true,
+                }
+            }
             let block_cancelled_in = match (&local, ip) {
                 (Some(local), None) => cancelled_blocks(&name, &block, &rows, local, &ctx),
                 _ => vec![],
@@ -1325,6 +1360,7 @@ async fn explain(
                 step: r.step.map(|s| format!("{s:?}").to_ascii_lowercase()),
                 matches,
                 partial,
+                rewrite_order_unknown,
                 block_cancelled_in,
                 feed_runs: runs.clone(),
                 built,

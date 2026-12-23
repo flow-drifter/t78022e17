@@ -30,7 +30,7 @@ import type {
   Issue,
   ProfileDef,
 } from "@/api/types";
-import { PARTIAL_EXPLANATION, validateBundleCheckInput } from "@/features/check/preview";
+import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN, validateBundleCheckInput } from "@/features/check/preview";
 import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import { BUNDLE_PURPOSE, BUILD_STATE, failedBuildEffect } from "@/lib/terms";
@@ -647,6 +647,7 @@ function BundleCheckName({
               </ul>
             )}
             {result.partial && <Note severity="warning">{PARTIAL_EXPLANATION}</Note>}
+            {result.rewrite_order_unknown && <Note severity="warning">{REWRITE_ORDER_UNKNOWN}</Note>}
             {builtNotice && <p>{builtNotice}</p>}
           </>
         )}

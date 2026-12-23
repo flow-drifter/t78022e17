@@ -430,6 +430,13 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     fireEvent.change(screen.getByLabelText("Domain name"), { target: { value: "refused.example" } });
     fireEvent.click(screen.getByRole("button", { name: "Check" }));
     expect(await screen.findByText("Refused")).toBeInTheDocument();
+    expect(screen.queryByText(/Several rewrite rules match/)).not.toBeInTheDocument();
+
+    // Core can't tell which of several rewrites answers.
+    explainResponse = { ...explainResponse, rewrite_order_unknown: true };
+    fireEvent.change(screen.getByLabelText("Domain name"), { target: { value: "either.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText(/Several rewrite rules match/)).toBeInTheDocument();
     expect(screen.getByText(/· REFUSED/)).toBeInTheDocument();
     expect(screen.getByText(/The published build differs/i)).toBeInTheDocument();
 

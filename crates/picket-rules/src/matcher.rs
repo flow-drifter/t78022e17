@@ -928,6 +928,38 @@ impl BundleMatcher {
         self
     }
 
+    /// Takes the order of its `$dnsrewrite` rules (by index) from `orders`, stored when the whole
+    /// bundle was compiled: filing this matcher's rules alone gives another when it holds part of a
+    /// bundle ([`crate::order`]).
+    pub fn with_rewrite_orders(mut self, orders: &HashMap<usize, MatchOrder>) -> BundleMatcher {
+        self.orders = (0..self.rules.len()).map(|i| orders.get(&i).copied()).collect();
+        self
+    }
+
+    /// True when the order of the `$dnsrewrite` rules among `rules` (indices) can change what they
+    /// answer: there are two or more, and not all of them give records, which merge.
+    pub fn rewrite_order_matters(&self, rules: impl IntoIterator<Item = usize>) -> bool {
+        if self.purpose != BundlePurpose::Block {
+            return false;
+        }
+        let (mut count, mut alone) = (0usize, false);
+        for i in rules {
+            let removed = matches!(self.effects.get(i), Some(BadfilterEffect::Removed { .. }));
+            let Some(r) = self
+                .rules
+                .get(i)
+                .filter(|_| !removed && !self.left_out.contains(&i))
+            else {
+                continue;
+            };
+            if let Some(rw) = &r.spec.dnsrewrite {
+                count = count.saturating_add(1);
+                alone |= r.is_exception() || rw.answers_alone();
+            }
+        }
+        count > 1 && alone
+    }
+
     /// Sets the memory budget for compiled pattern regexes (default [`REGEX_CACHE_BUDGET`]); the
     /// resident set is decided again on next use.
     pub fn with_regex_budget(self, bytes: usize) -> BundleMatcher {

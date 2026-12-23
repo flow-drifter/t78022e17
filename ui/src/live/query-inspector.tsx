@@ -28,7 +28,7 @@ import type {
   ProfileDef,
   UnifiClientView,
 } from "@/api/types";
-import { PARTIAL_EXPLANATION } from "@/features/check/preview";
+import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN } from "@/features/check/preview";
 import { asReason, reasonWords } from "@/features/queries/reason";
 import { comparisonCause, comparisonOutcome } from "@/features/queries/comparison";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
@@ -656,6 +656,7 @@ function ExplainResultView({ data }: Readonly<{ data: Explanation }>) {
         ]}
       />
       {data.partial && <Note severity="warning">{PARTIAL_EXPLANATION}</Note>}
+      {data.rewrite_order_unknown && <Note severity="warning">{REWRITE_ORDER_UNKNOWN}</Note>}
       {data.matches.length === 0 && <p>No rules in this bundle matched.</p>}
       {data.matches.map((m, i) => (
         <div key={`${m.feed}:${m.line ?? "none"}:${i}`}>
