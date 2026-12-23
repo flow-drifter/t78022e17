@@ -41,6 +41,7 @@ use picket_api::logs::{BundleVersion, ColdShardVersion, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
 use picket_rules::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
+use picket_rules::badfilter::cancels;
 use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_copies};
@@ -74,7 +75,7 @@ pub const PATTERN_ROW_BYTES: usize = 64 * 1024 * 1024;
 /// Versions whose feeds' own exceptions the cache keeps.
 const LOCAL_ENTRIES: usize = 32;
 /// Memory of the feed runs' own exceptions kept ([`ReplayCaches::local_at`]).
-const RUN_LOCAL_BYTES: usize = 64 * 1024 * 1024;
+const RUN_LOCAL_BYTES: usize = 128 * 1024 * 1024;
 /// Published configs and versions kept; re-read after [`META_TTL`] so retention is seen.
 const META_ENTRIES: usize = 512;
 const META_TTL: Duration = Duration::from_secs(300);
@@ -969,6 +970,9 @@ type CachedCut = Option<Arc<AdmissionCut>>;
 /// A version's exceptions by feed; `None`: its feeds act as one list.
 type CachedLocal = Option<Arc<LocalByFeed>>;
 
+/// A feed, its run and the rule types taken of it.
+type RunKey = (String, i64, Vec<RuleType>);
+
 /// Replay's caches, shared by every analysis batch, with the entry store its rules come from.
 pub struct ReplayCaches {
     /// The feed entries replay and retro-match read.
@@ -984,8 +988,8 @@ pub struct ReplayCaches {
     admissions: Mutex<Lru<(String, String), CachedCut>>,
     /// Per version (bundle, head), each feed's own exceptions ([`ReplayCaches::local`]).
     locals: Mutex<Lru<(String, String), CachedLocal>>,
-    /// Per feed and run, the feed's own exceptions ([`ReplayCaches::local_at`]).
-    run_locals: Mutex<Lru<(String, i64), Arc<LocalByFeed>>>,
+    /// Per feed, run and rule types, the feed's own exceptions ([`ReplayCaches::local_at`]).
+    run_locals: Mutex<Lru<RunKey, Arc<LocalByFeed>>>,
     /// Per version (bundle, head), the rules its limits on entities and conditions leave out
     /// ([`ReplayCaches::past_limits`]).
     limits: Mutex<Lru<(String, String), Arc<LeftOutRules>>>,
@@ -1086,15 +1090,21 @@ impl ReplayCaches {
     }
 
     /// The exceptions a compile of `feed` at `run` applies to its blocks, as [`Self::local`] for a
-    /// block bundle of that feed alone. Built once per run while it is kept.
-    pub fn local_at(&self, c: &Connection, feed: &str, run: i64) -> Result<Arc<LocalByFeed>> {
-        let k = (feed.to_string(), run);
+    /// block bundle that takes `types` of that feed alone. Built once per run while it is kept.
+    pub fn local_at(
+        &self,
+        c: &Connection,
+        feed: &str,
+        run: i64,
+        types: &[RuleType],
+    ) -> Result<Arc<LocalByFeed>> {
+        let k = (feed.to_string(), run, types.to_vec());
         if let Ok(mut m) = self.run_locals.lock()
             && let Some(l) = m.get(&k)
         {
             return Ok(l);
         }
-        let (spec, runs) = one_feed(feed, run);
+        let (spec, runs) = one_feed(feed, run, types);
         let l = View::new(&self.entries, &spec, &runs)
             .local_exceptions(c, &mut 0)?
             .map(|(l, _)| l)
@@ -1102,7 +1112,8 @@ impl ReplayCaches {
         let l = Arc::new(l);
         let bytes = l.feeds().map(|(_, e)| e.bytes()).sum::<usize>();
         if let Ok(mut m) = self.run_locals.lock() {
-            // The largest is kept too, alone: it would be built again for every value otherwise.
+            // One larger than that is kept too, alone: it would be built again for every value
+            // otherwise. The limit on a feed's exceptions bounds it.
             m.insert(k, l.clone(), bytes.min(RUN_LOCAL_BYTES));
         }
         Ok(l)
@@ -1345,25 +1356,22 @@ impl ReplayCaches {
         Ok((hit, over_cap))
     }
 
-    /// What of `feed` at `run` can lift `blocks`, its blocks of `value`: the exceptions that match the
-    /// value, less those with conditions, which no block carries
-    /// (`docs/decisions/0310-feed-local-exceptions.md`), and the `$badfilter` rules with the text of
-    /// one of either. `None` when they take more than `room` bytes ([`row_bytes`]). Adds one to
-    /// `work` per lookup, per rule read and per pattern tested.
-    #[expect(clippy::too_many_arguments, reason = "one lookup and its two bounds")]
+    /// What of `feed` at `run` can lift `blocks`, its blocks of `value`, in a bundle that takes
+    /// `types` of it: the exceptions that match the value, less those with conditions, which no block
+    /// carries (`docs/decisions/0310-feed-local-exceptions.md`), and the `$badfilter` rules on one of
+    /// either. `None` when they take more than `room` bytes ([`row_bytes`]). Adds one to `work` per
+    /// lookup, per rule read and per pattern tested.
     pub fn lifting(
         &self,
         c: &Connection,
-        feed: &str,
-        run: i64,
+        (feed, run, types): (&str, i64, &[RuleType]),
         value: &Value,
         blocks: &[&Rule],
         room: usize,
         work: &mut usize,
     ) -> Result<Option<Vec<Row>>> {
-        let (spec, runs) = one_feed(feed, run);
+        let (spec, runs) = one_feed(feed, run, types);
         let view = View::new(&self.entries, &spec, &runs);
-        let mut out: Vec<Row> = Vec::new();
         let mut bytes = 0usize;
         // Adds a row, and says whether there is room for it.
         let mut push = |out: &mut Vec<Row>, r: Row| {
@@ -1371,49 +1379,58 @@ impl ReplayCaches {
             out.push(r);
             bytes <= room
         };
-        let lifts = |r: &Rule| r.is_badfilter() || is_local_exception(r) && !r.spec.has_restriction();
+        let lifts = |r: &Rule| is_local_exception(r) && !r.spec.has_restriction();
+        let (mut out, mut badfilters): (Vec<Row>, Vec<Row>) = Default::default();
         let mut bad = 0u64;
+        let mut stored = Vec::new();
         for key in value_keys(value) {
-            let rows = view.key_rules(c, &key, &mut bad)?;
-            *work = work.saturating_add(1).saturating_add(rows.len());
-            for r in rows.into_iter().filter(|r| lifts(&r.rule)) {
-                if !push(&mut out, r) {
-                    return Ok(None);
-                }
-            }
+            stored.push(view.key_rules(c, &key, &mut bad)?);
         }
         if let Value::Ip(ip) = value {
-            let rows = ip_rules_covering(c, &self.entries, &spec, &runs, *ip, &mut bad)?;
+            stored.push(ip_rules_covering(c, &self.entries, &spec, &runs, *ip, &mut bad)?);
+        }
+        for rows in stored {
             *work = work.saturating_add(1).saturating_add(rows.len());
-            for r in rows.into_iter().filter(|r| lifts(&r.rule)) {
-                if !push(&mut out, r) {
+            for r in rows {
+                if r.rule.is_badfilter() {
+                    badfilters.push(r);
+                } else if lifts(&r.rule) && !push(&mut out, r) {
                     return Ok(None);
                 }
             }
         }
         let text = value_text(value);
+        let mut patterns = Vec::new();
         for m in &spec.members {
-            let patterns = self.feed_patterns(c, &spec, m, run)?;
-            for (row, p) in patterns.rows.iter().filter(|(r, _)| lifts(&r.rule)) {
+            let found = self.feed_patterns(c, &spec, m, run)?;
+            for (row, p) in found.rows.iter().filter(|(r, _)| lifts(&r.rule)) {
                 *work = work.saturating_add(1);
                 if self.pattern_hits(p, &text) && !push(&mut out, row.clone()) {
                     return Ok(None);
                 }
             }
-            *work = work.saturating_add(patterns.badfilters.len());
-            let texts: HashSet<String> = out
-                .iter()
-                .map(|r| &r.rule)
-                .chain(blocks.iter().copied())
-                .filter(|r| r.adguard_pattern().is_some())
-                .map(|r| r.key.clone())
-                .collect();
-            for row in patterns.badfilters.iter().filter(|r| texts.contains(&r.rule.key)) {
-                if !push(&mut out, row.clone()) {
-                    return Ok(None);
-                }
+            *work = work.saturating_add(found.badfilters.len());
+            patterns.push(found);
+        }
+        // A `$badfilter` rule and the rules it cancels have one key.
+        let mut by_key: HashMap<&str, Vec<&Rule>> = HashMap::new();
+        for r in out.iter().map(|r| &r.rule).chain(blocks.iter().copied()) {
+            by_key.entry(&r.key).or_default().push(r);
+        }
+        let on = badfilters
+            .iter()
+            .chain(patterns.iter().flat_map(|p| &p.badfilters))
+            .filter(|b| {
+                let at = by_key.get(b.rule.key.as_str()).into_iter().flatten();
+                at.into_iter().any(|r| cancels(&b.rule, r))
+            });
+        let mut kept = Vec::new();
+        for b in on {
+            if !push(&mut kept, b.clone()) {
+                return Ok(None);
             }
         }
+        out.extend(kept);
         Ok(Some(out))
     }
 
@@ -1497,12 +1514,12 @@ impl ReplayCaches {
     }
 }
 
-/// A block bundle of `feed` alone, at `run`.
-fn one_feed(feed: &str, run: i64) -> (Spec, Runs) {
+/// A block bundle that takes `types` of `feed` alone, at `run`.
+fn one_feed(feed: &str, run: i64, types: &[RuleType]) -> (Spec, Runs) {
     let member = Member {
         feed: feed.to_string(),
         position: 0,
-        types: vec![RuleType::Dns, RuleType::Ip],
+        types: types.to_vec(),
         tier: Tier::Hot,
         downloaded: false,
     };

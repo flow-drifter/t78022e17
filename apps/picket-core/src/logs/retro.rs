@@ -58,7 +58,7 @@
 //! Work on one partition holds that partition's retro lock, so a close, a run's match and a late
 //! record never race.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ use picket_rules::badfilter::cancels;
 use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::Role;
 use picket_rules::rule::PatternSpec;
-use picket_rules::{BundleMatcher, Kind, Rule};
+use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -82,7 +82,8 @@ use super::replay::{ClientCtx, ReplayCaches, Value, names_client, row_bytes};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
 use crate::clock::Clock;
 use crate::compiler::source::{Row, cuts};
-use crate::config::model::{BundlePurpose, Model};
+use crate::compiler::spec::rule_type;
+use crate::config::model::{BundleDef, BundlePurpose, Model};
 use crate::entries::{Added as AddedBy, Entries, Entry, EntrySource};
 use crate::metrics::outbox::{self, Item};
 use crate::state::AppState;
@@ -114,7 +115,8 @@ const MAX_HIT_VALUES: usize = 50_000;
 pub const STEP_WORK: usize = 100_000;
 /// Bytes one retro step keeps of the entries, exceptions and matches it finds ([`StepMatch`]). It
 /// forgets what it found for earlier values when a value needs the room; a record that still needs
-/// more is skipped and counted (`analysis_skipped{work="retro"}`).
+/// more is skipped and counted (`analysis_skipped{work="retro"}`). A step whose counted matches
+/// take as much stops after the record it is on.
 const STEP_BYTES: usize = 64 * 1024 * 1024;
 /// Applied runs late records are matched against, at most (newest first).
 const LATE_RUNS: usize = 2_000;
@@ -673,6 +675,9 @@ impl RunMatcher {
     }
 }
 
+/// A run and the rule types a bundle takes of its feed.
+type RunTypes = (i64, Vec<RuleType>);
+
 /// A run's blocks at one value, with what its feed lifts of them there.
 struct RunBlocks {
     /// The blocks' entry ids, and whether each turns on who the client was; the first rules of
@@ -690,13 +695,15 @@ struct StepMatch<'a> {
     m: &'a RunMatcher,
     /// Per canonical value, the entries that can match it (their conditions aside).
     memo: HashMap<Value, Arc<[Arc<Added>]>>,
-    /// Per run and canonical value, the run's blocks there.
-    blocks: HashMap<(i64, Value), Arc<RunBlocks>>,
+    /// Per run, rule types and canonical value, the run's blocks there.
+    blocks: HashMap<(RunTypes, Value), Arc<RunBlocks>>,
     tally: Tally,
     /// Work done ([`STEP_WORK`]).
     work: usize,
     /// Bytes `memo` and `blocks` take, approximately.
     kept: usize,
+    /// Bytes the entries of the matches in `tally` take at most.
+    tallied: usize,
     /// Bytes `kept` and the record's matches may take ([`STEP_BYTES`]).
     max_bytes: usize,
 }
@@ -711,6 +718,7 @@ impl<'a> StepMatch<'a> {
             tally: Tally::default(),
             work: 0,
             kept: 0,
+            tallied: 0,
             max_bytes: STEP_BYTES,
         }
     }
@@ -741,22 +749,27 @@ impl<'a> StepMatch<'a> {
         self.max_bytes.saturating_sub(self.kept).saturating_sub(held)
     }
 
-    /// The blocks of `run` among `entries`, those that can match `value`, with the exceptions and
+    /// The blocks of `run` among `entries`, those that can match `value`, in a bundle that takes
+    /// `types` of its feed, with the exceptions and
     /// `$badfilter` rules of its feed that can lift one there, compiled once while they are kept.
     /// `None`: no room beside `held` bytes.
     fn blocks_of(
         &mut self,
-        run: i64,
+        of: &RunTypes,
         entries: &[Arc<Added>],
         value: &Value,
         held: usize,
     ) -> anyhow::Result<Option<Arc<RunBlocks>>> {
-        let key = (run, value.canonical());
+        let key = (of.clone(), value.canonical());
+        let (run, types) = (of.0, of.1.as_slice());
         if let Some(b) = self.blocks.get(&key) {
             return Ok(Some(b.clone()));
         }
         let (c, caches) = (self.env.c, self.env.caches);
-        let own: Vec<&Arc<Added>> = entries.iter().filter(|a| a.run == run).collect();
+        let own: Vec<&Arc<Added>> = entries
+            .iter()
+            .filter(|a| a.run == run && types.contains(&a.rule.rule_type))
+            .collect();
         let Some(feed) = own.first().map(|a| a.feed.as_str()) else {
             return Ok(None);
         };
@@ -770,7 +783,7 @@ impl<'a> StepMatch<'a> {
         }
         let rules: Vec<&Rule> = own.iter().map(|a| &a.rule).collect();
         let left = room.saturating_sub(bytes) / 2;
-        let Some(lifts) = caches.lifting(c, feed, run, &key.1, &rules, left, &mut self.work)? else {
+        let Some(lifts) = caches.lifting(c, (feed, run, types), &key.1, &rules, left, &mut self.work)? else {
             return Ok(None);
         };
         let entities: HashSet<&String> = rules
@@ -795,7 +808,9 @@ impl<'a> StepMatch<'a> {
             rows.push(row);
         }
         let excepted = lifts.iter().any(|r| is_local_exception(&r.rule));
-        let local = excepted.then(|| caches.local_at(c, feed, run)).transpose()?;
+        let local = excepted
+            .then(|| caches.local_at(c, feed, run, types))
+            .transpose()?;
         rows.extend(lifts);
         let mut matcher = caches.matcher(BundlePurpose::Block, &rows, &vec![0; rows.len()]);
         if let Some(local) = local {
@@ -820,59 +835,50 @@ impl<'a> StepMatch<'a> {
         let Some(entries) = self.entries(value, held)? else {
             return Ok(None);
         };
+        let bundles = self.bundles(r)?;
         let mut out = Vec::new();
-        // Per run, the entries that block the value for this record.
-        let mut blocking: HashMap<i64, HashSet<i64>> = HashMap::new();
+        // The entries that block the value for this record.
+        let mut blocking: HashMap<RunTypes, HashSet<i64>> = HashMap::new();
         for a in entries.iter() {
             if self.m.runs.get(&a.run).is_none_or(|run| run.at <= t) {
                 continue;
             }
             self.work = self.work.saturating_add(1);
-            if !self.taken(r, a)? {
-                continue;
-            }
-            if !blocking.contains_key(&a.run) {
-                let Some(b) = self.blocks_of(a.run, &entries, value, held)? else {
-                    return Ok(None);
+            for types in types_taken(&bundles, a) {
+                let blocking = match blocking.entry((a.run, types)) {
+                    hash_map::Entry::Occupied(b) => b.into_mut(),
+                    hash_map::Entry::Vacant(new) => {
+                        let Some(b) = self.blocks_of(new.key(), &entries, value, held)? else {
+                            return Ok(None);
+                        };
+                        new.insert(b.blocking(&ClientCtx::of(r), value, vt))
+                    }
                 };
-                blocking.insert(a.run, b.blocking(&ClientCtx::of(r), value, vt));
-            }
-            if blocking.get(&a.run).is_some_and(|b| b.contains(&a.entry)) {
-                out.push(a.clone());
+                if blocking.contains(&a.entry) {
+                    out.push(a.clone());
+                    break;
+                }
             }
         }
         Ok(Some(out))
     }
 
-    /// Does a bundle in the `block` list of record `r`'s profile take `entry`'s feed and rule type?
-    fn taken(&self, r: &Rec, entry: &Added) -> anyhow::Result<bool> {
+    /// The block bundles of record `r`'s profile, as in the record's config version.
+    fn bundles(&self, r: &Rec) -> anyhow::Result<Vec<&'a BundleDef>> {
         let env = self.env;
         let Some(versions) = super::replay::parse_versions(&r.versions_json) else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
         let Some(cfg) = env.caches.config(env.c, &r.edge, &versions.config)? else {
-            return Ok(false);
+            return Ok(Vec::new());
         };
-        let Some(profile) = r.profile.as_ref().and_then(|p| cfg.profiles.get(p)) else {
-            return Ok(false);
-        };
-        Ok(profile.block.iter().any(|b| {
-            env.model.bundles.get(b).is_some_and(|def| {
-                def.purpose == BundlePurpose::Block
-                    && def.feeds.iter().any(|f| {
-                        f.feed == entry.feed
-                            && f.rule_types.as_ref().is_none_or(|ts| {
-                                ts.iter().any(|t| {
-                                    serde_json::to_value(t)
-                                        .ok()
-                                        .and_then(|v| v.as_str().map(str::to_string))
-                                        .as_deref()
-                                        == Some(entry.rule.rule_type.as_str())
-                                })
-                            })
-                    })
-            })
-        }))
+        let profile = r.profile.as_ref().and_then(|p| cfg.profiles.get(p));
+        Ok(profile
+            .into_iter()
+            .flat_map(|p| &p.block)
+            .filter_map(|b| env.model.bundles.get(b))
+            .filter(|def| def.purpose == BundlePurpose::Block)
+            .collect())
     }
 
     /// Matches answered record `r` against the runs (each run's additions after the record's
@@ -916,11 +922,29 @@ impl<'a> StepMatch<'a> {
         }
         for (a, stage, v) in found {
             if let Some(run) = self.m.runs.get(&a.run) {
+                self.tallied = self.tallied.saturating_add(a.listed_bytes());
                 self.tally.add(self.env.model, run, &a, r, stage, &v);
             }
         }
         Ok(true)
     }
+}
+
+/// The rule types each of `bundles` that takes `entry` takes of its feed.
+fn types_taken(bundles: &[&BundleDef], entry: &Added) -> BTreeSet<Vec<RuleType>> {
+    let feeds = bundles.iter().flat_map(|b| &b.feeds);
+    feeds
+        .filter(|f| f.feed == entry.feed)
+        .map(|f| {
+            let taken = |t: &RuleType| {
+                let types = f.rule_types.as_ref();
+                types.is_none_or(|ts| ts.iter().any(|x| rule_type(*x) == *t))
+            };
+            let types = [RuleType::Dns, RuleType::Ip];
+            types.into_iter().filter(taken).collect::<Vec<_>>()
+        })
+        .filter(|types| types.contains(&entry.rule.rule_type))
+        .collect()
 }
 
 /// Whether each of `blocks` turns on who the client was, itself or through a `$badfilter` rule of
@@ -958,7 +982,7 @@ impl RunBlocks {
 /// the others): a record whose matching fails fails the step while it has
 /// attempts left ([`super::analysis::MAX_ATTEMPTS`], counted across steps), then is skipped and
 /// counted (`analysis_skipped{work="retro"}`), as is at once one that needs more than
-/// [`STEP_BYTES`]. Stops after the record that brings the work to
+/// [`STEP_BYTES`]. Stops after the record whose counted matches bring theirs to that, and after the record that brings the work to
 /// [`STEP_WORK`] (the test's cap when set). Returns (the last rowid done, whether it stopped
 /// early, records skipped).
 fn match_records(
@@ -998,7 +1022,7 @@ fn match_records(
             skipped += 1;
         }
         last = Some(r.rowid);
-        if sm.work >= cap {
+        if sm.work >= cap || sm.tallied >= sm.max_bytes {
             return Ok((last, true, skipped));
         }
     }
@@ -2106,6 +2130,74 @@ mod tests {
         );
         let (whole, hits, _) = matched(list.memory_usage());
         assert_eq!((whole, hits), (false, 0), "one name doesn't fit");
+    }
+
+    /// The limit on a feed's exceptions counts those of the rule types a bundle takes.
+    #[test]
+    fn exceptions_count_for_the_types_a_bundle_takes() {
+        use crate::compiler::source::MAX_LOCAL_EXCEPTIONS;
+        let mut lines = vec!["||wide.example^".to_string(), "@@||ok.wide.example^".into()];
+        lines.extend(
+            (0..MAX_LOCAL_EXCEPTIONS).map(|i| format!("@@||10.{}.{}.{}^", i >> 16, i >> 8 & 255, i & 255)),
+        );
+        assert_eq!(adblock_rule(&lines[2]).rule_type, RuleType::Ip);
+        let mut feed = OneFeed::new(&lines);
+        for (types, hits) in [(None, 1), (Some(vec![crate::config::model::RuleType::Dns]), 0)] {
+            for f in &mut feed.model.bundles.get_mut("b1").unwrap().feeds {
+                f.rule_types.clone_from(&types);
+            }
+            let (env, matcher) = (feed.env(), feed.matcher());
+            let mut sm = StepMatch::new(&env, &matcher);
+            assert!(sm.record(&answered("ok.wide.example"), &|_| true).unwrap());
+            assert_eq!(sm.tally.hits, hits, "{types:?}");
+        }
+    }
+
+    /// A `$badfilter` rule that cancels none of a name's blocks takes no room beside them.
+    #[test]
+    fn a_badfilter_on_another_rule_takes_no_room() {
+        let entities: Vec<String> = (0..200).map(|i| format!("t{i}.*")).collect();
+        let feed = OneFeed::new(&[
+            "||wide.example^".to_string(),
+            format!(
+                "||wide.example^$important,badfilter,denyallow={}",
+                entities.join("|")
+            ),
+        ]);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        let mut sm = StepMatch::new(&env, &matcher);
+        assert!(sm.record(&answered("a.wide.example"), &|_| true).unwrap());
+        assert_eq!(sm.tally.hits, 1);
+    }
+
+    /// The matches a step has counted hold their entries until it commits, so it stops when they take
+    /// its bytes, and the next goes on after its last record.
+    #[test]
+    fn a_step_stops_when_its_counted_matches_take_its_bytes() {
+        let lines: Vec<String> = (10..22).map(|i| format!("||n{i}.example^")).collect();
+        let feed = OneFeed::new(&lines);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        let recs: Vec<Arc<Rec>> = (0i64..12)
+            .map(|i| {
+                let mut r = Rec::clone(&answered(&format!("n{}.example", i + 10)));
+                r.rowid = i;
+                Arc::new(r)
+            })
+            .collect();
+        let an = super::super::analysis::Analysis::default();
+        let step = |recs: &[Arc<Rec>], max_bytes: usize| {
+            let mut sm = StepMatch::new(&env, &matcher);
+            sm.max_bytes = max_bytes;
+            let done = match_records(&an, feed.run.at, &mut sm, recs, &|_, _| true).unwrap();
+            (done, sm.tally.hits, sm.tallied)
+        };
+        let (done, hits, all) = step(&recs, usize::MAX);
+        assert_eq!((done, hits), ((Some(11), false, 0), 12));
+        let max = all * 3 / 4;
+        let (done, hits, _) = step(&recs, max);
+        assert_eq!((done, hits), ((Some(8), true, 0), 9));
+        let (done, hits, _) = step(&recs[9..], max);
+        assert_eq!((done, hits), ((Some(11), false, 0), 3));
     }
 
     #[test]
