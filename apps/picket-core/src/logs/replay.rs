@@ -1380,57 +1380,54 @@ impl ReplayCaches {
             bytes <= room
         };
         let lifts = |r: &Rule| is_local_exception(r) && !r.spec.has_restriction();
-        let (mut out, mut badfilters): (Vec<Row>, Vec<Row>) = Default::default();
+        let mut out: Vec<Row> = Vec::new();
         let mut bad = 0u64;
-        let mut stored = Vec::new();
-        for key in value_keys(value) {
-            stored.push(view.key_rules(c, &key, &mut bad)?);
-        }
-        if let Value::Ip(ip) = value {
-            stored.push(ip_rules_covering(c, &self.entries, &spec, &runs, *ip, &mut bad)?);
-        }
-        for rows in stored {
+        let keys = value_keys(value).into_iter().map(Some);
+        let covering = matches!(value, Value::Ip(_)).then_some(None);
+        for key in keys.chain(covering) {
+            let rows = match (&key, value) {
+                (Some(key), _) => view.key_rules(c, key, &mut bad)?,
+                (None, Value::Ip(ip)) => ip_rules_covering(c, &self.entries, &spec, &runs, *ip, &mut bad)?,
+                (None, Value::Name(_)) => Vec::new(),
+            };
             *work = work.saturating_add(1).saturating_add(rows.len());
-            for r in rows {
-                if r.rule.is_badfilter() {
-                    badfilters.push(r);
-                } else if lifts(&r.rule) && !push(&mut out, r) {
+            let (badfilters, rows): (Vec<Row>, Vec<Row>) =
+                rows.into_iter().partition(|r| r.rule.is_badfilter());
+            let from = out.len();
+            for r in rows.into_iter().filter(|r| lifts(&r.rule)) {
+                if !push(&mut out, r) {
+                    return Ok(None);
+                }
+            }
+            let exceptions = out.iter().skip(from).map(|r| &r.rule);
+            for b in cancelling(badfilters.iter(), exceptions.chain(blocks.iter().copied())) {
+                if !push(&mut out, b.clone()) {
                     return Ok(None);
                 }
             }
         }
         let text = value_text(value);
-        let mut patterns = Vec::new();
         for m in &spec.members {
-            let found = self.feed_patterns(c, &spec, m, run)?;
-            for (row, p) in found.rows.iter().filter(|(r, _)| lifts(&r.rule)) {
+            let patterns = self.feed_patterns(c, &spec, m, run)?;
+            let from = out.len();
+            for (row, p) in patterns.rows.iter().filter(|(r, _)| lifts(&r.rule)) {
                 *work = work.saturating_add(1);
                 if self.pattern_hits(p, &text) && !push(&mut out, row.clone()) {
                     return Ok(None);
                 }
             }
-            *work = work.saturating_add(found.badfilters.len());
-            patterns.push(found);
-        }
-        // A `$badfilter` rule and the rules it cancels have one key.
-        let mut by_key: HashMap<&str, Vec<&Rule>> = HashMap::new();
-        for r in out.iter().map(|r| &r.rule).chain(blocks.iter().copied()) {
-            by_key.entry(&r.key).or_default().push(r);
-        }
-        let on = badfilters
-            .iter()
-            .chain(patterns.iter().flat_map(|p| &p.badfilters))
-            .filter(|b| {
-                let at = by_key.get(b.rule.key.as_str()).into_iter().flatten();
-                at.into_iter().any(|r| cancels(&b.rule, r))
-            });
-        let mut kept = Vec::new();
-        for b in on {
-            if !push(&mut kept, b.clone()) {
-                return Ok(None);
+            *work = work.saturating_add(patterns.badfilters.len());
+            // One that also rewrites has a pattern of its own.
+            let rewriting = patterns.rows.iter().map(|(r, _)| r);
+            let rewriting = rewriting.filter(|r| r.rule.is_badfilter());
+            let badfilters = patterns.badfilters.iter().chain(rewriting);
+            let exceptions = out.iter().skip(from).map(|r| &r.rule);
+            for b in cancelling(badfilters, exceptions.chain(blocks.iter().copied())) {
+                if !push(&mut out, b.clone()) {
+                    return Ok(None);
+                }
             }
         }
-        out.extend(kept);
         Ok(Some(out))
     }
 
@@ -1512,6 +1509,27 @@ impl ReplayCaches {
         }
         Ok(fp)
     }
+}
+
+/// Those of `badfilters` that cancel one of `rules`, which then has their key.
+fn cancelling<'b, 'r>(
+    badfilters: impl Iterator<Item = &'b Row>,
+    rules: impl Iterator<Item = &'r Rule>,
+) -> Vec<&'b Row> {
+    let mut badfilters = badfilters.peekable();
+    if badfilters.peek().is_none() {
+        return Vec::new();
+    }
+    let mut by_key: HashMap<&str, Vec<&Rule>> = HashMap::new();
+    for r in rules {
+        by_key.entry(&r.key).or_default().push(r);
+    }
+    badfilters
+        .filter(|b| {
+            let at = by_key.get(b.rule.key.as_str());
+            at.is_some_and(|rules| rules.iter().any(|r| cancels(&b.rule, r)))
+        })
+        .collect()
 }
 
 /// A block bundle that takes `types` of `feed` alone, at `run`.
