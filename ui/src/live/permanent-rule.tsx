@@ -612,9 +612,9 @@ function unavailableRuleReason(opts: {
   const cancelled = opts.cancelled[0];
   if (cancelled) return ownRuleReason(cancelled.feed.name || cancelled.feed.id);
   if (!opts.hasLog) {
-    return opts.suggestedFeed
-      ? `No compatible enabled manual Adblock feed (including ${escapeControl(opts.suggestedFeed)}) is attached to an active profile.`
-      : "No compatible enabled manual Adblock feed is attached to an active profile.";
+    if (!opts.block) return "No compatible enabled manual Adblock feed is attached to an active profile.";
+    const including = opts.suggestedFeed ? ` (including ${escapeControl(opts.suggestedFeed)})` : "";
+    return `No compatible enabled manual Adblock feed${including} can block this name for any profile. A feed that is also in one of a profile's allow bundles would allow the name there.`;
   }
   return opts.block
     ? "No compatible enabled manual Adblock feed can block this name for this profile. A feed that is also in one of its allow bundles would allow the name."

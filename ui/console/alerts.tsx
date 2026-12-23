@@ -852,7 +852,7 @@ function ManualBlockSuggestionAction({
   return (
     <PanelAction
       label="Add to manual block feed"
-      hint="Review a rule to block the domain and its subdomains for every profile using the manual block feed."
+      hint="Review a rule to block the domain and its subdomains and see which profiles it affects."
       icon={<ShieldBan />}
       title="New block rule"
       submit="Add rule"
