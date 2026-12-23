@@ -2021,6 +2021,143 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
     env.r.shutdown().await;
 }
 
+/// The edge stops on either side of the write that stores a new config with its assignment, and
+/// starts again without core: before it, on the old config with the old one's bundle (its
+/// assignment was given up before the new one was fetched, so nobody is served); after it, on the
+/// new config with its own bundle and assignment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_around_a_combined_commit_starts_the_config_it_stored() {
+    use crate::bundlekit::{build_bundle, publish};
+    use Heard::*;
+    use picket_edge::assignment::Paired;
+    use picket_edge::bundles::record::Record;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let with_bundle = |rule: &str| {
+        let b = build_bundle("b", &[rule], None);
+        let id = publish(&env.core, &b.head, &b.blobs);
+        let mut cfg = config(&env.up, None);
+        cfg["bundles"] = json!({"b": id});
+        (cfg, id)
+    };
+    let (cfg, old_head) = with_bundle("||old.example^");
+    env.assign_with(&assignment(), 3600, cfg).await;
+    let old = env.core.config_id();
+    // The attempt is over: nothing of it writes any more.
+    assert!(wait_until(T, || edge.state.get().attempt.is_none()).await);
+
+    // Another assignment with a new config and head. While its fetch waits, the test takes the
+    // lock every write of state.json needs, so the activation goes on up to its commit.
+    let (mut cfg, new_head) = with_bundle("||new.example^");
+    cfg["logging"]["spool_after_s"] = 2.into();
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"]));
+    let next_id = picket_api::ids::object_id(&serde_json::to_vec(&next).unwrap());
+    let key = format!("assignments/{}/{next_id}.json", edge.identity.fp_path());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    env.core
+        .with(|s| s.object_gates.insert(key.clone(), Arc::clone(&gate)));
+    let (_, _, m) = env.publish(&next, 3600, cfg, None);
+    let new = env.core.config_id();
+    assert!(
+        wait_until(T, || env.core.with(|s| s.object_gets.contains_key(&key))).await,
+        "the assignment is asked for"
+    );
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking({
+        let edge = Arc::clone(&edge);
+        move || {
+            edge.state.update(|_| {
+                held.send(()).unwrap();
+                // Ends when the test drops the sender, a failed one too.
+                assert!(released.recv().is_err());
+            })
+        }
+    });
+    is_held.await.unwrap();
+    gate.notify_one();
+
+    // The heads are on disk before the config that needs them is stored.
+    let (bundles, state_json) = (edge.layout.bundles_dir(), edge.layout.state_json());
+    assert!(
+        wait_until(T, || Record::load(&bundles)
+            .and_then(|r| r.maps_for(&new).map(|c| c.bundles["b"] == new_head))
+            .unwrap_or(false))
+        .await,
+        "active.json has the new config's heads while state.json can't be written"
+    );
+    let active_json = std::fs::read(bundles.join("active.json")).unwrap();
+    let before = std::fs::read(&state_json).unwrap();
+    let stored: picket_edge::state::State = serde_json::from_slice(&before).unwrap();
+    assert!(stored.configs.iter().all(|c| c.hash != new), "not committed yet");
+    assert_eq!(
+        (stored.unifi_assignment, stored.unifi_assignment_paired),
+        (None, None)
+    );
+    for head in [&old_head, &new_head] {
+        assert!(bundles.join(format!("b/heads/{head}.json")).exists(), "{head}");
+    }
+    assert_eq!(edge.active().config_version.as_deref(), Some(old.as_str()));
+    drop(release);
+    hold.await.unwrap().unwrap();
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && edge.state.get().attempt.is_none())
+        .await,
+        "the new config runs and its attempt is over"
+    );
+    drop(edge);
+
+    // Stopped after the commit, the heads as they were saved before it.
+    let offline = |core: &MockCore| {
+        core.with(|s| {
+            s.forbid_config = true;
+            s.objects.clear();
+        });
+    };
+    let env = env
+        .restart_with(offline, |d| {
+            std::fs::write(bundles.join("active.json"), &active_json).unwrap();
+            tuning(d)
+        })
+        .await;
+    let runs = |env: &Env, config: &str, head: &str| {
+        let active = env.edge().active();
+        active.config_version.as_deref() == Some(config)
+            && active.bundles.bundles.get("b").is_some_and(|b| b.head() == head)
+            && env.edge().dns.interfaces.available()
+    };
+    assert!(
+        wait_until(T, || runs(&env, &new, &new_head)).await,
+        "the new config"
+    );
+    let pair = env.edge().assignment.held().expect("held after a restart");
+    assert_eq!((&pair.lease.id, &pair.paired), (&next_id, &Paired::with(&new)));
+    on_lan(env.edge());
+    assert_eq!(ask_lan(&env, "ok.example").await, Answered);
+
+    // Stopped before it.
+    let env = env
+        .restart_with(offline, |d| {
+            std::fs::write(bundles.join("active.json"), &active_json).unwrap();
+            std::fs::write(&state_json, &before).unwrap();
+            tuning(d)
+        })
+        .await;
+    assert!(
+        wait_until(T, || runs(&env, &old, &old_head)).await,
+        "the old config"
+    );
+    assert!(
+        env.edge().assignment.held().is_none(),
+        "no assignment is paired with it"
+    );
+    on_lan(env.edge());
+    assert_eq!(ask_lan(&env, "ok.example").await, Refused);
+    env.r.shutdown().await;
+}
+
 async fn ask_lan(env: &Env, name: &str) -> Heard {
     env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, name).await
 }

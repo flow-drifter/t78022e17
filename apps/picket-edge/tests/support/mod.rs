@@ -165,6 +165,8 @@ pub struct MockState {
     pub object_heads: std::collections::HashMap<String, u32>,
     /// Objects answered only after a delay (a slow download).
     pub object_delays: std::collections::HashMap<String, std::time::Duration>,
+    /// Objects answered only once the test notifies: a GET waits there.
+    pub object_gates: std::collections::HashMap<String, Arc<tokio::sync::Notify>>,
     /// Objects answered 503 (a fault core recovers from), unlike one it lacks (404, a lost blob:
     /// the edge makes no attempt under the same object until it is there).
     pub unavailable: std::collections::HashSet<String>,
@@ -673,7 +675,7 @@ async fn handle(
             };
             return Ok(manifest_response(cfg, inm.as_deref()));
         }
-        let (body, delay) = {
+        let (body, delay, gate) = {
             let mut s = st.lock().unwrap();
             *s.object_gets.entry(key.to_owned()).or_default() += 1;
             if req.method() == http::Method::HEAD {
@@ -687,8 +689,15 @@ async fn handle(
                 .strip_prefix("assignments/")
                 .and_then(|k| k.split_once('/')?.1.strip_suffix(".json"));
             let body = s.objects.get(key).or_else(|| s.by_id.get(lan?));
-            (body.cloned(), s.object_delays.get(key).copied())
+            (
+                body.cloned(),
+                s.object_delays.get(key).copied(),
+                s.object_gates.get(key).cloned(),
+            )
         };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         if let Some(d) = delay {
             tokio::time::sleep(d).await;
         }
