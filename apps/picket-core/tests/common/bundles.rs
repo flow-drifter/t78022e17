@@ -417,7 +417,7 @@ pub async fn reference_head(c: &Core, bundle: &str) -> Head {
 }
 
 /// The bundle and its rules as its feeds stand now, in bundle order.
-async fn reference_rows(c: &Core, bundle: &str) -> (Spec, Vec<Row>) {
+pub async fn reference_rows(c: &Core, bundle: &str) -> (Spec, Vec<Row>) {
     let model = c.state.config.model().await.unwrap();
     let def = model.bundles.get(bundle).unwrap().clone();
     let spec = Spec::of(&def, &model);

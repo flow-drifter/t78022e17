@@ -14,6 +14,8 @@
 //! - `$denyallow` entities, expanded once per bundle within the entity cap
 //!   ([`picket_rules::entity::EntityExpander`]); a rule past the cap is refused (core counts it and
 //!   raises `bundle_guardrail`);
+//! - the limits of `rich.json`: past them, rules with conditions are left out from one place in bundle
+//!   order on, and a block that would carry exclusions keeps whole ([`crate::rich::RichAdmission`]);
 //! - the IP-text pattern classes (`ip_pattern_classes`, [`picket_rules::compile::can_match_ip_text`]);
 //! - pattern admission: the reference matcher's ([`picket_rules::matcher::pattern_admission`]),
 //!   so the bundle drops exactly the patterns core's reference drops (past the budget, or over the
@@ -50,7 +52,7 @@ use crate::patterns::{PatternAdmit, PatternFate, PatternInput};
 use crate::reader::{
     ColdBaseBlobs, ColdShard, HotBaseBlobs, HotShard, IpShard, LoadError, PatternsPart, load_rich,
 };
-use crate::rich::RichBuilder;
+use crate::rich::{RichAdmission, RichBuilder};
 use crate::runs::{IpRuleInput, fold_runs};
 use crate::shard_dir::{Histogram, ShardDir, plan};
 use crate::value::Value;
@@ -111,7 +113,10 @@ pub struct Compiled {
     pub ip_pattern_classes: Vec<IpPatternClass>,
     /// Rules refused because their entities didn't fit the cap.
     pub refused: Vec<usize>,
-    /// Blocks with more exclusions than they carry ([`picket_rules::exclusion::Restricted::cut`]).
+    /// Rules with conditions left out because `rich.json` holds no more.
+    pub past_rich: Vec<usize>,
+    /// Blocks with more exclusions than they carry ([`picket_rules::exclusion::Restricted::cut`]), and
+    /// those that carry none because `rich.json` holds no more.
     pub cuts: HashMap<usize, String>,
 }
 
@@ -126,6 +131,7 @@ impl Default for Compiled {
             entities: EntityTable::default(),
             ip_pattern_classes: Vec::new(),
             refused: Vec::new(),
+            past_rich: Vec::new(),
             cuts: HashMap::new(),
         }
     }
@@ -152,6 +158,58 @@ fn has_entities(r: &RichRule) -> bool {
 
 /// Compiles a bundle's rules (see the module docs).
 pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
+    let mut admission = RichAdmission::default();
+    let whole = compile_until(rules, opts, None, &mut admission);
+    match admission.cut() {
+        None => whole,
+        cut => compile_until(rules, opts, cut, &mut RichAdmission::default()),
+    }
+}
+
+/// Calls `f` with each rule of `rich.json` that `r` compiles to, given its conditions after
+/// `$badfilter` and its feed's exceptions, and whether it is for the rule's address range. What
+/// [`RichAdmission`] counts, before the cap on `$denyallow` entities leaves any out.
+pub fn rich_forms(
+    r: &Rule,
+    rich: Option<RichRule>,
+    exceptions: Option<&LocalExceptions>,
+    mut f: impl FnMut(bool, &RichRule),
+) {
+    let exact = r.flags.exact().union(r.flags.subs_as_exact());
+    let whole = |rich: Option<RichRule>| rich.map(|rr| RichRule { flags: exact, ..rr });
+    match r.key_kind() {
+        Kind::Name | Kind::HostMapping | Kind::IpLiteral => {
+            let literal = r.key_kind() == Kind::IpLiteral;
+            let ranged = whole(rich.clone().filter(|_| literal));
+            let key = if literal {
+                reverse_dotted(&r.key)
+            } else {
+                r.key.clone()
+            };
+            let left = match exceptions {
+                Some(e) => e.apply(r, &key, rich).and_then(|(_, rich, _)| rich),
+                None => rich,
+            };
+            left.iter().for_each(|rr| f(false, rr));
+            ranged.iter().for_each(|rr| f(true, rr));
+        }
+        Kind::IpRange => whole(rich).iter().for_each(|rr| f(true, rr)),
+        Kind::Pattern | Kind::Regex if !exceptions.is_some_and(|e| e.cancels_pattern(r)) => {
+            let held = rich.filter(|_| r.pattern_spec().is_some());
+            whole(held).iter().for_each(|rr| f(false, rr));
+        }
+        _ => {}
+    }
+}
+
+/// [`compile_rules`] with the rules from `rich_cut` on left out of `rich.json`. The rules it compiles
+/// to one there are offered to `admission`.
+fn compile_until(
+    rules: &[Rule],
+    opts: &CompileOptions<'_>,
+    rich_cut: Option<usize>,
+    admission: &mut RichAdmission<usize>,
+) -> Compiled {
     let effects = match opts.feeds {
         Some(feeds) => resolve_by_feed(rules, feeds),
         None => resolve(rules),
@@ -202,17 +260,26 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
             }
         };
         let mut rich = rich;
-        if let Some(rr) = rich.as_mut() {
-            if r.is_rewrite() {
-                rr.order = orders.get(&i).copied();
-            }
-            if has_entities(rr)
-                && let Some(x) = expander.as_mut()
-                && !x.expand(rr)
-            {
-                out.refused.push(i);
-                continue;
-            }
+        let past = rich_cut.is_some_and(|cut| i >= cut);
+        if past && rich.is_some() {
+            out.past_rich.push(i);
+            continue;
+        }
+        if let Some(rr) = rich.as_mut()
+            && r.is_rewrite()
+        {
+            rr.order = orders.get(&i).copied();
+        }
+        rich_forms(r, rich.clone(), exceptions, |by_address, rr| {
+            admission.offer(&i, by_address, rr);
+        });
+        if let Some(rr) = rich.as_mut()
+            && has_entities(rr)
+            && let Some(x) = expander.as_mut()
+            && !x.expand(rr)
+        {
+            out.refused.push(i);
+            continue;
         }
         if can_match_ip_text(r) {
             classes.insert(class_of(r));
@@ -228,7 +295,10 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
                     Some(e) => e.apply(r, &key, rich.clone()),
                     None => Some((r.flags.and(Flags::ALL_LEVELS), rich.clone(), None)),
                 };
-                if let Some((flags, rich, cut)) = left {
+                if let Some((mut flags, mut rich, mut cut)) = left {
+                    if past && rich.is_some() {
+                        (flags, rich, cut) = (r.flags.and(Flags::ALL_LEVELS), None, Some(String::new()));
+                    }
                     out.cuts.extend(cut.map(|c| (i, c)));
                     out.keys.entry(key.clone()).or_default().add(Folded {
                         key,

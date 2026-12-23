@@ -35,6 +35,7 @@ use picket_rules::{Kind, Rule, RuleType};
 use rusqlite::Connection;
 
 use crate::store::feed::Registry;
+use crate::store::record::has_conditions;
 
 pub mod seg;
 #[cfg(test)]
@@ -198,6 +199,8 @@ pub enum Special {
     NumericKeys,
     /// Kind `host_mapping`.
     HostMappings,
+    /// `value_json` holds a condition or an answer ([`has_conditions`]).
+    Conditions,
 }
 
 impl Special {
@@ -219,6 +222,7 @@ impl Special {
                 e.rule_type == RuleType::Dns && e.key.as_bytes().first().is_some_and(u8::is_ascii_digit)
             }
             Special::HostMappings => e.kind == Kind::HostMapping,
+            Special::Conditions => has_conditions(&e.value_json),
         }
     }
 }

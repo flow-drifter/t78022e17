@@ -556,6 +556,39 @@ impl LocalExceptions {
             .collect()
     }
 
+    /// The keys whose blocks may carry exclusions of their own: every exception's name and those
+    /// above it. A block anywhere else carries one of [`Self::carried_below`].
+    pub fn names_and_above(&self) -> impl Iterator<Item = &str> {
+        self.by_name.keys().flat_map(|k| ancestors(k))
+    }
+
+    /// The conditions of the blocks that carry exclusions only from exceptions above them, which all
+    /// the blocks below one exception's name share.
+    pub fn carried_below(&self) -> impl Iterator<Item = RichRule> + '_ {
+        let carries = |n: &Named| matches!(n.reach, Reach::Ordinary(_) | Reach::Glob { .. });
+        let names = self.by_name.iter().filter(move |(_, v)| v.iter().any(carries));
+        names.flat_map(move |(k, _)| {
+            let below = format!("{k}.x");
+            [
+                (Level::Block, Flags::B_SUBS, Flags::B_EXACT),
+                (Level::ImportantBlock, Flags::IMP_B_SUBS, Flags::IMP_B_EXACT),
+            ]
+            .into_iter()
+            .flat_map(move |(level, subs, exact)| {
+                let except = self.restrict(&below, level, subs).except;
+                [subs, subs.union(exact)]
+                    .into_iter()
+                    .filter(|_| !except.is_empty())
+                    .map(|flags| RichRule {
+                        flags,
+                        except: except.clone(),
+                        ..RichRule::default()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+    }
+
     /// What is left of a block at `key` (a reversed name) with `flags`, given at `level`.
     pub fn restrict(&self, key: &str, level: Level, flags: Flags) -> Restricted {
         let mut out = Restricted {

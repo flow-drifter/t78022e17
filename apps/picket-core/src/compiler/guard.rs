@@ -409,7 +409,7 @@ impl<'v, 'a> Cancelled<'v, 'a> {
     }
 
     fn has(&mut self, c: &rusqlite::Connection, ident: &Identity) -> Result<bool> {
-        if self.local.is_some_and(|l| l.contains_key(&ident.feed))
+        if self.local.is_some_and(|l| l.get(&ident.feed).is_some())
             && ident
                 .rule()
                 .is_some_and(|r| exempted(self.local, &ident.feed, &r))
@@ -1133,6 +1133,12 @@ fn left_out_condition(ctx: &mut Ctx) {
             "{} that a conditional $badfilter cancels for some queries apply to none",
             many.conditional.len()
         ));
+    }
+    if many.past_rich {
+        parts.push(
+            "blocks past the bundle's limit of rules with conditions don't carry those for names below them"
+                .into(),
+        );
     }
     let sample: Vec<String> = many
         .blocks
@@ -2501,6 +2507,9 @@ pub fn left_out_sample(
             "its feeds together have more than {MAX_CANCELLERS} exceptions, too many to check"
         ));
     }
+    if too_many.past_rich {
+        out.push("its feeds have more rules with conditions than a bundle holds".into());
+    }
     let mut st = tx.prepare(
         "SELECT identity_json FROM bundle_cancellers
           WHERE bundle_id = ?1 ORDER BY own_name DESC, cancelled DESC, feed_id, rule_hash LIMIT ?2",
@@ -2643,12 +2652,13 @@ pub fn aggregate_key(bundle: &str, what: &str) -> String {
 }
 
 /// The aggregate warnings of the patterns pass ([`super::assemble::patterns_step`]).
-pub const PATTERN_AGGREGATES: [&str; 5] = [
+pub const PATTERN_AGGREGATES: [&str; 6] = [
     "too_many_patterns",
     "too_many_mappings",
     "patterns_over_budget",
     "patterns_too_large",
     "entities",
+    "too_many_conditions",
 ];
 
 /// A deleted bundle's broad-rule alerts (those resolved by hand too, so they can't be reopened),

@@ -13,7 +13,7 @@
 //!   rules ([`rank_orders`]) and the `$denyallow` entity table within the per-bundle cap
 //!   ([`expand_entities`]), both functions of the current rules alone, so an incremental build
 //!   and a build from scratch agree. Readers that match some of a bundle's rules learn which the
-//!   cap leaves out from the same functions ([`EntityCut`]).
+//!   cap leaves out from the same functions ([`LeftOutRules`]).
 //!
 //! **Rewrite order.** urlfilter orders a query's matching rewrites by where it files each rule,
 //! which depends on every network rule before it in the bundle. When no two of the bundle's
@@ -24,7 +24,7 @@
 //! `seq` ([`picket_rules::order::ranked`], #153 §6.6): a raw place counts every rule, so a
 //! block-only edit would shift it and change the head's `answers_digest`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -64,6 +64,11 @@ pub struct BundleWide {
     /// Rules whose entities didn't fit the cap: left out (core counts them and raises
     /// `bundle_guardrail`).
     pub refused: HashSet<OrderKey>,
+    /// Where rules with conditions start being left out: `rich.json` holds no more
+    /// ([`super::rich_cut::find`]).
+    pub rich_cut: Option<OrderKey>,
+    /// How many each feed loses so ([`super::rich_cut::left_out`]).
+    pub past_rich: BTreeMap<String, u64>,
     /// The domain keys of the entity rules (recomputed by every build).
     pub entity_keys: Vec<String>,
 }
@@ -72,6 +77,11 @@ impl BundleWide {
     /// True when each feed's `$badfilter` rules and exceptions cancel only its own rules.
     pub fn isolates(&self) -> bool {
         self.local.is_some()
+    }
+
+    /// True when `rich.json` has no room for a rule of `row`'s.
+    fn is_past_rich(&self, row: &Row) -> bool {
+        self.rich_cut.as_ref().is_some_and(|cut| row.order >= *cut)
     }
 
     /// The exceptions of `row`'s feed.
@@ -108,6 +118,30 @@ fn has_entities(r: &RichRule) -> bool {
     !r.denyallow_entities.is_empty() || r.unless.iter().any(|s| !s.denyallow_entities.is_empty())
 }
 
+/// True for a rule of a `purpose` bundle that compiles to something of its own. A feed-local exception
+/// acts through the blocks of its feed, and a `$badfilter` rule takes part only as a rewrite (AdGuard
+/// computes rewrites without it).
+pub(super) fn takes_part(purpose: BundlePurpose, isolate_feeds: bool, r: &Rule) -> bool {
+    !r.kind.is_browser()
+        && r.rule_type != RuleType::Browser
+        && (purpose != BundlePurpose::LookupScope || r.rule_type == RuleType::Dns)
+        && !(isolate_feeds && is_local_exception(r))
+        && (!r.is_badfilter() || r.is_rewrite())
+}
+
+/// What `effect` leaves of the conditions of `r`, a rule that [`takes_part`]: `None` when nothing is
+/// left of the rule, `Some(None)` for one without conditions.
+pub(super) fn conditions(
+    r: &Rule,
+    effect: &BadfilterEffect,
+    copies: &mut SuppressorCopies,
+) -> Result<Option<Option<RichRule>>, TooManySuppressors> {
+    if r.is_badfilter() {
+        return Ok(Some(r.rich()));
+    }
+    effective_rich(r, effect, copies)
+}
+
 /// A rule's effective rich rule after `$badfilter`, rewrite order and entities: `None` when it
 /// doesn't take part, `Some(None)` for a plain rule, `Some(Some(rich))` for a rich one. Refused
 /// past the build's cap on suppressor copies.
@@ -118,31 +152,16 @@ fn effective(
     counts: &mut CompileCounts,
 ) -> Result<Option<Option<RichRule>>, TooManySuppressors> {
     let r = &row.rule;
-    if r.kind.is_browser() || r.rule_type == RuleType::Browser {
+    if !takes_part(wide.purpose.0, wide.isolates(), r) {
         return Ok(None);
     }
-    if wide.purpose.0 == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
+    let Some(mut rich) = conditions(r, effect, &mut counts.suppressors)? else {
+        counts.badfiltered += 1;
         return Ok(None);
-    }
-    // A feed-local exception acts through the blocks of its feed.
-    if wide.isolates() && is_local_exception(r) {
-        return Ok(None);
-    }
-    // A `$badfilter` rule takes part only as a rewrite (AdGuard computes rewrites without it).
-    let mut rich = if r.is_badfilter() {
-        if !r.is_rewrite() {
-            return Ok(None);
-        }
-        r.rich()
-    } else {
-        match effective_rich(r, effect, &mut counts.suppressors)? {
-            Some(x) => x,
-            None => {
-                counts.badfiltered += 1;
-                return Ok(None);
-            }
-        }
     };
+    if rich.is_some() && wide.is_past_rich(row) {
+        return Ok(None);
+    }
     if let Some(rr) = rich.as_mut() {
         if r.is_rewrite() {
             rr.order = Some(wide.orders.get(&row.order).copied().unwrap_or(MatchOrder {
@@ -181,8 +200,8 @@ pub fn compile_key(
         let Some(key) = domain_key(&row.rule) else {
             continue;
         };
-        let left = match wide.exceptions(row) {
-            Some(e) => e.apply(&row.rule, &key, rich),
+        let left = match &wide.local {
+            Some(l) => l.apply(row, &key, rich),
             None => Some((row.rule.flags.and(Flags::ALL_LEVELS), rich, None)),
         };
         let Some((flags, rich, _)) = left else { continue };
@@ -220,8 +239,8 @@ pub fn standing<'a>(local: Option<&LocalByFeed>, rows: &'a [Row]) -> Standing<'a
             continue;
         }
         let Some(f) = row.rule.fold() else { continue };
-        let f = match local.and_then(|l| l.get(&row.feed)) {
-            Some(e) => match e.apply(&row.rule, &f.key, f.rich) {
+        let f = match local {
+            Some(l) => match l.apply(row, &f.key, f.rich) {
                 Some((flags, rich, _)) => Folded {
                     key: f.key,
                     flags: if rich.is_some() { Flags::HAS_RICH } else { flags },
@@ -485,10 +504,9 @@ pub fn expand_entities(
     (x.table(), refused)
 }
 
-/// The rules of a group whose effective rich rule names an entity (with orders not yet set:
-/// entities don't depend on them). `copies` counts the bundle-wide pass's suppressor copies on
+/// The rules of a group with conditions, and those (with orders not yet set). `copies` counts the bundle-wide pass's suppressor copies on
 /// their own: the key, pattern and IP passes make the same copies again.
-pub fn entity_candidates(
+fn conditional_rules(
     purpose: BundlePurpose,
     isolate_feeds: bool,
     rows: &[Row],
@@ -497,38 +515,18 @@ pub fn entity_candidates(
     let effects = badfilter_effects(isolate_feeds, rows);
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
-        let r = &row.rule;
-        if r.kind.is_browser() || r.rule_type == RuleType::Browser {
+        if !takes_part(purpose, isolate_feeds, &row.rule) {
             continue;
         }
-        if purpose == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
-            continue;
-        }
-        if isolate_feeds && is_local_exception(r) {
-            continue;
-        }
-        let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
-        let rich = if r.is_badfilter() {
-            if !r.is_rewrite() {
-                continue;
-            }
-            r.rich()
-        } else {
-            match effective_rich(r, &effect, copies)? {
-                Some(x) => x,
-                None => continue,
-            }
-        };
-        if let Some(rr) = rich
-            && has_entities(&rr)
-        {
+        let effect = effects.get(i).unwrap_or(&BadfilterEffect::Kept);
+        if let Some(Some(rr)) = conditions(&row.rule, effect, copies)? {
             out.push((row.order.clone(), rr));
         }
     }
     Ok(out)
 }
 
-/// The [`entity_candidates`] among the rules stored under `keys`. With the stored key of every rule
+/// The rules that name an entity in their conditions, among those stored under `keys`. With the stored key of every rule
 /// that names an entity ([`View::entity_rules`]), those are the bundle's: a `$badfilter` rule and the
 /// rules it cancels share a key. Takes one from `work` per entry read; `None` when it runs out.
 pub fn entity_candidates_at<'k>(
@@ -558,86 +556,124 @@ pub fn entity_candidates_at<'k>(
         if over {
             return Ok(None);
         }
-        out.extend(entity_candidates(purpose, isolate, &rows, copies)?);
+        let found = conditional_rules(purpose, isolate, &rows, copies)?;
+        out.extend(found.into_iter().filter(|(_, rich)| has_entities(rich)));
     }
     Ok(Some(out))
 }
 
-/// The entities a bundle expands when its rules name more than fit; `None`: they all do. A build
-/// leaves out every rule that needs another one. Which fit depends on the whole bundle, so whoever
-/// matches some of its rules asks here which of them the edge doesn't have.
+/// The rules a bundle's build leaves out for what the rest of the bundle holds: those that need a
+/// `$denyallow` entity past the cap, and those with conditions that `rich.json` has no room for.
+/// Whoever matches some of a bundle's rules asks here which of them the edge doesn't have.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EntityCut(Option<BTreeSet<String>>);
+pub struct LeftOutRules {
+    /// The entities expanded, when the rules name more than fit; `None`: they all do.
+    entities: Option<BTreeSet<String>>,
+    /// [`super::rich_cut::find`].
+    rich_cut: Option<OrderKey>,
+}
 
-impl EntityCut {
-    /// The cut of `view`'s bundle, by the build's own admission ([`expand_entities`]). A bundle past
-    /// the limits of a build has no version, and none.
-    pub fn of(view: &View<'_>, c: &rusqlite::Connection) -> anyhow::Result<EntityCut> {
+impl LeftOutRules {
+    /// What a build of `view`'s bundle leaves out, by the build's own functions. A bundle past the
+    /// limits of a build has no version, and leaves out nothing. `local`: its feeds' own exceptions,
+    /// when the caller has them.
+    pub fn of(
+        view: &View<'_>,
+        c: &rusqlite::Connection,
+        local: Option<&LocalByFeed>,
+    ) -> anyhow::Result<LeftOutRules> {
         let mut work = usize::MAX;
-        Ok(EntityCut::within(view, c, &mut work)?.unwrap_or_default())
+        Ok(LeftOutRules::within(view, c, local, &mut work)?.unwrap_or_default())
     }
 
-    /// [`EntityCut::of`], taking one from `work` per entry read; `None` when it runs out.
+    /// [`LeftOutRules::of`], taking one from `work` per entry read for the entities; `None` when it
+    /// runs out.
     pub fn within(
         view: &View<'_>,
         c: &rusqlite::Connection,
+        local: Option<&LocalByFeed>,
         work: &mut usize,
-    ) -> anyhow::Result<Option<EntityCut>> {
-        let mut bad = 0u64;
-        let cap = super::build::MAX_WIDE_RULES.min(*work);
-        let Ok(rules) = view.entity_rules(c, cap, &mut bad)? else {
-            let past_work = cap == *work;
-            *work = work.saturating_sub(cap);
-            return Ok((!past_work).then(EntityCut::default));
+    ) -> anyhow::Result<Option<LeftOutRules>> {
+        let Some(entities) = entities_within(view, c, work)? else {
+            return Ok(None);
         };
-        *work = work.saturating_sub(rules.len());
-        let named: HashSet<&str> = rules
-            .iter()
-            .flat_map(|r| &r.rule.spec.denyallow_entities)
-            .map(String::as_str)
-            .collect();
-        if named.len() <= MAX_ENTITIES_PER_BUNDLE {
-            return Ok(Some(EntityCut::default()));
-        }
-        let keys: BTreeSet<&String> = rules.iter().map(|r| &r.order.key).collect();
-        let mut copies = SuppressorCopies::default();
-        let mut candidates = match entity_candidates_at(view, c, keys, &mut copies, work, &mut bad) {
-            Ok(Some(v)) => v,
-            Ok(None) => return Ok(None),
-            Err(e) if e.is::<TooManySuppressors>() => return Ok(Some(EntityCut::default())),
-            Err(e) => return Err(e),
+        let rich_cut = match local {
+            Some(l) => l.rich_cut.clone(),
+            None if view.spec.isolates_feeds() => {
+                view.local_exceptions(c, &mut 0)?.and_then(|(l, _)| l.rich_cut)
+            }
+            None => super::rich_cut::find(view, c, &LocalByFeed::default(), &mut 0)?,
         };
-        let (table, refused) = expand_entities(crate::psl::rules_list(), &mut candidates);
-        let cut = (!refused.is_empty()).then(|| table.prefixes().map(str::to_owned).collect());
-        Ok(Some(EntityCut(cut)))
+        Ok(Some(LeftOutRules { entities, rich_cut }))
     }
 
-    /// False when every entity fits: no rule is left out.
+    /// False when no rule is left out.
     pub fn cuts(&self) -> bool {
-        self.0.is_some()
+        self.entities.is_some() || self.rich_cut.is_some()
     }
 
     /// The indices of the rules among `rows` that a build of a `purpose` bundle leaves out. `rows`
     /// holds, with a rule, the `$badfilter` rules on it.
     pub fn left_out(&self, purpose: crate::config::model::BundlePurpose, rows: &[Row]) -> HashSet<usize> {
-        let Some(fit) = &self.0 else {
+        if !self.cuts() {
             return HashSet::new();
-        };
+        }
         let (action, isolate) = (
             super::spec::rules_action(purpose),
             super::spec::isolates_feeds(purpose),
         );
-        let candidates =
-            entity_candidates(action, isolate, rows, &mut SuppressorCopies::default()).unwrap_or_default();
-        let refused: HashSet<OrderKey> = candidates
-            .into_iter()
-            .filter(|(_, rich)| needed(rich).iter().any(|e| !fit.contains(*e)))
-            .map(|(order, _)| order)
-            .collect();
+        let out: HashSet<OrderKey> =
+            conditional_rules(action, isolate, rows, &mut SuppressorCopies::default())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(order, rich)| {
+                    let no_room = self.rich_cut.as_ref().is_some_and(|cut| order >= cut);
+                    let lacks = |fit: &BTreeSet<String>| needed(rich).iter().any(|e| !fit.contains(*e));
+                    no_room || self.entities.as_ref().is_some_and(lacks)
+                })
+                .map(|(order, _)| order)
+                .collect();
         (0..rows.len())
-            .filter(|i| rows.get(*i).is_some_and(|r| refused.contains(&r.order)))
+            .filter(|i| rows.get(*i).is_some_and(|r| out.contains(&r.order)))
             .collect()
     }
+}
+
+/// The entities a bundle expands when its rules name more than fit, by the build's own admission
+/// ([`expand_entities`]), and `None` within when all do. Takes one from `work` per entry read; `None`
+/// when it runs out.
+fn entities_within(
+    view: &View<'_>,
+    c: &rusqlite::Connection,
+    work: &mut usize,
+) -> anyhow::Result<Option<Option<BTreeSet<String>>>> {
+    let mut bad = 0u64;
+    let cap = super::build::MAX_WIDE_RULES.min(*work);
+    let Ok(rules) = view.entity_rules(c, cap, &mut bad)? else {
+        let past_work = cap == *work;
+        *work = work.saturating_sub(cap);
+        return Ok((!past_work).then_some(None));
+    };
+    *work = work.saturating_sub(rules.len());
+    let named: HashSet<&str> = rules
+        .iter()
+        .flat_map(|r| &r.rule.spec.denyallow_entities)
+        .map(String::as_str)
+        .collect();
+    if named.len() <= MAX_ENTITIES_PER_BUNDLE {
+        return Ok(Some(None));
+    }
+    let keys: BTreeSet<&String> = rules.iter().map(|r| &r.order.key).collect();
+    let mut copies = SuppressorCopies::default();
+    let mut candidates = match entity_candidates_at(view, c, keys, &mut copies, work, &mut bad) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(None),
+        Err(e) if e.is::<TooManySuppressors>() => return Ok(Some(None)),
+        Err(e) => return Err(e),
+    };
+    let (table, refused) = expand_entities(crate::psl::rules_list(), &mut candidates);
+    let cut = (!refused.is_empty()).then(|| table.prefixes().map(str::to_owned).collect());
+    Ok(Some(cut))
 }
 
 #[cfg(test)]

@@ -1,0 +1,219 @@
+//! Which of a bundle's rules with conditions `rich.json` holds.
+//!
+//! [`RichBuilder::to_bytes`] refuses a segment past its limits, which would stop the whole bundle for
+//! one list. The compiler therefore asks [`RichAdmission`] first: it holds the distinct rules in
+//! bundle order while they fit, and leaves out every rule from the first that doesn't
+//! ([`RichAdmission::cut`]), as pattern admission does. The cut depends on the bundle's rules alone,
+//! not on the order they are offered in, so whoever decides from those rules finds the same one.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use picket_rules::mem::{alloc_bytes, vec_bytes};
+use picket_rules::rule::RichRule;
+
+use super::{MAX_RICH_MEMORY, MAX_RULES, rich_rule_heap_bytes};
+
+/// What is kept free for the entity table: more than eight entities of the whole public suffix list
+/// take.
+const ENTITY_RESERVE: usize = 12 * 1024 * 1024;
+
+/// Bytes of a hash table with room for `n` entries of `entry` bytes.
+fn table_bytes(n: usize, entry: usize) -> usize {
+    let buckets = n.saturating_mul(8).div_ceil(7).next_power_of_two();
+    alloc_bytes(buckets.saturating_mul(entry.saturating_add(1)))
+}
+
+/// True when a segment of `rules` distinct rules, whose heap takes `heap` bytes in all, is sure to be
+/// within the reader's and [`RichBuilder::from_previous`]'s limits, each rule a set of its own.
+///
+/// The builder holds every rule twice, in a list and as a key of a table. The table's old half is
+/// still there while it grows, or the sets are read next. The encoded rules take less than their heap.
+///
+/// [`RichBuilder::from_previous`]: super::RichBuilder::from_previous
+fn fits(rules: usize, heap: usize) -> bool {
+    let entry = std::mem::size_of::<(RichRule, u32)>();
+    let table = table_bytes(rules, entry);
+    let sets = vec_bytes::<[usize; 12]>(rules).saturating_add(table_bytes(rules, 32));
+    let bytes = vec_bytes::<RichRule>(rules)
+        .saturating_add(table)
+        .saturating_add(sets.max(table / 2))
+        .saturating_add(vec_bytes::<[usize; 4]>(rules))
+        .saturating_add(heap.saturating_mul(3))
+        .saturating_add(ENTITY_RESERVE);
+    rules <= MAX_RULES && bytes <= MAX_RICH_MEMORY
+}
+
+/// The rules with conditions a bundle holds. `K` is a rule's place in bundle order.
+#[derive(Debug)]
+pub struct RichAdmission<K> {
+    /// Each distinct rule held, at the first place it is found. A rule on an address has two forms,
+    /// for the address's name and for its range.
+    held: BTreeMap<(K, bool), Arc<RichRule>>,
+    first: HashMap<Arc<RichRule>, (K, bool)>,
+    heap: usize,
+    cut: Option<K>,
+}
+
+impl<K> Default for RichAdmission<K> {
+    fn default() -> Self {
+        RichAdmission {
+            held: BTreeMap::new(),
+            first: HashMap::new(),
+            heap: 0,
+            cut: None,
+        }
+    }
+}
+
+impl<K: Ord + Clone> RichAdmission<K> {
+    /// Takes in `rule` as the rule at `at` compiles to it (`by_address`: for its address range).
+    /// Rules can come in any order. A `$dnsrewrite` rule must carry an `order` of its own.
+    pub fn offer(&mut self, at: &K, by_address: bool, rule: &RichRule) {
+        if self.cut.as_ref().is_some_and(|c| at >= c) {
+            return;
+        }
+        let place = (at.clone(), by_address);
+        let rule = match self.first.get_key_value(rule) {
+            Some((_, first)) if *first <= place => return,
+            Some((r, first)) => {
+                self.held.remove(first);
+                r.clone()
+            }
+            None => {
+                // A clone's buffers are as long as what they hold, so equal rules cost the same.
+                let r = Arc::new(rule.clone());
+                self.heap = self.heap.saturating_add(rich_rule_heap_bytes(&r));
+                r
+            }
+        };
+        self.first.insert(rule.clone(), place.clone());
+        self.held.insert(place, rule);
+        while !fits(self.held.len(), self.heap) {
+            let Some(((at, _), rule)) = self.held.pop_last() else {
+                return;
+            };
+            self.first.remove(&rule);
+            self.heap = self.heap.saturating_sub(rich_rule_heap_bytes(&rule));
+            self.cut = Some(at);
+        }
+    }
+
+    /// True when `rules` would fit too, wherever they are.
+    pub fn has_room_for(&self, rules: impl Iterator<Item = RichRule>) -> bool {
+        let (mut n, mut heap) = (self.held.len(), self.heap);
+        self.cut.is_none()
+            && rules.into_iter().all(|r| {
+                n = n.saturating_add(1);
+                heap = heap.saturating_add(rich_rule_heap_bytes(&r));
+                fits(n, heap)
+            })
+    }
+
+    /// The place of the first rule that doesn't fit: that rule and every later one with conditions, or
+    /// with exclusions, is left out. `None`: they all fit.
+    pub fn cut(self) -> Option<K> {
+        self.cut
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{RichBuilder, RichError};
+    use super::*;
+    use picket_rules::Flags;
+    use picket_rules::entity::EntityExpander;
+    use picket_rules::name::RuleName;
+    use picket_rules::order::MatchOrder;
+    use picket_rules::psl::PublicSuffixList;
+
+    /// Rule `i` of a list of rewrites (`names` 0), or of blocks with `names` exclusions each.
+    fn rule(i: u32, names: usize) -> RichRule {
+        let mut r = RichRule {
+            flags: Flags::B_EXACT,
+            ..RichRule::default()
+        };
+        if names == 0 {
+            r.order = Some(MatchOrder { gram: None, seq: i });
+        }
+        for n in 0..names {
+            let name = format!("{}.a{n}.n{i}.example", "x".repeat(50));
+            r.except.exact.push(RuleName::parse(&name).unwrap());
+        }
+        r
+    }
+
+    fn cut_of(rules: u32, names: usize) -> u32 {
+        let mut a = RichAdmission::default();
+        for i in 0..rules {
+            a.offer(&i, false, &rule(i, names));
+        }
+        a.cut().expect("more than fits")
+    }
+
+    /// Whatever is admitted can be written, beside the largest entity table; and most of what can be
+    /// written is admitted.
+    #[test]
+    fn admitted_rules_are_within_the_writers_limits() {
+        let psl = PublicSuffixList::parse(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../apps/picket-core/data/public_suffix_list.dat"
+            ))
+            .unwrap(),
+        );
+        for names in [0, 20] {
+            let cut = cut_of(if names == 0 { 60_000 } else { 12_000 }, names);
+            let write = |rules: u32, entities: usize| {
+                let mut b = RichBuilder::new();
+                let mut x = EntityExpander::new(&psl, entities);
+                for i in 0..rules {
+                    let mut r = rule(i, names);
+                    if usize::try_from(i).unwrap() < entities {
+                        r.denyallow_entities = vec![picket_rules::entity::EntityExpansion::unexpanded(
+                            &format!("tracker{i}"),
+                        )];
+                        assert!(x.expand(&mut r));
+                    }
+                    b.set(&[r]);
+                }
+                b.set_entities(x.table());
+                b.to_bytes().map(|_| ())
+            };
+            write(cut, 8).unwrap();
+            assert!(matches!(write(cut * 3 / 2, 0), Err(RichError::Limits)), "{names}");
+        }
+    }
+
+    #[test]
+    fn the_cut_does_not_depend_on_the_order_rules_come_in() {
+        // Each rule twice, the second time far later in the list.
+        let places: Vec<(u32, u32)> = (0..70_000).flat_map(|i| [(i, i), (100_000 + i, i)]).collect();
+        let cut = |step: usize| {
+            let mut a = RichAdmission::default();
+            for s in 0..step {
+                for (at, i) in places.iter().skip(s).step_by(step) {
+                    a.offer(at, false, &rule(*i, 0));
+                }
+            }
+            a.cut()
+        };
+        let one = cut(1);
+        assert!(one.is_some_and(|c| c < 70_000), "{one:?}");
+        assert_eq!(cut(7), one);
+        let mut a = RichAdmission::default();
+        for (at, i) in places.iter().rev() {
+            a.offer(at, false, &rule(*i, 0));
+        }
+        assert_eq!(a.cut(), one);
+    }
+
+    #[test]
+    fn equal_rules_take_one_place() {
+        let mut a = RichAdmission::default();
+        for i in 0..300_000u32 {
+            a.offer(&i, false, &rule(i % 1000, 0));
+        }
+        assert_eq!(a.cut(), None);
+    }
+}

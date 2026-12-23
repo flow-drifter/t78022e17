@@ -63,7 +63,7 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 
 use super::BuildCx;
-use super::compile::EntityCut;
+use super::compile::LeftOutRules;
 use super::keyset::BuildKeys;
 use super::source::{LocalByFeed, Row, View, badfilter_effects};
 use super::spec::{self, Member, Runs, Spec};
@@ -334,7 +334,7 @@ pub struct MatcherLoad {
     /// Keeps the feeds readable at `runs` while the matcher loads.
     _pin: entries::Pin,
     stage: LoadStage,
-    entities: EntityCut,
+    left_out: LeftOutRules,
     keys: BTreeMap<String, (Flags, String)>,
     patterns: Option<BundleMatcher>,
     pattern_feeds: Vec<String>,
@@ -372,7 +372,7 @@ impl MatcherLoad {
             changed_runs,
             _pin: pin,
             stage: LoadStage::Entities(Box::new(spec.clone())),
-            entities: EntityCut::default(),
+            left_out: LeftOutRules::default(),
             keys: BTreeMap::new(),
             patterns: None,
             pattern_feeds: Vec::new(),
@@ -392,7 +392,7 @@ impl MatcherLoad {
         let mut bad = 0u64;
         match &mut self.stage {
             LoadStage::Entities(whole) => {
-                self.entities = EntityCut::of(&View::new(&self.entries, whole, &self.runs), c)?;
+                self.left_out = LeftOutRules::of(&View::new(&self.entries, whole, &self.runs), c, None)?;
                 self.stage = LoadStage::Keys {
                     feed: 0,
                     cursor: None,
@@ -419,9 +419,9 @@ impl MatcherLoad {
                     if !matches!(e.kind, Kind::Name | Kind::HostMapping) {
                         continue;
                     }
-                    if self.entities.cuts()
+                    if self.left_out.cuts()
                         && let Some(row) = view.row_of(e.clone(), &mut bad)
-                        && !self.entities.left_out(self.spec.purpose, &[row]).is_empty()
+                        && !self.left_out.left_out(self.spec.purpose, &[row]).is_empty()
                     {
                         continue;
                     }
@@ -455,7 +455,7 @@ impl MatcherLoad {
                         })));
                     }
                 };
-                let left_out = self.entities.left_out(self.spec.purpose, &pats);
+                let left_out = self.left_out.left_out(self.spec.purpose, &pats);
                 self.pattern_feeds = pats.iter().map(|r| r.feed.clone()).collect();
                 self.patterns = (!pats.is_empty()).then(|| {
                     BundleMatcher::new(
@@ -489,7 +489,7 @@ impl MatcherLoad {
                     })));
                 };
                 let (rows, next) = view.ip_page(c, f, cursor.as_ref(), IP_ROWS_PER_STEP, &mut bad)?;
-                let left_out = self.entities.left_out(self.spec.purpose, &rows);
+                let left_out = self.left_out.left_out(self.spec.purpose, &rows);
                 let page: Vec<(IpRange, &str)> = rows
                     .iter()
                     .enumerate()

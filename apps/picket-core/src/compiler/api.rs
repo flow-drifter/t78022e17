@@ -1243,7 +1243,8 @@ async fn explain(
                 .as_ref()
                 .map(|l| super::source::cuts(l, &rows))
                 .unwrap_or_default();
-            let left_out = super::compile::EntityCut::of(&view, c)?.left_out(spec.purpose, &rows);
+            let left_out =
+                super::compile::LeftOutRules::of(&view, c, local.as_ref())?.left_out(spec.purpose, &rows);
             let matcher = super::source::reference_matcher(spec.purpose, &rows)
                 .with_cuts(cuts)
                 .with_rules_left_out(left_out)

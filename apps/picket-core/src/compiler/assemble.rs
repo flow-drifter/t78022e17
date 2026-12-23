@@ -35,7 +35,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use picket_bundle::alloc::{Cost, KeyLive, RangeLive};
 use picket_bundle::checksum::SetChecksum;
 use picket_bundle::delta::DeltaInput;
@@ -557,6 +557,19 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         refused > 0,
         format!("Bundle {b}: {refused} rule(s) left out, their $denyallow entities past the cap"),
         json!({"count": refused, "cap": picket_rules::entity::MAX_ENTITIES_PER_BUNDLE}),
+    );
+    f.condition(k, s);
+    let past: u64 = ctx.wide.past_rich.values().sum();
+    let feeds: Vec<&str> = ctx.wide.past_rich.keys().map(String::as_str).collect();
+    let (k, s) = super::guard::aggregate(
+        &b,
+        "too_many_conditions",
+        past > 0,
+        format!(
+            "Bundle {b} has more rules with conditions than it can hold: {past} rule(s) of feed(s) {} left out, or without their exceptions",
+            feeds.join(", ")
+        ),
+        json!({"count": past, "feeds": ctx.wide.past_rich}),
     );
     f.condition(k, s);
     ctx.patterns = Some(PatternOutcome {
@@ -1804,7 +1817,7 @@ async fn segments(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
     let index = new_side_index(cx, ctx, &ip).await?;
     let mut rich = ctx.rich.take().ok_or_else(|| anyhow!("rich builder missing"))?;
     rich.retain_sets(&live);
-    let rich_bytes = rich.to_bytes().map_err(|e| anyhow!("rich.json: {e}"))?;
+    let rich_bytes = rich.to_bytes().context("rich.json")?;
     let rich_rules = rich.rule_count();
     let (purpose, seed, budget) = (ctx.spec.rules_action(), ctx.seed, ctx.spec.pattern_budget);
     let (overrides, inputs, index_blob) = tokio::task::spawn_blocking(move || {

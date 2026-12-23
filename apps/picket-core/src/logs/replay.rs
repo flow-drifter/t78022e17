@@ -50,7 +50,7 @@ use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::compile::{EntityCut, standing};
+use crate::compiler::compile::{LeftOutRules, standing};
 use crate::compiler::source::{LocalByFeed, OrderKey, Row, View, cuts, matcher_by_feed};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
@@ -851,7 +851,7 @@ pub struct Candidates {
     /// miss them, so the attribution is `incomplete` and skips the self-check (core.md §6).
     pub partial: bool,
     /// The rows (indices) the version's compile left out, which match nothing: past the pattern budget
-    /// ([`ReplayCaches::admission_cut`]) or the cap on entities ([`ReplayCaches::past_entities`]).
+    /// ([`ReplayCaches::admission_cut`]) or one of its limits ([`ReplayCaches::past_limits`]).
     pub left_out: Vec<usize>,
     /// The blocks (indices) that carry only part of their feed's exceptions ([`cuts`]).
     pub cuts: HashMap<usize, String>,
@@ -977,9 +977,9 @@ pub struct ReplayCaches {
     admissions: Mutex<Lru<(String, String), Option<AdmissionCut>>>,
     /// Per version (bundle, head), each feed's own exceptions ([`ReplayCaches::local`]).
     locals: Mutex<Lru<(String, String), CachedLocal>>,
-    /// Per version (bundle, head), the rules its cap on entities leaves out
-    /// ([`ReplayCaches::past_entities`]).
-    entity_cuts: Mutex<Lru<(String, String), Arc<EntityCut>>>,
+    /// Per version (bundle, head), the rules its limits on entities and conditions leave out
+    /// ([`ReplayCaches::past_limits`]).
+    limits: Mutex<Lru<(String, String), Arc<LeftOutRules>>>,
     /// Each pattern source's resident cost ([`picket_rules::matcher::pattern_cost`]; `None`: it
     /// doesn't build), for the admissions.
     costs: Mutex<Lru<String, Option<usize>>>,
@@ -1012,7 +1012,7 @@ impl ReplayCaches {
             candidates: Mutex::new(Lru::new(CANDIDATE_ENTRIES, CANDIDATE_BYTES)),
             admissions: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
             locals: Mutex::new(Lru::new(LOCAL_ENTRIES, usize::MAX)),
-            entity_cuts: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
+            limits: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
             costs: Mutex::new(Lru::new(COST_ENTRIES, COST_BYTES)),
             hits: Default::default(),
             misses: Default::default(),
@@ -1045,7 +1045,7 @@ impl ReplayCaches {
         if let Ok(mut m) = self.locals.lock() {
             m.clear();
         }
-        if let Ok(mut m) = self.entity_cuts.lock() {
+        if let Ok(mut m) = self.limits.lock() {
             m.clear();
         }
         if let Ok(mut m) = self.costs.lock() {
@@ -1073,16 +1073,19 @@ impl ReplayCaches {
     }
 
     /// The indices of the rules among `rows`, read at version `v`, that its compile left out for
-    /// their `$denyallow` entities ([`EntityCut`]). `rows` holds, with a rule, the `$badfilter`
+    /// their entities or conditions ([`LeftOutRules`]). `rows` holds, with a rule, the `$badfilter`
     /// rules on it.
-    fn past_entities(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<HashSet<usize>> {
+    fn past_limits(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<HashSet<usize>> {
         let k = (v.bundle.clone(), v.head_id.clone());
-        let known = self.entity_cuts.lock().ok().and_then(|mut m| m.get(&k));
+        let known = self.limits.lock().ok().and_then(|mut m| m.get(&k));
         let cut = match known {
             Some(cut) => cut,
             None => {
-                let cut = Arc::new(EntityCut::of(&View::new(&self.entries, &v.spec, &v.runs), c)?);
-                if let Ok(mut m) = self.entity_cuts.lock() {
+                let cut = Arc::new({
+                    let local = self.local(c, v)?;
+                    LeftOutRules::of(&View::new(&self.entries, &v.spec, &v.runs), c, local.as_deref())?
+                });
+                if let Ok(mut m) = self.limits.lock() {
                     m.insert(k, cut.clone(), 1);
                 }
                 cut
@@ -1096,7 +1099,7 @@ impl ReplayCaches {
     /// plain block too), `Cold` in the cold one only, `Auto` in either.
     pub fn placed(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<(Tier, KeyValue)> {
         let local = self.local(c, v)?;
-        let past = self.past_entities(c, v, rows)?;
+        let past = self.past_limits(c, v, rows)?;
         let kept: Vec<Row> = rows
             .iter()
             .enumerate()
@@ -1112,7 +1115,7 @@ impl ReplayCaches {
             Tier::Auto => 1,
             Tier::Hot => 2,
         };
-        // The compiler takes the tiers of every rule here, those past the cap on entities too.
+        // The compiler takes the tiers of every rule here, those past its limits too.
         let hottest = standing(local.as_deref(), rows)
             .rows
             .iter()
@@ -1747,7 +1750,7 @@ struct GatheredRow {
     /// Which of [`Gathered::versions`] it was read at.
     version: usize,
     /// The version's compile left it out: past the pattern budget
-    /// ([`ReplayCaches::admission_cut`]) or the cap on entities ([`ReplayCaches::past_entities`]).
+    /// ([`ReplayCaches::admission_cut`]) or one of its limits ([`ReplayCaches::past_limits`]).
     left_out: bool,
 }
 
@@ -1772,7 +1775,7 @@ impl<'a> Gathered<'a> {
         rows: Vec<Row>,
         v: &'a VersionInfo,
     ) -> Result<()> {
-        let past = caches.past_entities(c, v, &rows)?;
+        let past = caches.past_limits(c, v, &rows)?;
         for (i, r) in rows.into_iter().enumerate() {
             self.push(r, v, past.contains(&i));
         }
@@ -1923,7 +1926,7 @@ fn gather<'a>(
         } else {
             caches.admission_cut(c, v)?
         };
-        let past = caches.past_entities(c, v, &hit)?;
+        let past = caches.past_limits(c, v, &hit)?;
         let purpose = spec::rules_action(v.spec.purpose);
         for (i, r) in hit.into_iter().enumerate() {
             let over_budget = cut.as_ref().is_some_and(|cut| {
