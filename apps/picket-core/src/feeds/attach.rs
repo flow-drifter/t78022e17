@@ -203,7 +203,9 @@ pub(super) fn review(
         if new.is_empty() {
             continue;
         }
-        named.push(json!([id, new, options]));
+        // An id can pass to another file's feed.
+        let source = after.feeds.get(id).map(|f| (&f.provider, &f.file));
+        named.push(json!([id, source, new, options]));
         if feeds.len() < REVIEW_FEEDS {
             let parse = run.map(|r| r.parse.unwrap_or_default());
             let (names, all_rules) = parse.map(|p| (p.bare_names, p.all_rules)).unzip();
