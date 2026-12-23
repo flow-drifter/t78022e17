@@ -442,6 +442,30 @@ async fn a_subdomain_exception_at_the_name_keeps_its_rules() {
     assert!(!pruned.contains("||plain.example/x.gif"), "{pruned}");
 }
 
+/// An exception written as a wildcard keeps a profile's list whole. A `$badfilter` rule on an exception for a
+/// name does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_an_exception_written_as_a_pattern_keeps_the_list_whole() {
+    let c = core().await;
+    browser_feed(&c, "bf").await;
+    let bundle = json!({"id": "bl", "name": "bl", "feeds": [{"feed": "bf"}]});
+    put_entity(&c, "bundles", "bl", bundle).await;
+    for (rule, pruned) in [
+        ("@@||ok.example^$badfilter", true),
+        ("@@||ok*.other.example^", false),
+    ] {
+        let rules = format!("||plain.example^\n||plain.example/x.gif\n{rule}\n");
+        save(&c, "bf", &rules).await;
+        build(&c, "bl").await;
+        profile_list(&c, &["bl"]).await;
+        picket_core::lists::build_profile_lists(&c.state, "default")
+            .await
+            .unwrap();
+        let list = served(&c, "/lists/profiles/default.txt").await;
+        assert_eq!(!list.contains("||plain.example/x.gif"), pruned, "{rule}: {list}");
+    }
+}
+
 /// Merge B review: while an allow bundle's key set is damaged, what it allows is unknown, so the
 /// pruned list leaves out no rule on what DNS might not block: neither when a start found the
 /// set damaged (it has no files, and every key would read as absent) nor when a read of it fails.

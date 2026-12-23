@@ -1250,7 +1250,7 @@ async fn explain(
                     }
                 });
             }
-            let patterns = view.patterns(c, EXPLAIN_MAX_PATTERNS, &mut bad)?;
+            let patterns = view.patterns_and_exceptions(c, EXPLAIN_MAX_PATTERNS, &mut bad)?;
             let partial = patterns.is_err();
             rows.extend(patterns.unwrap_or_default());
             rows.sort_by(|a, b| a.order.cmp(&b.order));

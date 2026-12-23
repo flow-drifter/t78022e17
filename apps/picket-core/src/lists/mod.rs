@@ -46,6 +46,7 @@ pub mod suricata;
 pub mod suricata_coverage;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -60,7 +61,7 @@ use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::compiler::keyset::{KeySet, Keys};
 use crate::compiler::spec::{self, Spec};
 use crate::config::model::{BundlePurpose, Model};
-use crate::entries::{Entries, EntrySource};
+use crate::entries::{Entries, EntrySource, Special};
 use crate::scheduler::{Debouncer, Priority};
 use crate::state::{AppState, SharedState};
 use render::{DnsOracle, Source};
@@ -1262,6 +1263,21 @@ fn prevents_pruning(c: &Connection, entries: &Entries, s: &Spec) -> Result<bool>
     let crate::entries::Snapshot { runs, pin: _pin, .. } = spec::snapshot(entries, s);
     let view = crate::compiler::source::View::new(entries, s, &runs);
     let mut bad = 0u64;
+    let src = view.entries().open(c);
+    let mut carried = false;
+    for feed in view.feeds() {
+        src.special(feed, Special::Patterns, &mut |e| {
+            carried = carried || view.row_of(e, &mut 0).is_some_and(|r| view.is_carried(&r));
+            if carried {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })?;
+    }
+    if carried {
+        return Ok(true);
+    }
     let Ok(pats) = view.patterns(c, crate::compiler::build::MAX_PATTERN_RULES, &mut bad)? else {
         return Ok(true);
     };

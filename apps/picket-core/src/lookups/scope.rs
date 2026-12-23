@@ -204,7 +204,7 @@ pub fn in_bundle(
     let cached = match cached {
         Some(p) => p,
         None => {
-            let p = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
+            let p = match view.patterns_and_exceptions(c, MAX_PATTERNS, &mut bad)? {
                 Ok(rows) => {
                     let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
                     let past = LeftOutRules::of(&view, c, local.as_ref())?;

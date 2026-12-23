@@ -380,14 +380,10 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
                 let mut bad = 0u64;
-                let mut rows = view
+                let rows = view
                     .patterns(c, MAX_PATTERN_RULES, &mut bad)?
                     .map_err(|n| anyhow!("more than {n} pattern rules; the build is refused"))?;
-                // A feed-local exception is no pattern of the bundle: blocks carry it.
                 let isolates = spec.isolates_feeds();
-                if isolates {
-                    rows.retain(|r| !is_local_exception(&r.rule));
-                }
                 let effects = super::source::badfilter_effects(isolates, &rows);
                 let rules = rows.iter().map(|r| &r.rule);
                 let copies = picket_rules::matcher::pattern_copies(purpose, isolates, rules, &effects);

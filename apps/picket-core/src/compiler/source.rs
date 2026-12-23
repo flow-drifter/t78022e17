@@ -413,8 +413,9 @@ impl<'a> View<'a> {
         Ok(Ok(out))
     }
 
-    /// Every pattern and regex rule, and the `$badfilter` rules targeting one (bundles.md §4
-    /// `patterns.bin`). `Err(cap)` when there are more than `cap`.
+    /// Every pattern and regex rule that `patterns.bin` can hold, and the `$badfilter` rules targeting
+    /// one. `Err(cap)` when there are more than `cap`. A feed-local exception is none of them, as blocks
+    /// carry it, nor is a `$badfilter` rule on one.
     pub fn patterns(
         &self,
         c: &Connection,
@@ -422,8 +423,64 @@ impl<'a> View<'a> {
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         self.select(c, Special::Patterns, cap, bad, |r| {
-            matches!(r.rule.key_kind(), Kind::Pattern | Kind::Regex)
+            matches!(r.rule.key_kind(), Kind::Pattern | Kind::Regex) && !self.is_carried(r)
         })
+    }
+
+    /// [`Self::patterns`], with the feed-local exceptions written as a pattern and the `$badfilter`
+    /// rules on them, for what decides from the rules as the feeds write them. `cap` doesn't count
+    /// those. A feed with more of them than [`MAX_LOCAL_EXCEPTIONS`] applies no exception, so none of
+    /// its own is among them.
+    pub fn patterns_and_exceptions(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        let src = self.entries.open(c);
+        let (mut out, mut exceptions): (Vec<Row>, Vec<Row>) = (Vec::new(), Vec::new());
+        for &feed in &self.pairs {
+            let (before, mut over) = (exceptions.len(), false);
+            let mut carried = 0usize;
+            src.special(feed, Special::Patterns, &mut |e| {
+                let Some(row) = self.row(e, bad) else {
+                    return ControlFlow::Continue(());
+                };
+                if !matches!(row.rule.key_kind(), Kind::Pattern | Kind::Regex) {
+                    return ControlFlow::Continue(());
+                }
+                if self.is_carried(&row) {
+                    carried = carried.saturating_add(1);
+                    if carried <= MAX_LOCAL_EXCEPTIONS {
+                        exceptions.push(row);
+                    }
+                } else if out.len() >= cap {
+                    over = true;
+                    return ControlFlow::Break(());
+                } else {
+                    out.push(row);
+                }
+                ControlFlow::Continue(())
+            })?;
+            if over {
+                return Ok(Err(cap));
+            }
+            if carried > MAX_LOCAL_EXCEPTIONS {
+                exceptions.truncate(before);
+            }
+        }
+        out.append(&mut exceptions);
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        Ok(Ok(out))
+    }
+
+    /// True for an exception written as a pattern that acts through the blocks of its feed, and a
+    /// `$badfilter` rule on one.
+    pub fn is_carried(&self, row: &Row) -> bool {
+        let r = &row.rule;
+        self.spec.isolates_feeds()
+            && matches!(r.key_kind(), Kind::Pattern | Kind::Regex)
+            && (is_local_exception(r) || r.is_badfilter() && r.is_exception() && !r.is_rewrite())
     }
 
     /// Every IP rule (IP literals and ranges) and the `$badfilter` rules targeting one.

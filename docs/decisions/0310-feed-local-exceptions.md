@@ -69,7 +69,9 @@ A rule in `rich.json` has a typed field, `except`, with five lists. It came with
 A wildcard is supported when it is `||…*….name^` or `||…*….name^|` with a fixed `name` of at least
 two labels. Its matches all lie under `name`, so it concerns the keys at, above or below that name
 and no others. The edge compares it only after such a key matched, with a linear scan over the
-text: no regex, no compile step and nothing counted against the pattern budget.
+text: no regex, no compile step and nothing counted against the pattern budget, nor against the 65,536
+patterns a bundle may have. Replay does read them as patterns. It keeps at most 64 MiB of one feed's, some
+60,000, and past that its answers are incomplete.
 
 The name must also be at or below the fixed ending by whole labels, so a dot inside a label isn't
 taken for a boundary. `||…^` without the final `|` also matches a name that holds a separator byte
