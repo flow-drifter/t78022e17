@@ -676,11 +676,10 @@ impl ListenerManager {
 }
 
 fn tls_status(slot: Option<&Arc<CertSlot>>) -> Option<serde_json::Value> {
-    let s = slot?;
-    let i = s.info();
-    let mut v = serde_json::to_value(&*i).unwrap_or_default();
+    let served = slot?.served();
+    let mut v = serde_json::to_value(&*served.info).unwrap_or_default();
     if let Some(o) = v.as_object_mut() {
-        o.insert("has_cert".into(), s.has_cert().into());
+        o.insert("has_cert".into(), served.key.is_some().into());
     }
     Some(v)
 }

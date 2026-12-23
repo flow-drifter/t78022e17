@@ -1557,8 +1557,10 @@ async fn logged_for_hostile_clients(filter: &str) -> String {
             .dns
             .certs
             .slot(l)
-            .is_some_and(|s| s.has_cert())))
-        .await
+            .is_some_and(|s| s.has_cert())
+            && !edge.dns.listeners.local_addrs(l).is_empty()))
+        .await,
+        "certificates from core, listeners bound"
     );
 
     // Refused, as it offers no TLS 1.3: the name has been read by then.
