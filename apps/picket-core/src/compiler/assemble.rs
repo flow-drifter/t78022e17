@@ -227,6 +227,20 @@ pub(crate) struct CostedAdmission {
     estimated_bytes: Option<u64>,
 }
 
+impl CostedAdmission {
+    /// What `admitting` decided, once it has looked at every rule.
+    pub(crate) fn of(admitting: Admitting, copies: &HashMap<usize, usize>) -> CostedAdmission {
+        CostedAdmission {
+            estimated_bytes: admitting.estimated_bytes,
+            admission: admitting.finish(copies),
+        }
+    }
+
+    pub(crate) fn admission(&self) -> &picket_rules::matcher::PatternAdmission {
+        &self.admission
+    }
+}
+
 /// The patterns pass while it runs: the rules read (at most [`MAX_PATTERN_RULES`]), the digest of
 /// what decides their admission, and the admission as it is computed a few patterns per step
 /// when the cached one doesn't match ([`Admitting`]).
@@ -401,10 +415,7 @@ pub async fn patterns_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             &pass.copies,
             cx.compiler.step_rows(ADMIT_PER_STEP),
         ) {
-            pass.admission = Some(CostedAdmission {
-                estimated_bytes: a.estimated_bytes,
-                admission: a.finish(&pass.copies),
-            });
+            pass.admission = Some(CostedAdmission::of(a, &pass.copies));
         } else {
             pass.admitting = Some(a);
         }
@@ -503,6 +514,18 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         })
         .await?;
     ctx.rich = Some(rich);
+    if ctx.spec.isolates_feeds() && cx.config.model().await?.settings.safety_checks.major_sites {
+        let (entries, spec, runs) = (cx.entries.clone(), ctx.spec.clone(), ctx.runs.clone());
+        let (compiler, local) = (cx.compiler.clone(), ctx.wide.local.clone());
+        let found = cx
+            .db
+            .read(move |c| {
+                let view = View::new(&entries, &spec, &runs);
+                super::major::check(&view, c, &compiler, local.as_deref())
+            })
+            .await?;
+        ctx.findings.major_sites = found.unwrap_or_default();
+    }
     let (inputs, classes, count, counts, bad, mappings, over, large) = res?;
     ctx.counts.badfiltered += counts.badfiltered;
     ctx.counts.entity_refused += counts.entity_refused;

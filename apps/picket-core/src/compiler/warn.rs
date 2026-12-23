@@ -1986,7 +1986,8 @@ pub enum Target {
     All,
     /// One warn or allow bundle against the block bundles it concerns, and its open warnings.
     By(String),
-    /// One block bundle's open warnings whose bundle, feed, pairing or entry went.
+    /// One block bundle's open warnings whose bundle, feed, pairing or entry went, and the major sites
+    /// it blocks.
     Block(String),
 }
 
@@ -2112,12 +2113,18 @@ pub async fn resume(cx: &BuildCx, model: &Model) -> Result<String> {
 }
 
 /// A configuration change of a `safety_check_against` or of which allow bundles a profile pairs with which
-/// block bundles: the new digest is stored with a full re-check, in one transaction.
-pub async fn pairing_changed(cx: &BuildCx, digest: String) {
+/// block bundles: the new digest is stored with a full re-check, in one transaction. Without
+/// `major_sites` that check's alerts resolve at once.
+pub async fn pairing_changed(cx: &BuildCx, digest: String, major_sites: bool) {
+    let (alerts, clock) = (cx.alerts.clone(), cx.clock.clone());
     let r = cx
         .db
         .write(move |c| {
             let tx = c.transaction()?;
+            let mut ch = Changes::default();
+            if !major_sites {
+                super::major::turned_off(&tx, &alerts, &clock.now_ts(), &mut ch)?;
+            }
             tx.execute(
                 "INSERT INTO warning_pairing(id, digest) VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET digest = ?1",
                 [&digest],
@@ -2129,11 +2136,15 @@ pub async fn pairing_changed(cx: &BuildCx, digest: String) {
                 |r| r.get(0),
             )?;
             tx.commit()?;
-            Ok::<_, anyhow::Error>(seq)
+            alerts.committed(&ch);
+            Ok::<_, anyhow::Error>((seq, ch))
         })
         .await;
     match r {
-        Ok(seq) => submit(cx, Target::All, seq),
+        Ok((seq, ch)) => {
+            cx.alerts.announce(ch);
+            submit(cx, Target::All, seq);
+        }
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "cannot record a warning re-check; it runs now");
             submit(cx, Target::All, 0);
@@ -2718,6 +2729,12 @@ impl RecheckJob {
                         Some(cursor) => RStage::Orphans { cursor },
                         None => {
                             resolve_orphan_incomplete(&self.cx, &checked_for_alerts).await?;
+                            // `safety_checks.major_sites` may have changed.
+                            for b in self.model()?.bundles.values() {
+                                if b.purpose == BundlePurpose::Block {
+                                    request(&self.cx, Target::Block(b.id.clone())).await;
+                                }
+                            }
                             RStage::Done
                         }
                     }
@@ -2797,7 +2814,7 @@ impl HeavyJob for RecheckJob {
     }
 }
 
-/// One block bundle's open warnings re-checked after its definition or IP rules changed, or after
+/// One block bundle's major sites ([`super::major`]) and open warnings re-checked after its definition or IP rules changed, or after
 /// it was deleted (bundles.md §3): each goes once its block bundle, its feed's place in it, its
 /// pairing or its entry is gone ([`holds`] without the matcher: the warn or allow bundle's own
 /// changes re-check through [`RecheckJob`]). A heavy-lane P2 job, a page of warnings per step.
@@ -2853,6 +2870,9 @@ impl ResolveJob {
                 Ok(Step::More)
             }
             None => {
+                if self.bundle != UNASSIGNED_TARGET {
+                    super::major::recheck(&self.cx, &self.bundle).await?;
+                }
                 if self.seq > 0 {
                     finished(&self.cx, self.target.clone(), self.seq).await;
                     self.seq = 0;

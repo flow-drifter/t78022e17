@@ -8,6 +8,7 @@ mod entity_cap;
 mod exceptions;
 mod incremental_exceptions;
 mod lifecycle;
+mod major_sites;
 mod publication;
 mod rich_limit;
 mod stale_alerts;

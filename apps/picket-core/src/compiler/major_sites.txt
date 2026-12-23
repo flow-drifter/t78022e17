@@ -1,0 +1,119 @@
+# name: warn when the name itself is blocked
+# *.name: warn when names below it in general are blocked (two made-up names are tested)
+
+# Google
+google.com
+www.google.com
+accounts.google.com
+*.googleapis.com
+fonts.googleapis.com
+*.gstatic.com
+fonts.gstatic.com
+*.googleusercontent.com
+youtube.com
+*.ytimg.com
+*.googlevideo.com
+gmail.com
+play.google.com
+android.clients.google.com
+
+# Microsoft
+microsoft.com
+login.microsoftonline.com
+live.com
+login.live.com
+office.com
+outlook.com
+autodiscover.outlook.com
+office365.com
+windows.com
+*.windowsupdate.com
+update.microsoft.com
+*.sharepoint.com
+teams.microsoft.com
+bing.com
+*.azureedge.net
+
+# Apple
+apple.com
+icloud.com
+*.mzstatic.com
+*.push.apple.com
+*.aaplimg.com
+
+# Amazon
+amazon.com
+*.amazonaws.com
+*.s3.amazonaws.com
+*.cloudfront.net
+*.media-amazon.com
+
+# CDNs
+cloudflare.com
+*.cloudflare.net
+cdnjs.cloudflare.com
+*.akamai.net
+*.akamaiedge.net
+*.edgekey.net
+*.edgesuite.net
+*.fastly.net
+*.jsdelivr.net
+
+# Developer sites
+github.com
+*.githubusercontent.com
+raw.githubusercontent.com
+*.githubassets.com
+gitlab.com
+docker.com
+*.docker.io
+npmjs.org
+pypi.org
+ubuntu.com
+debian.org
+
+# Social and messaging
+instagram.com
+whatsapp.com
+*.whatsapp.net
+x.com
+twitter.com
+*.twimg.com
+linkedin.com
+reddit.com
+discord.com
+slack.com
+zoom.us
+
+# Reference, search and mail
+wikipedia.org
+wikimedia.org
+archive.org
+mozilla.org
+duckduckgo.com
+yahoo.com
+
+# Streaming and games
+netflix.com
+*.nflxvideo.net
+spotify.com
+*.scdn.co
+steampowered.com
+
+# Payments, shops and business
+paypal.com
+stripe.com
+ebay.com
+dropbox.com
+adobe.com
+salesforce.com
+shopify.com
+wordpress.com
+openai.com
+
+# Certificates, time and captchas
+letsencrypt.org
+digicert.com
+pool.ntp.org
+recaptcha.net
+hcaptcha.com
