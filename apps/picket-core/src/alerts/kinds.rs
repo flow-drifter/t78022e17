@@ -903,7 +903,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "AP guard left on an access point",
-        "An access point that no longer needs picket-unifi-guard still has it, and the edge couldn't remove it.",
+        "An access point that is no longer a target for picket-unifi-guard may still have it: the edge couldn't remove it, or can't tell.",
         Waits(delayed::EDGE_AP_GUARD_LEFT_BEHIND),
         edge("ap_guard_left_behind"),
         NotRaised,

@@ -270,7 +270,12 @@ mod tests {
     async fn every_ap_is_named_when_the_controller_cannot_be_asked() {
         let dir = tempfile::tempdir().unwrap();
         let l = layout(dir.path());
-        let r = run(&l, &ApGuardConfig::default(), true).await.unwrap();
+        // Also with automatic deployment turned off: this is how its guards are removed then.
+        let cfg = ApGuardConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let r = run(&l, &cfg, true).await.unwrap();
         assert_eq!(
             r.iter().map(|r| r.mac.as_str()).collect::<Vec<_>>(),
             [AP1, AP2, AP3]

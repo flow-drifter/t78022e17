@@ -7,11 +7,13 @@
 //! - It is adopted, but of a kind or model the guard isn't deployed to: the guard is removed.
 //! - The controller doesn't list it, or lists it as another device: the edge can't reach it, and
 //!   only says so.
-//! - Anything else, a failed read included, decides nothing.
+//! - Anything else decides nothing. If it stays so for [`QUIET_CHECKS`], the edge says so. A failed
+//!   read doesn't count at all.
 //!
-//! A removal that can't be done holds [`AP_GUARD_LEFT_BEHIND`] and is tried again [`EVERY`] so
-//! often, [`MAX_TRIES`] times. The record outlives that: `remove-ap-guards` still names the access
-//! point. One that is a target again gets its token back.
+//! The edge asks again [`EVERY`] so often, and holds [`AP_GUARD_LEFT_BEHIND`] until the guard is off
+//! the access point. For one it can't reach for good it stops after [`MAX_CHECKS`]. The record
+//! outlives that: `remove-ap-guards` still names the access point. One that is a target again gets
+//! its token back.
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -27,10 +29,14 @@ use tokio::time::Instant;
 use super::{ApDeployRecord, ReconcileCtx, SshAuth, TokenRecord};
 use crate::conditions::Source;
 
-/// How long between two tries, and how many: about a week, however often the edge's clock jumps.
-/// Core's advice for the condition (`edges/status.rs`) states both.
+/// How long between two checks. Only a check made after that time counts, not an earlier one for
+/// a restart or another access point; and checks are counted, not time, since clocks jump.
 const EVERY: Duration = Duration::from_secs(3600);
-const MAX_TRIES: u32 = 7 * 24;
+/// How many checks an access point that is gone from UniFi gets: a week. Core's advice for the
+/// condition (`edges/status.rs`) states it.
+const MAX_CHECKS: u32 = 7 * 24;
+/// How many checks may decide nothing before that is said: a day.
+const QUIET_CHECKS: u32 = 24;
 
 /// What the edge keeps for a former target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,8 +44,11 @@ const MAX_TRIES: u32 = 7 * 24;
 pub(super) struct Former {
     /// The token on the access point, revoked here: it shows that the guard there is this edge's.
     pub(super) token: Option<TokenRecord>,
-    tries: u32,
-    /// Why the guard is still there; empty while nothing is decided.
+    /// Checks that found it gone from UniFi.
+    gone: u32,
+    /// Checks that decided nothing.
+    undecided: u32,
+    /// Why the guard may still be there; empty while there is nothing to say.
     error: String,
 }
 
@@ -81,8 +90,6 @@ pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, active: &BTreeSet<&str>) -> Resul
     if next.by_mac != ctx.deploy_state.by_mac {
         next.save(ctx.state_path)?;
         *ctx.deploy_state = next;
-        // Somebody new, perhaps: don't wait for the hour to pass.
-        *ctx.former_next = None;
     }
     Ok(())
 }
@@ -91,7 +98,7 @@ pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, active: &BTreeSet<&str>) -> Resul
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     /// Nothing certain, or it should be a target.
-    Wait,
+    Wait(&'static str),
     /// It is out of the edge's reach for good.
     Gone(&'static str),
     Remove,
@@ -102,14 +109,18 @@ fn verdict(device: Option<&WDevice>, device_id: Option<&str>) -> Verdict {
         return Verdict::Gone("UniFi no longer lists it");
     };
     match d.adopted {
-        None => return Verdict::Wait,
+        None => return Verdict::Wait("UniFi doesn't say whether it is adopted"),
         Some(false) => return Verdict::Gone("it is no longer adopted in UniFi"),
         Some(true) => {}
     }
     let arch_fits = d.architecture.as_deref().is_none_or(|a| a == "aarch64");
     let fits = d.kind == "udm" && TESTED_AP_GUARD_MODELS.contains(&d.model.as_str()) && arch_fits;
-    if fits || d.kind.is_empty() || d.model.is_empty() || d.id.is_none() {
-        Verdict::Wait
+    if d.kind.is_empty() || d.model.is_empty() || d.id.is_none() {
+        Verdict::Wait("UniFi doesn't list its type")
+    } else if fits && d.ip.as_deref().is_none_or(str::is_empty) {
+        Verdict::Wait("UniFi lists no address for it")
+    } else if fits {
+        Verdict::Wait("Core no longer names it for the guard, though its type is supported")
     } else if d.id.as_deref() != device_id {
         Verdict::Gone("it was adopted in UniFi again as another device")
     } else {
@@ -121,7 +132,8 @@ fn verdict(device: Option<&WDevice>, device_id: Option<&str>) -> Verdict {
 pub(super) async fn retire(ctx: &mut ReconcileCtx<'_>) {
     let waiting = ctx.deploy_state.by_mac.values().any(|r| pending(r).is_some());
     if waiting && ctx.former_next.is_none_or(|at| Instant::now() >= at) {
-        match try_each(ctx).await {
+        let counts = ctx.former_next.is_some();
+        match check_each(ctx, counts).await {
             Ok(()) => *ctx.former_next = Some(Instant::now() + EVERY),
             // Decides nothing and counts for nothing: asked again at the next reconcile.
             Err(e) => {
@@ -134,7 +146,10 @@ pub(super) async fn retire(ctx: &mut ReconcileCtx<'_>) {
         .by_mac
         .iter()
         .filter_map(|(mac, rec)| {
-            let former = pending(rec).filter(|f| !f.error.is_empty())?;
+            let former = pending(rec)?;
+            if former.error.is_empty() {
+                return None;
+            }
             Some((
                 AP_GUARD_LEFT_BEHIND.to_owned(),
                 Some(mac.clone()),
@@ -148,11 +163,11 @@ pub(super) async fn retire(ctx: &mut ReconcileCtx<'_>) {
 }
 
 fn pending(rec: &ApDeployRecord) -> Option<&Former> {
-    rec.former.as_ref().filter(|f| f.tries < MAX_TRIES)
+    rec.former.as_ref().filter(|f| f.gone < MAX_CHECKS)
 }
 
 /// An error means the controller, or the right to write to its devices, couldn't be asked.
-async fn try_each(ctx: &mut ReconcileCtx<'_>) -> Result<()> {
+async fn check_each(ctx: &mut ReconcileCtx<'_>, counts: bool) -> Result<()> {
     let cfg = ctx
         .edge
         .active()
@@ -171,9 +186,8 @@ async fn try_each(ctx: &mut ReconcileCtx<'_>) -> Result<()> {
     }
     let mut auth: Option<Result<SshAuth, String>> = None;
     for mac in due(ctx) {
-        let done = match decide(ctx, &mac, &devices) {
-            Step::Wait => None,
-            Step::Stuck(e) => Some(Err(e)),
+        let found = match decide(ctx, &mac, &devices) {
+            Step::Settled(found) => found,
             // A removal can take minutes, and Core may have changed its mind meanwhile.
             Step::Uninstall { .. } if !still_former(ctx, &mac) => continue,
             Step::Uninstall { ip, alias, token } => {
@@ -181,16 +195,17 @@ async fn try_each(ctx: &mut ReconcileCtx<'_>) -> Result<()> {
                     let login = super::ssh_auth(ctx.cfg, super::read_mgmt(&client, &site)).await;
                     auth = Some(login.map_err(|e| crate::diag::cap_chain(&e)));
                 }
-                Some(match &auth {
+                let done = match &auth {
                     Some(Ok(auth)) => {
                         super::remove::uninstall_over_ssh(ip, &alias, auth, ctx.known_hosts, &token).await
                     }
                     Some(Err(e)) => Err(anyhow!("{e}")),
                     None => Err(anyhow!("no SSH login")),
-                })
+                };
+                done.map_or_else(Found::Left, |()| Found::Removed)
             }
         };
-        record(ctx, &mac, done)?;
+        record(ctx, &mac, found, counts);
     }
     Ok(())
 }
@@ -210,9 +225,17 @@ fn still_former(ctx: &ReconcileCtx<'_>, mac: &str) -> bool {
         .is_some_and(|t| !t.iter().any(|t| t.mac == mac))
 }
 
+/// How a check of one access point ended.
+enum Found {
+    Undecided(&'static str),
+    Gone(&'static str),
+    /// It could be removed, but wasn't.
+    Left(anyhow::Error),
+    Removed,
+}
+
 enum Step {
-    Wait,
-    Stuck(anyhow::Error),
+    Settled(Found),
     Uninstall {
         ip: Ipv4Addr,
         alias: String,
@@ -222,46 +245,55 @@ enum Step {
 
 fn decide(ctx: &ReconcileCtx<'_>, mac: &str, devices: &[WDevice]) -> Step {
     let Some(rec) = ctx.deploy_state.by_mac.get(mac) else {
-        return Step::Wait;
+        return Step::Settled(Found::Removed);
     };
     let device = devices.iter().find(|d| d.mac.trim().eq_ignore_ascii_case(mac));
     let id = rec.device_id.as_deref();
     match verdict(device, id) {
-        Verdict::Wait => Step::Wait,
-        Verdict::Gone(why) => Step::Stuck(anyhow!("{why}")),
+        Verdict::Wait(why) => Step::Settled(Found::Undecided(why)),
+        Verdict::Gone(why) => Step::Settled(Found::Gone(why)),
         Verdict::Remove => match super::remove::locate(device, mac, id, ctx.known_hosts) {
             Ok((ip, alias)) => {
                 let token = rec.former.as_ref().and_then(|f| f.token.as_ref());
                 let token = token.map_or_else(String::new, |t| t.token.clone());
                 Step::Uninstall { ip, alias, token }
             }
-            Err(e) => Step::Stuck(e),
+            Err(e) => Step::Settled(Found::Left(e)),
         },
     }
 }
 
-/// Notes how a try ended; `None` when it decided nothing.
-fn record(ctx: &mut ReconcileCtx<'_>, mac: &str, done: Option<Result<()>>) -> Result<()> {
-    let error = match done {
-        Some(Ok(())) => {
-            tracing::info!(mac = %mac, "removed picket-unifi-guard from an AP that is no target any more");
-            ctx.deploy_state.by_mac.remove(mac);
-            return ctx.deploy_state.save(ctx.state_path);
-        }
-        Some(Err(e)) => crate::diag::cap_chain(&e),
-        None => String::new(),
-    };
-    if let Some(rec) = ctx.deploy_state.by_mac.get_mut(mac)
+/// Notes how a check ended. A failure to save it is only logged: the next save has it too.
+fn record(ctx: &mut ReconcileCtx<'_>, mac: &str, found: Found, counts: bool) {
+    if let Found::Removed = found {
+        tracing::info!(mac = %mac, "removed picket-unifi-guard from an AP that is no target any more");
+        ctx.deploy_state.by_mac.remove(mac);
+    } else if let Some(rec) = ctx.deploy_state.by_mac.get_mut(mac)
         && let Some(former) = &mut rec.former
     {
-        former.tries += u32::from(!error.is_empty());
-        former.error = error;
-        if former.tries == MAX_TRIES {
-            tracing::warn!(mac = %mac, name = %rec.name, error = %former.error,
-                "giving up on removing picket-unifi-guard from this AP; remove it by hand");
+        let one = u32::from(counts);
+        match found {
+            Found::Undecided(why) => {
+                former.undecided += one;
+                if former.undecided >= QUIET_CHECKS || !former.error.is_empty() {
+                    former.error = why.to_owned();
+                }
+            }
+            Found::Gone(why) => {
+                former.gone += one;
+                former.error = why.to_owned();
+                if former.gone == MAX_CHECKS {
+                    tracing::warn!(mac = %mac, name = %rec.name, error = why,
+                        "no longer looking for this AP; if it wasn't reset, remove picket-unifi-guard by hand");
+                }
+            }
+            Found::Left(e) => former.error = crate::diag::cap_chain(&e),
+            Found::Removed => {}
         }
     }
-    ctx.deploy_state.save(ctx.state_path)
+    if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
+        tracing::warn!(error = %crate::diag::cap_chain(&e), "saving former AP guard targets failed");
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +336,7 @@ mod tests {
             |d| d.model = String::new(),
         ];
         for (i, edit) in waits.into_iter().enumerate() {
-            assert_eq!(v(&device(edit)), Verdict::Wait, "{i}");
+            assert!(matches!(v(&device(edit)), Verdict::Wait(_)), "{i}");
         }
         for gone in [
             verdict(None, Some("dev-1")),
@@ -348,24 +380,23 @@ mod tests {
             self.reconcile(&desired).await;
         }
 
-        /// One try with `devices` listed; returns the tokens a guard was uninstalled with.
+        /// One check that counts, with `devices` listed; returns the tokens a guard was uninstalled with.
         async fn try_with(&mut self, devices: &[WDevice], works: bool) -> Vec<String> {
             let mut calls = Vec::new();
             let mut ctx = self.ctx();
             for mac in due(&ctx) {
-                let done = match decide(&ctx, &mac, devices) {
-                    Step::Wait => None,
-                    Step::Stuck(e) => Some(Err(e)),
+                let found = match decide(&ctx, &mac, devices) {
+                    Step::Settled(found) => found,
                     Step::Uninstall { token, .. } => {
                         calls.push(token);
-                        Some(if works {
-                            Ok(())
+                        if works {
+                            Found::Removed
                         } else {
-                            Err(anyhow!("No route to host"))
-                        })
+                            Found::Left(anyhow!("No route to host"))
+                        }
                     }
                 };
-                record(&mut ctx, &mac, done).unwrap();
+                record(&mut ctx, &mac, found, true);
             }
             // Reported at the next reconcile, which asks no controller: the harness has none.
             retire(&mut self.ctx()).await;
@@ -402,11 +433,21 @@ mod tests {
         );
         // No controller answered: nothing decided, nothing counted.
         assert_eq!(h.left_behind(), None);
-        assert_eq!(h.saved().by_mac[&target.mac].former.as_ref().unwrap().tries, 0);
+        assert_eq!(
+            h.saved().by_mac[&target.mac].former.as_ref().unwrap().undecided,
+            0
+        );
 
         // No address in UniFi for a while: nothing happens.
         assert!(h.try_with(&[device(|d| d.ip = None)], true).await.is_empty());
         assert_eq!(h.left_behind(), None);
+        let kept = h.saved().by_mac[&target.mac].former.clone().unwrap();
+        assert_eq!((kept.token.unwrap().token, kept.gone), (token.clone(), 0));
+        assert!(
+            std::fs::read_to_string(&h.known_hosts)
+                .unwrap()
+                .contains("ssh-ed25519")
+        );
 
         let changed = [device(|d| d.model = "U6-Pro".into())];
         assert_eq!(h.try_with(&changed, false).await, std::slice::from_ref(&token));
@@ -425,19 +466,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_gone_from_unifi_is_named_until_the_tries_run_out_and_recorded_after() {
+    async fn one_gone_from_unifi_is_named_for_a_week_and_recorded_after() {
         let (mut h, target) = left_out().await;
         let other = [device(|d| d.mac = "02:00:00:00:00:09".into())];
-        for _ in 1..MAX_TRIES {
+        for _ in 1..MAX_CHECKS {
             assert!(h.try_with(&other, true).await.is_empty());
         }
         assert_eq!(h.left_behind().as_deref(), Some("UniFi no longer lists it"));
+        // A check that comes early, after a restart say, doesn't count.
+        record(
+            &mut h.ctx(),
+            &target.mac,
+            Found::Gone("UniFi no longer lists it"),
+            false,
+        );
+        assert!(h.saved().by_mac[&target.mac].former.as_ref().unwrap().gone < MAX_CHECKS);
         h.try_with(&other, true).await;
         assert_eq!(h.left_behind(), None);
         // For `remove-ap-guards`, and it is never tried again by itself.
         assert!(h.saved().by_mac.contains_key(&target.mac));
         let changed = [device(|d| d.model = "U6-Pro".into())];
         assert!(h.try_with(&changed, true).await.is_empty());
+    }
+
+    /// Neither one the edge can't decide about nor one it can't clean is forgotten or given up.
+    #[tokio::test]
+    async fn one_still_adopted_is_named_until_the_guard_is_off_it() {
+        let (mut h, target) = left_out().await;
+        let no_address = [device(|d| d.ip = None)];
+        for _ in 1..QUIET_CHECKS {
+            h.try_with(&no_address, true).await;
+        }
+        assert_eq!(h.left_behind(), None);
+        h.try_with(&no_address, true).await;
+        assert_eq!(h.left_behind().as_deref(), Some("UniFi lists no address for it"));
+        let changed = [device(|d| d.model = "U6-Pro".into())];
+        for _ in 0..=MAX_CHECKS {
+            assert_eq!(h.try_with(&changed, false).await.len(), 1);
+        }
+        assert_eq!(h.left_behind().as_deref(), Some("No route to host"));
+        h.try_with(&changed, true).await;
+        assert!(h.left_behind().is_none() && !h.saved().by_mac.contains_key(&target.mac));
     }
 
     #[tokio::test]

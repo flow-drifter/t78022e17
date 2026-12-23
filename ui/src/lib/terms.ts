@@ -469,7 +469,7 @@ export const EDGE_CONDITION: Terms = {
   external_health_failed: { label: "An external health check failed", help: "A local external health check drop-in reported a failure, stopped reporting, or could not be read." },
   external_health_repaired: { label: "An external health check repaired drift", help: "A local external health check drop-in detected drift and repaired it automatically." },
   ap_guard_deploy_failed: { label: "AP guard deployment failed", help: "The edge could not deploy or update picket-unifi-guard on a supported UniFi AP." },
-  ap_guard_left_behind: { label: "AP guard left behind", help: "An access point that no longer needs picket-unifi-guard still has it, and the edge could not remove it." },
+  ap_guard_left_behind: { label: "AP guard left behind", help: "An access point that is no longer a target for picket-unifi-guard may still have it: the edge could not remove it, or cannot tell." },
   cold_unchecked: { label: "Cold lookups are unchecked", help: "Names stored only on the SSD cannot be checked right now, so queries for them pass without cold-set checking." },
   proxy_unreachable: { label: "A proxy cannot be reached", help: "Traffic routed through this proxy cannot connect until the proxy answers again." },
   unifi_assignment: { label: "Gateway refuses UniFi-assigned DNS", help: "This gateway has no current UniFi assignment lease or cannot verify its clock, so it refuses DNS queries until a valid assignment is active." },

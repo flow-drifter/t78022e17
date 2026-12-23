@@ -138,7 +138,8 @@ pub fn validate_ssh_user(user: &str, source: &str) -> Result<()> {
 /// `ap_guard` block in `edge.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApGuardConfig {
-    /// Enable automatic AP guard deployment/updates for Core-targeted tested models.
+    /// Enable automatic AP guard deployment/updates for Core-targeted tested models. Turned off,
+    /// guards already installed stay until `picket-edge remove-ap-guards --yes` is run.
     pub enabled: bool,
     /// Optional LAN bind address for the AP health check-in HTTPS listener (e.g. `192.0.2.1:8449`).
     /// When omitted, bound lazily on `<route-ip>:8449` once Core targets a tested AP.
