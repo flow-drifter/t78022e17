@@ -570,6 +570,58 @@ fn disable_removes_jumps_keeps_sets_and_chains_and_survives_restart() {
     );
 }
 
+/// `remove` puts both tables back as UniFi left them, from any state the service stopped in, and
+/// touches no other rule or set.
+#[test]
+fn remove_leaves_only_what_was_there_before() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let guard = "*nat\n:PREROUTING ACCEPT [0:0]\n:PICKET-EGRESS-NAT - [0:0]\n\
+                 -A PICKET-EGRESS-NAT -j RETURN\nCOMMIT\n";
+    for f in Family::BOTH {
+        g.b.set_table(f, TableName::Nat, guard);
+    }
+    let filter_before = fx("filter-block-all-reject.rules");
+    let clean = FakeBackend::new();
+    clean.set_table(Family::V4, TableName::Filter, &filter_before);
+    let clean = clean.save(Family::V4, TableName::Filter).unwrap();
+    let nat = g.b.save(Family::V4, TableName::Nat).unwrap();
+    let foreign = g.b.st().sets.keys().filter(|n| !n.starts_with("picket")).count();
+    assert!(g.apply(&lan()).rules_ok);
+    g.e.dns_bypass(true);
+    assert_ne!(g.b.save(Family::V4, TableName::Nat).unwrap(), nat);
+    let rules = g.b.st().files[RULES_FILE].clone();
+
+    for run in 0..2 {
+        let left = Engine::new(g.b.clone(), Shared::new()).remove();
+        assert_eq!(left, Vec::<String>::new(), "run {run}");
+        assert_eq!(g.b.save(Family::V4, TableName::Filter).unwrap(), clean);
+        for f in Family::BOTH {
+            assert!(!g.b.save(f, TableName::Filter).unwrap().contains("PICKET"));
+            assert_eq!(g.b.save(f, TableName::Nat).unwrap(), nat);
+        }
+        assert_eq!(g.b.st().sets.len(), foreign);
+    }
+    assert_eq!(
+        g.b.st().files[RULES_FILE],
+        rules,
+        "the state directory is only read"
+    );
+}
+
+#[test]
+fn remove_says_what_it_could_not_take_out() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    assert!(g.apply(&lan()).rules_ok);
+    for _ in 0..8 {
+        g.b.push_restore_error(TableName::Filter, ExecError::Timeout);
+    }
+    let left = Engine::new(g.b.clone(), Shared::new()).remove();
+    assert!(!left.is_empty());
+    g.b.st().restore_errors.clear();
+    let again = Engine::new(g.b.clone(), Shared::new()).remove();
+    assert_eq!(again, Vec::<String>::new());
+}
+
 #[test]
 fn enable_after_disabled_boot_reports_created_sets() {
     let b = Arc::new(FakeBackend::new());

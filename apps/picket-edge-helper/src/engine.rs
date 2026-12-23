@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 
 use crate::backend::{Backend, kernel_set};
 use crate::ipset::{CreateSpec, SetFamily, SetHeader, SetType};
-use crate::iptables::layout::{self, CatchAll, DNS6, FWD, MON, Scopes};
+use crate::iptables::layout::{self, CatchAll, DNS6, FWD, MON, OUR_CHAINS, Scopes};
 use crate::iptables::model::{Rule, Table};
 use crate::iptables::nat::{IfAddr, redirect_coverage};
 use crate::iptables::plan::{self, IfFinding, Obj, ObjState, Want};
@@ -622,6 +622,58 @@ impl<B: Backend> Engine<B> {
         let rep = self.pass(Mode::Enable);
         tracing::info!("firewall enabled");
         self.response(rep)
+    }
+
+    /// `remove`, with the service stopped: takes out every jump as `disable` and `dns-bypass off`
+    /// do, then Picket's chains and sets by their fixed names. Writes nothing to the state
+    /// directory, so the service would start with the rules it had. Returns what is left.
+    pub fn remove(&mut self) -> Vec<String> {
+        self.load_rules();
+        let pairs = self.desired.pair_interfaces();
+        self.desired = Desired::default();
+        self.disabled = true;
+        self.dns_bypass = false;
+        let mut left = self.pass(Mode::Apply).pending;
+        for f in Family::BOTH {
+            for t in [TableName::Filter, TableName::Nat] {
+                if let Err(e) = self.remove_chains(f, t) {
+                    left.push(format!("{} {} chains: {e}", f.label(), t.as_str()));
+                }
+            }
+        }
+        let mut names: BTreeSet<String> = std::mem::take(&mut self.pair_sets);
+        names.extend(
+            kernel_sets(&pairs)
+                .into_iter()
+                .map(|(d, i)| kernel_set(d.name, i.as_ref()).into_owned()),
+        );
+        for name in names {
+            if let Err(e) = self.b.ipset_destroy(&name)
+                && !e.is_no_set()
+            {
+                left.push(format!("ipset {name}: {e}"));
+            }
+        }
+        left
+    }
+
+    /// Deletes Picket's chains from one table. The kernel refuses while a rule still jumps to one.
+    fn remove_chains(&self, f: Family, table: TableName) -> Result<(), String> {
+        let t = self.read(f, table)?;
+        let ours: Vec<&str> = OUR_CHAINS
+            .into_iter()
+            .chain([BYPASS])
+            .filter(|c| t.has_chain(c))
+            .collect();
+        if ours.is_empty() {
+            return Ok(());
+        }
+        let mut text = format!("*{}\n", table.as_str());
+        for c in &ours {
+            text.push_str(&format!(":{c} - [0:0]\n-F {c}\n-X {c}\n"));
+        }
+        text.push_str("COMMIT\n");
+        self.b.restore(f, &text).map_err(|e| e.to_string())
     }
 
     fn response(&self, rep: PassReport) -> ApplyResponse {
