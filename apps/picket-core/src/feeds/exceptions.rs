@@ -11,8 +11,9 @@
 //!
 //! The check reads the file as its run would, for each block bundle that lists the feed, with the
 //! rule types that bundle takes. It refuses what the scan proves, and a file with exceptions too
-//! large to check. Left to the build's report: a scan its work limit stops, and the rules an
-//! aggregating feed keeps from earlier files.
+//! large to check. Left to the build's report: what a scan its work limit stops did not get to (it
+//! still checks each exception's own name), and the rules an aggregating feed keeps from earlier
+//! files.
 
 use std::collections::HashSet;
 use std::io::BufRead;
@@ -358,6 +359,18 @@ mod tests {
         ] {
             assert_eq!(check(text), [], "{text}");
         }
+    }
+
+    /// A file large enough to stop the scan: the exception whose own name stays blocked is refused.
+    #[test]
+    fn a_large_file_still_checks_each_exceptions_own_name() {
+        let mut text = String::from("/smartpixel.\n@@||smartpixel.tv\n");
+        for i in 0..1500 {
+            text.push_str(&format!("/[a-f]+{i}[a-z0-9]*x/\n@@||ok{i}.example^\n"));
+        }
+        let l = check(&text);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!((l[0].line, l[0].block_line), (2, 1));
     }
 
     #[test]
