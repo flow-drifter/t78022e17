@@ -37,13 +37,10 @@ async fn with_bundle(c: &Core) -> String {
     build(c, "b").await.expect("a head")
 }
 
-/// Saves `f` and takes away the build its run asks for (debounced 10 s, real time), so builds in
-/// these tests run only when the test asks for one. The run marks the bundle within its heavy
-/// job, so the mark is there once the lane is idle.
+/// Saves `f` without the build of `b` its run asks for, so builds in these tests run only when the
+/// test asks for one.
 async fn save_quietly(c: &Core, content: &str) {
-    save(c, "f", content).await;
-    idle(c).await;
-    c.state.feeds.dirty().take("b");
+    save_only(c, "f", content, &["b"]).await;
 }
 
 fn request(c: &Core, reason: &str, force: bool) {
