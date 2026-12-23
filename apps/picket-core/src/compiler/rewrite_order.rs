@@ -19,14 +19,17 @@ use crate::logs::replay::VersionInfo;
 pub struct RewriteOrders(HashMap<(u32, i64), MatchOrder>);
 
 impl RewriteOrders {
-    /// The orders of version `v`, whose rules with conditions are cut at `cut`; `None` when core no
-    /// longer has its `rich.json`, or can't read it.
+    /// The orders of version `v` for the rows of `view`, which reads what `v` was compiled from;
+    /// rules with conditions are cut at `cut`. `None` when core no longer has the version's
+    /// `rich.json`, or can't read it. A build of reordered members can keep the version, so the
+    /// view's member positions needn't be those of `v.spec`.
     ///
     /// A stored order's `seq` is the rule's rank among the version's rewrites in bundle order
     /// ([`picket_rules::order::ranked`]), so listing those rewrites tells whose it is.
     pub fn of(
         c: &Connection,
         entries: &Entries,
+        view: &View<'_>,
         v: &VersionInfo,
         cut: Option<&OrderKey>,
     ) -> Result<Option<RewriteOrders>> {
@@ -41,7 +44,6 @@ impl RewriteOrders {
         for o in stored {
             by_rank.insert(usize::try_from(o.seq)?, o);
         }
-        let view = View::new(entries, &v.spec, &v.runs);
         let Ok(rewrites) = view.rewrites(c, cut, MAX_WIDE_RULES, &mut 0)? else {
             return Ok(None);
         };

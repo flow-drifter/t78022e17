@@ -453,6 +453,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
               built: "same",
               feed_runs: {},
               matches: [{ role: "decisive", feed: "f-block", rule: "||refuse.example^$dnsrewrite=NXDOMAIN" }],
+              rewrite_order_unknown: true,
             };
           }
           if (name === "partial.example") {
@@ -519,6 +520,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.change(domainInput, { target: { value: "refuse.example" } });
     fireEvent.click(checkBtn);
     expect(await within(inspector).findByText("Refused")).toBeInTheDocument();
+    expect(within(inspector).getByText(/Several rewrite rules match/)).toBeInTheDocument();
 
     // No rule matched: mentions before-answer lookup asked, unknown lookup scope warning, and private reverse caveat.
     fireEvent.change(domainInput, { target: { value: "1.2.0.192.in-addr.arpa" } });

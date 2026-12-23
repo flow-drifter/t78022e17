@@ -875,7 +875,8 @@ pub struct Candidates {
     pub matcher: BundleMatcher,
     /// Some rules couldn't be read or were cut by a cap (a feed run with too many patterns, more
     /// than [`MAX_CANDIDATES`] rules for the value, more parts than replay reads), or the version's
-    /// order of two rewrites for the value couldn't: the result may miss them, so the attribution is `incomplete` and skips the self-check (core.md §6).
+    /// order of two rewrites for the value couldn't: the result may be wrong, so the attribution is
+    /// `incomplete` and skips the self-check.
     pub partial: bool,
     /// The rows (indices) the version's compile left out, which match nothing: past the pattern budget
     /// ([`ReplayCaches::admission_cut`]) or one of its limits ([`ReplayCaches::past_limits`]).
@@ -1153,7 +1154,8 @@ impl ReplayCaches {
         }
         let local = self.local(c, v)?;
         let cut = local.as_ref().and_then(|l| l.rich_cut.as_ref());
-        let Some(o) = RewriteOrders::of(c, &self.entries, v, cut)?.map(Arc::new) else {
+        let view = View::new(&self.entries, &v.spec, &v.runs);
+        let Some(o) = RewriteOrders::of(c, &self.entries, &view, v, cut)?.map(Arc::new) else {
             return Ok(None);
         };
         if let Ok(mut m) = self.orders.lock() {
