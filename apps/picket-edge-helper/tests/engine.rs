@@ -22,6 +22,7 @@ use picket_edge_helper::engine::{Engine, Mode, kernel_sets};
 use picket_edge_helper::fake::FakeBackend;
 use picket_edge_helper::ipset::{CreateSpec, Elem};
 use picket_edge_helper::iptables::layout::{DNS6, FWD, MON};
+use picket_edge_helper::iptables::nat::IfAddr;
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{ExecError, Family, TableName};
 use picket_edge_helper::rules::{RULES_FILE, RulesFile};
@@ -608,7 +609,7 @@ fn remove_leaves_only_what_was_there_before() {
     );
 }
 
-/// `remove` waits for UniFi's redirects to leave the kernel, seen although the bypass skips them.
+/// UniFi's redirects are seen in the kernel although the bypass skips them.
 #[test]
 fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     let mut g = unifi("filter-block-all-reject.rules");
@@ -619,6 +620,11 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
         ipv6: false,
     }];
     g.apply(&r);
+    g.b.st().addrs = vec![IfAddr {
+        ifname: "br0".into(),
+        addr: ip("192.168.1.1"),
+        prefix: 24,
+    }];
     let left = |b: &Arc<FakeBackend>| Engine::new(b.clone(), Shared::new()).redirects_left();
     let nat = |to: &str| {
         format!(
@@ -627,10 +633,20 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     };
     g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.1:5335"));
     g.e.dns_bypass(true);
-    assert!(left(&g.b));
+    assert_eq!(left(&g.b), Ok(true));
+    // The port it is moving away from.
+    g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.1:5336"));
+    assert_eq!(left(&g.b), Ok(true));
+    g.b.st().save_fail = vec![(Family::V4, TableName::Nat)];
+    left(&g.b).unwrap_err();
+    g.b.st().save_fail.clear();
+    // UniFi's web filter keeps its own redirect for good.
+    let own = "*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp -m udp --dport 53 -j REDIRECT --to-ports 20201\nCOMMIT\n";
+    g.b.set_table(Family::V4, TableName::Nat, own);
+    assert_eq!(left(&g.b), Ok(false));
     // Somebody else's redirect is no reason to wait.
-    g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.9:53"));
-    assert!(!left(&g.b));
+    g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.9:5335"));
+    assert_eq!(left(&g.b), Ok(false));
 }
 
 #[test]

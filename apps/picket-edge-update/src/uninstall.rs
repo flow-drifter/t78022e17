@@ -43,11 +43,9 @@ pub struct UninstallOptions {
     pub ignore_gateway_guard: bool,
 }
 
-/// Where a gateway's own `picket-unifi-guard` lives. It exempts the `picket` account by name.
-const GUARD_PATHS: [&str; 2] = [
-    "/data/picket-unifi-guard",
-    "/etc/systemd/system/picket-unifi-guard.service",
-];
+/// The unit of a gateway's own `picket-unifi-guard`, which exempts the `picket` account by name.
+/// Its `uninstall` removes the unit but keeps its directory, so that says nothing.
+const GUARD_UNIT: &str = "/etc/systemd/system/picket-unifi-guard.service";
 /// The data directory's name while it is being deleted: a rename is all or nothing, so a run cut
 /// short never leaves half the state for the next one to read.
 const DELETING: &str = ".uninstalled";
@@ -114,6 +112,13 @@ pub fn uninstall(
     if !sys.booted_with_systemd() {
         crate::bail!("uninstall needs a system booted with systemd");
     }
+    // Everything below is opened, run and deleted through this path. install never makes it a link.
+    if std::fs::symlink_metadata(root.real(LAYOUT.install_dir)).is_ok_and(|m| !m.is_dir()) {
+        crate::bail!(
+            "{} is a link or not a directory; nothing was changed",
+            LAYOUT.install_dir
+        );
+    }
     // Held to the end, so no update or install runs meanwhile.
     let _lock = match Dir::open(root, LAYOUT.bin_dir) {
         Ok(bin) if opts.yes => Some(
@@ -146,9 +151,7 @@ pub fn uninstall(
 impl Found {
     fn read(root: &Root, sys: &dyn System) -> Result<Found> {
         let mut f = Found {
-            guard: GUARD_PATHS
-                .iter()
-                .any(|p| std::fs::symlink_metadata(root.real(p)).is_ok()),
+            guard: std::fs::symlink_metadata(root.real(GUARD_UNIT)).is_ok(),
             ..Default::default()
         };
         if let Ok(bin) = Dir::open(root, LAYOUT.bin_dir) {
@@ -327,6 +330,17 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// Whether a step with this program is due. The units go only after every such step succeeded;
+    /// without them, a program that is gone was deleted by a run cut short.
+    fn can_run(&self, program: &str) -> bool {
+        !self.found.units.is_empty()
+            || self.found.release.as_ref().is_some_and(|d| {
+                // Any other error is for the run of the program to report.
+                !std::fs::symlink_metadata(self.root.real(d.join(program)))
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
+
     /// The edge's own commands, as its own user: root needn't trust what the edge wrote.
     fn edge(&self, command: &str, extra: &[&str], say: &mut dyn FnMut(&str)) -> Result<()> {
         let mut args = vec![command];
@@ -349,7 +363,7 @@ impl Run<'_> {
     fn preview(&self, say: &mut dyn FnMut(&str)) -> Result<()> {
         let f = &self.found;
         let mut failed = Vec::new();
-        if f.has_state {
+        if f.has_state && self.can_run("picket-edge") {
             say("In UniFi:");
             if let Err(e) = self.cleanup_unifi(say) {
                 failed.push(e.to_string());
@@ -400,7 +414,13 @@ impl Run<'_> {
             crate::bail!("nothing was changed: {GUARD_BLOCKS}");
         }
 
-        if has(HELPER) {
+        if !f.units.is_empty() {
+            if !has(HELPER) {
+                crate::bail!(
+                    "nothing was changed: {HELPER} is missing or masked, and without it DNS would stop \
+                     with the edge. Unmask it or run `picket-edge-update install`, then uninstall again"
+                );
+            }
             say("Sending clients' DNS to the gateway's own resolver");
             sd.start(HELPER)
                 .and_then(|()| self.release("picket-edge-helper", &["dns-bypass", "on"], None, say))
@@ -423,7 +443,7 @@ impl Run<'_> {
             }
         }
 
-        if f.has_state {
+        if f.has_state && self.can_run("picket-edge") {
             say("Removing Picket's objects from UniFi");
             let done = self.cleanup_unifi(say);
             self.go_on(done, self.opts.ignore_unifi_errors, "--ignore-unifi-errors", say)?;
@@ -437,9 +457,14 @@ impl Run<'_> {
         }
 
         if has(HELPER) {
+            // With the helper still running: it keeps the bypass in place.
+            say("Waiting for UniFi to drop the redirects");
+            let args = ["wait-redirects-gone", "--state-dir", LAYOUT.helper_dir];
+            let done = self.release("picket-edge-helper", &args, None, say);
+            self.go_on(done, self.opts.ignore_unifi_errors, "--ignore-unifi-errors", say)?;
             sd.disable_now(HELPER)?;
         }
-        if f.release.is_some() {
+        if self.can_run("picket-edge-helper") {
             say("Removing the firewall rules");
             let args = ["remove", "--state-dir", LAYOUT.helper_dir];
             self.release("picket-edge-helper", &args, None, say)
@@ -488,7 +513,9 @@ impl Run<'_> {
             return Ok(());
         }
         let dir = units::open_unit_dir(self.root)?;
-        for u in &self.found.units {
+        // The helper's last: while any other is left, the next run needs it.
+        let (helper, rest): (Vec<_>, Vec<_>) = self.found.units.iter().partition(|u| *u == HELPER);
+        for u in rest.into_iter().chain(helper) {
             dir.remove(u).with_context(|| format!("can't delete {u}"))?;
         }
         dir.sync()?;

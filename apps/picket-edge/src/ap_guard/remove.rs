@@ -28,14 +28,18 @@ pub struct Removal {
 
 /// What an access point runs. `uninstall` comes first: only once it has succeeded are the guard's
 /// files deleted, the config before the rest, so a run cut short there is finished by the next one
-/// without the program. `dir` and `systemd_dir` hold no characters the shell would read.
+/// without the program. A token is recorded before a deploy reaches the access point, so a guard
+/// there is ours only if it holds that token, which comes on stdin. `dir` and `systemd_dir` hold no characters the shell would read.
 fn removal_cmd(dir: &str, systemd_dir: &str) -> String {
     format!(
-        "set -e; d={dir}; b=\"$d/picket-unifi-guard\"; c=\"$d/egress.json\"; \
+        "set -e; want=$(cat); d={dir}; b=\"$d/picket-unifi-guard\"; c=\"$d/egress.json\"; \
          if [ -L \"$d\" ] || grep -q \" $d[ /]\" /proc/mounts; then \
            echo \"$d is a link or holds a mount; left alone\" >&2; exit 1; \
          fi; \
          if [ -e \"$c\" ] || ls {systemd_dir}/picket-unifi-guard* >/dev/null 2>&1; then \
+           if [ -z \"$want\" ] || [ \"$(cat \"$d/ap-report-token\" 2>/dev/null)\" != \"$want\" ]; then \
+             echo \"the picket-unifi-guard there wasn't installed by this edge\" >&2; exit 1; \
+           fi; \
            if [ ! -x \"$b\" ]; then echo \"$b is missing, so its uninstall can't run\" >&2; exit 1; fi; \
            if ! out=$(\"$b\" --config \"$c\" uninstall 2>&1); then printf '%s\\n' \"$out\" >&2; exit 1; fi; \
          fi; \
@@ -43,10 +47,16 @@ fn removal_cmd(dir: &str, systemd_dir: &str) -> String {
     )
 }
 
+#[derive(Debug)]
+struct Recorded {
+    device_id: Option<String>,
+    token: String,
+}
+
 /// The access points this edge deployed to, or began to (a token is stored before a deploy, its
 /// record after it), with their UniFi device IDs. A file that can't be read is an error, never an
 /// empty list.
-fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Option<String>>> {
+fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Recorded>> {
     let base = layout.root.join(DIR_NAME);
     let state_path = base.join("state.json");
     let state: ApDeployStateFile = match fsutil::read_bounded(&state_path, 256 << 10) {
@@ -54,14 +64,26 @@ fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Option<String>>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => ApDeployStateFile::default(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", state_path.display())),
     };
-    let mut aps: BTreeMap<String, Option<String>> = state
+    let mut aps: BTreeMap<String, Recorded> = state
         .by_mac
         .into_iter()
-        .map(|(mac, rec)| (mac, rec.device_id))
+        .map(|(mac, rec)| {
+            let r = Recorded {
+                device_id: rec.device_id,
+                token: String::new(),
+            };
+            (mac, r)
+        })
         .collect();
     // The token is the newer of the two after a re-adoption, and `known_hosts` goes with it.
     let tokens = TokenStore::load(base.join("tokens.json"))?;
-    aps.extend(tokens.by_mac.into_iter().map(|(mac, rec)| (mac, rec.device_id)));
+    aps.extend(tokens.by_mac.into_iter().map(|(mac, rec)| {
+        let r = Recorded {
+            device_id: rec.device_id,
+            token: rec.token,
+        };
+        (mac, r)
+    }));
     Ok(aps)
 }
 
@@ -126,13 +148,13 @@ pub async fn run(layout: &DataLayout, cfg: &ApGuardConfig, yes: bool) -> Result<
     };
     let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
     let cmd = removal_cmd("/data/picket-unifi-guard", "/etc/systemd/system");
-    Ok(remove_each(layout, &devices, aps, yes, async |ip, alias| {
-        run_ssh_command(ip, alias, &auth, &known_hosts, &cmd, b"").await
+    Ok(remove_each(layout, &devices, aps, yes, async |ip, alias, token| {
+        run_ssh_command(ip, alias, &auth, &known_hosts, &cmd, token.as_bytes()).await
     })
     .await)
 }
 
-fn none_reached(aps: BTreeMap<String, Option<String>>, why: &anyhow::Error) -> Vec<Removal> {
+fn none_reached(aps: BTreeMap<String, Recorded>, why: &anyhow::Error) -> Vec<Removal> {
     let result = Err(crate::diag::cap_chain(why));
     aps.into_keys()
         .map(|mac| Removal {
@@ -146,16 +168,16 @@ fn none_reached(aps: BTreeMap<String, Option<String>>, why: &anyhow::Error) -> V
 async fn remove_each(
     layout: &DataLayout,
     devices: &[WDevice],
-    aps: BTreeMap<String, Option<String>>,
+    aps: BTreeMap<String, Recorded>,
     yes: bool,
-    uninstall: impl AsyncFn(Ipv4Addr, &str) -> Result<()>,
+    uninstall: impl AsyncFn(Ipv4Addr, &str, &str) -> Result<()>,
 ) -> Vec<Removal> {
     let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
     let mut out = Vec::new();
-    for (mac, device_id) in aps {
+    for (mac, rec) in aps {
         let device = devices.iter().find(|d| d.mac.trim().eq_ignore_ascii_case(&mac));
-        let result = match locate(device, &mac, device_id.as_deref(), &known_hosts) {
-            Ok((ip, alias)) if yes => match uninstall(ip, &alias).await {
+        let result = match locate(device, &mac, rec.device_id.as_deref(), &known_hosts) {
+            Ok((ip, alias)) if yes => match uninstall(ip, &alias, &rec.token).await {
                 Ok(()) => forget(layout, &mac),
                 Err(e) => Err(e),
             },
@@ -247,7 +269,7 @@ mod tests {
         ])
         .await;
         let calls = RefCell::new(Vec::new());
-        let ssh = async |ip: Ipv4Addr, alias: &str| {
+        let ssh = async |ip: Ipv4Addr, alias: &str, _: &str| {
             calls.borrow_mut().push((ip.to_string(), alias.to_owned()));
             if ip.octets()[3] == 12 {
                 bail!("No route to host");
@@ -279,7 +301,7 @@ mod tests {
         let mut offline = device(AP2, "d2", "192.0.2.12");
         offline["state"] = json!(0);
         let devices = devices(vec![device(AP1, "new", "192.0.2.11"), offline]).await;
-        let r = remove_each(&l, &devices, recorded(&l).unwrap(), true, async |_, _| {
+        let r = remove_each(&l, &devices, recorded(&l).unwrap(), true, async |_, _, _| {
             panic!("contacted")
         })
         .await;
@@ -312,8 +334,10 @@ mod tests {
             );
             std::fs::write(d.join("picket-unifi-guard"), body).unwrap();
         }
+        let token = std::fs::File::open(root.join("token")).unwrap();
         std::process::Command::new("sh")
             .args(["-c", &removal_cmd(d.to_str().unwrap(), units.to_str().unwrap())])
+            .stdin(token)
             .output()
             .unwrap()
     }
@@ -326,6 +350,8 @@ mod tests {
         for f in ["picket-unifi-guard", "egress.json", "ap-report-token"] {
             std::fs::write(d.join(f), "").unwrap();
         }
+        std::fs::write(t.path().join("token"), "ours").unwrap();
+        std::fs::write(d.join("ap-report-token"), "ours\n").unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
         std::fs::set_permissions(d.join("picket-unifi-guard"), mode).unwrap();
         std::fs::write(t.path().join("units/picket-unifi-guard.service"), "").unwrap();
@@ -354,7 +380,20 @@ mod tests {
     }
 
     #[test]
-    fn a_link_or_a_guard_without_its_program_is_left_alone() {
+    fn a_link_a_foreign_guard_or_one_without_its_program_is_left_alone() {
+        for (recorded, there) in [("ours", Some("theirs")), ("ours", None), ("", Some(""))] {
+            let t = installed_ap();
+            std::fs::write(t.path().join("token"), recorded).unwrap();
+            let file = t.path().join("guard/ap-report-token");
+            match there {
+                Some(token) => std::fs::write(&file, token).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            let out = on_ap(t.path(), 0);
+            assert!(String::from_utf8_lossy(&out.stderr).contains("wasn't installed by this edge"));
+            assert!(t.path().join("guard/egress.json").exists());
+        }
+
         let t = installed_ap();
         std::fs::remove_file(t.path().join("guard/picket-unifi-guard")).unwrap();
         assert!(!on_ap(t.path(), 0).status.success());

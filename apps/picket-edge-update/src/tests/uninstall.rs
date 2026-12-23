@@ -127,6 +127,7 @@ fn it_restores_the_state_before_the_install_in_an_order_that_keeps_dns_working()
             "systemctl disable --now picket-edge.service",
             "picket-edge cleanup-unifi --include-profile-objects --yes as 880:880",
             "picket-edge remove-ap-guards --yes as 880:880",
+            "picket-edge-helper wait-redirects-gone --state-dir /data/picket/helper",
             "systemctl disable --now picket-edge-helper.service",
             "picket-edge-helper remove --state-dir /data/picket/helper",
             "chown /run/xtables.lock 0:0",
@@ -156,6 +157,7 @@ fn a_failure_at_any_step_is_finished_by_the_next_run() {
         ("systemctl disable --now picket-edge.service", true),
         ("picket-edge cleanup-unifi", true),
         ("picket-edge remove-ap-guards", true),
+        ("picket-edge-helper wait-redirects-gone", true),
         ("systemctl disable --now picket-edge-helper.service", true),
         ("picket-edge-helper remove", true),
         ("systemctl daemon-reload", false),
@@ -254,6 +256,46 @@ fn the_gateways_own_guard_keeps_the_account_it_exempts() {
     let (r, text) = run(&w, yes());
     r.unwrap();
     assert!(text.contains("nothing to remove"), "{text}");
+
+    // The guard's own uninstall leaves its directory: that alone keeps nothing.
+    let (w, _) = installed();
+    mkdir_mode(&w.root, "/data/picket-unifi-guard", 0o755);
+    run(&w, yes()).0.unwrap();
+    assert!(
+        !std::fs::read_to_string(w.real("/etc/passwd"))
+            .unwrap()
+            .contains("picket")
+    );
+    assert!(w.exists("/data/picket-unifi-guard"));
+}
+
+#[test]
+fn a_linked_install_directory_or_a_missing_helper_stops_it_before_any_change() {
+    let (w, _) = installed();
+    std::fs::rename(w.real("/data/picket"), w.real("/data/other")).unwrap();
+    std::os::unix::fs::symlink("other", w.real("/data/picket")).unwrap();
+    let before = tree(&w);
+    assert!(run(&w, yes()).0.unwrap_err().contains("is a link"));
+    assert_eq!((tree(&w), w.sys.calls().len()), (before, 0));
+
+    let (w, _) = installed();
+    std::fs::remove_file(w.real("/etc/systemd/system/picket-edge-helper.service")).unwrap();
+    let before = tree(&w);
+    assert!(run(&w, yes()).0.unwrap_err().contains("missing or masked"));
+    assert_eq!((tree(&w), w.sys.calls().len()), (before, 0));
+}
+
+/// A run cut short in `bin/`: the programs are gone, `current` still names their version.
+#[test]
+fn programs_already_deleted_do_not_stop_the_next_run() {
+    let (w, before) = installed();
+    w.sys.st.borrow_mut().crash_at = Some(("uninstall_dirs".into(), 1));
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&w, yes()))).unwrap_err();
+    for b in ["picket-edge", "picket-edge-helper"] {
+        std::fs::remove_file(w.real(format!("/data/picket/bin/1.4.0/{b}"))).unwrap();
+    }
+    run(&w, yes()).0.unwrap();
+    assert_eq!(tree(&w), before);
 }
 
 #[test]
