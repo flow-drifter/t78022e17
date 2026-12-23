@@ -336,7 +336,8 @@ function collectIncompleteWarnings(outcome: QueryProfileCheckOutcome): string[] 
   }
   const failedBundles = new Set<string>(Object.keys(outcome.query.explainErrors));
   for (const entry of outcome.answers) {
-    for (const id of Object.keys(entry.result.explainErrors)) failedBundles.add(id);
+    // A bundle that comes after the deciding one has no part in the result, read or not.
+    for (const step of entry.result.steps) if (step.result === "unknown") failedBundles.add(step.id);
   }
   if (failedBundles.size > 0) {
     warnings.push(
