@@ -1533,6 +1533,7 @@ edge_install() {
 	# shellcheck disable=SC2086 # the unit list
 	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $SUDO systemd-analyze verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
 	check "helper, edge and update path active" wait_active 60 picket-edge-helper.service picket-edge.service picket-edge-update.path
+	check "the running edge has the unit's allocator settings, and glibc may read them" edge_allocator_settings
 	check "clock sync request path active" wait_active 10 picket-edge-timesync.path
 	check "a clock sync request runs one restart check, and one made within 15 s is dropped" timesync_request
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
@@ -1578,6 +1579,21 @@ timesync_request() (
 		grep -c -e 'restarting systemd-timesyncd' -e 'leaving systemd-timesyncd alone' || true)
 	[ "$runs" = 1 ] || { say "$unit checked the clock $runs times, not once"; return 1; }
 )
+
+# The running edge's environment holds the unit's MALLOC_* settings. glibc ignores them without a word
+# in a process started in secure mode (AT_SECURE, 23 in the auxiliary vector), which a service given
+# capabilities could be, so that has to be off.
+edge_allocator_settings() {
+	as_root python3 -I - "$(systemctl show -P MainPID picket-edge.service)" <<-'EOF'
+		import struct, sys
+		proc = "/proc/" + sys.argv[1]
+		have = open(proc + "/environ", "rb").read().split(b"\0")
+		missing = [v for v in (b"MALLOC_ARENA_MAX=4", b"MALLOC_MMAP_THRESHOLD_=262144") if v not in have]
+		secure = dict(struct.iter_unpack("@LL", open(proc + "/auxv", "rb").read()))[23]
+		print("missing:", missing, "AT_SECURE:", secure)
+		sys.exit(1 if missing or secure else 0)
+	EOF
+}
 
 # Check both the initial installation and a streamed update, including the directory.
 installed_release() (

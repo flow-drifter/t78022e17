@@ -328,6 +328,7 @@ mod tests {
             "ReadWritePaths=/data/picket/var",
             "ReadWritePaths=-/volume1",
             "Environment=MALLOC_ARENA_MAX=4",
+            "Environment=MALLOC_MMAP_THRESHOLD_=262144",
             "OOMScoreAdjust=-900",
             "MemoryMin=128M",
             "MemoryHigh=720M",
