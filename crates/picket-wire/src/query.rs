@@ -77,10 +77,6 @@ impl Query {
         self.question.get(..usize::from(self.question_len)).unwrap_or(&[])
     }
 
-    pub fn has_opt(&self) -> bool {
-        self.edns.is_some()
-    }
-
     /// The client's DO bit; false without an OPT.
     pub fn do_bit(&self) -> bool {
         self.edns.is_some_and(|e| e.do_bit)

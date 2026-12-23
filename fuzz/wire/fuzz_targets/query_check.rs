@@ -45,10 +45,9 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(question.len(), name_len + 4);
     assert!(question[..name_len].eq_ignore_ascii_case(q.qname().wire()));
     assert!(!q.qname().wire().iter().any(u8::is_ascii_uppercase));
-    // Labels, the reversed form, both text forms and the reverse-name tests are total.
+    // Labels, the reversed form, the log text and the reverse-name tests are total.
     let _ = q.qname().reversed().suffixes().count();
     let _ = q.qname().log_text();
-    let _ = q.qname().adguard_text();
     let _ = picket_wire::reverse::is_private_reverse(q.qname().as_name());
     let _ = q.client_options(data).count();
 
@@ -73,7 +72,7 @@ fuzz_target!(|data: &[u8]| {
         assert!(r.len <= to.limit.max(12 + question.len() + 11), "{what}");
         // A padded reply ends on a 468-byte block, unless the limit cut it short or left no room
         // for the Padding option's 4 bytes (RFC 8467 §4.1, RFC 7830 §4).
-        if to.pad && q.has_opt() {
+        if to.pad && q.edns.is_some() {
             assert!(
                 r.len % REPLY_PAD_BLOCK == 0 || r.len == to.limit || r.len + 4 > to.limit,
                 "{what}: padding {} within {}",

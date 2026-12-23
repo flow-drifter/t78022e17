@@ -37,7 +37,6 @@ use crate::wire::{WriteError, get_u16};
 #[derive(Clone, Debug)]
 pub struct CacheValue {
     question_len: u16,
-    qtype: u16,
     full: EncodedCopy,
     stripped: Option<EncodedCopy>,
     facts: AnswerFacts,
@@ -54,7 +53,6 @@ impl CacheValue {
     pub fn new(answer: ScrubbedAnswer, received_at: SystemTime, received_mono: Instant) -> Self {
         Self {
             question_len: answer.question_len,
-            qtype: answer.qtype,
             full: answer.full,
             stripped: answer.stripped,
             facts: answer.facts,
@@ -97,11 +95,6 @@ impl CacheValue {
 
     pub fn rcode(&self) -> u16 {
         self.facts.rcode
-    }
-
-    /// The question type the answer is for.
-    pub fn qtype(&self) -> u16 {
-        self.qtype
     }
 
     /// How long the entry may be cached; `None` when it may not be (edge.md §8: TC, EDE 3 or 19,

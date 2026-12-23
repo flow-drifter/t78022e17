@@ -96,44 +96,6 @@ fn parse_nibble(label: &[u8]) -> Option<u8> {
     }
 }
 
-/// The address prefix a reverse name stands for: `1.168.192.in-addr.arpa` → 192.168.1.0/24,
-/// `b.d.0.1.0.0.2.ip6.arpa` → 2001:db0::/28. `None` for other names and for labels that aren't
-/// octets or nibbles (such as RFC 2317 classless delegation names).
-pub fn reverse_prefix(name: NameRef<'_>) -> Option<(IpAddr, u8)> {
-    let labels: Vec<&[u8]> = name.labels().collect();
-    match labels.as_slice() {
-        [rest @ .., zone, arpa]
-            if zone.eq_ignore_ascii_case(b"in-addr") && arpa.eq_ignore_ascii_case(b"arpa") =>
-        {
-            if rest.len() > 4 {
-                return None;
-            }
-            let mut octets = [0u8; 4];
-            for (slot, label) in octets.iter_mut().zip(rest.iter().rev()) {
-                *slot = parse_octet(label)?;
-            }
-            let len = u8::try_from(rest.len().saturating_mul(8)).ok()?;
-            Some((IpAddr::V4(Ipv4Addr::from(octets)), len))
-        }
-        [rest @ .., zone, arpa]
-            if zone.eq_ignore_ascii_case(b"ip6") && arpa.eq_ignore_ascii_case(b"arpa") =>
-        {
-            if rest.len() > 32 {
-                return None;
-            }
-            let mut v: u128 = 0;
-            for (i, label) in rest.iter().rev().enumerate() {
-                let nib = u128::from(parse_nibble(label)?);
-                let shift = 124u32.checked_sub(u32::try_from(i).ok()?.checked_mul(4)?)?;
-                v |= nib.checked_shl(shift)?;
-            }
-            let len = u8::try_from(rest.len().saturating_mul(4)).ok()?;
-            Some((IpAddr::V6(Ipv6Addr::from(v)), len))
-        }
-        _ => None,
-    }
-}
-
 /// The longest address prefix whose reverse zone `name` is at or below: the octet or nibble
 /// labels right above `in-addr.arpa` or `ip6.arpa`, read from the right while they parse (at
 /// most 4 or 32). Labels further left (`_dns-sd._udp`, an RFC 2317 `0/25`, anything) are names
@@ -209,49 +171,28 @@ mod tests {
         QName::from_text(&text).unwrap_or_else(|_| QName::root())
     }
 
-    /// The address of a full reverse name (4 octets or 32 nibbles), as a PTR query names it.
-    fn parse_reverse(name: NameRef<'_>) -> Option<IpAddr> {
-        match reverse_prefix(name)? {
-            (ip @ IpAddr::V4(_), 32) | (ip @ IpAddr::V6(_), 128) => Some(ip),
-            _ => None,
-        }
-    }
-
     fn n(s: &str) -> QName {
         QName::from_text(s).unwrap()
     }
 
     #[test]
-    fn parse_v4() {
-        assert_eq!(
-            parse_reverse(n("4.3.2.1.in-addr.arpa").as_name()),
-            Some("1.2.3.4".parse().unwrap())
-        );
-        assert_eq!(
-            reverse_prefix(n("168.192.IN-ADDR.ARPA").as_name()),
-            Some(("192.168.0.0".parse().unwrap(), 16))
-        );
-        assert_eq!(parse_reverse(n("3.2.1.in-addr.arpa").as_name()), None);
-        assert_eq!(parse_reverse(n("256.3.2.1.in-addr.arpa").as_name()), None);
-        assert_eq!(parse_reverse(n("04.3.2.1.in-addr.arpa").as_name()), None);
-        assert_eq!(parse_reverse(n("0/25.2.0.192.in-addr.arpa").as_name()), None);
-        assert_eq!(parse_reverse(n("5.4.3.2.1.in-addr.arpa").as_name()), None);
-        assert_eq!(parse_reverse(n("example.com").as_name()), None);
-    }
-
-    #[test]
-    fn parse_v6() {
-        let name = "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa";
-        assert_eq!(
-            parse_reverse(n(name).as_name()),
-            Some("2001:db8::1".parse().unwrap())
-        );
-        assert_eq!(
-            reverse_prefix(n("D.F.ip6.arpa").as_name()),
-            Some(("fd00::".parse().unwrap(), 8))
-        );
-        assert_eq!(reverse_prefix(n("g.ip6.arpa").as_name()), None);
-        assert_eq!(reverse_prefix(n("10.ip6.arpa").as_name()), None);
+    fn zone_prefixes() {
+        for (name, prefix) in [
+            ("4.3.2.1.in-addr.arpa", Some(("1.2.3.4", 32))),
+            ("5.4.3.2.1.in-addr.arpa", Some(("1.2.3.4", 32))),
+            ("168.192.IN-ADDR.ARPA", Some(("192.168.0.0", 16))),
+            // Labels that aren't octets or nibbles are names inside the zone.
+            ("256.3.2.1.in-addr.arpa", Some(("1.2.3.0", 24))),
+            ("04.3.2.1.in-addr.arpa", Some(("1.2.3.0", 24))),
+            ("0/25.2.0.192.in-addr.arpa", Some(("192.0.2.0", 24))),
+            ("D.F.ip6.arpa", Some(("fd00::", 8))),
+            ("g.ip6.arpa", Some(("::", 0))),
+            ("10.ip6.arpa", Some(("::", 0))),
+            ("example.com", None),
+        ] {
+            let want = prefix.map(|(ip, len)| (ip.parse().unwrap(), len));
+            assert_eq!(reverse_zone_prefix(n(name).as_name()), want, "{name}");
+        }
     }
 
     #[test]
@@ -304,7 +245,8 @@ mod tests {
         ] {
             let ip: IpAddr = ip.parse().unwrap();
             let name = reverse_name(ip);
-            assert_eq!(parse_reverse(name.as_name()), Some(ip), "{ip}");
+            let len = if ip.is_ipv4() { 32 } else { 128 };
+            assert_eq!(reverse_zone_prefix(name.as_name()), Some((ip, len)), "{ip}");
         }
         assert_eq!(
             reverse_name("192.0.2.10".parse().unwrap()).log_text(),
@@ -313,14 +255,6 @@ mod tests {
         assert_eq!(
             reverse_name("2001:db8::1".parse().unwrap()).log_text(),
             "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa"
-        );
-        // Upper-case reverse names parse too.
-        let upper = reverse_name("2001:db8::1".parse().unwrap())
-            .log_text()
-            .to_uppercase();
-        assert_eq!(
-            parse_reverse(n(&upper).as_name()),
-            Some("2001:db8::1".parse().unwrap())
         );
     }
 
@@ -386,8 +320,5 @@ mod tests {
         ] {
             assert!(!is_private_reverse(n(name).as_name()), "{name}");
         }
-        // The exact-prefix reading stays strict: these aren't address names.
-        assert_eq!(reverse_prefix(n("0/25.1.168.192.in-addr.arpa").as_name()), None);
-        assert_eq!(parse_reverse(n("x.5.1.168.192.in-addr.arpa").as_name()), None);
     }
 }

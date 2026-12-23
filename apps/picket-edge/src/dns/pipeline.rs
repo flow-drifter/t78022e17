@@ -2282,7 +2282,7 @@ impl OwnedRecord {
                 port: *port,
                 target: n.as_name(),
             },
-            OwnedRecord::Txt(t) => RecordData::TxtSplit(t),
+            OwnedRecord::Txt(t) => RecordData::Txt(t),
             OwnedRecord::Raw(t, d) => RecordData::Raw { rtype: *t, rdata: d },
         };
         Some(RecordSpec {
