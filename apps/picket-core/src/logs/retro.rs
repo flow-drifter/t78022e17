@@ -128,6 +128,8 @@ pub struct Added {
     pub rule: Rule,
     pub raw: String,
     pub line: Option<i64>,
+    /// The entry's stored value, the last part of its place in bundle order.
+    pub value_json: String,
 }
 
 impl Added {
@@ -136,6 +138,7 @@ impl Added {
         size_of::<Added>()
             .saturating_add(self.feed.len())
             .saturating_add(self.raw.len().saturating_mul(4))
+            .saturating_add(self.value_json.len())
     }
 
     /// Bytes a list with this entry takes. The [`RunMatcher`] holds the patterns.
@@ -150,6 +153,9 @@ impl Added {
 
 /// Bytes a list and the index beside it take per entry.
 const LISTED: usize = 128;
+/// Bytes a matcher takes for each `$denyallow` entity its rules name: its part of the public suffix
+/// list.
+const ENTITY_BYTES: usize = 768 * 1024;
 
 /// A run core has seen, with when it saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -355,6 +361,7 @@ fn added_from(e: Entry) -> Option<Added> {
         run: e.first_run,
         raw: e.raw.unwrap_or_default(),
         line: e.line_no,
+        value_json: e.value_json,
         rule,
     })
 }
@@ -766,13 +773,25 @@ impl<'a> StepMatch<'a> {
         let Some(lifts) = caches.lifting(c, feed, run, &key.1, &rules, left, &mut self.work)? else {
             return Ok(None);
         };
-        let bytes = bytes.saturating_add(twice(lifts.iter().map(row_bytes).sum()));
+        let entities: HashSet<&String> = rules
+            .iter()
+            .copied()
+            .chain(lifts.iter().map(|r| &r.rule))
+            .flat_map(|r| &r.spec.denyallow_entities)
+            .collect();
+        let bytes = bytes
+            .saturating_add(twice(lifts.iter().map(row_bytes).sum()))
+            .saturating_add(entities.len().saturating_mul(ENTITY_BYTES));
+        if bytes > room {
+            return Ok(None);
+        }
         let blocks = names_clients(&rules, &lifts);
         let blocks = own.iter().map(|a| a.entry).zip(blocks).collect();
         let mut rows: Vec<Row> = Vec::with_capacity(own.len().saturating_add(lifts.len()));
         for a in &own {
             let mut row = Row::alone(a.feed.clone(), a.rule.clone(), a.entry);
             row.order.line_no = a.line.unwrap_or(0);
+            row.order.value_json.clone_from(&a.value_json);
             rows.push(row);
         }
         let excepted = lifts.iter().any(|r| is_local_exception(&r.rule));
@@ -2062,6 +2081,33 @@ mod tests {
         assert_eq!((done, hits), ((Some(3), false, 2), 0), "the wide names don't fit");
     }
 
+    /// Each name's matcher has its own part of the public suffix list per `$denyallow` entity, which
+    /// counts too.
+    #[test]
+    fn entities_count_among_the_bytes_kept() {
+        let feed = OneFeed::new(&["||wide.example^$denyallow=one.*|two.*".to_string()]);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        let list = picket_rules::entity::EntityExpansion::expand("one", crate::psl::rules_list());
+        let matched = |max_bytes: usize| {
+            let mut sm = StepMatch::new(&env, &matcher);
+            sm.max_bytes = max_bytes;
+            let whole = ["a.wide.example", "b.wide.example"]
+                .map(|n| sm.record(&answered(n), &|_| true).unwrap())
+                .iter()
+                .all(|m| *m);
+            (whole, sm.tally.hits, sm.kept)
+        };
+        let (whole, hits, kept) = matched(usize::MAX);
+        assert_eq!((whole, hits), (true, 2));
+        assert!(
+            kept >= 4 * list.memory_usage(),
+            "{kept} bytes kept, a list takes {}",
+            list.memory_usage()
+        );
+        let (whole, hits, _) = matched(list.memory_usage());
+        assert_eq!((whole, hits), (false, 0), "one name doesn't fit");
+    }
+
     #[test]
     fn tally_keeps_the_earliest_records_match_whole_when_out_of_order() {
         let mut model = Model::default();
@@ -2106,6 +2152,7 @@ mod tests {
             rule: parse_rule("||a.shared.example^"),
             raw: "||a.shared.example^".into(),
             line: Some(1),
+            value_json: String::new(),
         });
         let entry_late = Arc::new(Added {
             run: 2,
@@ -2114,6 +2161,7 @@ mod tests {
             rule: parse_rule("||b.shared.example^"),
             raw: "||b.shared.example^".into(),
             line: Some(2),
+            value_json: String::new(),
         });
         let make_rec = |seq: i64, ts: &str, qname: &str| {
             Arc::new(Rec {
