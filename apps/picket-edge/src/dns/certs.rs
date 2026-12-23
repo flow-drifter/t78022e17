@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -75,6 +75,14 @@ pub struct CertInfo {
     pub not_after_ts: Option<i64>,
 }
 
+/// What a slot serves: the key and the info that describes its certificate, swapped as one so that
+/// a reader never sees one without the other.
+#[derive(Clone, Default)]
+pub(super) struct Served {
+    pub(super) key: Option<Arc<CertifiedKey>>,
+    pub(super) info: Arc<CertInfo>,
+}
+
 struct Retry {
     next: Option<Instant>,
     delay: Duration,
@@ -84,8 +92,7 @@ struct Retry {
 pub struct CertSlot {
     pub listener: Arc<str>,
     wanted: ArcSwap<Wanted>,
-    key: ArcSwapOption<CertifiedKey>,
-    info: ArcSwap<CertInfo>,
+    served: ArcSwap<Served>,
     retry: Mutex<Retry>,
     loaded_from_disk: Mutex<bool>,
     /// The settings core last issued this slot's certificate for: a SAN mismatch asks again only
@@ -98,14 +105,14 @@ impl std::fmt::Debug for CertSlot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CertSlot")
             .field("listener", &self.listener)
-            .field("has_cert", &self.key.load().is_some())
+            .field("has_cert", &self.has_cert())
             .finish()
     }
 }
 
 impl ResolvesServerCert for CertSlot {
     fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        self.key.load_full()
+        self.served.load().key.clone()
     }
 }
 
@@ -114,8 +121,7 @@ impl CertSlot {
         Self {
             listener,
             wanted: ArcSwap::from_pointee(wanted),
-            key: ArcSwapOption::empty(),
-            info: ArcSwap::from_pointee(CertInfo::default()),
+            served: ArcSwap::default(),
             retry: Mutex::new(Retry {
                 next: None,
                 delay: Duration::ZERO,
@@ -126,22 +132,33 @@ impl CertSlot {
     }
 
     pub fn has_cert(&self) -> bool {
-        self.key.load().is_some()
+        self.served.load().key.is_some()
     }
 
     pub fn info(&self) -> Arc<CertInfo> {
-        self.info.load_full()
+        Arc::clone(&self.served.load().info)
+    }
+
+    /// The key and its info of one moment.
+    pub(super) fn served(&self) -> Arc<Served> {
+        self.served.load_full()
     }
 
     fn set(&self, key: Arc<CertifiedKey>, info: CertInfo) {
-        self.key.store(Some(key));
-        self.info.store(Arc::new(info));
+        self.served.store(Arc::new(Served {
+            key: Some(key),
+            info: Arc::new(info),
+        }));
     }
 
     fn set_error(&self, e: String) {
-        let mut i = CertInfo::clone(&self.info.load());
-        i.last_error = Some(crate::diag::cap(e));
-        self.info.store(Arc::new(i));
+        let e = crate::diag::cap(e);
+        // Retried when `set` runs in between: the error never brings back what `set` replaced.
+        self.served.rcu(|old| {
+            let mut new = Served::clone(old);
+            Arc::make_mut(&mut new.info).last_error = Some(e.clone());
+            new
+        });
     }
 
     /// The rustls server config for a listener served by this slot: TLS 1.3 only (api.md: every
@@ -617,6 +634,50 @@ mod tests {
             .self_signed(&kp)
             .unwrap();
         combined_pem(&kp.serialize_pem(), &cert.pem())
+    }
+
+    /// A reader never sees a key with another certificate's info, and an error noted while a
+    /// certificate is replaced doesn't bring the old one back.
+    #[test]
+    fn a_key_and_its_info_change_together() {
+        let certs = ["a.home.arpa", "b.home.arpa"].map(|name| {
+            let pem = pair(name);
+            let (key, chain) = certified_key(pem.as_bytes(), pem.as_bytes()).unwrap();
+            (key, describe(&chain))
+        });
+        let wanted = Wanted {
+            name: "a.home.arpa".into(),
+            root: None,
+        };
+        let slot = CertSlot::new("lan-dot".into(), wanted);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    slot.set_error("refused".into());
+                }
+            });
+            t.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let now = slot.served();
+                    let names = now.key.as_ref().map(|k| describe(&k.cert).names);
+                    assert_eq!(names.unwrap_or_default(), now.info.names);
+                }
+            });
+            for (key, info) in certs.iter().cycle().take(20_000) {
+                slot.set(Arc::clone(key), info.clone());
+                let now = slot.served();
+                let is_new = now.key.as_ref().is_some_and(|k| Arc::ptr_eq(k, key));
+                if !is_new || now.info.names != info.names {
+                    done.store(true, std::sync::atomic::Ordering::Relaxed);
+                    panic!("an error brought back the replaced certificate");
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        slot.set_error("refused".into());
+        assert!(slot.has_cert());
+        assert_eq!(slot.info().last_error.as_deref(), Some("refused"));
     }
 
     fn leaf_names(dir: &Path) -> Option<(Vec<String>, bool)> {
