@@ -987,6 +987,16 @@ fn same_ip(s: &IpShard, r: &IpShardRef) -> bool {
     s.id == r.ip_shard && same_ref(s.base_id(), s.seq(), s.checksum(), &r.base, r.seq, r.checksum)
 }
 
+/// `cp` with the shards `head` keeps, under the same directory entry, moved to it as far as
+/// [`ColdPart::in_head`] does.
+fn cold_in_head(cp: &Arc<ColdPart>, head: &HeadInfo) -> Arc<ColdPart> {
+    let (cur, new) = (cp.dir(), &head.head.cold_shard_dir);
+    cp.in_head(&head.id, |s| {
+        cur.entry(s.number).is_some_and(|e| new.contains(e))
+            && head.head.cold_shard(s.number).is_some_and(|r| same_cold(s, r))
+    })
+}
+
 /// True when every part `head` needs is active and is `head`'s (cold parts only when `cold_ok`).
 pub fn is_complete(b: &Bundle, head: &Head, id: &str, cold_ok: bool) -> bool {
     if b.head() != id {
@@ -5969,7 +5979,7 @@ impl BundleManager {
                             && cold_ok
                         {
                             old = Some(Arc::downgrade(previous));
-                            b = b.with_cold(Cold::Loaded(Arc::new(cp.settled())));
+                            b = b.with_cold(Cold::Loaded(cold_in_head(&Arc::new(cp.settled()), &head)));
                             self.out(bundle, &b, publish);
                             for n in &cold_changed {
                                 activated(&format!("cold_shards/{n}"), None);
@@ -6071,32 +6081,10 @@ impl BundleManager {
         {
             b = b.with_patterns(p);
         }
-        // Each cold shard whose directory entry is unchanged moves too, as the hot ones do,
-        // whatever else the cold directory changes: a split or merge group swaps only the shards
-        // it replaces, under its own directory, and leaves the others as they are.
-        if let Cold::Loaded(cp) = b.cold().clone() {
-            let cur = cp.dir().entries();
-            let unchanged = |n: u32| {
-                head.head
-                    .cold_shard_dir
-                    .iter()
-                    .any(|e| Some(e) == cur.iter().find(|c| c.shard == n))
-            };
-            let mut moved = false;
-            let shards: Vec<Arc<ColdShard>> = cp
-                .shards()
-                .iter()
-                .map(|s| match head.head.cold_shard(s.number) {
-                    Some(r) if *s.head != **id && unchanged(s.number) && same_cold(s, r) => {
-                        moved = true;
-                        Arc::new(s.in_head(Arc::clone(id)))
-                    }
-                    _ => Arc::clone(s),
-                })
-                .collect();
-            if moved && let Ok(p) = ColdPart::new(cur, shards, cp.previous().cloned()) {
-                b = b.with_cold(Cold::Loaded(Arc::new(p)));
-            }
+        // Each cold shard whose directory entry is unchanged moves too, now or at the settle.
+        if let Cold::Loaded(cp) = b.cold() {
+            let cold = cold_in_head(cp, head);
+            b = b.with_cold(Cold::Loaded(cold));
         }
         Ok(b)
     }

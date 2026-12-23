@@ -344,41 +344,53 @@ fn versions_name_each_moving_cold_shards_own_previous_head() {
         panic!("both heads have a cold part")
     };
 
-    // The head step moves the unchanged shards; the part it leaves is the union's older half.
+    // The head step's cold part is the union's older half.
     let h2_id: Arc<str> = next.head().into();
-    let stepped: Vec<_> = old
+    let base = old.in_head(&h2_id, |s| s.number != last);
+    let b = start.with_head(&h2, h2_id.clone()).unwrap();
+    let shards: Vec<_> = base
         .shards()
         .iter()
-        .map(|s| {
-            if s.number == last {
-                s.clone()
-            } else {
-                Arc::new(s.in_head(h2_id.clone()))
-            }
-        })
+        .zip(new.shards())
+        .map(|(was, now)| if now.number == last { now } else { was }.clone())
         .collect();
-    let base = Arc::new(ColdPart::new(&dir, stepped, None).unwrap());
-    let b = start.with_head(&h2, h2_id.clone()).unwrap();
-    let union = ColdPart::new(&dir, new.shards().to_vec(), Some(base)).unwrap();
+    let union = ColdPart::new(&dir, shards, Some(base.clone())).unwrap();
     let union = b.with_cold(Cold::Loaded(Arc::new(union)));
     // The dropped name is still blocked, from the previous half.
     let q = Query::name(&names[dropped]);
     assert_eq!(decide(&union, &pages, &q), "block");
     assert_eq!(decide(&next, &pages, &q), "none");
     let short = |id: &str| picket_api::ids::short_id(id).to_string();
-    let moving = ColdShardVersion::Moving([short(start.head()), short(&h2_id)]);
-    let want: BTreeMap<_, _> = dir
-        .iter()
-        .map(|e| {
-            let v = if e.shard == last {
-                moving.clone()
-            } else {
-                ColdShardVersion::One(short(&h2_id))
-            };
-            (e.shard.to_string(), v)
-        })
-        .collect();
-    assert_eq!(cold_versions(&union), want);
+    let moving = |to: &str| ColdShardVersion::Moving([short(start.head()), short(to)]);
+    let got = cold_versions(&union);
+    assert_eq!(got.len(), dir.len());
+    for (n, v) in got {
+        if n == last.to_string() {
+            assert_eq!(v, moving(&h2_id));
+        } else {
+            assert!(matches!(v, ColdShardVersion::One(_)), "{n} didn't move: {v:?}");
+        }
+    }
+
+    // That move stops part-way, and the next head merges every shard over the same older half: only
+    // the first head still has the dropped name.
+    let v3 = full(&compiled(&kept), Some(&cold), 0);
+    let (merged, pages3) = load(&v3.head, &v3.blobs);
+    let mut pages = pages;
+    pages.files.extend(pages3.files);
+    let Cold::Loaded(one) = merged.cold() else {
+        panic!("the merged head has a cold part")
+    };
+    assert_eq!(one.shards().len(), 1);
+    let h3_id: Arc<str> = merged.head().into();
+    let part = ColdPart::new(&v3.head.cold_shard_dir, one.shards().to_vec(), Some(base)).unwrap();
+    let b = union
+        .with_head(&v3.head, h3_id.clone())
+        .unwrap()
+        .with_cold(Cold::Loaded(Arc::new(part)));
+    assert_eq!(decide(&b, &pages, &q), "block");
+    let n = one.shards()[0].number.to_string();
+    assert_eq!(cold_versions(&b), BTreeMap::from([(n, moving(&h3_id))]));
 }
 
 #[test]
