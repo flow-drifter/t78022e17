@@ -1770,46 +1770,74 @@ async fn every_kind_of_build_ends_the_warnings_that_no_longer_hold() {
     }
 }
 
-/// A re-check of everything, held at any of its steps while a reference bundle changes and the
-/// re-check that change asks for runs to its end, leaves the warnings as that one did: it neither
-/// opens again what the bundle no longer lists nor ends what it lists now.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_recheck_held_across_a_reference_change_leaves_its_warnings_right() {
-    use picket_core::compiler::warn::RecheckJob;
-    use picket_core::scheduler::{HeavyJob, Step};
-    let c = core().await;
-    manual_feed(&c, "rf", json!({"format": "plain"})).await;
-    manual_feed(&c, "bf", json!({"category": "security"})).await;
-    let reference = json!({"id": "rb", "name": "rb", "purpose": "reference", "feeds": [{"feed": "rf"}]});
-    put_entity(&c, "bundles", "rb", reference).await;
+/// The open warnings as (value, the reference bundle's feed that lists it), in order.
+async fn named(c: &Core) -> Vec<(String, String)> {
+    c.state
+        .db
+        .read(|db| {
+            let mut st =
+                db.prepare("SELECT value, by_feed_id FROM warnings WHERE status = 'open' ORDER BY value")?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok::<_, anyhow::Error>(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await
+        .unwrap()
+}
+
+/// What `rf` lists after a change, and from the start.
+const RF: [&str; 2] = ["z.example\nw.example\n", "x.example\ny.example\n"];
+
+/// The open warnings while `rf` lists `RF[n]`.
+fn listed(n: usize) -> Vec<(String, String)> {
+    let of: &[(&str, &str)] = match n {
+        0 => &[("y.example", "rg")],
+        _ => &[("x.example", "rf"), ("y.example", "rf")],
+    };
+    of.iter().map(|(v, f)| (v.to_string(), f.to_string())).collect()
+}
+
+/// Block bundle `bb`, whose feed `bf` lists x and y, checked against reference bundle `rb` of `rf`,
+/// which lists both, and `rg`, which lists y.
+async fn checked_against_a_reference(c: &Core) {
+    for id in ["rf", "rg"] {
+        manual_feed(c, id, json!({"format": "plain"})).await;
+    }
+    manual_feed(c, "bf", json!({"category": "security"})).await;
+    let feeds = json!([{"feed": "rf"}, {"feed": "rg"}]);
+    let reference = json!({"id": "rb", "name": "rb", "purpose": "reference", "feeds": feeds});
+    put_entity(c, "bundles", "rb", reference).await;
     let block = json!({"id": "bb", "name": "bb", "feeds": [{"feed": "bf"}]});
-    put_entity(&c, "bundles", "bb", block).await;
-    let r = ui(&c, Method::PUT, "/settings")
+    put_entity(c, "bundles", "bb", block).await;
+    let r = ui(c, Method::PUT, "/settings")
         .json(&json!({"safety_checks": {"security": ["rb"]}}))
         .send()
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
-    let both = "x.example\ny.example\n";
-    save(&c, "rf", both).await;
-    save(&c, "bf", "||x.example^\n||y.example^\n").await;
-    build(&c, "bb").await.unwrap();
-    idle(&c).await;
-    let open = async || -> Vec<String> {
-        let found = open_findings(&c).await;
-        found.into_iter().map(|(_, value, ..)| value).collect()
-    };
-    assert_eq!(open().await, ["x.example", "y.example"]);
+    save(c, "rf", RF[1]).await;
+    save(c, "rg", "y.example\n").await;
+    save(c, "bf", "||x.example^\n||y.example^\n").await;
+    build(c, "bb").await.unwrap();
+    idle(c).await;
+    assert_eq!(named(c).await, listed(1));
+}
+
+/// A re-check of everything, held at any of its steps while a reference bundle changes and the
+/// re-check that change asks for runs to its end, leaves the warnings as that one did: it neither
+/// opens again what the bundle no longer lists nor ends what it lists now, nor names another feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recheck_held_across_a_reference_change_leaves_its_warnings_right() {
+    use picket_core::compiler::warn::RecheckJob;
+    use picket_core::scheduler::{HeavyJob, Step};
+    let c = core().await;
+    checked_against_a_reference(&c).await;
     let cx = picket_core::compiler::BuildCx::of(&c.state);
-    for (listed, want) in [
-        ("y.example\n", &["y.example"][..]),
-        (both, &["x.example", "y.example"]),
-    ] {
+    for (n, names) in [(0, 3), (1, 2)] {
         // One job held after each number of steps.
         let mut held = Vec::new();
-        'steps: for n in 1.. {
+        'steps: for steps in 1.. {
             let mut job = RecheckJob::new(cx.clone(), None);
-            for _ in 0..n {
+            for _ in 0..steps {
                 if job.step().await.unwrap() == Step::Done {
                     break 'steps;
                 }
@@ -1817,15 +1845,60 @@ async fn a_recheck_held_across_a_reference_change_leaves_its_warnings_right() {
             held.push(job);
         }
         assert!(held.len() > 4, "{}", held.len());
-        save(&c, "rf", listed).await;
+        save(&c, "rf", RF[n]).await;
         build(&c, "rb").await;
         idle(&c).await;
-        assert_eq!(open().await, want, "after the change's own re-check");
+        assert_eq!(named(&c).await, listed(n), "after the change's own re-check");
         for (i, mut job) in held.into_iter().enumerate() {
             while job.step().await.unwrap() == Step::More {}
-            assert_eq!(open().await, want, "held after step {}", i + 1);
+            assert_eq!(named(&c).await, listed(n), "held after step {}", i + 1);
             let (_, st) = get(&c, "/bundles/bb/status").await;
-            assert_eq!(st["safety_checks"][0]["names"], want.len(), "{st}");
+            assert_eq!(st["safety_checks"][0]["names"], names, "{st}");
         }
+    }
+}
+
+/// The same for a build of a block bundle, held once it has loaded the reference bundle: it asks for
+/// another re-check of a bundle that changed since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_held_across_a_reference_change_leaves_its_warnings_right() {
+    use picket_core::scheduler::HeavyJob;
+    let c = core().await;
+    checked_against_a_reference(&c).await;
+    let cx = picket_core::compiler::BuildCx::of(&c.state);
+    // The steps of a check, once counted.
+    let mut steps = None;
+    for (rule, change) in [("|", None), ("||", Some(0)), ("|", Some(1))] {
+        // Both names change, so the build checks them. No other build takes them first.
+        let quiet = c.state.feeds.dirty().suppress_dispatch();
+        save(&c, "bf", &format!("{rule}x.example^\n{rule}y.example^\n")).await;
+        let mut job = picket_core::compiler::build::BuildJob::new(cx.clone(), "bb");
+        while job.phase_name() != "warnings" {
+            assert_ne!(job.phase_name(), "done");
+            job.step().await.unwrap();
+        }
+        drop(quiet);
+        let mut done = 0;
+        while job.phase_name() == "warnings" {
+            // Loaded, with the open warnings and the names still to read.
+            if let Some(n) = change.filter(|_| steps == Some(done + 2)) {
+                save(&c, "rf", RF[n]).await;
+                build(&c, "rb").await;
+                wait("the change's own re-check", || async {
+                    named(&c).await == listed(n)
+                })
+                .await;
+            }
+            job.step().await.unwrap();
+            done += 1;
+        }
+        assert!(done > 2 && steps.is_none_or(|s| s == done), "{done} {steps:?}");
+        steps = Some(done);
+        while job.phase_name() != "done" {
+            job.step().await.unwrap();
+        }
+        drop(job);
+        idle(&c).await;
+        assert_eq!(named(&c).await, listed(change.unwrap_or(1)), "{rule} {change:?}");
     }
 }
