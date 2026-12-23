@@ -1745,6 +1745,35 @@ async fn start_receiver(
     })
 }
 
+/// Reads the deploy state, reporting and trying again while it can't be read.
+async fn load_deploy_state(edge: &Edge, path: &Path) -> ApDeployStateFile {
+    loop {
+        match ApDeployStateFile::load(path) {
+            Ok(s) => return s,
+            Err(e) => {
+                let err_text = crate::diag::cap_chain(&e);
+                tracing::warn!(error = %err_text, "loading AP guard deploy state failed");
+                report_receiver_failure(edge, Some(err_text));
+                tokio::time::sleep(PERIODIC_RECONCILE).await;
+            }
+        }
+    }
+}
+
+/// The receiver's tokens, or without one those it would start with.
+fn current_tokens(receiver: Option<&ActiveReceiver>, base_dir: &Path) -> Option<Arc<Mutex<TokenStore>>> {
+    if let Some(r) = receiver {
+        return Some(Arc::clone(&r.tokens));
+    }
+    match TokenStore::load(base_dir.join("tokens.json")) {
+        Ok(t) => Some(Arc::new(Mutex::new(t))),
+        Err(e) => {
+            tracing::warn!(error = %crate::diag::cap_chain(&e), "loading AP guard tokens failed");
+            None
+        }
+    }
+}
+
 /// Runs the AP guard LAN HTTPS report receiver and Core-driven SSH deploy/update worker.
 /// Stays completely idle (no files created, no ports bound) until `cfg.listen` is configured,
 /// persisted AP state exists, or Core targets at least one tested AP model.
@@ -1753,17 +1782,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
     let rep_dir = reports_dir(&edge.layout.root);
     let state_path = base_dir.join("state.json");
     let known_hosts = base_dir.join("known_hosts");
-    let mut deploy_state = loop {
-        match ApDeployStateFile::load(&state_path) {
-            Ok(s) => break s,
-            Err(e) => {
-                let err_text = crate::diag::cap_chain(&e);
-                tracing::warn!(error = %err_text, "loading AP guard deploy state failed");
-                report_receiver_failure(&edge, Some(err_text));
-                tokio::time::sleep(PERIODIC_RECONCILE).await;
-            }
-        }
-    };
+    let mut deploy_state = load_deploy_state(&edge, &state_path).await;
     former::report(&edge, &deploy_state);
     let mut backoff: BTreeMap<String, BackoffEntry> = BTreeMap::new();
     let mut former_next = None;
@@ -1826,15 +1845,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
         }
 
         // Without a receiver nothing can be deployed, but former targets are settled still.
-        let tokens = match &receiver {
-            Some(r) => Some(Arc::clone(&r.tokens)),
-            None => TokenStore::load(base_dir.join("tokens.json"))
-                .map(|t| Arc::new(Mutex::new(t)))
-                .inspect_err(|e| {
-                    tracing::warn!(error = %crate::diag::cap_chain(e), "loading AP guard tokens failed");
-                })
-                .ok(),
-        };
+        let tokens = current_tokens(receiver.as_ref(), &base_dir);
         if let Some(tokens) = &tokens {
             let mut ctx = ReconcileCtx {
                 edge: &edge,
@@ -1850,11 +1861,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
                 backoff: &mut backoff,
                 former_next: &mut former_next,
             };
-            if receiver.is_some() {
-                reconcile_once(&mut ctx, &desired, &eligible).await;
-            } else if let Some(targets) = desired.targets.as_deref() {
-                settle_former_targets(&mut ctx, targets).await;
-            }
+            reconcile_once(&mut ctx, &desired, &eligible).await;
         }
 
         let has_former = deploy_state.by_mac.values().any(|r| r.former.is_some());
@@ -1914,6 +1921,7 @@ struct ReconcileCtx<'a> {
     rep_dir: &'a Path,
     state_path: &'a Path,
     known_hosts: &'a Path,
+    /// Empty without a receiver.
     report_url: &'a str,
     pin_sha256: &'a str,
     tokens: &'a Arc<Mutex<TokenStore>>,
@@ -1942,11 +1950,6 @@ fn compute_retry_backoff(prev_failures: u32) -> (u32, Instant) {
         .saturating_mul(1_u32.checked_shl(failures.saturating_sub(1).min(6)).unwrap_or(64))
         .min(MAX_RETRY_BACKOFF);
     (failures, Instant::now() + wait)
-}
-
-async fn settle_former_targets(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) {
-    prune_former_targets(ctx, targets).await;
-    former::retire(ctx).await;
 }
 
 /// Drops what the edge holds for APs Core no longer names, but for the record that they had the
@@ -2307,7 +2310,11 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
         return;
     };
 
-    settle_former_targets(ctx, targets).await;
+    prune_former_targets(ctx, targets).await;
+    former::retire(ctx).await;
+    if ctx.report_url.is_empty() {
+        return;
+    }
 
     let Some(offer) = desired.guard_release.as_ref().filter(|_| !eligible.is_empty()) else {
         ctx.edge
