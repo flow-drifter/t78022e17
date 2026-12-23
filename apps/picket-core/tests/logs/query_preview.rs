@@ -488,6 +488,52 @@ async fn badfilters_stay_in_their_feed_across_serving_proposed_and_historical_pr
     c.stop.cancel();
 }
 
+/// Which of two rewrites answers depends on the bundle's rules before them, whose order only a build
+/// stores: a preview of a changed definition says that it can't tell, where that makes a difference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_bundles_rewrites_are_undecided_where_their_order_counts() {
+    let (c, edge) = setup().await;
+    let rules = "||abc.co.uk^\n||abc.com^$dnsrewrite=NXDOMAIN\n||abc.com^$dnsrewrite=REFUSED\n\
+                 ||one.preview.demo^$dnsrewrite=REFUSED\n\
+                 ||merged.preview.demo^$dnsrewrite=192.0.2.70\n||merged.preview.demo^$dnsrewrite=192.0.2.71\n\
+                 ||refused.preview.demo^$dnsrewrite=192.0.2.70\n||refused.preview.demo^$dnsrewrite=REFUSED\n\
+                 ||lifted.preview.demo^$dnsrewrite=REFUSED\n@@||lifted.preview.demo^$dnsrewrite=REFUSED\n";
+    save(&c, rules).await;
+    let changed = async |name: &str, sample: Value| {
+        let mut b = body(&edge, name);
+        b["after"] = json!("proposed");
+        b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{
+            "id":"preview-block","name":"Changed","purpose":"block",
+            "feeds":[{"feed":"preview-feed","rule_types":["dns"]}]}});
+        if !sample.is_null() {
+            b["sample_answer"] = sample;
+        }
+        preview(&c, b).await
+    };
+    let r = changed("abc.com", Value::Null).await;
+    assert_eq!(r["before"]["response"]["rcode"], 5, "{r}");
+    assert_eq!(r["after"]["outcome"], "unknown", "{r}");
+    assert!(
+        r["after"]["unknowns"].to_string().contains("rewrite rules"),
+        "{r}"
+    );
+    let names = ["one", "merged", "refused", "lifted"].map(|n| format!("{n}.preview.demo"));
+    for name in names {
+        let r = changed(&name, Value::Null).await;
+        assert_ne!(r["before"]["outcome"], "unknown", "{r}");
+        assert_eq!(r["after"]["outcome"], r["before"]["outcome"], "{r}");
+        assert_eq!(r["after"]["response"], r["before"]["response"], "{r}");
+    }
+    // Any rewrite of a name in the answer lets the answer through.
+    let sample = json!([
+        {"name":"clean.preview.demo","type":"CNAME","data":"abc.com","ttl":60},
+        {"name":"abc.com","type":"A","data":"192.0.2.44","ttl":60}
+    ]);
+    let r = changed("clean.preview.demo", sample).await;
+    assert_eq!(r["after"]["outcome"], "answer", "{r}");
+    c.stop.cancel();
+}
+
 /// The rules a build leaves out for the cap on `$denyallow` entities decide nothing in a preview of the
 /// published version, nor in one of a changed definition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

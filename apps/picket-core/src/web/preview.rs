@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming};
 use picket_api::logs::Refusal;
 use picket_api::unifi::{Assignment, AssignmentLease, Source};
-use picket_rules::matcher::{Outcome, host_mapping_rewrites};
+use picket_rules::matcher::{Outcome, OverriddenBy, Role, host_mapping_rewrites};
 use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -457,6 +457,17 @@ impl Evaluator<'_> {
             };
             let matcher = self.proposed_matcher(bundle, &spec, &rows, cut, left_out);
             let r = self.ctx.eval_with(&matcher, value, qt);
+            // Only a build knows the order. An answer's check and a provider's scope treat every
+            // rewrite alike.
+            let applied = r
+                .matches
+                .iter()
+                .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
+            if stage == PreviewStage::Query && matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
+                self.incomplete(format!(
+                    "Several rewrite rules in the proposed bundle {bundle} match, and which one answers is only known once it is built"
+                ));
+            }
             if let Some(row) = self
                 .ctx
                 .address_dependent(&matcher, value, qt)
