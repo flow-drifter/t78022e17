@@ -293,11 +293,7 @@ pub fn apply_rewrite_exceptions_by(cands: &[RewriteCandidate<'_>]) -> (Vec<usize
         live.remove(i);
         // Record each removal as `retain` drops it: one pass over `live`, in its order.
         live.retain(|&j| {
-            let keep = if exc.rewrite.is_empty() {
-                !exc.important && cands.get(j).is_some_and(|c| c.important)
-            } else {
-                cands.get(j).is_none_or(|nr| !exception_cancels(nr, exc))
-            };
+            let keep = cands.get(j).is_none_or(|nr| !exception_cancels(nr, exc));
             if !keep {
                 removed.push((j, idx));
             }
@@ -307,11 +303,17 @@ pub fn apply_rewrite_exceptions_by(cands: &[RewriteCandidate<'_>]) -> (Vec<usize
     (live, removed)
 }
 
+/// True when exception `exc` removes `nr` from the rewrites that match one query. One without a value
+/// removes every rewrite, but an `$important` one only if it is `$important` itself.
+///
 /// urlfilter `matchException`. Go compares record values with `==` on interface values, so MX,
 /// SRV and HTTPS/SVCB values (pointers) never match.
-fn exception_cancels(nr: &RewriteCandidate<'_>, exc: &RewriteCandidate<'_>) -> bool {
+pub fn exception_cancels(nr: &RewriteCandidate<'_>, exc: &RewriteCandidate<'_>) -> bool {
     if !exc.important && nr.important {
         return false;
+    }
+    if exc.rewrite.is_empty() {
+        return true;
     }
     let (n, e) = (nr.rewrite, exc.rewrite);
     if let Some(ec) = &e.cname {

@@ -589,7 +589,7 @@ impl<'a> View<'a> {
 
     /// The rules the cancellation guardrail scans: every exception (any `@@` level) and
     /// `$badfilter` rule; in a bundle that isolates its feeds ([`Spec::isolates_feeds`]), the
-    /// exceptions its feeds' `$badfilter` rules leave, for some queries at least. Its
+    /// exceptions its feeds' `$badfilter` rules leave, for some queries at least. The
     /// `@@…$dnsrewrite` rules aren't among them ([`super::guard::rewrite_cancellations`]).
     pub fn cancellers(
         &self,
@@ -599,7 +599,8 @@ impl<'a> View<'a> {
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         let isolated = self.spec.isolates_feeds();
         let mut a = match self.select(c, Special::Exceptions, cap, bad, |Row { rule: r, .. }| {
-            !r.kind.is_browser() && (!isolated || is_local_exception(r) || r.is_badfilter())
+            !r.kind.is_browser()
+                && (r.is_badfilter() || !r.is_rewrite() && (!isolated || is_local_exception(r)))
         })? {
             Ok(v) if isolated => {
                 let mut v = standing_rows(true, v);

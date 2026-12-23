@@ -33,7 +33,7 @@ use crate::flags::{Flags, Level};
 use crate::ip::{IpRange, go_ip_string};
 use crate::matcher::IpIndex;
 use crate::modifiers::{ClientCond, TagCond};
-use crate::rewrite::{RewriteCandidate, apply_rewrite_exceptions_by};
+use crate::rewrite::{RewriteCandidate, exception_cancels};
 use crate::rule::{Kind, PatternSpec, Rule, SourceOption, Suppressor};
 
 /// What `$badfilter` does to one rule. The lists are shared by every target of one identity
@@ -374,9 +374,20 @@ impl Collector {
 
 /// Finds cancellations across feeds in one bundle whose feeds act as one list (a block bundle's
 /// `$badfilter` rules cancel nothing across feeds: its caller leaves them out), within
-/// [`ScanLimits::default`]. `feeds[i]` is the feed of `rules[i]`. See [`cross_feed_cancellations_within`].
+/// [`ScanLimits::default`]. `feeds[i]` is the feed of `rules[i]`. See [`cross_feed_cancellations_within`]
+/// and [`rewrite_cancellations_within`].
 pub fn cross_feed_cancellations<F: PartialEq>(rules: &[Rule], feeds: &[F]) -> CrossFeedReport {
-    cross_feed_cancellations_within(rules, feeds, ScanLimits::default())
+    let mut report = cross_feed_cancellations_within(rules, feeds, ScanLimits::default());
+    let rest = ScanLimits {
+        work: DEFAULT_SCAN_WORK.saturating_sub(report.work),
+        ..ScanLimits::default()
+    };
+    let rewrites = rewrite_cancellations_within(rules, feeds, rest);
+    report.cancellers.extend(rewrites.cancellers);
+    report.cancellers.sort_by_key(|c| c.canceller);
+    report.capped |= rewrites.capped;
+    report.work = report.work.saturating_add(rewrites.work);
+    report
 }
 
 /// Finds cancellations across feeds in one bundle, aggregated per canceller (count and sample:
@@ -387,10 +398,10 @@ pub fn cross_feed_cancellations<F: PartialEq>(rules: &[Rule], feeds: &[F]) -> Cr
 /// below it with a `_SUBS` flag) overlaps a lower-level block of another feed; a keyed exception
 /// and a block pattern, or an exception pattern and a keyed block, of different feeds when the
 /// pattern matches the key's name (`_EXACT`) or some name below it (`_SUBS`); an exception pattern
-/// and a block pattern of different feeds that can both match one name; `@@…$dnsrewrite` rules
-/// that cancel a rewrite of another feed at the same key or pattern; an exception with an address
+/// and a block pattern of different feeds that can both match one name; an exception with an address
 /// and the lower-level IP ranges of other feeds holding it, and (unproven) an exception pattern
-/// that may match the text of an address in such a range's family.
+/// that may match the text of an address in such a range's family. `$dnsrewrite` rules are passed
+/// over ([`rewrite_cancellations_within`]).
 ///
 /// The pattern tests are sound over ordinary names (rules.md §3 lists names with other bytes as an
 /// exception): "the key's name" is decided without the patterns' conditions (a `$dnstype` or
@@ -412,6 +423,227 @@ pub fn cross_feed_cancellations_within<F: PartialEq>(
     scan_within(rules, feeds, Relation::OtherFeeds, limits)
 }
 
+/// Finds the `@@…$dnsrewrite` rules that cancel a `$dnsrewrite` rule of another feed, in any bundle.
+///
+/// The two are met by their names and patterns as [`cross_feed_cancellations_within`] meets an
+/// exception and a block, and [`exception_cancels`], which the matcher merges rewrites with, tells
+/// whether the values agree. Every exception that cancels a rewrite is reported for it, however many
+/// do. A rewrite that an exception of its own feed cancels for every query it matches is passed over:
+/// no other feed takes it out of force. Rules for query types that don't meet cancel nothing. Other
+/// conditions are left out, so a reported cancellation may apply only to some queries. A `$badfilter`
+/// rule with a `$dnsrewrite` acts as a rewrite, and one with `@@` as its exception: that is not
+/// reported, since no list is known to have one.
+pub fn rewrite_cancellations_within<F: PartialEq>(
+    rules: &[Rule],
+    feeds: &[F],
+    limits: ScanLimits,
+) -> CrossFeedReport {
+    if !rules.iter().any(|r| r.is_rewrite() && r.is_exception()) {
+        return CrossFeedReport::default();
+    }
+    // Each as the block or the exception it would be without its value.
+    let mut plain: Vec<(usize, Rule)> = rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_rewrite() && !r.kind.is_browser() && !r.spec.matches_nothing)
+        .filter(|(_, r)| !(r.is_badfilter() && r.is_exception()))
+        .map(|(i, r)| {
+            let mut p = r.clone();
+            p.kind = r.key_kind();
+            p.spec.dnsrewrite = None;
+            (i, p)
+        })
+        .collect();
+    let mut budget = Budget::new(limits.work);
+    // The scan can compare the values of a pattern with those of every rule it may meet.
+    let count = |exceptions: bool, patterns: bool| {
+        let of = |r: &&(usize, Rule)| {
+            r.1.is_exception() == exceptions
+                && (!patterns
+                    || matches!(r.1.kind, Kind::Pattern | Kind::Regex) && keyed_equivalent(&r.1).is_none())
+        };
+        u64::try_from(plain.iter().filter(of).count()).unwrap_or(u64::MAX)
+    };
+    let pairs = count(true, true)
+        .saturating_mul(count(false, false))
+        .saturating_add(count(true, false).saturating_mul(count(false, true)));
+    let removed = budget
+        .spend(pairs)
+        .and_then(|()| removed_at_home(rules, feeds, &plain, &mut budget));
+    if let Ok(removed) = &removed {
+        plain.retain(|(i, _)| !removed.contains(i));
+    }
+    let limits = ScanLimits {
+        work: limits.work.saturating_sub(budget.spent()),
+        ..limits
+    };
+    let (at, plain): (Vec<usize>, Vec<Rule>) = plain.into_iter().unzip();
+    let rewrites: Vec<Option<RewriteCandidate<'_>>> =
+        at.iter().map(|&i| rules.get(i).and_then(candidate)).collect();
+    let feeds: Vec<Option<&F>> = at.iter().map(|&i| feeds.get(i)).collect();
+    let mut report = scan_within(&plain, &feeds, Relation::Rewrites(&rewrites), limits);
+    report.work = report.work.saturating_add(budget.spent());
+    report.capped |= removed.is_err();
+    for c in &mut report.cancellers {
+        // A rewrite it meets may be out of force already.
+        c.proven &= removed.is_ok();
+        c.kind = CancelKind::RewriteException;
+        for i in std::iter::once(&mut c.canceller).chain(&mut c.sample) {
+            *i = at.get(*i).copied().unwrap_or(*i);
+        }
+    }
+    report
+}
+
+fn candidate(r: &Rule) -> Option<RewriteCandidate<'_>> {
+    r.spec.dnsrewrite.as_ref().map(|rewrite| RewriteCandidate {
+        rewrite,
+        important: r.is_important(),
+        exception: r.is_exception(),
+    })
+}
+
+/// The rewrites among `plain` (rules of `rules` by index, without their values) that exceptions of
+/// their own feed cancel for every query ([`AtHome::removes`]).
+fn removed_at_home<F: PartialEq>(
+    rules: &[Rule],
+    feeds: &[F],
+    plain: &[(usize, Rule)],
+    budget: &mut Budget,
+) -> Result<HashSet<usize>, Exhausted> {
+    let home = AtHome::of(rules, feeds, plain);
+    let mut removed = HashSet::new();
+    for (i, r) in plain.iter().filter(|(_, r)| !r.is_exception()) {
+        if home.removes(*i, r, budget)? {
+            removed.insert(*i);
+        }
+    }
+    Ok(removed)
+}
+
+/// The reversed name of a rule that a key stands for, with its forms.
+fn named(r: &Rule) -> Option<(String, Flags)> {
+    own_name(r)
+        .filter(|n| n.2)
+        .map(|(name, flags, _)| (name.reversed(), flags))
+}
+
+/// The rewrite exceptions of a bundle, as the rewrites of their own feeds meet them.
+struct AtHome<'a, F> {
+    rules: &'a [Rule],
+    feeds: &'a [F],
+    /// By reversed name (true) or, for a pattern no key stands for, by its text (false).
+    exceptions: HashMap<(bool, String), Vec<(usize, Flags)>>,
+    /// Those patterns.
+    patterns: Vec<usize>,
+}
+
+impl<'a, F: PartialEq> AtHome<'a, F> {
+    fn of(rules: &'a [Rule], feeds: &'a [F], plain: &[(usize, Rule)]) -> Self {
+        let mut home = AtHome {
+            rules,
+            feeds,
+            exceptions: HashMap::new(),
+            patterns: Vec::new(),
+        };
+        for (i, r) in plain.iter().filter(|(_, r)| r.is_exception()) {
+            let (at, flags) = match named(r) {
+                Some((name, flags)) => ((true, name), flags),
+                None => {
+                    home.patterns.push(*i);
+                    ((false, r.key.clone()), Flags::NONE)
+                }
+            };
+            home.exceptions.entry(at).or_default().push((*i, flags));
+        }
+        home
+    }
+
+    fn at(&self, by_name: bool, key: &str) -> &[(usize, Flags)] {
+        self.exceptions
+            .get(&(by_name, key.to_string()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn of_feed(&self, e: usize, i: usize) -> bool {
+        self.feeds.get(e) == self.feeds.get(i)
+    }
+
+    /// True when exception `e` cancels the value of rewrite `i`.
+    fn cancels_value(&self, e: usize, i: usize) -> bool {
+        let value = |i: usize| self.rules.get(i).and_then(candidate);
+        value(i)
+            .zip(value(e))
+            .is_some_and(|(rw, exc)| exception_cancels(&rw, &exc))
+    }
+
+    /// True when exception `e` has no other conditions than rewrite `i`.
+    fn always(&self, e: usize, i: usize) -> bool {
+        self.rules.get(e).zip(self.rules.get(i)).is_some_and(|(e, r)| {
+            let (es, rs) = (&e.spec, &r.spec);
+            !es.has_restriction()
+                || es.dnstype == rs.dnstype
+                    && es.client == rs.client
+                    && es.ctag == rs.ctag
+                    && es.denyallow == rs.denyallow
+                    && es.denyallow_entities == rs.denyallow_entities
+        })
+    }
+
+    /// True when exceptions of the feed of rewrite `i` (`r` without its value) cancel it for every query:
+    /// those with no other conditions that have the same pattern, or whose names and forms together
+    /// cover the rewrite's. The merge of the rewrites that match a query can skip an exception after one
+    /// that removed another rewrite, so a rewrite stays when the feed has an exception at its name, above
+    /// it or written as a pattern that doesn't cancel it.
+    fn removes(&self, i: usize, r: &Rule, budget: &mut Budget) -> Result<bool, Exhausted> {
+        budget.spend(u64::try_from(self.patterns.len()).unwrap_or(u64::MAX))?;
+        let other = |e: usize| self.of_feed(e, i) && !self.cancels_value(e, i);
+        if self.patterns.iter().any(|&e| other(e)) {
+            return Ok(false);
+        }
+        let Some((name, flags)) = named(r) else {
+            let same = self.at(false, &r.key);
+            budget.spend(u64::try_from(same.len()).unwrap_or(u64::MAX))?;
+            if same.iter().any(|&(e, _)| self.of_feed(e, i) && self.always(e, i)) {
+                return Ok(true);
+            }
+            // The name that all the pattern matches lies below.
+            let above = end_literal(r).and_then(|l| {
+                let (_, above) = l.split_once('.')?;
+                Some(crate::name::reverse_dotted(above))
+            });
+            return match above {
+                Some(name) => self.covers(i, &name, Flags::ALL_SUBS, budget),
+                None => Ok(false),
+            };
+        };
+        self.covers(i, &name, flags, budget)
+    }
+
+    /// [`Self::removes`] for a rewrite of the reversed name `name` with `flags`.
+    fn covers(&self, i: usize, name: &str, flags: Flags, budget: &mut Budget) -> Result<bool, Exhausted> {
+        // What the exceptions leave of the rewrite: its name, and the names below it.
+        let mut exact = flags.intersects(Flags::ALL_EXACT);
+        let mut subs = flags.intersects(Flags::ALL_SUBS);
+        for key in std::iter::once(name).chain(names_above(name)) {
+            let found = self.at(true, key);
+            budget.spend(u64::try_from(found.len()).unwrap_or(u64::MAX).saturating_add(1))?;
+            for &(e, flags) in found.iter().filter(|(e, _)| self.of_feed(*e, i)) {
+                if !self.cancels_value(e, i) {
+                    return Ok(false);
+                }
+                if self.always(e, i) {
+                    let all = flags.intersects(Flags::ALL_SUBS);
+                    let own = key == name && flags.intersects(Flags::ALL_EXACT);
+                    exact &= !(own || key != name && all);
+                    subs &= !all;
+                }
+            }
+        }
+        Ok(!exact && !subs)
+    }
+}
+
 /// Finds the exceptions of a block bundle that leave some block of their own feed whole because
 /// the bundle can't carry them ([`crate::exclusion::carries`]), as
 /// [`cross_feed_cancellations_within`] finds cancellations: a report's `sample` holds blocks that
@@ -425,19 +657,21 @@ pub fn left_out_exceptions_within<F: PartialEq>(
 }
 
 /// Which exceptions and blocks a scan pairs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Relation {
+#[derive(Clone, Copy, Debug)]
+enum Relation<'a> {
     /// Those of different feeds.
     OtherFeeds,
     /// Those of one feed that the compiled bundle doesn't take together.
     LeftOut,
+    /// Those of different feeds that stand for rewrites, whose values are these by rule.
+    Rewrites(&'a [Option<RewriteCandidate<'a>>]),
 }
 
 /// The rules of a scan, their feeds and the pairs it looks for.
 struct Pairs<'a, F> {
     rules: &'a [Rule],
     feeds: &'a [F],
-    relation: Relation,
+    relation: Relation<'a>,
 }
 
 impl<F: PartialEq> Pairs<'_, F> {
@@ -445,16 +679,31 @@ impl<F: PartialEq> Pairs<'_, F> {
     /// is met as an address range.
     fn counts(&self, a: usize, b: usize, by_address: bool) -> bool {
         let same = self.feeds.get(a) == self.feeds.get(b);
+        let types_meet = |e: &Rule, b: &Rule| {
+            let types = e.spec.dnstype.as_ref().zip(b.spec.dnstype.as_ref());
+            types.is_none_or(|(e, b)| e.overlaps(b))
+        };
         match self.relation {
             Relation::OtherFeeds => !same,
             Relation::LeftOut => {
                 same && self.rules.get(a).zip(self.rules.get(b)).is_some_and(|(e, b)| {
-                    let types = e.spec.dnstype.as_ref().zip(b.spec.dnstype.as_ref());
                     is_local_exception(e)
                         && !b.is_rewrite()
-                        && types.is_none_or(|(e, b)| e.overlaps(b))
+                        && types_meet(e, b)
                         && (!carries(e, b, by_address) || misses_address(e, b))
                 })
+            }
+            Relation::Rewrites(values) => {
+                let value = |i: usize| values.get(i).and_then(Option::as_ref);
+                !same
+                    && value(b)
+                        .zip(value(a))
+                        .is_some_and(|(b, e)| exception_cancels(b, e))
+                    && self
+                        .rules
+                        .get(a)
+                        .zip(self.rules.get(b))
+                        .is_some_and(|(e, b)| types_meet(e, b))
             }
         }
     }
@@ -463,7 +712,7 @@ impl<F: PartialEq> Pairs<'_, F> {
 fn scan_within<F: PartialEq>(
     rules: &[Rule],
     feeds: &[F],
-    relation: Relation,
+    relation: Relation<'_>,
     limits: ScanLimits,
 ) -> CrossFeedReport {
     let pairs = Pairs {
@@ -476,27 +725,33 @@ fn scan_within<F: PartialEq>(
     let mut done = Done::default();
     let capped = scan(&pairs, &limits, &mut c, &mut budget, &mut done).is_err();
     if capped {
-        own_names(&pairs, &mut c);
+        if !matches!(relation, Relation::Rewrites(_)) {
+            own_names(&pairs, &mut c);
+        }
         let any_pair = match relation {
-            Relation::OtherFeeds => feeds.first().is_some_and(|f0| feeds.iter().any(|f| f != f0)),
+            Relation::OtherFeeds | Relation::Rewrites(_) => {
+                feeds.first().is_some_and(|f0| feeds.iter().any(|f| f != f0))
+            }
             Relation::LeftOut => true,
         };
         for (i, r) in rules.iter().enumerate() {
-            if !any_pair || r.kind.is_browser() || !(r.is_exception() || r.is_badfilter()) {
+            if !any_pair
+                || r.kind.is_browser()
+                || r.is_rewrite() && !r.is_badfilter()
+                || !(r.is_exception() || r.is_badfilter())
+            {
                 continue;
             }
-            if relation == Relation::LeftOut && !is_local_exception(r) {
+            if matches!(relation, Relation::LeftOut) && !is_local_exception(r) {
                 continue;
             }
-            // Kinds whose phase finished were checked in full.
-            if (r.is_badfilter() && done.badfilter) || (r.is_rewrite() && done.rewrites) {
+            // Checked in full.
+            if r.is_badfilter() && done.badfilter {
                 continue;
             }
             c.by.entry(i).or_insert(CancellerReport {
                 kind: if r.is_badfilter() {
                     CancelKind::Badfilter
-                } else if r.is_rewrite() {
-                    CancelKind::RewriteException
                 } else {
                     CancelKind::Exception
                 },
@@ -681,7 +936,6 @@ fn names_above(key: &str) -> impl Iterator<Item = &str> {
 #[derive(Default)]
 struct Done {
     badfilter: bool,
-    rewrites: bool,
 }
 
 fn scan<F: PartialEq>(
@@ -724,74 +978,25 @@ fn scan<F: PartialEq>(
         Some(Some((_, f))) => *f,
         _ => rules.get(i).map_or(Flags::NONE, |r| r.flags),
     };
-    // Keyed exceptions and blocks, by reversed key. Rewrites by reversed key or, for a pattern,
-    // its text: the flag keeps a pattern whose text equals a reversed key from meeting that key.
+    // Keyed exceptions and blocks, by reversed key. Patterns meet keys and other patterns in
+    // `keyed_pattern_cancellations`.
     let mut exceptions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut keyed: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut rewrites_by_key: BTreeMap<(bool, &str), Vec<usize>> = BTreeMap::new();
     for (i, r) in rules.iter().enumerate() {
-        if r.is_badfilter() || r.kind.is_browser() {
+        if r.is_badfilter() || r.is_rewrite() || r.kind.is_browser() {
             continue;
         }
-        let (pattern, key) = match (eff_keys.get(i), r.kind) {
-            (Some(Some(k)), _) => (false, k.as_str()),
-            (_, Kind::Name | Kind::HostMapping) => (false, r.key.as_str()),
-            (_, Kind::Pattern | Kind::Regex) => (true, r.key.as_str()),
+        let key = match (eff_keys.get(i), r.kind) {
+            (Some(Some(k)), _) => k.as_str(),
+            (_, Kind::Name | Kind::HostMapping) => r.key.as_str(),
             _ => continue,
         };
-        if r.is_rewrite() {
-            rewrites_by_key.entry((pattern, key)).or_default().push(i);
-            continue;
-        }
-        // Patterns meet keys and other patterns in `keyed_pattern_cancellations`.
-        if pattern {
-            continue;
-        }
         if r.is_exception() {
             exceptions.entry(key).or_default().push(i);
         } else {
             keyed.entry(key).or_default().push(i);
         }
     }
-    // `@@…$dnsrewrite` against rewrites at the same key or pattern.
-    for idx in rewrites_by_key.values() {
-        budget.spend(u64::try_from(idx.len()).unwrap_or(u64::MAX))?;
-        let cands: Vec<RewriteCandidate<'_>> = idx
-            .iter()
-            .filter_map(|&i| rules.get(i))
-            .filter_map(|r| {
-                r.spec.dnsrewrite.as_ref().map(|rw| RewriteCandidate {
-                    rewrite: rw,
-                    important: r.is_important(),
-                    exception: r.is_exception(),
-                })
-            })
-            .collect();
-        let excs = cands.iter().filter(|c| c.exception).count();
-        if excs == 0 {
-            continue;
-        }
-        // Each exception passes over the rewrites still live.
-        budget.spend(
-            u64::try_from(excs)
-                .unwrap_or(u64::MAX)
-                .saturating_mul(u64::try_from(cands.len()).unwrap_or(u64::MAX)),
-        )?;
-        let (_, removed) = apply_rewrite_exceptions_by(&cands);
-        for (rm, by) in removed {
-            // An exception also removes later exceptions, which answer nothing.
-            if cands.get(rm).is_none_or(|c| c.exception) {
-                continue;
-            }
-            let (Some(&cancelled), Some(&canceller)) = (idx.get(rm), idx.get(by)) else {
-                continue;
-            };
-            if pairs.counts(canceller, cancelled, false) {
-                c.add(CancelKind::RewriteException, canceller, cancelled, true);
-            }
-        }
-    }
-    done.rewrites = true;
     for (key, eidx) in &exceptions {
         for &e in eidx {
             let Some(er) = rules.get(e) else { continue };
@@ -1682,21 +1887,222 @@ mod tests {
     }
 
     #[test]
-    fn a_rewrite_exception_cancels_rewrites_and_no_exceptions() {
-        let r = rules(&[
-            "@@||a.example^$dnsrewrite",
-            "@@||a.example^$dnsrewrite=NXDOMAIN;;",
-            "||b.example^$dnsrewrite=NXDOMAIN;;",
-            "@@||b.example^$dnsrewrite",
-            "@@||b.example^$dnsrewrite",
-        ]);
-        let c = cross_feed_cancellations(&r, &[0, 1, 0, 1, 2]);
-        let found: Vec<_> = c
-            .cancellers
-            .iter()
-            .map(|c| (c.canceller, c.count, c.sample.clone()))
-            .collect();
-        assert_eq!(found, [(3, 1, vec![2])]);
+    fn rewrite_patterns_are_charged_for_the_names_they_may_meet() {
+        let mut r: Vec<Rule> = Vec::new();
+        for i in 0..100 {
+            r.extend(rules(&[
+                &format!(".host{i}.example^$dnsrewrite=NXDOMAIN;;"),
+                &format!("@@*$dnsrewrite,client=10.0.0.{i}"),
+            ]));
+        }
+        let feeds: Vec<bool> = r.iter().map(Rule::is_exception).collect();
+        let limits = ScanLimits {
+            work: 9_999,
+            ..ScanLimits::default()
+        };
+        let c = rewrite_cancellations_within(&r, &feeds, limits);
+        assert!(c.capped && c.work <= 9_999);
+        assert_eq!(c.cancellers.len(), 100);
+        assert!(c.cancellers.iter().all(|c| !c.proven));
+        // A `$badfilter` rule with a value still counts as one where the plain scan stops.
+        let r = rules(&["||x.example^$badfilter,dnsrewrite=NXDOMAIN;;", "||x.example^"]);
+        let limits = ScanLimits {
+            work: 0,
+            ..ScanLimits::default()
+        };
+        let c = cross_feed_cancellations_within(&r, &[1, 2], limits);
+        assert!(c.capped && c.get(0).is_some_and(|c| !c.proven));
+    }
+
+    #[test]
+    fn rewrite_exceptions_meet_the_rewrites_they_cancel() {
+        use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
+        // The feeds' rules, those of the first feed first, and which exceptions are reported. The first
+        // rule is a rewrite.
+        let nx = "||www.x.example^$dnsrewrite=NXDOMAIN;;";
+        let cases: &[(&[&str], &[usize], &[usize])] = &[
+            (&[nx, "@@||www.x.example^$dnsrewrite"], &[0, 1], &[1]),
+            (&[nx, "@@||www.x.example^$dnsrewrite"], &[0, 0], &[]),
+            // At a parent name, for its subdomains only, and for itself only.
+            (&[nx, "@@||x.example^$dnsrewrite"], &[0, 1], &[1]),
+            (&[nx, "@@||x.example^|$dnsrewrite=NXDOMAIN;;"], &[0, 1], &[1]),
+            (&[nx, "@@|x.example^$dnsrewrite"], &[0, 1], &[]),
+            (&[nx, "@@||ww.x.example^$dnsrewrite"], &[0, 1], &[]),
+            (
+                &["|x.example^$dnsrewrite=NXDOMAIN;;", "@@.x.example^$dnsrewrite"],
+                &[0, 1],
+                &[],
+            ),
+            // Values and `$important` as the matcher compares them.
+            (&[nx, "@@||x.example^$dnsrewrite=REFUSED;;"], &[0, 1], &[]),
+            (
+                &[
+                    "||x.example^$dnsrewrite=1.2.3.4,important",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 1],
+                &[],
+            ),
+            (
+                &[
+                    "||x.example^$dnsrewrite=1.2.3.4,important",
+                    "@@||x.example^$dnsrewrite,important",
+                ],
+                &[0, 1],
+                &[1],
+            ),
+            // The own feed's exception acts for some queries or other names only.
+            (
+                &[
+                    nx,
+                    "@@||www.x.example^$dnsrewrite,client=10.0.0.1",
+                    "@@||www.x.example^$dnsrewrite",
+                ],
+                &[0, 0, 1],
+                &[2],
+            ),
+            (
+                &[
+                    "|x.example^$dnsrewrite=NXDOMAIN;;",
+                    "@@.x.example^$dnsrewrite",
+                    "@@|x.example^$dnsrewrite",
+                ],
+                &[0, 0, 1],
+                &[2],
+            ),
+            // It takes the rewrite out itself.
+            (
+                &[nx, "@@||x.example^$dnsrewrite", "@@||www.x.example^$dnsrewrite"],
+                &[0, 0, 1],
+                &[],
+            ),
+            // Each that cancels it, and none for cancelling an exception.
+            (
+                &[
+                    nx,
+                    "@@||www.x.example^$dnsrewrite=NXDOMAIN;;",
+                    "@@||www.x.example^$dnsrewrite",
+                ],
+                &[0, 1, 2],
+                &[1, 2],
+            ),
+            (
+                &[
+                    "||y.example^$dnsrewrite=NXDOMAIN;;",
+                    "@@||x.example^$dnsrewrite",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 1, 2],
+                &[],
+            ),
+            // Query types that don't meet.
+            (
+                &[
+                    "||x.example^$dnsrewrite=1.2.3.4,dnstype=A",
+                    "@@||x.example^$dnsrewrite,dnstype=AAAA",
+                ],
+                &[0, 1],
+                &[],
+            ),
+            // Under the rewrite's own conditions, for a pattern's names, and in two parts.
+            (
+                &[
+                    "||x.example^$dnsrewrite=1.2.3.4,dnstype=A",
+                    "@@||x.example^$dnsrewrite,dnstype=A",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 0, 1],
+                &[],
+            ),
+            (
+                &[
+                    "||ads*.x.example^$dnsrewrite=NXDOMAIN;;",
+                    "@@||x.example^$dnsrewrite",
+                    "@@||ads1.x.example^$dnsrewrite",
+                ],
+                &[0, 0, 1],
+                &[],
+            ),
+            (
+                &[
+                    "||x.example^$dnsrewrite=NXDOMAIN;;",
+                    "@@|x.example^$dnsrewrite",
+                    "@@.x.example^$dnsrewrite",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 0, 0, 1],
+                &[],
+            ),
+            // The matcher skips the second exception of the first feed, so `REFUSED` answers without
+            // the other feed.
+            (
+                &[
+                    "||x.example^$dnsrewrite=REFUSED",
+                    "||x.example^$dnsrewrite=NXDOMAIN",
+                    "@@||x.example^$dnsrewrite=NXDOMAIN",
+                    "@@||x.example^$dnsrewrite=REFUSED",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 0, 0, 0, 1],
+                &[4],
+            ),
+            // A `$badfilter` rule with a rewrite acts as one.
+            (
+                &[
+                    "||x.example^$badfilter,dnsrewrite=1.2.3.4",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 1],
+                &[1],
+            ),
+            // Patterns, on either side.
+            (
+                &[
+                    "||ads*.x.example^$dnsrewrite=NXDOMAIN;;",
+                    "@@||x.example^$dnsrewrite",
+                ],
+                &[0, 1],
+                &[1],
+            ),
+            (&[nx, "@@||w*.x.example^$dnsrewrite"], &[0, 1], &[1]),
+            (
+                &[
+                    "||ads*.x.example^$dnsrewrite=NXDOMAIN;;",
+                    "@@||y.example^$dnsrewrite",
+                ],
+                &[0, 1],
+                &[],
+            ),
+        ];
+        let names = ["x.example", "www.x.example", "ads1.x.example", "y.example"];
+        for (lines, feeds, want) in cases {
+            let r = rules(lines);
+            assert_eq!(r.len(), lines.len(), "{lines:?}");
+            let c = rewrite_cancellations_within(&r, feeds, ScanLimits::default());
+            let found: Vec<usize> = c.cancellers.iter().map(|c| c.canceller).collect();
+            assert_eq!(&found, want, "{lines:?}");
+            assert!(c.cancellers.iter().all(|c| c.sample.contains(&0) && c.proven));
+            // The matcher agrees: a reported exception stops the answer for some name, one that isn't
+            // stops none its own feed leaves.
+            let answers = |keep: &dyn Fn(usize) -> bool| {
+                let some = r
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| keep(*i))
+                    .map(|(_, r)| r.clone());
+                let m = BundleMatcher::new(BundlePurpose::Block, some.collect());
+                let ctx = crate::modifiers::QueryCtx {
+                    qtype: 1,
+                    ..Default::default()
+                };
+                names.map(|n| matches!(m.match_dotted(n, &ctx).outcome, Outcome::Rewrite(_)))
+            };
+            let home = |i: usize| feeds[i] == feeds[0];
+            for i in (0..r.len()).filter(|&i| !home(i)) {
+                let stops = answers(&|j| home(j) || i == j) != answers(&home);
+                assert_eq!(stops, want.contains(&i), "{lines:?}: {i}");
+            }
+        }
     }
 
     #[test]
@@ -1710,7 +2116,7 @@ mod tests {
             .collect();
         let feeds: Vec<_> = r.iter().map(Rule::is_exception).collect();
         let scan = |work| {
-            cross_feed_cancellations_within(
+            rewrite_cancellations_within(
                 &r,
                 &feeds,
                 ScanLimits {
@@ -1729,8 +2135,20 @@ mod tests {
                 .all(|c| !c.proven && c.kind == CancelKind::RewriteException)
         );
 
-        let full = scan(4096);
+        let full = scan(8192);
         assert!(!full.capped && full.cancellers.is_empty());
+
+        // So does the look for a rewrite's own exceptions, and nothing is certain without it.
+        let mut one_name = r.clone();
+        one_name.extend(rules(&["@@||a.example^$dnsrewrite"]));
+        let own: Vec<_> = vec![0; r.len()].into_iter().chain([1]).collect();
+        let limits = ScanLimits {
+            work: 100,
+            ..ScanLimits::default()
+        };
+        let c = rewrite_cancellations_within(&one_name, &own, limits);
+        assert!(c.capped && c.get(r.len()).is_some());
+        assert!(c.cancellers.iter().all(|c| !c.proven));
     }
 
     #[test]

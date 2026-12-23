@@ -1051,6 +1051,14 @@ async fn a_rewrite_exception_meets_each_text_of_its_address() {
     build(&c, "rw").await.unwrap();
     let found = left_out(&c, "rw").await;
     assert_eq!(found["@@||192.0.2.1^$dnsrewrite"]["cancelled"], 1, "{found:?}");
+    // The rewrite leaves, in an incremental build.
+    save(&c, "rb", "||192.0.2.2^$dnsrewrite=NXDOMAIN\n").await;
+    let head = build(&c, "rw").await.unwrap();
+    assert_eq!(stats(&c, "rw", &head).await["mode"], "incremental");
+    assert!(left_out(&c, "rw").await.is_empty());
+    save(&c, "rb", "||192.0.2.1^$dnsrewrite=NXDOMAIN\n").await;
+    build(&c, "rw").await.unwrap();
+    assert_eq!(left_out(&c, "rw").await.len(), 1);
 }
 
 /// A feed's own wildcard exceptions are no patterns of the bundle, so they don't count for its limit on
@@ -1219,6 +1227,14 @@ async fn a_rewrite_exception_that_cancels_another_feeds_rewrite_is_reported() {
     let alerts = open_alerts(&c, "bundle_guardrail", "inc").await;
     let alert = alerts.iter().find(|a| a.dedupe_key == cancel_key("inc", "rb"));
     assert_eq!(alert.unwrap().details["cancellers"], 2);
+    // An exception at a parent name acts too.
+    lists.set(&c, "rb", "@@||example^$dnsrewrite\n").await;
+    assert_eq!(
+        built_alike(&c).await.1,
+        [rules_of("rb", &["@@||example^$dnsrewrite"]), vec![]]
+    );
+    assert_eq!(answered().await, [true, false]);
+    lists.set(&c, "rb", REWRITE_EXCEPTIONS).await;
     // Only the rewrites' feed changes.
     let mask = "||mask.example^$dnsrewrite=REFUSED;;";
     lists.set(&c, "ra", &format!("{mask}\n")).await;
@@ -1249,13 +1265,12 @@ async fn a_feed_has_rewrite_cancellations_and_unsupported_exceptions() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rewrite_cancellations_follow_the_bundles_feeds() {
     let (lists, c) = rewrite_lists(REWRITE_EXCEPTIONS).await;
-    // An exception as one of `rb`, which has no rewrite left to cancel.
+    // One exception as `rb` has, reported beside it.
     let same = "||c.example^\n@@||mask.example^$dnsrewrite=REFUSED;;\n";
+    let mut three = both_exceptions();
+    three.extend(rules_of("rc", &["@@||mask.example^$dnsrewrite=REFUSED;;"]));
     lists.set(&c, "rc", same).await;
-    for (feeds, want) in [
-        (&["ra", "rb", "rc"][..], both_exceptions()),
-        (&["rb", "rc"][..], vec![]),
-    ] {
+    for (feeds, want) in [(&["ra", "rb", "rc"][..], three), (&["rb", "rc"][..], vec![])] {
         let members: Vec<(&str, &str)> = feeds.iter().map(|f| (*f, "hot")).collect();
         for id in ["inc", "fresh"] {
             bundle(&c, id, &members).await;
