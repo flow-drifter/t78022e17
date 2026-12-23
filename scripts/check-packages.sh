@@ -1719,13 +1719,18 @@ wait_result() { # request id, seconds -> the result JSON on stdout
 	while [ "$i" -lt "$2" ]; do
 		r=$(as_root cat /data/picket/bin/update-result.json 2>/dev/null || true)
 		if [ -n "$r" ] && [ "$(field "$r" request_id 2>/dev/null || true)" = "$1" ]; then
-			printf '%s' "$r"
-			return 0
+			# E1 needs the oneshot to finish: it writes the result before removing
+			# pending.json and the rollback snapshot. E2 checks DNS at result time.
+			if [ "$stage" != edge-update ] ||
+				[ "$(systemctl is-active picket-edge-update.service || true)" = inactive ]; then
+				printf '%s' "$r"
+				return 0
+			fi
 		fi
 		i=$((i + 2))
 		sleep 2
 	done
-	say "no result for $1 within $2 s"
+	say "update for $1 did not finish within $2 s"
 	return 1
 }
 
