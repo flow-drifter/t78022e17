@@ -1,6 +1,9 @@
 //! Diagnostics (edge.md §11): `tracing` to stderr (journald under systemd), or to the SSD while
-//! the service has one that passes its checks ([`crate::diag_log`]); `warn` and above by default,
-//! `RUST_LOG` overrides. Never per-query lines or client data.
+//! the service has one that passes its checks ([`crate::diag_log`]); [`DEFAULT_LOG_FILTER`] by
+//! default, `RUST_LOG` overrides. Never per-query lines or client data by default.
+//!
+//! Every `tracing` line, a dependency's included, is cut at [`picket_api::diag::MAX_LINE`] as it
+//! is formatted, whatever the filter.
 //!
 //! Every error text that reaches a journal line, an `event` record or an admin reply goes through
 //! [`cap`], so a huge serde or I/O error can't produce an oversized line (a line over 64 KiB is
@@ -8,32 +11,80 @@
 
 use std::fmt::Display;
 
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::format::{Format, Full, Writer, format};
+use tracing_subscriber::fmt::time::FormatTime;
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
 /// Longest error text in an `event` record (`reason`) or an admin reply.
 pub const MAX_REASON: usize = 512;
 /// Longest error text in a journal line.
 pub const MAX_JOURNAL: usize = 1024;
 
+/// The filter when `RUST_LOG` is unset. rustls and h2 warn of what a client of the DoT and DoH
+/// listeners sends (an invalid SNI with its text, each unsolicited PING ack), so an
+/// unauthenticated client could fill the log: only their errors are kept.
+pub const DEFAULT_LOG_FILTER: &str = "warn,rustls=error,h2=error";
+
 /// Installs the subscriber (stderr until [`crate::diag_log::route_to`]). Safe to call more than once (later calls are ignored).
 pub fn init_tracing() {
     use std::io::IsTerminal;
-    use tracing_subscriber::EnvFilter;
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let ansi = std::io::stderr().is_terminal();
+    let writer = crate::diag_log::DiagWriter;
     // Under systemd stderr goes to journald, which stamps its own time: no colours, no time.
     let journald = std::env::var_os("JOURNAL_STREAM").is_some();
-    let b = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(crate::diag_log::DiagWriter)
-        .with_ansi(std::io::stderr().is_terminal())
-        .with_target(false);
     #[expect(
         clippy::let_underscore_must_use,
         reason = "global tracing subscriber may already be initialized"
     )]
     let _ = if journald {
-        b.without_time().try_init()
+        subscriber(filter, format().without_time(), ansi, writer).try_init()
     } else {
-        b.try_init()
+        subscriber(filter, format(), ansi, writer).try_init()
     };
+}
+
+/// The edge's subscriber: the events `filter` lets through, one capped line each.
+pub fn subscriber<T, W>(
+    filter: EnvFilter,
+    format: Format<Full, T>,
+    ansi: bool,
+    writer: W,
+) -> impl tracing::Subscriber + Send + Sync
+where
+    T: FormatTime + Clone + Send + Sync + 'static,
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(ansi)
+        .event_format(Capped(format.with_target(false)))
+        .finish()
+}
+
+/// `tracing`'s own format, each line cut at [`picket_api::diag::MAX_LINE`] as it is formatted.
+struct Capped<T>(Format<Full, T>);
+
+impl<S, N, T> FormatEvent<S, N> for Capped<T>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+    T: FormatTime + Clone,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        // A new `Writer` has no colours of its own.
+        let format = self.0.clone().with_ansi(writer.has_ansi_escapes());
+        picket_api::diag::capped_line(&mut writer, |w| format.format_event(ctx, Writer::new(w), event))
+    }
 }
 
 /// Truncates `s` to at most `max` bytes on a char boundary, marking a cut with `…`.

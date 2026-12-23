@@ -1525,6 +1525,100 @@ async fn client_edns_options_are_never_forwarded() {
     env.shutdown().await;
 }
 
+/// What the edge logs under `filter` when clients of its DoT and DoH listeners send an invalid
+/// server name (16,000 bytes, longer once escaped) and an HTTP/2 PING ack nobody asked for.
+async fn logged_for_hostile_clients(filter: &str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tracing_subscriber::fmt::format::format;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let file = log.reopen().unwrap();
+    let _log = picket_edge::diag::subscriber(
+        filter.parse().unwrap(),
+        format(),
+        false,
+        std::sync::Mutex::new(file),
+    )
+    .set_default();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    let signer = support::CsrSigner::new(&["dns.home.arpa"], (2026, 1, 1));
+    cfg["listeners"] = json!([
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+    ]);
+    let core = MockCore::start().await;
+    core.with(|s| s.csr_signer = Some(signer.clone()));
+    let env = start_with_core(core, cfg, |_| {}).await;
+    let edge = Arc::clone(env.edge());
+    assert!(
+        wait_until(T, || ["lan-dot", "lan-doh"].iter().all(|l| edge
+            .dns
+            .certs
+            .slot(l)
+            .is_some_and(|s| s.has_cert())))
+        .await
+    );
+
+    // Refused, as it offers no TLS 1.3: the name has been read by then.
+    let hello = tls12_client_hello(&format!("not_valid%name{}", "\u{1}".repeat(16_000)));
+    refused_hello("127.0.0.1", env.addr("lan-dot"), &hello).await;
+
+    let mut h2 = tls_handshake(
+        env.addr("lan-doh"),
+        "dns.home.arpa",
+        &signer.ca_cert_pem,
+        &[b"h2"],
+        rustls::DEFAULT_VERSIONS,
+    )
+    .await
+    .unwrap();
+    let ping = |flags: u8, data: &[u8; 8]| [&[0, 0, 8, 6, flags, 0, 0, 0, 0][..], data].concat();
+    let sent = [
+        &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+        &[0, 0, 0, 4, 0, 0, 0, 0, 0],
+        &ping(1, b"unasked!"),
+        &ping(0, b"answerme"),
+    ]
+    .concat();
+    h2.write_all(&sent).await.unwrap();
+    // The reply to the second PING: the first has been read by then.
+    let mut got = Vec::new();
+    while !got.windows(8).any(|w| w == b"answerme") {
+        let n = tokio::time::timeout(T, h2.read_buf(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(n, 0, "closed before the PING was answered");
+    }
+    env.shutdown().await;
+    std::fs::read_to_string(log.path()).unwrap()
+}
+
+/// An unauthenticated client can't put lines in the log by default (#1871). On one thread, so
+/// the log lines of the edge's tasks reach this test's subscriber.
+#[tokio::test]
+async fn clients_cant_write_to_the_log_by_default() {
+    let log = logged_for_hostile_clients(picket_edge::diag::DEFAULT_LOG_FILTER).await;
+    assert!(!log.contains("SNI") && !log.contains("not_valid"), "{log}");
+    assert!(!log.contains("PING"), "{log}");
+}
+
+/// With the dependencies' warnings turned back on, what a client sends is logged, but capped.
+#[tokio::test]
+async fn a_line_a_client_makes_long_is_capped() {
+    let log = logged_for_hostile_clients("warn").await;
+    let sni = log
+        .split_inclusive('\n')
+        .find(|l| l.contains("Illegal SNI hostname received"))
+        .expect("the SNI warning");
+    assert!(sni.contains("not_valid%name"));
+    assert!(sni.ends_with("…\n"));
+    assert!(sni.len() <= picket_api::diag::MAX_LINE, "{}", sni.len());
+    assert!(log.contains("recv PING ack that we never sent"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn profile_choice_and_refusals_over_dns_dot_and_doh() {
     let up = FakeUpstream::plain(ok_upstream()).await;
