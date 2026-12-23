@@ -9,7 +9,7 @@ use crate::name::{MAX_NAME_LEN, RuleName, is_key_byte};
 use crate::rule::{Kind, Rule, RuleSpec, RuleType};
 
 /// A hostname with `*` in it, lowercase. A star inside a label takes any bytes of that label, or
-/// none; a label that is only a star is one label, whatever it holds.
+/// none; a label that is only a star is one label or more, whatever they hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Glob {
     labels: Vec<String>,
@@ -63,7 +63,7 @@ impl Glob {
             .labels
             .iter()
             .map(|l| match l.as_str() {
-                "*" => r"[^\\.]+".to_string(),
+                "*" => r"[^\\.]+(\.[^\\.]+)*".to_string(),
                 l => l.replace('*', r"[^\\.]*"),
             })
             .collect();
@@ -202,23 +202,30 @@ mod tests {
             ),
             (
                 "ad.*.tbn.ru",
-                &["ad.x.tbn.ru"],
-                &[
-                    "ad.x.y.tbn.ru",
-                    "ad.tbn.ru",
-                    "bad.x.tbn.ru",
-                    "ad.x.tbn.ru.evil.net",
-                ],
+                &["ad.x.tbn.ru", "ad.x.y.tbn.ru"],
+                &["ad.tbn.ru", "bad.x.tbn.ru", "ad.x.tbn.ru.evil.net"],
             ),
             (
                 "tags.*.greylabeldelivery.com",
-                &["tags.eu.greylabeldelivery.com"],
-                &["tags.eu.x.greylabeldelivery.com", "tags.greylabeldelivery.com"],
+                &[
+                    "tags.eu.greylabeldelivery.com",
+                    "tags.nba.com.greylabeldelivery.com",
+                    "tags.kmart.com.au.greylabeldelivery.com",
+                ],
+                &[
+                    "tags.greylabeldelivery.com",
+                    "webtags.nba.com.greylabeldelivery.com",
+                    "tags.nba.com.greylabeldelivery.com.evil.net",
+                ],
             ),
             (
                 "analytics*.*.mcafee.com",
-                &["analytics2.eu.mcafee.com", "analytics.eu.mcafee.com"],
-                &["analytics2.mcafee.com", "analytics2.eu.x.mcafee.com"],
+                &[
+                    "analytics2.eu.mcafee.com",
+                    "analytics.eu.mcafee.com",
+                    "analytics2.eu.x.mcafee.com",
+                ],
+                &["analytics2.mcafee.com", "x.analytics.mcafee.com"],
             ),
             ("AD*.Bigmir.net", &["ad1.bigmir.net"], &["bad1.bigmir.net"]),
             (
@@ -288,17 +295,24 @@ mod tests {
             ("tracker*.uk", true),
             ("cow*.uk", true),
             ("mkt*1.com", true),
-            ("reklama.*.ru", true),
             ("x*.compute.amazonaws.com", false),
             ("ad*.github.io", true),
             ("s*.amazonaws.com", false),
             ("ad*.bigmir.net", true),
+            // A star that is a whole label may hold more labels of a suffix: `pvt.k12.ma.us` and
+            // `*.hosting.myjino.ru` are some.
+            ("pvt.*.us", false),
+            ("reklama.*.ru", false),
+            ("ad.*.tbn.ru", true),
+            ("tags.*.greylabeldelivery.com", true),
         ] {
             let parsed = Glob::parse(glob, false).unwrap();
             assert_eq!(parsed.covers_subdomains(), covers, "{glob}");
         }
         assert!(matches("co*.uk", WIDE, "co.uk"));
         assert!(!matches("co*.uk", WIDE, "example.co.uk"));
+        assert!(matches("pvt.*.us", WIDE, "pvt.k12.ma.us"));
+        assert!(!matches("pvt.*.us", WIDE, "tenant.pvt.k12.ma.us"));
     }
 
     #[test]

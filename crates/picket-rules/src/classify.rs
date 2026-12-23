@@ -224,6 +224,8 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if is_adguard_comment(line) {
         return Line::Skipped;
     }
+    // Before all else, since the note may hold cosmetic syntax.
+    let line = strip_note(line);
     // 1. Cosmetic (urlfilter tries these first).
     if let Some(c) = browser::parse_cosmetic(line) {
         let item = match c {
@@ -263,6 +265,30 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     let mut more = None;
     let item = classify_network_inner(line, in_conditional, false, read, &mut more);
     Line::Items(std::iter::once(item).chain(more).collect())
+}
+
+/// `||host^` or `@@||host^`, with `$important` or not, without the `!--` note after it:
+/// `||x.example^ !-- note` is `||x.example^`. The marker stands by itself, with whitespace before it
+/// and whitespace or nothing after it. Every other line is returned whole
+/// (`crates/picket-rules/PARITY.md`).
+fn strip_note(line: &str) -> &str {
+    let Some((rule, rest)) = line.split_once([' ', '\t']) else {
+        return line;
+    };
+    let note = rest.trim_start_matches([' ', '\t']).strip_prefix("!--");
+    if !note.is_some_and(|n| n.is_empty() || n.starts_with([' ', '\t'])) {
+        return line;
+    }
+    let host = rule
+        .strip_prefix("@@")
+        .unwrap_or(rule)
+        .strip_prefix("||")
+        .and_then(|r| r.strip_suffix("$important").unwrap_or(r).strip_suffix('^'));
+    if host.is_some_and(|h| h.contains('.') && crate::name::is_adguard_host_name(h)) {
+        rule
+    } else {
+        line
+    }
 }
 
 /// A network rule without its end-of-line comment: whitespace, `#`, then the rest of the line
@@ -1463,6 +1489,79 @@ mod tests {
         ] {
             assert_eq!(classify_adblock_line(l, false), Line::Skipped, "{l}");
         }
+    }
+
+    #[test]
+    fn notes_after_a_hostname_rule() {
+        for (with, without) in [
+            (
+                "||x.example^\t!-- not sure it is ad domain or not",
+                "||x.example^",
+            ),
+            ("||x.example^ \t  !--   note", "||x.example^"),
+            ("||x.example^ !--", "||x.example^"),
+            ("||x.example^ !--\tnote", "||x.example^"),
+            ("||x.example^ !-- 추가는 했지만", "||x.example^"),
+            ("||x.example^ !-- see example.org##.ad", "||x.example^"),
+            ("||x.example^ !-- see example.org#@#.ad", "||x.example^"),
+            ("||x.example^ !-- a # b", "||x.example^"),
+            ("||x.example^$important !-- note", "||x.example^$important"),
+            ("@@||x.example^\t!-- note", "@@||x.example^"),
+            ("@@||x.example^$important !-- note", "@@||x.example^$important"),
+            ("||X.Example^ !-- note", "||X.Example^"),
+        ] {
+            assert_eq!(
+                classify_adblock_line(with, false),
+                classify_adblock_line(without, false),
+                "{with}"
+            );
+        }
+        for whole in [
+            "||x.example^!-- note",
+            "||x.example^ -- note",
+            "||x.example^ !- note",
+            "||x.example^ !--- note",
+            "||x.example^ !--note",
+            "||x.example !-- note",
+            "|x.example^ !-- note",
+            "x.example^ !-- note",
+            "||localhost^ !-- note",
+            "||x.example.^ !-- note",
+            "||192.0.2.1^ !-- note",
+            "||x.example/ads^ !-- note",
+            "||x.example^/ads !-- note",
+            "||ads*.example.com^ !-- note",
+            "/^ad[0-9]+\\.example/ !-- note",
+            "example.org##.ad !-- note",
+            "||x.example^$badfilter !-- note",
+            "||x.example^$important,script !-- note",
+            "||x.example^ x !-- note",
+            "||bücher.example^ !-- note",
+        ] {
+            assert_eq!(strip_note(whole), whole);
+        }
+        assert_eq!(classify_adblock_line("!-- ||x.example^", false), Line::Skipped);
+    }
+
+    #[test]
+    fn a_noted_exception_cancels_a_block_of_its_own_feed_only() {
+        use crate::{BundleMatcher, BundlePurpose, Outcome, QueryCtx};
+        let block = || rule("||x.example^ !-- note");
+        let allow = rule("@@||x.example^ !-- note");
+        let outcome = |rules, feeds: &[u8]| {
+            let bundle = BundleMatcher::by_feed(BundlePurpose::Block, rules, feeds);
+            [&[&b"x"[..], b"example"][..], &[b"www", b"x", b"example"]]
+                .map(|name| bundle.match_name(name, &QueryCtx::default()).outcome)
+        };
+        assert_eq!(outcome(vec![block()], &[1]), [Outcome::Block, Outcome::Block]);
+        assert_eq!(
+            outcome(vec![block(), allow.clone()], &[1, 1]),
+            [Outcome::Exception, Outcome::Exception]
+        );
+        assert_eq!(
+            outcome(vec![block(), allow, block()], &[1, 1, 2]),
+            [Outcome::Block, Outcome::Block]
+        );
     }
 
     #[test]

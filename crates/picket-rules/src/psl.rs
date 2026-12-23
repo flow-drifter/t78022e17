@@ -830,8 +830,9 @@ impl PublicSuffixTrie {
     }
 
     /// True when a listed suffix may be one of the names a glob matches (its labels, most specific
-    /// first, `*` for any text inside one). It looks at what stands before a label's first star and
-    /// after its last, so it errs towards true; exceptions to a wildcard suffix count as suffixes.
+    /// first, `*` for any text inside one, or for one label or more where it is a whole label). It
+    /// looks at what stands before a label's first star and after its last, so it errs towards true;
+    /// exceptions to a wildcard suffix count as suffixes.
     pub fn may_hold_suffix(&self, labels: &[String]) -> bool {
         self.holds_suffix_below(0, labels)
     }
@@ -855,8 +856,11 @@ impl PublicSuffixTrie {
             }
             _ => child == label.as_bytes(),
         };
-        (start..start.saturating_add(cur.child_count()))
-            .any(|child| fits(self.node_label(child)) && self.holds_suffix_below(child, rest))
+        (start..start.saturating_add(cur.child_count())).any(|child| {
+            fits(self.node_label(child))
+                && (self.holds_suffix_below(child, rest)
+                    || (label == "*" && self.holds_suffix_below(child, labels)))
+        })
     }
 
     /// Zero-allocation [`PublicSuffixTrie::public_suffix`] directly on wire labels that hold no

@@ -360,7 +360,10 @@ async fn version_3_corrects_what_version_2_accepted() {
             ("name:com.example.kept".to_string(), name),
             ("name:com.gvgmall".to_string(), 3),
             (format!("regex:/{anchor}ad[^\\\\.]*\\.bigmir\\.net$/"), 1),
-            (format!("regex:/{anchor}ad\\.[^\\\\.]+\\.tbn\\.ru$/"), 1),
+            (
+                format!("regex:/{anchor}ad\\.[^\\\\.]+(\\.[^\\\\.]+)*\\.tbn\\.ru$/"),
+                1,
+            ),
         ]
     };
     assert_eq!(keys("mixed"), want("^", 2, 1));
@@ -446,6 +449,77 @@ async fn a_glob_that_lets_more_through_waits_for_approval() {
         })
         .await;
     }
+}
+
+/// Version 5 lets a star that is a whole label stand for several labels, and reads `||host^` with a
+/// `!--` note as that host: a block feed takes the corrected rules with the dates of the old ones
+/// and the lines as written, an allow bundle's feed waits for approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_5_corrects_what_version_4_accepted() {
+    const OLD: &str = r"/^tags\.[^\\.]+\.greylabeldelivery\.com$/";
+    const NEW: &str = r"regex:/^tags\.[^\\.]+(\.[^\\.]+)*\.greylabeldelivery\.com$/";
+    const NOTED: &str = "||videoads.kakao.com^\t!-- Daum news in page video";
+    const NAME: &str = "name:com.kakao.videoads";
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    for f in ["allowed", "blocked"] {
+        create_feed(
+            &c,
+            json!({"id": f, "name": f, "provider": "manual", "format": "adblock"}),
+        )
+        .await;
+        save_and_run(&c, f, 1, format!("tags.*.greylabeldelivery.com\n{NOTED}\n")).await;
+    }
+    put_bundle(&c, "passes", "allow", &["allowed"]).await;
+    put_bundle(&c, "stops", "block", &["blocked"]).await;
+    common::settled(&c).await;
+    for f in ["allowed", "blocked"] {
+        let mut recs = testkit::records(&c.state, f);
+        for r in &mut recs {
+            if r.raw == NOTED {
+                loose(r, NOTED);
+            } else {
+                r.key = OLD.into();
+            }
+        }
+        testkit::put(&c.state, f, None, recs).await.unwrap();
+        outdate(&c, f, 4).await;
+    }
+    let before = open(&c, "allowed");
+    let old = open(&c, "blocked");
+
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "blocked").await["status"], "accepted");
+    let blocked = open(&c, "blocked");
+    assert_eq!(blocked.keys().collect::<Vec<_>>(), [NAME, NEW]);
+    assert_eq!(history(&blocked[NEW]), history(&old[&format!("regex:{OLD}")]));
+    assert_eq!(
+        history(&blocked[NAME]),
+        history(&old[&format!("pattern:{NOTED}")])
+    );
+    let lines = testkit::records(&c.state, "blocked");
+    assert!(
+        lines.iter().any(|r| r.raw == NOTED && r.line_no == Some(2)),
+        "the line as written, note included"
+    );
+    let held = replayed(&c, "allowed").await;
+    assert_eq!(
+        (&held["status"], &held["gate"]),
+        (&json!("held"), &json!("parser_scope")),
+        "{held}"
+    );
+    let widened = held["parse"]["replay"]["widened_samples"].as_array().unwrap();
+    let mut lines: Vec<_> = widened.iter().map(|w| w["line"].as_str().unwrap()).collect();
+    lines.sort_unstable();
+    let noted = NOTED.replace('\t', r"\t");
+    assert_eq!(lines, ["tags.*.greylabeldelivery.com", noted.as_str()], "{held}");
+    assert_eq!(open(&c, "allowed"), before);
+    let (code, body) = parser_replay(&c, "allowed", json!({"approve": held["id"]})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    wait_until("the approved replay", || async {
+        let now = open(&c, "allowed");
+        now.contains_key(NEW) && now.contains_key(NAME)
+    })
+    .await;
 }
 
 /// An entry outside the file is corrected by its own line when that line can tell, with its
