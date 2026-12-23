@@ -1289,75 +1289,88 @@ async fn a_settings_edit_that_allows_more_waits_for_approval() {
     .await;
 }
 
-/// An import or the expiry sweep changes what an edit was reviewed against, so it is judged again
-/// and can be approved as it is now. The import, read with the new settings, does not make a later
-/// download pass for one the feed already reads so. The hold is the same in a lookup exclusion.
+/// While an edit of how a feed is read waits, an import is refused and told why: the edit's own run,
+/// or taking the edit back, would close what it added. Taking the edit back loses nothing, and after
+/// each way the wait can end an import is taken and stays.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_import_renews_a_held_settings_edit() {
+async fn an_import_is_refused_while_a_settings_edit_waits() {
     let (srv, body) = list_server().await;
     let c = core_with(Some(&srv), None).await;
-    let def = |domains_as: &str| {
-        let mut f = aggregate("f");
-        f["format_options"] = json!({"domains_as": domains_as, "bare_ips": "keep"});
+    let def = |id: &str, domains_as: &str| {
+        let mut f = aggregate(id);
+        f["format_options"] = json!({"domains_as": domains_as});
         f
     };
-    *body.lock().unwrap() = "one.example.com\ntwo.example.com\n".into();
-    create_feed(&c, def("exact")).await;
-    first_run(&c, "f").await;
-    put_bundle(&c, "unasked", "lookup_scope", &["f"]).await;
-    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
-        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
-        "scope": {"include_bundles": [], "exclude_bundles": ["unasked"]}});
-    common::bundles::put_entity(&c, "lookup-providers", "lp", lookup).await;
+    let feeds = ["back", "approved", "accepted"];
+    let names = |f: &str| open(&c, f).into_keys().collect::<Vec<_>>();
+    *body.lock().unwrap() = "old.example.com\none.example.com\n".into();
+    for f in feeds {
+        create_feed(&c, def(f, "exact")).await;
+        first_run(&c, f).await;
+    }
+    *body.lock().unwrap() = "one.example.com\n".into();
+    for f in feeds {
+        check_now(&c, f).await;
+    }
+    put_bundle(&c, "passes", "allow", &feeds).await;
     common::settled(&c).await;
-    update_feed(&c, "f", def("subdomains")).await;
-    let first = replayed(&c, "f").await;
-    assert_eq!(first["status"], "held", "{first}");
-    let scope = &first["parse"]["replay"]["scope"];
-    assert_eq!(
-        (&scope["excludes"], &scope["bundles"]),
-        (&json!(true), &json!(["unasked"]))
-    );
+    for f in feeds {
+        update_feed(&c, f, def(f, "subdomains")).await;
+        assert_eq!(replayed(&c, f).await["status"], "held");
+        let (before, n) = (open(&c, f), runs(&c, f).await);
+        let r = ui(&c, Method::POST, &format!("/feeds/{f}/import?mode=merge"))
+            .header("content-type", "text/plain")
+            .body("imported.example.com\n")
+            .send()
+            .await
+            .unwrap();
+        let (st, v) = (r.status(), r.json::<Value>().await.unwrap());
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("edit_waits")),
+            "{v}"
+        );
+        let why = v["error"]["message"].as_str().unwrap();
+        assert!(
+            why.contains("approve the change") && why.contains("take it back"),
+            "{why}"
+        );
+        assert_eq!((open(&c, f), runs(&c, f).await), (before, n));
+    }
 
-    merge(&c, "f", "imported.example.com\n").await;
-    let waits = |old: Value| {
-        let c = &c;
-        async move {
-            wait_until("the edit judged again", || async {
-                let status = parser_status(c, "f").await;
-                status["state"] == "held" && status["replay"]["id"] != old
-            })
-            .await;
-            parser_status(c, "f").await["replay"]["id"].clone()
-        }
-    };
-    let second = waits(first["id"].clone()).await;
-    *body.lock().unwrap() = "one.example.com\ntwo.example.com\nthree.example.com\n".into();
-    check_now(&c, "f").await;
-    let download = newest_run(&c, "f").await;
-    assert_eq!(
-        (&download["kind"], &download["status"], &download["gate"]),
-        (&json!("download"), &json!("held"), &json!("parser_scope")),
-        "{download}"
-    );
-    age_hold(&c, "f").await;
-    check_now(&c, "f").await;
-    assert_eq!(
-        newest_run(&c, "f").await["id"],
-        download["id"],
-        "no wait confirms it"
-    );
-    assert_eq!(open(&c, "f")["name:com.example.one"].flags, 1);
-
-    let (code, _) = parser_replay(&c, "f", json!({"approve": first["id"]})).await;
-    assert_eq!(code, StatusCode::CONFLICT);
-    let (code, answer) = parser_replay(&c, "f", json!({"approve": second})).await;
+    update_feed(&c, "back", def("back", "exact")).await;
+    let run = parser_status(&c, "approved").await["replay"]["id"].clone();
+    let (code, answer) = parser_replay(&c, "approved", json!({"approve": run})).await;
     assert_eq!(code, StatusCode::OK, "{answer}");
-    wait_until("the approved edit", || async {
-        open(&c, "f")["name:com.example.one"].flags == 3 && !c.state.feeds.is_busy("f")
-    })
-    .await;
-    assert_eq!(parser_status(&c, "f").await, Value::Null);
+    *body.lock().unwrap() = "one.example.com\nnext.example.com\n".into();
+    check_now(&c, "accepted").await;
+    let download = newest_run(&c, "accepted").await;
+    assert_eq!(
+        (&download["kind"], &download["status"]),
+        (&json!("download"), &json!("held"))
+    );
+    let path = format!("/feeds/accepted/runs/{}/accept", download["id"]);
+    let r = ui(&c, Method::POST, &path)
+        .json(&json!({"blob": download["blob"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    for (f, kept) in [
+        ("back", &["name:com.example.old", "name:com.example.one"][..]),
+        ("approved", &["name:com.example.one"]),
+        ("accepted", &["name:com.example.next", "name:com.example.one"]),
+    ] {
+        wait_until("the wait to end", || async {
+            parser_status(&c, f).await.is_null() && !c.state.feeds.is_busy(f)
+        })
+        .await;
+        assert_eq!(names(f), kept, "{f}");
+        merge(&c, f, "imported.example.com\n").await;
+        check_now(&c, f).await;
+        assert!(names(f).contains(&"name:com.example.imported".to_string()), "{f}");
+    }
+    assert!(names("back").contains(&"name:com.example.old".to_string()));
 }
 
 /// A feed of imports alone keeps them as they were read, whatever its settings say since: what

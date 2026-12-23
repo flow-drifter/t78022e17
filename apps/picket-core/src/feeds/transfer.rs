@@ -1630,6 +1630,9 @@ fn provider_import_refusal(
                     .into(),
         }));
     }
+    if super::store::format_edit_waits(c, feed, binding.format, &binding.format_options)? {
+        return Ok(Some(SaveError::EditWaits));
+    }
     if binding.format == FeedFormat::Suricata
         && crate::config::store::load_feed(c, feed)?
             .is_none_or(|d| !d.is_manual() && d.modes.suricata.mode == Mode::Replace)
@@ -2116,6 +2119,24 @@ mod tests {
         refused(check(&tx, None, misp), "MISP list type changed");
         refused(check(&tx, Some("cidr"), misp), "MISP list type changed");
         refused(check(&tx, Some("string"), FeedFormat::Plain), "format");
+        let read_as = |format: FeedFormat| {
+            let def = FeedDef {
+                format,
+                ..FeedDef::default()
+            };
+            serde_json::to_string(&crate::feeds::types::IngestParams::of(&def)).unwrap()
+        };
+        for (format, waits) in [(FeedFormat::Plain, true), (misp, false)] {
+            tx.execute(
+                "UPDATE feed_runs SET params_json = ?1 WHERE id = 10",
+                [read_as(format)],
+            )
+            .unwrap();
+            match waits {
+                true => refused(check(&tx, Some("string"), misp), "waits"),
+                false => assert_eq!(check(&tx, Some("string"), misp).unwrap(), None),
+            }
+        }
         tx.execute("UPDATE feed_runs SET parse_json = NULL WHERE id = 10", [])
             .unwrap();
         assert_eq!(check(&tx, None, misp).unwrap(), None, "a null summary: no type");

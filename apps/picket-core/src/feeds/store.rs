@@ -1316,6 +1316,27 @@ pub(super) fn blob_to_reingest(
     }
 }
 
+/// True when the feed's accepted file was read with another format or other format options than
+/// `format` and `options`, the feed's own: an edit of them waits, runs or was rejected. An import
+/// read with the new ones would leave entries of both, which the file replaces once the edit is
+/// applied or taken back.
+pub(super) fn format_edit_waits(
+    c: &Connection,
+    feed: &str,
+    format: crate::config::model::FeedFormat,
+    options: &crate::config::model::FormatOptions,
+) -> rusqlite::Result<bool> {
+    let sql = format!(
+        "SELECT params_json FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted' AND {SOURCE_KINDS_SQL}
+         ORDER BY id DESC LIMIT 1"
+    );
+    let read: Option<String> = c.query_row(&sql, [feed], |r| r.get(0)).optional()?.flatten();
+    let read: Option<IngestParams> = read.and_then(|s| serde_json::from_str(&s).ok());
+    Ok(read.is_some_and(|p| {
+        !crate::config::model::FormatOptions::reads_alike(p.format, &p.format_options, format, options)
+    }))
+}
+
 /// The latest applied run of what the provider served, whose total the update gates compare the
 /// next download with. A replay is none: it also counts what was imported since.
 pub(super) fn latest_provider_source(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {

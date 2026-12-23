@@ -1031,6 +1031,12 @@ pub(super) fn import_binding_refusal(
             "the feed's format or format_options changed after the import was received",
         ));
     }
+    // Edited away and back while the import waited for its run.
+    if store::format_edit_waits(db, &row.feed, format, options)? {
+        return Ok(Some(
+            "an edit of the feed's format or format_options waits since the import was received",
+        ));
+    }
     if format == FeedFormat::Suricata && suricata_mode == Mode::Replace {
         return Ok(Some(
             "the feed's modes.suricata changed to replace after the import was received",
