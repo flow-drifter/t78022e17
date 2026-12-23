@@ -353,7 +353,7 @@ function ownRuleReason(feedName: string): string {
 }
 
 function allowBundleReason(feedName: string, bundle: BundleDef): string {
-  return `This profile now uses the allow bundle ${escapeControl(bundle.name || bundle.id || "")}, which also holds ${escapeControl(feedName)}: a block line there allows the name.`;
+  return `The profiles that use the allow bundle ${escapeControl(bundle.name || bundle.id || "")} changed. It also holds ${escapeControl(feedName)}, and a block line there allows the name. Review the updated reach before saving.`;
 }
 
 /** Why the destination under review is no longer offered; null when it isn't for what the lists say. */
@@ -518,13 +518,12 @@ function RuleReachSummary({
         const users = reach.profiles
           .filter(({ profile }) => ((block ? profile.block : profile.allow) ?? []).includes(bundle.id ?? ""))
           .map(({ profile }) => profile);
-        if (users.length === 0) return null;
         return (
           <FactList
             key={bundle.id}
             rows={[
               { label: block ? "Block bundle" : "Allow bundle", value: escapeControl(bundle.name || bundle.id || "") },
-              { label: "Used by", value: profileListText(users) },
+              { label: block ? "Blocks the name for" : "Used by", value: users.length ? profileListText(users) : "No profiles" },
             ]}
           />
         );
@@ -807,7 +806,9 @@ async function recheckBlockBeforeSubmit(opts: {
   reviewed: ReviewedSnapshot;
   activeChoice: ManualRuleDestination;
 }): Promise<void> {
-  if (opts.action !== "block" || !opts.log?.profile) return;
+  const elsewhere = opts.activeChoice.reach.elsewhere;
+  const rewriteLog = opts.ruleType === "dns" && opts.log?.profile ? opts.log : undefined;
+  if (opts.action !== "block" || (!rewriteLog && elsewhere.length === 0)) return;
   let freshProfiles: ProfileDef[];
   try {
     freshProfiles = await opts.qc.query({
@@ -820,11 +821,13 @@ async function recheckBlockBeforeSubmit(opts: {
     throw new Error(escapeControl(errorMessage(e)), { cause: e });
   }
   const freshProfile = freshProfiles.find((p) => p.id === opts.log?.profile);
-  const allowing = opts.activeChoice.reach.elsewhere.find(({ bundle }) =>
-    (freshProfile?.allow ?? []).includes(bundle.id ?? ""),
-  );
-  if (allowing) throw new Error(allowBundleReason(opts.reviewed.feedName, allowing.bundle));
-  if (opts.ruleType !== "dns") return;
+  // Core compares which profiles are reached, not whether the line blocks or allows for each.
+  const changed = elsewhere.find(({ bundle, profiles }) => {
+    const users = freshProfiles.filter((p) => (p.allow ?? []).includes(bundle.id ?? ""));
+    return users.length !== profiles.length || users.some((u) => !profiles.some((p) => p.id === u.id));
+  });
+  if (changed) throw new Error(allowBundleReason(opts.reviewed.feedName, changed.bundle));
+  if (!rewriteLog) return;
   const key = makeRewriteExplainKey(opts.cleanName, freshProfile, opts.log);
   let explanations: Record<string, Explanation | undefined>;
   try {
@@ -833,7 +836,7 @@ async function recheckBlockBeforeSubmit(opts: {
     throw new Error(formatRewriteExplainError(e, opts.bundles), { cause: e });
   }
   opts.qc.setQueryData(qk.bundleRewritePrecedence(key), explanations);
-  const rewrite = findActiveLiveRewrite(freshProfile, opts.bundles, opts.feeds, explanations, opts.log.qtype);
+  const rewrite = findActiveLiveRewrite(freshProfile, opts.bundles, opts.feeds, explanations, rewriteLog.qtype);
   const stopped = blockStoppedBy(opts.activeChoice, freshProfile?.block ?? [], explanations, rewrite);
   if (stopped === "own_rule") throw new Error(ownRuleReason(opts.reviewed.feedName));
   if (stopped === "rewrite" && rewrite) {
