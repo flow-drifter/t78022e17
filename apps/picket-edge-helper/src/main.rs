@@ -58,6 +58,15 @@ enum Command {
         #[arg(long, default_value = DEFAULT_SOCKET)]
         socket: PathBuf,
     },
+    /// Uninstall, with the service stopped: remove Picket's firewall rules, chains and ipsets from
+    /// the kernel. Run by `picket-edge-update uninstall`.
+    Remove {
+        /// <helper_dir>, whose rules.json names the protected interfaces.
+        #[arg(long)]
+        state_dir: PathBuf,
+        #[arg(long, default_value = DEFAULT_SOCKET)]
+        socket: PathBuf,
+    },
     /// Local DNS recovery without core or the UniFi controller: `on` lets port-53 traffic skip
     /// every nat rule (UniFi's and Picket's DNS redirects included) until `off` (kept across
     /// restarts).
@@ -165,6 +174,7 @@ fn main() -> ExitCode {
         } => run(&state_dir, &socket, &edge_user, socket_group.as_deref()),
         Command::Disable { socket } => control(&socket, "disable"),
         Command::Enable { socket } => control(&socket, "enable"),
+        Command::Remove { state_dir, socket } => remove(&state_dir, &socket),
         Command::DnsBypass { state, socket } => control(
             &socket,
             match state {
@@ -261,6 +271,19 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
             Err(e) => eprintln!("warning: could not check for the Picket egress guard: {e}"),
         }
     }
+    Ok(())
+}
+
+fn remove(state_dir: &Path, socket: &Path) -> anyhow::Result<()> {
+    if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+        bail!("the helper is running and would put its rules back; stop picket-edge-helper.service first");
+    }
+    let b = Arc::new(RealBackend::new(state_dir.to_path_buf()));
+    let left = Engine::new(b, Shared::new()).remove();
+    if !left.is_empty() {
+        bail!("not everything could be removed: {}", left.join("; "));
+    }
+    println!("removed Picket's firewall rules, chains and ipsets");
     Ok(())
 }
 

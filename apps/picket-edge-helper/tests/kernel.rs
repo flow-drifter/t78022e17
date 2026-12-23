@@ -1112,4 +1112,22 @@ fn unifi_layouts() {
     for f in Family::BOTH {
         assert_jumps_above_block_all(&rules(&b, f, WAN));
     }
+
+    // remove, as uninstall runs it: no chain, jump or set of Picket's is left, twice.
+    e.dns_bypass(true);
+    for _ in 0..2 {
+        assert_eq!(
+            Engine::new(b.clone(), Shared::new()).remove(),
+            Vec::<String>::new()
+        );
+        for f in Family::BOTH {
+            for t in [TableName::Filter, TableName::Nat] {
+                assert!(!b.save(f, t).unwrap().contains("PICKET"), "{f:?} {t:?}");
+            }
+        }
+        for set in ["picket-g4", "picket-g6", "picket4-br0", "picket6-br10"] {
+            assert!(b.ipset_header(set).unwrap().is_none(), "{set}");
+        }
+        assert!(b.ipset_header("UBIOS_GRP_iot").unwrap().is_some());
+    }
 }
