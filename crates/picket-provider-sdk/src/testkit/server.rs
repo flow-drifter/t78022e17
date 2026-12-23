@@ -65,6 +65,11 @@ pub enum ReplyBody {
         chunk: Bytes,
         release: CancellationToken,
     },
+    /// The whole response, its status and headers too, after the test releases it.
+    Held {
+        chunk: Bytes,
+        release: CancellationToken,
+    },
     /// Compressed with gzip and sent with `Content-Encoding: gzip`.
     Gzip(Bytes),
     /// `chunk` bytes, `count` times, `delay` apart.
@@ -98,6 +103,15 @@ impl Reply {
         self
     }
 
+    /// Sends nothing of this reply, not even its status, until `release` is cancelled.
+    pub fn held(mut self, release: &CancellationToken) -> Self {
+        if let ReplyBody::Bytes(chunk) = self.body {
+            let release = release.clone();
+            self.body = ReplyBody::Held { chunk, release };
+        }
+        self
+    }
+
     pub fn gzip(mut self) -> Self {
         if let ReplyBody::Bytes(b) = self.body {
             self.body = ReplyBody::Gzip(b);
@@ -125,7 +139,10 @@ impl Drop for TestServer {
 }
 
 impl TestServer {
-    /// Starts a server for `hosts`, answering every request with `handler`.
+    /// Starts a server for `hosts`, answering every request with `handler`. It runs on a worker of
+    /// the test's runtime, so it must not block: a blocked worker can leave nobody polling the
+    /// runtime's I/O, which stalls every connection. To delay an answer, use [`Reply::held`] or a
+    /// [`ReplyBody`] that waits.
     pub async fn start(hosts: &[&str], handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> Self {
         Self::start_inner(hosts, Arc::new(handler)).await
     }
@@ -245,6 +262,10 @@ async fn serve(
     }
     let body: BoxBody = match reply.body {
         ReplyBody::Bytes(bytes) => Full::new(bytes).boxed_unsync(),
+        ReplyBody::Held { chunk, release } => {
+            release.cancelled().await;
+            Full::new(chunk).boxed_unsync()
+        }
         ReplyBody::Gated { chunk, release } => {
             let stream = futures_util::stream::once(async move {
                 release.cancelled().await;
