@@ -10,7 +10,7 @@ import { useAppendFeedLines, useFeedFile, useFeedStatuses } from "@/api/queries/
 import type { BundlePurpose } from "@/api/schema";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
-import { hostMappingRewrites, outcomeName } from "@/features/check/preview";
+import { hostMappingRewrites, outcomeName, underZone } from "@/features/check/preview";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
@@ -20,7 +20,7 @@ import { mapWriteError } from "./write-feedback";
 export type PermanentRuleType = "dns" | "ip";
 
 export type PermanentRuleLogContext = Partial<
-  Pick<LogRecord, "profile" | "reason" | "decision" | "qtype" | "source_addr" | "device" | "ctag">
+  Pick<LogRecord, "profile" | "reason" | "decision" | "qname" | "qtype" | "source_addr" | "device" | "ctag">
 >;
 
 export interface ManualRuleDestination {
@@ -37,14 +37,14 @@ export interface ActiveLiveRewrite {
   bundleName: string;
   index: number;
   kind: "rewrite" | "host_mapping";
-  /** Per bundle, the feeds with an exception for the name, which cancels a block they'd add. */
-  exempt: ReadonlyMap<string, ReadonlySet<string>>;
   feedName?: string;
 }
 
 export interface LivePermanentRuleResolution {
   choices: ManualRuleDestination[];
   overridden: ManualRuleDestination[];
+  /** Destinations whose own exception or `$badfilter` rule would cancel the new block. */
+  cancelled: ManualRuleDestination[];
   rewrite: ActiveLiveRewrite | null;
 }
 
@@ -214,11 +214,9 @@ function findActiveLiveRewrite(
 ): ActiveLiveRewrite | null {
   const blockOrder = profile?.block ?? [];
   const blockResponseType = profile?.block_response?.type ?? "null_ip";
-  const exempt = new Map<string, ReadonlySet<string>>();
   for (const [index, bundleId] of blockOrder.entries()) {
     const res = Object.hasOwn(explanations, bundleId) ? explanations[bundleId] : undefined;
     if (!res) continue;
-    exempt.set(bundleId, new Set(res.matches.filter((m) => m.rule.startsWith("@@")).map((m) => m.feed)));
     // Keep scanning past `block` outcomes so destinations in a later rewriting bundle stay
     // excluded (matching `ui/console/query.tsx`).
     const rewriteKind = activeRewriteKind(blockResponseType, qtype, res.outcome);
@@ -230,26 +228,29 @@ function findActiveLiveRewrite(
       bundleName: bundles.find((b) => b.id === bundleId)?.name || bundleId,
       index,
       kind: rewriteKind,
-      exempt,
       feedName: feedId ? (feeds.find((f) => f.id === feedId)?.name || feedId) : undefined,
     };
   }
   return null;
 }
 
-function beatsActiveRewrite(
+/** What stops a block added to `choice` from blocking the name in the profile's block order, if anything. */
+function blockStoppedBy(
   choice: ManualRuleDestination,
   blockOrder: readonly string[],
-  rewrite: ActiveLiveRewrite,
-): boolean {
-  return choice.reach.bundles.some((b) => {
-    if (!b.id) return false;
-    const idx = blockOrder.indexOf(b.id);
-    if (idx < 0 || rewrite.exempt.get(b.id)?.has(choice.feed.id)) return false;
-    // Inside a single bundle, `$dnsrewrite` runs before network block rules, whereas network
-    // block rules run before host-IP mappings (crates/picket-rules/src/matcher.rs).
-    return rewrite.kind === "host_mapping" ? idx <= rewrite.index : idx < rewrite.index;
-  });
+  explanations: Readonly<Record<string, Explanation | undefined>>,
+  rewrite: ActiveLiveRewrite | null,
+): "own_rule" | "rewrite" | null {
+  const holding = choice.reach.bundles.map((b) => b.id ?? "").filter((id) => blockOrder.includes(id));
+  const standing = holding.filter(
+    (id) => !(Object.hasOwn(explanations, id) && explanations[id]?.block_cancelled_in.includes(choice.feed.id)),
+  );
+  if (holding.length > 0 && standing.length === 0) return "own_rule";
+  if (!rewrite) return null;
+  // Inside a single bundle, `$dnsrewrite` runs before network block rules, whereas network
+  // block rules run before host-IP mappings (crates/picket-rules/src/matcher.rs).
+  const last = rewrite.kind === "host_mapping" ? rewrite.index : rewrite.index - 1;
+  return standing.some((id) => blockOrder.indexOf(id) <= last) ? null : "rewrite";
 }
 
 /**
@@ -295,8 +296,8 @@ export function eligibleLiveManualFeeds(
 }
 
 /**
- * Resolves manual Adblock feed destinations for a permanent rule, partitioning destinations that
- * beat an active rewrite in block-bundle order from those the rewrite still overrides.
+ * Resolves manual Adblock feed destinations for a permanent rule, setting apart those where a block
+ * would not block the name: an active rewrite is read first, or the feed's own rules cancel it.
  */
 export function resolveLivePermanentRuleDestinations(opts: {
   feeds: readonly FeedDef[];
@@ -320,19 +321,21 @@ export function resolveLivePermanentRuleDestinations(opts: {
     { ruleType, suggestedFeed: opts.suggestedFeed },
   );
   if (opts.action !== "block" || ruleType !== "dns" || !opts.log?.profile || !opts.explanations) {
-    return { choices: all, overridden: [], rewrite: null };
+    return { choices: all, overridden: [], cancelled: [], rewrite: null };
   }
   const profile = opts.profiles.find((p) => p.id === opts.log?.profile);
   const rewrite = findActiveLiveRewrite(profile, opts.bundles, opts.feeds, opts.explanations, opts.log.qtype);
-  if (!rewrite) return { choices: all, overridden: [], rewrite: null };
   const blockOrder = profile?.block ?? [];
   const choices: ManualRuleDestination[] = [];
   const overridden: ManualRuleDestination[] = [];
+  const cancelled: ManualRuleDestination[] = [];
   for (const choice of all) {
-    if (beatsActiveRewrite(choice, blockOrder, rewrite)) choices.push(choice);
-    else overridden.push(choice);
+    const stopped = blockStoppedBy(choice, blockOrder, opts.explanations, rewrite);
+    if (stopped === "own_rule") cancelled.push(choice);
+    else if (stopped === "rewrite") overridden.push(choice);
+    else choices.push(choice);
   }
-  return { choices, overridden, rewrite };
+  return { choices, overridden, cancelled, rewrite };
 }
 
 function rewriteSourceLabel(rewrite: ActiveLiveRewrite): string {
@@ -354,6 +357,20 @@ function rewriteBlockedReason(rewrite: ActiveLiveRewrite): string {
 function rewriteOverriddenChoiceReason(rewrite: ActiveLiveRewrite, feedName: string): string {
   const noun = rewriteRuleNoun(rewrite);
   return `The ${noun} in ${rewriteSourceLabel(rewrite)} now takes precedence over ${escapeControl(feedName)}. Edit that ${noun} instead.`;
+}
+
+function ownRuleReason(feedName: string): string {
+  return `${escapeControl(feedName)} has an exception or $badfilter rule for this name, which cancels a block added to the same feed. Edit that rule instead.`;
+}
+
+/** Why the destination under review is no longer offered; null when it isn't for what the lists say. */
+function lostChoiceReason(
+  reviewed: ReviewedSnapshot,
+  { overridden, cancelled, rewrite }: LivePermanentRuleResolution,
+): string | null {
+  const among = (list: readonly ManualRuleDestination[]) => list.some((c) => c.feed.id === reviewed.feedId);
+  if (rewrite && among(overridden)) return rewriteOverriddenChoiceReason(rewrite, reviewed.feedName);
+  return among(cancelled) ? ownRuleReason(reviewed.feedName) : null;
 }
 
 function rewriteHintText(rewrite: ActiveLiveRewrite): string {
@@ -385,7 +402,10 @@ function formatRewriteExplainError(err: unknown, bundles: readonly BundleDef[]):
 }
 
 interface RewriteExplainKey {
+  /** The name that was asked for or answered, which the rule is meant to block. */
   name: string;
+  /** The name in the rule: the same, or a parent the operator chose. */
+  block: string;
   profile: string;
   bundles: string;
   blockResponse: string;
@@ -395,13 +415,16 @@ interface RewriteExplainKey {
   ctag: string;
 }
 
+const ruleCase = (name: string) => name.replace(/\.$/, "").toLowerCase();
+
 function makeRewriteExplainKey(
   name: string,
   profile: ProfileDef | undefined,
   log: PermanentRuleLogContext | undefined,
 ): RewriteExplainKey {
   return {
-    name: name.toLowerCase(),
+    name: log?.qname && underZone(log.qname, name) ? ruleCase(log.qname) : ruleCase(name),
+    block: ruleCase(name),
     profile: log?.profile ?? "",
     bundles: orderedBlockBundles(profile).join(","),
     blockResponse: profile?.block_response?.type ?? "null_ip",
@@ -415,6 +438,7 @@ function makeRewriteExplainKey(
 function explainQueryParamsOf(key: RewriteExplainKey) {
   return {
     name: key.name,
+    ...(key.block !== key.name ? { block: key.block } : {}),
     ...(key.qtype ? { qtype: key.qtype } : {}),
     ...(key.device ? { client: key.device } : {}),
     ...(key.sourceAddr ? { source_addr: key.sourceAddr } : {}),
@@ -585,12 +609,15 @@ function unavailableRuleReason(opts: {
   suggestedFeed?: string;
   rewrite: ActiveLiveRewrite | null;
   overriddenCount: number;
+  cancelled: readonly ManualRuleDestination[];
 }): string {
   if (!opts.safe) return "This name cannot be added as a rule.";
   if (opts.loading) return "Loading manual feeds…";
   if (opts.checkingRewrite) return "Checking active rewrite rules…";
   if (opts.explainError) return opts.explainError;
   if (opts.block && opts.rewrite && opts.overriddenCount > 0) return rewriteBlockedReason(opts.rewrite);
+  const cancelled = opts.cancelled[0];
+  if (cancelled) return ownRuleReason(cancelled.feed.name || cancelled.feed.id);
   if (!opts.hasLog) {
     return opts.suggestedFeed
       ? `No compatible enabled manual Adblock feed (including ${escapeControl(opts.suggestedFeed)}) is attached to an active profile.`
@@ -813,7 +840,9 @@ async function recheckBlockRewriteBeforeSubmit(opts: {
   }
   opts.qc.setQueryData(qk.bundleRewritePrecedence(key), explanations);
   const rewrite = findActiveLiveRewrite(freshProfile, opts.bundles, opts.feeds, explanations, opts.log.qtype);
-  if (rewrite && !beatsActiveRewrite(opts.activeChoice, freshProfile?.block ?? [], rewrite)) {
+  const stopped = blockStoppedBy(opts.activeChoice, freshProfile?.block ?? [], explanations, rewrite);
+  if (stopped === "own_rule") throw new Error(ownRuleReason(opts.reviewed.feedName));
+  if (stopped === "rewrite" && rewrite) {
     throw new Error(rewriteOverriddenChoiceReason(rewrite, opts.reviewed.feedName));
   }
 }
@@ -1121,9 +1150,9 @@ export function LivePermanentRule({
     Boolean(explainKey.bundles);
   const { checkingRewrite, explainError, explanations } = useRewritePrecedence(explainKey, bundles, needsRewriteCheck);
 
-  const resolved =
+  const resolved: LivePermanentRuleResolution =
     checkingRewrite || explainError !== null
-      ? { choices: [] as ManualRuleDestination[], overridden: [] as ManualRuleDestination[], rewrite: null }
+      ? { choices: [], overridden: [], cancelled: [], rewrite: null }
       : resolveLivePermanentRuleDestinations({
           feeds,
           bundles,
@@ -1135,7 +1164,7 @@ export function LivePermanentRule({
           explanations,
           suggestedFeed,
         });
-  const { choices, overridden, rewrite } = resolved;
+  const { choices, overridden, cancelled, rewrite } = resolved;
 
   // When a confirmation panel is open, pin the reviewed destination rather than silently switching
   // to another feed if background refreshes invalidate the chosen one.
@@ -1143,10 +1172,7 @@ export function LivePermanentRule({
   const existingState = useExistingFeedRuleCheck(activeChoice?.feed.id, line, opened);
   const reachChanged = hasReachChanged(reviewed, activeChoice);
   const loading = feedsQuery.isPending || bundlesQuery.isPending || profilesQuery.isPending;
-  const overriddenReason =
-    reviewed && !activeChoice && rewrite && overridden.some((c) => c.feed.id === reviewed.feedId)
-      ? rewriteOverriddenChoiceReason(rewrite, reviewed.feedName)
-      : null;
+  const overriddenReason = reviewed && !activeChoice ? lostChoiceReason(reviewed, resolved) : null;
 
   const unavailable = !safe || (!reviewed && (checkingRewrite || explainError !== null || !activeChoice));
   if (unavailable) {
@@ -1163,6 +1189,7 @@ export function LivePermanentRule({
           suggestedFeed,
           rewrite,
           overriddenCount: overridden.length,
+          cancelled,
         })}
       >
         {actionCopy.icon}

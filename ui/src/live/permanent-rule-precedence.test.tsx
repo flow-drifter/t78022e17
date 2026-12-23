@@ -28,6 +28,7 @@ function makeExplanation(
   name: string,
   outcome: unknown,
   matches: Explanation["matches"] = [],
+  blockCancelledIn: string[] = [],
 ): Explanation {
   return {
     bundle,
@@ -38,6 +39,7 @@ function makeExplanation(
     feed_runs: {},
     represents: { kind: "current_feeds", head: null, built_at: null },
     matches,
+    block_cancelled_in: blockCancelledIn,
   };
 }
 
@@ -186,18 +188,49 @@ describe("live permanent-rule rewrite precedence model (#1102)", () => {
       explanations: {
         "block-common": makeExplanation("block-common", "search.example.com", "none", [
           { feed: "manual-block", line: 1, role: "also_matched", rule: "@@||search.example.com^" },
-        ]),
+        ], ["manual-block"]),
         "block-kids": rewriteExplain,
         "block-late": makeExplanation("block-late", "search.example.com", "none"),
       },
     });
     expect(exempt.choices.map((c) => c.feed.id)).toEqual(["canaries"]);
-    expect(exempt.overridden.map((c) => c.feed.id)).toEqual([
-      "manual-block",
-      "kids-video",
-      "kids-social",
-      "late-manual",
-    ]);
+    expect(exempt.cancelled.map((c) => c.feed.id)).toEqual(["manual-block"]);
+    expect(exempt.overridden.map((c) => c.feed.id)).toEqual(["kids-video", "kids-social", "late-manual"]);
+
+    // An exception that a `$badfilter` cancels is not in force: Core names no feed, and the feed is offered.
+    const off = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "none", [
+          { feed: "manual-block", line: 1, role: { overridden: "badfilter" }, rule: "@@||search.example.com^" },
+        ]),
+        "block-kids": rewriteExplain,
+      },
+    });
+    expect(off.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries"]);
+    expect(off.cancelled).toEqual([]);
+
+    // Without a rewrite too, a feed whose own rules cancel the block in every bundle of the profile is left out.
+    const noRewrite = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log: { ...log, decision: "allow" },
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "none", [], ["manual-block"]),
+        "block-kids": makeExplanation("block-kids", "search.example.com", "none"),
+      },
+    });
+    expect(noRewrite.rewrite).toBeNull();
+    expect(noRewrite.choices.map((c) => c.feed.id)).toEqual(["canaries", "kids-video", "kids-social", "late-manual"]);
+    expect(noRewrite.cancelled.map((c) => c.feed.id)).toEqual(["manual-block"]);
 
     // An earlier bundle already blocking keeps earlier destinations eligible and still excludes rewriting/later ones.
     const earlierBlock = resolveLivePermanentRuleDestinations({
@@ -512,7 +545,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
   it("rechecks precedence on submit if profile block order or earlier exceptions change, and transitions back to disabled on Cancel", async () => {
     const { feeds, bundles } = makeFixtureEntities();
     let kidsBlockOrder = ["block-common", "block-kids"];
-    let commonMatches: Explanation["matches"] = [];
+    let commonCancels: string[] = [];
 
     const api = mockApi([
       { method: "GET", path: "/feeds", body: () => ({ items: feeds, next_cursor: null }) },
@@ -531,7 +564,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "GET",
         path: "/bundles/block-common/explain",
-        body: () => makeExplanation("block-common", "search.example.com", "none", commonMatches),
+        body: () => makeExplanation("block-common", "search.example.com", "none", [], commonCancels),
       },
       {
         method: "GET",
@@ -614,12 +647,37 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
     fireEvent.click(screen.getByRole("button", { name: "Block" }));
     expect(await screen.findByRole("button", { name: "Add block rule" })).toBeEnabled();
 
-    commonMatches = [{ feed: "manual-block", line: 1, role: "also_matched", rule: "@@||search.example.com^" }];
+    commonCancels = ["manual-block"];
     fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      /The rewrite rule in Video sites \(Kids: video and social\) now takes precedence over Manual block/,
+      /Manual block has an exception or \$badfilter rule for this name, which cancels a block added to the same feed/,
     );
     expect(api.calls.some((c: Call) => c.method === "POST")).toBe(false);
+  });
+
+  it("says why the only manual feed won't work when its own exception lets an allowed name pass (#1768)", async () => {
+    const { feeds, bundles } = makeFixtureEntities();
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds.filter((f) => f.id === "manual-block"), next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [{ id: "kids", name: "Kids", allow: [], block: ["block-common"] }], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: makeExplanation("block-common", "search.example.com", "none", [], ["manual-block"]),
+      },
+    ]);
+    render(
+      <LiveProvider queryClient={makeQueryClient({ retry: false })}>
+        <LivePermanentRule action="block" name="search.example.com" log={{ profile: "kids", decision: "allow", qtype: "A" }} />
+      </LiveProvider>,
+    );
+    await waitFor(() => {
+      const button = screen.getByRole("button", { name: "Block" });
+      act(() => button.focus());
+      expect(screen.getByRole("tooltip")).toHaveTextContent(/Manual block has an exception or \$badfilter rule for this name/);
+    });
+    expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("skips 404 bundles during Explain and fails closed when Explain returns a server error", async () => {

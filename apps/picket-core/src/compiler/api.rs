@@ -14,7 +14,7 @@
 //!
 //! Text from feeds (rule text) is returned as data; the UI renders it as text only (core.md §12).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use axum::Json;
@@ -25,8 +25,12 @@ use rusqlite::OptionalExtension;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::source::View;
+use super::source::{LocalByFeed, Row, View};
 use super::spec::{self, Spec};
+use picket_rules::Role;
+use picket_rules::classify::{Item, Line};
+use picket_rules::formats::{Format, ReadOptions, parse_line_with};
+
 use crate::entries::{Entries, EntrySource, HEAD};
 use crate::logs::replay::Value;
 use crate::scheduler::Priority;
@@ -311,6 +315,8 @@ pub struct ExplainQuery {
     /// What `name` is: a CNAME or service target can be spelled like an address (`1.2.3.4`), and IP
     /// rules don't apply to it. Without it, text that reads as an address is one.
     pub value_type: Option<ExplainValueType>,
+    /// The name in the line that `block_cancelled_in` judges: `name` (the default) or a parent.
+    pub block: Option<String>,
     /// The query type (default A).
     pub qtype: Option<String>,
     /// The client's address ($client).
@@ -357,6 +363,10 @@ pub struct Explanation {
     pub outcome: serde_json::Value,
     pub step: Option<String>,
     pub matches: Vec<ExplainMatch>,
+    /// Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the
+    /// name) would not block the name, since an exception or a `$badfilter` rule of the same feed
+    /// that is in force cancels it. Empty for an address.
+    pub block_cancelled_in: Vec<String>,
     /// The feed runs read (the feeds as they stand now, or the version's with `head=`).
     pub feed_runs: BTreeMap<String, i64>,
     /// Whether the bundle's currently built version already holds the evaluated content.
@@ -1093,6 +1103,48 @@ fn load_explain_target(
     }
 }
 
+/// The feeds of a block bundle whose own rules would cancel `||block^` for `name` if it were added
+/// to them: the reference matcher's answer with the line in each feed that has an exception or a
+/// `$badfilter` rule among `rows`, the bundle's rules that can meet the name.
+fn cancelled_blocks(
+    name: &str,
+    block: &str,
+    rows: &[Row],
+    local: &LocalByFeed,
+    ctx: &picket_rules::QueryCtx<'_>,
+) -> Vec<String> {
+    // A feed takes some names only with this option, and reads the line the same way then.
+    let read = ReadOptions {
+        literal_punycode: true,
+        ..ReadOptions::default()
+    };
+    let block = match parse_line_with(Format::Adblock, read, &format!("||{block}^"), false) {
+        Line::Items(items) => items.into_iter().find_map(|i| match i {
+            Item::Rule(r) => Some(r),
+            _ => None,
+        }),
+        _ => None,
+    };
+    let Some(block) = block else { return vec![] };
+    let mut with: Vec<Row> = rows
+        .iter()
+        .filter(|r| r.rule.is_exception() || r.rule.is_badfilter())
+        .cloned()
+        .collect();
+    let feeds: BTreeSet<String> = with.iter().map(|r| r.feed.clone()).collect();
+    let first = with.len();
+    with.extend(feeds.into_iter().map(|f| Row::alone(f, block.clone(), 0)));
+    super::source::reference_matcher(crate::config::model::BundlePurpose::Block, &with)
+        .with_cuts(super::source::cuts(local, &with))
+        .with_public_suffix_list(crate::psl::rules_list())
+        .match_dotted(name, ctx)
+        .matches
+        .iter()
+        .filter(|m| m.rule >= first && matches!(m.role, Role::Overridden(_)))
+        .filter_map(|m| with.get(m.rule).map(|r| r.feed.clone()))
+        .collect()
+}
+
 async fn explain(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
@@ -1107,6 +1159,11 @@ async fn explain(
     let name = q.name.trim().trim_end_matches('.').to_ascii_lowercase();
     if name.is_empty() || name.len() > 253 {
         return Err(ApiError::bad_request("name: a DNS name or an address"));
+    }
+    let block = q.block.as_deref().unwrap_or(&name).trim_end_matches('.');
+    let block = block.to_ascii_lowercase();
+    if name != block && !name.ends_with(&format!(".{block}")) {
+        return Err(ApiError::bad_request("block: the name or a parent of it"));
     }
     let qtype = match &q.qtype {
         Some(t) => picket_rules::rrtype::parse_rr_type(t)
@@ -1155,7 +1212,7 @@ async fn explain(
             };
             let view = View::new(&entries, &spec, &runs);
             let mut bad = 0u64;
-            let mut rows: Vec<super::source::Row> = Vec::new();
+            let mut rows: Vec<Row> = Vec::new();
             // Keys at each suffix of the name, whole wire labels (rules.md §3), or of an address's
             // text labels, beside its IP rules (rules.md §6), as the edge and replay match it.
             let value = match ip {
@@ -1181,9 +1238,10 @@ async fn explain(
             }
             rows.sort_by(|a, b| a.order.cmp(&b.order));
             rows.dedup_by(|a, b| a.order == b.order);
-            let cuts = view
-                .local_exceptions(c, &mut bad)?
-                .map(|(l, _)| super::source::cuts(&l, &rows))
+            let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
+            let cuts = local
+                .as_ref()
+                .map(|l| super::source::cuts(l, &rows))
                 .unwrap_or_default();
             let left_out = super::compile::EntityCut::of(&view, c)?.left_out(spec.purpose, &rows);
             let matcher = super::source::reference_matcher(spec.purpose, &rows)
@@ -1213,6 +1271,10 @@ async fn explain(
                 Some(ip) => matcher.match_ip(ip, &ctx),
                 None => matcher.match_dotted(&name, &ctx),
             };
+            let block_cancelled_in = match (&local, ip) {
+                (Some(local), None) => cancelled_blocks(&name, &block, &rows, local, &ctx),
+                _ => vec![],
+            };
             let mut matches = Vec::new();
             for m in &r.matches {
                 let Some(row) = rows.get(m.rule) else { continue };
@@ -1231,6 +1293,7 @@ async fn explain(
                 outcome: serde_json::to_value(&r.outcome).unwrap_or_default(),
                 step: r.step.map(|s| format!("{s:?}").to_ascii_lowercase()),
                 matches,
+                block_cancelled_in,
                 feed_runs: runs.clone(),
                 built,
                 represents,

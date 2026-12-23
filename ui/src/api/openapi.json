@@ -7678,6 +7678,13 @@
       "Explanation": {
         "description": "How the bundle's rules decide.",
         "properties": {
+          "block_cancelled_in": {
+            "description": "Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the\nname) would not block the name, since an exception or a `$badfilter` rule of the same feed\nthat is in force cancels it. Empty for an address.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "built": {
             "$ref": "#/components/schemas/BuiltMatch",
             "description": "Whether the bundle's currently built version already holds the evaluated content."
@@ -7720,6 +7727,7 @@
           "name",
           "outcome",
           "matches",
+          "block_cancelled_in",
           "feed_runs",
           "built",
           "represents"
@@ -28581,6 +28589,15 @@
             "in": "path",
             "name": "id",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The name in the line that `block_cancelled_in` judges: `name` (the default) or a parent.",
+            "in": "query",
+            "name": "block",
+            "required": false,
             "schema": {
               "type": "string"
             }
