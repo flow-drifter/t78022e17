@@ -2805,6 +2805,45 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
     assert_eq!(staged, 0, "a list without a feed leaves no download behind");
 }
 
+/// The preview of a file reads it with the options its `files` entry sets, as the feed added from it
+/// does. Once an edit of the entry changes them, the stored preview is no longer shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preview_has_the_format_options_of_the_files_entry() {
+    let srv = TestServer::start(&["lists.example"], move |_: &Seen| {
+        Reply::ok("||ads.example.com^$all\nplain.example.org\n")
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let options = json!({"all_as_dns": false, "domains_as": "exact"});
+    let provider = json!({"id": "p", "name": "p", "module": "http",
+                          "config": {"url": "https://lists.example/list.txt"},
+                          "files": [{"match": "response", "feed": {"format_options": options}}]});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the feed", || async { c.state.feeds.def("p").is_some() }).await;
+    settle(&c, "p").await;
+    let previews =
+        || async { get_json(&c, "/feed-providers/p/listing").await["items"][0]["previews"].clone() };
+    let preview = previews().await[0].clone();
+    let feed = get_json(&c, "/feeds/p/resolved").await;
+    assert_eq!(feed["stored"]["format_options"]["all_as_dns"], false, "{feed}");
+    assert_eq!(preview["format"], "adblock", "{preview}");
+    for option in ["all_as_dns", "domains_as", "literal_punycode", "bare_ips"] {
+        assert_eq!(
+            preview["format_options"][option], feed["stored"]["format_options"][option],
+            "{option}: {preview}"
+        );
+    }
+    let run = newest_run(&c, "p").await;
+    assert_eq!(preview["parse"]["entries"], run["parse"]["entries"]);
+
+    let mut p = get_json(&c, "/feed-providers/p").await;
+    p["files"][0]["feed"]["format_options"]["all_as_dns"] = json!(true);
+    let (st, v) = put(&c, "/feed-providers/p", p).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(previews().await, json!([]));
+}
+
 /// A list that can't be read fails its provider's check and adds nothing; the check that reads it
 /// adds its feed.
 #[tokio::test(flavor = "multi_thread")]

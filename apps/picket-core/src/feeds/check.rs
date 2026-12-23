@@ -1128,7 +1128,7 @@ async fn finish_feeds(
     // unchanged repositories and >50-file batches never stall discovery.
     let mut probed_detected = false;
     if let (Some(m), Some(f)) = (&module, &fetched) {
-        let probe = classify_outcome(&f.file, &f.outcome, m, now_done).await?;
+        let probe = classify_outcome(pdef, &f.file, &f.outcome, m, now_done).await?;
         store_probe(state, pdef, probe, provider_gen).await?;
     }
     if let Some(m) = &module
@@ -1898,7 +1898,7 @@ pub async fn probe_files(
     let mut to_save = Vec::with_capacity(files.len());
     for file in files {
         let (probe, persist) =
-            classify_probed_file(file, outcomes.remove(file), &probed_by, now, redact_text).await?;
+            classify_probed_file(pdef, file, outcomes.remove(file), &probed_by, now, redact_text).await?;
         if persist {
             to_save.push(probe.clone());
         }
@@ -1985,6 +1985,7 @@ async fn persist_probe_results(state: &SharedState, batch: ProbePersist) -> Resu
 }
 
 async fn classify_probed_file(
+    pdef: &FeedProviderDef,
     file: &str,
     outcome: Option<Result<CheckOutcome, CheckError>>,
     module: &std::sync::Arc<dyn crate::modules::download::DownloadModule>,
@@ -1992,7 +1993,7 @@ async fn classify_probed_file(
     redact_text: impl Fn(&str) -> String,
 ) -> Result<(FileFormatProbe, bool)> {
     match outcome {
-        Some(Ok(outcome)) => Ok((classify_outcome(file, &outcome, module, now).await?, true)),
+        Some(Ok(outcome)) => Ok((classify_outcome(pdef, file, &outcome, module, now).await?, true)),
         Some(Err(CheckError::RouteUnavailable(why))) => {
             Ok((FileFormatProbe::failed(file, redact_text(&why)), false))
         }
@@ -2006,6 +2007,7 @@ async fn classify_probed_file(
 
 /// What the content of a downloaded file shows of its format.
 async fn classify_outcome(
+    pdef: &FeedProviderDef,
     file: &str,
     outcome: &CheckOutcome,
     module: &std::sync::Arc<dyn crate::modules::download::DownloadModule>,
@@ -2015,6 +2017,7 @@ async fn classify_outcome(
         CheckOutcome::Changed { file: staged, .. } => {
             let module = module.clone();
             let path = staged.path().to_path_buf();
+            let (pdef, name) = (pdef.clone(), file.to_owned());
             let (det, previews) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let open = || std::fs::File::open(&path).map(std::io::BufReader::new);
                 let allowed: Vec<_> = module
@@ -2028,7 +2031,11 @@ async fn classify_outcome(
                     .candidates
                     .iter()
                     .filter_map(|f| serde_json::from_value(Value::String(format_str(*f).into())).ok())
-                    .map(|f| preview(open, module.as_ref(), f, det.addresses_only, now))
+                    .map(|f| {
+                        let m = module.as_ref();
+                        let options = super::select::file_options(&pdef, m, &name, f, det.addresses_only);
+                        preview(open, f, options, now)
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 Ok((det, previews))
             })
@@ -2062,15 +2069,13 @@ async fn classify_outcome(
     }
 }
 
-/// What a feed of `module` added with `format` would make of the file `open` gives.
+/// What a feed added with `format` and `format_options` would make of the file `open` gives.
 fn preview<R: std::io::BufRead>(
     open: impl FnMut() -> std::io::Result<R>,
-    module: &dyn crate::modules::download::DownloadModule,
     format: crate::config::model::FeedFormat,
-    addresses_only: bool,
+    format_options: crate::config::model::FormatOptions,
     now: Timestamp,
 ) -> Result<FormatPreview> {
-    let format_options = super::select::starting_options(module, format, Some(addresses_only));
     let cfg = picket_rules::formats::ParseConfig {
         read: format_options.read(true),
         ..picket_rules::formats::ParseConfig::new(

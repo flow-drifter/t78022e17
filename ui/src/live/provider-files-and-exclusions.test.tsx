@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { BundleDef, FeedDef, FeedProviderDef, ProviderFile } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
@@ -134,6 +134,53 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       expect((probeCalls[0]?.body as { files: string[] }).files).toHaveLength(50);
       expect((probeCalls[1]?.body as { files: string[] }).files).toHaveLength(14);
     });
+  });
+
+  it("drops the preview of a selected file that is off the page once the files entries change", async () => {
+    const provider: FeedProviderDef = {
+      id: "gh", name: "GitHub Lists", module: "github", enabled: true,
+      config: { owner: "o", repo: "r" },
+      files: [{ match: "*.txt", feed: { format_options: { all_as_dns: false } } }], exclude: [],
+    };
+    const file = makeFile({
+      file: "rules.txt",
+      detect_outcome: "detected",
+      detected_format: "adblock",
+      previews: [{
+        format: "adblock",
+        format_options: { domains_as: "exact", all_as_dns: false },
+        parse: { all_rules: { names: 4, important: 0, samples: ["heroagigo.com"], important_samples: [] } },
+      }],
+    });
+    let listed = [file];
+    let saved = provider;
+    mockApi([
+      { path: "/download-modules", body: [{ id: "github", lists_files: true, formats: ["adblock"] }] },
+      { path: "/feed-providers", body: () => ({ items: [saved] }) },
+      { path: "/feed-provider-status", body: { items: [] } },
+      { path: "/feed-providers/gh/status", body: makeProviderStatus({ provider: "gh", name: "GitHub Lists", feeds: [] }) },
+      {
+        path: "/feed-providers/gh/listing",
+        body: () => ({ items: listed, prefixes: [], next_cursor: null, listing: { files: 2, whole: false }, source_version: "1" }),
+      },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+    window.history.replaceState(null, "", "/providers/gh/files");
+    const queryClient = makeQueryClient({ retry: false });
+    render(<LiveApp queryClient={queryClient} />);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select rules.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+
+    listed = [makeFile({ file: "other.txt" })];
+    await act(() => queryClient.invalidateQueries());
+    expect(await screen.findByRole("checkbox", { name: "Select other.txt" })).toBeVisible();
+    expect(screen.getByRole("region", { name: "Preview of rules.txt" })).toBeVisible();
+
+    saved = { ...provider, files: [{ match: "*.rules" }] };
+    await act(() => queryClient.invalidateQueries());
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Preview of rules.txt" })).toBeNull());
+    expect(screen.getByRole("button", { name: /1 selected/ })).toBeVisible();
   });
 
   it("previews what new feeds read and sends only the format options that were chosen", async () => {
