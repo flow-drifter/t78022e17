@@ -1061,6 +1061,41 @@ describe("live manual file editor for new feeds, load errors, and version confli
     provView.unmount();
   });
 
+  it("shows the lines Core reads as comments, // ones too, also after a save (#1784)", async () => {
+    const core = manualCore("manual-block", { content: "// my notes\nads.example.com\n//t100.ru^$third-party\n" });
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: { items: [{ id: "manual-block", name: "Manual block", format: "plain", category: "mixed", enabled: true }], next_cursor: null },
+      },
+      { method: "GET", path: "/feeds/manual-block/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      ...core.routes,
+    ]);
+    renderLive("/feeds/manual-block/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+
+    const kinds = () =>
+      within(screen.getByRole("table", { name: "Manual source lines" }))
+        .getAllByRole("button", { name: /^(Comment out|Uncomment) line/ })
+        .map((b) => b.getAttribute("aria-label"));
+    expect(await screen.findByText("// my notes")).toBeInTheDocument();
+    expect(kinds()).toEqual(["Uncomment line 1", "Comment out line 2", "Comment out line 3"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit line 1" }));
+    fireEvent.change(screen.getByLabelText("Line 1 text"), { target: { value: "our notes" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
+    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "// a note" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() =>
+      expect(api.calls.find((c) => c.method === "PUT")?.body).toBe("# our notes\nads.example.com\n//t100.ru^$third-party\n// a note\n"),
+    );
+    await waitFor(() => expect(kinds()).toEqual(["Uncomment line 1", "Comment out line 2", "Comment out line 3", "Uncomment line 4"]));
+  });
+
   it("separates appended lines when a manual file lacks a trailing newline and handles 409 conflicts with Load latest (#1321)", async () => {
     const core = manualCore("manual-notrail", { content: "||first.example^" });
 

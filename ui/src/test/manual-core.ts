@@ -143,7 +143,8 @@ export function manualCore(feed = "manual-block", opts: { enabled?: boolean; con
         path: `/feeds/${feed}/file`,
         body: () => {
           st.fileReads++;
-          return { version: st.version, content: st.content, saved_at: st.savedAt, size: st.content.length };
+          const comment_lines = st.content.split("\n").flatMap((line, i) => (/^(?:!|#(?!#)|\/\/ )/.test(line.trim()) ? [i + 1] : []));
+          return { version: st.version, content: st.content, saved_at: st.savedAt, size: st.content.length, comment_lines };
         },
       },
       {

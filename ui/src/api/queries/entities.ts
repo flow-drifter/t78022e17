@@ -250,6 +250,8 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
   }
   // Deleting a feed cascades into affected bundles (removing it) and its provider (excluding its file).
   if (kind === "feeds") {
+    // Which lines of a manual feed's file are comments depends on its format; the next open reads it again.
+    void qc.invalidateQueries({ queryKey: qk.manualFile("").slice(0, 1), type: "inactive", refetchType: "none" });
     void qc.invalidateQueries({ queryKey: qk.config("bundles") });
     void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
   }

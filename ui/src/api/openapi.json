@@ -8170,6 +8170,13 @@
       "FeedFile": {
         "description": "A manual feed's file.",
         "properties": {
+          "comment_lines": {
+            "description": "The lines (the first is 1) the feed's format reads as comments. Not every line that starts like one is: `//t100.ru^$third-party` is a rule.",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "content": {
             "description": "The file; bytes that aren't UTF-8 read as U+FFFD.",
             "type": "string"
@@ -8189,7 +8196,8 @@
           "version",
           "saved_at",
           "size",
-          "content"
+          "content",
+          "comment_lines"
         ],
         "type": "object"
       },
@@ -34198,7 +34206,7 @@
             "description": "Error"
           }
         },
-        "summary": "A manual feed's file: {version, saved_at, size, content}",
+        "summary": "A manual feed's file: {version, saved_at, size, content, comment_lines}",
         "tags": [
           "feeds"
         ]
