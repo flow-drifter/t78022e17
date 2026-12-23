@@ -273,6 +273,9 @@ pub struct Plan {
     /// IPv6 DNS reject interfaces: whether their `PICKET-DNS6` jumps are in place and every
     /// port-53 query arriving on them is proven to reach the hooks they sit in.
     pub dns6_reached: Vec<(String, bool)>,
+    /// IPv6 DNS reject interfaces whose port-53 jumps, wanted whatever `Want::dns6_block_dot`
+    /// is, are all in place: if one's object isn't, only its DoT jump is missing or moved.
+    pub dns6_dns_ok: Vec<String>,
     /// Desired rule body for each needed Picket chain (`PICKET-FWD`, `PICKET-MON`, `PICKET-DNS6`).
     pub chain_rules: HashMap<&'static str, Vec<String>>,
     /// Per-device kernel sets referenced by stale rules removed from `PICKET-FWD`/`PICKET-MON`
@@ -667,9 +670,15 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
         let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
             let hooks = [(input, false), (forward, w.dns6_block_dot)];
-            let all_ok = hooks
-                .iter()
-                .all(|(h, block_dot)| dns6_rules(iface, *block_dot).iter().all(|r| first_in(h, r)));
+            let in_place = |hooks: [(&str, bool); 2]| {
+                hooks
+                    .iter()
+                    .all(|(h, block_dot)| dns6_rules(iface, *block_dot).iter().all(|r| first_in(h, r)))
+            };
+            let all_ok = in_place(hooks);
+            if in_place([(input, false), (forward, false)]) {
+                p.dns6_dns_ok.push(iface.clone());
+            }
             let any_present = hooks
                 .iter()
                 .any(|(h, block_dot)| dns6_rules(iface, *block_dot).iter().any(|r| present(h, r)));
