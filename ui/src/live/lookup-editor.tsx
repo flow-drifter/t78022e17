@@ -13,6 +13,7 @@ import type {
   UpstreamGroupDef,
 } from "@/api/types";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
+import { matchesPattern } from "@/lib/schema";
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
@@ -603,13 +604,10 @@ function validatePresetParams(
       const msg = `${spec.label} is required for this preset.`;
       addFieldError(fields, `preset.params.${spec.key}`, msg);
       summaries.push(msg);
-    } else if (val && spec.pattern) {
-      const re = new RegExp(spec.pattern);
-      if (!re.test(val)) {
-        const msg = `${spec.label} does not match the required format.`;
-        addFieldError(fields, `preset.params.${spec.key}`, msg);
-        summaries.push(msg);
-      }
+    } else if (val && spec.pattern && !matchesPattern(spec.pattern, val)) {
+      const msg = `${spec.label} does not match the required format.`;
+      addFieldError(fields, `preset.params.${spec.key}`, msg);
+      summaries.push(msg);
     }
   }
 }

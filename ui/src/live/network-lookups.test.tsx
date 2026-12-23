@@ -2042,6 +2042,27 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(rules[0]?.when.ede).toBe("15, invalid");
   });
 
+  it("leaves a preset parameter's pattern that JavaScript can't compile to Core, and checks the others", () => {
+    const presets = [
+      {
+        id: "synthetic",
+        title: "Synthetic",
+        description: "",
+        params_schema: {
+          type: "object",
+          properties: {
+            rust_only: { type: "string", pattern: "(?x) ^[a-z]+$ # letters" },
+            code: { type: "string", pattern: "^[A-Za-z0-9]{1,32}$" },
+          },
+        },
+      },
+    ];
+    const fieldsOf = (params: Record<string, unknown>) =>
+      validateLookupDraft({ ...emptyLookupIntent("dns"), name: "Synthetic", preset: { id: "synthetic", params } }, { presets, effective: { config: { servers: { group: "g" } } } })?.fields ?? {};
+    expect(fieldsOf({ rust_only: "123", code: "abc123" })).toEqual({});
+    expect(Object.keys(fieldsOf({ rust_only: "123", code: "not valid" }))).toEqual(["preset.params.code"]);
+  });
+
   it("preserves preset rule IDs when reordering inherited DNS rules and clears EDE errors on Reset rules to preset", async () => {
     const idFirst = "d0a90000000040008000000000000001";
     const idSecond = "d0a90000000040008000000000000002";

@@ -389,6 +389,17 @@ export function joinPath(base: string, key: string | number): string {
   return base ? `${base}.${key}` : String(key);
 }
 
+/** Whether a value matches a schema's pattern. True for a pattern JavaScript can't compile (core's are Rust's): core checks that one on save. */
+export function matchesPattern(pattern: string, value: string): boolean {
+  let re: RegExp;
+  try {
+    re = new RegExp(pattern, "u");
+  } catch {
+    return true;
+  }
+  return re.test(value);
+}
+
 /** Client-side checks before a save; core validates again and its issues map by field path. */
 export function validate(schema: JSONSchema | undefined, value: unknown, root: SchemaRoot, path = "", depth = 0): FieldErrors {
   const errs: FieldErrors = {};
@@ -401,13 +412,7 @@ export function validate(schema: JSONSchema | undefined, value: unknown, root: S
       if (typeof value !== "string") break;
       if (s.minLength !== undefined && value.length < s.minLength) errs[path] = `At least ${s.minLength} characters.`;
       else if (s.maxLength !== undefined && value.length > s.maxLength) errs[path] = `At most ${s.maxLength} characters.`;
-      else if (s.pattern && value !== "") {
-        try {
-          if (!new RegExp(s.pattern, "u").test(value)) errs[path] = `Doesn't match ${s.pattern}.`;
-        } catch {
-          // A pattern JS can't compile is left to core.
-        }
-      }
+      else if (s.pattern && value !== "" && !matchesPattern(s.pattern, value)) errs[path] = `Doesn't match ${s.pattern}.`;
       break;
     }
     case "number":

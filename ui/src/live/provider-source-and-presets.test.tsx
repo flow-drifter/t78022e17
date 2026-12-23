@@ -879,6 +879,51 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     expect(screen.queryByLabelText("Header 3 value")).toBeNull();
   });
 
+  it("keeps preset headers whose names hold a dot or a tilde when detaching", async () => {
+    const inherited = {
+      config: { url: "https://preset.example/list.txt", headers: { "X.Api.Key": "dotted", "X~Trace": "tilde" } },
+      trigger: { kind: "dynamic", min_interval: "15m" },
+    };
+    let stored: FeedProviderDef = {
+      id: "preset-lists",
+      name: "Preset Lists",
+      module: "http",
+      enabled: true,
+      preset: { id: "lists-preset" },
+    };
+    const resolvedView = (): ResolvedView => ({
+      stored,
+      effective: { ...inherited, ...stored },
+      inherited: stored.preset ? inherited : {},
+      // Core writes a key in a provenance path with `~` as `~0` and `.` as `~1`.
+      provenance: stored.preset
+        ? {
+            "config.url": { source: "preset" },
+            "config.headers.X~1Api~1Key": { source: "preset" },
+            "config.headers.X~0Trace": { source: "preset" },
+            trigger: { source: "preset" },
+          }
+        : {},
+      chain: [],
+      preset_problem: null,
+      revision: "rev-d1",
+    });
+    const api = mockApi(
+      providerRoutes({ id: "preset-lists", name: "Preset Lists", module: "http" }, resolvedView, (body) => {
+        stored = body;
+      }),
+    );
+
+    renderLive("/providers/preset-lists/settings");
+    fireEvent.click(await screen.findByRole("button", { name: "Detach from preset" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(1);
+    expect(stored.preset).toBeNull();
+    expect(stored.config).toEqual(inherited.config);
+  });
+
   it("shows and saves the same value for a reset field when preset provenance is unavailable", async () => {
     let stored: FeedProviderDef = {
       id: "am",
