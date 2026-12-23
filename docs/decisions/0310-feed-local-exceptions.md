@@ -159,10 +159,10 @@ Two more things count:
 
 - **Combinations.** `rich.json` keeps each different combination of rules at a name, and has room for
   262,144 with the rules. Only when they don't all fit is every rule of such a name counted as one more,
-  since any of them may be the last one left. A block that is a rule only for its exclusions counts at a
-  name that also has a rule with conditions, but leaves out rules only where `rich.json` can't be written
-  with those combinations and nothing else is left out. Combinations of such blocks alone aren't counted,
-  as finding them means reading every block, so a list made for it can still have too many.
+  since any of them may be the last one left. Blocks that are rules only for their exclusions
+  make combinations too, with rules with conditions or alone. Finding those means reading the blocks, so
+  it is done only when a bound on their number leaves them no room. They leave out rules only where
+  nothing else is left out and `rich.json` can't be written with them.
 - **Rules that name a `$denyallow` entity**, at most 100,000.
 
 The place depends on the bundle's rules alone, so the build, replay, explain, previews, warning checks

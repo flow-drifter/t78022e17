@@ -598,8 +598,8 @@ impl LocalExceptions {
     }
 
     /// The conditions of the blocks that carry exclusions only from exceptions above them, which all
-    /// the blocks below one exception's name share.
-    pub fn carried_below(&self) -> impl Iterator<Item = RichRule> + '_ {
+    /// the blocks below one exception's name share, with that name.
+    pub fn carried_below(&self) -> impl Iterator<Item = (&str, RichRule)> + '_ {
         self.carried_from().flat_map(move |k| {
             // No name has this label, so no exception is at it or below it.
             let below = format!("{k}.\0");
@@ -613,14 +613,20 @@ impl LocalExceptions {
             ]
             .into_iter()
             .flat_map(move |(level, subs, exact)| {
-                let except = self.restrict(&below, level, subs).except;
-                [subs, subs.union(exact)]
+                // An ordinary exception leaves no block for the name itself.
+                let left = self.restrict(&below, level, subs.union(exact));
+                let both = Some(left.flags).filter(|flags| *flags != subs);
+                [Some(subs), both]
                     .into_iter()
-                    .filter(|_| !except.is_empty())
-                    .map(|flags| RichRule {
-                        flags,
-                        except: except.clone(),
-                        ..RichRule::default()
+                    .flatten()
+                    .filter(|_| !left.except.is_empty())
+                    .map(|flags| {
+                        let rule = RichRule {
+                            flags,
+                            except: left.except.clone(),
+                            ..RichRule::default()
+                        };
+                        (k, rule)
                     })
                     .collect::<Vec<_>>()
             })
@@ -831,7 +837,7 @@ mod tests {
             let rules: Vec<Rule> = lines.iter().map(|l| rule(l)).collect();
             let kept = BadfilterEffect::Kept;
             let e = LocalExceptions::of(rules.iter().map(|r| (r, &kept)));
-            let foreseen: Vec<RichRule> = e.carried_below().collect();
+            let foreseen: Vec<RichRule> = e.carried_below().map(|(_, r)| r).collect();
             for block in ["||c.a.test^", "||d.c.a.test^$important"] {
                 let r = rule(block);
                 let key = r.name().unwrap().reversed();
