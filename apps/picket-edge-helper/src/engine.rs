@@ -657,25 +657,39 @@ impl<B: Backend> Engine<B> {
         left
     }
 
-    /// Whether UniFi's redirects to the edge are still in the kernel: `remove` takes away the DNS
-    /// bypass that skips them, and UniFi drops a deleted NAT rule only a few seconds later. A
-    /// table that can't be read counts as still having them.
-    pub fn redirects_left(&mut self) -> bool {
+    /// Whether UniFi still redirects DNS to a listener on this gateway, in the kernel: it drops a
+    /// deleted NAT rule only a few seconds later. A `DNAT` to any port but 53 counts, since the edge
+    /// may have been moving to another one; a `REDIRECT` only to the edge's own port, since UniFi's
+    /// web filter keeps one of its own. A table or address list that can't be read is an error.
+    pub fn redirects_left(&mut self) -> Result<bool, String> {
         self.load_rules();
-        let ports: Vec<String> = self.desired.redirect.iter().map(|r| r.port.to_string()).collect();
-        let to_edge = |r: &Rule| {
-            matches!(r.target_name(), Some("DNAT" | "REDIRECT"))
-                && r.args_text().is_some_and(|a| {
-                    a.contains("--dport 53 ")
-                        && a.split_whitespace()
-                            .any(|w| ports.iter().any(|p| w.rsplit(':').next() == Some(p)))
-                })
+        if self.desired.redirect.is_empty() {
+            return Ok(false);
+        }
+        let addrs = self.b.addresses().map_err(|e| e.to_string())?;
+        let local = |to: &str| {
+            to.parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.port() != 53 && addrs.iter().any(|i| i.addr == a.ip()))
         };
-        !ports.is_empty()
-            && Family::BOTH.into_iter().any(|f| {
-                self.read(f, TableName::Nat)
-                    .map_or(true, |t| t.chains.iter().any(|c| c.rules.iter().any(to_edge)))
-            })
+        let to_edge = |r: &Rule| {
+            let Some(args) = r.args_text() else { return false };
+            let words: Vec<&str> = args.split_whitespace().collect();
+            let after = |name: &str| words.windows(2).find(|w| w[0] == name).map(|w| w[1]);
+            after("--dport") == Some("53")
+                && match r.target_name() {
+                    Some("DNAT") => after("--to-destination").is_some_and(local),
+                    Some("REDIRECT") => after("--to-ports")
+                        .is_some_and(|p| self.desired.redirect.iter().any(|r| r.port.to_string() == p)),
+                    _ => false,
+                }
+        };
+        for f in Family::BOTH {
+            let t = self.read(f, TableName::Nat)?;
+            if t.chains.iter().any(|c| c.rules.iter().any(to_edge)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Deletes Picket's chains from one table. The kernel refuses while a rule still jumps to one.

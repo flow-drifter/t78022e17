@@ -319,6 +319,14 @@ async fn fetch_live_firewall_policies(
     Ok(Some((site_id, policies)))
 }
 
+/// `res` under the name UniFi shows now, for a person to find it by.
+fn named(res: TrackedResource, live: &str) -> TrackedResource {
+    TrackedResource {
+        name: Some(live.to_owned()),
+        ..res
+    }
+}
+
 fn plan_firewall_cleanup(
     ledger: &StateLedger,
     site: &str,
@@ -332,7 +340,9 @@ fn plan_firewall_cleanup(
     {
         match live_policies.iter().find(|p| p.id == tracked.unifi_id) {
             None => report.tracked_firewall_already_gone.push(tracked),
-            Some(_) if tracked.released => report.tracked_firewall_released.push(tracked),
+            Some(live) if tracked.released => {
+                report.tracked_firewall_released.push(named(tracked, &live.name));
+            }
             Some(live) => {
                 let owned = tracked.marker.as_deref().map_or_else(
                     || ManagedOwner::Edge.matches_name(&live.name),
@@ -341,7 +351,9 @@ fn plan_firewall_cleanup(
                 if owned {
                     report.tracked_firewall_to_delete.push(tracked);
                 } else {
-                    report.tracked_firewall_skipped_modified.push(tracked);
+                    report
+                        .tracked_firewall_skipped_modified
+                        .push(named(tracked, &live.name));
                 }
             }
         }
@@ -395,12 +407,18 @@ fn plan_nat_cleanup(ledger: &StateLedger, site: &str, live_nat: &[nat::Rule], re
     {
         match live_nat.iter().find(|r| r.id == tracked.unifi_id) {
             None => report.tracked_nat_already_gone.push(tracked),
-            Some(_) if tracked.released => report.tracked_nat_released.push(tracked),
+            Some(live) if tracked.released => {
+                report
+                    .tracked_nat_released
+                    .push(named(tracked, live.description()));
+            }
             Some(live) => {
                 if tracked_nat_owned(&tracked, live) {
                     report.tracked_nat_to_delete.push(tracked);
                 } else {
-                    report.tracked_nat_skipped_modified.push(tracked);
+                    report
+                        .tracked_nat_skipped_modified
+                        .push(named(tracked, live.description()));
                 }
             }
         }
@@ -548,7 +566,9 @@ async fn apply_firewall_cleanup(
                         |m| dns_firewall::is_owned_live(live, m),
                     );
                     if !owned {
-                        report.tracked_firewall_skipped_modified.push(res);
+                        report
+                            .tracked_firewall_skipped_modified
+                            .push(named(res, &live.name));
                         continue;
                     }
                 }
@@ -629,7 +649,9 @@ async fn apply_nat_cleanup(
                     continue;
                 }
                 Some(live) if !tracked_nat_owned(&res, live) => {
-                    report.tracked_nat_skipped_modified.push(res);
+                    report
+                        .tracked_nat_skipped_modified
+                        .push(named(res, live.description()));
                     continue;
                 }
                 Some(_) => {}
@@ -779,7 +801,7 @@ pub async fn run_cleanup(
 }
 
 /// Why a cleanup that deleted all it may still isn't finished: a NAT rule that can send clients'
-/// DNS to this edge is left, or an endpoint that didn't answer hides tracked objects.
+/// DNS to this edge or a policy that can block it is left, or an endpoint that didn't answer hides tracked objects.
 pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Path) -> Result<Option<String>> {
     let ledger = StateLedger::load(state_path, ManagedOwner::Edge)?;
     let hidden = |kind| ledger.resources.iter().any(|r| r.kind == kind);
@@ -794,6 +816,8 @@ pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Pat
         .tracked_nat_skipped_modified
         .iter()
         .chain(&report.tracked_nat_released)
+        .chain(&report.tracked_firewall_skipped_modified)
+        .chain(&report.tracked_firewall_released)
         .map(|r| format!("{:?} ({})", r.name.as_deref().unwrap_or_default(), r.unifi_id))
         .collect();
     if !opts.include_untracked {
@@ -801,14 +825,15 @@ pub fn unfinished(report: &CleanupReport, opts: CleanupOptions, state_path: &Pat
             report
                 .untracked_nat
                 .iter()
+                .chain(&report.untracked_firewall)
                 .map(|u| format!("{:?} ({})", u.name, u.unifi_id)),
         );
     }
     Ok((!left.is_empty()).then(|| {
         format!(
-            "these NAT rules may still send DNS to this edge, and Picket won't delete them because \
-             somebody changed them or it doesn't track them: {}. Look at each in UniFi and delete it if it \
-             points to this gateway's edge",
+            "these NAT rules and firewall policies may still send DNS to this edge or block it, and Picket \
+             won't delete them because somebody changed them or it doesn't track them: {}. Look at each in \
+             UniFi and delete it if it does",
             left.join(", ")
         )
     }))
@@ -1204,6 +1229,11 @@ mod tests {
             ..Default::default()
         };
         assert!(!done(&untracked, opts));
+        let policy = CleanupReport {
+            untracked_firewall: untracked.untracked_nat.clone(),
+            ..Default::default()
+        };
+        assert!(!done(&policy, opts));
         let delete_them = CleanupOptions {
             include_untracked: true,
             ..opts

@@ -32,9 +32,11 @@ server first and add `--ignore-gateway-guard`, or remove the guard as
    members. `--keep-profile-objects` keeps the groups and tags, for a later reinstall.
 4. `picket-edge remove-ap-guards --yes`: on each access point the edge put `picket-unifi-guard` on,
    the guard's own `uninstall` over SSH, then `/data/picket-unifi-guard`. The access point must be
-   connected, still adopted as the same device, and have the SSH host key the edge recorded.
-5. `picket-edge-helper remove`: Picket's firewall rules, chains and ipsets, the bypass included. It
-   first waits up to 30 seconds for UniFi to take the deleted redirects out of the kernel.
+   connected, still adopted as the same device, and have the SSH host key and the report token the
+   edge recorded: a guard somebody else installed there stays.
+5. `picket-edge-helper wait-redirects-gone`: UniFi takes deleted redirects out of the kernel a little
+   later. If one is still there after 30 seconds, it stops, with the bypass in place.
+   Then `picket-edge-helper remove`: Picket's firewall rules, chains and ipsets, the bypass included.
 6. The `picket-edge*` units, and the owner and mode of `/run/xtables.lock`.
 7. Picket's directory on the SSD, `/data/picket`, and the accounts `picket` and `picket-helper`.
 
@@ -62,7 +64,7 @@ units are gone it can also be run from an unpacked release.
 |---|---|
 | UniFi doesn't answer | Try again later. If the stored API key no longer works, run `picket-edge cleanup-unifi --yes --include-profile-objects --api-key-file <file>` by hand, then uninstall with `--ignore-unifi-errors`. A `PicketEdge:` NAT rule left in UniFi stops DNS on its network until it is deleted there. Access points need the key too: clean them by hand as below, then add `--ignore-ap-errors` |
 | The edge's data directory can't be opened | Mount its drive. If the data is gone, check UniFi and the access points by hand and give both flags, `--ignore-unifi-errors --ignore-ap-errors` |
-| A NAT rule stays that Picket won't delete | Look at it in UniFi, by the name in the message. Delete it if it sends DNS to this edge; if it only looks like Picket's, go on with `--ignore-unifi-errors` |
+| A NAT rule or firewall policy stays that Picket won't delete | Look at it in UniFi, by the name in the message. Delete it if it sends DNS to this edge or blocks DNS; if it only looks like Picket's, go on with `--ignore-unifi-errors` |
 | An access point can't be cleaned | Connect it and try again, or go on with `--ignore-ap-errors` and clean it by hand |
 | The SSD isn't mounted | Mount it, or run `picket-edge setup --ssd-dir none` to leave Picket's data on it |
 | You want to keep Picket after all | Run `picket-edge-update install`, then `picket-edge-helper dns-bypass off` |

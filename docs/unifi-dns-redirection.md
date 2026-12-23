@@ -277,8 +277,8 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the controller
   origin and site against `unifi-state.json` before acting and preserves tracked entries if the
   firewall policy or NAT endpoint is unavailable. `cleanup-unifi --yes` exits with an error if such
-  an endpoint hides tracked entries, or if a NAT rule stays that may still send DNS to the edge
-  (released, modified or untracked).
+  an endpoint hides tracked entries, or if a NAT rule or firewall policy stays that may still send
+  DNS to the edge or block it (released, modified or untracked).
 - **A new controller generation.** The edge proves each listed rule again. One
   not found under the new generation is `unproven`: it may still be on the controller the old
   generation reached. One whose marker was removed is `released`, an administrator's rule from
