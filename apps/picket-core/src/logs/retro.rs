@@ -2223,6 +2223,47 @@ mod tests {
         }
     }
 
+    /// A feed's pattern exceptions and `$badfilter` rules lift its blocks however many patterns it has.
+    #[test]
+    fn a_feed_of_many_patterns_keeps_its_exceptions() {
+        use super::super::replay::MAX_PATTERNS_PER_RUN;
+        let mut lines: Vec<String> = [
+            "||x.example^",
+            "@@||api-v*.x.example^|",
+            "||ads*.y.example^",
+            "||ads*.y.example^$badfilter",
+        ]
+        .map(String::from)
+        .into();
+        lines.extend((0..MAX_PATTERNS_PER_RUN).map(|i| format!("||q{i}*.other.example^")));
+        let feed = OneFeed::new(&lines);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        for (name, hits) in [
+            ("api-v2.x.example", 0),
+            ("www.x.example", 1),
+            ("ads1.y.example", 0),
+        ] {
+            let mut sm = StepMatch::new(&env, &matcher);
+            assert!(sm.record(&answered(name), &|_| true).unwrap());
+            assert_eq!(sm.tally.hits, hits, "{name}");
+        }
+    }
+
+    /// Where a feed's pattern exceptions take more memory than is kept of them, a record its blocks
+    /// match is skipped, not counted as blocked.
+    #[test]
+    fn a_record_is_skipped_when_the_pattern_exceptions_are_too_large() {
+        let long = "x".repeat(60_000);
+        let mut lines = vec!["||x.example^".to_string()];
+        lines.extend((0..300).map(|i| format!("@@||q{i}*{long}.x.example^|")));
+        let feed = OneFeed::new(&lines);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        let mut sm = StepMatch::new(&env, &matcher);
+        assert!(!sm.record(&answered("www.x.example"), &|_| true).unwrap());
+        assert_eq!(sm.tally.hits, 0);
+        assert!(sm.record(&answered("www.other.example"), &|_| true).unwrap());
+    }
+
     #[test]
     fn tally_keeps_the_earliest_records_match_whole_when_out_of_order() {
         let mut model = Model::default();

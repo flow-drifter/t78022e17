@@ -47,15 +47,17 @@ use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_copies};
 use picket_rules::name::OwnedName;
 use picket_rules::rule::{PatternForm, PatternSpec};
-use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
+use picket_rules::{BundleMatcher, Kind, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::compile::{LeftOutRules, standing};
-use crate::compiler::source::{LocalByFeed, OrderKey, Row, View, badfilter_effects, cuts, matcher_by_feed};
+use crate::compiler::source::{
+    LocalByFeed, MAX_LOCAL_EXCEPTIONS, OrderKey, Row, View, badfilter_effects, cuts, matcher_by_feed,
+};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
-use crate::entries::{Entries, EntrySource, HEAD};
+use crate::entries::{Entries, EntrySource, HEAD, Special};
 use crate::logs::record::Rec;
 
 /// The memory every compiled pattern regex replay holds may take (core.md §6: "compiled lazily,
@@ -1359,8 +1361,9 @@ impl ReplayCaches {
     /// What of `feed` at `run` can lift `blocks`, its blocks of `value`, in a bundle that takes
     /// `types` of it: the exceptions that match the value, less those with conditions, which no block
     /// carries (`docs/decisions/0310-feed-local-exceptions.md`), and the `$badfilter` rules on one of
-    /// either. `None` when they take more than `room` bytes ([`row_bytes`]). Adds one to `work` per
-    /// lookup, per rule read and per pattern tested.
+    /// either. `None` when they take more than `room` bytes ([`row_bytes`]), or those with a pattern
+    /// more than is kept of a feed ([`Self::pattern_lifts`]). Adds one to `work` per lookup, per rule
+    /// read and per pattern tested.
     pub fn lifting(
         &self,
         c: &Connection,
@@ -1407,41 +1410,115 @@ impl ReplayCaches {
             }
         }
         let text = value_text(value);
-        for m in &spec.members {
-            let patterns = self.feed_patterns(c, &spec, m, run)?;
-            let from = out.len();
-            for (row, p) in patterns.rows.iter().filter(|(r, _)| lifts(&r.rule)) {
-                *work = work.saturating_add(1);
-                if self.pattern_hits(p, &text) && !push(&mut out, row.clone()) {
-                    return Ok(None);
-                }
+        let patterns = self.pattern_lifts(c, &view, (feed, run, types))?;
+        if patterns.over_cap {
+            return Ok(None);
+        }
+        let from = out.len();
+        for (row, p) in &patterns.rows {
+            *work = work.saturating_add(1);
+            if self.pattern_hits(p, &text) && !push(&mut out, row.clone()) {
+                return Ok(None);
             }
-            *work = work.saturating_add(patterns.badfilters.len());
-            // One that also rewrites has a pattern of its own.
-            let rewriting = patterns.rows.iter().map(|(r, _)| r);
-            let rewriting = rewriting.filter(|r| r.rule.is_badfilter());
-            let badfilters = patterns.badfilters.iter().chain(rewriting);
-            let exceptions = out.iter().skip(from).map(|r| &r.rule);
-            for b in cancelling(badfilters, exceptions.chain(blocks.iter().copied())) {
-                if !push(&mut out, b.clone()) {
-                    return Ok(None);
-                }
+        }
+        *work = work.saturating_add(patterns.badfilters.len());
+        let exceptions = out.iter().skip(from).map(|r| &r.rule);
+        let rules = exceptions.chain(blocks.iter().copied());
+        for b in cancelling(patterns.badfilters.iter(), rules) {
+            if !push(&mut out, b.clone()) {
+                return Ok(None);
             }
         }
         Ok(Some(out))
     }
 
+    /// The pattern exceptions of `feed` at `run` without conditions, and its `$badfilter` rules on
+    /// patterns, however many other patterns it has. A feed past [`MAX_LOCAL_EXCEPTIONS`] has none
+    /// that applies. `over_cap`: they take more than [`PATTERN_ROW_BYTES`], and none is kept.
+    fn pattern_lifts(
+        &self,
+        c: &Connection,
+        view: &View<'_>,
+        (feed, run, types): (&str, i64, &[RuleType]),
+    ) -> Result<Arc<FeedPatterns>> {
+        let k = (feed.to_string(), run, type_bits(types) | LIFTS);
+        if let Ok(mut l) = self.patterns.lock()
+            && let Some(p) = l.get(&k)
+        {
+            return Ok(p);
+        }
+        let src = self.entries.open(c);
+        let mut found = FeedPatterns {
+            rows: Vec::new(),
+            bytes: std::mem::size_of::<FeedPatterns>(),
+            over_cap: false,
+            badfilters: Vec::new(),
+        };
+        let (mut exceptions, mut bad) = (0usize, 0u64);
+        src.special((feed, run), Special::Exceptions, &mut |e| {
+            let Some(row) = view.row_of(e, &mut bad) else {
+                return ControlFlow::Continue(());
+            };
+            let local = is_local_exception(&row.rule);
+            exceptions = exceptions.saturating_add(usize::from(local || row.rule.is_badfilter()));
+            if exceptions > MAX_LOCAL_EXCEPTIONS {
+                return ControlFlow::Break(());
+            }
+            if local
+                && !row.rule.spec.has_restriction()
+                && let Some(p) = row.rule.pattern_spec()
+            {
+                let bytes = row_bytes(&row).saturating_add(pattern_spec_bytes(&p));
+                found.bytes = found.bytes.saturating_add(bytes);
+                found.over_cap = found.bytes > PATTERN_ROW_BYTES;
+                if found.over_cap {
+                    return ControlFlow::Break(());
+                }
+                found.rows.push((row, p));
+            }
+            ControlFlow::Continue(())
+        })?;
+        if exceptions > MAX_LOCAL_EXCEPTIONS {
+            found.rows = Vec::new();
+            found.bytes = std::mem::size_of::<FeedPatterns>();
+            found.over_cap = false;
+        }
+        if !found.over_cap {
+            src.special((feed, run), Special::Badfilters, &mut |e| {
+                if let Some(row) = view.row_of(e, &mut bad)
+                    && matches!(row.rule.key_kind(), Kind::Pattern | Kind::Regex)
+                {
+                    found.bytes = found.bytes.saturating_add(row_bytes(&row));
+                    found.over_cap = found.bytes > PATTERN_ROW_BYTES;
+                    if found.over_cap {
+                        return ControlFlow::Break(());
+                    }
+                    found.badfilters.push(row);
+                }
+                ControlFlow::Continue(())
+            })?;
+        }
+        if found.over_cap {
+            tracing::warn!(
+                feed,
+                run,
+                "pattern exceptions too large for retro-match; what they may lift is skipped"
+            );
+            found.rows = Vec::new();
+            found.badfilters = Vec::new();
+            found.bytes = std::mem::size_of::<FeedPatterns>();
+        }
+        let found = Arc::new(found);
+        if let Ok(mut l) = self.patterns.lock() {
+            l.insert(k, found.clone(), found.bytes);
+        }
+        Ok(found)
+    }
+
     /// One member feed's patterns at `run`, as `spec` takes it.
     fn feed_patterns(&self, c: &Connection, spec: &Spec, m: &Member, run: i64) -> Result<Arc<FeedPatterns>> {
         let types = spec.compiled_types(m);
-        let bits = types.iter().fold(0u8, |a, t| {
-            a | match t {
-                RuleType::Dns => 1,
-                RuleType::Ip => 2,
-                RuleType::Browser => 4,
-            }
-        });
-        let k = (m.feed.clone(), run, bits);
+        let k = (m.feed.clone(), run, type_bits(&types));
         if let Ok(mut l) = self.patterns.lock()
             && let Some(p) = l.get(&k)
         {
@@ -1510,6 +1587,20 @@ impl ReplayCaches {
         Ok(fp)
     }
 }
+
+/// `types` in the key of the patterns LRU.
+fn type_bits(types: &[RuleType]) -> u8 {
+    types.iter().fold(0, |a, t| {
+        a | match t {
+            RuleType::Dns => 1,
+            RuleType::Ip => 2,
+            RuleType::Browser => 4,
+        }
+    })
+}
+
+/// Beside [`type_bits`]: only what lifts blocks ([`ReplayCaches::pattern_lifts`]).
+const LIFTS: u8 = 8;
 
 /// Those of `badfilters` that cancel one of `rules`, which then has their key.
 fn cancelling<'b, 'r>(
