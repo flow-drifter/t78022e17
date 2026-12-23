@@ -10005,13 +10005,19 @@ pub(crate) mod tests {
                     vec![early()],
                 ),
                 (
+                    "no network has the address, whatever its link-local one",
+                    lan(),
+                    "192.168.30.10 fe80::10",
+                    vec![early()],
+                ),
+                (
                     "the link has another network's address",
                     lan(),
                     "192.168.1.10",
                     vec![table_without_br0(&["192.168.30.1/24"])],
                 ),
             ] {
-                let after = after_recheck(kind, a, &[at], tables).await;
+                let after = after_recheck(kind, a, &at.split(' ').collect::<Vec<_>>(), tables).await;
                 assert!(after.is_none(), "{kind:?}: {why}");
             }
         }
@@ -10024,12 +10030,27 @@ pub(crate) mod tests {
     async fn an_allow_waits_only_if_every_awaited_network_permits_it() {
         let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
         let (early, br0_read) = (&[][..], &["192.168.1.1/24"][..]);
-        for (why, on_br0, iot, overlap, kept) in [
-            ("both permit it", early, "lan", false, true),
-            ("both permit it, one read", br0_read, "lan", false, true),
-            ("one permits none", early, "strict", false, false),
-            ("the one not read permits none", br0_read, "strict", false, false),
-            ("one link fits two networks", early, "strict", true, false),
+        for (why, on_br0, iot, overlap, prefix, kept) in [
+            ("both permit it", early, "lan", false, false, true),
+            ("both permit it, one read", br0_read, "lan", false, false, true),
+            ("one permits none", early, "strict", false, false, false),
+            (
+                "the one not read permits none",
+                br0_read,
+                "strict",
+                false,
+                false,
+                false,
+            ),
+            ("one link fits two networks", early, "strict", true, false, false),
+            (
+                "one link has its delegated prefix only",
+                early,
+                "strict",
+                false,
+                true,
+                false,
+            ),
         ] {
             let mut cfg = test_bypass_cfg(true, false);
             cfg.profiles.insert("strict".into(), Default::default());
@@ -10042,7 +10063,12 @@ pub(crate) mod tests {
                 a.networks.push(wide);
             }
             crate::testkit::hold(&edge, a, CONFIG);
-            edge.dns.interfaces.set(table_without_br0(on_br0));
+            let mut table = table_without_br0(on_br0);
+            if prefix {
+                table.addrs.insert("2001:db8:20::1".parse().unwrap(), 3);
+                table.nets.push(("2001:db8:20::/64".parse().unwrap(), 3));
+            }
+            edge.dns.interfaces.set(table);
             edge.neighbours.replace_on(&[
                 ("192.168.1.10".parse().unwrap(), mac, 2),
                 ("192.168.20.10".parse().unwrap(), mac, 3),
