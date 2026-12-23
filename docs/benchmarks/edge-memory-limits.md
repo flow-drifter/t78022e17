@@ -19,11 +19,11 @@ bundle cases ran on `main` at `cd45e38e`, unmodified.
 - **512 MiB is a safe bundle budget for one full-size bundle**, also with 5 million more names. The
   process peaked at up to 524 MiB, which leaves almost 200 MiB below `MemoryHigh` for DNS caches,
   lookups and traffic. These runs did not load those.
-- **576 MiB is the largest budget the evidence supports.** With one bundle the process peaked at up to
-  563 MiB. The larger budget replaced every shard of the mix in one step instead of two, and allowed
-  nothing that 512 MiB refused.
-- **600 MiB and more is not safe.** With two full-size bundles, some updates stalled and did not finish
-  (#1752).
+- **576 MiB allows nothing more for one bundle.** The process peaked at up to 563 MiB. The larger budget
+  replaced every shard of the mix in one step instead of two.
+- **600 MiB is the budget for two full-size bundles.** Some of their updates stalled in the runs below,
+  because the process kept freed memory. The [allocator setting](edge-allocator.md) made since then stops
+  that (#1752). The figures below are from before it.
 - The default bundle budget is 512 MiB ([final comparison](filter-capacity-final.md)).
 
 ## Will it fit?
@@ -34,15 +34,16 @@ All bundles have a 224 MiB pattern budget. Values are MiB.
 | --- | ---: | ---: | ---: | --- |
 | The 114-feed mix | 258 to 270 | 512 | 524 | Yes |
 | The mix and 5 million more names | 332 | 512 | 515 | Yes |
-| Two full-size bundles | 516 to 532 | 600 | 735, in a run that stalled | **No**, not reliably |
+| Two full-size bundles | 516 to 532 | 600 | 735, in a run that stalled | Not reliably then. **Yes** with the [allocator setting](edge-allocator.md) |
 | Twice the workload, generated | 616 to 631 | 1,024 | 774 | **No** |
 
 - **The mix** also worked with a 384 MiB budget, with the process at up to 429 MiB.
 - **Two full-size bundles** load and run. Replacing the patterns or every shard in both needs a budget
   of 583 to 589 MiB. At 576 MiB both bundles load, with the process at 526 MiB, but those later updates
   are refused. At 600 MiB, one of 8 full replacements stalled, and at 640 MiB 2 of 11. Without service
-  limits, ten runs at 600 MiB peaked between 634 and 727 MiB. As a planning estimate, that peak and the
-  two margins below give a service limit of about 910 MiB, or 950 MB.
+  limits, ten runs at 600 MiB peaked between 634 and 727 MiB. With the
+  [allocator setting](edge-allocator.md), 64 full replacements of two generated bundles at 600 MiB all
+  finished, with the process at up to 604 MiB.
 - **Twice the workload** (51 million names and two sets of patterns, in one bundle) was refused at 704
   MiB: its first load alone would peak at 766 MiB. A pattern change worked at 1,024 MiB, and no smaller
   budget was shown to work. Scaling from the smaller bundles puts the needed budget at about 830 MiB.
@@ -51,7 +52,7 @@ All bundles have a 224 MiB pattern budget. Values are MiB.
   replacing every shard. These runs had no service limits.
 
 The two margins are 90 MiB each: one below `MemoryHigh`, for DNS caches, lookups and traffic, and one
-between `MemoryHigh` and `MemoryMax`. Neither total was tested.
+between `MemoryHigh` and `MemoryMax`. That total was not tested.
 
 ## Why the threshold is 720 MiB
 
@@ -91,7 +92,8 @@ and pattern changes for one bundle, and also a second bundle added for two.
 
 - **The process can pass the budget**, by up to 45 MiB with one bundle and by more than 90 MiB with two.
   The amount differs between runs, so a single run says little.
-- **The process keeps memory after a large change**, most likely in the allocator. After every shard was
+- **The process kept memory after a large change**, in the allocator. The
+  [allocator setting](edge-allocator.md) has since stopped that. After every shard was
   replaced at 512 MiB, the process still held about 500 MiB 40 seconds later, with 270 MiB in use. The
   next update mostly reused it: it peaked at 502 MiB, against 524 MiB for the first. In three other runs
   the second peak was up to 20 MiB higher than the first.

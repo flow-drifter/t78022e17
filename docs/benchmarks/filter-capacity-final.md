@@ -31,8 +31,7 @@ are unchanged.
 
 - **512 MiB** keeps the process at 517 MiB or less while every shard is replaced, 200 MiB below
   `MemoryHigh` ([edge memory limits](edge-memory-limits.md)). The planner refuses the mix with 5 million
-  more names at 384 MiB: its first load needs 387 MiB and a pattern change 411. 600 MiB and more is not
-  safe.
+  more names at 384 MiB: its first load needs 387 MiB and a pattern change 411.
 - **What 512 MiB costs:** when a profile change and a full replacement arrive together, the edge uses its
   degraded mode, in which answers can briefly differ during the switch. Three runs on `cd45e38e` completed
   with the process at up to 508 MiB. One run at 576 MiB used the normal mode.
@@ -186,4 +185,4 @@ The other had no cold shards and kept all of them in memory. Both blocked as exp
 - Core's safety checks, regex recompilation, lookup scopes and historical attribution at this scale
   (#1756, with rollback).
 - Everything else that needs a gateway (#1755).
-- Two full-size bundles do not fit reliably in the edge's memory (#1752).
+- Two full-size bundles. They are measured with the edge's [allocator setting](edge-allocator.md) (#1752).

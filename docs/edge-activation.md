@@ -59,8 +59,10 @@ first step leaves none. Set the budget below the device's memory limit with room
 - **Allocator retention.** glibc keeps freed heap in its arenas, so RSS sits above the accounted
   memory: its growth over an activation exceeded the plan's by up to 1.4 MiB in #88's idle runs with
   glibc's default malloc settings (1.7 MiB with lower trim and mmap thresholds). A long run under
-  query load may hold more. The edge unit caps glibc at four arenas (`MALLOC_ARENA_MAX=4`); decision
-  record 0230 records the allocator choices.
+  query load may hold more. Those bundles were small. With full-size ones the edge kept up to 290 MiB
+  after a few large updates, so the unit now makes glibc return every freed block of 256 KiB or more
+  (`MALLOC_MMAP_THRESHOLD_`, [measurements](benchmarks/edge-allocator.md)). It also caps glibc at four
+  arenas (`MALLOC_ARENA_MAX=4`). Decision record 0230 records the allocator choices.
 - **The rest of the process.** The DNS answer cache (8 MiB by default, up to 1 GiB), the lookup RAM
   tiers, the verdict sets' overlays and the runtime are outside the budget. The bundles' own
   overlays count in it, and are also held to `overlay_budget_mib` with the verdict sets' overlays.
@@ -69,9 +71,10 @@ The edge unit's `MemoryMax` is 810 MiB (about 850 MB), with `MemoryHigh` at 720 
 the default 512 MiB budget. The unit's memory includes page cache from the bundle files the edge
 writes. A large activation can fill it up to `MemoryHigh`, and the kernel then reclaims that cache.
 What must stay below `MemoryHigh` is the process's own memory, which cannot be reclaimed without swap.
-It can pass the bundle budget, because the allocator keeps some freed memory.
-[The measurements](benchmarks/edge-memory-limits.md) support a budget of up to 576 MiB. Above that, an
-update can stall (#1752). If the kernel kills the edge anyway, the next section applies.
+It passes the bundle budget by a few MiB at the peak of a large update. Above `MemoryHigh` an update can
+stall. One full-size bundle fits the default budget, and two need 600 MiB
+([limits](benchmarks/edge-memory-limits.md), [allocator](benchmarks/edge-allocator.md)). If the kernel
+kills the edge anyway, the next section applies.
 
 ## When the edge is killed mid-attempt
 
