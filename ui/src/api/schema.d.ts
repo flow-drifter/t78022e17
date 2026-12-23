@@ -3986,6 +3986,11 @@ export type ExportSettings = {
     format_options?: FormatOptions;
     id?: string;
     /**
+     * How many browser rules the export leaves out, because an import of their lines would also
+     * bring back a DNS or IP rule that the feed doesn't have any more.
+     */
+    left_out?: number | null;
+    /**
      * A `misp-warninglist` feed's list `type`.
      */
     misp_type?: string | null;
@@ -5084,6 +5089,11 @@ export type Imported = {
      */
     entries?: number | null;
     feed: string;
+    /**
+     * Lines of the export left out of an existing feed: each would have added a DNS or IP rule, a
+     * type that this feed keeps and the exported one doesn't have.
+     */
+    left_out: number;
     /**
      * A provider feed's import run went to the heavy lane.
      */

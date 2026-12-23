@@ -7772,6 +7772,15 @@
             "default": "",
             "type": "string"
           },
+          "left_out": {
+            "description": "How many browser rules the export leaves out, because an import of their lines would also\nbring back a DNS or IP rule that the feed doesn't have any more.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "misp_type": {
             "description": "A `misp-warninglist` feed's list `type`.",
             "type": [
@@ -9931,6 +9940,12 @@
           "feed": {
             "type": "string"
           },
+          "left_out": {
+            "description": "Lines of the export left out of an existing feed: each would have added a DNS or IP rule, a\ntype that this feed keeps and the exported one doesn't have.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "run_queued": {
             "description": "A provider feed's import run went to the heavy lane.",
             "type": "boolean"
@@ -9954,7 +9969,8 @@
           "feed",
           "created",
           "changed",
-          "run_queued"
+          "run_queued",
+          "left_out"
         ],
         "type": "object"
       },

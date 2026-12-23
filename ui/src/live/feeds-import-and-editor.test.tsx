@@ -1252,6 +1252,16 @@ describe("live manual file editor for new feeds, load errors, and version confli
         : `! picket-feed-export: 1\n! feed: src\n! format: adblock\n! modes: ${JSON.stringify(modes)}\n@@||a.example/\n`;
     };
     const { textarea } = await openNewFeedImport();
+    // What the export itself leaves out.
+    for (const value of [
+      JSON.stringify({ picket_feed_export: 1, feed: { id: "src", format: "adblock", left_out: 3 }, entries: [] }),
+      "! picket-feed-export: 1\n! feed: src\n! format: adblock\n! left_out: 3\n||a.example^\n",
+    ]) {
+      fireEvent.change(textarea, { target: { value } });
+      expect(await screen.findByText(/Browser rules left out of this export: 3\./)).toBeInTheDocument();
+      fireEvent.change(textarea, { target: { value: "||a.example^\n" } });
+      await waitFor(() => expect(screen.queryByText(/left out of this export/)).not.toBeInTheDocument());
+    }
     for (const as of ["json", "file"] as const) {
       fireEvent.change(textarea, { target: { value: exported(as) } });
       expect(await screen.findByText(/Not stored in the new feed, as in the exported one: DNS rules\./)).toBeInTheDocument();
@@ -1267,7 +1277,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     renderLive("/feeds/manual-imp/records");
     fireEvent.click(await screen.findByRole("button", { name: "Import" }));
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: exported("file") } });
-    expect(await screen.findByText(/Stored in this feed, but not in the exported one: DNS rules\./)).toBeInTheDocument();
+    expect(await screen.findByText(/not in the exported one: DNS rules\. Lines that would add these are left out: DNS rules\.$/)).toBeInTheDocument();
     cleanup();
 
     // An import adds to a provider feed only the types it keeps adding to.
@@ -1282,6 +1292,20 @@ describe("live manual file editor for new feeds, load errors, and version confli
       expect(screen.queryAllByText(/Stored in this feed, but not in the exported one/)).toHaveLength(warns ? 1 : 0);
       cleanup();
     }
+
+    // A browser rule may come with a DNS rule that must not be lost.
+    const routes = manualFeedRoutes("all", "All");
+    const takesAll = { id: "all", name: "All", format: "adblock", category: "mixed", enabled: true, modes: { browser: { mode: "replace" } } };
+    mockApi([
+      ...routes.map((r) => (r.path === "/feeds" ? { ...r, body: { items: [takesAll], next_cursor: null } } : r)),
+      { method: "GET", path: "/feeds/all/file", body: manualFileReply(null) },
+    ]);
+    renderLive("/feeds/all/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    fireEvent.change(await screen.findByLabelText("Import content"), {
+      target: { value: '! picket-feed-export: 1\n! feed: src\n! format: adblock\n! modes: {"browser":{"mode":"drop"}}\n||a.example^$all\n' },
+    });
+    expect(await screen.findByText(/not in the exported one: Browser rules\. The import may add some of these: Browser rules\.$/)).toBeInTheDocument();
   });
 
   it("sends bare-list rule policy options (redirects, client_rules, browser_changes) on adblock import (#1297)", async () => {

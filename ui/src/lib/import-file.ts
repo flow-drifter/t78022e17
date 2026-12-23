@@ -32,6 +32,8 @@ export interface DeclaredSettings {
   category?: string;
   misp_type?: string;
   mixed_format_settings?: boolean;
+  /** Browser rules the export leaves out: their lines would bring back a rule the feed doesn't have. */
+  left_out?: number;
 }
 
 export interface ImportInfo {
@@ -375,6 +377,7 @@ function settingsFrom(o: Record<string, unknown> | null): DeclaredSettings | nul
     category: str(o.category),
     misp_type: str(o.misp_type),
     ...(o.mixed_format_settings === true ? { mixed_format_settings: true } : {}),
+    ...(typeof o.left_out === "number" ? { left_out: o.left_out } : {}),
   };
 }
 
@@ -502,6 +505,8 @@ export class HeaderReader {
     else if (k === "name" || k === "provider" || k === "format" || k === "category") this.out[k] = v;
     else if (k === "mixed_format_settings") {
       if (v === "true") this.out.mixed_format_settings = true;
+    } else if (k === "left_out") {
+      if (/^\d+$/.test(v)) this.out.left_out = Number(v);
     } else if (k === "format_options" || k === "rule_policy" || k === "modes") {
       try {
         this.out[k] = JSON.parse(v);

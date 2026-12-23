@@ -434,11 +434,17 @@ function ImportModesNote({
   };
   const listed = feed ? dropped.filter(adds) : dropped;
   if (!listed.length) return null;
-  const types = listed.map((k) => MODE_LABELS[k]).join(", ");
+  const names = (keys: readonly FeedModeKey[]) => keys.map((k) => MODE_LABELS[k]).join(", ");
+  const types = names(listed);
+  // core leaves out a line for the DNS or IP rule it would add, never for its browser rule.
+  const kept = listed.filter((k) => format === "adblock" && (k === "dns" || k === "ip"));
+  const added = listed.filter((k) => !kept.includes(k));
   return feed ? (
     <Note severity="warning">
       <p>
-        Stored in this feed, but not in the exported one: {types}. Lines that also give such a rule may add it here.
+        Stored in this feed, but not in the exported one: {types}.
+        {kept.length > 0 && ` Lines that would add these are left out: ${names(kept)}.`}
+        {added.length > 0 && ` The import may add some of these: ${names(added)}.`}
       </p>
     </Note>
   ) : (
@@ -608,7 +614,8 @@ function ImportFeedPanel({
       });
 
       const result = await importFeed.mutateAsync({ id: feed?.id, body, query });
-      notify(`Imported into ${result.feed}`);
+      const leftOut = result.left_out ? `; lines left out: ${fmt(result.left_out)}` : "";
+      notify(`Imported into ${result.feed}${leftOut}`);
       if (!feed) go("feeds", result.feed);
     } catch (e) {
       if (isManualExisting && e instanceof ApiError && e.status === 409) {
@@ -750,6 +757,14 @@ function ImportFeedPanel({
         />
       </label>
       <ImportModesNote info={source.info} feed={feed} formats={formatsQuery.data} />
+      {Boolean(source.info?.declared?.left_out) && (
+        <Note severity="warning">
+          <p>
+            Browser rules left out of this export: {fmt(source.info?.declared?.left_out ?? 0)}. Their lines would also bring
+            back a DNS or IP rule that the exported feed doesn&apos;t have.
+          </p>
+        </Note>
+      )}
       {(fileError || previewMismatch) && (
         <Note severity="warning">
           <p>{fileError || previewMismatch}</p>
