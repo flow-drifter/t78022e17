@@ -62,6 +62,7 @@ use rusqlite::{Connection, params};
 use serde_json::json;
 
 use super::BuildCx;
+use super::compile::EntityCut;
 use super::keyset::BuildKeys;
 use super::source::View;
 use super::spec::{self, Member, Runs, Spec};
@@ -304,6 +305,8 @@ impl Matcher {
 
 /// Where a [`MatcherLoad`] stands.
 enum LoadStage {
+    /// The cut at the cap on `$denyallow` entities, over every member.
+    Entities(Box<Spec>),
     /// Keyed rules of the members taking `dns` rules: member index and the place in its keys.
     Keys { feed: usize, cursor: Option<KeyCursor> },
     /// The patterns, in one step (at most [`super::build::MAX_PATTERN_RULES`] rows).
@@ -325,6 +328,7 @@ pub struct MatcherLoad {
     /// Keeps the feeds readable at `runs` while the matcher loads.
     _pin: entries::Pin,
     stage: LoadStage,
+    entities: EntityCut,
     keys: BTreeMap<String, (Flags, String)>,
     patterns: Option<BundleMatcher>,
     pattern_feeds: Vec<String>,
@@ -348,7 +352,7 @@ impl MatcherLoad {
         if kind == "allow" {
             s.members.retain(|m| m.downloaded);
         }
-        let entries::Snapshot { runs, pin, .. } = spec::snapshot(entries, &s);
+        let entries::Snapshot { runs, pin, .. } = spec::snapshot(entries, spec);
         MatcherLoad {
             id: spec.id.clone(),
             kind,
@@ -356,10 +360,8 @@ impl MatcherLoad {
             spec: s,
             runs,
             _pin: pin,
-            stage: LoadStage::Keys {
-                feed: 0,
-                cursor: None,
-            },
+            stage: LoadStage::Entities(Box::new(spec.clone())),
+            entities: EntityCut::default(),
             keys: BTreeMap::new(),
             patterns: None,
             pattern_feeds: Vec::new(),
@@ -373,6 +375,14 @@ impl MatcherLoad {
         let view = View::new(&self.entries, &self.spec, &self.runs);
         let mut bad = 0u64;
         match &mut self.stage {
+            LoadStage::Entities(whole) => {
+                self.entities = EntityCut::of(&View::new(&self.entries, whole, &self.runs), c)?;
+                self.stage = LoadStage::Keys {
+                    feed: 0,
+                    cursor: None,
+                };
+                Ok(None)
+            }
             LoadStage::Keys { feed, cursor } => {
                 // The members whose `dns` rules the bundle takes (bundles.md §1 rule_types): a
                 // member selected only for its IP rules contributes no names.
@@ -391,6 +401,12 @@ impl MatcherLoad {
                 )?;
                 for e in page.entries {
                     if !matches!(e.kind, Kind::Name | Kind::HostMapping) {
+                        continue;
+                    }
+                    if self.entities.cuts()
+                        && let Some(row) = view.row_of(e.clone(), &mut bad)
+                        && !self.entities.left_out(self.spec.purpose, &[row]).is_empty()
+                    {
                         continue;
                     }
                     let flags = Flags(e.flags).and(Flags::ALL_LEVELS);
@@ -423,6 +439,7 @@ impl MatcherLoad {
                         })));
                     }
                 };
+                let left_out = self.entities.left_out(self.spec.purpose, &pats);
                 self.pattern_feeds = pats.iter().map(|r| r.feed.clone()).collect();
                 self.patterns = (!pats.is_empty()).then(|| {
                     BundleMatcher::new(
@@ -434,6 +451,7 @@ impl MatcherLoad {
                         pats.into_iter().map(|r| r.rule).collect(),
                     )
                     .with_regex_budget(self.spec.pattern_budget)
+                    .with_rules_left_out(left_out)
                     .with_public_suffix_list(crate::psl::rules_list())
                 });
                 self.stage = LoadStage::Ips {
@@ -455,10 +473,12 @@ impl MatcherLoad {
                     })));
                 };
                 let (rows, next) = view.ip_page(c, f, cursor.as_ref(), IP_ROWS_PER_STEP, &mut bad)?;
+                let left_out = self.entities.left_out(self.spec.purpose, &rows);
                 let page: Vec<(IpRange, &str)> = rows
                     .iter()
-                    .filter(|r| !r.rule.is_badfilter())
-                    .filter_map(|r| r.rule.ip_range().map(|ip| (ip, r.feed.as_str())))
+                    .enumerate()
+                    .filter(|(i, r)| !r.rule.is_badfilter() && !left_out.contains(i))
+                    .filter_map(|(_, r)| r.rule.ip_range().map(|ip| (ip, r.feed.as_str())))
                     .collect();
                 if self.ips.len() + page.len() > MAX_MATCHER_KEYS {
                     tracing::warn!(bundle = %self.id, limit = MAX_MATCHER_KEYS, "warn/allow bundle has too many IP rules to check");

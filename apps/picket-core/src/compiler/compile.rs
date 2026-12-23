@@ -12,7 +12,8 @@
 //! - **Bundle-wide inputs** ([`BundleWide`]): urlfilter's matched-rule order of `$dnsrewrite`
 //!   rules ([`rank_orders`]) and the `$denyallow` entity table within the per-bundle cap
 //!   ([`expand_entities`]), both functions of the current rules alone, so an incremental build
-//!   and a build from scratch agree.
+//!   and a build from scratch agree. Readers that match some of a bundle's rules learn which the
+//!   cap leaves out from the same functions ([`EntityCut`]).
 //!
 //! **Rewrite order.** urlfilter orders a query's matching rewrites by where it files each rule,
 //! which depends on every network rule before it in the bundle. When no two of the bundle's
@@ -24,6 +25,7 @@
 //! block-only edit would shift it and change the head's `answers_digest`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use picket_bundle::compile::CompiledPattern;
@@ -32,7 +34,7 @@ use picket_bundle::patterns::PatternAdmit;
 use picket_bundle::runs::IpRuleInput;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppressors, effective_rich};
 use picket_rules::compile::{KeyValue, can_match_ip_text};
-use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
+use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE, needed};
 use picket_rules::exclusion::{LocalExceptions, is_local_exception};
 use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission_of};
@@ -40,7 +42,8 @@ use picket_rules::order::MatchOrder;
 use picket_rules::rule::{Folded, RichRule};
 use picket_rules::{Flags, Kind, Rule, RuleType};
 
-use super::source::{LeftOutExceptions, LocalByFeed, OrderKey, Row, badfilter_effects, domain_key};
+use super::source::{LeftOutExceptions, LocalByFeed, OrderKey, Row, View, badfilter_effects, domain_key};
+use crate::entries::EntrySource;
 
 /// What every part of one build compiles against.
 #[derive(Clone, Debug, Default)]
@@ -522,6 +525,118 @@ pub fn entity_candidates(
         }
     }
     Ok(out)
+}
+
+/// The [`entity_candidates`] among the rules stored under `keys`. With the stored key of every rule
+/// that names an entity ([`View::entity_rules`]), those are the bundle's: a `$badfilter` rule and the
+/// rules it cancels share a key. Takes one from `work` per entry read; `None` when it runs out.
+pub fn entity_candidates_at<'k>(
+    view: &View<'_>,
+    c: &rusqlite::Connection,
+    keys: impl IntoIterator<Item = &'k String>,
+    copies: &mut SuppressorCopies,
+    work: &mut usize,
+    bad: &mut u64,
+) -> anyhow::Result<Option<Vec<(OrderKey, RichRule)>>> {
+    let (purpose, isolate) = (view.spec.rules_action(), view.spec.isolates_feeds());
+    let feeds: Vec<_> = view.feeds().collect();
+    let src = view.entries().open(c);
+    let mut out = Vec::new();
+    for key in keys {
+        let mut rows = Vec::new();
+        let mut over = false;
+        src.at_key_stream(&feeds, key, false, &mut |_, e| {
+            if *work == 0 {
+                over = true;
+                return ControlFlow::Break(());
+            }
+            *work -= 1;
+            rows.extend(view.row_of(e, bad));
+            ControlFlow::Continue(())
+        })?;
+        if over {
+            return Ok(None);
+        }
+        out.extend(entity_candidates(purpose, isolate, &rows, copies)?);
+    }
+    Ok(Some(out))
+}
+
+/// The entities a bundle expands when its rules name more than fit; `None`: they all do. A build
+/// leaves out every rule that needs another one. Which fit depends on the whole bundle, so whoever
+/// matches some of its rules asks here which of them the edge doesn't have.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntityCut(Option<BTreeSet<String>>);
+
+impl EntityCut {
+    /// The cut of `view`'s bundle, by the build's own admission ([`expand_entities`]). A bundle past
+    /// the limits of a build has no version, and none.
+    pub fn of(view: &View<'_>, c: &rusqlite::Connection) -> anyhow::Result<EntityCut> {
+        let mut work = usize::MAX;
+        Ok(EntityCut::within(view, c, &mut work)?.unwrap_or_default())
+    }
+
+    /// [`EntityCut::of`], taking one from `work` per entry read; `None` when it runs out.
+    pub fn within(
+        view: &View<'_>,
+        c: &rusqlite::Connection,
+        work: &mut usize,
+    ) -> anyhow::Result<Option<EntityCut>> {
+        let mut bad = 0u64;
+        let cap = super::build::MAX_WIDE_RULES.min(*work);
+        let Ok(rules) = view.entity_rules(c, cap, &mut bad)? else {
+            let past_work = cap == *work;
+            *work = work.saturating_sub(cap);
+            return Ok((!past_work).then(EntityCut::default));
+        };
+        *work = work.saturating_sub(rules.len());
+        let named: HashSet<&str> = rules
+            .iter()
+            .flat_map(|r| &r.rule.spec.denyallow_entities)
+            .map(String::as_str)
+            .collect();
+        if named.len() <= MAX_ENTITIES_PER_BUNDLE {
+            return Ok(Some(EntityCut::default()));
+        }
+        let keys: BTreeSet<&String> = rules.iter().map(|r| &r.order.key).collect();
+        let mut copies = SuppressorCopies::default();
+        let mut candidates = match entity_candidates_at(view, c, keys, &mut copies, work, &mut bad) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err(e) if e.is::<TooManySuppressors>() => return Ok(Some(EntityCut::default())),
+            Err(e) => return Err(e),
+        };
+        let (table, refused) = expand_entities(crate::psl::rules_list(), &mut candidates);
+        let cut = (!refused.is_empty()).then(|| table.prefixes().map(str::to_owned).collect());
+        Ok(Some(EntityCut(cut)))
+    }
+
+    /// False when every entity fits: no rule is left out.
+    pub fn cuts(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The indices of the rules among `rows` that a build of a `purpose` bundle leaves out. `rows`
+    /// holds, with a rule, the `$badfilter` rules on it.
+    pub fn left_out(&self, purpose: crate::config::model::BundlePurpose, rows: &[Row]) -> HashSet<usize> {
+        let Some(fit) = &self.0 else {
+            return HashSet::new();
+        };
+        let (action, isolate) = (
+            super::spec::rules_action(purpose),
+            super::spec::isolates_feeds(purpose),
+        );
+        let candidates =
+            entity_candidates(action, isolate, rows, &mut SuppressorCopies::default()).unwrap_or_default();
+        let refused: HashSet<OrderKey> = candidates
+            .into_iter()
+            .filter(|(_, rich)| needed(rich).iter().any(|e| !fit.contains(*e)))
+            .map(|(order, _)| order)
+            .collect();
+        (0..rows.len())
+            .filter(|i| rows.get(*i).is_some_and(|r| refused.contains(&r.order)))
+            .collect()
+    }
 }
 
 #[cfg(test)]

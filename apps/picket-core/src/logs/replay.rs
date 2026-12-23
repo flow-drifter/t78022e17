@@ -50,7 +50,7 @@ use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
-use crate::compiler::compile::standing;
+use crate::compiler::compile::{EntityCut, standing};
 use crate::compiler::source::{LocalByFeed, OrderKey, Row, View, cuts, matcher_by_feed};
 use crate::compiler::spec::{self, Member, Runs, Spec};
 use crate::config::model::{BundlePurpose, Model, Tier};
@@ -850,8 +850,8 @@ pub struct Candidates {
     /// than [`MAX_CANDIDATES`] rules for the value, more parts than replay reads): the result may
     /// miss them, so the attribution is `incomplete` and skips the self-check (core.md §6).
     pub partial: bool,
-    /// The rows (indices) whose pattern the version's compile left out, which match nothing
-    /// ([`ReplayCaches::admission_cut`]).
+    /// The rows (indices) the version's compile left out, which match nothing: past the pattern budget
+    /// ([`ReplayCaches::admission_cut`]) or the cap on entities ([`ReplayCaches::past_entities`]).
     pub left_out: Vec<usize>,
     /// The blocks (indices) that carry only part of their feed's exceptions ([`cuts`]).
     pub cuts: HashMap<usize, String>,
@@ -893,7 +893,7 @@ impl Candidates {
         }
         let matcher = caches
             .matcher(purpose, &rows, &versions)
-            .with_patterns_dropped(left_out.iter().copied())
+            .with_rules_left_out(left_out.iter().copied())
             .with_cuts(cuts.clone());
         Candidates {
             rows,
@@ -977,6 +977,9 @@ pub struct ReplayCaches {
     admissions: Mutex<Lru<(String, String), Option<AdmissionCut>>>,
     /// Per version (bundle, head), each feed's own exceptions ([`ReplayCaches::local`]).
     locals: Mutex<Lru<(String, String), CachedLocal>>,
+    /// Per version (bundle, head), the rules its cap on entities leaves out
+    /// ([`ReplayCaches::past_entities`]).
+    entity_cuts: Mutex<Lru<(String, String), Arc<EntityCut>>>,
     /// Each pattern source's resident cost ([`picket_rules::matcher::pattern_cost`]; `None`: it
     /// doesn't build), for the admissions.
     costs: Mutex<Lru<String, Option<usize>>>,
@@ -1009,6 +1012,7 @@ impl ReplayCaches {
             candidates: Mutex::new(Lru::new(CANDIDATE_ENTRIES, CANDIDATE_BYTES)),
             admissions: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
             locals: Mutex::new(Lru::new(LOCAL_ENTRIES, usize::MAX)),
+            entity_cuts: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
             costs: Mutex::new(Lru::new(COST_ENTRIES, COST_BYTES)),
             hits: Default::default(),
             misses: Default::default(),
@@ -1041,6 +1045,9 @@ impl ReplayCaches {
         if let Ok(mut m) = self.locals.lock() {
             m.clear();
         }
+        if let Ok(mut m) = self.entity_cuts.lock() {
+            m.clear();
+        }
         if let Ok(mut m) = self.costs.lock() {
             m.clear();
         }
@@ -1065,28 +1072,55 @@ impl ReplayCaches {
         Ok(l)
     }
 
+    /// The indices of the rules among `rows`, read at version `v`, that its compile left out for
+    /// their `$denyallow` entities ([`EntityCut`]). `rows` holds, with a rule, the `$badfilter`
+    /// rules on it.
+    fn past_entities(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<HashSet<usize>> {
+        let k = (v.bundle.clone(), v.head_id.clone());
+        let known = self.entity_cuts.lock().ok().and_then(|mut m| m.get(&k));
+        let cut = match known {
+            Some(cut) => cut,
+            None => {
+                let cut = Arc::new(EntityCut::of(&View::new(&self.entries, &v.spec, &v.runs), c)?);
+                if let Ok(mut m) = self.entity_cuts.lock() {
+                    m.insert(k, cut.clone(), 1);
+                }
+                cut
+            }
+        };
+        Ok(cut.left_out(v.spec.purpose, rows))
+    }
+
     /// Where version `v` could place a key with the rules `rows`, by the hottest tier of the
     /// members listing it, and the key's value: `Hot` in the hot part only (a value that isn't a
     /// plain block too), `Cold` in the cold one only, `Auto` in either.
     pub fn placed(&self, c: &Connection, v: &VersionInfo, rows: &[Row]) -> Result<(Tier, KeyValue)> {
         let local = self.local(c, v)?;
-        let standing = standing(local.as_deref(), rows);
-        if v.spec.purpose != BundlePurpose::Block || !standing.plain {
-            return Ok((Tier::Hot, standing.value));
+        let past = self.past_entities(c, v, rows)?;
+        let kept: Vec<Row> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !past.contains(i))
+            .map(|(_, r)| r.clone())
+            .collect();
+        let value = standing(local.as_deref(), &kept);
+        if v.spec.purpose != BundlePurpose::Block || !value.plain {
+            return Ok((Tier::Hot, value.value));
         }
         let hotness = |t: &Tier| match t {
             Tier::Cold => 0,
             Tier::Auto => 1,
             Tier::Hot => 2,
         };
-        let hottest = standing
+        // The compiler takes the tiers of every rule here, those past the cap on entities too.
+        let hottest = standing(local.as_deref(), rows)
             .rows
             .iter()
             .filter_map(|r| v.spec.member(&r.feed))
             .map(|m| m.tier)
             .max_by_key(hotness)
             .unwrap_or(Tier::Hot);
-        Ok((hottest, standing.value))
+        Ok((hottest, value.value))
     }
 
     /// The resident cost of pattern regex `source` (remembered; `None`: it doesn't build).
@@ -1705,24 +1739,47 @@ impl Value {
     }
 }
 
+/// One candidate rule.
+struct GatheredRow {
+    row: Row,
+    /// The format its version's run read ([`VersionInfo::formats`]).
+    format: Option<String>,
+    /// Which of [`Gathered::versions`] it was read at.
+    version: usize,
+    /// The version's compile left it out: past the pattern budget
+    /// ([`ReplayCaches::admission_cut`]) or the cap on entities ([`ReplayCaches::past_entities`]).
+    left_out: bool,
+}
+
 /// The candidate rules of one bundle for one value ([`gather`]).
 struct Gathered<'a> {
     /// The bundle's feeds keep their exceptions to themselves.
     isolated: bool,
-    /// Each row, the format its version's run read ([`VersionInfo::formats`]) and which of
-    /// `versions` it was read at.
-    rows: Vec<(Row, Option<String>, usize)>,
+    rows: Vec<GatheredRow>,
     /// The versions rows were read at, of an isolated bundle.
     versions: Vec<&'a VersionInfo>,
     seen: HashSet<(usize, i64)>,
     partial: bool,
     capped: bool,
-    /// The entry ids of patterns the version's compile left out ([`ReplayCaches::admission_cut`]).
-    dropped: HashSet<i64>,
 }
 
 impl<'a> Gathered<'a> {
-    fn push(&mut self, r: Row, v: &'a VersionInfo) {
+    /// Adds `rows`, read at version `v` with the `$badfilter` rules on each.
+    fn add(
+        &mut self,
+        c: &Connection,
+        caches: &ReplayCaches,
+        rows: Vec<Row>,
+        v: &'a VersionInfo,
+    ) -> Result<()> {
+        let past = caches.past_entities(c, v, &rows)?;
+        for (i, r) in rows.into_iter().enumerate() {
+            self.push(r, v, past.contains(&i));
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, r: Row, v: &'a VersionInfo, left_out: bool) {
         let mut n = 0;
         if self.isolated {
             let known = self.versions.iter().position(|o| o.head_id == v.head_id);
@@ -1736,7 +1793,12 @@ impl<'a> Gathered<'a> {
         }
         if self.rows.len() < MAX_CANDIDATES {
             let format = v.formats.get(&r.feed).cloned();
-            self.rows.push((r, format, n));
+            self.rows.push(GatheredRow {
+                row: r,
+                format,
+                version: n,
+                left_out,
+            });
         } else {
             self.capped = true;
         }
@@ -1764,7 +1826,9 @@ impl<'a> Gathered<'a> {
         }
         for r in own {
             if is_local_exception(&r.rule) || (r.rule.is_badfilter() && r.rule.is_exception()) {
-                self.push(r, v);
+                // A `$badfilter` rule that also rewrites is here for what it cancels.
+                let rewrites = r.rule.is_rewrite();
+                self.push(r, v, rewrites);
             }
         }
         Ok(())
@@ -1792,9 +1856,7 @@ impl<'a> Gathered<'a> {
         let first = heads.next();
         if heads.all(|h| Some(h) == first) {
             for v in hot.into_iter().chain(cold).take(1) {
-                for r in rows(v, bad)? {
-                    self.push(r, v);
-                }
+                self.add(c, caches, rows(v, bad)?, v)?;
             }
             return Ok(());
         }
@@ -1810,9 +1872,7 @@ impl<'a> Gathered<'a> {
             if tier == if is_hot { Tier::Cold } else { Tier::Hot } {
                 continue;
             }
-            for r in own {
-                self.push(r, v);
-            }
+            self.add(c, caches, own, v)?;
             if tier == Tier::Cold {
                 break;
             }
@@ -1837,7 +1897,6 @@ fn gather<'a>(
         seen: HashSet::new(),
         partial: at.truncated,
         capped: false,
-        dropped: HashSet::new(),
     };
     let mut bad = 0u64;
     // Keys at each suffix of the name, or of the address's text labels.
@@ -1849,38 +1908,39 @@ fn gather<'a>(
     if let Value::Ip(ip) = value
         && let Some(v) = at.ip_version(*ip)
     {
-        for r in ip_rules_covering(c, &caches.entries, &v.spec, &v.runs, *ip, &mut bad)? {
-            g.push(r, v);
-        }
+        let rows = ip_rules_covering(c, &caches.entries, &v.spec, &v.runs, *ip, &mut bad)?;
+        g.add(c, caches, rows, v)?;
     }
     let text = value_text(value);
-    // A block carries the exclusions of its own part's version, and the exceptions behind them can
-    // be at keys and patterns read at another.
-    if !at.whole {
-        for v in g.versions.clone() {
-            g.exceptions(c, caches, v, value, &text, &mut bad)?;
-        }
-    }
+    let blocks_at = g.versions.clone();
     // Patterns whose shortcut and regex hit the text form.
     if let Some(v) = at.pattern_version() {
         let (hit, over_cap) = caches.patterns_matching(c, v, &text)?;
         g.partial |= over_cap;
-        // The patterns the version's compile left out match nothing (bundles.md §2 Determinism).
-        if !hit.is_empty()
-            && let Some(cut) = caches.admission_cut(c, v)?
-        {
-            let purpose = spec::rules_action(v.spec.purpose);
-            let left_out = |r: &&Row| {
+        // The rules the version's compile left out match nothing.
+        let cut = if hit.is_empty() {
+            None
+        } else {
+            caches.admission_cut(c, v)?
+        };
+        let past = caches.past_entities(c, v, &hit)?;
+        let purpose = spec::rules_action(v.spec.purpose);
+        for (i, r) in hit.into_iter().enumerate() {
+            let over_budget = cut.as_ref().is_some_and(|cut| {
                 !(v.spec.isolates_feeds() && is_local_exception(&r.rule))
                     && cut.drops(&r.rule, &r.order)
                     && r.rule
                         .pattern_spec()
                         .is_some_and(|p| admission_costed(purpose, &r.rule, &p))
-            };
-            g.dropped.extend(hit.iter().filter(left_out).map(|r| r.entry_id));
+            });
+            g.push(r, v, over_budget || past.contains(&i));
         }
-        for r in hit {
-            g.push(r, v);
+    }
+    // A block carries the exclusions of its own part's version, and the exceptions behind them can
+    // be at keys and patterns read at another. After the rules that act, which it doesn't replace.
+    if !at.whole {
+        for v in blocks_at {
+            g.exceptions(c, caches, v, value, &text, &mut bad)?;
         }
     }
     if bad > 0 {
@@ -1890,7 +1950,8 @@ fn gather<'a>(
         tracing::debug!(bundle = %at.bundle, cap = MAX_CANDIDATES, "replay cut a value's candidates at the cap");
         g.partial = true;
     }
-    g.rows.sort_by(|a, b| (&a.0.order, a.2).cmp(&(&b.0.order, b.2)));
+    g.rows
+        .sort_by(|a, b| (&a.row.order, a.version).cmp(&(&b.row.order, b.version)));
     Ok(g)
 }
 
@@ -1960,6 +2021,7 @@ fn ip_rules_covering(
         .map(|m| (m.feed.as_str(), runs.get(&m.feed).copied().unwrap_or(0)))
         .collect();
     let mut out = Vec::new();
+    let mut last = None;
     for plen in 0..=bits {
         let host_bits = bits - plen;
         let mask: u128 = if host_bits >= 128 {
@@ -1972,6 +2034,10 @@ fn ip_rules_covering(
         } else {
             value & mask
         };
+        // Prefix lengths over trailing zero bits share a network address.
+        if last.replace(net) == Some(net) {
+            continue;
+        }
         src.ip_at(&feeds, &net.to_be_bytes(), false, &mut |i, e| {
             let Some(m) = members.get(i) else {
                 return ControlFlow::Continue(());
@@ -2024,21 +2090,19 @@ pub fn candidates(
     let mut rows: Vec<Row> = Vec::with_capacity(g.rows.len());
     let mut formats = Vec::with_capacity(g.rows.len());
     let mut versions = Vec::with_capacity(g.rows.len());
-    for (row, format, version) in g.rows {
-        rows.push(row);
-        formats.push(format);
-        versions.push(version);
+    let mut left_out = Vec::new();
+    for (i, r) in g.rows.into_iter().enumerate() {
+        rows.push(r.row);
+        formats.push(r.format);
+        versions.push(r.version);
+        if r.left_out {
+            left_out.push(i);
+        }
     }
     let purpose = at.purpose().unwrap_or(BundlePurpose::Block);
-    let left_out: Vec<usize> = rows
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| g.dropped.contains(&r.entry_id))
-        .map(|(i, _)| i)
-        .collect();
     let mut matcher = caches
         .matcher(purpose, &rows, &versions)
-        .with_patterns_dropped(left_out.iter().copied());
+        .with_rules_left_out(left_out.iter().copied());
     let mut cut = HashMap::new();
     if rows.iter().any(|r| is_local_exception(&r.rule)) {
         for (n, v) in g.versions.iter().enumerate() {

@@ -370,7 +370,7 @@ impl<'a> Walk<'a> {
         let matcher = BundleMatcher::new(purpose, rules)
             .with_public_suffix_list(crate::psl::rules_list())
             .with_regex_provider(provider)
-            .with_patterns_dropped(dropped);
+            .with_rules_left_out(dropped);
         (matcher, index)
     }
 

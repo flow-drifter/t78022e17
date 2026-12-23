@@ -376,6 +376,11 @@ impl EntityTable {
         self.entities.get(prefix)
     }
 
+    /// The prefixes of its entities.
+    pub fn prefixes(&self) -> impl Iterator<Item = &str> {
+        self.entities.keys().map(String::as_str)
+    }
+
     pub fn len(&self) -> usize {
         self.entities.len()
     }
@@ -453,6 +458,17 @@ impl<'de> Deserialize<'de> for EntityTable {
 /// edge's memory (README §2 "Bounded").
 pub const MAX_ENTITIES_PER_BUNDLE: usize = 8;
 
+/// The entities `rich` can't be decided without: its own and its `$badfilter` suppressors'.
+pub fn needed(rich: &crate::rule::RichRule) -> std::collections::BTreeSet<&str> {
+    rich.unless
+        .iter()
+        .map(|s| &s.denyallow_entities)
+        .chain([&rich.denyallow_entities])
+        .flatten()
+        .map(|e| e.prefix.as_str())
+        .collect()
+}
+
 /// Expands the `$denyallow` entities of a bundle's rich rules for `rich.json`, one expansion per
 /// distinct entity (shared by every rule naming it), at most `max_entities` of them; the
 /// compiler writes [`EntityExpander::table`] into `rich.json` once. A rule needing an entity past the cap can't be
@@ -479,13 +495,8 @@ impl<'a> EntityExpander<'a> {
     /// Fills in the expansions of `rich`'s entities (its own and its `$badfilter` suppressors').
     /// False when one doesn't fit: the rule must be dropped (and was counted in `refused`).
     pub fn expand(&mut self, rich: &mut crate::rule::RichRule) -> bool {
-        let mut needed: Vec<String> = rich.denyallow_entities.iter().map(|e| e.prefix.clone()).collect();
-        for s in &rich.unless {
-            needed.extend(s.denyallow_entities.iter().map(|e| e.prefix.clone()));
-        }
-        needed.sort();
-        needed.dedup();
-        let new = needed.iter().filter(|p| !self.cache.contains_key(*p)).count();
+        let needed = needed(rich);
+        let new = needed.iter().filter(|p| !self.cache.contains_key(**p)).count();
         if self.cache.len().saturating_add(new) > self.max_entities {
             self.refused = self.refused.saturating_add(1);
             return false;
@@ -493,8 +504,8 @@ impl<'a> EntityExpander<'a> {
         for p in needed {
             let list = self.list;
             self.cache
-                .entry(p.clone())
-                .or_insert_with(|| EntityExpansion::expand(&p, list));
+                .entry(p.to_owned())
+                .or_insert_with(|| EntityExpansion::expand(p, list));
         }
         let fill = |ents: &mut Vec<EntityExpansion>,
                     cache: &std::collections::HashMap<String, EntityExpansion>| {

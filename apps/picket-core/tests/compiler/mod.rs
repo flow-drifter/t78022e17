@@ -4,6 +4,7 @@
 mod browser_lists;
 mod builds;
 mod bundles;
+mod entity_cap;
 mod exceptions;
 mod incremental_exceptions;
 mod lifecycle;

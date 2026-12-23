@@ -19,13 +19,14 @@
 //! Scope, as on the edge: the provider's and the attachment's `exclude_bundles` first (exclude
 //! wins), then their `include_bundles` (each list, when set, must hold the name).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use picket_api::edge_config::LookupAttachment;
 use picket_rules::{BundleMatcher, Outcome, QueryCtx, Rule};
 
-use crate::compiler::source::{View, matcher_by_feed};
+use crate::compiler::compile::EntityCut;
+use crate::compiler::source::{Row, View, matcher_by_feed};
 use crate::compiler::spec::{self, Runs, Spec};
 use crate::compiler::store;
 use crate::config::Model;
@@ -99,6 +100,9 @@ struct Patterns {
     rules: Arc<[Rule]>,
     /// Each rule's member position.
     feeds: Arc<[u32]>,
+    /// The bundle's cut at the cap on `$denyallow` entities, and the patterns it leaves out.
+    entities: EntityCut,
+    left_out: HashSet<usize>,
     matcher: Option<Arc<BundleMatcher>>,
 }
 
@@ -145,8 +149,7 @@ pub fn in_bundle(
     let Reading { spec, runs, key, .. } = &*read;
     let view = View::new(entries, spec, runs);
     let mut bad = 0u64;
-    let mut rules: Vec<Rule> = Vec::new();
-    let mut feeds: Vec<u32> = Vec::new();
+    let mut keyed: Vec<Row> = Vec::new();
     let rn = picket_rules::OwnedName::from_dotted(name);
     let labels: Vec<String> = rn
         .as_labels()
@@ -158,10 +161,7 @@ pub fn in_bundle(
         if suffix.iter().any(|l| l.contains('.')) {
             continue;
         }
-        for r in view.key_rules(c, &suffix.join("."), &mut bad)? {
-            feeds.push(r.order.position);
-            rules.push(r.rule);
-        }
+        keyed.extend(view.key_rules(c, &suffix.join("."), &mut bad)?);
     }
     let key = format!("{bundle}|{key}");
     let cached = cache()
@@ -173,18 +173,23 @@ pub fn in_bundle(
         None => {
             let p = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
                 Ok(rows) => {
+                    let entities = EntityCut::of(&view, c)?;
+                    let left_out = entities.left_out(spec.purpose, &rows);
                     let (feeds, p): (Vec<u32>, Vec<Rule>) =
                         rows.into_iter().map(|r| (r.order.position, r.rule)).unzip();
                     let matcher = (!p.is_empty()).then(|| {
                         Arc::new(
                             matcher_by_feed(spec.purpose, p.clone(), &feeds)
                                 .with_regex_budget(spec.pattern_budget)
+                                .with_rules_left_out(left_out.iter().copied())
                                 .with_public_suffix_list(crate::psl::rules_list()),
                         )
                     });
                     Ok(Patterns {
                         rules: p.into(),
                         feeds: feeds.into(),
+                        entities,
+                        left_out,
                         matcher,
                     })
                 }
@@ -219,16 +224,21 @@ pub fn in_bundle(
         client_tags: &[],
     };
     // No key rule at any suffix of the name: the patterns alone decide (the cached matcher).
-    let r = if rules.is_empty() {
+    let r = if keyed.is_empty() {
         let Some(m) = &patterns.matcher else {
             return Ok(false);
         };
         m.match_dotted(name, &ctx)
     } else {
+        let mut left_out = patterns.entities.left_out(spec.purpose, &keyed);
+        left_out.extend(patterns.left_out.iter().map(|i| keyed.len().saturating_add(*i)));
+        let (mut feeds, mut rules): (Vec<u32>, Vec<Rule>) =
+            keyed.into_iter().map(|r| (r.order.position, r.rule)).unzip();
         rules.extend(patterns.rules.iter().cloned());
         feeds.extend(patterns.feeds.iter());
         matcher_by_feed(spec.purpose, rules, &feeds)
             .with_regex_budget(spec.pattern_budget)
+            .with_rules_left_out(left_out)
             .with_public_suffix_list(crate::psl::rules_list())
             .match_dotted(name, &ctx)
     };
