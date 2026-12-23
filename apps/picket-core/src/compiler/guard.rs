@@ -31,9 +31,9 @@
 //!   (one that left and came back included), recording which.
 //! - **`bundle_guardrail`** for cross-feed cancellations (#1345): one per (bundle, feed) whose
 //!   `@@` / `$badfilter` rules cancel rules of other feeds of the bundle, keyed
-//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. In a block bundle only the
-//!   `@@…$dnsrewrite` rules do: each build finds these pairs anew among all of the bundle's
-//!   rewrites ([`rewrite_cancellations`]). Its other exceptions and its `$badfilter` rules act on
+//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. Each build finds the
+//!   `@@…$dnsrewrite` rules that do anew, among all of the bundle's rewrites
+//!   ([`rewrite_cancellations`]). In a block bundle only these do: its other exceptions and its `$badfilter` rules act on
 //!   their own feed alone, and there the scan lists, with an alert of its own
 //!   (`unsupported_exception:{feed}`), the exceptions that leave a block of their feed whole because
 //!   no compiled block can carry them ([`picket_rules::exclusion::carries`]). Each such rule is kept in
@@ -65,7 +65,7 @@ use anyhow::Result;
 use picket_rules::badfilter::{
     BadfilterEffect, CANCELLATION_SAMPLE, CrossFeedReport, ScanLimits, cancels,
     cross_feed_cancellations_within, is_pattern_exception, keyed_equivalent_key, left_out_exceptions_within,
-    meets_ip_ranges, spelled_key,
+    meets_ip_ranges, rewrite_cancellations_within, spelled_key,
 };
 use picket_rules::compile::{has_scoped_audience, is_broad, public_suffix_below_tld_section};
 use picket_rules::exclusion::{Reach, Unsupported, unsupported_cause};
@@ -272,7 +272,7 @@ pub struct Findings {
     /// The cancelling rules the cross-feed scan found (or couldn't check), at most
     /// [`MAX_CANCELLERS`]: each is one stored row behind its feed's grouped warning.
     pub cancellers: Vec<Found>,
-    /// The `@@…$dnsrewrite` rules of a block bundle that cancel rewrites of other feeds, all of them
+    /// The `@@…$dnsrewrite` rules that cancel rewrites of other feeds, all of them
     /// in every build ([`rewrite_cancellations`]).
     pub rewrite_cancellers: Vec<Found>,
     /// Cancelling rules the scan checked against every rule they can cancel and found
@@ -975,10 +975,8 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         scan.ip_rules = ip_rules_back;
         scan.work_left = scan.work_left.saturating_sub(out.spent);
         scan.gaps.extend(out.gaps);
-        let (exceptions, others): (Vec<Pending>, Vec<Pending>) = out
-            .met
-            .into_iter()
-            .partition(|p| !(p.row.rule.is_badfilter() || p.row.rule.is_rewrite()));
+        let (exceptions, others): (Vec<Pending>, Vec<Pending>) =
+            out.met.into_iter().partition(|p| !p.row.rule.is_badfilter());
         scan.pending.extend(exceptions);
         ctx.findings.finish(others);
         if scan.next < scan.cancellers.len() || !scan.pending.is_empty() {
@@ -1363,21 +1361,24 @@ pub struct Found {
     sample: Vec<String>,
 }
 
-/// The `@@…$dnsrewrite` rules of a block bundle that cancel rewrites of other feeds, out of
-/// `rewrites`: every `$dnsrewrite` rule the bundle takes, in bundle order. Such a pair depends on two
-/// feeds, so every build looks at all of them; it reads the rewrites anyway. Nothing for another
-/// bundle, whose scan takes these rules with its other cancellers.
+/// The `@@…$dnsrewrite` rules that cancel rewrites of other feeds, out of `rewrites`: every
+/// `$dnsrewrite` rule the bundle takes, in bundle order. Such a pair depends on two feeds, so every
+/// build looks at all of them; it reads the rewrites anyway.
 pub(super) fn rewrite_cancellations(
     c: &rusqlite::Connection,
     view: &View<'_>,
     rewrites: &[Row],
 ) -> Result<Vec<Found>> {
-    if !view.spec.isolates_feeds() || !rewrites.iter().any(|r| r.rule.is_exception()) {
+    if !rewrites.iter().any(|r| r.rule.is_exception()) {
         return Ok(Vec::new());
     }
     let rules: Vec<Rule> = rewrites.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rewrites.iter().map(|r| r.feed.as_str()).collect();
-    let report = scan(false, &rules, &feeds, SCAN_WORK_PER_STEP);
+    let limits = ScanLimits {
+        work: SCAN_WORK_PER_STEP,
+        ..ScanLimits::default()
+    };
+    let report = rewrite_cancellations_within(&rules, &feeds, limits);
     report
         .cancellers
         .iter()
@@ -1388,7 +1389,7 @@ pub(super) fn rewrite_cancellations(
                 ident: Identity::from_row(row),
                 count: rep.count,
                 proven: rep.proven,
-                exhaustive: rep.proven,
+                exhaustive: rep.proven && !report.capped,
                 cut: false,
                 merge: false,
                 own_name: rep.own_name,
@@ -1503,9 +1504,8 @@ fn ip_rules_of(
 }
 
 /// Scans one chunk of cancellers within `work` against the rules they can cancel by key or address.
-/// Exceptions meet the block patterns later ([`blocks_step`]); a `$badfilter` rule or an
-/// `@@…$dnsrewrite` written as a pattern meets here the patterns with its own text, the only ones it
-/// concerns.
+/// Exceptions meet the block patterns later ([`blocks_step`]); a `$badfilter` rule written as a pattern meets here the
+/// patterns with its own text, the only ones it concerns.
 fn scan_chunk(
     c: &rusqlite::Connection,
     view: &View<'_>,
@@ -1514,8 +1514,8 @@ fn scan_chunk(
     cancellers: Vec<Row>,
     work: u64,
 ) -> Result<ChunkOut> {
-    let at_key_only = |r: &Row| r.rule.is_badfilter() || r.rule.is_rewrite();
-    let (own_key, exceptions): (Vec<Row>, Vec<Row>) = cancellers.into_iter().partition(at_key_only);
+    let (own_key, exceptions): (Vec<Row>, Vec<Row>) =
+        cancellers.into_iter().partition(|r| r.rule.is_badfilter());
     let (patterns, keyed): (Vec<Row>, Vec<Row>) = exceptions
         .into_iter()
         .partition(|r| is_pattern_exception(&r.rule));
@@ -1526,7 +1526,7 @@ fn scan_chunk(
     Ok(out)
 }
 
-/// Scans `$badfilter` rules and `@@…$dnsrewrite` exceptions against the rules at their own key, or for a
+/// Scans `$badfilter` rules against the rules at their own key, or for a
 /// pattern or a range, those stored as they are.
 fn scan_own_keys(
     c: &rusqlite::Connection,
@@ -2372,7 +2372,7 @@ const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id,
 /// The cross-feed cancellation step of a build's commit (#1345): the cancelling rules the scan
 /// found go into `bundle_cancellers`, replacing every row when the scan covered the whole bundle
 /// ([`Coverage::Whole`]) and adding to them otherwise: a rule the scan didn't check isn't gone,
-/// but its count is no longer exact. A block bundle's rewrite exceptions are all in every build's
+/// but its count is no longer exact. The rewrite exceptions are all in every build's
 /// findings, whatever the scan covered: a row of one that isn't found goes. Rows of rules it checked
 /// in full and found cancelling nothing, and of rules that left the bundle, go; and each (bundle, feed) pair's grouped warning
 /// is brought in line with its rows ([`cancel_summarise`]). `compiled`: per member feed, the rule types the bundle
@@ -2439,11 +2439,17 @@ fn apply_cancellations(
         st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    let rewrite = |ij: &str| {
+        let ident = serde_json::from_str::<Identity>(ij).ok();
+        ident
+            .and_then(|i| i.rule())
+            .is_some_and(|r| r.is_rewrite() && !r.is_badfilter())
+    };
     for (feed, hash, ij, unsupported) in rows {
         let checked = found.contains(&(feed.clone(), hash.clone()));
         let keep = match &findings.cancel_coverage {
             // Also what an earlier purpose of the bundle left.
-            _ if isolated != unsupported => checked,
+            _ if isolated != unsupported || rewrite(&ij) => checked,
             Coverage::Whole => checked,
             Coverage::Feeds(scanned) if scanned.contains(&feed) => checked,
             // Kept while the bundle still compiles the rule: its feed is a member the bundle
