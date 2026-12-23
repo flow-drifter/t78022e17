@@ -63,9 +63,9 @@ describe("the review of the subdomains a save lets through", () => {
     expect(await screen.findByText("Wide list")).toBeVisible();
     expect(await screen.findByText("Not looked up by Reputation for profile Kids (excludes bundle Passes)")).toBeVisible();
     expect(screen.getByText(/1,200 names, such as example\.com/)).toBeVisible();
-    expect(screen.getByText("2 $all rules, such as ads.example with anything.ads.example")).toBeVisible();
-    expect(screen.getByText("2 $important,all rules, such as cdn.example with anything.cdn.example")).toBeVisible();
-    expect(screen.getByText(/leave \$all rules to browsers/)).toBeVisible();
+    expect(screen.getByText("2 $all, $document and $popup rules, such as ads.example with anything.ads.example")).toBeVisible();
+    expect(screen.getByText("2 $all, $document and $popup rules with $important, such as cdn.example with anything.cdn.example")).toBeVisible();
+    expect(screen.getByText(/leave \$all, \$document and \$popup rules to browsers/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Accept and save" }));
     await expect(saved).resolves.toMatchObject({ revision: 2 });
     expect(sent()).toEqual([["PUT", null, body], ["PUT", "a1", body]]);

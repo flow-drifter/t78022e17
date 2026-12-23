@@ -313,7 +313,7 @@ pub struct ParseSummary {
     /// The lines `format_options.bare_ips` applies to, kept or ignored.
     #[serde(skip_serializing_if = "is_zero")]
     pub bare_ips: u64,
-    /// The names of `||name^$all` rules, which `format_options.all_as_dns` and
+    /// The names of `||name^` rules with `$all`, `$document` or `$popup`, which `format_options.all_as_dns` and
     /// `important_all_as_dns` apply to.
     #[serde(skip_serializing_if = "AllRules::is_empty")]
     pub all_rules: AllRules,
@@ -357,7 +357,7 @@ pub struct BareNames {
     pub suffix_samples: Vec<String>,
 }
 
-/// The names of a file's `||name^$all` rules, exceptions included: what `format_options.all_as_dns` and
+/// The names of a file's `||name^` rules with `$all`, `$document` or `$popup`, and of exceptions with `$all`: what `format_options.all_as_dns` and
 /// `important_all_as_dns` block or exempt in DNS too, with everything below each name and what has it as
 /// a CNAME target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

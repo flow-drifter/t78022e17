@@ -802,32 +802,40 @@ fn validate_appended_rule_line(
             return Err(SaveError::Invalid("line is not a valid Adblock rule".into()));
         }
     };
-    let mut saw_rule = false;
+    let mut rules = Vec::new();
     for item in items {
-        let rule = match item {
-            picket_rules::classify::Item::Rule(r) => {
-                saw_rule = true;
-                r
-            }
-            picket_rules::classify::Item::Notice(_) | picket_rules::classify::Item::BrowserOnly(_) => {
-                continue;
-            }
+        match item {
+            picket_rules::classify::Item::Rule(r) => rules.push(r),
+            picket_rules::classify::Item::Notice(_) | picket_rules::classify::Item::BrowserOnly(_) => {}
             picket_rules::classify::Item::Error(e) => {
                 return Err(SaveError::Invalid(format!("rule failed to parse: {e:?}")));
             }
             picket_rules::classify::Item::Warning { reason, .. } => {
                 return Err(SaveError::Invalid(format!("rule was not accepted: {reason:?}")));
             }
-        };
-        if let Some(want_rt) = rule_type
-            && rule.rule_type != want_rt
-        {
-            return Err(SaveError::Invalid(format!(
-                "rule parsed as {} instead of {}",
-                rule.rule_type.as_str(),
-                want_rt.as_str()
-            )));
         }
+    }
+    let Some(first) = rules.first().map(|r| r.rule_type) else {
+        return Err(SaveError::Invalid(
+            "line did not produce a valid Adblock rule".into(),
+        ));
+    };
+    // A line can be a DNS rule and a browser rule: the one asked for counts, or else the DNS rule. Only
+    // that one says whether it allows.
+    let wanted = rule_type.unwrap_or_else(|| {
+        let mut own = rules.iter().map(|r| r.rule_type);
+        own.find(|t| *t != picket_rules::RuleType::Browser)
+            .unwrap_or(first)
+    });
+    rules.retain(|r| r.rule_type == wanted);
+    if rules.is_empty() {
+        return Err(SaveError::Invalid(format!(
+            "rule parsed as {} instead of {}",
+            first.as_str(),
+            wanted.as_str()
+        )));
+    }
+    for rule in rules {
         let is_allow = rule.flags.intersects(picket_rules::Flags::ALL_ALLOW);
         match action {
             Some("allow") if !is_allow => {
@@ -842,11 +850,6 @@ fn validate_appended_rule_line(
             }
             _ => {}
         }
-    }
-    if !saw_rule {
-        return Err(SaveError::Invalid(
-            "line did not produce a valid Adblock rule".into(),
-        ));
     }
     Ok(())
 }

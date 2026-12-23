@@ -52,6 +52,20 @@ pub fn split_network(text: &str) -> Option<NetworkText> {
         Some(r) => (true, r),
         None => (false, text),
     };
+    // Where Picket differs: known options tell where the pattern ends. A rewrite keeps to AdGuard's
+    // reading, since an answer must not reach more names.
+    if let Some((pattern, options)) = split_at_known_options(rest)
+        && !split_escaped(options, ',', '\\')
+            .iter()
+            .any(|o| o == "dnsrewrite" || o.starts_with("dnsrewrite="))
+    {
+        return Some(NetworkText {
+            exception,
+            pattern: pattern.to_string(),
+            options: options.replace("\\$", "$"),
+            has_options: true,
+        });
+    }
     // A regex rule without options: `/…/` with no `replace=` inside.
     if rest.starts_with('/') && rest.ends_with('/') && !rest.contains("replace=") {
         return Some(NetworkText {
@@ -98,6 +112,99 @@ pub fn split_network(text: &str) -> Option<NetworkText> {
             })
         }
     }
+}
+
+/// How many `$` of a rule are tried as the start of its options.
+const MAX_OPTION_STARTS: usize = 16;
+
+/// The pattern and the options of `rule` where all options are known ones. A pattern that starts with
+/// `/` ends at the first `/` outside `[…]` that such options follow or that ends the line. In other text
+/// the options start at the last unescaped `$`, or at one before it when they hold a `$` themselves
+/// (`$document,ipaddress=/^192\.0\.2\.1$/`).
+fn split_at_known_options(rule: &str) -> Option<(&str, &str)> {
+    let at = |i: usize| {
+        let options = rule.get(i..)?.strip_prefix('$')?;
+        crate::classify::are_known_options(options).then_some((rule.get(..i)?, options))
+    };
+    let mut tried = 0usize;
+    for slash in regex_slashes(rule) {
+        let end = slash.saturating_add(1);
+        if end == rule.len() {
+            return None;
+        }
+        if rule.get(end..).is_some_and(|tail| tail.starts_with('$')) && tried < MAX_OPTION_STARTS {
+            tried = tried.saturating_add(1);
+            if let Some(split) = at(end) {
+                return Some(split);
+            }
+        }
+    }
+    rule.rmatch_indices('$')
+        .map(|(i, _)| i)
+        .filter(|&i| !rule.get(..i).is_some_and(|before| before.ends_with('\\')))
+        .take(MAX_OPTION_STARTS)
+        .find_map(at)
+}
+
+/// The places in a rule that starts with `/` where a regex can end: each later `/` that isn't escaped
+/// and is outside `[…]` (a leading `]` or `^]` and POSIX `[:…:]` groups are part of a class).
+pub(crate) fn regex_slashes(rule: &str) -> impl Iterator<Item = usize> {
+    let body = rule.strip_prefix('/').unwrap_or("");
+    let mut chars = body.char_indices().peekable();
+    let mut in_class = false;
+    let mut first_in_class = false;
+    std::iter::from_fn(move || {
+        while let Some((offset, ch)) = chars.next() {
+            if ch == '\\' {
+                chars.next();
+                first_in_class = false;
+                continue;
+            }
+            if in_class {
+                if ch == ']' && !first_in_class {
+                    in_class = false;
+                    continue;
+                }
+                first_in_class = false;
+                if ch == '['
+                    && let Some(skip) = posix_class_len(body.get(offset..).unwrap_or(""))
+                {
+                    let end = offset.saturating_add(skip);
+                    while chars.peek().is_some_and(|&(next, _)| next < end) {
+                        chars.next();
+                    }
+                }
+                continue;
+            }
+            match ch {
+                '[' => {
+                    in_class = true;
+                    if chars.peek().is_some_and(|&(_, next)| next == '^') {
+                        chars.next();
+                    }
+                    first_in_class = true;
+                }
+                '/' => return Some(offset.saturating_add(1)),
+                _ => {}
+            }
+        }
+        None
+    })
+}
+
+/// Byte length of a leading POSIX character class (`[:alpha:]`, `[:^space:]`, …) inside `[…]`.
+fn posix_class_len(s: &str) -> Option<usize> {
+    let after_open = s.strip_prefix("[:")?;
+    let name = after_open.strip_prefix('^').unwrap_or(after_open);
+    let alpha_len = name.bytes().take_while(u8::is_ascii_alphabetic).count();
+    if alpha_len == 0 {
+        return None;
+    }
+    let after_name = name.get(alpha_len..)?;
+    after_name.starts_with(":]").then(|| {
+        let prefix_len = s.len().saturating_sub(name.len());
+        prefix_len.saturating_add(alpha_len).saturating_add(2)
+    })
 }
 
 /// Splits `s` at `sep`, where `esc` + `sep` is a literal `sep`, dropping empty parts (urlfilter
@@ -380,6 +487,36 @@ mod tests {
         let t = split_network("||a.com^$dnsrewrite=NOERROR;TXT;a\\$b").unwrap();
         assert_eq!(t.options, "dnsrewrite=NOERROR;TXT;a$b");
         assert!(split_network("@@").is_none());
+        // The options hold regexes themselves.
+        for (rule, pattern, options) in [
+            (
+                r"/^x\.js$/$script,header=etag:/^W/",
+                r"/^x\.js$/",
+                "script,header=etag:/^W/",
+            ),
+            (r"/[/$script]a/$image", r"/[/$script]a/", "image"),
+            (
+                r"||x.com^$doc,ipaddress=/^(1\.2)$/",
+                "||x.com^",
+                r"doc,ipaddress=/^(1\.2)$/",
+            ),
+            (
+                r"||x.com^$doc,ipaddress=/a$/|/b$/",
+                "||x.com^",
+                "doc,ipaddress=/a$/|/b$/",
+            ),
+            ("/a$domain=x/", "/a$domain=x/", ""),
+            ("/a$/$image/", "/a$/$image/", ""),
+            // Unknown options: the last `$`, as urlfilter has it.
+            ("||x.com^$doc,bogus$image=1,x", "||x.com^$doc,bogus", "image=1,x"),
+        ] {
+            let t = split_network(rule).unwrap();
+            assert_eq!(
+                (t.pattern.as_str(), t.options.as_str()),
+                (pattern, options),
+                "{rule}"
+            );
+        }
         assert_eq!(split_escaped("a,,b\\,c", ',', '\\'), vec!["a", "b,c"]);
     }
 

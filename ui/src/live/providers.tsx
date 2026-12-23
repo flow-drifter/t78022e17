@@ -1702,7 +1702,7 @@ function bareNameExample(line: string, domainsAs: DomainsAs): string {
 /** What a file has that counts in DNS only if the feed is set to. */
 function unblockedRows({ parse, format_options }: FormatPreview): { label: string; value: string }[] {
   const rows = [];
-  for (const [option, rules] of [["all_as_dns", "$all rules"], ["important_all_as_dns", "$important,all rules"]] as const) {
+  for (const [option, rules] of [["all_as_dns", "$all, $document and $popup rules"], ["important_all_as_dns", "$all, $document and $popup rules with $important"]] as const) {
     const value = allRulesText(parse.all_rules, option, format_options);
     if (value) rows.push({ label: `${rules} applied in ${format_options[option] ? "DNS too" : "browsers only"}`, value });
   }

@@ -59,11 +59,32 @@ Picket reads three more lines as rules where urlfilter finds nothing to match in
   urlfilter still blocks. A rewrite, a path, or `host/` by itself in an Adblock list is read as before.
   A `$badfilter` still has to have the same text, slash included.
 - `0 name` is `0.0.0.0 name`.
-- With `format_options.all_as_dns`, which new downloaded lists start with, `||name^$all` is a DNS rule
-  besides the browser rule it always is, and so is `@@||name^$all`. `format_options.important_all_as_dns`,
+- With `format_options.all_as_dns`, which new downloaded lists start with, `||name^` with `$all`,
+  `$document` or `$popup` is a DNS rule besides the browser rule it always is, and so is `@@||name^$all`. `format_options.important_all_as_dns`,
   off until someone turns it on, does the same for `||name^$important,all`. An exception
   `@@||name^$important,all` undoes blocks of both kinds, so either option turns it on.
   `||name^$badfilter` cancels neither block, `||name^$all,badfilter` the first.
+
+Picket reads the text of other rules by what it can match (`docs/hostname-policy.md`, "Which rules go
+where"). urlfilter reads each as a pattern over the name's text:
+
+- Text and regexes that no hostname and no address can hold (`&ad=`, `/^https:\/\/x\.com\/ads/`) are browser
+  rules. urlfilter blocks names with other bytes by them (`x&ad=1.example.com`), as by path rules.
+  Text that is no rule for either (`a.example,b.example`) is dropped and counted as `Unusable`.
+- `||name` and `||name^|` with a complete name are `||name^`. urlfilter also blocks `example.com.evil.net` by
+  `||example.com`, and by `||example.com^|` no name below with other bytes.
+- `://ads.` is `||ads.`, found at every label. urlfilter finds it where a name starts.
+- `/^https?:\/\/ads\d+\.com$/` is `/^ads\d+\.com$/` when that names particular hosts. urlfilter runs a regex on
+  the name without a scheme, so the regex as written matches none.
+- `|http://name^`, `|http://name/` and `http://name/` block the name, as the forms with `https` do.
+  `||[2001:db8::1]^` and `[2001:db8::1]` are that address. `192.0.2.1$network` is an IP rule; urlfilter's DNS
+  engine leaves such rules out.
+
+Rules that urlfilter files in the order of rewrites keep their place: a line that Picket reads as a DNS and
+a browser rule is filed once, by its text as written (`src/order.rs`).
+
+The comparisons below name these decisions "text read as another rule" (`as_written` in
+`tests/common/mod.rs`) and "rules no ordinary name matches" (`path_rule_as_pattern`), and count them apart.
 
 A downloaded list differs from what a person writes in its hosts rows. The rest of `127.0.0.0/8`,
 `0.0.0.1` and `::1` block there too, and names a hosts file gives its own computer (`localhost`,
@@ -175,8 +196,9 @@ one that no longer occurs, fails the test):
   rules with a URL path to browser lists, but AdGuard's DNS engine still matches them against a
   name's text, which can hold `/` (`/ads/banner` blocks `x/ads/banner.example`). Picket keeps them
   browser-only: shipping every path rule (tens of thousands in EasyList) as an edge pattern to match
-  names no resolver sees would cost edge RAM for nothing. The expected list is every decision a path
-  rule changes on a `/` name.
+  names no resolver sees would cost edge RAM for nothing. The same goes for other text and regexes that
+  no hostname and no address can hold (`/[!]/`). The expected list is every decision such a rule changes
+  on a name with unusual bytes.
 
 A hosts-line answer compares as Picket reads hosts lines: any block address (`0.0.0.0`,
 `127.0.0.1`, `::`) among the matched lines is a block (feeds.md §4), otherwise the set of mapped

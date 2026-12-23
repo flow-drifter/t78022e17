@@ -140,16 +140,58 @@ feed as it is. One that longer names can match too (`@@name^`, `@@||name`) is re
 `xn--` would let every internationalized name through. Redirects and their targets, `$denyallow` and Unicode names are checked as before, and
 `strict_hostnames` refuses every invalid name, also in an exception.
 
-## `$all` rules
+## Which rules go where
 
-`||example.com^$all` blocks a whole site in browsers, pop-ups and the page itself included. It is a
+A line of an Adblock list is a DNS rule, a browser rule, both or neither, by what its text can match. A
+hostname has the bytes `a-z 0-9 - _ .`, and an address the digits and `.`, or hex digits and `:`. The
+rows are those of the cases in `fixtures/rules/rule-reading-cases.tsv`, which are tests.
+
+| Row | Line | Read as |
+|---|---|---|
+| 1 | Text that no hostname and no address can hold: `&ad=`, `\|\|example.com^*?ad` | browser rule |
+| 3, 4 | A regex, or options, that hold a `$` themselves: `/^x\.js$/$script,header=etag:/^W/` | split where all options are known ones |
+| 5 | A regex that no hostname and no address matches: `/^https:\/\/x\.com\/ads/` | browser rule |
+| 6 | A regex that starts with `^http://`, `^https://` or `^https?://` and names particular hosts | DNS rule without the scheme |
+| 7 | An option of underscores only (`$script,_____`) | says nothing |
+| 8 | Text without an anchor, a final `^` or `\|`, or a `:`: `_728x60.`, `.ads.` | DNS rule and browser rule |
+| 9 | `\|\|name^` with `$all`, `$document` or `$popup` | browser rule, and a DNS rule where the feed asks for it (next section) |
+| 10 | A complete name without its end: `\|\|example.com`, `\|\|example.com^\|` | `\|\|example.com^` |
+| 11 | `://text` with an open end: `://ads.` | `\|\|ads.`, at every label |
+| 13 | `192.0.2.1$network`, with or without a port | IP rule |
+| 14 | `[2001:db8::1]` alone, `\|\|[2001:db8::1]^` | bare address, IP rule |
+| 15 | `\|http://example.com^`, `http://example.com/` | that name exactly, as with `https` |
+| 16 | Whitespace, quotes, other scripts, or a comma in text that is no URL | no rule: each run counts it as `Unusable` |
+| 17 | `## Heading`, `### note` | comment |
+
+- **The text decides, not the options.** A rule, its exception and its `$badfilter` are read alike, and a
+  `$badfilter` still has to be written as its rule. Rows 13 and 15 don't apply to exceptions, and of row 9
+  only `$all` alone does.
+- **`$dnsrewrite` keeps the text as written**, since an answer must not reach more names.
+- A rule with `$dnstype`, `$denyallow`, `$client` or `$ctag` is for DNS alone. One of rows 1 and 5 with such
+  an option is `Unusable`.
+- Row 6 keeps the regex as written when it has an alternative outside its groups, or when without the
+  scheme it matches a well-known name, a made-up one or a documentation address: `/^https?:\/\/a/` would
+  block every name with an `a` in front.
+- Row 10 takes names of two labels or more under a known public suffix, and no suffix itself: `||co.uk`
+  stays text. `||google.co` no longer matches `google.com`. An exception changes with it: `@@||name^|` covers
+  every name below.
+- Row 11 leaves text that an ICANN public suffix begins with: `://com` finds names that start with `com`,
+  and `||com` would block all of `.com`.
+- Rows 9 and 11 block more than AdGuard does. An allow bundle lifts a wrong block.
+- A name can hold other bytes (`x&ad=1.example.com`), and rules of rows 1 and 5 no longer block such names.
+- Bare hostnames with stars and hosts rows keep their own rules, above.
+
+## `$all`, `$document` and `$popup` rules
+
+`||example.com^$all` blocks a whole site in browsers, pop-ups and the page itself included.
+`||example.com^$document` blocks the page and `||example.com^$popup` a window that opens it. Each is a
 browser rule, so by itself it adds nothing to DNS. Two options make it a DNS block as well; the browser
 rule stays:
 
 | Option | Rules | A new downloaded Adblock feed | A manual feed |
 |---|---|---|---|
-| `format_options.all_as_dns` | `\|\|name^$all` | on | off |
-| `format_options.important_all_as_dns` | `\|\|name^$important,all` | off | off |
+| `format_options.all_as_dns` | `\|\|name^` with `$all`, `$document` or `$popup` | on | off |
+| `format_options.important_all_as_dns` | the same with `$important` | off | off |
 
 An update of Picket or a parser replay never changes them for a feed that exists.
 
@@ -164,9 +206,15 @@ Rules with `$important` start off because one public list has them for `cloudfla
 look at the names: the preview of a provider's file and the feed's settings have the number of rules of
 each kind, with examples.
 
-Only `||name^$all` and `||name^$important,all` count, in either order. A rule with a path, a wildcard, a
+`$document` may be written `$doc`, the options count in any case and order, and several of them may stand
+together. Beside `$document` or `$popup`, uBlock Origin's `reason=` and filler are allowed, and the name may
+lack its end (`||name$popup`). An ICANN public suffix never counts: `||com^$all` would block all of `.com`.
+With `$document` or `$popup` a private one (`github.io`) doesn't either.
+
+A rule with a path, a wildcard, a
 port or any other option (`$all,domain=…`, `$third-party`, `$xhr`), and a rule between `!#if` and
-`!#endif` stay in browsers. `||name^$all,badfilter` takes back the rule it names. An exception
+`!#endif` stay in browsers. `||name^$all,badfilter` takes back the rule with the same of these options.
+An exception with `$document` or `$popup` turns blocking off on that page and says nothing about DNS. An exception
 `@@||name^$all` counts with `all_as_dns` as well: it exempts the name in DNS too, and in an allow bundle
 it allows it. `@@||name^$important,all` undoes blocks of both kinds, so either option turns it on.
 

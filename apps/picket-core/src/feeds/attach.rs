@@ -1,6 +1,6 @@
 //! The review of a change that puts a feed where its rules let something through: an allow bundle,
 //! or a bundle that a lookup provider leaves out. A feed that reads bare names with their
-//! subdomains, or `$all` rules in DNS too, covers names its list never gave DNS, which blocks too
+//! subdomains, or `$all`, `$document` and `$popup` rules in DNS too, covers names its list never gave DNS, which blocks too
 //! much in a block bundle but allows or skips a check here. Such a save is refused until it says
 //! that this is meant ([`SaveOpts::accept_subdomains`]), or the feed reads lines as they are. What a
 //! save accepts are the feeds and places a refusal named: one that opens others is refused again.
@@ -52,8 +52,8 @@ pub struct WideFeed {
     pub options: BTreeSet<ReachOption>,
     /// `domains_as`: the bare names of the file its entries are from; null before its first run.
     pub names: Option<BareNames>,
-    /// `all_as_dns` and `important_all_as_dns`: that file's `||name^$all` rules; null before its first
-    /// run.
+    /// `all_as_dns` and `important_all_as_dns`: that file's `||name^` rules with `$all`, `$document` or
+    /// `$popup`; null before its first run.
     pub all_rules: Option<AllRules>,
 }
 

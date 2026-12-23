@@ -31,9 +31,9 @@ use std::fmt::Write as _;
 use std::net::IpAddr;
 
 use common::{Group, Query, Target, block_matcher, build, decision, evaluate, parse_rules};
-use picket_rules::QueryCtx;
 use picket_rules::classify::path_rule_as_pattern;
 use picket_rules::matcher::{BundleMatcher, Outcome};
+use picket_rules::{QueryCtx, Rule};
 
 const ANSWERS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -312,6 +312,11 @@ fn response_differential() {
         let mut with_paths = rules.clone();
         with_paths.extend(c.rules.iter().filter_map(|l| path_rule_as_pattern(l.trim())));
         let paths_m = block_matcher(with_paths);
+        let as_written = |r: &Rule| common::as_written(r).unwrap_or_else(|| r.clone());
+        let written_m = rules
+            .iter()
+            .any(|r| common::as_written(r).is_some())
+            .then(|| block_matcher(rules.iter().map(as_written).collect()));
         let mut k = 0usize;
         for (ai, a) in answers.iter().enumerate() {
             for (ci, (ip, cname, tags)) in contexts().into_iter().enumerate() {
@@ -334,8 +339,13 @@ fn response_differential() {
                     "agree"
                 } else if has_extension && picket(&no_ext_m, &q, a, true) == theirs {
                     "excluded: protocol/port extension (rules.md §2)"
-                } else if a.text.contains('/') && picket(&paths_m, &q, a, true) == theirs {
-                    "owner decision: browser path rules × names with `/` bytes (R10)"
+                } else if unusual(a) && picket(&paths_m, &q, a, true) == theirs {
+                    "owner decision: rules no ordinary name matches"
+                } else if written_m
+                    .as_ref()
+                    .is_some_and(|m| picket(m, &q, a, true) == theirs)
+                {
+                    "owner decision: text read as another rule"
                 } else if picket(&m, &q, a, false) == theirs {
                     "excluded: rules.md §6 (SVCB hints, HTTPS/SVCB target names)"
                 } else if unusual(a) && picket(&text_m, &q, a, true) == theirs {

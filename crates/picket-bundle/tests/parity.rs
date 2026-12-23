@@ -553,13 +553,13 @@ fn a_glob_ends_at_whole_labels() {
 /// bytes stay blocked.
 #[test]
 fn an_ordinary_exception_covers_any_number_of_blocks() {
-    let ace = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    let ace = "xn--2022kirazhesapavantajlari-1p5o.example.lan";
     let n = picket_bundle::rich::MAX_RULES + 1000;
     let mut lines: Vec<String> = (0..n).map(|i| format!("||n{i}.com^")).collect();
     lines.extend([
         format!("||{ace}^"),
         "@@||com^|".into(),
-        "@@||example.com^|".into(),
+        "@@||example.lan^|".into(),
     ]);
     let mut cfg = picket_rules::formats::ParseConfig::new(
         picket_rules::formats::Format::Adblock,

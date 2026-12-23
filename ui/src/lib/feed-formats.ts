@@ -100,7 +100,7 @@ type AllOption = "all_as_dns" | "important_all_as_dns";
 export type AllOptions = { [K in AllOption]?: boolean | null };
 
 /**
- * The `||name^$all` rules of a file that `option` turns on, given the options in force. An exception with
+ * The `||name^` rules of a file with `$all`, `$document` or `$popup` that `option` turns on, given the options in force. An exception with
  * `$important` acts with either option, and is counted once: with the one that is on, or, with both on,
  * among the rules with `$important`.
  */

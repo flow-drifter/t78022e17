@@ -71,7 +71,8 @@ fn rule_types_easylist() {
     assert_eq!(ty("-ad-banner."), (RuleType::Dns, Kind::Pattern));
     assert_eq!(ty("-728x90-"), (RuleType::Dns, Kind::Pattern));
     assert_eq!(ty("/banner."), (RuleType::Dns, Kind::Pattern));
-    assert_eq!(ty("&ad_type="), (RuleType::Dns, Kind::Pattern));
+    // Text that no name holds.
+    assert_eq!(ty("&ad_type="), (RuleType::Browser, Kind::Network));
     assert_eq!(ty("||adserver.example^"), (RuleType::Dns, Kind::Name));
     // browser: paths, page-level modifiers, cosmetic, exceptions with modifiers.
     assert_eq!(ty(".com/ads/$image,script"), (RuleType::Browser, Kind::Network));
@@ -234,7 +235,7 @@ fn rule_types_adguard_dns_filter() {
         r("@@||allowed.adsrvr.example^").flags,
         Flags::A_EXACT | Flags::A_SUBS
     );
-    assert_eq!(r("@@||cdn.metrics.example.net^|").kind, Kind::Pattern);
+    assert_eq!(r("@@||cdn.metrics.example.net^|").kind, Kind::Name);
     assert_eq!(r("|exact.example.org^").flags, Flags::B_EXACT);
     assert_eq!(r("://scheme.example^").flags, Flags::B_EXACT);
     assert_eq!(r("*.wild.example^").flags, Flags::B_SUBS);

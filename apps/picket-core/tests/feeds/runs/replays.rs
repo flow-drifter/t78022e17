@@ -522,6 +522,131 @@ async fn version_5_corrects_what_version_4_accepted() {
     .await;
 }
 
+/// Text only a URL has goes to browsers, text a URL has too to both, and names, addresses and pages are
+/// what they name: a block feed takes the corrected rules. In an allow bundle each lets something
+/// through that the old reading didn't, in DNS or in the browser list, so it waits for approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn version_10_corrects_what_version_9_accepted() {
+    // The line, and what version 9 made of it: a DNS pattern, a browser rule or nothing.
+    const LINES: [(&str, &str); 9] = [
+        ("&ad=", "dns"),
+        ("||r4.example.com^$document,ipaddress=/^(13\\.2)$/", ""),
+        ("_728x60.", "dns"),
+        ("||r9.example.com^$popup", "browser"),
+        ("||r10.example.com", "dns"),
+        ("://r11.", "dns"),
+        ("[2001:db8::14]", ""),
+        ("||[2001:db8::1]^", "dns"),
+        ("|http://r15.example.com^", "browser"),
+    ];
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let text: String = LINES.iter().map(|(l, _)| format!("{l}\n")).collect();
+    for f in ["allowed", "blocked"] {
+        create_feed(
+            &c,
+            json!({"id": f, "name": f, "provider": "manual", "format": "adblock",
+                   "modes": {"browser": {"mode": "replace"}},
+                   "format_options": {"all_as_dns": true}}),
+        )
+        .await;
+        save_and_run(&c, f, 1, text.clone()).await;
+    }
+    put_bundle(&c, "stops", "block", &["blocked"]).await;
+    let passes =
+        json!({"id": "passes", "name": "passes", "purpose": "allow", "feeds": [{"feed": "allowed"}]});
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&passes)
+        .send()
+        .await
+        .unwrap();
+    let accept = common::accept_of(&r.json().await.unwrap());
+    let r = ui(&c, Method::POST, &format!("/bundles?accept_subdomains={accept}"))
+        .json(&passes)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    common::settled(&c).await;
+    let new = open(&c, "blocked");
+    for f in ["allowed", "blocked"] {
+        let mut old = Vec::new();
+        for mut r in testkit::records(&c.state, f) {
+            let was = LINES.iter().find(|(l, _)| *l == r.raw).unwrap().1;
+            let browser = r.rule_type == picket_rules::RuleType::Browser;
+            if was == "dns"
+                && old
+                    .iter()
+                    .all(|o: &picket_core::store::record::Rec| o.raw != r.raw)
+            {
+                r.rule_type = picket_rules::RuleType::Dns;
+                r.addr = None;
+                let line = r.raw.clone();
+                loose(&mut r, &line);
+                old.push(r);
+            } else if was == "browser" && browser {
+                old.push(r);
+            }
+        }
+        testkit::put(&c.state, f, None, old).await.unwrap();
+        outdate(&c, f, 9).await;
+    }
+    let before = open(&c, "allowed");
+
+    let c = start_again(c, None, None).await;
+    assert_eq!(replayed(&c, "blocked").await["status"], "accepted");
+    assert_eq!(
+        open(&c, "blocked").keys().collect::<Vec<_>>(),
+        new.keys().collect::<Vec<_>>()
+    );
+    let held = replayed(&c, "allowed").await;
+    assert_eq!(
+        (&held["status"], &held["gate"]),
+        (&json!("held"), &json!("parser_scope")),
+        "{held}"
+    );
+    let widened = held["parse"]["replay"]["widened_samples"].as_array().unwrap();
+    let mut lines: Vec<&str> = widened.iter().map(|w| w["line"].as_str().unwrap()).collect();
+    lines.sort_unstable();
+    let mut all: Vec<&str> = LINES.iter().map(|(l, _)| *l).collect();
+    all.sort_unstable();
+    assert_eq!(lines, all, "{held}");
+    assert_eq!(open(&c, "allowed"), before);
+}
+
+/// An entry the file no longer has is corrected only by a line that is one rule. One that is two is
+/// kept as it is and counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_whose_line_is_two_rules_now_is_kept_and_counted() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let mut def = aggregate("old");
+    def["format"] = json!("adblock");
+    *body.lock().unwrap() = "_728x60.\nplain.example\n".into();
+    create_feed(&c, def).await;
+    first_run(&c, "old").await;
+    *body.lock().unwrap() = "plain.example\n".into();
+    check_now(&c, "old").await;
+    let recs = testkit::records(&c.state, "old")
+        .into_iter()
+        .filter(|r| r.rule_type == picket_rules::RuleType::Dns)
+        .map(|mut r| {
+            if r.raw == "_728x60." {
+                loose(&mut r, "728x60");
+            }
+            r
+        })
+        .collect();
+    testkit::put(&c.state, "old", None, recs).await.unwrap();
+    outdate(&c, "old", 9).await;
+    let before = open(&c, "old");
+
+    let c = start_again(c, Some(&srv), None).await;
+    assert_eq!(replayed(&c, "old").await["status"], "accepted");
+    let after = open(&c, "old");
+    assert_eq!(after["pattern:728x60"], before["pattern:728x60"]);
+    assert_eq!(unreprocessed(&c, "old").await, 1);
+}
+
 /// An entry outside the file is corrected by its own line when that line can tell, with its
 /// dropped mark, and counted when it cannot. The same goes for a feed of imports alone.
 #[tokio::test(flavor = "multi_thread")]

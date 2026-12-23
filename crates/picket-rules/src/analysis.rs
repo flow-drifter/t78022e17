@@ -846,7 +846,7 @@ mod tests {
             o => panic!("{o:?}"),
         };
         assert!(pattern_can_match(&spec("/\\p{L}{2,}\\.ex/")));
-        assert!(!pattern_can_match(&spec("/\\p{Cyrillic}/")));
+        assert!(pattern_can_match(&spec("/\\p{Cyrillic}|a/")));
         assert!(pattern_can_match(&spec("||ads*.example^")));
         assert!(
             !pattern_can_match(&spec("/(?=x)/")),

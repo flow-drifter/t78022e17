@@ -1944,7 +1944,7 @@ mod tests {
             Outcome::Block,
             "the label with a dot is below the key"
         );
-        let p = m(&["/[!]/"]);
+        let p = m(&["/[!]|^z/"]);
         assert_eq!(p.match_name(&[b"a!b", b"example"], &A).outcome, Outcome::Block);
         assert_eq!(p.match_name(&[b"ab", b"example"], &A).outcome, Outcome::None);
         let d = m(&["||example^$denyallow=evil.example"]);
@@ -1959,7 +1959,7 @@ mod tests {
             Outcome::Block
         );
         // A pattern keeps AdGuard's text form: `.` inside a label is `\.`.
-        let t = m(&["/a\\\\\\.b\\.example/"]);
+        let t = m(&["/(a\\\\\\.b|^x)\\.example/"]);
         assert_eq!(t.match_name(&[b"a.b", b"example"], &A).outcome, Outcome::Block);
         let o = OwnedName::from_labels(vec![b"A.B".to_vec(), b"example".to_vec()]);
         assert_eq!(t.match_name(&o.as_labels(), &A).outcome, Outcome::Block);

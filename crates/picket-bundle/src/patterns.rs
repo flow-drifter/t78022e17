@@ -924,6 +924,12 @@ mod tests {
     use picket_rules::classify::{Item, Line, classify_adblock_line};
 
     fn spec(line: &str) -> PatternSpec {
+        // A regex no ordinary name matches is a browser rule of an Adblock list.
+        if picket_rules::adguard::is_regex_pattern(line) {
+            let bits = Flags::B_EXACT.bits();
+            let rule = picket_rules::Rule::from_stored("dns", "regex", line, bits, "{}");
+            return rule.unwrap().pattern_spec().unwrap();
+        }
         match classify_adblock_line(line, false) {
             Line::Items(v) => match v.into_iter().next() {
                 Some(Item::Rule(r)) => r.pattern_spec().unwrap(),

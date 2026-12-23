@@ -29,7 +29,7 @@ function reachTexts({ options, names, all_rules: all }: WideFeed): string[] {
   const texts = [];
   if (options.includes("domains_as") && names) texts.push(sampleText(names.names, "names", names.samples[0]));
   const on = { all_as_dns: options.includes("all_as_dns"), important_all_as_dns: options.includes("important_all_as_dns") };
-  for (const [option, what] of [["all_as_dns", "$all rules"], ["important_all_as_dns", "$important,all rules"]] as const) {
+  for (const [option, what] of [["all_as_dns", "$all, $document and $popup rules"], ["important_all_as_dns", "$all, $document and $popup rules with $important"]] as const) {
     if (!on[option] || !all) continue;
     const { count, samples } = allRulesOf(all, option, on);
     texts.push(sampleText(count, what, samples[0]));
@@ -118,7 +118,7 @@ function ReviewDialog() {
               <p className="under">To match only the listed names, cancel and set the feed&apos;s domain matching to the name itself.</p>
             )}
             {(options.has("all_as_dns") || options.has("important_all_as_dns")) && (
-              <p className="under">To leave $all rules to browsers, cancel and turn off blocking them in DNS in the feed&apos;s settings.</p>
+              <p className="under">To leave $all, $document and $popup rules to browsers, cancel and turn off blocking them in DNS in the feed&apos;s settings.</p>
             )}
             <div className="live-conflict-actions">
               <button type="button" className="action secondary" onClick={() => finish(false)}>

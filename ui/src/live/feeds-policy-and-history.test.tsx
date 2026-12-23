@@ -689,13 +689,13 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/all-rules").map((c) => (c.body as FeedDef).format_options);
 
     renderLive("/feeds/all-rules/settings");
-    const dns = await screen.findByRole("switch", { name: "Block $all rules in DNS too" });
+    const dns = await screen.findByRole("switch", { name: "Block $all, $document and $popup rules in DNS too" });
     expect(dns).not.toBeChecked();
     // From the last run that read the file, not the expiry or the held download after it.
     expect(await screen.findByText(/^In the last update: 1 \(heroagigo\.com…\)\. Each covers the name, everything below it and names whose CNAME leads there/)).toBeInTheDocument();
     // The rules that override exceptions have their own switch and count.
     expect(screen.getByText(/^In the last update: 2 \(cloudflare\.com, cloudflare\.net…\)\./)).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: "Block $important,all rules in DNS too" })).not.toBeChecked();
+    expect(screen.getByRole("switch", { name: "Block $all, $document and $popup rules with $important in DNS too" })).not.toBeChecked();
     expect(screen.getByText("The last update skipped 3 such names. They are not blocked.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
 
@@ -703,7 +703,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putOptions()).toEqual([{ all_as_dns: true }]));
 
-    fireEvent.click(await screen.findByRole("button", { name: "Reset Block $all rules in DNS too to default" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Reset Block $all, $document and $popup rules in DNS too to default" }));
     fireEvent.click(screen.getByRole("switch", { name: "Block invalid xn-- names as written" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putOptions()[1]).toEqual({ literal_punycode: true }));

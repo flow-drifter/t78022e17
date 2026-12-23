@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 9;
+pub const PARSER_VERSION: i64 = 10;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -81,11 +81,11 @@ pub struct ReadOptions {
     /// ([`classify::WarnReason::InvalidPunycode`]). An exception of the name (`@@||name^`) always
     /// takes it. `strict_hostnames` refuses it either way.
     pub literal_punycode: bool,
-    /// Whether `||name^$all`, with `$badfilter` or not, and an exception written so, with `$important`
-    /// or not, is a DNS rule besides a browser rule. Otherwise it is counted
-    /// ([`ParseStats::all_rules`]).
+    /// Whether `||name^` with `$all`, `$document` or `$popup`, with `$badfilter` or not, is a DNS rule
+    /// besides a browser rule, and an exception with `$all`, with `$important` or not. Otherwise it is
+    /// counted ([`ParseStats::all_rules`]).
     pub all_as_dns: bool,
-    /// The same for `||name^$important,all`, which an ordinary exception doesn't undo.
+    /// The same for blocks with `$important`, which an ordinary exception doesn't undo.
     pub important_all_as_dns: bool,
     /// The list comes from a provider, not from a person who writes this feed. Hosts rows that map
     /// a name to its own computer then block it, whichever loopback address they use, and names a
@@ -233,7 +233,7 @@ impl BareNames {
     }
 }
 
-/// The names of a file's `||name^$all` rules: what browsers block, and DNS too with
+/// The names of a file's `||name^` rules with `$all`, `$document` or `$popup`: what browsers block, and DNS too with
 /// [`ReadOptions::all_as_dns`] or, for those with `$important`, [`ReadOptions::important_all_as_dns`].
 /// Exceptions count, as an allow bundle allows their names.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,7 +466,7 @@ pub fn parse_lines<R: BufRead, F: FnMut(Entry)>(
                     if let Some((name, covers)) = bare_name(cfg.format, text, &rule) {
                         stats.bare_names.add(name, covers);
                     }
-                    if rule.spec.from_all {
+                    if rule.spec.is_page_rule() {
                         stats.all_rules.add(&rule);
                     }
                     sink(Entry {
@@ -536,7 +536,8 @@ pub fn comment_body(format: Format, text: &str) -> Option<&str> {
 /// True when line `text` of a list is a comment, which the parser reads no rule from.
 pub fn is_comment(format: Format, text: &str) -> bool {
     let text = text.trim_start_matches('\u{feff}').trim();
-    comment_body(format, text).is_some() || (format == Format::Adblock && classify::is_adguard_comment(text))
+    let in_adblock = || classify::is_adguard_comment(text) || crate::detect::is_hash_heading(text);
+    comment_body(format, text).is_some() || (format == Format::Adblock && in_adblock())
 }
 
 /// The text of a `//` comment line of an `adblock`, `plain` or `hosts` list, a commented-out URL or
@@ -678,6 +679,9 @@ fn plain_line(text: &str, read: ReadOptions) -> Line {
 
 /// The addresses of a `plain` value that is an address or a CIDR block.
 fn plain_ip(token: &str) -> Option<IpRange> {
+    if let Some(range) = classify::bracketed_ip(token) {
+        return Some(range);
+    }
     let may_be = token.contains(':') || token.bytes().next().is_some_and(|b| b.is_ascii_digit());
     may_be.then(|| IpRange::parse(token)).flatten()
 }
@@ -843,7 +847,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (9, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (10, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -1255,7 +1259,8 @@ mod tests {
             "||host.example.com^$all,~image",
             "||host.example.com^$all,dnstype=A",
             "||host.example.com^$~all",
-            "||host.example.com^$document",
+            "||host.example.com^$document,third-party",
+            "@@||host.example.com^$document",
             "||host.example.com^$third-party",
         ] {
             let (entries, stats) = read(Format::Adblock, as_dns(), line);
@@ -1660,7 +1665,8 @@ mod tests {
         // Addresses in rules, and sinkholes, are not bare.
         let rules = "||77.83.39.188^\n|77.83.39.188^\n77.83.39.188^\n10.10.34.*\n0.0.0.0 ads.example.com\n0.0.0.0 2001:db8::1\n";
         let (kept, s) = read(Format::Adblock, ignore, rules);
-        assert_eq!((kept.len(), s.bare_ips), (6, 0));
+        // `10.10.34.*` is a browser rule too.
+        assert_eq!((kept.len(), s.bare_ips), (7, 0));
         assert_eq!(kept, read(Format::Adblock, ReadOptions::default(), rules).0);
         // A hosts list has addresses with names only.
         let (_, s) = read(Format::Hosts, ignore, "77.83.39.188\n");
@@ -1690,6 +1696,9 @@ mod tests {
                 let (e, s) = run(format, DomainsAs::Exact, line);
                 assert_eq!((e.len(), s.skipped, s.errors), (0, 1, 0), "{line}");
             }
+        }
+        for (line, comment) in [("## heading", true), ("### note", true), ("##.ad", false)] {
+            assert_eq!(is_comment(Format::Adblock, line), comment, "{line}");
         }
         assert!(is_comment(
             Format::Hosts,

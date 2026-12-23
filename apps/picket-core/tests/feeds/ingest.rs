@@ -2080,6 +2080,49 @@ async fn a_file_save_is_the_file_as_it_is() {
     wait_until("staging/ empty", || async { staged(&c) == 0 }).await;
 }
 
+/// A line that is a DNS rule and a browser rule is taken for either, and the rule asked for says
+/// whether it allows; a line that is neither, or not the one asked for, is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_appended_line_may_be_two_rules() {
+    let c = core_with(None, None).await;
+    let append = async |feed: &str, line: &str, action: &str, rule_type: &str| {
+        let path = format!("/feeds/{feed}/file/lines?expect_action={action}&expect_rule_type={rule_type}");
+        let r = ui(&c, Method::POST, &path)
+            .json(&json!({"lines": [line]}))
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.text().await.unwrap())
+    };
+    for (feed, line, action, rule_type) in [
+        ("manual-block", "_728x60.", "block", "dns"),
+        ("manual-block", ".ads.", "block", "dns"),
+        ("manual-block", "://tracker.", "block", "dns"),
+        ("manual-block", "||[2001:db8::7]^", "block", "ip"),
+        ("manual-allow", "@@_468x60.", "allow", "dns"),
+    ] {
+        let (status, text) = append(feed, line, action, rule_type).await;
+        assert_eq!(status, StatusCode::OK, "{line}: {text}");
+    }
+    for (line, action, rule_type, why) in [
+        ("&ad=", "block", "dns", "rule parsed as browser instead of dns"),
+        ("_728x90.", "block", "ip", "rule parsed as dns instead of ip"),
+        ("_728x90.", "allow", "dns", "expected an allow exception"),
+        ("a.example,b.example", "block", "dns", "Unusable"),
+    ] {
+        let (status, text) = append("manual-block", line, action, rule_type).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{line}: {text}");
+        assert!(text.contains(why), "{line}: {text}");
+    }
+    wait_until("the appended lines", || async {
+        let keys = open_keys(&c, "manual-block");
+        ["dns:_728x60.", "dns:.ads.", "dns:||tracker.", "ip:2001:db8::7"]
+            .iter()
+            .all(|k| keys.contains(&(*k).to_string()))
+    })
+    .await;
+}
+
 /// #136: a save or an append that waits for its feed's save lock while the feed is deleted, or
 /// deleted and created again with its id, publishes nothing: `404` for a feed that is gone,
 /// `409` for the new one, which keeps no file; no `manual_files` row is left for the deleted id
