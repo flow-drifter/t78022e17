@@ -10,7 +10,7 @@ import { useAppendFeedLines, useFeedFile, useFeedStatuses } from "@/api/queries/
 import type { BundlePurpose } from "@/api/schema";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
-import { hostMappingRewrites, outcomeName, underZone } from "@/features/check/preview";
+import { hostMappingRewrites, outcomeName, PARTIAL_EXPLANATION, underZone } from "@/features/check/preview";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
@@ -602,14 +602,17 @@ function unavailableRuleReason(opts: {
   rewrite: ActiveLiveRewrite | null;
   overriddenCount: number;
   cancelled: readonly ManualRuleDestination[];
+  partial: boolean;
 }): string {
+  // A rule that wasn't checked can lift the rewrite.
+  const unchecked = opts.partial ? ` ${PARTIAL_EXPLANATION}` : "";
   if (!opts.safe) return "This name cannot be added as a rule.";
   if (opts.loading) return "Loading manual feeds…";
   if (opts.checkingRewrite) return "Checking active rewrite rules…";
   if (opts.explainError) return opts.explainError;
-  if (opts.block && opts.rewrite && opts.overriddenCount > 0) return rewriteBlockedReason(opts.rewrite);
+  if (opts.block && opts.rewrite && opts.overriddenCount > 0) return rewriteBlockedReason(opts.rewrite) + unchecked;
   const cancelled = opts.cancelled[0];
-  if (cancelled) return ownRuleReason(cancelled.feed.name || cancelled.feed.id);
+  if (cancelled) return ownRuleReason(cancelled.feed.name || cancelled.feed.id) + unchecked;
   if (!opts.hasLog) {
     if (!opts.block) return "No compatible enabled manual Adblock feed is attached to an active profile.";
     const including = opts.suggestedFeed ? ` (including ${escapeControl(opts.suggestedFeed)})` : "";
@@ -919,6 +922,8 @@ interface DialogRewriteState {
   active: ActiveLiveRewrite | null;
   overriddenCount: number;
   overriddenReason: string | null;
+  /** The block bundles whose wildcard and regular expression rules weren't checked for a rewrite. */
+  partial: readonly string[];
 }
 
 interface ExistingRuleState {
@@ -1000,6 +1005,11 @@ function PermanentRuleDialogBody({
       {!rewriteState.checking && rewriteState.error && (
         <Note severity="warning" title="Could not verify rewrite precedence">
           <p>{rewriteState.error}</p>
+        </Note>
+      )}
+      {ready && rewriteState.partial.length > 0 && (
+        <Note severity="warning" title={`Could not fully check ${rewriteState.partial.map(escapeControl).join(", ")}`}>
+          <p>{PARTIAL_EXPLANATION}</p>
         </Note>
       )}
       {ready && reachChanged && (
@@ -1162,6 +1172,7 @@ export function LivePermanentRule({
           suggestedFeed,
         });
   const { choices, overridden, cancelled, rewrite } = resolved;
+  const partial = bundles.filter((b) => b.id && explanations?.[b.id]?.partial).map((b) => b.name || (b.id ?? ""));
 
   // When a confirmation panel is open, pin the reviewed destination rather than silently switching
   // to another feed if background refreshes invalidate the chosen one.
@@ -1187,6 +1198,7 @@ export function LivePermanentRule({
           rewrite,
           overriddenCount: overridden.length,
           cancelled,
+          partial: partial.length > 0,
         })}
       >
         {actionCopy.icon}
@@ -1274,6 +1286,7 @@ export function LivePermanentRule({
           active: rewrite,
           overriddenCount: overridden.length,
           overriddenReason,
+          partial,
         }}
         existingState={existingState}
         activeChoice={activeChoice}

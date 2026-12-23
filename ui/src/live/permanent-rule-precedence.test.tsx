@@ -39,6 +39,7 @@ function makeExplanation(
     feed_runs: {},
     represents: { kind: "current_feeds", head: null, built_at: null },
     matches,
+    partial: false,
     block_cancelled_in: blockCancelledIn,
   };
 }
@@ -722,6 +723,30 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
     expect(api.calls.some((c: Call) => c.method === "POST")).toBe(false);
   });
 
+  it("warns, and still adds the rule, when a block bundle's patterns weren't checked for a rewrite", async () => {
+    const { feeds, bundles } = makeFixtureEntities();
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [{ id: "kids", name: "Kids", allow: [], block: ["block-common"] }], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-block/file", body: { content: "", version: "v1" } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: { ...makeExplanation("block-common", "search.example.com", "none"), partial: true },
+      },
+    ]);
+    render(
+      <LiveProvider queryClient={makeQueryClient({ retry: false })}>
+        <LivePermanentRule action="block" name="search.example.com" log={{ profile: "kids", decision: "allow", qtype: "A" }} />
+      </LiveProvider>,
+    );
+    await waitFor(() => expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-haspopup", "dialog"));
+    fireEvent.click(screen.getByRole("button", { name: "Block" }));
+    expect(await screen.findByText(/too many wildcard and regular expression rules/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add block rule" })).toBeEnabled();
+  });
+
   it("says why the only manual feed won't work when its own exception lets an allowed name pass (#1768)", async () => {
     const { feeds, bundles } = makeFixtureEntities();
     mockApi([
@@ -731,7 +756,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "GET",
         path: "/bundles/block-common/explain",
-        body: makeExplanation("block-common", "search.example.com", "none", [], ["manual-block"]),
+        body: { ...makeExplanation("block-common", "search.example.com", "none", [], ["manual-block"]), partial: true },
       },
     ]);
     render(
@@ -742,7 +767,9 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
     await waitFor(() => {
       const button = screen.getByRole("button", { name: "Block" });
       act(() => button.focus());
-      expect(screen.getByRole("tooltip")).toHaveTextContent(/Manual block has an exception or \$badfilter rule for this name/);
+      expect(screen.getByRole("tooltip")).toHaveTextContent(
+        /Manual block has an exception or \$badfilter rule for this name.*None of them was checked/,
+      );
     });
     expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-disabled", "true");
   });

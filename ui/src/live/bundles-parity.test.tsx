@@ -409,6 +409,13 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Check" }));
     expect(await screen.findByText("No match")).toBeInTheDocument();
     expect(screen.queryByText("Allowed")).not.toBeInTheDocument();
+    expect(screen.queryByText(/too many wildcard and regular expression rules/)).not.toBeInTheDocument();
+
+    // A bundle whose patterns Core didn't read says so beside the miss.
+    explainResponse = { outcome: "none", built: "matches", matches: [], partial: true };
+    fireEvent.change(screen.getByLabelText("Domain name"), { target: { value: "other.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText(/too many wildcard and regular expression rules/)).toBeInTheDocument();
     refView.unmount();
 
     // 2. Block bundle: Core sends numeric rcode and [rrtype, value] record tuples.

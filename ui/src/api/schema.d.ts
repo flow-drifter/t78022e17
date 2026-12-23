@@ -3972,6 +3972,11 @@ export type Explanation = {
      * rewrite or host mapping).
      */
     outcome: unknown;
+    /**
+     * True when the bundle has more than 200,000 wildcard and regular expression rules: none of them
+     * was checked, so the outcome and the matches can be wrong.
+     */
+    partial: boolean;
     represents: Represents;
     step?: string | null;
 };

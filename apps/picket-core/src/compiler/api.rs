@@ -39,8 +39,10 @@ use crate::web::api::{Page, PageQuery, decode_cursor, encode_cursor};
 use crate::web::error::{ApiError, ApiPath, ApiQuery, ApiResult};
 use crate::web::openapi::{self, Op, Routes};
 
-/// The most rules an explanation reads (keys at the name's suffixes, patterns, IP rules).
-const EXPLAIN_MAX_RULES: usize = 200_000;
+/// The most pattern rules an explanation reads; of a bundle with more it reads none.
+const EXPLAIN_MAX_PATTERNS: usize = 200_000;
+/// The most IP rules an explanation reads; of a bundle with more it reads those that cover the address.
+const EXPLAIN_MAX_IP_RULES: usize = 200_000;
 
 /// One bundle's detail.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -371,6 +373,9 @@ pub struct Explanation {
     pub outcome: serde_json::Value,
     pub step: Option<String>,
     pub matches: Vec<ExplainMatch>,
+    /// True when the bundle has more than 200,000 wildcard and regular expression rules: none of them
+    /// was checked, so the outcome and the matches can be wrong.
+    pub partial: bool,
     /// Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the
     /// name) would not block the name, since an exception or a `$badfilter` rule of the same feed
     /// that is in force cancels it. Empty for an address.
@@ -1236,14 +1241,18 @@ async fn explain(
             for key in crate::logs::replay::value_keys(&value) {
                 rows.extend(view.key_rules(c, &key, &mut bad)?);
             }
-            if ip.is_some()
-                && let Ok(ips) = view.ip_rules(c, EXPLAIN_MAX_RULES, &mut bad)?
-            {
-                rows.extend(ips);
+            if let Some(ip) = ip {
+                // Those that don't cover it still have a part in the order of its rewrites.
+                rows.extend(match view.ip_rules(c, EXPLAIN_MAX_IP_RULES, &mut bad)? {
+                    Ok(all) => all,
+                    Err(_) => {
+                        crate::logs::replay::ip_rules_covering(c, &entries, &spec, &runs, ip, &mut bad)?
+                    }
+                });
             }
-            if let Ok(p) = view.patterns(c, EXPLAIN_MAX_RULES, &mut bad)? {
-                rows.extend(p);
-            }
+            let patterns = view.patterns(c, EXPLAIN_MAX_PATTERNS, &mut bad)?;
+            let partial = patterns.is_err();
+            rows.extend(patterns.unwrap_or_default());
             rows.sort_by(|a, b| a.order.cmp(&b.order));
             rows.dedup_by(|a, b| a.order == b.order);
             let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
@@ -1302,6 +1311,7 @@ async fn explain(
                 outcome: serde_json::to_value(&r.outcome).unwrap_or_default(),
                 step: r.step.map(|s| format!("{s:?}").to_ascii_lowercase()),
                 matches,
+                partial,
                 block_cancelled_in,
                 feed_runs: runs.clone(),
                 built,

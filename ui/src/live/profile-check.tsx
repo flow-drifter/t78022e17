@@ -19,6 +19,7 @@ import type {
 import {
   bundlesToExplain,
   outcomeName,
+  PARTIAL_EXPLANATION,
   previewFromLists,
   validateBundleCheckInput,
   validateDomainInput,
@@ -386,7 +387,7 @@ async function explainSingleBundle(
         signal,
       }),
     );
-    return { explanation };
+    return explanation.partial ? { error: PARTIAL_EXPLANATION } : { explanation };
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) return { missing: true };
     return { error: errorMessage(err) };
