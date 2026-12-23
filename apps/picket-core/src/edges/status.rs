@@ -1633,7 +1633,8 @@ pub async fn on_heartbeat(
     // The live copy holds what this session reported last (its hello or a heartbeat).
     let prev = hub.live(&edge.id);
     rebase_conditions(&mut hb.conditions, hb.ts, now, &prev.conditions);
-    // After the rebase, which reads the edge's own time.
+    let under_way = attempt_under_way(&hb);
+    // After these, which read the edge's own time.
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     hb.external_health
         .truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
@@ -1862,7 +1863,7 @@ pub async fn on_heartbeat(
                 &mut ch,
             )?;
             if let Some(v) = &hb2.versions {
-                resolve_activations_in(&alerts, &tx, &edge_id, &hb2, v, &mut ch)?;
+                resolve_activations_in(&alerts, &tx, &edge_id, (&hb2, v), under_way, &mut ch)?;
             }
             if let Some((spec, since, threshold)) = &spike {
                 alerts.condition_in(&tx, spec, *since, *threshold, now, &mut ch)?;
@@ -2140,6 +2141,22 @@ async fn fw_drift_gauges(state: &AppState, edge: &str, conditions: &[Condition])
     state.metrics.gauges(&state.metrics_db, &state.clock, items).await;
 }
 
+/// Whether the edge was in the middle of an attempt or a revert when it made `hb`, whose `ts` is still
+/// the edge's own. Between attempts the next one's time, or that of the next check for a lost file, is
+/// yet to come. `steps` can't tell: they stay after an attempt that ended before its first one, and
+/// an attempt on a `blocked` object reports none.
+fn attempt_under_way(hb: &Heartbeat) -> bool {
+    hb.have.activation.as_ref().is_some_and(|a| match a.state {
+        ActivationState::Applied => false,
+        ActivationState::Activating | ActivationState::Reverting => true,
+        ActivationState::Retrying | ActivationState::Blocked => a
+            .failure
+            .as_ref()
+            .and_then(|f| f.retry_at)
+            .is_some_and(|at| at <= hb.ts),
+    })
+}
+
 /// Resolves, in `tx`, the `edge_activation_failed` alerts whose cause the heartbeat `hb` shows gone:
 /// - the edge runs the version that failed, every part of it (never on a matching `head` inside the
 ///   object form);
@@ -2147,15 +2164,16 @@ async fn fw_drift_gauges(state: &AppState, edge: &str, conditions: &[Condition])
 ///   that one;
 /// - core names none for the edge any more, and the edge runs the config core names.
 ///
-/// The last two wait while an attempt or a revert is under way: what it has published so far can still
-/// be undone. A heartbeat the edge made before the failure, in the boot that reported it, resolves nothing.
+/// The last two wait while an attempt or a revert is `under_way` ([`attempt_under_way`]): what it has
+/// published so far can still be undone. A heartbeat the edge made before the failure, in the boot
+/// that reported it, resolves nothing.
 /// Ids are compared for equality only: core can go back to an older version.
 fn resolve_activations_in(
     alerts: &Alerts,
     tx: &Transaction<'_>,
     edge: &str,
-    hb: &Heartbeat,
-    v: &Versions,
+    (hb, v): (&Heartbeat, &Versions),
+    under_way: bool,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     let open: Vec<(String, String)> = {
@@ -2172,12 +2190,15 @@ fn resolve_activations_in(
             .query_row([edge, kind, target], |r| r.get::<_, String>(0))
             .optional()
     };
-    let runs = |kind: &str, target: &str, id: &str| runs(kind, target, id, Some(v), &hb.have);
-    let under_way = hb
-        .have
-        .activation
-        .as_ref()
-        .is_some_and(|a| a.steps.is_some() || a.state == ActivationState::Reverting);
+    // Every part of it: what the edge last recorded can be more than what it has loaded.
+    let runs = |kind: &str, target: &str, id: &str| {
+        let unloaded = match kind {
+            "bundle" => v.not_loaded.cold.iter().any(|b| b == target),
+            "verdict_set" => v.not_loaded.verdict_sets.iter().any(|p| p == target),
+            _ => false,
+        };
+        !unloaded && runs(kind, target, id, Some(v), &hb.have)
+    };
     for (key, details) in open {
         let details: Value = serde_json::from_str(&details).unwrap_or(Value::Null);
         let before = details["boot"] == hb.boot.as_str()
@@ -2203,13 +2224,8 @@ fn resolve_activations_in(
         } else if under_way {
             continue;
         } else {
-            let not_loaded = match kind {
-                "bundle" => v.not_loaded.cold.iter().any(|b| b == target),
-                "verdict_set" => v.not_loaded.verdict_sets.iter().any(|p| p == target),
-                _ => false,
-            };
             match named(kind, target)? {
-                Some(id) if id != failed && !not_loaded && runs(kind, target, &id) => {
+                Some(id) if id != failed && runs(kind, target, &id) => {
                     json!({"by": "replaced", "runs": id})
                 }
                 None if named("config", "")?.is_some_and(|cfg| runs("config", "", &cfg)) => {
@@ -3744,7 +3760,8 @@ mod tests {
             not_loaded: bool,
             at: Timestamp,
             boot: &'static str,
-            activation: Option<(ActivationState, Option<picket_api::session::ActivationSteps>)>,
+            /// The activation's state and, after a failure, how long until the next attempt.
+            activation: Option<(ActivationState, Option<i64>)>,
         }
         let open_after = |t: Case| {
             let mut conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -3781,13 +3798,19 @@ mod tests {
                 boot: t.boot.into(),
                 ..Default::default()
             };
-            hb.have.activation = t
-                .activation
-                .map(|(state, steps)| picket_api::session::ActivationStatus {
-                    state,
-                    steps,
+            hb.have.activation = t.activation.map(|(state, retry_in)| {
+                let failure = retry_in.map(|s| picket_api::session::ActivationFailure {
+                    retry_at: Some(t.at + jiff::SignedDuration::from_secs(s)),
                     ..Default::default()
                 });
+                picket_api::session::ActivationStatus {
+                    state,
+                    failure,
+                    // Kept after an attempt that ended before its first step.
+                    steps: Some(picket_api::session::ActivationSteps { done: 0, total: 2 }),
+                    ..Default::default()
+                }
+            });
             let mut v = Versions {
                 config: short(t.cfg),
                 ..Default::default()
@@ -3805,7 +3828,7 @@ mod tests {
                 v.not_loaded.cold.push("x".into());
                 v.not_loaded.verdict_sets.push("x".into());
             }
-            resolve_activations_in(&alerts, &tx, "e1", &hb, &v, &mut ch).unwrap();
+            resolve_activations_in(&alerts, &tx, "e1", (&hb, &v), attempt_under_way(&hb), &mut ch).unwrap();
             Alerts::is_open_in(&tx, "k").unwrap()
         };
         for kind in ["bundle", "verdict_set"] {
@@ -3851,20 +3874,24 @@ mod tests {
             let mut t = case(Some("n"), Some("n"));
             (t.at, t.boot) = (failed_at - jiff::SignedDuration::from_secs(1), "b2");
             assert!(!open_after(t), "{kind}: a later boot with its clock behind");
-            for (state, steps) in [
-                (ActivationState::Reverting, None),
-                (
-                    ActivationState::Retrying,
-                    Some(picket_api::session::ActivationSteps { done: 1, total: 2 }),
-                ),
+            for (state, retry_in, open) in [
+                (ActivationState::Applied, None, false),
+                (ActivationState::Activating, None, true),
+                (ActivationState::Reverting, None, true),
+                // Another part keeps failing: an attempt under way, then the wait for the next.
+                (ActivationState::Retrying, Some(-1), true),
+                (ActivationState::Retrying, Some(1), false),
+                (ActivationState::Blocked, Some(-1), true),
+                (ActivationState::Blocked, Some(1), false),
+                (ActivationState::Blocked, None, false),
             ] {
                 let mut t = case(Some("n"), Some("n"));
-                t.activation = Some((state, steps));
-                assert!(open_after(t), "{kind}: {state:?} can still undo it");
+                t.activation = Some((state, retry_in));
+                assert_eq!(open_after(t), open, "{kind}: {state:?}, next in {retry_in:?} s");
             }
-            let mut t = case(Some("n"), Some("n"));
-            t.activation = Some((ActivationState::Blocked, None));
-            assert!(!open_after(t), "{kind}: another part is blocked");
+            let mut t = case(Some("f"), Some("f"));
+            t.not_loaded = true;
+            assert!(open_after(t), "{kind}: recorded, but not loaded");
         }
         let config = |names, cfg| Case {
             kind: "config",
