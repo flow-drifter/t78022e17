@@ -1245,4 +1245,53 @@ mod tests {
             Outcome::HostMapping(_)
         ));
     }
+
+    #[test]
+    fn an_exception_cancels_a_pattern_of_its_text_only_without_conditions() {
+        for text in ["||ads*.example^", r"/^ads\d+\.example$/"] {
+            for (exception, block, cancels) in [
+                ("", "", true),
+                ("", "$dnstype=A", true),
+                ("$important", "$important", true),
+                ("", "$important", false),
+                ("$dnstype=A", "", false),
+                ("$client=192.0.2.1", "", false),
+                ("$badfilter", "", false),
+                ("", "$dnsrewrite=192.0.2.1", false),
+            ] {
+                let e = rule(&format!("@@{text}{exception}"));
+                let index = LocalExceptions::of([(&e, &BadfilterEffect::Kept)]);
+                let b = rule(&format!("{text}{block}"));
+                assert_eq!(
+                    index.cancels_pattern(&b),
+                    cancels,
+                    "@@{text}{exception} {text}{block}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn names_above_exceptions_are_visited_and_counted() {
+        use std::collections::BTreeSet;
+        let index = |lines: &[String]| {
+            let rules: Vec<Rule> = lines.iter().map(|l| rule(l)).collect();
+            LocalExceptions::of(rules.iter().map(|r| (r, &BadfilterEffect::Kept)))
+        };
+        let one = index(&["@@||b.a.test^".into()]);
+        let above = BTreeSet::from(["test", "test.a", "test.a.b"]);
+        assert_eq!(one.names_and_above().collect::<BTreeSet<_>>(), above);
+        // Two above `b.a.test` and 1,023 below it: more than its block carries.
+        let mut lines = vec!["@@||v*.a.test^|".to_string(), "@@||w*.a.test^|".into()];
+        lines.extend((1..MAX_EXCLUSIONS).map(|i| format!("@@||x{i}.b.a.test^")));
+        let crowded = index(&lines).crowded();
+        assert_eq!(crowded.iter().map(String::as_str).collect::<BTreeSet<_>>(), above);
+        assert!(index(&lines[1..]).crowded().is_empty());
+    }
+
+    #[test]
+    fn an_exception_below_an_address_text_exempts_no_address() {
+        assert!(exempt_addresses(&rule("@@||192.0.2.1^")).is_some());
+        assert!(exempt_addresses(&rule("@@*.192.0.2.1^")).is_none());
+    }
 }

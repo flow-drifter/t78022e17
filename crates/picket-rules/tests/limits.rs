@@ -343,3 +343,50 @@ fn a_regex_provider_replaces_the_matchers_own_cache() {
         "the cost is fixed: growth past it resets the cache"
     );
 }
+
+/// Searching grows the regexes' caches; what they hold stays within the matcher's budget, and one
+/// regex's growth within its allowance.
+#[test]
+fn search_caches_are_trimmed_to_the_budget() {
+    let text = |round: usize| -> String {
+        (0..60)
+            .map(|j| {
+                // Texts that share few runs, so each adds automaton states.
+                let x = ((round * 60 + j) as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let x = (x ^ (x >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                if x >> 40 & 1 == 0 { 'a' } else { 'b' }
+            })
+            .collect()
+    };
+    let budget = 1024 * 1024;
+    let lines: Vec<String> = (0..8)
+        .map(|i| format!("/(?:a|b)*a(?:a|b){{{}}}[c-z]/", 10 + i))
+        .collect();
+    let m = BundleMatcher::new(BundlePurpose::Block, rules(&lines)).with_regex_budget(budget);
+    assert!(m.patterns_over_budget().is_empty());
+    let (fresh, _) = m.regex_cache_stats();
+    let mut most = fresh;
+    for round in 0..40 {
+        m.match_dotted(&text(round), &QueryCtx::default());
+        let (used, _) = m.regex_cache_stats();
+        assert!(used <= budget, "round {round}: {used} bytes");
+        most = most.max(used);
+    }
+    assert!(most > fresh, "the caches grew");
+
+    let r = picket_rules::matcher::PatternRegex::build("(?:a|b)*a(?:a|b){12}[c-z]").unwrap();
+    let mut most = 0;
+    for round in 0..200 {
+        r.is_match(&text(round));
+        most = most.max(r.growth());
+    }
+    assert!(
+        most > 0 && most <= picket_rules::matcher::PATTERN_CACHE_GROWTH,
+        "{most}"
+    );
+    r.reset_cache();
+    r.is_match(&text(0));
+    let grown = r.growth();
+    assert!(grown > 0);
+    assert_eq!((r.reset_cache(), r.growth()), (grown, 0));
+}

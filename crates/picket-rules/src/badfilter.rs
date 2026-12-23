@@ -2439,4 +2439,16 @@ mod tests {
             assert_eq!(stored, Ok(cancel));
         }
     }
+
+    /// What a conditional `$badfilter` leaves of a rule keeps the rule's forms, and its suppressors
+    /// count against the cap.
+    #[test]
+    fn a_rule_removed_for_some_queries_keeps_its_forms() {
+        let r = rules(&["||f.example^", "||f.example^$badfilter,dnstype=AAAA"]);
+        let eff = resolve(&r);
+        let left = |cap| effective_rich(&r[0], &eff[0], &mut SuppressorCopies { made: 0, cap });
+        let rich = left(2).unwrap().unwrap().unwrap();
+        assert_eq!(rich.flags, Flags::B_EXACT | Flags::B_SUBS);
+        assert_eq!(left(1), Err(TooManySuppressors { cap: 1 }));
+    }
 }

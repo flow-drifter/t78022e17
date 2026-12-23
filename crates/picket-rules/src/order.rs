@@ -424,4 +424,93 @@ mod tests {
         assert_eq!(streamed, urlfilter_order(&rs));
         assert_eq!(f.pushed() as usize, rs.len());
     }
+
+    /// The target of the rewrite that answers `name`.
+    fn answer(lines: &[&str], name: &str) -> String {
+        use crate::matcher::{BundleMatcher, BundlePurpose, Outcome};
+        use crate::rewrite::RewriteAnswer;
+        let ctx = crate::QueryCtx {
+            qtype: 1,
+            ..Default::default()
+        };
+        let m = BundleMatcher::new(BundlePurpose::Block, rules(lines));
+        match m.match_dotted(name, &ctx).outcome {
+            Outcome::Rewrite(RewriteAnswer::Cname(c)) => c,
+            o => panic!("{lines:?}: {o:?}"),
+        }
+    }
+
+    /// Two rewrites match; which one answers depends on where urlfilter files them. Verdicts from
+    /// AdGuard's own filter library.
+    #[test]
+    fn the_filing_decides_which_rewrite_answers() {
+        for (lines, name, want) in [
+            // A shortcut that is little more than a scheme isn't filed: the rule comes last.
+            (
+                &[
+                    "http://a*^$dnsrewrite=one.example",
+                    "||ab.example^$dnsrewrite=two.example",
+                ][..],
+                "ab.example",
+                "two.example",
+            ),
+            (
+                &[
+                    "http://ab*^$dnsrewrite=one.example",
+                    "||ab.example^$dnsrewrite=two.example",
+                ],
+                "ab.example",
+                "one.example",
+            ),
+            // One of six bytes is filed.
+            (
+                &[
+                    "||example^$dnsrewrite=one.example",
+                    "|ads.ex*^$dnsrewrite=two.example",
+                ],
+                "ads.example",
+                "two.example",
+            ),
+            // With every slice taken, the least used one.
+            (
+                &[
+                    "||example^$dnstype=AAAA",
+                    "||example^$dnsrewrite=one.example",
+                    "||example^$dnstype=MX",
+                    "||example^$dnsrewrite=two.example",
+                ],
+                "example",
+                "one.example",
+            ),
+        ] {
+            assert_eq!(answer(lines, name), want, "{lines:?}");
+        }
+    }
+
+    /// A browser rule takes a slice only when AdGuard's DNS engine indexes it, and so moves the
+    /// rewrites after it. Verdicts from AdGuard's own filter library.
+    #[test]
+    fn a_browser_rule_is_filed_by_its_options() {
+        for (options, filed) in [
+            ("", true),
+            ("$important", true),
+            ("$badfilter", true),
+            ("$dnstype=A", true),
+            ("$dnsrewrite=1.1.1.1", true),
+            ("$client=1.1.1.1", true),
+            ("$ctag=kid", true),
+            ("$denyallow=a.com", true),
+            ("$~script", true),
+            ("$script,~image", false),
+            ("$third-party", false),
+        ] {
+            let lines = [
+                &format!("||example/ads{options}"),
+                "||example^$dnsrewrite=one.example",
+                "||example^$dnsrewrite=two.example",
+            ];
+            let want = if filed { "two.example" } else { "one.example" };
+            assert_eq!(answer(&lines, "example"), want, "{options}");
+        }
+    }
 }

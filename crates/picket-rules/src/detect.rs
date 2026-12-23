@@ -1036,4 +1036,77 @@ mod tests {
             Some(Format::Plain)
         );
     }
+
+    /// One line that only an Adblock list has makes it one, whatever its form.
+    #[test]
+    fn every_form_of_adblock_line_makes_an_adblock_list() {
+        let names = "b.example\n".repeat(9);
+        for line in [
+            "@@good.example.com",
+            "|ads.example.com",
+            "a.example##.ad",
+            "a.example#@#.ad",
+            "a.example#?#.ad",
+            "a.example$script",
+            "#@#.ad",
+            "#?#.ad",
+            "#$#.ad { color: red }",
+        ] {
+            let got = detect_format(format!("{names}{line}\n").as_bytes()).detected_format();
+            assert_eq!(got, Some(Format::Adblock), "{line}");
+        }
+    }
+
+    #[test]
+    fn headers_comments_and_a_stray_signature_of_a_short_list() {
+        let one_signature = format!(
+            "{}alert ip any any -> 192.0.2.1 any (sid:1;)\n",
+            "b.example\n".repeat(9)
+        );
+        for (text, want) in [
+            ("[adblock plus]\na.example\nb.example\n", Format::Adblock),
+            ("; one\n; two\n; three\na.example\n", Format::Plain),
+            ("# format: plain\n0.0.0.0 a.example\nb.example\n", Format::Plain),
+            (one_signature.as_str(), Format::Plain),
+        ] {
+            assert_eq!(
+                detect_format(text.as_bytes()).detected_format(),
+                Some(want),
+                "{text}"
+            );
+        }
+    }
+
+    /// An error page whose lines could be Adblock rules is no list.
+    #[test]
+    fn a_page_without_a_doctype_is_no_list() {
+        let page = "<title>502</title>\n<p>Error $ref</p>\n<a href=\"/x\">home*</a>\n<br>\n";
+        for head in ["<html>", "<head>", "<body>", "<?xml version=\"1.0\"?>"] {
+            let got = detect_format(format!("{head}\n{page}").as_bytes()).detected_format();
+            assert_eq!(got, None, "{head}");
+        }
+    }
+
+    /// The bytes looked at may end inside a character, here one of three bytes in the last comment.
+    #[test]
+    fn a_sample_cut_inside_a_character_is_still_read() {
+        for pad in 0..3 {
+            let mut text = format!("#{}\n", "x".repeat(254)).repeat(MAX_DETECT_BYTES / 256 - 1);
+            text += &format!(
+                "#{}{}\n0.0.0.0 a.example\n",
+                "x".repeat(pad),
+                "\u{20ac}".repeat(100)
+            );
+            let got = detect_format(text.as_bytes()).detected_format();
+            assert_eq!(got, Some(Format::Hosts), "{pad}");
+        }
+    }
+
+    /// A file that could be of several formats passes as the feed's only when that is one of them.
+    #[test]
+    fn an_ambiguous_file_is_compatible_with_its_candidates_only() {
+        let mixed = b"0.0.0.0 a.example\nb.example\n";
+        assert!(check_compatible(Format::Hosts, mixed).is_ok());
+        assert!(check_compatible(Format::Suricata, mixed).is_err());
+    }
 }

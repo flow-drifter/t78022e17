@@ -1085,6 +1085,9 @@ mod tests {
             parse_browser("a.com#@$?#.x { y: z }").to_text(),
             "a.com#@$?#.x { y: z }"
         );
+        for t in ["a.com#$#.x { y: z }", "a.com#@$#.x { y: z }"] {
+            assert_eq!(parse_browser(t).to_text(), t);
+        }
     }
 
     #[test]

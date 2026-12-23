@@ -1960,6 +1960,7 @@ mod tests {
         assert_eq!(rule("|example.org^").flags, Flags::B_EXACT);
         assert_eq!(rule("://example.org^").flags, Flags::B_EXACT);
         assert_eq!(rule("*.example.org^").flags, Flags::B_SUBS);
+        assert!(rule("*.example.org^$important").is_important());
         assert_eq!(rule(".example.org^").flags, Flags::B_SUBS);
         let r = rule("example.org");
         assert_eq!(
@@ -2410,5 +2411,17 @@ mod tests {
             kind("||example.org^$badfilter,domain=a.com"),
             (RuleType::Browser, Kind::Network)
         );
+    }
+
+    #[test]
+    fn a_bad_port_or_scheme_blocks_no_host() {
+        for line in [
+            "||a.example:99999^",
+            "||a.example:^",
+            "|1x://a.example^",
+            "|x_y://a.example^",
+        ] {
+            assert_ne!(kind(line).1, Kind::Name, "{line}");
+        }
     }
 }

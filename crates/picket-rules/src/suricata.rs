@@ -1286,4 +1286,44 @@ mod tests {
             );
         }
     }
+
+    /// A condition that a name rule or the regex can't hold leaves the rule out.
+    #[test]
+    fn conditions_beside_a_pcre_or_domain_are_not_dropped() {
+        for opts in [
+            // A pcre with a negation, `dotprefix` or `bsize` beside it.
+            r#"dns.query; pcre:"/^[a-z]+\.bad\.example$/"; content:!"www";"#,
+            r#"dns.query; dotprefix; pcre:"/^[a-z]+\.bad\.example$/";"#,
+            r#"dns.query; bsize:20; pcre:"/^[a-z]+\.bad\.example$/";"#,
+            // Contents the pcre doesn't imply at their place, or a `bsize` it can miss.
+            r#"dns.query; content:"bad"; startswith; pcre:"/[a-z]*bad\.example$/";"#,
+            r#"dns.query; content:"bad"; offset:4; pcre:"/^bad\.example$/";"#,
+            r#"dns.query; bsize:15; content:"bad"; pcre:"/bad\.example$/";"#,
+            r#"dns.query; bsize:11; content:"bad"; pcre:"/bad\.example$/";"#,
+            r#"dns.query; bsize:12; content:"bad"; pcre:"/^bad[a-z]{1,9}\.example$/";"#,
+            // A content narrowed by a negation or by what follows it.
+            r#"dns.query; content:"bad.example"; endswith; content:!"www.bad.example";"#,
+            r#"dns.query; content:"bad.example"; isdataat:5,relative;"#,
+            // Another buffer.
+            r#"tls.cert_subject; content:"bad"; tls.sni; pcre:"/^bad\.example$/";"#,
+            r#"tls.cert_subject; content:".bad.example"; endswith; tls.sni; content:!"www";"#,
+            r#"tls.cert_subject; content:"CN=bad.example"; bsize:14;"#,
+            r#"tls.cert_subject; dotprefix; content:".bad.example";"#,
+            // Text that can't start a name after `dotprefix`, or is an address.
+            r#"dns.query; dotprefix; content:"bad.example"; startswith;"#,
+            r#"dns.query; content:".192.0.2.1"; endswith;"#,
+        ] {
+            not_converted(&rule(DNS, opts));
+        }
+        // These say no more than the rule they give.
+        for opts in [
+            r#"dns.query; content:"bad.example"; offset:0; depth:11; endswith;"#,
+            r#"dns.query; pkt_data; content:"bad.example"; http_host; startswith; endswith;"#,
+        ] {
+            let want = ("example.bad".to_string(), Flags::B_EXACT);
+            assert_eq!(name(&rule(DNS, opts)), want, "{opts}");
+        }
+        let captured = r#"dns.query; content:"bad"; startswith; pcre:"/^(bad)\.example$/";"#;
+        assert_eq!(regex(&rule(DNS, captured)), r"/^(bad)\.example$/");
+    }
 }

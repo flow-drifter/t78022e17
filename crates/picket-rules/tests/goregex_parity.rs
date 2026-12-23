@@ -330,7 +330,8 @@ fn ours(pattern: &str, subjects: &[String]) -> String {
     let re = match build_regex(&rust) {
         Ok(re) => re,
         // Accepted by Go but over the shared NFA limit: dropped as too large (rules.md §3).
-        Err(_) => return "TOO-LARGE".into(),
+        Err(e) if e.size_limit().is_some() => return "TOO-LARGE".into(),
+        Err(e) => return format!("DOESN'T BUILD: {e}"),
     };
     let bits: String = subjects
         .iter()

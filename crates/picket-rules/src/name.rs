@@ -493,4 +493,20 @@ mod tests {
         assert!(validate_rewrite_host("a_b.org").is_none());
         assert!(validate_rewrite_host("1.2.3.4").is_none());
     }
+
+    /// A name of 253 characters and a label of 63 are the longest.
+    #[test]
+    fn host_checks_hold_the_length_limits() {
+        let l63 = "a".repeat(63);
+        let long = |last: usize| format!("{l63}.{l63}.{l63}.{}", "b".repeat(last));
+        for (name, ok) in [
+            (long(61), true),
+            (long(62), false),
+            (format!("{l63}.example"), true),
+            (format!("{l63}a.example"), false),
+        ] {
+            assert_eq!(validate_rewrite_host(&name).is_some(), ok, "{name}");
+            assert_eq!(is_adguard_host_name(&name), ok, "{name}");
+        }
+    }
 }

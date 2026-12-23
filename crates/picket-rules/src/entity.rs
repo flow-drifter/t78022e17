@@ -765,4 +765,18 @@ mod tests {
             NameSemantics::Text
         ));
     }
+
+    #[test]
+    fn an_entity_matches_whole_labels_of_names_with_other_bytes() {
+        let l = bundled();
+        for (prefix, name, covered) in [
+            ("tracker", "a!b.tracker.co.uk", true),
+            ("tracker", "a!b.tracker.blogspot.com", false),
+            ("a.b.tracker", "x!.com", false),
+        ] {
+            let labels: Vec<&[u8]> = name.split('.').map(str::as_bytes).collect();
+            let got = entity_covers(prefix, &labels, name, NameSemantics::Labels, &l);
+            assert_eq!(got, covered, "{prefix}.* {name}");
+        }
+    }
 }
