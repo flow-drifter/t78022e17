@@ -31,7 +31,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use picket_rules::Flags;
-use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, effective_rich, resolve, resolve_by_feed};
+use picket_rules::badfilter::{
+    BadfilterEffect, SuppressorCopies, TooManySuppressors, effective_rich, resolve, resolve_by_feed,
+};
 use picket_rules::compile::{KeyValue, Part, can_match_ip_text, covering_subs, is_subsumed};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
 use picket_rules::exclusion::{LocalExceptions, is_local_exception, next_left};
@@ -156,14 +158,28 @@ fn has_entities(r: &RichRule) -> bool {
     !r.denyallow_entities.is_empty() || r.unless.iter().any(|s| !s.denyallow_entities.is_empty())
 }
 
-/// Compiles a bundle's rules (see the module docs).
-pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
-    let mut admission = RichAdmission::default();
-    let whole = compile_until(rules, opts, None, &mut admission);
-    match admission.cut() {
-        None => whole,
-        cut => compile_until(rules, opts, cut, &mut RichAdmission::default()),
+/// True for a rule of a `purpose` bundle that compiles to something of its own. A feed-local exception
+/// acts through the blocks of its feed, and a `$badfilter` rule takes part only as a rewrite (AdGuard
+/// computes rewrites without it).
+pub fn takes_part(purpose: BundlePurpose, isolate_feeds: bool, r: &Rule) -> bool {
+    !r.kind.is_browser()
+        && r.rule_type != RuleType::Browser
+        && (purpose != BundlePurpose::LookupScope || r.rule_type == RuleType::Dns)
+        && !(isolate_feeds && is_local_exception(r))
+        && (!r.is_badfilter() || r.is_rewrite())
+}
+
+/// What `effect` leaves of the conditions of `r`, a rule that [`takes_part`]: `None` when nothing is
+/// left of the rule, `Some(None)` for one without conditions.
+pub fn conditions(
+    r: &Rule,
+    effect: &BadfilterEffect,
+    copies: &mut SuppressorCopies,
+) -> Result<Option<Option<RichRule>>, TooManySuppressors> {
+    if r.is_badfilter() {
+        return Ok(Some(r.rich()));
     }
+    effective_rich(r, effect, copies)
 }
 
 /// Calls `f` with each rule of `rich.json` that `r` compiles to, given its conditions after
@@ -209,14 +225,45 @@ pub fn rich_forms(
     }
 }
 
-/// [`compile_rules`] with the rules from `rich_cut` on left out of `rich.json`. The rules it compiles
-/// to one there are offered to `admission`.
-fn compile_until(
+/// The first rule that `rich.json` has no room for ([`RichAdmission`]).
+fn rich_cut(
     rules: &[Rule],
     opts: &CompileOptions<'_>,
-    rich_cut: Option<usize>,
-    admission: &mut RichAdmission<usize>,
-) -> Compiled {
+    effects: &[BadfilterEffect],
+    local: &HashMap<&str, LocalExceptions>,
+    orders: &BTreeMap<usize, MatchOrder>,
+) -> Option<usize> {
+    let mut admission = RichAdmission::default();
+    let mut copies = UNCAPPED;
+    for (i, (r, effect)) in rules.iter().zip(effects).enumerate() {
+        if !takes_part(opts.purpose, opts.feeds.is_some(), r) {
+            continue;
+        }
+        let Ok(Some(mut rich)) = conditions(r, effect, &mut copies) else {
+            continue;
+        };
+        if let Some(rr) = rich.as_mut()
+            && r.is_rewrite()
+        {
+            rr.order = orders.get(&i).copied();
+        }
+        let exceptions = opts.feeds.and_then(|f| f.get(i)).and_then(|f| local.get(f));
+        rich_forms(r, rich, exceptions, |by_address, rr| {
+            admission.offer(&i, by_address, rr);
+        });
+    }
+    admission.cut()
+}
+
+/// Not capped: this is the reference build of a rule list the caller holds; core refuses a build past
+/// `picket_rules::badfilter::MAX_SUPPRESSOR_COPIES`.
+const UNCAPPED: SuppressorCopies = SuppressorCopies {
+    made: 0,
+    cap: u64::MAX,
+};
+
+/// Compiles a bundle's rules (see the module docs).
+pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
     let effects = match opts.feeds {
         Some(feeds) => resolve_by_feed(rules, feeds),
         None => resolve(rules),
@@ -233,40 +280,20 @@ fn compile_until(
         .map(|(f, v)| (f, LocalExceptions::of(v)))
         .collect();
     let orders = answer_orders(rules);
+    let rich_cut = rich_cut(rules, opts, &effects, &local, &orders);
     let mut expander = opts.psl.map(|l| EntityExpander::new(l, opts.max_entities));
     let mut out = Compiled::default();
     let mut classes: BTreeSet<IpPatternClass> = BTreeSet::new();
-    // Not capped: this is the reference build of a rule list the caller holds; core refuses a
-    // build past `picket_rules::badfilter::MAX_SUPPRESSOR_COPIES`.
-    let mut copies = SuppressorCopies {
-        made: 0,
-        cap: u64::MAX,
-    };
+    let mut copies = UNCAPPED;
     for (i, r) in rules.iter().enumerate() {
-        if r.kind.is_browser() || r.rule_type == RuleType::Browser {
-            continue;
-        }
-        if opts.purpose == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
-            continue;
-        }
-        if opts.feeds.is_some() && is_local_exception(r) {
+        if !takes_part(opts.purpose, opts.feeds.is_some(), r) {
             continue;
         }
         let exceptions = opts.feeds.and_then(|f| f.get(i)).and_then(|f| local.get(f));
-        let effect = effects.get(i).cloned().unwrap_or(BadfilterEffect::Kept);
-        // A `$badfilter` rule takes part only as a rewrite (AdGuard computes rewrites without it).
-        let rich = if r.is_badfilter() {
-            if !r.is_rewrite() {
-                continue;
-            }
-            r.rich()
-        } else {
-            match effective_rich(r, &effect, &mut copies) {
-                Ok(Some(x)) => x,
-                Ok(None) | Err(_) => continue,
-            }
+        let effect = effects.get(i).unwrap_or(&BadfilterEffect::Kept);
+        let Ok(Some(mut rich)) = conditions(r, effect, &mut copies) else {
+            continue;
         };
-        let mut rich = rich;
         let past = rich_cut.is_some_and(|cut| i >= cut);
         if past && rich.is_some() {
             out.past_rich.push(i);
@@ -277,9 +304,6 @@ fn compile_until(
         {
             rr.order = orders.get(&i).copied();
         }
-        rich_forms(r, rich.clone(), exceptions, |by_address, rr| {
-            admission.offer(&i, by_address, rr);
-        });
         if let Some(rr) = rich.as_mut()
             && has_entities(rr)
             && let Some(x) = expander.as_mut()

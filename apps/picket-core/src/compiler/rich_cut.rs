@@ -9,7 +9,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
-use picket_bundle::compile::rich_forms;
+use picket_bundle::compile::{conditions, rich_forms, takes_part};
 use picket_bundle::rich::RichAdmission;
 use picket_rules::RuleType;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies};
@@ -17,7 +17,6 @@ use picket_rules::order::MatchOrder;
 use picket_rules::rule::RichRule;
 use rusqlite::Connection;
 
-use super::compile::{conditions, takes_part};
 use super::source::{LocalByFeed, OrderKey, Row, View, badfilter_effects};
 use crate::entries::{self, EntrySource, KeyFilter, Special};
 
