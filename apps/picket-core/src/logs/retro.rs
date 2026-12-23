@@ -2249,6 +2249,19 @@ mod tests {
         }
     }
 
+    /// With too many pattern exceptions none applies, though they don't fit in memory either.
+    #[test]
+    fn a_feed_past_its_pattern_exceptions_counts_every_block() {
+        use crate::compiler::source::MAX_LOCAL_EXCEPTIONS;
+        let mut lines = vec!["||x.example^".to_string(), "@@||api-v*.x.example^|".into()];
+        lines.extend((0..MAX_LOCAL_EXCEPTIONS).map(|i| format!("@@||q{i}*.other.example^|")));
+        let feed = OneFeed::new(&lines);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        let mut sm = StepMatch::new(&env, &matcher);
+        assert!(sm.record(&answered("api-v2.x.example"), &|_| true).unwrap());
+        assert_eq!(sm.tally.hits, 1);
+    }
+
     /// Where a feed's pattern exceptions take more memory than is kept of them, a record its blocks
     /// match is skipped, not counted as blocked.
     #[test]

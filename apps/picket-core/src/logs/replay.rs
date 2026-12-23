@@ -1464,7 +1464,9 @@ impl ReplayCaches {
             if exceptions > MAX_LOCAL_EXCEPTIONS {
                 return ControlFlow::Break(());
             }
+            // Past the bytes the count goes on: with too many exceptions none is needed.
             if local
+                && !found.over_cap
                 && !row.rule.spec.has_restriction()
                 && let Some(p) = row.rule.pattern_spec()
             {
@@ -1472,9 +1474,10 @@ impl ReplayCaches {
                 found.bytes = found.bytes.saturating_add(bytes);
                 found.over_cap = found.bytes > PATTERN_ROW_BYTES;
                 if found.over_cap {
-                    return ControlFlow::Break(());
+                    found.rows = Vec::new();
+                } else {
+                    found.rows.push((row, p));
                 }
-                found.rows.push((row, p));
             }
             ControlFlow::Continue(())
         })?;
