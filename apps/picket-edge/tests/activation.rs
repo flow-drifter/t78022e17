@@ -6165,22 +6165,31 @@ async fn the_reported_cold_block_and_hot_exception_stay_unblocked_both_ways() {
 }
 
 /// Hot–hot: the parent's block and the child's exception in different hot shards, both removed
-/// (and added).
+/// (and added). The names' labels are short, so they start differently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_and_its_exception_in_two_hot_shards_stay_unblocked_both_ways() {
     let c = LayerCase::new(
         "hot-hot",
         &[
-            "||parent.demo^",
-            "@@||shop.parent.demo^",
-            "||a.filler.demo^",
-            "||b.filler.demo^",
+            "||par.demo^",
+            "@@||shop.par.demo^",
+            "||a.fil.demo^",
+            "||b.fil.demo^",
             "||anchor.demo^",
         ],
-        &["||a.filler.demo^", "||b.filler.demo^", "||anchor.demo^"],
+        &["||a.fil.demo^", "||b.fil.demo^", "||anchor.demo^"],
         &["anchor.demo"],
         1,
     );
+    // Whichever revision's directory runs, the two are apart.
+    for revision in [&c.old, &c.new] {
+        let place = cold_if(&["demo.anchor"]);
+        let head = build_sharded(LAYERED, &str_refs(revision), Some(&place), c.cap).head;
+        let dir = head.dir().unwrap();
+        let shard =
+            |key: &str| dir.shard_of(picket_bundle::hash::KeyHash::of(head.hash_seed, key.as_bytes()));
+        assert_ne!(shard("demo.par"), shard("demo.par.shop"), "{revision:?}");
+    }
     layered_both_ways(&c).await;
 }
 

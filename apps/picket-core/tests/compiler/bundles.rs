@@ -1264,14 +1264,27 @@ async fn a_crowded_start_splits_warns_and_merges_in_both_parts() {
     assert_eq!(layout(&h3), layout(&h1), "a fresh build");
     assert_eq!(alert(&c, key).await.unwrap().0, "open");
 
-    // Most names go: each part merges, and nothing is over the cap.
-    save(&c, "crh", &text("h", 2)).await;
-    save(&c, "crc", &text("c", 2)).await;
-    let last = build(&c, "crowd").await.unwrap();
-    check(&c, &last, 2, 2);
-    let h4 = load(&c, &last).2;
-    assert_eq!((h4.shards.len(), h4.cold_shards.len()), (1, 1));
-    assert_eq!(alert(&c, key).await.unwrap().0, "resolved");
+    // Most names of one part go: it merges, and the warning names the other's shards alone. Once
+    // both fit it resolves.
+    for (hot, cold) in [(NAMES, 2), (2, NAMES), (2, 2)] {
+        save(&c, "crh", &text("h", hot)).await;
+        save(&c, "crc", &text("c", cold)).await;
+        let id = build(&c, "crowd").await.unwrap();
+        check(&c, &id, hot, cold);
+        let h = load(&c, &id).2;
+        assert_eq!(h.shards.len() == 1, hot == 2, "{hot} hot, {cold} cold");
+        assert_eq!(h.cold_shards.len() == 1, cold == 2, "{hot} hot, {cold} cold");
+        let (state, details) = alert(&c, key).await.unwrap();
+        if (hot, cold) == (2, 2) {
+            assert_eq!(state, "resolved");
+            continue;
+        }
+        assert_eq!(state, "open");
+        for (part, n) in [("hot_shards", hot), ("cold_shards", cold)] {
+            let over = details[part].as_array().unwrap();
+            assert_eq!(over.is_empty(), n == 2, "{part}: {details}");
+        }
+    }
 }
 
 #[tokio::test]
