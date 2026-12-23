@@ -1577,6 +1577,25 @@ async fn preview_separates_same_text_query_name_and_answer_address() {
     c.stop.cancel();
 }
 
+/// A feed's exception for an address of its range lets an answer with that address through, in the
+/// served bundle and in a proposed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_applies_an_address_exception_beside_a_range() {
+    let (c, edge) = setup().await;
+    save(&c, &format!("{RULES}198.51.100.0/24\n@@||198.51.100.7^|\n")).await;
+    for (address, want) in [("198.51.100.7", "answer"), ("198.51.100.8", "block_response")] {
+        let mut b = body(&edge, "clean.preview.demo");
+        b["sample_answer"] = json!([{"name": "clean.preview.demo", "type": "A", "ttl": 60, "data": address}]);
+        b["after"] = json!("proposed");
+        b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":
+            {"id":"preview-block","name":"Renamed","purpose":"block","feeds":[{"feed":"preview-feed"}]}});
+        let r = preview(&c, b).await;
+        assert_eq!(r["before"]["outcome"], want, "{address}: {r}");
+        assert_eq!(r["after"]["outcome"], want, "{address}: {r}");
+    }
+    c.stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preview_resolves_named_profile_by_dns_name_across_proposed_rename() {
     let (c, edge) = setup().await;

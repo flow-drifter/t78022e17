@@ -423,3 +423,24 @@ async fn an_ordinary_exception_leaves_the_bundle_building() {
     lists.set(&c, "other", "||second.example^\n").await;
     assert_eq!(blocked(&c, "of", &names).await, [false, true, false, true]);
 }
+
+/// Explain names a feed's exception for an address of a range, when no keyed rule matches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_applies_an_address_exception_beside_a_range() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists
+        .set(
+            &c,
+            "la",
+            "192.0.2.0/24\n@@||192.0.2.7^|\n@@|192.0.2.9^|\n||zzz.test^\n",
+        )
+        .await;
+    bundle(&c, "ea", &[("la", "hot")]).await;
+    for (address, blocks) in [("192.0.2.7", false), ("192.0.2.8", true), ("192.0.2.9", false)] {
+        assert_eq!(blocked(&c, "ea", &[address]).await, [blocks], "{address}");
+        let (_, e) = get(&c, &format!("/bundles/ea/explain?name={address}")).await;
+        let want = if blocks { "block" } else { "exception" };
+        assert_eq!(e["outcome"], want, "{address}: {e}");
+    }
+}
