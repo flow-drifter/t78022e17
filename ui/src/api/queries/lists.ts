@@ -481,11 +481,11 @@ export function useApplyProviderFiles() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: ApplyFilesRequest }) =>
       entityWrite("feed-providers", id, () =>
-        withSubdomainsReview((accepted) =>
+        withSubdomainsReview((accept) =>
           unwrap(
             client.POST("/api/ui/v1/feed-providers/{id}/files/apply", {
               params: { path: { id } },
-              body: accepted ? { ...body, accept_subdomains: true } : body,
+              body: { ...body, ...accept },
             }),
           ),
         ),
@@ -718,12 +718,12 @@ export function usePromoteProfileTrial() {
       bundleRevision?: string;
     }): Promise<TrialOutcome> =>
       entityWrite("profiles", profileId, () =>
-        withSubdomainsReview((accepted) =>
+        withSubdomainsReview((accept) =>
           unwrap(
             client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/promote", {
               params: {
                 path: { id: profileId, bundle: bundleId },
-                query: { ...trialRevisionQuery(baseRevision, bundleRevision), ...(accepted ? { accept_subdomains: true } : {}) },
+                query: { ...trialRevisionQuery(baseRevision, bundleRevision), ...accept },
               },
               body: { into },
             }),

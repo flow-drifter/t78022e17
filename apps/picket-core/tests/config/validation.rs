@@ -2594,11 +2594,11 @@ fn lookup_budget_and_shared_scope_warnings() {
 #[test]
 fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
     use picket_core::config::SaveOpts;
-    use picket_core::feeds::attach::Place;
+    use picket_core::feeds::attach::{Accept, Place};
 
     struct Edits(Cfg);
     impl Edits {
-        fn save(&mut self, kind: EntityKind, v: &Value, accept: bool) -> Result<(), CoreError> {
+        fn save(&mut self, kind: EntityKind, v: &Value, accept: Accept) -> Result<(), CoreError> {
             let id = v["id"].as_str().unwrap().to_string();
             let exists = self.0.model().entity_value(kind, &id).is_some();
             let op = match exists {
@@ -2618,16 +2618,17 @@ fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
         #[track_caller]
         fn asks(&mut self, kind: EntityKind, v: &Value, places: &[Place]) {
             let was = self.0.model();
-            match self.save(kind, v, false) {
+            let accept = match self.save(kind, v, Accept::None) {
                 Err(CoreError::SubdomainsReview(r)) => {
                     assert_eq!((r.total, r.feeds[0].feed.as_str()), (1, "wide"), "{r:?}");
                     assert_eq!(r.feeds[0].places, places);
+                    Accept::parse(Some(&r.accept)).unwrap()
                 }
                 other => panic!("{v}: {other:?}"),
-            }
+            };
             assert_eq!(self.0.model().bundles, was.bundles, "nothing is stored");
-            self.save(kind, v, true).unwrap();
-            self.save(kind, v, false).unwrap();
+            self.save(kind, v, accept).unwrap();
+            self.save(kind, v, Accept::None).unwrap();
         }
     }
     let list = |id: &str, domains_as: &str| json!({"id": id, "name": id, "format": "plain", "format_options": {"domains_as": domains_as}});
@@ -2653,23 +2654,32 @@ fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
         bundle: bundle.into(),
     };
     let mut c = Edits(Cfg::new());
-    c.save(EntityKind::Feed, &list("wide", "subdomains"), false)
+    c.save(EntityKind::Feed, &list("wide", "subdomains"), Accept::None)
         .unwrap();
-    c.save(EntityKind::Feed, &list("narrow", "exact"), false).unwrap();
+    c.save(EntityKind::Feed, &list("narrow", "exact"), Accept::None)
+        .unwrap();
 
     // An allow bundle, and one that becomes one. Exact names, and blocks, ask nothing.
-    c.save(EntityKind::Bundle, &holds("passes", "allow", &["narrow"]), false)
-        .unwrap();
+    c.save(
+        EntityKind::Bundle,
+        &holds("passes", "allow", &["narrow"]),
+        Accept::None,
+    )
+    .unwrap();
     c.asks(
         EntityKind::Bundle,
         &holds("passes", "allow", &["narrow", "wide"]),
         &[allow("passes")],
     );
-    c.save(EntityKind::Bundle, &holds("stops", "block", &["wide"]), false)
-        .unwrap();
+    c.save(
+        EntityKind::Bundle,
+        &holds("stops", "block", &["wide"]),
+        Accept::None,
+    )
+    .unwrap();
     let mut addresses = holds("addresses", "allow", &["wide"]);
     addresses["feeds"][0]["rule_types"] = json!(["ip"]);
-    c.save(EntityKind::Bundle, &addresses, false).unwrap();
+    c.save(EntityKind::Bundle, &addresses, Accept::None).unwrap();
 
     // The feed is in the bundle, then a provider or a profile leaves the bundle out.
     c.asks(
@@ -2680,7 +2690,7 @@ fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
     c.save(
         EntityKind::Bundle,
         &holds("scope", "lookup_scope", &["wide"]),
-        false,
+        Accept::None,
     )
     .unwrap();
     c.asks(
@@ -2699,16 +2709,16 @@ fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
     c.save(
         EntityKind::Bundle,
         &holds("later", "lookup_scope", &["narrow"]),
-        false,
+        Accept::None,
     )
     .unwrap();
     c.save(
         EntityKind::LookupProvider,
         &excluding("lp", &["stops", "later"]),
-        false,
+        Accept::None,
     )
     .unwrap();
-    c.save(EntityKind::Profile, &attached(&["scope", "later"]), false)
+    c.save(EntityKind::Profile, &attached(&["scope", "later"]), Accept::None)
         .unwrap();
     c.asks(
         EntityKind::Bundle,
@@ -2720,12 +2730,14 @@ fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
     );
 
     // A feed that has read nothing yet has no changes to hold: its own edit asks.
-    c.save(EntityKind::Feed, &list("wide", "exact"), false).unwrap();
-    let places = match c.save(EntityKind::Feed, &list("wide", "subdomains"), false) {
-        Err(CoreError::SubdomainsReview(r)) => r.feeds[0].places.len(),
+    c.save(EntityKind::Feed, &list("wide", "exact"), Accept::None)
+        .unwrap();
+    let review = match c.save(EntityKind::Feed, &list("wide", "subdomains"), Accept::None) {
+        Err(CoreError::SubdomainsReview(r)) => r,
         other => panic!("{other:?}"),
     };
-    assert_eq!(places, 6, "every place the feed is in");
-    c.save(EntityKind::Feed, &list("wide", "subdomains"), true)
+    assert_eq!(review.feeds[0].places.len(), 6, "every place the feed is in");
+    let accept = Accept::parse(Some(&review.accept)).unwrap();
+    c.save(EntityKind::Feed, &list("wide", "subdomains"), accept)
         .unwrap();
 }

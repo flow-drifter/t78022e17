@@ -381,7 +381,7 @@ pub fn complete_in(
             let had = errors(&model);
             let without = model.clone();
             model.bundles.insert(want.bundle.clone(), bundle.clone());
-            if let Some(found) = super::attach::review(tx, &without, &model)? {
+            if let Some((found, _)) = super::attach::review(tx, &without, &model)? {
                 let why = CoreError::SubdomainsReview(Box::new(found)).to_string();
                 model.bundles.insert(want.bundle.clone(), before);
                 stop_in(tx, provider, &preset_id, PendingState::Refused, Some(&why))?;

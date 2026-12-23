@@ -1161,7 +1161,8 @@ async fn promoting_a_feed_that_covers_subdomains_asks_where_lookups_are_skipped(
         "{v}"
     );
     assert_eq!(lists(&c, "kids").await.1, json!([trial]));
-    let accepted = format!("{promote}?accept_subdomains=true");
+    let accept = common::accept_of(&v);
+    let accepted = format!("{promote}?accept_subdomains={accept}");
     let (st, v) = send(&c, Method::POST, &accepted, into()).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert!(feeds(&bundle(&c, "base").await).contains(&"wide"));

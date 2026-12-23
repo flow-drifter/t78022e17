@@ -769,9 +769,10 @@ export type ApplyFileAdd = {
 export type ApplyFilesRequest = {
     /**
      * The new feeds may let the subdomains of their names through in the allow bundles and lookup
-     * exclusions they join; refused (`409 subdomains_review`) without this.
+     * exclusions they join: `accept` of the `409 subdomains_review` that named those feeds and
+     * places. Refused with that without it, and again when the request opens others.
      */
-    accept_subdomains?: boolean;
+    accept_subdomains?: string | null;
     add?: Array<ApplyFileAdd>;
     ignore?: Array<string>;
     /**
@@ -13021,10 +13022,11 @@ export type CreateBundlesData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
     };
     url: '/api/ui/v1/bundles';
 };
@@ -13151,10 +13153,11 @@ export type PutBundlesData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is
          * refused with `409 intent_changed` unless the bundle still has it, so nothing written since
@@ -14725,10 +14728,11 @@ export type PutEdgeData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
@@ -15529,10 +15533,11 @@ export type PutFeedProvidersData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
@@ -16487,10 +16492,11 @@ export type PutFeedsData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
@@ -18133,10 +18139,11 @@ export type CreateLookupProvidersData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
     };
     url: '/api/ui/v1/lookup-providers';
 };
@@ -18263,10 +18270,11 @@ export type PutLookupProvidersData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * `true` moves the provider's cache generation on, clearing its cached verdicts on every
          * edge and core. Left out or `false`, the save keeps them, a change to the module config
@@ -18700,10 +18708,11 @@ export type CreateProfilesData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
     };
     url: '/api/ui/v1/profiles';
 };
@@ -18830,10 +18839,11 @@ export type PutProfilesData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
@@ -19005,10 +19015,11 @@ export type StartProfileTrialData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
          * save is refused with `409 intent_changed` unless the entity still has it, so nothing
@@ -19073,10 +19084,11 @@ export type StopProfileTrialData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
          * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
@@ -19148,10 +19160,11 @@ export type KeepProfileTrialData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
          * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
@@ -19223,10 +19236,11 @@ export type PromoteProfileTrialData = {
     query?: {
         /**
          * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-         * and lookup exclusions this save puts them in. Without it such a save is refused with `409
-         * subdomains_review`, `details` naming the feeds, their new places and some of the names.
+         * and lookup exclusions this save puts them in: `details.accept` of the `409
+         * subdomains_review` that named the feeds, their new places and some of the names. Without it
+         * such a save is refused with that, and again when it opens others than those named.
          */
-        accept_subdomains?: boolean;
+        accept_subdomains?: string;
         /**
          * The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
          * was decided from. Refused with `409 intent_changed` unless the profile still has it. Left

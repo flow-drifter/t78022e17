@@ -1617,8 +1617,10 @@ async fn all_rules_in_dns_join_what_lets_through_only_when_accepted() {
         ("/bundles/skips", bundle("skips", "block", &["on"])),
         ("/lookup-providers/lp", lookup(&["skips", "later"])),
     ];
+    let mut accepts = Vec::new();
     for (path, body) in &asked {
         let (st, v) = put(path, body).await;
+        accepts.push(common::accept_of(&v));
         assert_eq!(
             (st, &v["error"]["code"]),
             (StatusCode::CONFLICT, &json!("subdomains_review")),
@@ -1636,8 +1638,8 @@ async fn all_rules_in_dns_join_what_lets_through_only_when_accepted() {
             "{v}"
         );
     }
-    for (path, body) in &asked {
-        let (st, v) = put(&format!("{path}?accept_subdomains=true"), body).await;
+    for ((path, body), accept) in asked.iter().zip(&accepts) {
+        let (st, v) = put(&format!("{path}?accept_subdomains={accept}"), body).await;
         assert_eq!(st, StatusCode::OK, "{v}");
     }
     // The option last: one with entries waits as a run (`every_option_that_widens_…`), one without
@@ -1648,7 +1650,12 @@ async fn all_rules_in_dns_join_what_lets_through_only_when_accepted() {
         (StatusCode::CONFLICT, &json!("subdomains_review")),
         "{v}"
     );
-    let (st, v) = put("/feeds/unread?accept_subdomains=true", &def("unread", true)).await;
+    let accept = common::accept_of(&v);
+    let (st, v) = put(
+        &format!("/feeds/unread?accept_subdomains={accept}"),
+        &def("unread", true),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     update_feed(&c, "off", def("off", true)).await;
     assert_eq!(replayed(&c, "off").await["status"], "held");

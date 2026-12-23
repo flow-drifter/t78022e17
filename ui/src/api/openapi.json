@@ -1408,9 +1408,12 @@
         "description": "Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).",
         "properties": {
           "accept_subdomains": {
-            "default": false,
-            "description": "The new feeds may let the subdomains of their names through in the allow bundles and lookup\nexclusions they join; refused (`409 subdomains_review`) without this.",
-            "type": "boolean"
+            "default": null,
+            "description": "The new feeds may let the subdomains of their names through in the allow bundles and lookup\nexclusions they join: `accept` of the `409 subdomains_review` that named those feeds and\nplaces. Refused with that without it, and again when the request opens others.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "add": {
             "items": {
@@ -28034,12 +28037,12 @@
         "operationId": "createBundles",
         "parameters": [
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -28232,12 +28235,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -30826,12 +30829,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -32078,12 +32081,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -33674,12 +33677,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -36473,12 +36476,12 @@
         "operationId": "createLookupProviders",
         "parameters": [
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -36671,12 +36674,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -37365,12 +37368,12 @@
         "operationId": "createProfiles",
         "parameters": [
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -37564,12 +37567,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -37849,12 +37852,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -37978,12 +37981,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -38106,12 +38109,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {
@@ -38234,12 +38237,12 @@
             }
           },
           {
-            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in. Without it such a save is refused with `409\nsubdomains_review`, `details` naming the feeds, their new places and some of the names.",
+            "description": "Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles\nand lookup exclusions this save puts them in: `details.accept` of the `409\nsubdomains_review` that named the feeds, their new places and some of the names. Without it\nsuch a save is refused with that, and again when it opens others than those named.",
             "in": "query",
             "name": "accept_subdomains",
             "required": false,
             "schema": {
-              "type": "boolean"
+              "type": "string"
             }
           },
           {

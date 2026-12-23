@@ -2782,9 +2782,10 @@ pub struct ApplyFilesRequest {
     #[serde(default)]
     pub source_version: Option<String>,
     /// The new feeds may let the subdomains of their names through in the allow bundles and lookup
-    /// exclusions they join; refused (`409 subdomains_review`) without this.
+    /// exclusions they join: `accept` of the `409 subdomains_review` that named those feeds and
+    /// places. Refused with that without it, and again when the request opens others.
     #[serde(default)]
-    pub accept_subdomains: bool,
+    pub accept_subdomains: Option<String>,
 }
 
 /// Result of `POST /feed-providers/{id}/files/apply`.
@@ -3373,7 +3374,7 @@ struct ApplyTxContext<'a> {
     actor: &'a crate::config::store::Actor,
     modules: &'a crate::modules::Catalogues,
     initial_source_gen: Option<i64>,
-    accept_subdomains: bool,
+    accept_subdomains: super::attach::Accept,
 }
 
 fn attach_apply_bundles_tx(
@@ -3415,7 +3416,7 @@ fn attach_apply_bundles_tx(
 
     // The whole request is reviewed at its end.
     let opts = crate::config::store::SaveOpts {
-        accept_subdomains: true,
+        accept_subdomains: super::attach::Accept::Unchecked,
         ..Default::default()
     };
     let mut bundles_updated = Vec::new();
@@ -3588,12 +3589,7 @@ fn apply_provider_files_tx(
     let bundles_updated = attach_apply_bundles_tx(tx, ctx, &resolved_adds, &mut outcome)?;
     let mut after =
         crate::config::store::load_selected(tx, None, ctx.modules).map_err(crate::error::CoreError::Other)?;
-    if !ctx.accept_subdomains
-        && let Some(found) =
-            super::attach::review(tx, &before, &after).map_err(crate::error::CoreError::Other)?
-    {
-        return Err(crate::error::CoreError::SubdomainsReview(Box::new(found)));
-    }
+    super::attach::check(tx, &before, &after, ctx.accept_subdomains)?;
     if after.count(EntityKind::Feed) < before.count(EntityKind::Feed) {
         let retried =
             super::select::retry_capacity_in(tx, ctx.now, &mut after, before.count(EntityKind::Feed))
@@ -3625,6 +3621,7 @@ async fn apply_provider_files(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ApplyFilesRequest>,
 ) -> ApiResult<Json<ApplyFilesResult>> {
+    let accept_subdomains = super::attach::Accept::parse(body.accept_subdomains.as_deref())?;
     let src = authoritative_provider_source(&s, &id).await?;
     let initial_source_gen = src.source_gen;
     check_source_version(body.source_version.as_deref(), initial_source_gen)?;
@@ -3643,7 +3640,7 @@ async fn apply_provider_files(
                 actor: &actor,
                 modules: &modules,
                 initial_source_gen,
-                accept_subdomains: body.accept_subdomains,
+                accept_subdomains,
             };
             apply_provider_files_tx(tx, &ctx, &body)
         })

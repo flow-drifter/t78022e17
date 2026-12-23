@@ -207,7 +207,12 @@ fn leaves(v: &Value, prefix: &str, declared: &[&str], out: &mut Vec<String>) {
 /// A revision of an object's stored intent and effective definition together (#71): any change to
 /// either, one that only sets a value equal to its default included, gives another.
 pub fn revision(stored: &Value, effective: &Value) -> [u8; 16] {
-    let bytes = serde_json::to_vec(&serde_json::json!([stored, effective])).unwrap_or_default();
+    digest(&serde_json::json!([stored, effective]))
+}
+
+/// 16 bytes that tell `v` from any other value.
+pub fn digest(v: &Value) -> [u8; 16] {
+    let bytes = serde_json::to_vec(v).unwrap_or_default();
     let mut out = [0u8; 16];
     out.copy_from_slice(&blake3::hash(&bytes).as_bytes()[..16]);
     out

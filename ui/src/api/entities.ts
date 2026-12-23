@@ -118,8 +118,7 @@ export async function getEntity<K extends EntityKind>(kind: K, id: string, signa
 }
 
 export async function createEntity<K extends EntityKind>(kind: K, body: EntityTypes[K]): Promise<Outcome> {
-  return withSubdomainsReview(async (accepted) => {
-    const query = accepted ? { accept_subdomains: true } : {};
+  return withSubdomainsReview(async (query) => {
     const data: unknown = await unwrap(
       client.POST(`/api/ui/v1/${kind}` as "/api/ui/v1/profiles", { params: { query }, body }),
     );
@@ -143,11 +142,11 @@ export async function updateEntity<K extends EntityKind>(
   /** Throws when the entity is no longer what the body was edited from. Asked before every send: an operator can take long over a review. */
   check?: () => Promise<void>,
 ): Promise<Outcome> {
-  return withSubdomainsReview(async (accepted) => {
+  return withSubdomainsReview(async (accept) => {
     await check?.();
     return request<Outcome>("PUT", `/${kind}/${encodeURIComponent(id)}`, {
       body,
-      query: { ...flags, ...(accepted ? { accept_subdomains: true } : {}) },
+      query: { ...flags, ...accept },
     });
   });
 }

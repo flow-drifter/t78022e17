@@ -2,7 +2,8 @@
 //! or a bundle that a lookup provider leaves out. A feed that reads bare names with their
 //! subdomains, or `$all` rules in DNS too, covers names its list never gave DNS, which blocks too
 //! much in a block bundle but allows or skips a check here. Such a save is refused until it says
-//! that this is meant ([`SaveOpts::accept_subdomains`]), or the feed reads lines as they are.
+//! that this is meant ([`SaveOpts::accept_subdomains`]), or the feed reads lines as they are. What a
+//! save accepts are the feeds and places a refusal named: one that opens others is refused again.
 //! `bare_ips` and `literal_punycode` add only the addresses and names that lines give.
 //!
 //! Compared are the feeds' places before and after the change, whatever kind of entity it edits, so
@@ -18,10 +19,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Serialize;
+use serde_json::json;
 
 use super::store;
 use super::types::{AllRules, BareNames};
+use crate::config::layers::{digest, parse_revision, revision_hex};
 use crate::config::model::{BundleDef, BundlePurpose, Model, ReachOption, RuleType};
+use crate::error::{CoreError, CoreResult};
+use crate::web::error::{ApiError, ApiResult};
 
 /// Feeds a review names; its total counts them all.
 const REVIEW_FEEDS: usize = 20;
@@ -31,6 +36,9 @@ const REVIEW_FEEDS: usize = 20;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SubdomainsReview {
     pub total: usize,
+    /// `accept_subdomains` for the same save: it accepts these feeds, places and options, those not
+    /// listed included, and no others.
+    pub accept: String,
     /// The first [`REVIEW_FEEDS`] of them.
     pub feeds: Vec<WideFeed>,
 }
@@ -110,6 +118,41 @@ fn places(m: &Model) -> BTreeMap<&str, BTreeSet<Place>> {
     out
 }
 
+/// What a save says about the feeds it lets more through with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Accept {
+    /// Refuse the save and name them.
+    #[default]
+    None,
+    /// [`SubdomainsReview::accept`] of a refusal.
+    Named([u8; 16]),
+    /// The caller reviews the whole request itself, or saves nothing.
+    Unchecked,
+}
+
+impl Accept {
+    pub fn parse(v: Option<&str>) -> ApiResult<Accept> {
+        v.map_or(Ok(Accept::None), |v| {
+            parse_revision(v).map(Accept::Named).ok_or_else(|| {
+                ApiError::bad_request("accept_subdomains: `accept` of a `subdomains_review` answer's details")
+            })
+        })
+    }
+}
+
+/// Refuses a change that lets more through than `accept` says.
+pub fn check(c: &Connection, before: &Model, after: &Model, accept: Accept) -> CoreResult<()> {
+    if accept == Accept::Unchecked {
+        return Ok(());
+    }
+    match review(c, before, after)? {
+        Some(found) if accept != Accept::Named(found.1) => {
+            Err(CoreError::SubdomainsReview(Box::new(found.0)))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn reaching(m: &Model, feed: &str) -> BTreeSet<ReachOption> {
     let def = m.feeds.get(feed);
     def.map(|f| f.format_options.reaching(f.format))
@@ -119,7 +162,11 @@ fn reaching(m: &Model, feed: &str) -> BTreeSet<ReachOption> {
 /// The feeds whose rules reach further than their lines, by their settings or by those their
 /// entries still have, and that `after` has in a place `before` doesn't; or whose edit makes them
 /// such feeds before they have any entries.
-pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<Option<SubdomainsReview>> {
+pub(super) fn review(
+    c: &Connection,
+    before: &Model,
+    after: &Model,
+) -> anyhow::Result<Option<(SubdomainsReview, [u8; 16])>> {
     if before.feeds == after.feeds
         && before.bundles == after.bundles
         && before.lookup_providers == after.lookup_providers
@@ -128,10 +175,8 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
         return Ok(None);
     }
     let had = places(before);
-    let mut out = SubdomainsReview {
-        total: 0,
-        feeds: Vec::new(),
-    };
+    let mut feeds = Vec::new();
+    let mut named = Vec::new();
     for (id, now) in places(after) {
         let set = reaching(after, id);
         let more = !set.is_subset(&reaching(before, id));
@@ -158,11 +203,11 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
         if new.is_empty() {
             continue;
         }
-        out.total += 1;
-        if out.feeds.len() < REVIEW_FEEDS {
+        named.push(json!([id, new, options]));
+        if feeds.len() < REVIEW_FEEDS {
             let parse = run.map(|r| r.parse.unwrap_or_default());
             let (names, all_rules) = parse.map(|p| (p.bare_names, p.all_rules)).unzip();
-            out.feeds.push(WideFeed {
+            feeds.push(WideFeed {
                 feed: id.to_string(),
                 places: new,
                 names: names.filter(|_| options.contains(&ReachOption::DomainsAs)),
@@ -174,5 +219,14 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
             });
         }
     }
-    Ok((out.total > 0).then_some(out))
+    if named.is_empty() {
+        return Ok(None);
+    }
+    let accept = digest(&json!(named));
+    let out = SubdomainsReview {
+        total: named.len(),
+        accept: revision_hex(accept),
+        feeds,
+    };
+    Ok(Some((out, accept)))
 }

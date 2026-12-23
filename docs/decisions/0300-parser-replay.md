@@ -147,9 +147,12 @@ an edit back that was never applied would then lose entries.
 save that puts one with DNS rules in an allow bundle, or in a bundle that a lookup provider leaves out
 (in its own scope or in a profile's attachment), is refused
 with `409 subdomains_review`. The answer names the feeds, their new places and some of the names.
-The same save with `accept_subdomains=true` goes through, or the feed can do without the option
-(`feeds/attach.rs`).
+The same save goes through with `accept_subdomains` set to the answer's `accept`, or the feed can do
+without the option (`feeds/attach.rs`).
 
+- `accept` stands for the feeds, places and options the answer named. When the save opens others by
+  then, because another feed of it was set to cover subdomains meanwhile, it is refused again with
+  the new list.
 - The check compares every feed's places before and after the change, in the transaction that saves
   it. So it does not matter whether the feed, the bundle, the provider or the profile is edited last,
   and a place accepted before is not asked for again.
