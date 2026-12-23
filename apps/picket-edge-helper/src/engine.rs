@@ -657,6 +657,27 @@ impl<B: Backend> Engine<B> {
         left
     }
 
+    /// Whether UniFi's redirects to the edge are still in the kernel: `remove` takes away the DNS
+    /// bypass that skips them, and UniFi drops a deleted NAT rule only a few seconds later. A
+    /// table that can't be read counts as still having them.
+    pub fn redirects_left(&mut self) -> bool {
+        self.load_rules();
+        let ports: Vec<String> = self.desired.redirect.iter().map(|r| r.port.to_string()).collect();
+        let to_edge = |r: &Rule| {
+            matches!(r.target_name(), Some("DNAT" | "REDIRECT"))
+                && r.args_text().is_some_and(|a| {
+                    a.contains("--dport 53 ")
+                        && a.split_whitespace()
+                            .any(|w| ports.iter().any(|p| w.rsplit(':').next() == Some(p)))
+                })
+        };
+        !ports.is_empty()
+            && Family::BOTH.into_iter().any(|f| {
+                self.read(f, TableName::Nat)
+                    .map_or(true, |t| t.chains.iter().any(|c| c.rules.iter().any(to_edge)))
+            })
+    }
+
     /// Deletes Picket's chains from one table. The kernel refuses while a rule still jumps to one.
     fn remove_chains(&self, f: Family, table: TableName) -> Result<(), String> {
         let t = self.read(f, table)?;

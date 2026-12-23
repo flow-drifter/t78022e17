@@ -28,7 +28,7 @@ use picket_edge_helper::rules::{RULES_FILE, RulesFile};
 use picket_edge_helper::shared::Shared;
 use picket_edge_helper::snapshot::{self, SNAP_FILE};
 use picket_helper_api::FwMode;
-use picket_helper_api::helper::{IfName, sets};
+use picket_helper_api::helper::{IfName, RedirectCheck, sets};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 
@@ -606,6 +606,31 @@ fn remove_leaves_only_what_was_there_before() {
         rules,
         "the state directory is only read"
     );
+}
+
+/// `remove` waits for UniFi's redirects to leave the kernel, seen although the bypass skips them.
+#[test]
+fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
+    let mut g = unifi("filter-block-all-reject.rules");
+    let mut r = lan();
+    r.redirect = vec![RedirectCheck {
+        interfaces: vec!["br0".into()],
+        port: 5335,
+        ipv6: false,
+    }];
+    g.apply(&r);
+    let left = |b: &Arc<FakeBackend>| Engine::new(b.clone(), Shared::new()).redirects_left();
+    let nat = |to: &str| {
+        format!(
+            "*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination {to}\nCOMMIT\n"
+        )
+    };
+    g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.1:5335"));
+    g.e.dns_bypass(true);
+    assert!(left(&g.b));
+    // Somebody else's redirect is no reason to wait.
+    g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.9:53"));
+    assert!(!left(&g.b));
 }
 
 #[test]

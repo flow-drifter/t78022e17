@@ -1110,6 +1110,15 @@ impl picket_edge_update::system::System for MockUpdaterSys {
         })
     }
 
+    fn run(
+        &self,
+        _: &std::path::Path,
+        _: &[&str],
+        _: Option<(u32, u32)>,
+    ) -> std::io::Result<picket_edge_update::system::CmdOutput> {
+        unimplemented!("only uninstall runs programs")
+    }
+
     fn analyze_verify(
         &self,
         _: &[std::path::PathBuf],
