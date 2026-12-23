@@ -728,7 +728,7 @@ fn scan<F: PartialEq>(
     // its text: the flag keeps a pattern whose text equals a reversed key from meeting that key.
     let mut exceptions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut keyed: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    let mut rewrites_by_key: HashMap<(bool, &str), Vec<usize>> = HashMap::new();
+    let mut rewrites_by_key: BTreeMap<(bool, &str), Vec<usize>> = BTreeMap::new();
     for (i, r) in rules.iter().enumerate() {
         if r.is_badfilter() || r.kind.is_browser() {
             continue;
@@ -779,6 +779,10 @@ fn scan<F: PartialEq>(
         )?;
         let (_, removed) = apply_rewrite_exceptions_by(&cands);
         for (rm, by) in removed {
+            // An exception also removes later exceptions, which answer nothing.
+            if cands.get(rm).is_none_or(|c| c.exception) {
+                continue;
+            }
             let (Some(&cancelled), Some(&canceller)) = (idx.get(rm), idx.get(by)) else {
                 continue;
             };
@@ -1675,6 +1679,24 @@ mod tests {
         let full = cross_feed_cancellations(&r, &feeds);
         assert!(!full.capped);
         assert!(full.cancellers.iter().all(|x| x.proven && x.count == 1_000));
+    }
+
+    #[test]
+    fn a_rewrite_exception_cancels_rewrites_and_no_exceptions() {
+        let r = rules(&[
+            "@@||a.example^$dnsrewrite",
+            "@@||a.example^$dnsrewrite=NXDOMAIN;;",
+            "||b.example^$dnsrewrite=NXDOMAIN;;",
+            "@@||b.example^$dnsrewrite",
+            "@@||b.example^$dnsrewrite",
+        ]);
+        let c = cross_feed_cancellations(&r, &[0, 1, 0, 1, 2]);
+        let found: Vec<_> = c
+            .cancellers
+            .iter()
+            .map(|c| (c.canceller, c.count, c.sample.clone()))
+            .collect();
+        assert_eq!(found, [(3, 1, vec![2])]);
     }
 
     #[test]

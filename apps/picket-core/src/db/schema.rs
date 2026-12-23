@@ -230,9 +230,11 @@ pub struct Schema {
 /// and how many exceptions it couldn't apply.
 /// Version 89: `bundle_cancellers.scan_cut` tells which rules an incomplete scan didn't check in full.
 /// Version 90: a name with conditions is in a segment's section of other rules, not among the plain names.
+/// Version 91: `bundle_cancellers.unsupported` tells a block bundle's exceptions that no block can carry
+/// from its rules that cancel rules of other feeds.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 90,
+    version: 91,
     sql: CORE_SQL,
 };
 
@@ -2504,10 +2506,11 @@ CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, icann
 -- may cancel some); sample_json: the first of them as `raw (feed)` strings, at most 5. A scan of
 -- the whole bundle that checked everything replaces the bundle's rows; another adds and updates
 -- them. A row goes when its rule leaves the bundle (or the feed, or the bundle, goes). alerted:
--- the warning has shown this rule; a row not alerted reopens a warning resolved by hand. In a block
--- bundle the rows are instead the exceptions that leave blocks of their own feed in place, cancelled
--- and sample_json being those blocks. own_name: the two rules meet at a name one of them names, not
--- only at names both patterns reach. scan_cut: the scan stopped before it met every rule this one may
+-- the warning has shown this rule; a row not alerted reopens a warning resolved by hand.
+-- unsupported: the row is instead an exception of a block bundle that leaves blocks of its own feed in
+-- place, cancelled and sample_json being those blocks, behind the pair's `unsupported_exception`
+-- warning; a block bundle's other rows are its `@@…$dnsrewrite` rules. own_name:
+-- the two rules meet at a name one of them names, not only at names both patterns reach. scan_cut: the scan stopped before it met every rule this one may
 -- cancel, so the bundle's warning on an incomplete scan stands.
 CREATE TABLE bundle_cancellers (
     bundle_id TEXT NOT NULL,
@@ -2520,6 +2523,7 @@ CREATE TABLE bundle_cancellers (
     sample_json TEXT NOT NULL,
     own_name INTEGER NOT NULL,
     scan_cut INTEGER NOT NULL DEFAULT 0,
+    unsupported INTEGER NOT NULL,
     alerted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bundle_id, feed_id, rule_hash)
 ) STRICT, WITHOUT ROWID;

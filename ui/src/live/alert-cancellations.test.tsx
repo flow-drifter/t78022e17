@@ -100,6 +100,42 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     expect(screen.getByText("Blocks left in place")).toBeInTheDocument();
   });
 
+  it("lists for each of a feed's two warnings its own rules only", async () => {
+    const rules = {
+      cross_feed_cancellation: canceller("@@||mask.example^$dnsrewrite", 7, 1),
+      unsupported_exception: canceller("@@||ads1.example^", 8, 1, { cause: "pattern_block" }),
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/bundles/b1/cancellations",
+        body: (c: Call) => {
+          const item = rules[c.query.get("warning") as keyof typeof rules];
+          return { total: 1, items: [item], next_cursor: null, scanned: true };
+        },
+      },
+    ]);
+    // One cache for both, as in the console.
+    const qc = makeQueryClient({ retry: false });
+    render(
+      <QueryClientProvider client={qc}>
+        <div data-testid="across">
+          <BundleCancellations alert={ALERT} />
+        </div>
+        <div data-testid="unsupported">
+          <BundleCancellations alert={{ ...ALERT, id: 10 }} unsupported />
+        </div>
+      </QueryClientProvider>,
+    );
+    const across = within(screen.getByTestId("across"));
+    const unsupported = within(screen.getByTestId("unsupported"));
+    expect(await across.findByText("@@||mask.example^$dnsrewrite")).toBeInTheDocument();
+    expect(across.getByText("Line 7 · Cancels 1 rule")).toBeInTheDocument();
+    expect(across.queryByText("@@||ads1.example^")).not.toBeInTheDocument();
+    expect(await unsupported.findByText("@@||ads1.example^")).toBeInTheDocument();
+    expect(unsupported.queryByText("@@||mask.example^$dnsrewrite")).not.toBeInTheDocument();
+  });
+
   it("says what each rule was found to cancel, as a lower bound when the scan was cut", () => {
     expect(cancelledLabel({ cancelled: 1, proven: true, exhaustive: true })).toBe("Cancels 1 rule");
     expect(cancelledLabel({ cancelled: 1200, proven: true, exhaustive: false })).toBe("Cancels at least 1,200 rules");

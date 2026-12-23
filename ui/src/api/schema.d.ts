@@ -1609,8 +1609,13 @@ export type CacheSettings = {
 };
 
 /**
- * The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by
- * feed, then those that meet a rule at an own name, then most cancelled first.
+ * The grouped warnings whose rules are listed, as their alerts' details name them.
+ */
+export type CancellationWarning = 'cross_feed_cancellation' | 'unsupported_exception';
+
+/**
+ * The rules behind a bundle's grouped warnings on cancellations across feeds and on unsupported
+ * exceptions, ordered by feed, then those that meet a rule at an own name, then most cancelled first.
  */
 export type Cancellations = {
     items: Array<CancellerView>;
@@ -1625,14 +1630,15 @@ export type Cancellations = {
      */
     scanned: boolean;
     /**
-     * Cancelling rules in all, over every page.
+     * Rules in all, over every page.
      */
     total: number;
 };
 
 /**
  * One exception or `$badfilter` rule of a feed that cancels rules of other feeds of the bundle,
- * or may (the scan couldn't prove it within its limits).
+ * or may (the scan couldn't prove it within its limits); with a `cause`, an exception that leaves
+ * blocks of its own feed in place.
  */
 export type CancellerView = {
     /**
@@ -1641,9 +1647,9 @@ export type CancellerView = {
      */
     cancelled: number;
     /**
-     * Set in a block bundle, whose exceptions act on their own feed only: the rule is an
-     * exception that no block of the bundle can carry, `cancelled` and `sample` are the blocks of
-     * its feed that stay, and this is why.
+     * Set for an exception of a block bundle that acts on its own feed only and that no block of the
+     * bundle can carry: `cancelled` and `sample` are the blocks of its feed that stay, and this is
+     * why. A block bundle's `@@…$dnsrewrite` rules act across its feeds and have none.
      */
     cause?: Unsupported | null;
     /**
@@ -13376,6 +13382,10 @@ export type ListBundleCancellationsData = {
          * Items per page (default 100, 1 to 500; else 400).
          */
         limit?: number;
+        /**
+         * Only the rules behind this warning.
+         */
+        warning?: 'cross_feed_cancellation' | 'unsupported_exception';
     };
     url: '/api/ui/v1/bundles/{id}/cancellations';
 };
@@ -22406,6 +22416,7 @@ export interface components {
     BundleVersion: BundleVersion;
     BundleVersionEvent: BundleVersionEvent;
     CacheSettings: CacheSettings;
+    CancellationWarning: CancellationWarning;
     Cancellations: Cancellations;
     CancellerView: CancellerView;
     Capabilities: Capabilities;

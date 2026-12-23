@@ -3151,8 +3151,23 @@
         },
         "type": "object"
       },
+      "CancellationWarning": {
+        "description": "The grouped warnings whose rules are listed, as their alerts' details name them.",
+        "oneOf": [
+          {
+            "const": "cross_feed_cancellation",
+            "description": "Rules that cancel rules of other feeds.",
+            "type": "string"
+          },
+          {
+            "const": "unsupported_exception",
+            "description": "Exceptions of a block bundle that leave blocks of their own feed in place.",
+            "type": "string"
+          }
+        ]
+      },
       "Cancellations": {
-        "description": "The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by\nfeed, then those that meet a rule at an own name, then most cancelled first.",
+        "description": "The rules behind a bundle's grouped warnings on cancellations across feeds and on unsupported\nexceptions, ordered by feed, then those that meet a rule at an own name, then most cancelled first.",
         "properties": {
           "items": {
             "items": {
@@ -3172,7 +3187,7 @@
             "type": "boolean"
           },
           "total": {
-            "description": "Cancelling rules in all, over every page.",
+            "description": "Rules in all, over every page.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -3186,7 +3201,7 @@
         "type": "object"
       },
       "CancellerView": {
-        "description": "One exception or `$badfilter` rule of a feed that cancels rules of other feeds of the bundle,\nor may (the scan couldn't prove it within its limits).",
+        "description": "One exception or `$badfilter` rule of a feed that cancels rules of other feeds of the bundle,\nor may (the scan couldn't prove it within its limits); with a `cause`, an exception that leaves\nblocks of its own feed in place.",
         "properties": {
           "cancelled": {
             "description": "The rules of other feeds it was found to cancel: all of them when `exhaustive`, else at\nleast these; 0 when not `proven`.",
@@ -3203,7 +3218,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set in a block bundle, whose exceptions act on their own feed only: the rule is an\nexception that no block of the bundle can carry, `cancelled` and `sample` are the blocks of\nits feed that stay, and this is why."
+            "description": "Set for an exception of a block bundle that acts on its own feed only and that no block of the\nbundle can carry: `cancelled` and `sample` are the blocks of its feed that stay, and this is\nwhy. A block bundle's `@@…$dnsrewrite` rules act across its feeds and have none."
           },
           "exhaustive": {
             "description": "`cancelled` counts every rule it cancels, not a lower bound.",
@@ -28716,6 +28731,19 @@
               "minimum": 1,
               "type": "integer"
             }
+          },
+          {
+            "description": "Only the rules behind this warning.",
+            "in": "query",
+            "name": "warning",
+            "required": false,
+            "schema": {
+              "enum": [
+                "cross_feed_cancellation",
+                "unsupported_exception"
+              ],
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -28743,7 +28771,7 @@
             "description": "Error"
           }
         },
-        "summary": "The exception and $badfilter rules that cancel rules of other feeds of the bundle, by feed and most cancelled first, each with its line, count and a sample of what it cancels (the full list behind its grouped cross_feed_cancellation alerts)",
+        "summary": "The exception and $badfilter rules that cancel rules of other feeds of the bundle (in a block bundle, only its $dnsrewrite exceptions do) and, with a cause, a block bundle's exceptions that leave blocks of their own feed in place, by feed and most cancelled first, each with its line, count and a sample of those rules (the full lists behind its grouped cross_feed_cancellation and unsupported_exception alerts)",
         "tags": [
           "bundles"
         ]

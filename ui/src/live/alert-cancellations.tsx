@@ -1,8 +1,8 @@
 // The rules behind two grouped bundle warnings, read a page at a time from
 // `GET bundles/{id}/cancellations`, each with its line, a count and a sample. For a cross-feed
 // cancellation (#1345), every exception or $badfilter rule of the alert's feed that cancels rules of
-// other feeds of its bundle. For a block bundle's unsupported exceptions, every exception that
-// leaves blocks of its own feed in place, with the cause.
+// other feeds of its bundle (in a block bundle, only $dnsrewrite exceptions do). For a
+// block bundle's unsupported exceptions, every exception that leaves blocks of its own feed in place, with the cause.
 import type { ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { errorMessage } from "@/api/errors";
@@ -52,7 +52,9 @@ export function BundleCancellations({
 }: Readonly<{ alert: Alert; unsupported?: boolean }>) {
   const bundle = alert.bundle ?? "";
   const feed = alert.feed ?? "";
-  const queryKey = ["bundleCancellations", bundle, feed];
+  // A feed of a block bundle can have both kinds.
+  const warning = unsupported ? "unsupported_exception" : "cross_feed_cancellation";
+  const queryKey = ["bundleCancellations", bundle, feed, warning];
   // A build's alert or bundle_version event re-reads a list with more than one page loaded: deferred.
   useLoadedPagesRefresh(queryKey, ALERT_PAGES_GAP_MS);
   const query = useInfiniteQuery({
@@ -60,7 +62,7 @@ export function BundleCancellations({
     queryFn: ({ pageParam, signal }) =>
       unwrap(
         client.GET("/api/ui/v1/bundles/{id}/cancellations", {
-          params: { path: { id: bundle }, query: { feed, cursor: pageParam, limit: CANCELLERS_PAGE } },
+          params: { path: { id: bundle }, query: { feed, warning, cursor: pageParam, limit: CANCELLERS_PAGE } },
           signal,
         }),
       ),
@@ -116,8 +118,8 @@ export function BundleCancellations({
         </p>
       ) : (
         <p>
-          Exceptions and <code>$badfilter</code> rules in feed <strong>{escapeControl(feed)}</strong> undo rules that
-          other feeds of bundle <strong>{escapeControl(bundle)}</strong> add.
+          These rules in feed <strong>{escapeControl(feed)}</strong> undo rules that other feeds of bundle{" "}
+          <strong>{escapeControl(bundle)}</strong> add.
         </p>
       )}
       {query.error && (

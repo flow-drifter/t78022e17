@@ -31,15 +31,17 @@
 //!   (one that left and came back included), recording which.
 //! - **`bundle_guardrail`** for cross-feed cancellations (#1345): one per (bundle, feed) whose
 //!   `@@` / `$badfilter` rules cancel rules of other feeds of the bundle, keyed
-//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. In a block bundle these rules act on
-//!   their own feed only: there the same scan, rows and alert (`unsupported_exception:{feed}`) list
-//!   the exceptions that leave a block of their feed whole because no compiled block can carry them
-//!   ([`picket_rules::exclusion::carries`]). Each such rule is kept in
+//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. In a block bundle only the
+//!   `@@…$dnsrewrite` rules do: each build finds these pairs anew among all of the bundle's
+//!   rewrites ([`rewrite_cancellations`]). Its other exceptions and its `$badfilter` rules act on
+//!   their own feed alone, and there the scan lists, with an alert of its own
+//!   (`unsupported_exception:{feed}`), the exceptions that leave a block of their feed whole because
+//!   no compiled block can carry them ([`picket_rules::exclusion::carries`]). Each such rule is kept in
 //!   `bundle_cancellers` with what it was found to cancel ("at least" that when the scan's
 //!   candidates were cut), or as "may cancel" when the bounded scan couldn't prove it
-//!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]). An exception of a block bundle
-//!   depends on its own feed alone, so an incremental build scans the feeds that changed, as a fresh
-//!   one would, and what it finds replaces their rows ([`Coverage::Feeds`]). The alert shows how many
+//!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]). An exception that the
+//!   scan of a block bundle takes depends on its own feed alone, so an incremental build scans the
+//!   feeds that changed, as a fresh one would, and what it finds replaces their rows ([`Coverage::Feeds`]). The alert shows how many
 //!   rules cancel, how many rules they cancel and the first [`CANCEL_PREVIEW`] of them;
 //!   `GET bundles/{id}/cancellations` lists them all. A scan of the whole bundle that checked
 //!   everything replaces the rows; any other scan only adds and updates them, so what it didn't
@@ -270,6 +272,9 @@ pub struct Findings {
     /// The cancelling rules the cross-feed scan found (or couldn't check), at most
     /// [`MAX_CANCELLERS`]: each is one stored row behind its feed's grouped warning.
     pub cancellers: Vec<Found>,
+    /// The `@@…$dnsrewrite` rules of a block bundle that cancel rewrites of other feeds, all of them
+    /// in every build ([`rewrite_cancellations`]).
+    pub rewrite_cancellers: Vec<Found>,
     /// Cancelling rules the scan checked against every rule they can cancel and found
     /// cancelling nothing: their rows go, whether or not the scan was complete.
     pub cleared: Vec<Identity>,
@@ -1358,6 +1363,41 @@ pub struct Found {
     sample: Vec<String>,
 }
 
+/// The `@@…$dnsrewrite` rules of a block bundle that cancel rewrites of other feeds, out of
+/// `rewrites`: every `$dnsrewrite` rule the bundle takes, in bundle order. Such a pair depends on two
+/// feeds, so every build looks at all of them; it reads the rewrites anyway. Nothing for another
+/// bundle, whose scan takes these rules with its other cancellers.
+pub(super) fn rewrite_cancellations(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    rewrites: &[Row],
+) -> Result<Vec<Found>> {
+    if !view.spec.isolates_feeds() || !rewrites.iter().any(|r| r.rule.is_exception()) {
+        return Ok(Vec::new());
+    }
+    let rules: Vec<Rule> = rewrites.iter().map(|r| r.rule.clone()).collect();
+    let feeds: Vec<&str> = rewrites.iter().map(|r| r.feed.as_str()).collect();
+    let report = scan(false, &rules, &feeds, SCAN_WORK_PER_STEP);
+    report
+        .cancellers
+        .iter()
+        .filter_map(|rep| Some((rep, rewrites.get(rep.canceller)?)))
+        .map(|(rep, row)| {
+            let sample: Vec<&Row> = rep.sample.iter().filter_map(|i| rewrites.get(*i)).collect();
+            Ok(Found {
+                ident: Identity::from_row(row),
+                count: rep.count,
+                proven: rep.proven,
+                exhaustive: rep.proven,
+                cut: false,
+                merge: false,
+                own_name: rep.own_name,
+                sample: render_sample(c, view, &sample)?,
+            })
+        })
+        .collect()
+}
+
 /// Resolves unique `(feed, entry_id)` raw lines in ascending `(feed, id)` order for better
 /// `IdChunkCache` and `BlockCache` locality, returning a lookup table for callers to populate
 /// findings and samples in their original order.
@@ -2311,17 +2351,18 @@ pub fn retire_public_suffix(
 
 /// Stores a cancelling rule the scan found, replacing what its row said.
 const CANCELLER_UPSERT: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
-       cancelled, proven, exhaustive, sample_json, own_name, scan_cut)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+       cancelled, proven, exhaustive, sample_json, own_name, scan_cut, unsupported)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET cancelled = excluded.cancelled,
+       alerted = alerted AND unsupported = excluded.unsupported, unsupported = excluded.unsupported,
        own_name = excluded.own_name, proven = excluded.proven, exhaustive = excluded.exhaustive,
        sample_json = excluded.sample_json, scan_cut = excluded.scan_cut";
 
 /// Adds what a sweep of the changed keys found to a row whose count still holds (no rule of
 /// another feed left): the larger count, as a lower bound, proven once either read proved it.
 const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
-       cancelled, proven, exhaustive, sample_json, own_name, scan_cut)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+       cancelled, proven, exhaustive, sample_json, own_name, scan_cut, unsupported)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
      ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET exhaustive = 0,
        proven = proven OR excluded.proven, cancelled = max(cancelled, excluded.cancelled),
        own_name = own_name OR excluded.own_name, scan_cut = scan_cut OR excluded.scan_cut,
@@ -2331,8 +2372,9 @@ const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id,
 /// The cross-feed cancellation step of a build's commit (#1345): the cancelling rules the scan
 /// found go into `bundle_cancellers`, replacing every row when the scan covered the whole bundle
 /// ([`Coverage::Whole`]) and adding to them otherwise: a rule the scan didn't check isn't gone,
-/// but its count is no longer exact. Rows of rules it checked in full and found cancelling
-/// nothing, and of rules that left the bundle, go; and each (bundle, feed) pair's grouped warning
+/// but its count is no longer exact. A block bundle's rewrite exceptions are all in every build's
+/// findings, whatever the scan covered: a row of one that isn't found goes. Rows of rules it checked
+/// in full and found cancelling nothing, and of rules that left the bundle, go; and each (bundle, feed) pair's grouped warning
 /// is brought in line with its rows ([`cancel_summarise`]). `compiled`: per member feed, the rule types the bundle
 /// compiles from it.
 #[expect(
@@ -2350,6 +2392,7 @@ fn apply_cancellations(
     findings: &Findings,
     ch: &mut Changes,
 ) -> Result<()> {
+    let isolated = isolates_feeds(purpose);
     let mut feeds: BTreeSet<String> = BTreeSet::new();
     for i in &findings.cleared {
         tx.prepare_cached(
@@ -2366,7 +2409,8 @@ fn apply_cancellations(
         .execute(rusqlite::params![bundle, i.feed, i.short()])?;
     }
     let mut found: HashSet<(String, String)> = HashSet::new();
-    for f in &findings.cancellers {
+    let rewrites = findings.rewrite_cancellers.iter().map(|f| (f, false));
+    for (f, unsupported) in findings.cancellers.iter().map(|f| (f, isolated)).chain(rewrites) {
         let hash = f.ident.short();
         let sql = if f.merge {
             CANCELLER_MERGE
@@ -2384,19 +2428,22 @@ fn apply_cancellations(
             serde_json::to_string(&f.sample).unwrap_or_else(|_| "[]".into()),
             f.own_name,
             f.cut,
+            unsupported,
         ])?;
         found.insert((f.ident.feed.clone(), hash));
     }
-    let rows: Vec<(String, String, String)> = {
+    let rows: Vec<(String, String, String, bool)> = {
         let mut st = tx.prepare(
-            "SELECT feed_id, rule_hash, identity_json FROM bundle_cancellers WHERE bundle_id = ?1",
+            "SELECT feed_id, rule_hash, identity_json, unsupported FROM bundle_cancellers WHERE bundle_id = ?1",
         )?;
-        st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    for (feed, hash, ij) in rows {
+    for (feed, hash, ij, unsupported) in rows {
         let checked = found.contains(&(feed.clone(), hash.clone()));
         let keep = match &findings.cancel_coverage {
+            // Also what an earlier purpose of the bundle left.
+            _ if isolated != unsupported => checked,
             Coverage::Whole => checked,
             Coverage::Feeds(scanned) if scanned.contains(&feed) => checked,
             // Kept while the bundle still compiles the rule: its feed is a member the bundle
@@ -2426,26 +2473,21 @@ fn apply_cancellations(
         }
         feeds.insert(feed);
     }
-    // A purpose that changes what the rows say ends the other kind's warnings.
-    let isolated = isolates_feeds(purpose);
-    let (key, other) = if isolated {
-        (unsupported_key(bundle, ""), cancel_key(bundle, ""))
-    } else {
-        (cancel_key(bundle, ""), unsupported_key(bundle, ""))
-    };
-    for (_, feed) in open_or_by_hand_with_prefix(tx, bundle, &key)? {
-        feeds.extend(feed);
-    }
-    for (key, _) in open_or_by_hand_with_prefix(tx, bundle, &other)? {
-        alerts.resolve_in(tx, &key, Some(&json!({"no_longer_raised": true})), ch)?;
+    for prefix in [cancel_key(bundle, ""), unsupported_key(bundle, "")] {
+        for (_, feed) in open_or_by_hand_with_prefix(tx, bundle, &prefix)? {
+            feeds.extend(feed);
+        }
     }
     for feed in feeds {
-        cancel_summarise(tx, src, alerts, bundle, isolated, &feed, runs, ch)?;
+        for unsupported in [false, true] {
+            cancel_summarise(tx, src, alerts, bundle, unsupported, &feed, runs, ch)?;
+        }
     }
     Ok(())
 }
 
-/// Brings one (bundle, feed) grouped cross-feed cancellation warning in line with its rows, as
+/// Brings one (bundle, feed) grouped warning, on the rules that cancel rules of other feeds or on the
+/// `unsupported` exceptions, in line with its rows, as
 /// the public-suffix warnings are ([`psl_summarise_section`]): open, its summary follows them;
 /// resolved by hand, it stays resolved until a rule it hasn't shown enters, which reopens it; no
 /// rows left, it resolves.
@@ -2458,12 +2500,12 @@ fn cancel_summarise(
     src: &impl EntrySource,
     alerts: &crate::alerts::Alerts,
     bundle: &str,
-    isolated: bool,
+    unsupported: bool,
     feed: &str,
     runs: &Runs,
     ch: &mut Changes,
 ) -> Result<()> {
-    let key = if isolated {
+    let key = if unsupported {
         unsupported_key(bundle, feed)
     } else {
         cancel_key(bundle, feed)
@@ -2473,9 +2515,10 @@ fn cancel_summarise(
     let rows: Vec<(String, i64, bool, bool, bool, bool)> = {
         let mut st = tx.prepare(
             "SELECT identity_json, cancelled, proven, exhaustive, alerted, own_name FROM bundle_cancellers
-              WHERE bundle_id = ?1 AND feed_id = ?2 ORDER BY own_name DESC, cancelled DESC, rule_hash",
+              WHERE bundle_id = ?1 AND feed_id = ?2 AND unsupported = ?3
+              ORDER BY own_name DESC, cancelled DESC, rule_hash",
         )?;
-        st.query_map(rusqlite::params![bundle, feed], |r| {
+        st.query_map(rusqlite::params![bundle, feed, unsupported], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -2504,7 +2547,7 @@ fn cancel_summarise(
             .push(json!({"rule": rule, "line": line, "cancelled": n, "proven": proven, "exhaustive": exh}));
     }
     let detail = json!({
-        "warning": if isolated { "unsupported_exception" } else { "cross_feed_cancellation" },
+        "warning": if unsupported { "unsupported_exception" } else { "cross_feed_cancellation" },
         "bundle": bundle,
         "feed": feed,
         "cancellers": total,
@@ -2517,7 +2560,7 @@ fn cancel_summarise(
     });
     // An exception that misses only names nothing in the feed names is worth no warning.
     let own = rows.iter().filter(|r| r.5 || !r.2).count();
-    let (title, severity) = if isolated {
+    let (title, severity) = if unsupported {
         let severity = if own > 0 {
             Severity::Warning
         } else {
@@ -2556,8 +2599,9 @@ fn cancel_summarise(
     };
     if shown && added {
         tx.execute(
-            "UPDATE bundle_cancellers SET alerted = 1 WHERE bundle_id = ?1 AND feed_id = ?2 AND alerted = 0",
-            rusqlite::params![bundle, feed],
+            "UPDATE bundle_cancellers SET alerted = 1
+              WHERE bundle_id = ?1 AND feed_id = ?2 AND unsupported = ?3 AND alerted = 0",
+            rusqlite::params![bundle, feed, unsupported],
         )?;
     }
     Ok(())
@@ -2574,7 +2618,7 @@ pub fn left_out(
         return Ok(0);
     }
     let rows: i64 = c.query_row(
-        "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1",
+        "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1 AND unsupported = 1",
         [bundle],
         |r| r.get(0),
     )?;
@@ -2600,7 +2644,8 @@ pub fn left_out_sample(
     }
     let mut st = tx.prepare(
         "SELECT identity_json FROM bundle_cancellers
-          WHERE bundle_id = ?1 ORDER BY own_name DESC, cancelled DESC, feed_id, rule_hash LIMIT ?2",
+          WHERE bundle_id = ?1 AND unsupported = 1
+          ORDER BY own_name DESC, cancelled DESC, feed_id, rule_hash LIMIT ?2",
     )?;
     let rows = st.query_map(rusqlite::params![view.spec.id, CANCEL_PREVIEW], |r| {
         r.get::<_, String>(0)
