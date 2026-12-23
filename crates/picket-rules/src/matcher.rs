@@ -937,12 +937,13 @@ impl BundleMatcher {
     }
 
     /// True when the order of the `$dnsrewrite` rules among `rules` (indices) can change what they
-    /// answer: there are two or more, and not all of them give records, which merge.
+    /// answer: two of them would answer alone, or one is an exception, which can cancel another
+    /// exception first. Rewrites that give records merge, and give way to one that answers alone.
     pub fn rewrite_order_matters(&self, rules: impl IntoIterator<Item = usize>) -> bool {
-        if self.purpose != BundlePurpose::Block {
+        if self.purpose == BundlePurpose::Allow {
             return false;
         }
-        let (mut count, mut alone) = (0usize, false);
+        let (mut count, mut alone, mut exception) = (0usize, 0usize, false);
         for i in rules {
             let removed = matches!(self.effects.get(i), Some(BadfilterEffect::Removed { .. }));
             let Some(r) = self
@@ -954,10 +955,11 @@ impl BundleMatcher {
             };
             if let Some(rw) = &r.spec.dnsrewrite {
                 count = count.saturating_add(1);
-                alone |= r.is_exception() || rw.answers_alone();
+                alone = alone.saturating_add(usize::from(!r.is_exception() && rw.answers_alone()));
+                exception |= r.is_exception();
             }
         }
-        count > 1 && alone
+        alone > 1 || (exception && count > 1)
     }
 
     /// Sets the memory budget for compiled pattern regexes (default [`REGEX_CACHE_BUDGET`]); the
