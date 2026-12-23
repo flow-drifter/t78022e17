@@ -518,6 +518,35 @@ impl LocalExceptions {
         self.by_name.is_empty() && self.exempt.is_empty() && self.patterns.is_empty()
     }
 
+    /// The bytes the index takes, approximately.
+    pub fn bytes(&self) -> usize {
+        let named = |n: &Named| {
+            let glob = match &n.reach {
+                Reach::Glob { glob, .. } => glob.len(),
+                _ => 0,
+            };
+            size_of::<Named>()
+                .saturating_add(n.reach.anchor().as_str().len())
+                .saturating_add(glob)
+        };
+        let names = self.by_name.iter().map(|(k, v)| {
+            v.iter()
+                .map(named)
+                .sum::<usize>()
+                .saturating_add(size_of::<(String, Vec<Named>)>())
+                .saturating_add(k.len())
+        });
+        let patterns = self
+            .patterns
+            .keys()
+            .map(|(_, text)| size_of::<((Kind, String), Level)>().saturating_add(text.len()));
+        let ranges = self.exempt.len().saturating_add(self.exempt_important.len());
+        names
+            .chain(patterns)
+            .sum::<usize>()
+            .saturating_add(ranges.saturating_mul(size_of::<IpRange>()))
+    }
+
     /// True when an exception with the text of `rule`, a wildcard or regular expression, cancels it
     /// ([`same_pattern`]).
     pub fn cancels_pattern(&self, rule: &Rule) -> bool {
