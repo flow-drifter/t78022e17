@@ -2,6 +2,7 @@
 //! lists and manual feeds through the real ingest, compiler, blob store and reader.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use serde_json::{Value, json};
 
@@ -1048,4 +1049,60 @@ async fn a_rewrite_exception_meets_each_text_of_its_address() {
     build(&c, "rw").await.unwrap();
     let found = left_out(&c, "rw").await;
     assert_eq!(found["@@||192.0.2.1^$dnsrewrite"]["cancelled"], 1, "{found:?}");
+}
+
+/// A feed's own wildcard exceptions are no patterns of the bundle, so they don't count for its limit on
+/// them. They still act on the feed's blocks, for the build and for all that decides from its rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wildcard_exceptions_do_not_count_as_patterns() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let mut big = "||still.example^\n||pat*.gone.example^\n@@||pat*.gone.example^\n||pat*.here.example^\n\
+                   ||carried.example^\n@@||ok*.carried.example^\n"
+        .to_string();
+    for i in 0..=picket_core::compiler::build::MAX_PATTERN_RULES {
+        writeln!(big, "@@||ad*.n{i}.test^").unwrap();
+    }
+    lists.set(&c, "big", &big).await;
+    lists.set(&c, "other", "||second.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "pb",
+        json!({"id": "pb", "name": "pb", "feeds": [{"feed": "big"}, {"feed": "other"}]}),
+    )
+    .await;
+    let head = build(&c, "pb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    assert_eq!(b.patterns().patterns.len(), 1);
+    let expected = [
+        ("still.example", true),
+        ("pat1.gone.example", false),
+        ("pat1.here.example", true),
+        ("carried.example", true),
+        ("ok1.carried.example", false),
+        ("second.example", true),
+    ];
+    let names = expected.iter().map(|e| e.0.to_string()).collect();
+    let replay = super::rich_limit::replayed_in(&c, "pb", &head, names).await;
+    for ((name, blocked), replay) in expected.into_iter().zip(replay) {
+        assert_eq!(decide(&b, &pages, &Q::name(name)) == "block", blocked, "{name}");
+        // It keeps no more rows of a feed than 64 MiB hold, and says so.
+        assert_eq!(replay, "incomplete", "{name}");
+        let (st, v) = get(&c, &format!("/bundles/pb/explain?name={name}&head={head}")).await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["outcome"] == "block", blocked, "{name}: {v}");
+    }
+    let (entries, model) = (c.state.entries.clone(), c.state.config.model().await.unwrap());
+    c.state
+        .db
+        .read(move |db| {
+            for (name, blocked) in expected {
+                let got = picket_core::lookups::scope::in_bundle(db, &entries, &model, "pb", name, !blocked)?;
+                assert_eq!(got, blocked, "{name}");
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
 }

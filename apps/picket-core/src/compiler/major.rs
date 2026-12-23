@@ -15,7 +15,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{Outcome, PatternRegex, RegexProvider, pattern_copies};
 use picket_rules::name::reverse_dotted;
 use picket_rules::{QueryCtx, Rule};
@@ -81,13 +80,11 @@ pub fn check(
     local: Option<&LocalByFeed>,
 ) -> anyhow::Result<Option<Found>> {
     let mut bad = 0u64;
-    let Ok(patterns) = view.patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)? else {
+    let Ok(patterns) = view.patterns_and_exceptions(c, super::build::MAX_PATTERN_RULES, &mut bad)? else {
         return Ok(None);
     };
-    let isolates = view.spec.isolates_feeds();
-    let (exceptions, patterns): (Vec<Row>, Vec<Row>) = patterns
-        .into_iter()
-        .partition(|r| isolates && is_local_exception(&r.rule));
+    // The build remembers its admission by the patterns without these.
+    let (exceptions, patterns): (Vec<Row>, Vec<Row>) = patterns.into_iter().partition(|r| view.is_carried(r));
     let past = past_budget(view, compiler, &patterns);
     let past: HashSet<OrderKey> = past.into_iter().map(|i| patterns[i].order.clone()).collect();
     let mut rows = patterns;

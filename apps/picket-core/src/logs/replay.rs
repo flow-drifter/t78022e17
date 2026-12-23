@@ -1463,7 +1463,7 @@ impl ReplayCaches {
         let runs = Runs::from([(m.feed.clone(), run)]);
         let view = View::new(&self.entries, &one, &runs);
         let mut bad = 0u64;
-        let (rows, over_cap) = match view.patterns(c, MAX_PATTERNS_PER_RUN, &mut bad)? {
+        let (rows, over_cap) = match view.patterns_and_exceptions(c, MAX_PATTERNS_PER_RUN, &mut bad)? {
             Ok(rows) => (rows, false),
             Err(_) => (Vec::new(), true),
         };
