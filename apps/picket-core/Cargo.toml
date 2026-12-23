@@ -50,7 +50,7 @@ picket-lookup-dns.workspace = true
 picket-lookup-http-json.workspace = true
 # named proxy routes for core's own DNS clients (#66)
 picket-proxy.workspace = true
-picket-api = { workspace = true, features = ["envelope", "roots"] }
+picket-api = { workspace = true, features = ["envelope", "log-format", "roots"] }
 # feed parsing, classification, rule_policy (feeds.md §3–§8), the compiler's rule semantics
 picket-rules.workspace = true
 # the bundle file format the compiler writes (bundles.md §4–§5)

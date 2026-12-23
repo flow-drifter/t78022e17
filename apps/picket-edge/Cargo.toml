@@ -66,7 +66,7 @@ workspace = true
 testkit = ["picket-unifi/testkit"]
 
 [dependencies]
-picket-api = { workspace = true, features = ["envelope", "roots"] }
+picket-api = { workspace = true, features = ["envelope", "log-format", "roots"] }
 # the DNS data path (edge.md §4–§10): query checks, replies, upstream answers, cache values
 picket-wire.workspace = true
 # rule semantics types the bundle matcher returns (outcomes, rewrites, query context)
