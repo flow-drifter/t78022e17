@@ -284,7 +284,7 @@ pub struct ReadView {
     /// The edge that sent it.
     pub edge: String,
     pub started_at: String,
-    /// When it completed (never later than `received_at`).
+    /// When it completed (at most a minute later than `received_at`).
     pub observed_at: String,
     pub received_at: String,
     /// Every list of the controller's site was read in full.

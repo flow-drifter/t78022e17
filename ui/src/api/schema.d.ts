@@ -9026,7 +9026,7 @@ export type ReadView = {
      */
     error?: ControllerError | null;
     /**
-     * When it completed (never later than `received_at`).
+     * When it completed (at most a minute later than `received_at`).
      */
     observed_at: string;
     read_id: string;
