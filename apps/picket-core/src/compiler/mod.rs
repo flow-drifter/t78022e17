@@ -66,6 +66,7 @@ pub mod ipfold;
 pub mod keyset;
 pub mod publication;
 pub mod retention;
+pub mod rich_cut;
 pub mod side_index;
 pub mod source;
 pub mod spec;

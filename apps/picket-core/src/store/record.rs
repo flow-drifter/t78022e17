@@ -7,8 +7,8 @@
 //! * [`Sect::Browser`]: browser rules;
 //! * [`Sect::Addr`]: rules with an address range, in address order;
 //! * [`Sect::Other`]: every other `dns` or `ip` rule that is not a plain blocking name: a kind
-//!   other than `name`, an allow flag, or a value naming `dnsrewrite` or `denyallow_entities`
-//!   (what the partial indexes of `feed_entries` selected);
+//!   other than `name`, an allow flag, or a value with a condition or an answer
+//!   ([`has_conditions`]), so a scan for those reads no plain name;
 //! * [`Sect::Plain`]: the rest, which is nearly all of a blocklist.
 //!
 //! **Order.** Within a section records are ordered by key bytes, then the rest of the identity
@@ -46,6 +46,24 @@ pub fn has_dnsrewrite(value_json: &str) -> bool {
     value_json.contains("\"dnsrewrite\":")
 }
 
+/// True when a stored record's `value_json` carries a condition or an answer
+/// ([`picket_rules::rule::RuleSpec::is_rich`]).
+pub fn has_conditions(value_json: &str) -> bool {
+    // Nearly every record has an empty value or only its text.
+    value_json.len() > 2
+        && [
+            "\"dnstype\":",
+            "\"client\":",
+            "\"ctag\":",
+            "\"denyallow\":",
+            "\"denyallow_entities\":",
+            "\"dnsrewrite\":",
+            "\"hosts_ip\":",
+        ]
+        .iter()
+        .any(|field| value_json.contains(field))
+}
+
 /// True when a stored record is a DNS rewrite (`HostMapping` or `$dnsrewrite`).
 pub fn is_rewrite(kind: Kind, value_json: &str) -> bool {
     kind == Kind::HostMapping || has_dnsrewrite(value_json)
@@ -73,11 +91,7 @@ impl Sect {
             Sect::Browser
         } else if has_addr {
             Sect::Addr
-        } else if kind != Kind::Name
-            || flags & ALLOW_FLAGS != 0
-            || has_dnsrewrite(value_json)
-            || value_json.contains("\"denyallow_entities\"")
-        {
+        } else if kind != Kind::Name || flags & ALLOW_FLAGS != 0 || has_conditions(value_json) {
             Sect::Other
         } else {
             Sect::Plain
@@ -1253,11 +1267,12 @@ pub(crate) mod tests {
         let mut mapping = plain.clone();
         mapping.kind = Kind::HostMapping;
         assert_eq!(mapping.sect(), Sect::Other);
-        // A condition the flags cannot express does not move a name out of the plain section:
-        // it is found at its key, like every name.
         let mut client = plain.clone();
         client.value_json = "{\"client\":{\"names\":[\"x\"]}}".to_string();
-        assert_eq!(client.sect(), Sect::Plain);
+        assert_eq!(client.sect(), Sect::Other);
+        let mut text = plain.clone();
+        text.value_json = "{\"pattern\":\"||a.example^\"}".to_string();
+        assert_eq!(text.sect(), Sect::Plain);
         assert_eq!(cidr(2, "10.0.0.0/8", 1).sect(), Sect::Addr);
     }
 

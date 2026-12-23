@@ -45,6 +45,7 @@
 //! JSON's length. The writer refuses to write a segment the reader would refuse
 //! ([`RichBuilder::to_bytes`] parses its output as the reader does).
 
+mod admission;
 mod codec;
 mod parse;
 
@@ -65,6 +66,7 @@ use picket_rules::rule::{RichRule, Suppressor};
 use serde::Serialize;
 use smallvec::SmallVec;
 
+pub use self::admission::RichAdmission;
 pub use self::codec::DnsRewriteRef;
 use self::codec::{
     BIT_CLIENT, BIT_CTAG, BIT_DENYALLOW, BIT_DNSREWRITE, BIT_DNSTYPE, BIT_ENTITIES, BIT_HOSTS_V4,

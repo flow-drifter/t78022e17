@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use picket_api::edge_config::LookupAttachment;
 use picket_rules::{BundleMatcher, Outcome, QueryCtx, Rule};
 
-use crate::compiler::compile::EntityCut;
+use crate::compiler::compile::LeftOutRules;
 use crate::compiler::source::{Row, View, matcher_by_feed};
 use crate::compiler::spec::{self, Runs, Spec};
 use crate::compiler::store;
@@ -100,8 +100,8 @@ struct Patterns {
     rules: Arc<[Rule]>,
     /// Each rule's member position.
     feeds: Arc<[u32]>,
-    /// The bundle's cut at the cap on `$denyallow` entities, and the patterns it leaves out.
-    entities: EntityCut,
+    /// What the bundle's build leaves out, and which patterns that is.
+    past: LeftOutRules,
     left_out: HashSet<usize>,
     matcher: Option<Arc<BundleMatcher>>,
 }
@@ -173,8 +173,8 @@ pub fn in_bundle(
         None => {
             let p = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
                 Ok(rows) => {
-                    let entities = EntityCut::of(&view, c)?;
-                    let left_out = entities.left_out(spec.purpose, &rows);
+                    let past = LeftOutRules::of(&view, c, None)?;
+                    let left_out = past.left_out(spec.purpose, &rows);
                     let (feeds, p): (Vec<u32>, Vec<Rule>) =
                         rows.into_iter().map(|r| (r.order.position, r.rule)).unzip();
                     let matcher = (!p.is_empty()).then(|| {
@@ -188,7 +188,7 @@ pub fn in_bundle(
                     Ok(Patterns {
                         rules: p.into(),
                         feeds: feeds.into(),
-                        entities,
+                        past,
                         left_out,
                         matcher,
                     })
@@ -230,7 +230,7 @@ pub fn in_bundle(
         };
         m.match_dotted(name, &ctx)
     } else {
-        let mut left_out = patterns.entities.left_out(spec.purpose, &keyed);
+        let mut left_out = patterns.past.left_out(spec.purpose, &keyed);
         left_out.extend(patterns.left_out.iter().map(|i| keyed.len().saturating_add(*i)));
         let (mut feeds, mut rules): (Vec<u32>, Vec<Rule>) =
             keyed.into_iter().map(|r| (r.order.position, r.rule)).unzip();

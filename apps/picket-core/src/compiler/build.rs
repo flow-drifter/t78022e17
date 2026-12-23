@@ -33,13 +33,13 @@
 //! afterwards. Work tables are scratch: a restart empties them and re-derives the build
 //! (README §2 Restarts).
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use picket_bundle::Head;
 use picket_bundle::hash::{KeyHash, bundle_hash_seed};
-use picket_bundle::rich::RichBuilder;
+use picket_bundle::rich::{RichBuilder, RichError};
 use picket_bundle::shard_dir::ShardDir;
 use picket_rules::compile::{KeyValue, Part, covering_subs, is_subsumed};
 use picket_rules::exclusion::{address_text, anchor};
@@ -49,6 +49,7 @@ use super::BuildCx;
 use super::compile::{self, Action, BundleWide, CompileCounts};
 use super::guard::Findings;
 use super::keyset::{BuildKeys, KeySet, KeyState, Keys, Op, Seed};
+use super::rich_cut;
 use super::source::{self, View};
 use super::spec::{self, Runs, Spec};
 use super::store::{self, BuildState};
@@ -380,6 +381,8 @@ pub struct BuildJob {
     /// failure is recorded for it only.
     incarnation: Option<i64>,
     started: std::time::Instant,
+    /// Set by [`BuildJob::start_fresh`]: what the build it gave up was asked for.
+    fresh: Option<Request>,
     /// Holds the bundle's "building" mark; dropping it (end, failure, panic) clears it.
     guard: Option<super::RunGuard>,
 }
@@ -393,6 +396,7 @@ impl BuildJob {
             ctx: None,
             incarnation: None,
             started: std::time::Instant::now(),
+            fresh: None,
             guard: None,
         }
     }
@@ -491,9 +495,16 @@ impl BuildJob {
             Phase::Warnings => self.warnings_step().await?,
             Phase::Assemble(stage) => {
                 let cx = self.cx.clone();
-                match super::assemble::step(&cx, self.ctx()?, stage).await? {
-                    Some(next) => Phase::Assemble(next),
-                    None => Phase::Commit,
+                let ctx = self.ctx()?;
+                let fresh = ctx.mode == Mode::Fresh;
+                match super::assemble::step(&cx, ctx, stage).await {
+                    Ok(Some(next)) => Phase::Assemble(next),
+                    Ok(None) => Phase::Commit,
+                    // Beside the rules of the previous version, which kept their places.
+                    Err(e) if !fresh && matches!(e.downcast_ref(), Some(RichError::Limits)) => {
+                        self.start_fresh()?
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             Phase::Commit => {
@@ -508,6 +519,14 @@ impl BuildJob {
         } else {
             Step::More
         })
+    }
+
+    /// Starts the build again as a fresh one, which numbers the rules of `rich.json` anew.
+    fn start_fresh(&mut self) -> Result<Phase> {
+        let ctx = self.ctx.take().ok_or_else(|| anyhow!("build context missing"))?;
+        tracing::info!(bundle = %self.bundle, "the rules with conditions changed too much for the previous version's rich.json; the build starts again as a fresh one");
+        self.fresh = Some(ctx.request);
+        Ok(Phase::Setup)
     }
 
     /// Runs one warning-check step and releases the changed-key set once warnings finish.
@@ -563,13 +582,17 @@ impl BuildJob {
     /// Reads the definition, snapshot and previous state; decides the mode. `None`: nothing to
     /// build (or another build of the bundle runs: it takes the request when it ends).
     async fn setup(&mut self) -> Result<Option<Phase>> {
-        let Some(guard) = self.cx.compiler.begin(&self.cx, &self.bundle) else {
-            // No event: the build running now announces how it ends, and its end resubmits the
-            // requests made meanwhile, whose build announces its own.
-            return Ok(None);
-        };
-        self.guard = Some(guard);
-        let request = self.cx.compiler.take_request(&self.bundle);
+        if self.guard.is_none() {
+            let Some(guard) = self.cx.compiler.begin(&self.cx, &self.bundle) else {
+                // No event: the build running now announces how it ends, and its end resubmits the
+                // requests made meanwhile, whose build announces its own.
+                return Ok(None);
+            };
+            self.guard = Some(guard);
+        }
+        let mut request = self.cx.compiler.take_request(&self.bundle);
+        let start_fresh = self.fresh.is_some();
+        request.merge(self.fresh.take().unwrap_or_default());
         if let Some(error) = self.cx.compiler.take_injected_failure(&self.bundle) {
             anyhow::bail!(error);
         }
@@ -662,7 +685,6 @@ impl BuildJob {
         // again), nor a re-rank, which waits for a build after this one (the commit asks for
         // one when the hot part is past `hot_max_mib`, and the daily one comes anyway).
         let damaged = self.cx.keys.damage(&self.bundle);
-        let mut request = request;
         if let Some(why) = &damaged {
             tracing::warn!(bundle = %self.bundle, why = %why, "the bundle's key set is damaged; this build is a full one");
             if request.rerank {
@@ -683,7 +705,7 @@ impl BuildJob {
         if no_index && has_state {
             tracing::info!(bundle = %self.bundle, "the bundle's side index is missing; this build is a fresh one");
         }
-        let mode = if !has_state || damaged.is_some() || no_index {
+        let mode = if !has_state || damaged.is_some() || no_index || start_fresh {
             Mode::Fresh
         } else if old_hash != spec.def_hash || !replayable {
             Mode::Full
@@ -867,6 +889,14 @@ impl BuildJob {
             ctx.mode = Mode::Full;
         }
         ctx.state.exceptions_left_out.clone_from(&wide.too_many.feeds);
+        // Where the rules with conditions are cut moves with any change before it, and the rules that
+        // come in or go are anywhere. The previous version's fill `rich.json`: there is no room for
+        // others beside them.
+        let cut = wide.rich_cut.as_ref().map(|cut| format!("{cut:?}"));
+        if ctx.mode != Mode::Fresh && ctx.state.rich_cut != cut {
+            return self.start_fresh();
+        }
+        ctx.state.rich_cut = cut;
         ctx.order = wide.exact_orders.then(|| OrderPass {
             filer: picket_rules::order::OrderFiler::default(),
             wanted,
@@ -1692,7 +1722,8 @@ pub const WIDE_KEYS_PER_STEP: usize = 2_000;
 
 /// Where the bundle-wide pass stands.
 enum WideAt {
-    /// Each feed's own exceptions ([`View::local_exceptions`]).
+    /// Each feed's own exceptions ([`View::local_exceptions`]), and the rules with conditions that
+    /// `rich.json` has no room for ([`super::rich_cut`]).
     Exceptions,
     /// The `$dnsrewrite` rules (at most [`MAX_WIDE_RULES`]).
     Rewrites,
@@ -1711,6 +1742,8 @@ pub struct WidePass {
     purpose: Action,
     local: Option<Arc<source::LocalByFeed>>,
     too_many: source::LeftOutExceptions,
+    rich_cut: Option<source::OrderKey>,
+    past_rich: BTreeMap<String, u64>,
     exact: bool,
     orders: HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
     wanted: HashSet<source::OrderKey>,
@@ -1731,6 +1764,8 @@ impl WidePass {
             purpose,
             local: None,
             too_many: Default::default(),
+            rich_cut: None,
+            past_rich: BTreeMap::new(),
             exact: false,
             orders: HashMap::new(),
             wanted: HashSet::new(),
@@ -1751,15 +1786,27 @@ impl WidePass {
         let entries = cx.entries.clone();
         match std::mem::replace(&mut self.at, WideAt::Done) {
             WideAt::Exceptions => {
-                let (local, bad) = cx
+                let (local, cut, past_rich, bad) = cx
                     .db
                     .read(move |c| {
                         let mut bad = 0u64;
-                        let l = View::new(&entries, &spec, &runs).local_exceptions(c, &mut bad)?;
-                        Ok::<_, anyhow::Error>((l, bad))
+                        let view = View::new(&entries, &spec, &runs);
+                        let l = view.local_exceptions(c, &mut bad)?;
+                        let none = source::LocalByFeed::default();
+                        let (own, cut) = match &l {
+                            Some((own, _)) => (own, own.rich_cut.clone()),
+                            None => (&none, rich_cut::find(&view, c, &none, &mut bad)?),
+                        };
+                        let past = match &cut {
+                            Some(cut) => rich_cut::left_out(&view, c, own, cut, &mut bad)?,
+                            None => BTreeMap::new(),
+                        };
+                        Ok::<_, anyhow::Error>((l, cut, past, bad))
                     })
                     .await?;
                 ctx.bad_rows += bad;
+                self.rich_cut = cut;
+                self.past_rich = past_rich;
                 if let Some((local, too_many)) = local {
                     self.local = Some(Arc::new(local));
                     self.too_many = too_many;
@@ -1767,13 +1814,14 @@ impl WidePass {
                 self.at = WideAt::Rewrites;
             }
             WideAt::Rewrites => {
+                let cut = self.rich_cut.clone();
                 let (rewrites, bad) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
                         let mut bad = 0u64;
                         let r = view
-                            .rewrites(c, MAX_WIDE_RULES, &mut bad)?
+                            .rewrites(c, cut.as_ref(), MAX_WIDE_RULES, &mut bad)?
                             .map_err(|n| anyhow!("more than {n} $dnsrewrite rules"))?;
                         Ok::<_, anyhow::Error>((r, bad))
                     })
@@ -1853,6 +1901,8 @@ impl WidePass {
                 exact_orders: self.exact,
                 entities,
                 refused,
+                rich_cut: self.rich_cut.take(),
+                past_rich: std::mem::take(&mut self.past_rich),
                 entity_keys: std::mem::take(&mut self.keys).into_iter().collect(),
             },
             std::mem::take(&mut self.wanted),

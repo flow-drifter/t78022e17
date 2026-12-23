@@ -16,7 +16,7 @@ use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::error::{ApiError, ApiJson, ApiResult};
-use crate::compiler::compile::EntityCut;
+use crate::compiler::compile::LeftOutRules;
 use crate::compiler::source::{LocalByFeed, OrderKey, PreviewSpecials, Row, View, cuts, reference_matcher};
 use crate::compiler::spec::{self, Spec};
 use crate::config::Model;
@@ -141,8 +141,8 @@ struct Evaluator<'a> {
     matchers: BTreeMap<String, Vec<BuiltMatcher>>,
     /// Each changed bundle's feeds' own exceptions ([`View::local_exceptions`]).
     locals: BTreeMap<String, Option<Rc<LocalByFeed>>>,
-    /// Each changed bundle's cut at the cap on `$denyallow` entities.
-    entity_cuts: BTreeMap<String, Rc<EntityCut>>,
+    /// What each changed bundle's build would leave out for its limits.
+    left_out: BTreeMap<String, Rc<LeftOutRules>>,
     /// Decisions by (bundle, value, type): provider scopes and repeated values reuse them.
     decided: HashMap<(String, replay::Value, u16), BundleDecision>,
     /// Changed-bundle matchers built in this evaluation.
@@ -179,7 +179,7 @@ impl<'a> Evaluator<'a> {
             specials: BTreeMap::new(),
             matchers: BTreeMap::new(),
             locals: BTreeMap::new(),
-            entity_cuts: BTreeMap::new(),
+            left_out: BTreeMap::new(),
             decided: HashMap::new(),
             #[cfg(test)]
             matcher_builds: 0,
@@ -348,39 +348,48 @@ impl Evaluator<'_> {
         if !rows.iter().any(|r| is_local_exception(&r.rule)) {
             return Ok(HashMap::new());
         }
-        let local = match self.locals.get(bundle) {
-            Some(l) => l.clone(),
-            None => {
-                let l = view
-                    .local_exceptions(self.c, &mut 0)
-                    .map_err(anyhow::Error::from)?
-                    .map(|(l, _)| Rc::new(l));
-                self.locals.insert(bundle.into(), l.clone());
-                l
-            }
-        };
+        let local = self.proposed_local(bundle, view)?;
         Ok(local.map(|l| cuts(&l, rows)).unwrap_or_default())
     }
 
-    /// The rules among a changed bundle's `rows` past the cap on `$denyallow` entities, read only
-    /// where one names an entity; `None` when that takes more than the work left.
+    /// The exceptions of a changed bundle's feeds; `None` when the feeds act as one list.
+    fn proposed_local(&mut self, bundle: &str, view: &View<'_>) -> ApiResult<Option<Rc<LocalByFeed>>> {
+        if let Some(l) = self.locals.get(bundle) {
+            return Ok(l.clone());
+        }
+        let l = view
+            .local_exceptions(self.c, &mut 0)
+            .map_err(anyhow::Error::from)?
+            .map(|(l, _)| Rc::new(l));
+        self.locals.insert(bundle.into(), l.clone());
+        Ok(l)
+    }
+
+    /// The rules among a changed bundle's `rows` past its limits on `$denyallow` entities and rules
+    /// with conditions, read only where one has conditions; `None` when that takes more than the work
+    /// left.
     fn proposed_left_out(
         &mut self,
         bundle: &str,
         view: &View<'_>,
         rows: &[Row],
     ) -> ApiResult<Option<HashSet<usize>>> {
-        if rows.iter().all(|r| r.rule.spec.denyallow_entities.is_empty()) {
+        if rows
+            .iter()
+            .all(|r| !r.rule.spec.is_rich() && !r.rule.is_badfilter())
+        {
             return Ok(Some(HashSet::new()));
         }
-        let cut = match self.entity_cuts.get(bundle) {
+        let cut = match self.left_out.get(bundle) {
             Some(cut) => cut.clone(),
             None => {
-                let Some(cut) = EntityCut::within(view, self.c, &mut self.proposed_work_left)? else {
+                let local = self.proposed_local(bundle, view)?;
+                let work = &mut self.proposed_work_left;
+                let Some(cut) = LeftOutRules::within(view, self.c, local.as_deref(), work)? else {
                     return Ok(None);
                 };
                 let cut = Rc::new(cut);
-                self.entity_cuts.insert(bundle.into(), cut.clone());
+                self.left_out.insert(bundle.into(), cut.clone());
                 cut
             }
         };

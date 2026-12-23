@@ -16,8 +16,9 @@ use std::ops::ControlFlow;
 
 use picket_rules::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use picket_rules::exclusion::{LocalExceptions, Reach, is_local_exception};
-use picket_rules::flags::Level;
+use picket_rules::flags::{Flags, Level};
 use picket_rules::name::reverse_dotted;
+use picket_rules::rule::RichRule;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
 use rusqlite::Connection;
 
@@ -375,7 +376,7 @@ impl<'a> View<'a> {
         cap: usize,
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
-        self.select(c, Special::Badfilters, cap, bad, Rule::is_badfilter)
+        self.select(c, Special::Badfilters, cap, bad, |r| r.rule.is_badfilter())
     }
 
     /// The entries `sel` takes, of every feed, as the rows `keep` accepts, in bundle order;
@@ -386,7 +387,7 @@ impl<'a> View<'a> {
         sel: Special,
         cap: usize,
         bad: &mut u64,
-        keep: impl Fn(&Rule) -> bool,
+        keep: impl Fn(&Row) -> bool,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         let src = self.entries.open(c);
         let mut out = Vec::new();
@@ -394,7 +395,7 @@ impl<'a> View<'a> {
             let mut over = false;
             src.special(feed, sel, &mut |e| {
                 if let Some(row) = self.row(e, bad)
-                    && keep(&row.rule)
+                    && keep(&row)
                 {
                     if out.len() >= cap {
                         over = true;
@@ -421,7 +422,7 @@ impl<'a> View<'a> {
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         self.select(c, Special::Patterns, cap, bad, |r| {
-            matches!(r.key_kind(), Kind::Pattern | Kind::Regex)
+            matches!(r.rule.key_kind(), Kind::Pattern | Kind::Regex)
         })
     }
 
@@ -433,7 +434,7 @@ impl<'a> View<'a> {
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         self.select(c, Special::IpRules, cap, bad, |r| {
-            matches!(r.key_kind(), Kind::IpLiteral | Kind::IpRange)
+            matches!(r.rule.key_kind(), Kind::IpLiteral | Kind::IpRange)
         })
     }
 
@@ -462,14 +463,18 @@ impl<'a> View<'a> {
         Ok((rows, page.next))
     }
 
-    /// Every `$dnsrewrite` rule (rewrites, `@@…$dnsrewrite` and `$badfilter` rules carrying one).
+    /// Every `$dnsrewrite` rule (rewrites, `@@…$dnsrewrite` and `$badfilter` rules carrying one)
+    /// before `cut`, where the build starts leaving out rules with conditions.
     pub fn rewrites(
         &self,
         c: &Connection,
+        cut: Option<&OrderKey>,
         cap: usize,
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
-        self.select(c, Special::Rewrites, cap, bad, Rule::is_rewrite)
+        self.select(c, Special::Rewrites, cap, bad, |r| {
+            r.rule.is_rewrite() && cut.is_none_or(|cut| r.order < *cut)
+        })
     }
 
     /// Every rule naming a `$denyallow` entity (`$badfilter` rules too, whose suppressors carry it
@@ -481,7 +486,7 @@ impl<'a> View<'a> {
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         self.select(c, Special::Entities, cap, bad, |r| {
-            !r.spec.denyallow_entities.is_empty()
+            !r.rule.spec.denyallow_entities.is_empty()
         })
     }
 
@@ -495,7 +500,7 @@ impl<'a> View<'a> {
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         let isolated = self.spec.isolates_feeds();
-        let mut a = match self.select(c, Special::Exceptions, cap, bad, |r| {
+        let mut a = match self.select(c, Special::Exceptions, cap, bad, |Row { rule: r, .. }| {
             !r.kind.is_browser() && (!isolated || is_local_exception(r) || r.is_badfilter())
         })? {
             Ok(v) if isolated => {
@@ -526,7 +531,7 @@ impl<'a> View<'a> {
         cap: usize,
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
-        self.select(c, Special::Exceptions, cap, bad, |r| {
+        self.select(c, Special::Exceptions, cap, bad, |Row { rule: r, .. }| {
             is_local_exception(r) || r.is_badfilter()
         })
     }
@@ -542,7 +547,7 @@ impl<'a> View<'a> {
             return Ok(None);
         }
         let src = self.entries.open(c);
-        let (mut out, mut too_many) = (LocalByFeed::new(), LeftOutExceptions::default());
+        let (mut out, mut too_many) = (LocalByFeed::default(), LeftOutExceptions::default());
         let mut read = 0usize;
         for &feed in &self.pairs {
             let mut rows: Vec<Row> = Vec::new();
@@ -575,24 +580,29 @@ impl<'a> View<'a> {
                     }
                 }
                 let own = rows.iter().map(|r| &r.rule).zip(&effects);
-                out.insert(feed.0.to_string(), LocalExceptions::of(own));
+                out.feeds.insert(feed.0.to_string(), LocalExceptions::of(own));
             }
         }
-        for (feed, e) in &out {
+        for (feed, e) in out.feeds() {
             for key in e.crowded() {
                 // A name that has too many itself leaves any block below it only part of them.
                 if self.is_cut(&src, feed, &key, &out, bad)?
-                    || e.restrict(&format!("{key}.x"), Level::Block, picket_rules::Flags::B_SUBS)
+                    || e.restrict(&format!("{key}.x"), Level::Block, Flags::B_SUBS)
                         .cut
                         .is_some()
                         && self.cut_below(&src, feed, &key, &out, bad)?
                 {
-                    too_many.blocks.push((feed.clone(), key));
+                    too_many.blocks.push((feed.to_string(), key));
                 }
             }
         }
         too_many.blocks.sort();
         too_many.unchecked = read > super::guard::MAX_CANCELLERS;
+        out.rich_cut = super::rich_cut::find(self, c, &out, bad)?;
+        too_many.past_rich = out.rich_cut.as_ref().is_some_and(|cut| {
+            let past = |(f, _): (&str, _)| self.members.get(f).is_some_and(|m| m.0 >= cut.position);
+            out.feeds().any(past)
+        });
         Ok(Some((out, too_many)))
     }
 
@@ -661,7 +671,7 @@ impl<'a> View<'a> {
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
         self.select(c, Special::NumericKeys, cap, bad, |r| {
-            matches!(r.key_kind(), Kind::Name | Kind::HostMapping)
+            matches!(r.rule.key_kind(), Kind::Name | Kind::HostMapping)
         })
     }
 
@@ -860,7 +870,52 @@ impl<'a> View<'a> {
 }
 
 /// Each member feed's exceptions, for a bundle whose feeds keep them to themselves.
-pub type LocalByFeed = HashMap<String, LocalExceptions>;
+#[derive(Clone, Debug, Default)]
+pub struct LocalByFeed {
+    feeds: HashMap<String, LocalExceptions>,
+    /// Where the build starts leaving out rules with conditions ([`super::rich_cut::find`]).
+    pub rich_cut: Option<OrderKey>,
+}
+
+impl LocalByFeed {
+    pub fn get(&self, feed: &str) -> Option<&LocalExceptions> {
+        self.feeds.get(feed)
+    }
+
+    pub fn feeds(&self) -> impl Iterator<Item = (&str, &LocalExceptions)> {
+        self.feeds.iter().map(|(f, e)| (f.as_str(), e))
+    }
+
+    /// What the exceptions of its feed leave of `row`, a rule at `key` with conditions `rich`
+    /// ([`LocalExceptions::apply`]). Past [`Self::rich_cut`] a block that would carry exclusions keeps
+    /// whole, with an empty cut.
+    pub fn apply(
+        &self,
+        row: &Row,
+        key: &str,
+        rich: Option<RichRule>,
+    ) -> Option<(Flags, Option<RichRule>, Option<String>)> {
+        let whole = row.rule.flags.and(Flags::ALL_LEVELS);
+        let Some(e) = self.get(&row.feed) else {
+            return Some((whole, rich, None));
+        };
+        let left = e.apply(&row.rule, key, rich)?;
+        let carries = left.1.as_ref().is_some_and(|r| !r.except.is_empty());
+        if carries && self.rich_cut.as_ref().is_some_and(|cut| row.order >= *cut) {
+            return Some((whole, None, Some(String::new())));
+        }
+        Some(left)
+    }
+}
+
+impl<const N: usize> From<[(String, LocalExceptions); N]> for LocalByFeed {
+    fn from(feeds: [(String, LocalExceptions); N]) -> Self {
+        LocalByFeed {
+            feeds: feeds.into(),
+            rich_cut: None,
+        }
+    }
+}
 
 /// The most exceptions one feed's index holds. None of a feed with more apply: its blocks stay
 /// whole, and the build reports it.
@@ -878,6 +933,8 @@ pub struct LeftOutExceptions {
     pub conditional: Vec<(String, String)>,
     /// More exceptions than the scan for unsupported ones takes: some may be.
     pub unchecked: bool,
+    /// Some feed's exceptions may meet blocks past [`LocalByFeed::rich_cut`], which keep whole.
+    pub past_rich: bool,
 }
 
 impl LeftOutExceptions {
@@ -887,6 +944,7 @@ impl LeftOutExceptions {
             .saturating_add(self.blocks.len())
             .saturating_add(self.conditional.len())
             .saturating_add(usize::from(self.unchecked))
+            .saturating_add(usize::from(self.past_rich))
     }
 }
 
@@ -898,13 +956,13 @@ pub fn cuts(local: &LocalByFeed, rows: &[Row]) -> HashMap<usize, String> {
         if is_local_exception(&row.rule) || row.rule.is_badfilter() {
             continue;
         }
-        let Some(e) = local.get(&row.feed) else {
+        if local.get(&row.feed).is_none() {
             // Its feed has no exception, or too many: none applies.
             out.insert(i, String::new());
             continue;
-        };
+        }
         if let Some(key) = domain_key(&row.rule)
-            && let Some((_, _, Some(cut))) = e.apply(&row.rule, &key, None)
+            && let Some((_, _, Some(cut))) = local.apply(row, &key, None)
         {
             out.insert(i, cut);
         }

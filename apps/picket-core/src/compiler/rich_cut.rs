@@ -1,0 +1,225 @@
+//! Which of a bundle's rules with conditions its build leaves out because `rich.json` holds no more.
+//!
+//! The build and everything that decides from the feeds' rules ask here, so they leave out the same
+//! ones: every rule with conditions from one place in bundle order on ([`RichAdmission`]). A block past
+//! that place that would carry its feed's exceptions as exclusions keeps whole
+//! ([`super::source::LocalByFeed::apply`]).
+
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ops::ControlFlow;
+
+use picket_bundle::compile::rich_forms;
+use picket_bundle::rich::RichAdmission;
+use picket_rules::RuleType;
+use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies};
+use picket_rules::order::MatchOrder;
+use picket_rules::rule::RichRule;
+use rusqlite::Connection;
+
+use super::compile::{conditions, takes_part};
+use super::source::{LocalByFeed, OrderKey, Row, View, badfilter_effects};
+use crate::entries::{self, EntrySource, KeyFilter, Special};
+
+/// Blocks one page of [`Scan::blocks`] reads.
+const PAGE: usize = 4096;
+
+/// The first rule of `view`'s bundle that `rich.json` has no room for; `None` when it holds them all,
+/// or the bundle has none. `local`: the feeds' own exceptions, when they keep them to themselves.
+pub fn find(
+    view: &View<'_>,
+    c: &Connection,
+    local: &LocalByFeed,
+    bad: &mut u64,
+) -> entries::Result<Option<OrderKey>> {
+    if !view.spec.has_edge_bundle() {
+        return Ok(None);
+    }
+    let mut admission = RichAdmission::default();
+    let mut rewrites = 0u32;
+    let mut offer =
+        |admission: &mut RichAdmission<OrderKey>, row: &Row, by_address: bool, rule: &RichRule| {
+            if rule.dnsrewrite.is_none() {
+                return admission.offer(&row.order, by_address, rule);
+            }
+            // The build gives each rewrite an order of its own.
+            rewrites = rewrites.saturating_add(1);
+            let order = Some(MatchOrder {
+                gram: None,
+                seq: rewrites,
+            });
+            let rule = RichRule {
+                order,
+                ..rule.clone()
+            };
+            admission.offer(&row.order, by_address, &rule);
+        };
+    let scan = Scan::new(view, c, local, bad)?;
+    scan.conditions(bad, &mut |r, a, rule| offer(&mut admission, r, a, rule))?;
+    scan.near_exceptions(bad, &mut |r, a, rule| offer(&mut admission, r, a, rule))?;
+    // Any other block shares its exclusions with those below the same exception. Which come first
+    // matters only when they may not all fit.
+    if !admission.has_room_for(local.feeds().flat_map(|(_, e)| e.carried_below())) {
+        scan.blocks(bad, &mut |r, a, rule| offer(&mut admission, r, a, rule))?;
+    }
+    Ok(admission.cut())
+}
+
+/// How many rules of each feed are left out from `cut` on, or block more than their feed alone does
+/// for want of their exclusions.
+pub fn left_out(
+    view: &View<'_>,
+    c: &Connection,
+    local: &LocalByFeed,
+    cut: &OrderKey,
+    bad: &mut u64,
+) -> entries::Result<BTreeMap<String, u64>> {
+    let mut out = BTreeMap::new();
+    let mut last: Option<(OrderKey, i64)> = None;
+    let mut count = |row: &Row, _: bool, _: &RichRule| {
+        let id = Some((row.order.clone(), row.entry_id));
+        // A rule on an address comes twice in a row, as its name and as its range.
+        if row.order >= *cut && last != id {
+            let n: &mut u64 = out.entry(row.feed.clone()).or_default();
+            *n = n.saturating_add(1);
+            last = id;
+        }
+    };
+    let scan = Scan::new(view, c, local, bad)?;
+    scan.conditions(bad, &mut count)?;
+    scan.blocks(bad, &mut count)?;
+    Ok(out)
+}
+
+type Found<'f> = dyn FnMut(&Row, bool, &RichRule) + 'f;
+
+/// Reads the rules of a bundle that compile to one of `rich.json`.
+struct Scan<'s, 'v> {
+    view: &'s View<'v>,
+    c: &'s Connection,
+    local: &'s LocalByFeed,
+    /// The stored keys of the `$badfilter` rules, whose rules are read together.
+    cancelled: BTreeSet<String>,
+    /// The conditions copied from `$badfilter` rules. A bundle past the cap has no build, so what is
+    /// found after that doesn't count.
+    copies: Cell<SuppressorCopies>,
+}
+
+impl<'s, 'v> Scan<'s, 'v> {
+    fn new(
+        view: &'s View<'v>,
+        c: &'s Connection,
+        local: &'s LocalByFeed,
+        bad: &mut u64,
+    ) -> entries::Result<Self> {
+        let mut cancelled = BTreeSet::new();
+        let src = view.entries().open(c);
+        for feed in view.feeds() {
+            src.special(feed, Special::Badfilters, &mut |e| {
+                if !cancelled.contains(&e.key)
+                    && let Some(row) = view.row_of(e, bad)
+                {
+                    cancelled.insert(row.order.key);
+                }
+                ControlFlow::Continue(())
+            })?;
+        }
+        Ok(Scan {
+            view,
+            c,
+            local,
+            cancelled,
+            copies: Cell::default(),
+        })
+    }
+
+    fn found(&self, row: &Row, effect: &BadfilterEffect, f: &mut Found<'_>) {
+        let (purpose, isolates) = (self.view.spec.rules_action(), self.view.spec.isolates_feeds());
+        if !takes_part(purpose, isolates, &row.rule) {
+            return;
+        }
+        let mut copies = self.copies.get();
+        let left = conditions(&row.rule, effect, &mut copies);
+        self.copies.set(copies);
+        if let Ok(Some(rich)) = left {
+            let exceptions = self.local.get(&row.feed);
+            rich_forms(&row.rule, rich, exceptions, |by_address, rule| {
+                f(row, by_address, rule);
+            });
+        }
+    }
+
+    /// The rules with conditions, their own or those of a `$badfilter` rule on them.
+    fn conditions(&self, bad: &mut u64, f: &mut Found<'_>) -> entries::Result<()> {
+        let src = self.view.entries().open(self.c);
+        for feed in self.view.feeds() {
+            src.special(feed, Special::Conditions, &mut |e| {
+                if !self.cancelled.contains(&e.key)
+                    && let Some(row) = self.view.row_of(e, bad)
+                {
+                    self.found(&row, &BadfilterEffect::Kept, f);
+                }
+                ControlFlow::Continue(())
+            })?;
+        }
+        for key in &self.cancelled {
+            let rows = self.view.stored_at(self.c, key, None, bad)?;
+            let effects = badfilter_effects(self.view.spec.isolates_feeds(), &rows);
+            for (row, effect) in rows.iter().zip(&effects) {
+                self.found(row, effect, f);
+            }
+        }
+        Ok(())
+    }
+
+    /// `row` when [`Self::conditions`] doesn't read it.
+    fn plain(&self, row: &Row, f: &mut Found<'_>) {
+        if !row.rule.spec.is_rich() && !self.cancelled.contains(&row.order.key) {
+            self.found(row, &BadfilterEffect::Kept, f);
+        }
+    }
+
+    /// The other blocks at the names of their feed's exceptions and above them.
+    fn near_exceptions(&self, bad: &mut u64, f: &mut Found<'_>) -> entries::Result<()> {
+        let src = self.view.entries().open(self.c);
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (_, exceptions) in self.local.feeds() {
+            for key in exceptions.names_and_above() {
+                if seen.insert(key) {
+                    for row in &self.view.key_rules_from(&src, key, bad)? {
+                        self.plain(row, f);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Every other block of the feeds that have exceptions.
+    fn blocks(&self, bad: &mut u64, f: &mut Found<'_>) -> entries::Result<()> {
+        let src = self.view.entries().open(self.c);
+        for feed in self.view.feeds().filter(|(id, _)| self.local.get(id).is_some()) {
+            let mut cursor = None;
+            loop {
+                let page = src.feed_keys(
+                    feed,
+                    RuleType::Dns,
+                    None,
+                    KeyFilter::KeyedBlocks,
+                    cursor.as_ref(),
+                    PAGE,
+                )?;
+                for e in page.entries {
+                    if let Some(row) = self.view.row_of(e, bad) {
+                        self.plain(&row, f);
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+}

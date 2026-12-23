@@ -229,9 +229,10 @@ pub struct Schema {
 /// Version 87: `bundle_versions.compiler` and `left_out` say how a version read its feeds' rules
 /// and how many exceptions it couldn't apply.
 /// Version 89: `bundle_cancellers.scan_cut` tells which rules an incomplete scan didn't check in full.
+/// Version 90: a name with conditions is in a segment's section of other rules, not among the plain names.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 89,
+    version: 90,
     sql: CORE_SQL,
 };
 

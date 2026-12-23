@@ -53,6 +53,8 @@ pub struct BuildState {
     /// The feeds none of whose exceptions apply, for their number
     /// ([`super::source::LeftOutExceptions::feeds`]).
     pub exceptions_left_out: Vec<String>,
+    /// Where the build started leaving out rules with conditions ([`super::rich_cut::find`]), as text.
+    pub rich_cut: Option<String>,
     /// The last scan for cancelling rules was skipped, for their number
     /// ([`super::guard::MAX_CANCELLERS`]): the next one is due for every feed.
     pub exceptions_unscanned: bool,

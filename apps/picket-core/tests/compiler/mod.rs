@@ -9,6 +9,7 @@ mod exceptions;
 mod incremental_exceptions;
 mod lifecycle;
 mod publication;
+mod rich_limit;
 mod stale_alerts;
 mod tier_hold;
 mod warnings;

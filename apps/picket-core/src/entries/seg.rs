@@ -1509,6 +1509,7 @@ impl EntrySource for SegEntries<'_> {
             Special::Badfilters => (&[Sect::Other, Sect::Addr], feature::BADFILTER),
             Special::NumericKeys => (&[Sect::Plain, Sect::Other, Sect::Addr], feature::DNS),
             Special::HostMappings => (&[Sect::Other, Sect::Addr], feature::MAPPING),
+            Special::Conditions => (&[Sect::Other, Sect::Addr], 0),
         };
         for sect in sects {
             let mut m = Merge::with_features(&v.segs, *sect, features);
@@ -3661,6 +3662,7 @@ mod tests {
                     Special::Badfilters,
                     Special::NumericKeys,
                     Special::HostMappings,
+                    Special::Conditions,
                 ] {
                     w.same(&format!("special {at:?} {sel:?}"), |s| {
                         let mut got = Vec::new();

@@ -347,6 +347,7 @@ impl EntrySource for SqlEntries<'_> {
             Special::Badfilters => "kind <> 'name' AND feed_id = ?1 AND kind = 'badfilter'",
             Special::NumericKeys => "feed_id = ?1 AND rule_type = 'dns' AND key >= '0' AND key < ':'",
             Special::HostMappings => "kind <> 'name' AND feed_id = ?1 AND kind = 'host_mapping'",
+            Special::Conditions => "length(value_json) > 2 AND feed_id = ?1",
         };
         let mut st = self.c.prepare_cached(&format!(
             "SELECT {COLS} FROM feed_entries WHERE {cond} AND {LIVE}"

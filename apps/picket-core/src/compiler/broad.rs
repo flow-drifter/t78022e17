@@ -426,7 +426,7 @@ fn acts_on_exceptions(rule: &Rule) -> bool {
 /// makes it ([`View::local_exceptions`]).
 fn local_of(feed: &str, exceptions: &[Row]) -> LocalByFeed {
     if exceptions.len() > MAX_LOCAL_EXCEPTIONS {
-        return LocalByFeed::new();
+        return LocalByFeed::default();
     }
     let rules: Vec<Rule> = exceptions.iter().map(|r| r.rule.clone()).collect();
     let effects = resolve(&rules);

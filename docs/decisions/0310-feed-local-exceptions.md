@@ -84,6 +84,9 @@ The block stays whole and core reports the exception, its feed and the cause:
   `||1.2.3.4^`);
 - `too_many`: past 1,024 exclusions on one block it keeps those whose reversed names sort first.
 
+A block that carries exclusions also counts for the bundle's limit on rules with conditions (below).
+Past it the block keeps whole, as with `too_many`.
+
 Each of these can only add a block. Whether a pair is supported depends on the two rules alone, so a
 matcher over one value's candidate rules agrees with the compiled bundle. Only `too_many` depends
 on the rest of the feed. The matcher takes that cut from the same index the compiler uses.
@@ -134,6 +137,19 @@ one that version blocks, also while a build is refused, failed or still to run.
 
 The last row is on purpose. These bundles block nothing, so no name goes without both checks, and an
 edit of a scope counts at once.
+
+### The limit on rules with conditions
+
+`rich.json` holds each distinct rule with conditions, an answer or exclusions once. The builder keeps
+it within 96 MiB: 57,344 small rules, or about 11,000 blocks with 20 exceptions each. A bundle past it
+still builds. Its rules are taken in bundle order while they fit
+(`picket_bundle::rich::RichAdmission`). From the first that doesn't, every rule with conditions is left
+out, in later feeds too, and every block that would carry exclusions keeps whole. Plain blocks stay.
+An alert gives the number for each feed.
+
+The place depends on the bundle's rules alone, so the build, replay, explain, previews, warning checks
+and lookup scopes each find the same one (`compiler/rich_cut.rs`). When it moves, the next build is a
+fresh one: the rules that come in don't fit beside those of the previous version.
 
 ### Broad blocks
 
