@@ -845,7 +845,8 @@ pub fn authorised_in(
 /// delegated prefix's) are known.
 ///
 /// A network is awaited on a link that has no address yet (a link-local one names no network), and
-/// only while its gateway was in no table read so far: one that was is gone, not late.
+/// only while its gateway was in no table read so far: one that was is gone, not late. Where the
+/// addresses fit several networks (overlapping subnets), nothing tells which one is awaited.
 pub(crate) fn with_awaited_networks(
     ifs: &Snapshot,
     seen: &SeenAddrs,
@@ -854,12 +855,19 @@ pub(crate) fn with_awaited_networks(
     was: &[IpAddr],
 ) -> Option<Snapshot> {
     let table = ifs.last_table();
-    let homes = |ips: &[IpAddr]| -> Vec<(IpAddr, IpNet)> {
+    // Each network holding one of `ips`, as its subnets that do.
+    let homes = |ips: &[IpAddr]| -> Vec<Vec<(IpAddr, IpNet)>> {
         a.networks
             .iter()
             .filter(|n| !n.routed)
-            .flat_map(|n| n.subnets.iter().filter_map(|s| subnet(s)))
-            .filter(|(_, net)| ips.iter().any(|ip| net.contains(ip)))
+            .map(|n| {
+                n.subnets
+                    .iter()
+                    .filter_map(|s| subnet(s))
+                    .filter(|(_, net)| ips.iter().any(|ip| net.contains(ip)))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|nets| !nets.is_empty())
             .collect()
     };
     let mut links: Vec<u32> = owned.iter().filter_map(|&(_, l)| l).collect();
@@ -878,15 +886,16 @@ pub(crate) fn with_awaited_networks(
             .filter(|&&(_, l)| l == Some(link))
             .map(|&(ip, _)| ip)
             .collect();
-        let mut nets = homes(&here);
-        if nets.is_empty() {
-            nets = homes(was);
+        let mut home = homes(&here);
+        if home.is_empty() {
+            home = homes(was);
         }
-        if nets.is_empty() || nets.iter().any(|(gw, _)| seen.contains(gw)) {
+        let [nets] = &home[..] else { continue };
+        if nets.iter().any(|(gw, _)| seen.contains(gw)) {
             continue;
         }
         let t = next.get_or_insert_with(|| Table::clone(table));
-        for (gw, net) in nets {
+        for &(gw, net) in nets {
             t.addrs.insert(gw, link);
             t.nets.push((net, link));
         }

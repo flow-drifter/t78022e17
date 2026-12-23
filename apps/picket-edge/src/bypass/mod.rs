@@ -3221,15 +3221,25 @@ impl Bypass {
                 let owned = policy_addrs(&snap, &key, None);
                 held.as_ref()
                     .and_then(|h| with_awaited_networks(&ifs, &seen, &h.assignment, &owned, &was))
-                    .is_some_and(|next| judge(&next).1.is_some())
+                    .and_then(|next| judge(&next).1)
             };
             let unseen =
                 |m| !snap.by_mac.contains_key(&m) || !edge.neighbours.snapshot().by_mac.contains_key(&m);
             if let Some(m) = mac
                 && crate::assignment::in_use(edge).is_some()
             {
-                if no_links || awaited() {
+                if no_links {
                     self.defer_to_next_table(edge, ifs.last_table());
+                    return true;
+                }
+                if let Some(l) = awaited() {
+                    self.defer_to_next_table(edge, ifs.last_table());
+                    let max_end = ends_by(now, l.max_duration);
+                    if a.expires_at > max_end {
+                        let mut n = a.clone();
+                        n.expires_at = max_end;
+                        Self::stage_change(acc, &a, n, None, true, false);
+                    }
                     return true;
                 }
                 if unseen(m) {
@@ -9919,15 +9929,18 @@ pub(crate) mod tests {
         }
     }
 
-    /// Whether an allow of `kind` outlives a re-check of its device, seen at `at` on br0, under
-    /// `a`, once `tables` were read.
-    async fn outlives_recheck(
+    /// The allow of `kind` after a re-check of its device, seen at `at` on br0, under `a`, once
+    /// `tables` were read; `None` if it ended.
+    async fn after_recheck(
         kind: AllowKind,
         a: picket_api::unifi::Assignment,
         at: &[&str],
         tables: Vec<crate::dns::interfaces::Table>,
-    ) -> bool {
-        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+    ) -> Option<StoredAllow> {
+        let mut cfg = test_bypass_cfg(true, false);
+        let lan = cfg.profiles.get_mut("lan").unwrap();
+        lan.temporary_allows.max_duration = picket_api::duration::DurationStr::minutes(5);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
         crate::testkit::hold(&edge, a, CONFIG);
         for t in tables {
             edge.dns.interfaces.set(t);
@@ -9937,12 +9950,12 @@ pub(crate) mod tests {
         edge.neighbours.replace_on(&seen);
         edge.allows.upsert(waiting_allow(kind)).unwrap();
         bypass.recheck_all(&edge).await;
-        !edge.allows.list().is_empty()
+        edge.allows.list().pop()
     }
 
     /// An allow its assignment permits waits while its device's network has no address yet, whatever
     /// else the table holds: also when only a link-local address or one of a delegated prefix is
-    /// known (#1920).
+    /// known (#1920). Its profile's `max_duration` holds meanwhile.
     #[tokio::test]
     async fn an_allow_waits_for_its_networks_first_address() {
         for kind in [AllowKind::Dns, AllowKind::Ip] {
@@ -9955,8 +9968,10 @@ pub(crate) mod tests {
                 for on_br0 in [&[][..], &["fe80::1/64"]] {
                     let mut a = lan_and_iot(Some("lan"), None);
                     a.networks[0].ipv6_pd = true;
-                    let kept = outlives_recheck(kind, a, at, vec![table_without_br0(on_br0)]).await;
-                    assert!(kept, "{kind:?} at {at:?}, br0 with {on_br0:?}");
+                    let kept = after_recheck(kind, a, at, vec![table_without_br0(on_br0)]).await;
+                    let kept = kept.unwrap_or_else(|| panic!("{kind:?} at {at:?}, br0 with {on_br0:?}"));
+                    // Made for half an hour, now for five minutes at most.
+                    assert!(kept.expires_at < waiting_allow(kind).expires_at - SignedDuration::from_mins(20));
                 }
             }
         }
@@ -9968,6 +9983,9 @@ pub(crate) mod tests {
     async fn an_allow_that_is_not_waiting_for_its_network_ends() {
         let lan = || lan_and_iot(Some("lan"), None);
         let early = || table_without_br0(&[]);
+        // The device's address is also in a wider network, which gives it nothing.
+        let mut overlap = lan();
+        overlap.networks[1].subnets = vec!["192.168.0.1/16".into()];
         for kind in [AllowKind::Dns, AllowKind::Ip] {
             for (why, a, at, tables) in [
                 (
@@ -9989,6 +10007,12 @@ pub(crate) mod tests {
                     vec![early()],
                 ),
                 (
+                    "two networks have the address",
+                    overlap.clone(),
+                    "192.168.1.10",
+                    vec![early()],
+                ),
+                (
                     "no network has the address",
                     lan(),
                     "192.168.30.10",
@@ -10001,7 +10025,8 @@ pub(crate) mod tests {
                     vec![table_without_br0(&["192.168.30.1/24"])],
                 ),
             ] {
-                assert!(!outlives_recheck(kind, a, &[at], tables).await, "{kind:?}: {why}");
+                let after = after_recheck(kind, a, &[at], tables).await;
+                assert!(after.is_none(), "{kind:?}: {why}");
             }
         }
     }
