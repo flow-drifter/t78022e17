@@ -1,8 +1,9 @@
-//! `patterns.bin` (bundles.md §4): wildcard and regex rules with a pre-built sparse DFA each.
+//! `patterns.bin` (bundles.md §4): text and wildcard rules as they are written, and regex rules with a
+//! pre-built sparse DFA each.
 //!
 //! Layout, little-endian: a 16-byte header (magic `PKTPATS\0`, format `u32`, entry count `u32`),
 //! then per entry, in bundle order: its length `u32`, then kind `u8` (1 sparse DFA, 2 lazy DFA,
-//! 3 matches every text), target `u8` (0 the text form, 1 `http://` + it), flags `u16`, rich set
+//! 3 matches every text, 4 a text rule), target `u8` (0 the text form, 1 `http://` + it), flags `u16`, rich set
 //! `u32` (`u32::MAX` none), cost `u32` (the pattern's admission cost, below; 0 for kind 3), the
 //! source (`u16` length + bytes), the shortcut (`u8` present, `u16` length + bytes), the regex
 //! (`u32` length + bytes; lazy entries only) and the DFA (`u32` length + bytes; sparse entries
@@ -11,17 +12,23 @@
 //! The DFA runs on the name's AdGuard text form, or `http://` + it (rules.md §3), unanchored,
 //! asking only whether it matches. A rule's urlfilter shortcut is part of AdGuard's semantics:
 //! the rule matches only when its shortcut occurs in `http://` + text, whatever its regex says. The
-//! reader rebuilds an Aho-Corasick automaton over the shortcuts, so only rules whose shortcut
-//! occurs (plus rules without one) run. Every regex is built with picket-rules' syntax
+//! reader rebuilds an Aho-Corasick automaton over the shortcuts' first bytes
+//! ([`picket_rules::wildcard::indexed`]), so only rules whose shortcut occurs (plus rules without one)
+//! run. Every regex is built with picket-rules' syntax
 //! ([`picket_rules::analysis::syntax_config`]) and NFA limit
 //! ([`picket_rules::analysis::NFA_SIZE_LIMIT`]), as on core.
+//!
+//! **Text rules** ([`TextPattern`]) are matched from their source, without an automaton. The reader
+//! takes their target, shortcut and cost from the source too and refuses an entry that says
+//! otherwise.
 //!
 //! Haystacks are always printable ASCII (the text form escapes every other byte), so a DFA's
 //! Unicode word-boundary heuristic never quits.
 //!
 //! **Admission: one cost model** (README §2 "Bounded"; bundles.md §2 "Determinism", §6;
 //! rules.md §3; review round 1, B3). A pattern's cost is the reference matcher's
-//! ([`picket_rules::matcher::pattern_cost`]: its regex heap plus a fresh cache), and admission is
+//! ([`picket_rules::matcher::pattern_cost`]: a text rule's record and strings, a regex's heap plus a
+//! fresh cache), and admission is
 //! the reference's rule ([`picket_rules::matcher::pattern_admission`]): exceptions first, then the
 //! other patterns, each in bundle order (#153 §6.7: a new block pattern can't push an exception
 //! out), patterns are kept while their costs fit [`picket_rules::matcher::pattern_admission_limit`]
@@ -33,7 +40,7 @@
 //! written entries' costs fit the limit together, so under the same budget it keeps every entry,
 //! and the edge never holds a different set than core's reference.
 //!
-//! **Edge memory.** Each pattern gets the smaller automaton the cost allows: a sparse DFA when its
+//! **Edge memory.** A text rule counts with its cost. Each regex gets the smaller automaton the cost allows: a sparse DFA when its
 //! bytes fit [`DFA_CAP`] and either the cost or the lazy alternative, otherwise a lazy (hybrid)
 //! DFA whose fixed cache is the cost less its NFA (at most [`LAZY_CACHE`], at least the lazy DFA's
 //! minimum). The reference's cost holds two NFAs and fresh caches, so an automaton is usually well
@@ -54,17 +61,18 @@
 use std::io::Read;
 use std::sync::Mutex;
 
-use aho_corasick::{AhoCorasick, MatchKind as AcMatchKind};
+use aho_corasick::AhoCorasick;
 use picket_rules::Flags;
-use picket_rules::adguard::MatchTarget;
+use picket_rules::adguard::{MatchTarget, is_regex_pattern, match_target};
 use picket_rules::analysis::{NFA_SIZE_LIMIT, syntax_config};
 use picket_rules::matcher::pattern_admission_limit;
-use picket_rules::rule::PatternSpec;
+use picket_rules::rule::{PatternForm, PatternSpec};
+use picket_rules::wildcard::{TextPattern, indexed, shortcut_index};
 use regex_automata::dfa::{Automaton, StartKind, dense, sparse};
 use regex_automata::nfa::thompson;
 use regex_automata::{Input, hybrid};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 use crate::alloc::{Allowance, AllowanceError};
 use crate::bytes::ByteReader;
 use crate::reader::{Growing, to_u64};
@@ -82,9 +90,9 @@ pub const LAZY_CACHE: usize = 256 * 1024;
 pub const DEFAULT_BUDGET: usize = picket_rules::matcher::REGEX_CACHE_BUDGET;
 /// Upper bound for a published bundle, independent of activation memory checks.
 pub const MAX_BUDGET: usize = 1024 << 20;
-/// Most entries in one file: 64 Ki, six times the count at which bundles.md §2 warns (10k
-/// patterns). Each costs a record and its strings (~150 bytes) whatever its automaton, and those
-/// without a shortcut run on every query, so the cap bounds both RAM and per-query work. The
+/// Most entries in one file: 64 Ki, six times the count at which core warns (10k patterns). Those
+/// without a shortcut run on every query, so the cap bounds the work of one query: that many times a
+/// name's length by a rule's, at worst. Their costs bound the RAM. The
 /// writer refuses to write more (core then raises an alert for the bundle) rather than drop some
 /// the reference would run. Policy bound (owner to confirm).
 pub const MAX_ENTRIES: usize = 64 * 1024;
@@ -97,6 +105,7 @@ const SEEN_CAP: usize = 256;
 const KIND_DFA: u8 = 1;
 const KIND_LAZY: u8 = 2;
 const KIND_ALL: u8 = 3;
+const KIND_TEXT: u8 = 4;
 
 /// Why `patterns.bin` is refused, or can't be written.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -121,6 +130,8 @@ pub enum PatternsError {
 /// What the writer did with one input pattern.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatternFate {
+    /// Written as text, without an automaton.
+    Text,
     /// Written as a sparse DFA.
     Dfa,
     /// Written as a regex for a lazy DFA (its DFA is over [`DFA_CAP`] or its cost).
@@ -162,6 +173,7 @@ pub struct PatternInput {
 }
 
 enum Built {
+    Text,
     Dfa(Vec<u8>),
     Lazy(String),
     All,
@@ -173,8 +185,18 @@ fn nfa_config() -> thompson::Config {
         .which_captures(thompson::WhichCaptures::None)
 }
 
+/// What a resident pattern is written as, and the bytes it counts with on the edge.
+fn build_one(form: &PatternForm, cost: usize) -> Result<(Built, usize), PatternFate> {
+    match form {
+        PatternForm::Text(_) => Ok((Built::Text, cost)),
+        PatternForm::Regex(regex) => build_automaton(regex, cost),
+        PatternForm::All => Ok((Built::All, 0)),
+        PatternForm::Nothing => Err(PatternFate::Nothing),
+    }
+}
+
 /// The automaton for a resident regex (see the module docs) and the bytes it holds.
-fn build_one(regex: &str, cost: usize) -> Result<(Built, usize), PatternFate> {
+fn build_automaton(regex: &str, cost: usize) -> Result<(Built, usize), PatternFate> {
     let dfa = dense::Builder::new()
         .syntax(syntax_config())
         .thompson(nfa_config())
@@ -265,31 +287,27 @@ pub fn build(inputs: &[PatternInput], budget: usize) -> Result<BuiltPatterns, Pa
     let mut used = 0usize;
     let mut full = false;
     for p in inputs {
-        let regex = p.spec.regex.as_deref();
         // The reference's rule ([`picket_rules::matcher::pattern_admission`]) over written costs.
-        let admit = |re: &str, cost: usize, used: &mut usize, full: &mut bool| {
+        let admit = |cost: usize, used: &mut usize, full: &mut bool| {
             if used.saturating_add(cost) > limit {
                 *full = true;
                 return Err(PatternFate::OverBudget);
             }
-            let built = build_one(re, cost)?;
+            let built = build_one(&p.spec.form, cost)?;
             *used = used.saturating_add(cost);
             Ok((built, cost))
         };
-        let decided: Result<((Built, usize), usize), PatternFate> = if p.spec.matches_all {
-            Ok(((Built::All, 0), 0))
-        } else {
-            match (p.admit, regex) {
-                (PatternAdmit::OverBudget, _) => Err(PatternFate::OverBudget),
-                (PatternAdmit::TooLarge, _) => Err(PatternFate::TooLarge),
-                (_, None) => Err(PatternFate::Nothing),
-                (_, Some(_)) if full => Err(PatternFate::OverBudget),
-                (PatternAdmit::Resident { cost }, Some(re)) => admit(re, cost, &mut used, &mut full),
-                (PatternAdmit::Free, Some(re)) => match picket_rules::matcher::pattern_cost(re) {
-                    Some(cost) => admit(re, cost, &mut used, &mut full),
-                    None => Err(PatternFate::TooLarge),
-                },
-            }
+        let decided: Result<((Built, usize), usize), PatternFate> = match (p.admit, &p.spec.form) {
+            (_, PatternForm::All) => Ok(((Built::All, 0), 0)),
+            (PatternAdmit::OverBudget, _) => Err(PatternFate::OverBudget),
+            (PatternAdmit::TooLarge, _) => Err(PatternFate::TooLarge),
+            (_, PatternForm::Nothing) => Err(PatternFate::Nothing),
+            _ if full => Err(PatternFate::OverBudget),
+            (PatternAdmit::Resident { cost }, _) => admit(cost, &mut used, &mut full),
+            (PatternAdmit::Free, _) => match picket_rules::matcher::pattern_cost(&p.spec) {
+                Some(cost) => admit(cost, &mut used, &mut full),
+                None => Err(PatternFate::TooLarge),
+            },
         };
         let ((built, real), cost) = match decided {
             Ok(x) => x,
@@ -303,6 +321,7 @@ pub fn build(inputs: &[PatternInput], budget: usize) -> Result<BuiltPatterns, Pa
         let (kind, regex, dfa, fate) = match built {
             Built::Dfa(b) => (KIND_DFA, String::new(), b, PatternFate::Dfa),
             Built::Lazy(regex) => (KIND_LAZY, regex, Vec::new(), PatternFate::Lazy),
+            Built::Text => (KIND_TEXT, String::new(), Vec::new(), PatternFate::Text),
             Built::All => (KIND_ALL, String::new(), Vec::new(), PatternFate::All),
         };
         let mut e = Vec::new();
@@ -372,6 +391,7 @@ struct LazyDfa {
 }
 
 enum Automaton_ {
+    Text(TextPattern),
     Dfa(Box<sparse::DFA<Vec<u8>>>),
     Lazy(Box<LazyDfa>),
     All,
@@ -385,7 +405,8 @@ pub struct Pattern {
     rich: Option<u32>,
     /// The admission cost written for it.
     cost: usize,
-    /// The bytes its automaton can hold (a DFA's own, a lazy DFA's NFA plus its full cache).
+    /// The bytes its automaton can hold (a DFA's own, a lazy DFA's NFA plus its full cache, a text
+    /// rule's text).
     automaton_bytes: usize,
     source: String,
     shortcut: Option<String>,
@@ -421,6 +442,11 @@ impl Pattern {
         matches!(self.automaton, Automaton_::Lazy(_))
     }
 
+    /// What the shortcut index holds of its shortcut.
+    fn indexed(&self) -> Option<&[u8]> {
+        self.shortcut.as_deref().map(indexed)
+    }
+
     /// Runs the automaton (the shortcut must already be known to occur).
     fn run(&self, text: &[u8], url: &[u8]) -> bool {
         let hay = match self.target {
@@ -429,6 +455,7 @@ impl Pattern {
         };
         let input = Input::new(hay).earliest(true);
         match &self.automaton {
+            Automaton_::Text(t) => t.is_match(hay),
             Automaton_::All => true,
             Automaton_::Dfa(d) => matches!(d.try_search_fwd(&input), Ok(Some(_))),
             Automaton_::Lazy(l) => match l.cache.lock() {
@@ -459,7 +486,7 @@ impl Pattern {
 pub struct PatternSegment {
     patterns: Vec<Pattern>,
     ac: Option<AhoCorasick>,
-    /// Aho-Corasick pattern id → the patterns with that shortcut.
+    /// Aho-Corasick pattern id → the patterns whose shortcut starts so.
     ac_targets: Vec<Vec<u32>>,
     /// Patterns without a shortcut: they run on every query.
     unshortcut: Vec<u32>,
@@ -579,6 +606,7 @@ fn read_error(e: std::io::Error) -> PatternsError {
 pub(crate) struct Entries {
     patterns: Vec<Pattern>,
     over_budget: usize,
+    budget: usize,
 }
 
 impl Entries {
@@ -631,7 +659,10 @@ impl Entries {
             }
             let p = parse_entry(i, body)?;
             used = used.saturating_add(p.cost);
-            real = real.saturating_add(p.automaton_bytes);
+            real = real.saturating_add(match p.automaton {
+                Automaton_::Text(_) => p.cost,
+                _ => p.automaton_bytes,
+            });
             if real > budget {
                 // Automata past the whole budget: costs that understate them (a crafted file).
                 return Err(PatternsError::Limits);
@@ -646,6 +677,7 @@ impl Entries {
         Ok(Entries {
             patterns,
             over_budget,
+            budget,
         })
     }
 
@@ -659,15 +691,16 @@ impl Entries {
         let Entries {
             patterns,
             over_budget,
+            budget,
         } = self;
-        let mut shortcuts: Vec<&str> = patterns.iter().filter_map(|p| p.shortcut.as_deref()).collect();
+        let mut shortcuts: Vec<&[u8]> = patterns.iter().filter_map(Pattern::indexed).collect();
         shortcuts.sort_unstable();
         shortcuts.dedup();
         let mut ac_targets: Vec<Vec<u32>> = vec![Vec::new(); shortcuts.len()];
         let mut unshortcut = Vec::new();
         for (pi, p) in patterns.iter().enumerate() {
             let pi = u32::try_from(pi).unwrap_or(u32::MAX);
-            match p.shortcut.as_deref() {
+            match p.indexed() {
                 Some(s) => {
                     if let Ok(k) = shortcuts.binary_search(&s)
                         && let Some(t) = ac_targets.get_mut(k)
@@ -678,25 +711,7 @@ impl Entries {
                 None => unshortcut.push(pi),
             }
         }
-        let ac = if shortcuts.is_empty() {
-            None
-        } else {
-            match AhoCorasick::builder()
-                .match_kind(AcMatchKind::Standard)
-                .build(&shortcuts)
-            {
-                Ok(ac) => Some(ac),
-                Err(_) => {
-                    // Without the automaton every pattern is checked directly (their shortcuts too).
-                    unshortcut = (0..patterns.len())
-                        .filter_map(|i| u32::try_from(i).ok())
-                        .collect();
-                    ac_targets.clear();
-                    None
-                }
-            }
-        };
-        let memory = patterns
+        let held = patterns
             .iter()
             .map(Pattern::memory_usage)
             .sum::<usize>()
@@ -705,20 +720,31 @@ impl Entries {
                     .capacity()
                     .saturating_sub(patterns.len())
                     .saturating_mul(std::mem::size_of::<Pattern>()),
-            )
+            );
+        let lists = |targets: &Vec<Vec<u32>>, unshortcut: &Vec<u32>| {
+            let ids = targets.iter().map(Vec::capacity).sum::<usize>();
+            let ids = ids.saturating_add(unshortcut.capacity());
+            targets
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Vec<u32>>())
+                .saturating_add(ids.saturating_mul(4))
+        };
+        let room = budget
+            .saturating_sub(held)
+            .saturating_sub(lists(&ac_targets, &unshortcut));
+        let ac = (!shortcuts.is_empty())
+            .then(|| shortcut_index(&shortcuts, room))
+            .flatten();
+        if ac.is_none() && !shortcuts.is_empty() {
+            // Without the automaton every pattern is checked directly (their shortcuts too).
+            unshortcut = (0..patterns.len())
+                .filter_map(|i| u32::try_from(i).ok())
+                .collect();
+            ac_targets.clear();
+        }
+        let memory = held
             .saturating_add(ac.as_ref().map_or(0, AhoCorasick::memory_usage))
-            .saturating_add(
-                ac_targets
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Vec<u32>>()),
-            )
-            .saturating_add(
-                ac_targets
-                    .iter()
-                    .map(|t| t.capacity().saturating_mul(4))
-                    .sum::<usize>(),
-            )
-            .saturating_add(unshortcut.capacity().saturating_mul(4));
+            .saturating_add(lists(&ac_targets, &unshortcut));
         PatternSegment {
             patterns,
             ac,
@@ -772,10 +798,8 @@ impl PatternSegment {
         if self.patterns.is_empty() {
             return;
         }
-        // Shortcuts already run, on the stack (build-and-test.md §4: no allocation; review round
-        // 1, B9). Past `SEEN_CAP` distinct shortcuts in one name a later repeat runs its patterns
-        // again: a repeated hit changes no decision, so that only costs time, and only on a name
-        // holding that many shortcuts.
+        // Shortcuts already run, on the stack, so that a lookup allocates nothing. Past `SEEN_CAP`
+        // distinct ones in a name, what precedes an occurrence says whether it is the first.
         let mut seen = [0u32; SEEN_CAP];
         let mut n_seen = 0usize;
         if let Some(ac) = &self.ac {
@@ -787,6 +811,11 @@ impl PatternSegment {
                 if let Some(slot) = seen.get_mut(n_seen) {
                     *slot = id;
                     n_seen = n_seen.saturating_add(1);
+                } else if let (Some(found), Some(before)) =
+                    (url.get(m.range()), url.get(..m.end().saturating_sub(1)))
+                    && contains(before, found)
+                {
+                    continue;
                 }
                 for &pi in self
                     .ac_targets
@@ -794,6 +823,9 @@ impl PatternSegment {
                     .map_or(&[][..], Vec::as_slice)
                 {
                     if let Some(p) = self.get(pi)
+                        && p.shortcut
+                            .as_deref()
+                            .is_none_or(|s| indexed(s).len() == s.len() || contains(url, s.as_bytes()))
                         && p.run(text, url)
                     {
                         hit(pi, p);
@@ -874,6 +906,12 @@ fn parse_entry(i: usize, body: &[u8]) -> Result<Pattern, PatternsError> {
     if r.remaining() != 0 {
         return Err(e("trailing bytes"));
     }
+    // Only a regex rule needs an automaton. The writer cuts a source that is longer than its length
+    // field can say.
+    let has_regex = is_regex_pattern(&source) || slen == usize::from(u16::MAX);
+    if matches!(kind, KIND_DFA | KIND_LAZY) && (!has_regex || PatternForm::is_all(&source)) {
+        return Err(e("source"));
+    }
     let (automaton, automaton_bytes, cost) = match kind {
         KIND_DFA => {
             if !regex.is_empty() || dlen > DFA_CAP {
@@ -898,8 +936,21 @@ fn parse_entry(i: usize, body: &[u8]) -> Result<Pattern, PatternsError> {
             let cache = Mutex::new(dfa.create_cache());
             (Automaton_::Lazy(Box::new(LazyDfa { dfa, cache })), bytes, cost)
         }
+        KIND_TEXT => {
+            let text = TextPattern::new(&source).ok_or(e("text"))?;
+            if !regex.is_empty()
+                || !dfa_bytes.is_empty()
+                || target != match_target(&source)
+                || shortcut != picket_rules::adguard::shortcut(&source)
+                || text.cost(&source, shortcut.as_deref()) != Some(cost)
+            {
+                return Err(e("text"));
+            }
+            let bytes = text.heap_usage();
+            (Automaton_::Text(text), bytes, cost)
+        }
         KIND_ALL => {
-            if !regex.is_empty() || !dfa_bytes.is_empty() {
+            if !regex.is_empty() || !dfa_bytes.is_empty() || !PatternForm::is_all(&source) {
                 return Err(e("all"));
             }
             (Automaton_::All, 0, 0)
@@ -948,7 +999,7 @@ mod tests {
     }
 
     fn cost(p: &PatternInput) -> usize {
-        picket_rules::matcher::pattern_cost(p.spec.regex.as_deref().unwrap()).unwrap()
+        picket_rules::matcher::pattern_cost(&p.spec).unwrap()
     }
 
     /// The smallest budget whose admission limit holds `need`.
@@ -968,16 +1019,15 @@ mod tests {
 
     #[test]
     fn dfa_lazy_all() {
-        let mut inputs: Vec<PatternInput> = ["||ads*.example^", "/^track[0-9]+\\./", "||*^", "/[!]/"]
+        let inputs: Vec<PatternInput> = ["||ads*.example^", "/^track[0-9]+\\./", "/.*/", "/[!]/"]
             .iter()
             .map(|l| input(l))
             .collect();
-        inputs[2].spec.matches_all = true;
         let built = build(&inputs, DEFAULT_BUDGET).unwrap();
         assert_eq!(
             built.fates,
             vec![
-                PatternFate::Dfa,
+                PatternFate::Text,
                 PatternFate::Dfa,
                 PatternFate::All,
                 PatternFate::Dfa
@@ -1027,13 +1077,54 @@ mod tests {
         let built = build(&dropped, DEFAULT_BUDGET).unwrap();
         assert_eq!(
             built.fates,
-            vec![PatternFate::Dfa, PatternFate::OverBudget, PatternFate::OverBudget]
+            vec![
+                PatternFate::Text,
+                PatternFate::OverBudget,
+                PatternFate::OverBudget
+            ]
         );
         assert_eq!(
             PatternSegment::from_bytes(&built.bytes, DEFAULT_BUDGET)
                 .unwrap()
                 .len(),
             1
+        );
+    }
+
+    /// A text rule is matched from its source, so what an entry says beside it has to follow from it.
+    #[test]
+    fn a_text_entry_that_contradicts_its_source_is_refused() {
+        let good = build(&[input("||ads*.example^")], DEFAULT_BUDGET).unwrap();
+        assert_eq!(good.edge_memory, cost(&input("||ads*.example^")));
+        let seg = PatternSegment::from_bytes(&good.bytes, DEFAULT_BUDGET).unwrap();
+        assert_eq!(seg.cost(), good.edge_memory);
+        // After the header and the entry's length: kind, target, flags, rich, cost, source.
+        let body = 20;
+        let source = body + 14;
+        for (at, byte) in [
+            (body, KIND_DFA),
+            (body + 1, 0),
+            (body + 8, good.bytes[body + 8] ^ 1),
+            // Another source: a regex, everything, another shortcut.
+            (source, b'x'),
+            (source + 9, b'x'),
+        ] {
+            let mut bad = good.bytes.clone();
+            assert_ne!(bad[at], byte, "byte {at}");
+            bad[at] = byte;
+            assert!(
+                PatternSegment::from_bytes(&bad, DEFAULT_BUDGET).is_err(),
+                "byte {at}"
+            );
+        }
+        for len in 0..good.bytes.len() {
+            assert!(PatternSegment::from_bytes(&good.bytes[..len], DEFAULT_BUDGET).is_err());
+        }
+        // Longer than any text a name has.
+        let long = input(&format!("||{}*.example^", "a".repeat(5_000)));
+        assert_eq!(
+            build(&[long], DEFAULT_BUDGET).unwrap().fates,
+            [PatternFate::TooLarge]
         );
     }
 
@@ -1181,12 +1272,115 @@ mod tests {
         assert!(matches(&seg, "antimalware.example").is_empty());
     }
 
+    /// The index stays small when shortcuts end with one another, and what it holds only the start of is
+    /// checked whole.
+    #[test]
+    fn long_shortcuts() {
+        let run = "ab".repeat(100);
+        let mut lines: Vec<String> = (0..run.len() - 40)
+            .map(|i| format!("||x*{}^", &run[i..]))
+            .collect();
+        lines.push(format!(r"/{}\.x/", "b".repeat(40)));
+        lines.push(format!("*{}c*", "d".repeat(40)));
+        let inputs: Vec<PatternInput> = lines.iter().map(|l| input(l)).collect();
+        let built = build(&inputs, DEFAULT_BUDGET).unwrap();
+        let seg = PatternSegment::from_bytes(&built.bytes, DEFAULT_BUDGET).unwrap();
+        assert!(
+            seg.memory_usage() < 2 * built.edge_memory,
+            "{} {}",
+            seg.memory_usage(),
+            built.edge_memory
+        );
+        let last = u32::try_from(lines.len()).unwrap() - 1;
+        let name = |label: &str| matches(&seg, label);
+        assert_eq!(name(&format!("{}.x", "b".repeat(40))), vec![last - 1]);
+        assert!(name(&format!("{}.x", "b".repeat(39))).is_empty());
+        assert_eq!(name(&format!("{}c", "d".repeat(40))), vec![last]);
+        assert!(name(&format!("{}c", "d".repeat(39))).is_empty());
+        assert_eq!(
+            name(&format!("x.{}", &run[run.len() - 42..])),
+            vec![last - 3, last - 2]
+        );
+    }
+
+    /// What a full budget's worth of rules takes stays within it: with few long shortcuts, whose index is
+    /// a table, with many that share their start, and with bytes of other scripts.
+    #[test]
+    fn a_full_budget_holds_the_index() {
+        const BUDGET: usize = 1 << 20;
+        let run = "abcdefghijklmnopqrstuvwxyz0123456789.".repeat(6);
+        let rules = |n: usize, starts: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| format!("*{:02}{run}{i:03}*", i % starts))
+                .collect()
+        };
+        let mixed: Vec<String> = (0..40u32)
+            .map(|i| {
+                format!(
+                    "*{}*",
+                    char::from_u32(0x400 + i * 37).unwrap().to_string().repeat(8)
+                )
+            })
+            .chain(rules(700, 9))
+            .collect();
+        // Regexes that take more here than they are charged.
+        let regexes = (0..880)
+            .map(|i| {
+                format!("{i:04}")
+                    .chars()
+                    .map(|c| format!("[{c}]"))
+                    .collect::<String>()
+            })
+            .map(|r| format!("/{r}/"));
+        let literal: Vec<String> = regexes.chain(rules(30, 30)).collect();
+        for lines in [literal, rules(700, 16), rules(700, 30), rules(700, 100), mixed] {
+            let inputs: Vec<PatternInput> = lines
+                .iter()
+                .map(|l| {
+                    let rule = picket_rules::Rule::from_stored(
+                        "dns",
+                        if l.starts_with('/') { "regex" } else { "pattern" },
+                        l,
+                        Flags::B_EXACT.bits(),
+                        "{}",
+                    );
+                    PatternInput {
+                        spec: rule.unwrap().pattern_spec().unwrap(),
+                        rich_set: None,
+                        admit: PatternAdmit::Free,
+                    }
+                })
+                .collect();
+            let built = build(&inputs, BUDGET).unwrap();
+            let seg = PatternSegment::from_bytes(&built.bytes, BUDGET).unwrap();
+            assert!(
+                seg.memory_usage() <= BUDGET,
+                "{} {}",
+                seg.memory_usage(),
+                seg.cost()
+            );
+        }
+    }
+
+    /// A name with more shortcuts than a lookup remembers still runs each pattern once.
+    #[test]
+    fn many_shortcuts_in_one_name() {
+        let digits = |n: usize| format!("{n:03}");
+        let lines: Vec<String> = (0..400).map(|n| format!("*{}*", digits(n))).collect();
+        let inputs: Vec<PatternInput> = lines.iter().map(|l| input(l)).collect();
+        let built = build(&inputs, DEFAULT_BUDGET).unwrap();
+        let seg = PatternSegment::from_bytes(&built.bytes, DEFAULT_BUDGET).unwrap();
+        let mut name: String = (0..400).map(digits).collect();
+        name.push_str("399398");
+        let hits = matches(&seg, &name);
+        assert_eq!(hits, (0..400).collect::<Vec<u32>>());
+    }
+
     #[test]
     fn shortcut_is_enforced() {
         // A pattern matches only when its shortcut occurs, whatever its regex says.
-        let mut s = spec("||ads*^$dnstype=A");
-        assert_eq!(s.shortcut.as_deref(), Some("ads"));
-        s.matches_all = true;
+        let s = spec(r"/\bads\b/$dnstype=A");
+        assert_eq!(s.shortcut.as_deref(), Some("bads"));
         let built = build(
             &[PatternInput {
                 spec: s.clone(),
@@ -1198,8 +1392,8 @@ mod tests {
         .unwrap();
         let seg = PatternSegment::from_bytes(&built.bytes, DEFAULT_BUDGET).unwrap();
         assert_eq!(seg.get(0).unwrap().rich_set(), Some(0));
-        assert_eq!(matches(&seg, "xads.example"), vec![0]);
-        assert!(matches(&seg, "adx.example").is_empty(), "no shortcut, no match");
+        assert_eq!(matches(&seg, "ads.bads.example"), vec![0]);
+        assert!(matches(&seg, "ads.example").is_empty(), "no shortcut, no match");
     }
 
     /// Review round 2, nit: `Free` regex entries (direct callers; the compiler never writes one)
@@ -1211,8 +1405,7 @@ mod tests {
         let regexes: Vec<PatternInput> = (0..6).map(|i| input(&format!("/^ad{i}[a-z]+x\\./"))).collect();
         let need: usize = regexes.iter().take(3).map(cost).sum();
         let budget = budget_for(need);
-        let mut all = input("||*^");
-        all.spec.matches_all = true;
+        let all = input("/.*/");
         let mut inputs = regexes.clone();
         inputs.insert(4, all);
         let built = build(&inputs, budget).unwrap();
@@ -1245,9 +1438,25 @@ mod tests {
             reason = "fuzz/robustness test checks no-panic behavior; parse outcome is irrelevant"
         )]
         let _ = PatternSegment::from_bytes(&bad, DEFAULT_BUDGET);
+        // An automaton, or a match of every text, for a rule that says something else.
+        for (line, written, other) in [
+            ("/^ad[0-9]+x/", "/^ad[0-9]+x/", "||ad[0-9]+x^"),
+            ("/.*/", "/.*/", "|.*|"),
+            ("/a./", "/a./\0", "/.*/"),
+        ] {
+            let mut bytes = build(&[input(line)], DEFAULT_BUDGET).unwrap().bytes;
+            let at = bytes
+                .windows(written.len())
+                .position(|w| w == written.as_bytes())
+                .unwrap();
+            bytes[at..at + other.len()].copy_from_slice(other.as_bytes());
+            assert!(
+                PatternSegment::from_bytes(&bytes, DEFAULT_BUDGET).is_err(),
+                "{other}"
+            );
+        }
         // The writer refuses more entries than the reader takes.
-        let mut all = input("||*^");
-        all.spec.matches_all = true;
+        let all = input("/.*/");
         let many = vec![all; MAX_ENTRIES + 1];
         assert_eq!(build(&many, DEFAULT_BUDGET).unwrap_err(), PatternsError::Limits);
     }

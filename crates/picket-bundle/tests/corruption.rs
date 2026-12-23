@@ -400,8 +400,9 @@ fn patterns_are_streamed_and_checked_before_they_are_used() {
 
     let l = compile_and_load(
         BundlePurpose::Block,
-        // A sparse DFA, a lazy one, and a rule with a condition.
+        // A sparse DFA, a lazy one, a text rule, and one with a condition.
         &rules(&[
+            "/^ads[0-9]+\\.example$/",
             "||ads*.example^",
             "/(?:a|b)*a(?:a|b){12}/",
             "||trk*.example^$dnstype=A",
@@ -420,7 +421,7 @@ fn patterns_are_streamed_and_checked_before_they_are_used() {
     let cost = patterns_cost(good, DEFAULT_BUDGET).unwrap();
     let a = Allowance::new(cost.ram + cost.scratch);
     let part = load(Trickle(good, false), good.len(), &a).unwrap();
-    assert_eq!(part.patterns.len(), 3);
+    assert_eq!(part.patterns.len(), 4);
     assert_eq!(a.used(), cost.ram);
     assert!(
         a.peak() < cost.ram + good.len() as u64,
@@ -478,7 +479,7 @@ fn patterns_are_streamed_and_checked_before_they_are_used() {
     )
     .unwrap_err();
     assert!(
-        matches!(e, LoadError::Patterns(PatternsError::Entry(3, _))),
+        matches!(e, LoadError::Patterns(PatternsError::Entry(4, _))),
         "{e}"
     );
     assert_eq!(a.used(), 0);

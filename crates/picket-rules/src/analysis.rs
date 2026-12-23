@@ -15,7 +15,7 @@ use regex_automata::util::start;
 use regex_automata::{Anchored, nfa::thompson, util::syntax};
 
 use crate::adguard::{MatchTarget, URL_PREFIX};
-use crate::rule::PatternSpec;
+use crate::rule::{PatternForm, PatternSpec};
 
 /// The NFA size limit for every pattern regex, the same on core and edge (bundles.md §4).
 pub const NFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
@@ -238,16 +238,16 @@ fn dfa_can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bo
 /// name's text form, IP text, or `http://` plus either, according to its match target. A regex Go
 /// refuses matches nothing. Undecided → true (kept).
 pub fn pattern_can_match(spec: &PatternSpec) -> bool {
-    if spec.matches_all {
+    if spec.form == PatternForm::All {
         return true;
     }
-    let Some(re) = &spec.regex else { return false };
+    let Some(re) = spec.regex() else { return false };
     let alphabet = text_alphabet();
     let prefix: &[u8] = match spec.target {
         MatchTarget::Host => b"",
         MatchTarget::HttpHost => URL_PREFIX.as_bytes(),
     };
-    can_match_after(re, prefix, &alphabet).unwrap_or(true)
+    can_match_after(&re, prefix, &alphabet).unwrap_or(true)
 }
 
 /// Bounds for one overlap proof (states explored); past them the proof answers "overlaps".
@@ -385,16 +385,16 @@ impl Overlap {
 
     /// Building it spends one unit per NFA state.
     fn build(spec: &PatternSpec, anchored: bool, budget: &mut Budget) -> Result<Overlap, Exhausted> {
-        if spec.matches_all {
+        if spec.form == PatternForm::All {
             return Ok(Overlap::Always);
         }
-        let Some(re) = &spec.regex else {
+        let Some(re) = spec.regex() else {
             return Ok(Overlap::Never);
         };
         let Ok(nfa) = thompson::Compiler::new()
             .syntax(syntax_config())
             .configure(thompson::Config::new().nfa_size_limit(Some(NFA_SIZE_LIMIT)))
-            .build(re)
+            .build(&re)
         else {
             return Ok(Overlap::Always);
         };
@@ -679,15 +679,15 @@ impl KeyMatcher {
     ) -> Result<KeyMatcher, Exhausted> {
         budget.spend(cost)?;
         let mut ids = Vec::new();
-        let mut srcs: Vec<&str> = Vec::new();
+        let mut srcs = Vec::new();
         let mut always = Vec::new();
         for (ci, spec) in specs.iter().enumerate() {
             let Some(spec) = spec else { continue };
-            if spec.matches_all {
+            if spec.form == PatternForm::All {
                 always.push(ci);
                 continue;
             }
-            if let Some(re) = &spec.regex {
+            if let Some(re) = spec.regex() {
                 budget.spend(u64::try_from(re.len()).unwrap_or(u64::MAX))?;
                 ids.push(ci);
                 srcs.push(re);

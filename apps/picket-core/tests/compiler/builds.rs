@@ -1132,47 +1132,47 @@ fn oracle_names(prefix: &str, range: std::ops::Range<usize>) -> String {
         .collect()
 }
 
-/// The format-8 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
+/// The format-7 head ids [`heads_are_those_the_table_store_gave`] expects, step by step.
 const ORACLE_HEADS: &[(&str, &str)] = &[
     (
         "block 1",
-        "eaf229552a1e2a26519cfa1bca642d20efa01394c5d78f3a603d50a437da1861",
+        "2f8147dd1d4a4ffd729a6351308aa5a64cc196c6411a7a0d56e7ba53c29d1932",
     ),
     (
         "allow 1",
-        "7378945a71090e6855e946a91ca04d3e8f06469f15f95febd0bacacf13c88f39",
+        "eceba021a7197be3c3379b7e77b9620d5b8c2e22aac30054edee0d6ee939e4ad",
     ),
     (
         "block 2",
-        "6743e6e49d4b6ddef05a00932b21d1d3792ca7d4f925d9941cfdf41d2338beb4",
+        "15bf01b9bc473b27338069f3ddd1b395d693ad63f5e3da760e365d3d0642f57b",
     ),
     (
         "block 3",
-        "68d9267903802ca31cb8cc0b9afb48e382c83f2a8b8f9c1ecdacb5b2ec5a93a7",
+        "441c7d6112c4508c0e6026b0ae1580efb1fc866f7bf233b2256d3943c4b91c30",
     ),
     (
         "block 4",
-        "9223d26a90d992a81cbfa6a5708e3e3ce95a9c8e0353c186bd3abf430283cc7d",
+        "d21b53769fb47659ab0ef8c14473541bb4c16971ba4da335f6b8ed18bc33d6cb",
     ),
     (
         "block 5",
-        "42e87555e9bd338bddbe4167a02e807bf8495bb83f5a86ad3b8c5591de860b13",
+        "cbdce54c42f401e590abaf062be91ad073212404684871e9452a16ec048959f3",
     ),
     (
         "block 6",
-        "be9145558b55d0162e83651710610a10d457dfaca207c3877361f01040307438",
+        "6464da32c5766cf5ac37bcc7d31948fe82dd2bbce58ae5ba90b6afb1a89bab0a",
     ),
     (
         "block 7",
-        "89a6b9e26868c63ad92f0e1dfaf4910851cd6980e8ab1c2c396dd85c303fc338",
+        "4dd251688902827dbbcc015af39ad6a6f6f85c38087e0b6fae6fb36a29763e2e",
     ),
     (
         "block 8",
-        "0d06e9b23a555890ce7fd287e601e08acd878a3c836aa34df33cf8a68b74ad4b",
+        "e37d646bf0dc346d23da78fc5a6aa9181f26e93b84fce2334e41bfca336c411a",
     ),
     (
         "allow 8",
-        "13db97ff1624f05053b9a54601d04ad16070d2bb45f0eb542d12dd53c0f9482b",
+        "d763f5255a4ed122715ac4d13e3d82a11f54e30b60f1c7d70616943817482192",
     ),
 ];
 
@@ -1195,8 +1195,7 @@ const ORACLE_HEADS: &[(&str, &str)] = &[
 /// changed all ten ids in #1697, with the stored entries unchanged. The format-7 ids followed
 /// feed-local exceptions (docs/decisions/0310-feed-local-exceptions.md): a block bundle holds
 /// exclusions instead of allows. The stored entries are unchanged. All ten changed again when the
-/// default pattern budget, which each head records, became 224 MiB (#1716). The format-8 ids
-/// followed the choice of a name's shard by its start (#1827), with the stored entries unchanged.
+/// default pattern budget, which each head records, became 224 MiB (#1716).
 ///
 /// A head id does not hold the feeds' entries themselves, so those are compared as well
 /// ([`ORACLE_ENTRIES`]): every entry the feeds have stored at the end, open or closed, is what

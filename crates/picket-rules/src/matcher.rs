@@ -21,11 +21,11 @@
 //! [`crate::order::MatchOrder`] in `rich.json`.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
-use aho_corasick::{AhoCorasick, MatchKind};
+use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 
 use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
@@ -40,7 +40,8 @@ use crate::name::reverse_dotted;
 use crate::order::{MatchOrder, sequence, urlfilter_order};
 use crate::psl::PublicSuffixList;
 use crate::rewrite::{RewriteAnswer, RewriteCandidate, apply_rewrite_exceptions_by, merge_rewrites};
-use crate::rule::{Kind, PatternSpec, RichRule, Rule, RuleType, Suppressor};
+use crate::rule::{Kind, PatternForm, PatternSpec, RichRule, Rule, RuleType, Suppressor};
+use crate::wildcard::{indexed, shortcut_index};
 
 /// A bundle's purpose (bundles.md §1); `warn` bundles match as `allow` bundles do (bundles.md §3:
 /// "matches a key as it would a query for the key's name").
@@ -200,10 +201,20 @@ pub fn regex_cost(regex: &regex_automata::meta::Regex, cache: &regex_automata::m
     regex.memory_usage().saturating_add(cache.memory_usage())
 }
 
-/// [`regex_cost`] of a pattern's regex, building it as the reference matcher does
+/// What a pattern costs against a bundle's budget: a text rule from its text alone
+/// ([`crate::wildcard::TextPattern::cost`]), a regex by [`regex_source_cost`]. `None` when it is too large to hold.
+pub fn pattern_cost(spec: &PatternSpec) -> Option<usize> {
+    match &spec.form {
+        PatternForm::Text(text) => text.cost(&spec.source, spec.shortcut.as_deref()),
+        PatternForm::Regex(regex) => regex_source_cost(regex),
+        PatternForm::All | PatternForm::Nothing => Some(0),
+    }
+}
+
+/// [`regex_cost`] of the regex `source`, building it as the reference matcher does
 /// ([`crate::analysis::build_regex`]); `None` when it doesn't build (over the NFA limit).
-pub fn pattern_cost(regex: &str) -> Option<usize> {
-    let re = build_regex(regex).ok()?;
+pub fn regex_source_cost(source: &str) -> Option<usize> {
+    let re = build_regex(source).ok()?;
     let cache = re.create_cache();
     Some(regex_cost(&re, &cache))
 }
@@ -335,7 +346,7 @@ pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
         &patterns,
         pattern_admission_limit(budget),
         &mut failed,
-        |_, source| pattern_cost(source).map(|c| ((), c)),
+        |_, spec| pattern_cost(spec).map(|c| ((), c)),
     );
     let rule = |pi: usize| patterns.get(pi).map(|p| p.rule);
     let mut too_large: Vec<usize> = failed.into_iter().filter_map(rule).collect();
@@ -375,8 +386,8 @@ fn pattern_entry(i: usize, r: &Rule) -> Option<PatternEntry> {
 
 /// The resident-set rule ([`RegexCache`]): in admission order (the exceptions in bundle order,
 /// then every other pattern in bundle order, so a block pattern added to a bundle can never push
-/// an exception out of it: #153 §6.7), patterns that match everything, have no regex or failed to
-/// build cost nothing and are skipped; each other one is built (`build` gives it and its cost, or
+/// an exception out of it: #153 §6.7), patterns that match everything or nothing, or failed to
+/// build, cost nothing and are skipped; each other one is built (`build` gives it and its cost, or
 /// `None` when it doesn't build, which records it in `failed`) and kept while the total fits
 /// `limit`; at the first that doesn't, it and every later pattern in that order are over the
 /// budget (not built). One that repeats an earlier one is passed over. Returns the resident patterns
@@ -385,7 +396,7 @@ fn admit_in_order<T>(
     patterns: &[PatternEntry],
     limit: usize,
     failed: &mut HashSet<usize>,
-    mut build: impl FnMut(usize, &str) -> Option<(T, usize)>,
+    mut build: impl FnMut(usize, &PatternSpec) -> Option<(T, usize)>,
 ) -> (Vec<(usize, T, usize)>, Vec<usize>) {
     let mut resident = Vec::new();
     let mut over = Vec::new();
@@ -397,18 +408,14 @@ fn admit_in_order<T>(
         .filter(|(_, p)| p.allow)
         .chain(patterns.iter().enumerate().filter(|(_, p)| !p.allow));
     for (pi, p) in order {
-        if p.spec.matches_all || p.copy_of.is_some() || failed.contains(&pi) {
+        if !p.spec.is_charged() || p.copy_of.is_some() || failed.contains(&pi) {
             continue;
         }
         if full {
             over.push(pi);
             continue;
         }
-        // A pattern without a regex (Go refuses it) matches nothing, as in AdGuard.
-        let Some(source) = p.spec.regex.as_deref() else {
-            continue;
-        };
-        let Some((t, cost)) = build(pi, source) else {
+        let Some((t, cost)) = build(pi, &p.spec) else {
             failed.insert(pi);
             continue;
         };
@@ -560,7 +567,7 @@ impl CompiledPattern {
 struct RegexCache {
     budget: usize,
     admitted: bool,
-    /// Resident regexes plus fresh caches.
+    /// Resident regexes plus fresh caches, and resident text rules.
     resident: usize,
     /// Cache growth past fresh sizes.
     growth: usize,
@@ -588,38 +595,47 @@ impl RegexCache {
         let limit = pattern_admission_limit(self.budget);
         let mut old = std::mem::take(&mut self.entries);
         let mut builds = 0u64;
-        let (resident, over) = admit_in_order(patterns, limit, &mut self.failed, |pi, source| {
+        let (resident, over) = admit_in_order(patterns, limit, &mut self.failed, |pi, spec| {
+            let PatternForm::Regex(source) = &spec.form else {
+                return pattern_cost(spec).map(|cost| (None, cost));
+            };
             if let Some(e) = old.remove(&pi) {
                 let cost = e.heap.saturating_add(e.fresh);
-                return Some((e, cost));
+                return Some((Some(e), cost));
             }
             let regex = build_regex(source).ok()?;
             builds = builds.saturating_add(1);
             let cache = regex.create_cache();
             let cost = regex_cost(&regex, &cache);
             let fresh = cache.memory_usage();
-            Some((
-                CompiledPattern {
-                    heap: regex.memory_usage(),
-                    regex: Arc::new(regex),
-                    cache: Arc::new(Mutex::new(cache)),
-                    fresh,
-                    cache_bytes: fresh,
-                    last_use: 0,
-                },
-                cost,
-            ))
+            let compiled = CompiledPattern {
+                heap: regex.memory_usage(),
+                regex: Arc::new(regex),
+                cache: Arc::new(Mutex::new(cache)),
+                fresh,
+                cache_bytes: fresh,
+                last_use: 0,
+            };
+            Some((Some(compiled), cost))
         });
         self.builds = self.builds.saturating_add(builds);
         self.over_budget = over;
         let mut used = 0usize;
         for (pi, e, cost) in resident {
             used = used.saturating_add(cost);
-            self.entries.insert(pi, e);
+            if let Some(e) = e {
+                self.entries.insert(pi, e);
+            }
         }
         self.resident = used;
         self.growth = self.entries.values().map(CompiledPattern::growth).sum();
         self.trim(usize::MAX);
+    }
+
+    /// True when text rule `pi` is resident.
+    fn holds_text(&mut self, pi: usize, patterns: &[PatternEntry]) -> bool {
+        self.admit(patterns);
+        self.over_budget.binary_search(&pi).is_err()
     }
 
     /// The regex and cache for resident pattern `pi`; `None` when it isn't resident (over the
@@ -850,27 +866,19 @@ impl BundleMatcher {
                 _ => {}
             }
         }
-        let mut by_shortcut: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut by_shortcut: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
         let mut unshortcut = Vec::new();
         for (pi, p) in patterns.iter().enumerate() {
             match &p.spec.shortcut {
-                Some(s) => by_shortcut.entry(s.clone()).or_default().push(pi),
+                Some(s) => by_shortcut.entry(indexed(s)).or_default().push(pi),
                 None => unshortcut.push(pi),
             }
         }
-        let mut shortcuts: Vec<String> = by_shortcut.keys().cloned().collect();
-        shortcuts.sort();
-        let ac_targets: Vec<Vec<usize>> = shortcuts
-            .iter()
-            .map(|s| by_shortcut.get(s).cloned().unwrap_or_default())
-            .collect();
+        let (shortcuts, ac_targets): (Vec<&[u8]>, Vec<Vec<usize>>) = by_shortcut.into_iter().unzip();
         let ac = if shortcuts.is_empty() {
             None
         } else {
-            AhoCorasick::builder()
-                .match_kind(MatchKind::Standard)
-                .build(&shortcuts)
-                .ok()
+            shortcut_index(&shortcuts, usize::MAX)
         };
         // Without an automaton (build failure), every pattern is checked directly.
         if ac.is_none() {
@@ -972,7 +980,8 @@ impl BundleMatcher {
 
     /// Gives the matcher the public suffix list, so `$denyallow` entities (`tracker.*`) decide as
     /// in urlfilter ([`crate::entity`]); each entity is expanded once, as the compiler expands it
-    /// for the edge, and shared by every rule naming it. Without it a block or rewrite rule naming
+    /// for the edge, and shared by every rule naming it; those already left out
+    /// ([`BundleMatcher::with_rules_left_out`]) don't need theirs. Without it a block or rewrite rule naming
     /// an entity doesn't apply. Core passes its bundled list.
     pub fn with_public_suffix_list(mut self, list: &PublicSuffixList) -> BundleMatcher {
         let mut cache: HashMap<String, EntityExpansion> = HashMap::new();
@@ -984,8 +993,11 @@ impl BundleMatcher {
                 *e = x.clone();
             }
         };
-        for r in self.rich.iter_mut().flatten() {
-            expand(&mut r.denyallow_entities);
+        for (i, r) in self.rich.iter_mut().enumerate() {
+            // One left out matches nothing, and there may be any number of them.
+            if let Some(r) = r.as_mut().filter(|_| !self.left_out.contains(&i)) {
+                expand(&mut r.denyallow_entities);
+            }
         }
         for s in self.suppressors.iter_mut().flatten() {
             expand(&mut s.denyallow_entities);
@@ -1276,17 +1288,25 @@ impl BundleMatcher {
             }
             // Equal patterns share one regex.
             let held = p.copy_of.unwrap_or(pi);
-            let hit = if p.spec.matches_all {
-                true
-            } else if let Some(provider) = &self.provider {
-                let hay = match p.spec.target {
-                    MatchTarget::Host => text,
-                    MatchTarget::HttpHost => url.as_str(),
-                };
-                p.spec
-                    .regex
-                    .as_deref()
-                    .is_some_and(|src| provider.is_match(src, hay))
+            let hay = match p.spec.target {
+                MatchTarget::Host => text,
+                MatchTarget::HttpHost => url.as_str(),
+            };
+            let source = match &p.spec.form {
+                PatternForm::Text(t) => Err(t.is_match(hay.as_bytes())
+                    && (self.provider.is_some()
+                        || self
+                            .regexes
+                            .lock()
+                            .is_ok_and(|mut c| c.holds_text(held, &self.patterns)))),
+                PatternForm::Regex(source) => Ok(source),
+                PatternForm::All => Err(true),
+                PatternForm::Nothing => Err(false),
+            };
+            let hit = if let Err(hit) = source {
+                hit
+            } else if let (Some(provider), Ok(source)) = (&self.provider, source) {
+                provider.is_match(source, hay)
             } else {
                 let compiled = match self.regexes.lock() {
                     Ok(mut c) => c.get(held, &self.patterns),
@@ -1294,10 +1314,6 @@ impl BundleMatcher {
                 };
                 match compiled {
                     Some((re, cache)) => {
-                        let hay = match p.spec.target {
-                            MatchTarget::Host => text,
-                            MatchTarget::HttpHost => url.as_str(),
-                        };
                         let (hit, bytes) = match cache.lock() {
                             Ok(mut c) => {
                                 let hit = re

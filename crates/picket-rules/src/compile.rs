@@ -2,6 +2,7 @@
 //! value, subsumption pruning, broad-rule tests (with the fixed probe set), the public-suffix
 //! guardrail, and the flag-level decision the DNS-blocked-name conditions use.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
@@ -10,7 +11,7 @@ use crate::flags::{Flags, Level};
 use crate::ip::is_broad_range;
 use crate::modifiers::{NameSemantics, denyallow_permits};
 use crate::name::RuleName;
-use crate::rule::{Folded, Kind, RichRule, Rule};
+use crate::rule::{Folded, Kind, PatternForm, RichRule, Rule};
 
 /// A domain key's merged value: the union of the plain flags of every rule folded into it, and
 /// its rich rules in bundle order (`HAS_RICH` is set when there are any).
@@ -269,10 +270,10 @@ pub fn is_whole_tld(rule: &Rule) -> bool {
 /// can't be built.
 pub fn probe_matches(rule: &Rule) -> Option<usize> {
     let spec = rule.pattern_spec()?;
-    let regex = if spec.matches_all {
-        None
-    } else {
-        Some(build_regex(spec.regex.as_deref()?).ok()?)
+    let regex = match &spec.form {
+        PatternForm::Regex(source) => Some(build_regex(source).ok()?),
+        PatternForm::Nothing => return None,
+        PatternForm::Text(_) | PatternForm::All => None,
     };
     let mut n = 0usize;
     for name in PROBE_NAMES {
@@ -285,12 +286,14 @@ pub fn probe_matches(rule: &Rule) -> Option<usize> {
         if !shortcut_present(spec.shortcut.as_deref(), name) {
             continue;
         }
-        let hit = match &regex {
-            None => true,
-            Some(re) => match spec.target {
-                MatchTarget::Host => re.is_match(*name),
-                MatchTarget::HttpHost => re.is_match(format!("{URL_PREFIX}{name}").as_str()),
-            },
+        let text = match spec.target {
+            MatchTarget::Host => Cow::Borrowed(*name),
+            MatchTarget::HttpHost => Cow::Owned(format!("{URL_PREFIX}{name}")),
+        };
+        let hit = match (&spec.form, &regex) {
+            (PatternForm::Text(p), _) => p.is_match(text.as_bytes()),
+            (_, Some(re)) => re.is_match(text.as_ref()),
+            _ => true,
         };
         if hit {
             n = n.saturating_add(1);
@@ -352,18 +355,18 @@ pub fn can_match_ip_text(rule: &Rule) -> bool {
             let Some(spec) = rule.pattern_spec() else {
                 return false;
             };
-            if spec.matches_all {
+            if spec.form == PatternForm::All {
                 return true;
             }
-            let Some(re) = spec.regex.as_deref() else {
+            let Some(re) = spec.regex() else {
                 return false;
             };
             let prefix: &[u8] = match spec.target {
                 MatchTarget::Host => b"",
                 MatchTarget::HttpHost => URL_PREFIX.as_bytes(),
             };
-            let v4 = crate::analysis::can_match_after(re, prefix, b"0123456789.").unwrap_or(true);
-            v4 || crate::analysis::can_match_after(re, prefix, b"0123456789abcdef:.").unwrap_or(true)
+            let v4 = crate::analysis::can_match_after(&re, prefix, b"0123456789.").unwrap_or(true);
+            v4 || crate::analysis::can_match_after(&re, prefix, b"0123456789abcdef:.").unwrap_or(true)
         }
         _ => false,
     }

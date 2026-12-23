@@ -28,6 +28,7 @@
 //!   left out past the pattern budget match nothing in replay either (bundles.md §2
 //!   Determinism).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::ops::ControlFlow;
@@ -45,7 +46,7 @@ use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider, is_pattern, pattern_copies};
 use picket_rules::name::OwnedName;
-use picket_rules::rule::PatternSpec;
+use picket_rules::rule::{PatternForm, PatternSpec};
 use picket_rules::{BundleMatcher, MatchResult, QueryCtx, Rule, RuleType};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -586,10 +587,10 @@ impl FeedPatterns {
 }
 
 /// True when the reference matcher's pattern admission costs `rule`'s pattern `p` (picket-rules'
-/// `pattern_entry`, and a pattern that doesn't match everything and has a regex): the patterns
+/// `pattern_entry`, and a pattern that doesn't match everything or nothing): the patterns
 /// a compile can leave out past the budget.
 fn admission_costed(purpose: picket_rules::BundlePurpose, rule: &Rule, p: &PatternSpec) -> bool {
-    is_pattern(purpose, false, rule) && !p.matches_all && p.regex.is_some()
+    is_pattern(purpose, false, rule) && p.is_charged()
 }
 
 /// The rows of each feed's patterns at its member's position, the `$badfilter` rules on them included,
@@ -655,7 +656,11 @@ pub fn row_bytes(r: &Row) -> usize {
 fn pattern_spec_bytes(p: &PatternSpec) -> usize {
     std::mem::size_of::<PatternSpec>()
         .saturating_add(p.source.len())
-        .saturating_add(p.regex.as_ref().map_or(0, String::len))
+        .saturating_add(match &p.form {
+            PatternForm::Text(t) => t.heap_usage(),
+            PatternForm::Regex(regex) => regex.len(),
+            PatternForm::All | PatternForm::Nothing => 0,
+        })
         .saturating_add(p.shortcut.as_ref().map_or(0, String::len))
 }
 
@@ -734,7 +739,7 @@ impl PatternBudget {
         built
     }
 
-    /// The resident cost of the regex `source` builds ([`picket_rules::matcher::pattern_cost`]),
+    /// The resident cost of the regex `source` builds ([`picket_rules::matcher::regex_source_cost`]),
     /// from the cache when it holds it; `None` when it doesn't build.
     fn resident_cost(&self, source: &str) -> Option<usize> {
         if let Ok(mut c) = self.cache.lock()
@@ -742,7 +747,7 @@ impl PatternBudget {
         {
             return r.map(|r| r.resident_cost());
         }
-        picket_rules::matcher::pattern_cost(source)
+        picket_rules::matcher::regex_source_cost(source)
     }
 
     /// Searches `hay` with the regex built from `source`, then charges its cache's growth to
@@ -791,26 +796,21 @@ impl PatternBudget {
     }
 
     /// True when pattern `p` matches the text form `text` (rules.md §3): its shortcut is present
-    /// and its regex matches the text (or, for an `HttpHost` pattern, `"http://"` + text); a
-    /// pattern without a regex, or whose regex doesn't build, matches nothing.
+    /// and its text or regex matches the text (or, for an `HttpHost` pattern, `"http://"` + text); a
+    /// pattern whose regex doesn't build matches nothing.
     pub fn pattern_hits(&self, p: &PatternSpec, text: &str) -> bool {
         if !shortcut_present(p.shortcut.as_deref(), text) {
             return false;
         }
-        if p.matches_all {
-            return true;
-        }
-        let Some(src) = p.regex.as_deref() else {
-            return false;
+        let hay = match p.target {
+            MatchTarget::Host => Cow::Borrowed(text),
+            MatchTarget::HttpHost => Cow::Owned(format!("{URL_PREFIX}{text}")),
         };
-        match p.target {
-            MatchTarget::Host => self.is_match(src, text),
-            MatchTarget::HttpHost => {
-                let mut url = String::with_capacity(URL_PREFIX.len().saturating_add(text.len()));
-                url.push_str(URL_PREFIX);
-                url.push_str(text);
-                self.is_match(src, &url)
-            }
+        match &p.form {
+            PatternForm::Text(t) => t.is_match(hay.as_bytes()),
+            PatternForm::Regex(source) => self.is_match(source, &hay),
+            PatternForm::All => true,
+            PatternForm::Nothing => false,
         }
     }
 
@@ -1002,7 +1002,7 @@ pub struct ReplayCaches {
     /// Per version (bundle, head), the rules its limits on entities and conditions leave out
     /// ([`ReplayCaches::past_limits`]).
     limits: Mutex<Lru<(String, String), Arc<LeftOutRules>>>,
-    /// Each pattern source's resident cost ([`picket_rules::matcher::pattern_cost`]; `None`: it
+    /// Each regex's resident cost ([`picket_rules::matcher::regex_source_cost`]; `None`: it
     /// doesn't build), for the admissions.
     costs: Mutex<Lru<String, Option<usize>>>,
     hits: std::sync::atomic::AtomicU64,
@@ -1210,7 +1210,11 @@ impl ReplayCaches {
                 if row.rule.is_exception() != exceptions {
                     continue;
                 }
-                let Some(cost) = p.regex.as_deref().and_then(|src| self.cost_of(src)) else {
+                let cost = match &p.form {
+                    PatternForm::Regex(source) => self.cost_of(source),
+                    _ => picket_rules::matcher::pattern_cost(p),
+                };
+                let Some(cost) = cost else {
                     continue;
                 };
                 if used.saturating_add(cost) > limit {
@@ -2344,7 +2348,7 @@ mod tests {
                 .pattern_spec()
                 .unwrap()
         };
-        let src = spec(0).regex.unwrap();
+        let src = spec(0).regex().unwrap().into_owned();
         let per = PatternRegex::build(&src).unwrap().resident_cost() + src.len() + REGEX_ENTRY_OVERHEAD;
         assert!(per < picket_rules::matcher::PATTERN_CACHE_GROWTH, "{per}");
         // Room for three regexes (three quarters of the budget): a fourth evicts the least

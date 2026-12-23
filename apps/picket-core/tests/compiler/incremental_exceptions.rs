@@ -636,7 +636,7 @@ async fn random_exception_edits_build_as_from_scratch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn random_exception_edits_build_as_from_scratch_with_a_cold_part() {
-    random_edits(COLD, 0x2710).await;
+    random_edits(COLD, 0x2712).await;
 }
 
 /// An edit under one name compiles that name, the names above it and those below it. The rest of

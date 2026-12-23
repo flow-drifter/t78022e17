@@ -70,6 +70,7 @@ pub mod rewrite;
 pub mod rrtype;
 pub mod rule;
 pub mod suricata;
+pub mod wildcard;
 
 pub use flags::{Flags, Level};
 pub use matcher::{BundleMatcher, BundlePurpose, MatchResult, Outcome, Role, RuleMatch};

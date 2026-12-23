@@ -2329,14 +2329,14 @@ mod tests {
         let r = rule("^$dnstype=A");
         assert!(r.spec.matches_nothing);
         let spec = r.pattern_spec().unwrap();
-        assert_eq!((spec.regex, spec.matches_all), (None, false));
+        assert_eq!(spec.form, crate::rule::PatternForm::Nothing);
         assert!(!crate::analysis::pattern_can_match(&r.pattern_spec().unwrap()));
         let r = rule("/*$dnstype=A");
         assert!(
             !r.spec.matches_nothing,
             "/* normalises to ^ and matches everything"
         );
-        assert!(r.pattern_spec().unwrap().regex.is_some());
+        assert!(r.pattern_spec().unwrap().is_charged());
         assert_ne!(rule("^$dnstype=A"), r, "distinct identities");
         assert!(matches!(
             one("^"),

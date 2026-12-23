@@ -308,12 +308,9 @@ impl Admitting {
                 continue;
             }
             let Some(spec) = r.pattern_spec() else { continue };
-            if spec.matches_all {
+            if !spec.is_charged() {
                 continue;
             }
-            let Some(source) = spec.regex.as_deref() else {
-                continue;
-            };
             let full = !self.adm.over_budget.is_empty();
             if full {
                 if self.remaining_tail == 0 {
@@ -324,7 +321,7 @@ impl Admitting {
                 self.remaining_tail -= 1;
             }
             costed += 1;
-            let Some(cost) = picket_rules::matcher::pattern_cost(source) else {
+            let Some(cost) = picket_rules::matcher::pattern_cost(&spec) else {
                 self.adm.too_large.push(i);
                 continue;
             };
@@ -2304,8 +2301,7 @@ mod tests {
         let Item::Rule(rule) = &items[0] else {
             panic!("expected a rule")
         };
-        let regex = rule.pattern_spec().unwrap().regex.unwrap();
-        let cost = picket_rules::matcher::pattern_cost(&regex).unwrap();
+        let cost = picket_rules::matcher::pattern_cost(&rule.pattern_spec().unwrap()).unwrap();
         let mut pass = Admitting::new(picket_rules::BundlePurpose::Block, 1);
         pass.remaining_tail = 2;
         // As four different patterns.

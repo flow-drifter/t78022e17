@@ -29,8 +29,9 @@ use crate::entries::{Entries, Snapshot};
 /// 7 applies exceptions for IPv6 addresses, and those with a pattern block's own text; version 8
 /// files a line read as a browser and a DNS rule once in urlfilter's rewrite order; version 9
 /// holds a pattern that several feeds list once; version 10 counts combinations of rules with
-/// conditions for their limit. The shard and segment codecs are unchanged.
-pub const COMPILER_VERSION: u32 = 10;
+/// conditions for their limit; version 11 holds text and wildcard rules without an automaton, at their
+/// own cost.
+pub const COMPILER_VERSION: u32 = 11;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

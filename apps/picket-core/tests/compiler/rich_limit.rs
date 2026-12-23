@@ -32,15 +32,24 @@ async fn bundle(c: &Core, feeds: &[&str]) {
     .await;
 }
 
-/// The outcomes replay finds for `names` at version `head`.
 async fn replayed(c: &Core, head: &str, names: Vec<String>) -> Vec<String> {
+    replayed_in(c, "rb", head, names).await
+}
+
+/// The outcomes replay finds for `names` at version `head` of `bundle`.
+pub(super) async fn replayed_in(
+    c: &Core,
+    bundle: &'static str,
+    head: &str,
+    names: Vec<String>,
+) -> Vec<String> {
     let caches = ReplayCaches::new(c.state.entries.clone());
     let model = c.state.config.model().await.unwrap();
     let versions = BundleVersion::Plain(picket_api::ids::short_id(head).to_string());
     c.state
         .db
         .read(move |db| {
-            let at = BundleAt::resolve(&caches, db, &model, "rb", &versions)?;
+            let at = BundleAt::resolve(&caches, db, &model, bundle, &versions)?;
             assert!(at.unavailable().is_none(), "{:?}", at.unavailable());
             let client = ClientCtx {
                 ip: None,
@@ -57,7 +66,7 @@ async fn replayed(c: &Core, head: &str, names: Vec<String>) -> Vec<String> {
                         value: value.clone(),
                         qtype: 1,
                         profile: String::new(),
-                        bundle: "rb".into(),
+                        bundle: bundle.into(),
                         retained: false,
                     };
                     let cands = candidates(db, &caches, &at, key)?;
