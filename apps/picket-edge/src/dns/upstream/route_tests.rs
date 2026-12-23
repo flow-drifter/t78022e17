@@ -228,7 +228,7 @@ async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S) -> Option<
 async fn proxy(kind: Kind) -> Fixture {
     let (cert, key, pem) = identity(PROXY);
     let tls = acceptor(cert, key, &[b"http/1.1"]);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = picket_proxy::testkit::ports::listen_keeping_port("127.0.0.1:0".parse().unwrap()).await;
     let addr = listener.local_addr().unwrap();
     let tunnels = Arc::new(StdMutex::new(Vec::new()));
     let require = Arc::new(StdMutex::new(None));

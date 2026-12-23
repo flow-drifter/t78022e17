@@ -791,10 +791,10 @@ mod tests {
         let ours = Server::start(vec![], std::time::Duration::ZERO).await;
         let client = Client::new(&ours.url(), "k", Trust::Pin(ours.leaf_sha256), "test/1").unwrap();
         assert!(client.connect_any(vec![other.addr, ours.addr]).await.is_ok());
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        // Bound but not listening: connections are refused, and no other test gets the port.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = socket.local_addr().unwrap();
         for addrs in [vec![other.addr, closed], vec![closed, other.addr]] {
             let e = client.connect_any(addrs).await.unwrap_err();
             assert_eq!(e.code, code::TLS_UNTRUSTED, "{e}");

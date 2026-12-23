@@ -1683,8 +1683,17 @@ async fn downloads_verify_blake3_and_size_and_csr_posts() {
         other => panic!("{other:?}"),
     }
     // Nothing listening: unreachable, never a mismatch (even after one).
+    let addr = core.addr;
     drop(core);
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let refused = async || tokio::net::TcpStream::connect(addr).await.is_err();
+    let closed = async {
+        while !refused().await {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(T, closed)
+        .await
+        .expect("core's listener closes");
     assert!(matches!(
         wrong.get_object("configs/x.json", None, 10).await,
         Err(picket_edge::core_client::ClientError::Unreachable(_))

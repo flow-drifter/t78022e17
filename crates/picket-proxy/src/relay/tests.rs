@@ -305,11 +305,9 @@ async fn an_untrusted_or_misnamed_relay_and_a_tls_1_2_relay_are_refused() {
 #[tokio::test]
 async fn an_unreachable_relay_is_the_relay() {
     let s = setup().await;
-    let gone = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Bound but not listening: connections are refused, and no other test gets the port.
+    let socket = crate::testkit::ports::closed_port();
+    let gone = socket.local_addr().unwrap();
     let route = MtlsTunnel::new(
         gone,
         None,

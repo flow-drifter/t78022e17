@@ -427,15 +427,6 @@ mod tests {
         );
     }
 
-    /// A UDP port free on loopback just now.
-    fn free_port() -> u16 {
-        std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     /// The real kernel: once the trusted owner binds a resolver port, its very next query is a
     /// shared resolver's, over UDP and TCP and from either family, though the last read, a
     /// moment old, showed no resolver.
@@ -450,7 +441,7 @@ mod tests {
         }
         for (bind_udp, host) in cases {
             let (o, resolver) = loop {
-                let port = free_port();
+                let (hold, port) = picket_proxy::testkit::ports::hold_idle_port("127.0.0.1");
                 let o = Origins::new(OriginConfig {
                     trusted: vec![Trusted {
                         uid: Some(me),
@@ -472,6 +463,7 @@ mod tests {
                 let r: Result<Box<dyn std::any::Any>, _> = if bind_udp {
                     std::net::UdpSocket::bind(("127.0.0.1", port)).map(|s| Box::new(s) as _)
                 } else {
+                    drop(hold);
                     std::net::TcpListener::bind(("127.0.0.1", port)).map(|s| Box::new(s) as _)
                 };
                 if let Ok(r) = r {

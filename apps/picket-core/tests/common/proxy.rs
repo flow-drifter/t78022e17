@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -79,7 +79,7 @@ impl Proxy {
         .unwrap();
         cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
         let tls = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
-        let listener = TcpListener::bind(addr).await.unwrap();
+        let listener = picket_proxy::testkit::ports::listen_keeping_port(addr).await;
         let addr = listener.local_addr().unwrap();
         let tunnels = Arc::new(Mutex::new(Vec::new()));
         let auths = Arc::new(Mutex::new(Vec::new()));

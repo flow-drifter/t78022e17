@@ -145,6 +145,7 @@ picket-edge = { workspace = true, features = ["testkit"] }
 picket-unifi = { workspace = true, features = ["testkit"] }
 # scripted lookup modules for core's async-lookup tests (core.md §7)
 picket-lookup = { workspace = true, features = ["testkit"] }
+picket-proxy = { workspace = true, features = ["testkit"] }
 # this crate's own test server for its integration tests (feature `testkit` above)
 picket-core = { path = ".", features = ["testkit"] }
 # the golden timestamp tables of the chrono → jiff compatibility tests (README §2)

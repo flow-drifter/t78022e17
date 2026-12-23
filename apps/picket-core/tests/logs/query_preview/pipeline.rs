@@ -292,6 +292,9 @@ async fn published_policy_and_sample_agree_with_wire_replies() {
         q.metadata.recursion_desired = true;
         q.add_query(Query::query(name(host), qt));
         q.set_edns(Edns::default());
+        // An answer cached for an earlier case would come with less than the sample's TTL once it is
+        // a second old.
+        edge.dns.resolver.cache.flush();
         let reply = pipeline::serve(
             edge,
             pipeline::Inbound {

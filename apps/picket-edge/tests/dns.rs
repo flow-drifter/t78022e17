@@ -2413,10 +2413,9 @@ async fn coalescing_hedging_and_failover() {
         Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.2", 300)]))
     })
     .await;
-    // Nothing listens on this TCP port: connections are refused at once.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    // Bound but not listening: connections are refused at once, and no other test gets the port.
+    let closed = picket_proxy::testkit::ports::closed_port();
     let closed_port = closed.local_addr().unwrap().port();
-    drop(closed);
     let mut cfg = base_config(
         json!({
             "g": {"upstreams": ["slow"], "strategy": "failover", "optimistic": true},
@@ -3926,6 +3925,8 @@ async fn temp_allow_index_follows_every_allows_change() {
     let up = FakeUpstream::plain(ok_upstream()).await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["profiles"]["default"]["block"] = json!(["b"]);
+    // The allow is one its profile permits, so no re-check ends it.
+    cfg["profiles"]["default"]["temporary_allows"] = json!({"self_service": true, "max_duration": "24h"});
     let env = start(cfg, |_| {}).await;
     set_bundles(
         env.edge(),
@@ -4051,6 +4052,8 @@ async fn firewall_ensure_covers_every_answer_with_addresses() {
     cfg["profiles"]["default"]["forward_zones"] = json!(["corp"]);
     cfg["profiles"]["default"]["allow"] = json!(["ok"]);
     cfg["profiles"]["default"]["block"] = json!(["rw", "hosts"]);
+    // The allow is one its profile permits, so no re-check ends it.
+    cfg["profiles"]["default"]["temporary_allows"] = json!({"self_service": true, "max_duration": "24h"});
     cfg["forward_zones"] = json!({"corp": {"zone": "corp.example", "group": "corp"}});
     let env = start(cfg, |_| {}).await;
     set_bundles(

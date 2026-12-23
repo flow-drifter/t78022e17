@@ -463,12 +463,14 @@ mod tests {
     /// proxy the config no longer names holds nothing.
     #[tokio::test]
     async fn an_unreachable_proxy_holds_its_condition_until_it_is_reached() {
+        use picket_proxy::testkit::ports::bind_shared;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let conditions = conditions();
         let routes = Routes::new(Arc::clone(&conditions));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
+        // Bound but not listening: connections are refused, and nothing else gets the port, also
+        // after the server below has closed.
+        let port = bind_shared("127.0.0.1:0".parse().unwrap());
+        let addr = port.local_addr().unwrap();
         routes.configure(&proxies(serde_json::json!({
             "p": {"protocol": "http", "address": addr.to_string()},
         })));
@@ -479,7 +481,7 @@ mod tests {
         let held = || conditions.is_set(condition_kind::PROXY_UNREACHABLE, Some("p"));
         assert!(held());
         // Back, refusing the port: it answered, so it is reachable.
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let listener = bind_shared(addr).listen(16).unwrap();
         let server = tokio::spawn(async move {
             for reply in [&b"HTTP/1.1 403 Forbidden\r\n\r\n"[..], b"HTTP/1.1 200 OK\r\n\r\n"] {
                 let (mut c, _) = listener.accept().await.unwrap();
@@ -615,10 +617,10 @@ mod tests {
         assert_eq!(state, ProxyProbeState::Unavailable);
         assert!(reason.is_some());
 
-        // Connection refusal on a closed local port is an actual failed connection (Unreachable).
-        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // A refused connection (the port is bound, but doesn't listen) is an actual failed
+        // connection (Unreachable).
+        let closed = picket_proxy::testkit::ports::closed_port();
         let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
         let plain_closed: Proxy = serde_json::from_value(serde_json::json!({
             "protocol": "http",
             "address": closed_addr.to_string(),

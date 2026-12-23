@@ -1,4 +1,5 @@
-//! Test fixtures (feature `testkit`): an mTLS relay on loopback. Local benign fixtures only.
+//! Test fixtures (feature `testkit`): an mTLS relay on loopback, and ports that stay a test's own
+//! ([`ports`]). Local benign fixtures only.
 
 #![allow(clippy::expect_used, reason = "a test double: a failure is the test's report")]
 
@@ -11,6 +12,8 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::MtlsTunnel;
+
+pub mod ports;
 
 /// An mTLS relay on loopback (#327): TLS 1.3, its own certificate for `relay.test` and
 /// 127.0.0.1, requiring the client certificate it issued, and forwarding each session to `to`.
