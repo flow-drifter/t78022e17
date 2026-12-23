@@ -885,6 +885,8 @@ pub struct Convergence {
     held_revocations: Option<Arc<Requests>>,
     /// The active config's exact bytes until both its file and state entry are durable.
     pending_write: Option<(String, Arc<Vec<u8>>)>,
+    /// The files only the config stored before needed are still to go.
+    clean_up: bool,
     /// The object whose contents fully run.
     converged: Option<String>,
     /// An object that can't be built: not retried until core sends another, or has a file it
@@ -935,6 +937,7 @@ impl Convergence {
             latest: None,
             held_revocations: None,
             pending_write: None,
+            clean_up: false,
             converged: None,
             failed: None,
             lost: None,
@@ -1779,12 +1782,11 @@ impl Convergence {
                 // A cold start may have fallen back to a previous entry. When a staged assignment
                 // was committed with this activation, both the config file and `state.json` entry
                 // were already persisted together in the same transaction.
-                if (config_changed && target.assignment.is_none())
-                    || edge.state.get().configs.first().is_none_or(|c| c.hash != f.hash)
-                {
-                    self.pending_write = Some((f.hash.clone(), Arc::clone(&f.canonical)));
-                    self.ensure_persisted().await;
-                }
+                // Either way an earlier config's write that still waits is off: this one runs.
+                let store = (config_changed && target.assignment.is_none())
+                    || edge.state.get().configs.first().is_none_or(|c| c.hash != f.hash);
+                self.pending_write = store.then(|| (f.hash.clone(), Arc::clone(&f.canonical)));
+                self.ensure_persisted().await;
                 if config_changed {
                     edge.logs.event(
                         event_kind::ACTIVATED,
@@ -2132,12 +2134,17 @@ impl Convergence {
     }
 
     async fn ensure_persisted(&mut self) {
-        let Some((hash, bytes)) = self.pending_write.clone() else {
-            return;
-        };
-        match self.persist(hash, bytes).await {
-            Ok(()) => self.pending_write = None,
-            Err(e) => tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e)),
+        if let Some((hash, bytes)) = self.pending_write.clone() {
+            match self.persist(hash, bytes).await {
+                Ok(()) => {
+                    self.pending_write = None;
+                    self.clean_up = true;
+                }
+                Err(e) => tracing::warn!("persisting config: {}", crate::diag::cap_chain(&e)),
+            }
+        }
+        if self.clean_up {
+            self.clean_up = !self.edge.bundles.config_stored(&self.edge).await;
         }
     }
 }

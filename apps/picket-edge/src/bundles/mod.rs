@@ -3013,18 +3013,23 @@ impl BundleManager {
         };
         // A cold part loaded for one of them goes too.
         self.unload_bundles(edge, &unused).await;
-        // A query may still hold a version the attempt published and replaced, reading page files
-        // that go now: the undo waited only for the versions it replaced itself.
+        // Verdict-set files it fetched for heads that never went live: the record names only
+        // committed sets, so the sweep deletes them (bundle heads it started stay in the record,
+        // their files kept for a later config).
+        self.gc_after_readers(edge).await;
+    }
+
+    /// [`Self::gc`] outside an activation that went live. A query may still hold a version an
+    /// attempt published and replaced, reading page files that go now: the undo waited only for
+    /// the versions it replaced itself.
+    async fn gc_after_readers(&self, edge: &LockedEdge<'_>) {
         let serving = edge.active().bundles.clone();
         let held = self.cold_readers(&serving, &serving);
         drop(serving);
         if !held.is_empty() {
-            self.wait_all_freed(edge, held, "the versions the refused activation replaced")
+            self.wait_all_freed(edge, held, "the versions a failed activation replaced")
                 .await;
         }
-        // Verdict-set files it fetched for heads that never went live: the record names only
-        // committed sets, so the sweep deletes them (bundle heads it started stay in the record,
-        // their files kept for a later config).
         self.gc(edge).await;
     }
 
@@ -3461,12 +3466,16 @@ impl BundleManager {
         // its config in `state.json` right below, so they are saved first: a stop between the two
         // still starts the running config, whose own heads and files the record keeps until the
         // config swap.
-        self.lock_record().push_config(ConfigMaps {
-            hash: t.config_hash.clone(),
-            object: t.object_id.clone(),
-            bundles: stored.clone(),
-            verdict_sets: cfg.verdict_sets.clone(),
-        });
+        let on_disk = edge.state.get();
+        self.lock_record().push_config(
+            ConfigMaps {
+                hash: t.config_hash.clone(),
+                object: t.object_id.clone(),
+                bundles: stored.clone(),
+                verdict_sets: cfg.verdict_sets.clone(),
+            },
+            on_disk.configs.first().map(|c| c.hash.as_str()),
+        );
         if t.assignment.is_some() {
             self.persist(edge).await;
         }
@@ -7000,8 +7009,8 @@ impl BundleManager {
     /// edge-unifi.md §1). Needed: each head the running config serves (what a start from disk
     /// loads, even while a newer config has moved a bundle on). Also, when they can be had: every
     /// other recorded head (active, which a start falls back to when the stored head loads from
-    /// neither the store nor core; previous and held, #153 §3.7) and each bundle's head in
-    /// memory.
+    /// neither the store nor core; previous and held, #153 §3.7), the heads of the config
+    /// `state.json` names while it isn't the running one, and each bundle's head in memory.
     fn heads_to_keep(&self, edge: &Edge) -> Vec<(String, String, bool)> {
         let mut out: Vec<(String, String, bool)> = Vec::new();
         let mut add = |b: &str, h: &str, need: bool| {
@@ -7014,11 +7023,15 @@ impl BundleManager {
             }
         };
         let running = edge.active().config.clone();
+        let stored = self.stored_config(edge);
         let r = self.lock_record();
         if let Some(c) = &running {
             for (b, h) in &c.bundles {
                 add(b, h, true);
             }
+        }
+        for (b, h) in stored.iter().flat_map(|c| &c.bundles) {
+            add(b, h, false);
         }
         for (b, e) in &r.heads {
             for h in e.heads() {
@@ -7222,15 +7235,42 @@ impl BundleManager {
             return;
         }
         let ab = edge.active().bundles.clone();
+        let stored = self.stored_config(edge);
         if let Err(e) = edge
-            .blocking(move |mgr, storage| mgr.gc_files(&ab, storage))
+            .blocking(move |mgr, storage| mgr.gc_files(&ab, stored.as_ref(), storage))
             .await
         {
             tracing::warn!("collecting unused bundle files: {e}");
         }
     }
 
-    fn gc_files(&self, ab: &ActiveBundles, storage: &Storage) {
+    /// The clean-up an activation left until `state.json` names the config it made live: the
+    /// files of the config it named before. False while a revert is pending, which may still
+    /// need files the running bundles don't.
+    pub(crate) async fn config_stored(&self, edge: &Edge) -> bool {
+        let edge = &self.lock_edge(edge).await;
+        if self.journal_pending() {
+            return false;
+        }
+        self.gc_after_readers(edge).await;
+        true
+    }
+
+    /// The config `state.json` names first, which a restart runs, unless it is the running one:
+    /// the running one isn't stored yet (the write comes after the activation, and may fail), or
+    /// a start from disk couldn't run the newest.
+    fn stored_config(&self, edge: &Edge) -> Option<ConfigMaps> {
+        let state = edge.state.get();
+        let first = &state.configs.first()?.hash;
+        if edge.active().config_hash.as_ref() == Some(first) {
+            return None;
+        }
+        self.lock_record().maps_for(first).cloned()
+    }
+
+    /// Deletes the files that neither the record, the running bundles and sets (`ab`) nor the
+    /// config a restart runs (`stored`) need.
+    fn gc_files(&self, ab: &ActiveBundles, stored: Option<&ConfigMaps>, storage: &Storage) {
         // It may delete a file a later head names again: placed files are checked again.
         self.placed_lock().files.clear();
         let r = self.lock_record().clone();
@@ -7238,6 +7278,12 @@ impl BundleManager {
         let mut kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (bundle, h) in &r.heads {
             kept.insert(bundle.clone(), h.heads().into_iter().cloned().collect());
+        }
+        for (bundle, h) in stored.iter().flat_map(|c| &c.bundles) {
+            let heads = kept.entry(bundle.clone()).or_default();
+            if !heads.contains(h) {
+                heads.push(h.clone());
+            }
         }
         for (k, b) in &ab.bundles {
             for v in std::iter::once(&**b).chain(b.previous().map(|p| &**p)) {
@@ -7311,23 +7357,26 @@ impl BundleManager {
         let mut keep_vheads: HashMap<String, HashSet<String>> = HashMap::new();
         let mut keep_vblobs: HashMap<String, HashSet<String>> = HashMap::new();
         if let Some(vr) = &vroot {
-            for (p, s) in &r.sets {
-                for hid in std::iter::once(&s.active).chain(s.previous.iter()) {
-                    keep_vheads.entry(p.clone()).or_default().insert(hid.clone());
-                    let parsed =
-                        crate::fsutil::read_nofollow_bounded(&store::head_path(vr, p, hid), store::MAX_HEAD)
-                            .ok()
-                            .and_then(|b| picket_bundle::verdict::VerdictHead::from_bytes(&b).ok());
-                    match parsed {
-                        Some(h) => {
-                            let e = keep_vblobs.entry(p.clone()).or_default();
-                            e.insert(h.base.clone());
-                            e.insert(h.manifest.base_idx.blake3.clone());
-                            e.extend(h.deltas.iter().map(|d| d.blake3.clone()));
-                        }
-                        None => {
-                            keep_vblobs.entry(p.clone()).or_default().insert("*".into());
-                        }
+            let recorded = r.sets.iter().flat_map(|(p, s)| {
+                std::iter::once(&s.active)
+                    .chain(s.previous.iter())
+                    .map(move |h| (p, h))
+            });
+            for (p, hid) in recorded.chain(stored.iter().flat_map(|c| &c.verdict_sets)) {
+                keep_vheads.entry(p.clone()).or_default().insert(hid.clone());
+                let parsed =
+                    crate::fsutil::read_nofollow_bounded(&store::head_path(vr, p, hid), store::MAX_HEAD)
+                        .ok()
+                        .and_then(|b| picket_bundle::verdict::VerdictHead::from_bytes(&b).ok());
+                match parsed {
+                    Some(h) => {
+                        let e = keep_vblobs.entry(p.clone()).or_default();
+                        e.insert(h.base.clone());
+                        e.insert(h.manifest.base_idx.blake3.clone());
+                        e.extend(h.deltas.iter().map(|d| d.blake3.clone()));
+                    }
+                    None => {
+                        keep_vblobs.entry(p.clone()).or_default().insert("*".into());
                     }
                 }
             }
