@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use anyhow::Result;
+use picket_bundle::compile::takes_part;
 use picket_rules::ip::IpRange;
 use picket_rules::{Flags, Kind, Rule, RuleName};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -259,8 +260,9 @@ pub fn empty_resolved_coverage(archive_blake3: &str) -> ResolvedCoverage {
     }
 }
 
-/// Loads `rev_key`'s live rules after resolving `$badfilter` suppressors so cancelled rules and
-/// `$badfilter` rules themselves never appear in coverage details.
+/// Loads `rev_key`'s live rules after resolving `$badfilter` suppressors, so cancelled rules and the
+/// `$badfilter` rules that don't rewrite never appear in coverage details. A feed's own exceptions
+/// stay: they are the reason a block above them is narrowed.
 fn active_key_rows(view: &View<'_>, c: &Connection, rev_key: &str, bad: &mut u64) -> Vec<Row> {
     let Ok(rows) = view.key_rules(c, rev_key, bad) else {
         return Vec::new();
@@ -269,7 +271,7 @@ fn active_key_rows(view: &View<'_>, c: &Connection, rev_key: &str, bad: &mut u64
     rows.into_iter()
         .enumerate()
         .filter(|(idx, row)| {
-            !row.rule.is_badfilter()
+            (!row.rule.is_badfilter() || row.rule.is_rewrite())
                 && !matches!(
                     effects.get(*idx),
                     Some(picket_rules::badfilter::BadfilterEffect::Removed { .. })
@@ -408,7 +410,7 @@ fn collect_pattern_rows(
     };
     let effects = badfilter_effects(v.spec.isolates_feeds(), &pat_rows);
     for (idx, row) in pat_rows.iter().enumerate() {
-        if row.rule.is_badfilter()
+        if !takes_part(v.spec.rules_action(), v.spec.isolates_feeds(), &row.rule)
             || matches!(
                 effects.get(idx),
                 Some(picket_rules::badfilter::BadfilterEffect::Removed { .. })
@@ -788,7 +790,7 @@ fn process_ip_row(
     sid_index: &mut SidTargetIndex,
     acc: &mut CoverageAccumulator,
 ) {
-    if row.rule.is_badfilter()
+    if !takes_part(v.spec.rules_action(), v.spec.isolates_feeds(), &row.rule)
         || (ctx.purpose == BundlePurpose::Block && row.rule.flags.intersects(Flags::ALL_ALLOW))
     {
         return;
