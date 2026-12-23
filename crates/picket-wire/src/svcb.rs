@@ -327,4 +327,36 @@ mod tests {
         assert!(rdata_facts(rtype::HTTPS, &[0, 1]).is_none());
         assert!(rdata_facts(rtype::A, &[1, 2, 3, 4]).is_none());
     }
+
+    #[test]
+    fn rewrite_rdata_takes_every_parameter() {
+        let p = |v: &[(&str, &str)]| {
+            v.iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect::<Vec<_>>()
+        };
+        let all = [
+            ("mandatory", "alpn,no-default-alpn,port,ipv4hint,ech,ipv6hint"),
+            ("alpn", "h2"),
+            ("no-default-alpn", ""),
+            ("port", "443"),
+            ("ipv4hint", "192.0.2.1"),
+            ("ech", "AAEC"),
+            ("ipv6hint", "2001:db8::1"),
+        ];
+        let want = svcb_rdata(
+            1,
+            "pool.example",
+            &[
+                (0, vec![0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6]),
+                (1, b"\x02h2".to_vec()),
+                (2, vec![]),
+                (3, vec![1, 187]),
+                (4, a("192.0.2.1")),
+                (5, vec![0, 1, 2]),
+                (6, aaaa("2001:db8::1")),
+            ],
+        );
+        assert_eq!(rewrite_rdata(1, "pool.example.", &p(&all)), Some(want));
+    }
 }

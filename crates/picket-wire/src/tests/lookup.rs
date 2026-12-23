@@ -134,6 +134,8 @@ fn detail_text_escaping() {
     assert_eq!(detail_text("aé".as_bytes(), 2), "a");
     assert_eq!(detail_text("aé".as_bytes(), 3), "aé");
     assert_eq!(detail_text("\u{85}".as_bytes(), 8), "\\194\\133");
+    // Continuation bytes alone: the cut finds no character to stop at.
+    assert_eq!(detail_text(&[0x80; 65], 64), "");
 
     // From an answer: the facts keep the whole text; the detail is cut.
     let payload = [&[0u8, 17][..], &text].concat();

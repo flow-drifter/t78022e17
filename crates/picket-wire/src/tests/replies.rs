@@ -1092,3 +1092,12 @@ fn padded_hits_and_error_replies() {
         .unwrap();
     assert!(n < 100);
 }
+
+#[test]
+fn extended_rcode_without_opt_is_servfail() {
+    let q = check_query(&Msg::query(7, "a.example", rtype::A).build()).unwrap();
+    let mut buf = [0u8; 512];
+    let r = write_rcode(&mut buf, &q.reply_to(Transport::Udp, 1232), rcode::BADVERS, &[]).unwrap();
+    assert_eq!(u16::from(buf[3] & 0x0F), rcode::SERVFAIL);
+    assert_eq!(r.len, 12 + q.question().len());
+}

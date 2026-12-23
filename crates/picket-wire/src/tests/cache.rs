@@ -1455,3 +1455,16 @@ fn served_ttls_from_the_facts_match_the_reply() {
         }
     }
 }
+
+#[test]
+fn logged_wire_keeps_the_cd_bit() {
+    for cd in [false, true] {
+        let mut m = Msg::with_flags(ID, 0x81, if cd { 0x90 } else { 0x80 });
+        m.question(&n("a.example"), rtype::A, 1);
+        m.rr(1, &ptr(12), rtype::A, 60, &a("192.0.2.1"));
+        let sent = sent_for(ID, "a.example", rtype::A);
+        let s = check_answer(&m.build(), &sent.sent(), &AnswerLimits::default()).unwrap();
+        let v = CacheValue::from_logged_wire(s.wire(), SystemTime::UNIX_EPOCH, Instant::now()).unwrap();
+        assert_eq!(v.cd(), cd);
+    }
+}

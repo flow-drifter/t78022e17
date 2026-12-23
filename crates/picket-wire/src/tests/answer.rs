@@ -414,13 +414,20 @@ fn ambiguous_chains() {
     );
 
     // Two DNAMEs that both apply.
-    let mut m = Msg::response(ID, "x.a.example", rtype::A, 0);
-    m.rr(1, &n("example"), rtype::DNAME, 60, &n("one.net"));
-    m.rr(1, &n("a.example"), rtype::DNAME, 60, &n("two.net"));
-    assert_eq!(
-        check(&m, "x.a.example", rtype::A).unwrap_err(),
-        Invalid::AmbiguousChain
-    );
+    for (owner, target) in [
+        ("a.example", "two.net"),
+        ("a.example", "one.net"),
+        ("example", "two.net"),
+    ] {
+        let mut m = Msg::response(ID, "x.a.example", rtype::A, 0);
+        m.rr(1, &n("example"), rtype::DNAME, 60, &n("one.net"));
+        m.rr(1, &n(owner), rtype::DNAME, 60, &n(target));
+        assert_eq!(
+            check(&m, "x.a.example", rtype::A).unwrap_err(),
+            Invalid::AmbiguousChain,
+            "{owner} {target}"
+        );
+    }
 }
 
 /// build-and-test.md §5 "Edge pipeline": a DNAME with a compressed target (invalid) and one
@@ -1235,11 +1242,12 @@ fn nsec_bitmaps_checked() {
     let name_len = n("z.example.com").len();
     let cases: Vec<(Vec<u8>, bool)> = vec![
         (good.clone(), true),
+        (nsec("z.example.com", &[1, 255]), true), // a full block of 32
         ([&good[..name_len], &[0, 0][..]].concat(), false), // empty block
         ([&good[..name_len], &[0, 33][..], &[0u8; 33][..]].concat(), false), // over 32
         ([&good[..name_len], &[0, 4, 0x40][..]].concat(), false), // short block
         ([&good[..name_len], &[1, 1, 0x40, 0, 1, 0x40][..]].concat(), false), // unordered
-        (good[..name_len].to_vec(), true),                  // no bitmap at all
+        (good[..name_len].to_vec(), true),        // no bitmap at all
     ];
     for (data, ok) in cases {
         let mut m = Msg::response(ID, "nope.example.com", rtype::A, 3);
@@ -1794,4 +1802,119 @@ fn qclass_any_keeps_records_of_every_class() {
     assert_eq!(ans.facts.addrs.len(), 1);
     assert!(ans.facts.negative.is_none());
     super::differential::assert_facts_match_domain(ans.wire(), &ans.facts);
+}
+
+#[test]
+fn rrset_at_the_limit_passes_beside_other_records() {
+    let mut m = Msg::response(ID, "www.example", rtype::A, 0);
+    m.rr(1, &ptr(12), rtype::CNAME, 60, &n("pool.example"));
+    m.rr(1, &n("pool.example"), rtype::A, 60, &a("192.0.2.1"));
+    m.rr(1, &n("pool.example"), rtype::A, 60, &a("192.0.2.2"));
+    let s = check_limited(&m, "www.example", rtype::A, 2).unwrap();
+    assert_eq!(s.facts.addrs.len(), 2);
+}
+
+#[test]
+fn each_dname_gets_only_its_own_cname() {
+    let mut m = Msg::response(ID, "a.old.example", rtype::A, 0);
+    m.rr(1, &n("old.example"), rtype::DNAME, 60, &n("mid.example"));
+    m.rr(1, &n("mid.example"), rtype::DNAME, 60, &n("new.example"));
+    m.rr(1, &n("a.new.example"), rtype::A, 60, &a("192.0.2.1"));
+    let s = check(&m, "a.old.example", rtype::A).unwrap();
+    let owners: Vec<_> = decode(s.wire())
+        .answers
+        .iter()
+        .map(|r| r.name.to_ascii())
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            "old.example.",
+            "a.old.example.",
+            "mid.example.",
+            "a.mid.example.",
+            "a.new.example."
+        ]
+    );
+}
+
+#[test]
+fn unrelated_dnames_are_dropped() {
+    // A DNAME at the question name says nothing about an A question.
+    let mut m = Msg::response(ID, "a.example", rtype::A, 0);
+    m.rr(1, &ptr(12), rtype::DNAME, 60, &n("elsewhere.net"));
+    m.rr(1, &ptr(12), rtype::A, 60, &a("192.0.2.1"));
+    let s = check(&m, "a.example", rtype::A).unwrap();
+    assert_eq!(
+        (s.removed.unexpected_type, decode(s.wire()).answers.len()),
+        (1, 1)
+    );
+    // A question for DNAME takes only the one at its name.
+    let mut m = Msg::response(ID, "a.example", rtype::DNAME, 0);
+    m.rr(1, &ptr(12), rtype::DNAME, 60, &n("b.example"));
+    m.rr(1, &n("bank.test"), rtype::DNAME, 60, &n("evil.test"));
+    let s = check(&m, "a.example", rtype::DNAME).unwrap();
+    assert_eq!(
+        (s.removed.out_of_bailiwick, decode(s.wire()).answers.len()),
+        (1, 1)
+    );
+}
+
+#[test]
+fn cname_nodata_is_negative_and_cached() {
+    let mut m = Msg::response(ID, "www.example", rtype::CNAME, 0);
+    m.rr(
+        2,
+        &n("example"),
+        rtype::SOA,
+        300,
+        &soa(&n("ns.example"), &n("h.example"), 1, 60),
+    );
+    let s = check(&m, "www.example", rtype::CNAME).unwrap();
+    assert_eq!(s.facts.negative, Some(Negative::Nodata));
+    assert_eq!((s.facts.soa, s.facts.cache_ttl), (true, Some(60)));
+}
+
+#[test]
+fn authority_signatures_need_a_kept_rrset() {
+    let mut m = Msg::response(ID, "www.example", rtype::A, 0);
+    m.rr(
+        2,
+        &n("example"),
+        rtype::SOA,
+        300,
+        &soa(&n("ns.example"), &n("h.example"), 1, 60),
+    );
+    m.rr(
+        2,
+        &n("example"),
+        rtype::RRSIG,
+        300,
+        &rrsig(rtype::SOA, 1, 300, "example"),
+    );
+    m.rr(
+        2,
+        &n("example"),
+        rtype::RRSIG,
+        300,
+        &rrsig(rtype::NS, 1, 300, "example"),
+    );
+    m.rr(
+        2,
+        &n("other.test"),
+        rtype::RRSIG,
+        300,
+        &rrsig(rtype::SOA, 1, 300, "other.test"),
+    );
+    let s = check(&m, "www.example", rtype::A).unwrap();
+    assert_eq!((s.removed.authority, decode(s.wire()).authorities.len()), (2, 2));
+}
+
+#[test]
+fn maximum_ttl_is_not_zero() {
+    for (ttl, want) in [(i32::MAX as u32, Some(i32::MAX as u32)), (1 << 31, None)] {
+        let mut m = Msg::response(ID, "a.example", rtype::A, 0);
+        m.rr(1, &ptr(12), rtype::A, ttl, &a("192.0.2.1"));
+        assert_eq!(check(&m, "a.example", rtype::A).unwrap().facts.cache_ttl, want);
+    }
 }

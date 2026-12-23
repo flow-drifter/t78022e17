@@ -362,7 +362,9 @@ mod tests {
         assert_eq!(rtype_from_text("HTTPS"), Some(65));
         assert_eq!(rtype_from_text("TYPE65"), Some(65));
         assert_eq!(rtype_from_text("type1234"), Some(1234));
+        assert_eq!(rtype_from_text("TYPE65280"), Some(65_280));
         assert_eq!(rtype_from_text("TYPE65536"), None);
+        assert_eq!(rtype_from_text("TYPE000065"), None);
         assert_eq!(rtype_from_text("TYPE"), None);
         assert_eq!(rtype_from_text("TYPE+1"), None);
         assert_eq!(rtype_from_text("BOGUS"), None);
