@@ -157,7 +157,7 @@ impl TestServer {
                             hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                                 let handler = handler.clone();
                                 let seen = seen.clone();
-                                async move { Ok::<_, Infallible>(serve(req, &handler, &seen).await) }
+                                async move { serve(req, &handler, &seen).await }
                             });
                         let conn = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new());
                         tokio::select! {
@@ -202,13 +202,15 @@ impl TestServer {
 
 type BoxBody = http_body_util::combinators::UnsyncBoxBody<Bytes, Infallible>;
 
+/// Answers `req` with `handler` and records it. An error, and neither of the two, when its body
+/// breaks off: the client is gone, and the part that arrived isn't what it asked.
 async fn serve(
     req: hyper::Request<hyper::body::Incoming>,
     handler: &Handler,
     seen: &Arc<Mutex<Vec<Seen>>>,
-) -> hyper::Response<BoxBody> {
+) -> Result<hyper::Response<BoxBody>, hyper::Error> {
     let (parts, body) = req.into_parts();
-    let body = body.collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+    let body = body.collect().await?.to_bytes();
     let host = parts
         .uri
         .authority()
@@ -276,8 +278,8 @@ async fn serve(
             BodyExt::boxed_unsync(StreamBody::new(stream))
         }
     };
-    b.body(body)
-        .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new()).boxed_unsync()))
+    Ok(b.body(body)
+        .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new()).boxed_unsync())))
 }
 
 /// A test CA and a leaf for `hosts`, signed by it.
@@ -342,4 +344,60 @@ pub fn tar(entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
     }
     out.resize(out.len() + 1024, 0);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    const HOST: &str = "lists.example";
+
+    /// Posts `body`, declared as 5 bytes long, on a connection of its own, and waits for the server to
+    /// close it: it has then finished with the request. A shorter body breaks off there.
+    async fn post(srv: &TestServer, body: &str) {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(srv.root_der.clone().into()).unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let tcp = tokio::net::TcpStream::connect(srv.addr).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))
+            .connect(HOST.try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        let head =
+            format!("POST / HTTP/1.1\r\nhost: {HOST}\r\nconnection: close\r\ncontent-length: 5\r\n\r\n");
+        tls.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        if body.len() < 5 {
+            tls.shutdown().await.unwrap();
+        }
+        // The server may close without a TLS close, which reads as an error.
+        let mut reply = Vec::new();
+        let closed = tokio::time::timeout(Duration::from_secs(60), tls.read_to_end(&mut reply)).await;
+        assert!(closed.is_ok(), "the server closes the connection");
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_body_breaks_off_reaches_no_handler() {
+        let handled = Arc::new(Mutex::new(Vec::new()));
+        let h = handled.clone();
+        let srv = TestServer::start(&[HOST], move |s| {
+            h.lock().unwrap().push(s.body.clone());
+            Reply::ok("ok")
+        })
+        .await;
+        post(&srv, "who").await;
+        assert!(handled.lock().unwrap().is_empty(), "{handled:?}");
+        assert!(srv.seen().is_empty(), "{:?}", srv.seen());
+
+        post(&srv, "whole").await;
+        assert_eq!(*handled.lock().unwrap(), ["whole"]);
+        assert_eq!(srv.seen().len(), 1);
+    }
 }

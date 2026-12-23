@@ -431,12 +431,7 @@ mod tests {
                 tokio::spawn(async move {
                     let Ok(tls) = acc.accept(c).await else { return };
                     let svc = hyper::service::service_fn(move |req: Request<Incoming>| async move {
-                        let mut body = req
-                            .into_body()
-                            .collect()
-                            .await
-                            .map(|b| b.to_bytes().to_vec())
-                            .unwrap_or_default();
+                        let mut body = req.into_body().collect().await?.to_bytes().to_vec();
                         if !answers(n) {
                             // Stops answering, but keeps the connection open (and acks pings).
                             tokio::time::sleep(Duration::from_secs(3600)).await;
@@ -444,7 +439,7 @@ mod tests {
                         if body.len() > 2 {
                             body[2] |= 0x80;
                         }
-                        Ok::<_, std::convert::Infallible>(
+                        Ok::<_, hyper::Error>(
                             hyper::Response::builder()
                                 .status(200)
                                 .header("content-type", DNS_MESSAGE)

@@ -854,12 +854,7 @@ pub async fn doh_server(
                     async move {
                         use http_body_util::BodyExt;
                         let path = req.uri().path().to_string();
-                        let body = req
-                            .into_body()
-                            .collect()
-                            .await
-                            .map(|b| b.to_bytes())
-                            .unwrap_or_default();
+                        let body = req.into_body().collect().await?.to_bytes();
                         let q = Message::from_vec(&body).unwrap();
                         paths.lock().unwrap().push(format!(
                             "{path} cd={} do={}",
@@ -875,7 +870,7 @@ pub async fn doh_server(
                         let mut a = world.answer_message(query.name(), query.query_type());
                         a.metadata.id = q.metadata.id;
                         let out = a.to_vec().unwrap();
-                        Ok::<_, std::convert::Infallible>(
+                        Ok::<_, hyper::Error>(
                             hyper::Response::builder()
                                 .header("content-type", "application/dns-message")
                                 .body(http_body_util::Full::new(bytes::Bytes::from(out)))
