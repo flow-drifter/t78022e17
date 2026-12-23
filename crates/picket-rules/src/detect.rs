@@ -82,24 +82,23 @@ fn is_utf8(sample: &[u8]) -> bool {
 }
 
 /// Whether a sample that isn't UTF-8 can be a list with some text in another encoding, for the line
-/// scan to judge. Binary data has control characters, but for a PDF whose streams aren't compressed,
-/// and lists hardly ever have lines that start with `<`, as a web page does. The scan can't tell:
-/// Adblock reads most lines.
+/// scan to judge. Binary data has control characters, but for a PDF whose streams aren't compressed.
+/// The scan can't tell: Adblock reads most lines.
 fn is_legacy_text(text: &str) -> bool {
     !text.trim_start().starts_with("%PDF-")
         && !text.contains(|c: char| c.is_ascii_control() && !c.is_ascii_whitespace())
-        && !text.lines().any(|l| l.trim_start().starts_with('<'))
 }
 
+/// A web page or XML: text that starts with `<` and has a line that starts with one of a page's own
+/// tags, which may follow a comment or a title. A list that holds a page further on starts otherwise.
 fn looks_html_or_xml(text: &str) -> bool {
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    let prefix: String = trimmed.chars().take(64).collect();
-    let lower = prefix.to_ascii_lowercase();
-    lower.starts_with("<!doctype html")
-        || lower.starts_with("<html")
-        || lower.starts_with("<?xml")
-        || lower.starts_with("<head")
-        || lower.starts_with("<body")
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    let is_page_tag = |line: &str| {
+        ["<!doctype html", "<html", "<?xml", "<head", "<body"]
+            .iter()
+            .any(|tag| line.get(..tag.len()).is_some_and(|l| l.eq_ignore_ascii_case(tag)))
+    };
+    text.starts_with('<') && text.lines().any(|l| is_page_tag(l.trim_start()))
 }
 
 /// A row of a hosts file: an address and at least one name, as the Hosts parser reads them.
@@ -166,6 +165,67 @@ fn has_adblock_only_syntax_outside_comments(line: &str) -> bool {
     plain_value(line).is_none() && has_adblock_only_syntax(line)
 }
 
+/// A line of a web page's styles or scripts, by its end. No list has many of these.
+fn is_code(line: &str) -> bool {
+    line.ends_with(['{', '}', ';'])
+}
+
+/// A line that hardly anything but a list has: one that starts with an address or a domain name, a
+/// Suricata rule, a part of an address (`/ads/`, `&ad_box=`), or one with Adblock syntax. Adblock
+/// reads nearly any text as a rule, so its reading a line says little. A name without a dot
+/// (`Forbidden`) may be a word.
+fn is_list_line(line: &str) -> bool {
+    // `.error` is a style's selector, as well as a name.
+    let is_dotted = |name: &str| name.trim_matches('.').contains('.') && is_plain_token(name);
+    let is_value = |v: &str| address(v).is_some() || is_dotted(v);
+    if line.starts_with("||")
+        || line.starts_with("@@")
+        || is_hosts_mapping_line(line)
+        || crate::browser::parse_cosmetic(line).is_some()
+        || parse_original_signature(line).is_some()
+    {
+        return true;
+    }
+    let rule = classify::strip_end_comment(line);
+    let one_word = !rule.contains(char::is_whitespace) && rule.contains(char::is_alphanumeric);
+    // `/adtech;` too, which is no code.
+    if one_word && rule.starts_with(['/', '?', '|']) {
+        return true;
+    }
+    // `ul.nav #main {` is no name with a comment, but `ads.example ; Tracking;` is one.
+    if line.ends_with(['{', '}', ',']) {
+        return false;
+    }
+    if plain_value(line).is_some_and(is_value) {
+        return true;
+    }
+    if is_code(line) {
+        return false;
+    }
+    let first = line.split_whitespace().next().unwrap_or("");
+    // Without a port or a path.
+    let host = first.split([':', '/']).next().unwrap_or("");
+    if is_value(first) || is_dotted(host) {
+        return true;
+    }
+    // `images/ads`, but not `nginx/1.24.0`.
+    let path = rule
+        .split_once('/')
+        .is_some_and(|(_, rest)| rest.starts_with(char::is_alphabetic));
+    // Text and scripts have Adblock's signs too, but with spaces, or by themselves.
+    one_word
+        && !rule.ends_with(['(', ')', ':'])
+        && (path
+            || rule.starts_with(['&', '-', '_'])
+            || rule.contains("://")
+            || has_adblock_only_syntax(rule))
+}
+
+/// A line of words: more than one, and neither a [`plain_value`] nor anything of Adblock's.
+fn is_prose(line: &str) -> bool {
+    line.contains(char::is_whitespace) && plain_value(line).is_none() && !has_adblock_only_syntax(line)
+}
+
 /// A `####` banner: only `#`s, which no list means as a rule (as a cosmetic rule its selector would
 /// be `#`s).
 fn is_hash_banner(line: &str) -> bool {
@@ -221,6 +281,14 @@ struct LineStats {
     /// The other lines, comments among them, but for blank ones.
     readable: usize,
     rule_lines: usize,
+    /// Whether an [`is_list_line`] was among `rule_lines`.
+    list: bool,
+    /// The lines of a web page, which start with `<`, among `rule_lines`.
+    markup: usize,
+    /// Those among `unreadable`.
+    unreadable_markup: usize,
+    /// The [`is_prose`] and [`is_code`] lines among `rule_lines`, counted until there is a list line.
+    prose: usize,
     suricata_ok: usize,
     hosts_ok: usize,
     plain_ok: usize,
@@ -271,7 +339,12 @@ fn scan_line_stats<R: BufRead>(mut reader: R, max_rules: Option<usize>) -> io::R
             ReadLine::Eof => break,
             ReadLine::Line => match std::str::from_utf8(&buf) {
                 Ok(line) => s.count(line.trim_start_matches('\u{feff}').trim()),
-                Err(_) => s.unreadable = s.unreadable.saturating_add(1),
+                Err(_) => {
+                    s.unreadable = s.unreadable.saturating_add(1);
+                    if buf.trim_ascii_start().starts_with(b"<") {
+                        s.unreadable_markup = s.unreadable_markup.saturating_add(1);
+                    }
+                }
             },
             // No format reads it.
             ReadLine::TooLong => s.rule_lines = s.rule_lines.saturating_add(1),
@@ -296,6 +369,14 @@ impl LineStats {
         }
         let add = |n: &mut usize| *n = n.saturating_add(1);
         add(&mut self.rule_lines);
+        if line.starts_with('<') {
+            add(&mut self.markup);
+        } else if !self.list {
+            self.list = is_list_line(line);
+            if !self.list && (is_prose(classify::strip_end_comment(line)) || is_code(line)) {
+                add(&mut self.prose);
+            }
+        }
         if parse_original_signature(line).is_some() {
             add(&mut self.suricata_ok);
         }
@@ -335,9 +416,23 @@ impl LineStats {
         }
     }
 
+    /// Whether this is a web page or a message, which Adblock would read: mostly markup, or mostly
+    /// markup, code and prose without anything that only a list has. A list may have some of either.
+    fn is_page(&self) -> bool {
+        let lines = self.rule_lines.saturating_add(self.unreadable_markup);
+        let markup = self.markup.saturating_add(self.unreadable_markup);
+        let most = |n: usize| n > lines / 2;
+        // A comment may look like code: `ads.example # {"category":"ads"}`.
+        let list = self.list || self.adblock_header || self.plain_ok == lines;
+        most(markup) || (!list && most(markup.saturating_add(self.prose)))
+    }
+
     fn detection(&self) -> Detection {
         // Not text, or no text to judge by: never `Empty`, which passes as any format.
         if self.unreadable > self.readable || (self.unreadable > 0 && self.rule_lines == 0) {
+            return unrecognized();
+        }
+        if self.is_page() {
             return unrecognized();
         }
         Detection {
@@ -890,9 +985,9 @@ mod tests {
     #[test]
     fn a_character_split_at_the_end_of_the_sample_is_read_whole() {
         // The two bytes of the `é` are on either side of the cut.
-        // Only a file that isn't UTF-8 is refused for a `<` line, and this one is UTF-8.
+        // Only a file that isn't UTF-8 is refused for a control character, and this one is UTF-8.
         let mut file = b"0.0.0.0 ads.example\n".repeat(MAX_DETECT_BYTES / 20 - 1);
-        file.extend_from_slice(b"<br>\n");
+        file.extend_from_slice(b"# \x07\n");
         file.extend_from_slice(b"# ");
         file.resize(MAX_DETECT_BYTES - 1, b'x');
         file.extend_from_slice("é\n0.0.0.0 b.example\n".as_bytes());
@@ -929,6 +1024,145 @@ mod tests {
                 assert!(check_compatible(format, file).is_err(), "{format:?} {shown}");
             }
         }
+    }
+
+    #[test]
+    fn pages_and_messages_are_no_lists() {
+        let files: [&[u8]; 16] = [
+            b"<!-- cache -->\n<html>\n<head><title>Error</title></head>\n<body>\n<p>Not found</p>\n</body>\n</html>\n",
+            b"<title>Error</title>\n<h1>Not found</h1>\n",
+            b"Service unavailable\nPlease try again later\n",
+            b"Access denied, please try again later.\n",
+            b"Acc\xe8s refus\xe9\nVous n'avez pas les droits.\nContactez votre administrateur.\n",
+            // More text than tags, with styles and a script.
+            b"<!-- error -->\n<style>\nbody {\n  margin: 0 auto;\n}\n* { color: red; }\n</style>\n<script>\n\
+              /* retry */\nvar wait = 5;\nif (wait ^ 1) {\n  $(document).ready(go);\n}\n</script>\n\
+              The page is gone.\nCome back later, please.\n<p>\nThe server said no.\n</p>\n",
+            b"<!-- e -->\n<style>\n.error {\n  color: red;\n}\n</style>\n<h1>Acc\xe8s refus\xe9</h1>\nLa page est partie.\n",
+            b"<!-- e -->\n<style>\nbody {\nmargin:0;\npadding:0;\n}\nh1 {\ncolor:red;\n}\n</style>\n<h1>Gone</h1>\n",
+            b"<title>Acc\xe8s refus\xe9</title>\n<h1>403 Forbidden</h1>\nnginx/1.24.0\n",
+            // The colours are no comments, and the selectors no names.
+            b"<title>Acc\xe8s refus\xe9</title>\n<style>\n:root {\n--bg: #fff;\n--fg: #333;\n}\n</style>\n<h1>403</h1>\n",
+            b"<title>Acc\xe8s refus\xe9</title>\n<style>\nul.nav #main,\nul.nav #side {\ncolor: #333;\n}\n.error\n{\n\
+              color: red;\n}\n</style>\n<h1>403</h1>\n",
+            b"<h1>Acc\xe8s refus\xe9</h1>\nVous ne pouvez pas consulter cette page.<br>\n&nbsp;\n<a href=\"/\">Retour</a>\n",
+            // Mostly text, with a name at the start of a line.
+            b"<title>Acc\xe8s</title>\n<!DOCTYPE html>\nThe list is at\nlists.example for now.\nCome back later.\n",
+            // A page is one whatever names it has.
+            b"<!-- x -->\n<p>\nads.example\n</p>\n<hr>\n",
+            b"Not found\n\n# nginx\n",
+            b"The list has moved. See the site for its new address.\n",
+        ];
+        for file in files {
+            let shown = String::from_utf8_lossy(file);
+            assert_eq!(detect_format(file), unrecognized(), "{shown}");
+            for format in [Format::Adblock, Format::Hosts, Format::Plain, Format::Suricata] {
+                assert!(check_compatible(format, file).is_err(), "{format:?} {shown}");
+            }
+        }
+    }
+
+    #[test]
+    fn lists_with_some_markup_or_prose_stay_lists() {
+        const PROSE: &str = "This list is kept by volunteers\nPlease report mistakes to us\nThanks to all\n";
+        let adblock = [
+            // Cosmetic, scriptlet and HTML-filtering rules, none with `||`.
+            "example.com##.ad\n##.banner > div\nexample.org##+js(set, ads, false)\nexample.net##^script:has-text(ads)\n",
+            "example.com#?#div:has(> .ad)\nexample.com#$#body { overflow: auto; }\nexample.com#@#.ad box\n",
+            "example.com$$script[tag-content=\"ads\"]\nexample.com#%#window.ads = 1;\n",
+            // Parts of addresses alone.
+            "-ad-banner.\n&ad_box=\n/adserver/*\n_ads_top.\n",
+            "/^https?:\\/\\/ads[0-9]{2}\\./\n",
+            "||ads.example^\n",
+            "/adtech;\n",
+            "|https://ads.example/adtech;\n",
+            "/ads/banner.gif # https://example.com/help\n",
+            "@@||good.example^$document\n",
+            "[Adblock Plus 2.0]\n! Title: Ads\n! A long note\n! Another\n! More\n##.ad\n",
+        ];
+        for list in adblock {
+            for file in [list.to_owned(), format!("{list}<br>\n")] {
+                assert_eq!(
+                    detect_format(file.as_bytes()),
+                    detected(Format::Adblock),
+                    "{file}"
+                );
+                assert_eq!(
+                    check_compatible(Format::Adblock, file.as_bytes()),
+                    Ok(()),
+                    "{file}"
+                );
+            }
+        }
+        // Mostly prose, as a header without a comment sign makes a short list.
+        for list in [
+            "||ads.example^",
+            "example.com##.ad",
+            "ads.example",
+            "0.0.0.0 ads.example",
+            "/ads/banner.gif",
+            "&ad_box=",
+            "-ad-banner.",
+            "https://ads.example/x",
+            "ads.example:8080",
+            "ads.example/banner.js",
+            "images/ads",
+            "/adtech;",
+            "/ads/banner.gif # https://example.com/help",
+        ] {
+            let file = format!("{PROSE}{list}\n");
+            assert_eq!(
+                detect_format(file.as_bytes()),
+                detected(Format::Adblock),
+                "{file}"
+            );
+            assert_eq!(
+                check_compatible(Format::Adblock, file.as_bytes()),
+                Ok(()),
+                "{file}"
+            );
+        }
+        // One line of either among the rules of the other formats.
+        for (format, rule) in [
+            (Format::Hosts, "0.0.0.0 ads.example\n"),
+            (Format::Plain, "ads.example\n"),
+        ] {
+            for stray in ["<br>\n", "Thanks to all\n"] {
+                let file = format!("{stray}{}", rule.repeat(5));
+                assert_eq!(check_compatible(format, file.as_bytes()), Ok(()), "{file}");
+            }
+            assert_eq!(check_compatible(format, rule.as_bytes()), Ok(()), "{rule}");
+        }
+        // An error page that a list of lists took in.
+        let file = format!(
+            "{}<html>\n<body>\n</body>\n</html>\n",
+            "||ads.example^\n".repeat(20)
+        );
+        assert_eq!(check_compatible(Format::Adblock, file.as_bytes()), Ok(()));
+        // Short forms and comments that look like code or prose.
+        for (format, file) in [
+            (Format::Hosts, "0 ads.example\n0 tracker.example\n"),
+            (Format::Hosts, "0.0.0.0 ads.example # a note;\n"),
+            (Format::Plain, "ads.example ; Tracking;\n"),
+            (
+                Format::Plain,
+                "ads.example # {\"category\":\"ads\"}\nb.example # {\"category\":\"ads\"}\n",
+            ),
+        ] {
+            assert_eq!(
+                detect_format(file.as_bytes()).detected_format(),
+                Some(format),
+                "{file}"
+            );
+            assert_eq!(check_compatible(format, file.as_bytes()), Ok(()), "{file}");
+        }
+        // Names without a dot, which could be words: top-level domains, or `Forbidden`.
+        assert_eq!(detect_format(b"zip\nmov\n"), plain_names());
+        assert_eq!(detect_format(b"zip\n"), plain_names());
+        assert_eq!(detect_format(b"# Nothing today\n").outcome, DetectOutcome::Empty);
+        // A stray tag and a comment in Latin-1.
+        let file = b"# Andr\xe9\n<br>\n0.0.0.0 ads.example\n0.0.0.0 b.example\n0.0.0.0 c.example\n";
+        assert_eq!(check_compatible(Format::Hosts, file), Ok(()));
     }
 
     #[test]

@@ -304,7 +304,7 @@ fn strip_note(line: &str) -> &str {
 /// (`||x^$badfilter  # note` is `||x^$badfilter`). A `#` with no whitespace before it is rule text
 /// (`||x^#y`). urlfilter rejects such lines; Picket reads them as uBlock Origin does
 /// (`crates/picket-rules/PARITY.md`).
-fn strip_end_comment(line: &str) -> &str {
+pub(crate) fn strip_end_comment(line: &str) -> &str {
     // A `/…/` regex pattern may hold ` #`: search for a comment only after its closing `/`.
     let (prefix_len, rule) = match line.strip_prefix("@@") {
         Some(rest) => (2usize, rest),
