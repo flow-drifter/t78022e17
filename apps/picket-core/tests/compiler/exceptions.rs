@@ -924,3 +924,62 @@ async fn a_feeds_unchecked_exceptions_are_kept_in_mind() {
     build(&c, "yb").await.unwrap();
     assert_eq!(left_out(&c, "yb").await.len(), 1);
 }
+
+/// Exceptions meet the block patterns over several steps, and count what they meet in each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exceptions_meet_every_page_of_block_patterns() {
+    use picket_core::compiler::guard::PATTERNS_PER_STEP;
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let n = 4 * PATTERNS_PER_STEP + 1;
+    let blocks: String = (0..n).map(|i| format!("||ads{i:04}*.example^\n")).collect();
+    let last = format!("@@|ads{:04}.example^", n - 1);
+    let text = format!(
+        "{blocks}@@/^ads/\n@@|ads0000.example^\n{last}\n@@||other.test^\n\
+                        com.example.org^\n@@||example.org^\n"
+    );
+    lists.set(&c, "lp", &text).await;
+    bundle(&c, "pb", &[("lp", "hot")]).await;
+    build(&c, "pb").await.unwrap();
+    let found = left_out(&c, "pb").await;
+    let counts: BTreeMap<&str, u64> = found
+        .iter()
+        .map(|(rule, v)| (rule.as_str(), v["cancelled"].as_u64().unwrap()))
+        .collect();
+    // The last pair is a pattern whose text reads as a key below the exception's.
+    let want = [
+        ("@@/^ads/", n as u64 + 1),
+        ("@@|ads0000.example^", 1),
+        (&last, 1),
+        ("@@||example.org^", 1),
+    ];
+    assert_eq!(counts, BTreeMap::from(want));
+    assert!(found.values().all(|v| v["exhaustive"] == true), "{found:?}");
+    assert_eq!(found[&last]["own_name"], true);
+    assert_eq!(
+        found[&last]["sample"][0],
+        format!("||ads{:04}*.example^ (lp)", n - 1)
+    );
+}
+
+/// In a bundle that acts as one list, a rewrite's exception meets every way its address is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rewrite_exception_meets_each_text_of_its_address() {
+    let c = crate::common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    for (id, text) in [
+        ("ra", "@@||192.0.2.1^$dnsrewrite\n"),
+        (
+            "rb",
+            "||192.0.2.1.^$dnsrewrite=NXDOMAIN\n||192.0.2.2^$dnsrewrite=NXDOMAIN\n",
+        ),
+    ] {
+        manual_feed(&c, id, json!({})).await;
+        save(&c, id, text).await;
+    }
+    let feeds = json!([{"feed": "ra"}, {"feed": "rb"}]);
+    let allow = json!({"id": "rw", "name": "rw", "purpose": "allow", "feeds": feeds});
+    put_entity(&c, "bundles", "rw", allow).await;
+    build(&c, "rw").await.unwrap();
+    let found = left_out(&c, "rw").await;
+    assert_eq!(found["@@||192.0.2.1^$dnsrewrite"]["cancelled"], 1, "{found:?}");
+}

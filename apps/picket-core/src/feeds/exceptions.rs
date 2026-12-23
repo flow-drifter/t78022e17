@@ -32,8 +32,8 @@ use crate::config::validate::{Issue, Severity};
 
 /// Rules one check holds.
 pub const MAX_CHECKED_RULES: usize = 500_000;
-/// Work of one scan (about half a second of CPU).
-const WORK: u64 = 200_000_000;
+/// Work of one scan (one to two seconds of CPU). A list of 208,624 lines needs 234 million.
+const WORK: u64 = 500_000_000;
 /// Exceptions one refusal names.
 const NAMED: usize = 5;
 /// Bytes of a rule's text a refusal shows.
@@ -76,6 +76,16 @@ pub fn left_out<R: BufRead>(
     open: impl Fn() -> std::io::Result<R>,
     params: &IngestParams,
     types: &[RuleType],
+) -> std::io::Result<Result<Vec<LeftOut>, String>> {
+    left_out_within(open, params, types, WORK)
+}
+
+/// [`left_out`], its scan within `work`.
+fn left_out_within<R: BufRead>(
+    open: impl Fn() -> std::io::Result<R>,
+    params: &IngestParams,
+    types: &[RuleType],
+    work: u64,
 ) -> std::io::Result<Result<Vec<LeftOut>, String>> {
     let cfg = super::ingest::parse_config(params, jiff::Timestamp::UNIX_EPOCH);
     let policy = params.policy();
@@ -124,12 +134,12 @@ pub fn left_out<R: BufRead>(
             "the file has more than {MAX_LOCAL_EXCEPTIONS} exceptions, so none would apply. Put them in an allow bundle"
         )));
     }
-    Ok(Ok(find(rules, &lines)))
+    Ok(Ok(find(rules, &lines, work)))
 }
 
 /// The refusals among `rules`, each at its place in `lines`. The rules are moved, never copied: a
 /// large list's take hundreds of bytes each.
-fn find(rules: Vec<Rule>, lines: &[(u64, String)]) -> Vec<LeftOut> {
+fn find(rules: Vec<Rule>, lines: &[(u64, String)], work: u64) -> Vec<LeftOut> {
     let effects = resolve(&rules);
     let index = LocalExceptions::of(rules.iter().zip(&effects));
     // The rules no `$badfilter` cancels, and the line of each.
@@ -162,7 +172,7 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)]) -> Vec<LeftOut> {
         &kept,
         &vec![(); kept.len()],
         ScanLimits {
-            work: WORK,
+            work,
             ..ScanLimits::default()
         },
     );
@@ -300,12 +310,17 @@ mod tests {
     }
 
     fn checked(text: &str) -> Result<Vec<LeftOut>, String> {
+        checked_within(text, WORK)
+    }
+
+    fn checked_within(text: &str, work: u64) -> Result<Vec<LeftOut>, String> {
         let def = FeedDef {
             format: FeedFormat::Adblock,
             ..FeedDef::default()
         };
         let params = IngestParams::of(&def);
-        left_out(|| Ok(text.as_bytes()), &params, &[RuleType::Dns, RuleType::Ip]).unwrap()
+        let types = [RuleType::Dns, RuleType::Ip];
+        left_out_within(|| Ok(text.as_bytes()), &params, &types, work).unwrap()
     }
 
     #[test]
@@ -361,14 +376,14 @@ mod tests {
         }
     }
 
-    /// A file large enough to stop the scan: the exception whose own name stays blocked is refused.
+    /// However early the scan stops, the exception whose own name stays blocked is refused.
     #[test]
     fn a_large_file_still_checks_each_exceptions_own_name() {
         let mut text = String::from("/smartpixel.\n@@||smartpixel.tv\n");
         for i in 0..1500 {
             text.push_str(&format!("/[a-f]+{i}[a-z0-9]*x/\n@@||ok{i}.example^\n"));
         }
-        let l = check(&text);
+        let l = checked_within(&text, 0).unwrap();
         assert_eq!(l.len(), 1, "{l:?}");
         assert_eq!((l[0].line, l[0].block_line), (2, 1));
     }
