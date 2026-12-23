@@ -525,14 +525,13 @@ impl LocalExceptions {
                 Reach::Glob { glob, .. } => glob.len(),
                 _ => 0,
             };
-            size_of::<Named>()
-                .saturating_add(n.reach.anchor().as_str().len())
-                .saturating_add(glob)
+            n.reach.anchor().as_str().len().saturating_add(glob)
         };
         let names = self.by_name.iter().map(|(k, v)| {
             v.iter()
                 .map(named)
                 .sum::<usize>()
+                .saturating_add(v.capacity().saturating_mul(size_of::<Named>()))
                 .saturating_add(size_of::<(String, Vec<Named>)>())
                 .saturating_add(k.len())
         });

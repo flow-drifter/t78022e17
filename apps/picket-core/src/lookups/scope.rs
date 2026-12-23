@@ -11,7 +11,7 @@
 //! The rules are matched by picket-rules' reference matcher, the semantics the edge's matcher is
 //! tested against: the key rules at each suffix of the name, plus the bundle's patterns. The
 //! patterns and a matcher built from them alone are cached per bundle and version, or definition
-//! and runs (a few bundles at a time), so a name without key rules (most names) costs the key
+//! and runs (within [`CACHED_BYTES`]), so a name without key rules (most names) costs the key
 //! lookups and one match; only a name with key rules builds a matcher of its own. A name is in a
 //! bundle when it would be blocked by a block bundle, allowed by an allow bundle, or in scope of
 //! a scope bundle.
@@ -20,6 +20,7 @@
 //! wins), then their `include_bundles` (each list, when set, must hold the name).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use picket_api::edge_config::LookupAttachment;
@@ -39,6 +40,11 @@ use crate::logs::replay;
 const MAX_PATTERNS: usize = 200_000;
 /// Bundles whose patterns stay cached (allow bundles, scope bundles of providers and attachments).
 const CACHED: usize = 16;
+/// The bytes they may take together, compiled regexes included: two bundles that fill the default
+/// pattern budget (224 MiB) and many usual ones. The bundle in use stays whatever its size, which its
+/// own pattern budget bounds. Scopes whose bundles together take more compile regexes again as names
+/// go from one to the other.
+const CACHED_BYTES: usize = 512 * 1024 * 1024;
 
 /// What a scope check reads of a bundle (module docs).
 struct Reading {
@@ -108,10 +114,33 @@ struct Patterns {
     /// The patterns none of their feed's exceptions applies to ([`cuts`]).
     cuts: HashMap<usize, String>,
     matcher: Option<Arc<BundleMatcher>>,
+    /// About the bytes of all this but the matcher's compiled regexes.
+    bytes: usize,
+    /// The most bytes those took: they are compiled on first use, and their caches grow.
+    regex_bytes: AtomicUsize,
 }
 
-/// Each bundle's patterns, or the cap they exceed.
-type PatternCache = Mutex<VecDeque<(String, Arc<Result<Patterns, usize>>)>>;
+/// A cached bundle: its key, and its patterns or the cap they exceed.
+type Cached = (String, Arc<Result<Patterns, usize>>);
+type PatternCache = Mutex<VecDeque<Cached>>;
+
+fn weight((_, p): &Cached) -> usize {
+    p.as_ref().as_ref().map_or(0, |p| {
+        p.bytes.saturating_add(p.regex_bytes.load(Ordering::Relaxed))
+    })
+}
+
+/// Drops the heaviest bundles, but not `keep`, until the rest fit in `max` bytes. A few large ones so
+/// don't push out the others.
+fn trim(q: &mut VecDeque<Cached>, keep: &str, max: usize) {
+    while q.iter().map(weight).sum::<usize>() > max {
+        let others = q.iter().enumerate().filter(|(_, e)| e.0 != keep && weight(e) > 0);
+        let Some((i, _)) = others.max_by_key(|(_, e)| weight(e)) else {
+            return;
+        };
+        q.remove(i);
+    }
+}
 
 fn cache() -> &'static PatternCache {
     static C: std::sync::OnceLock<PatternCache> = std::sync::OnceLock::new();
@@ -181,6 +210,17 @@ pub fn in_bundle(
                     let past = LeftOutRules::of(&view, c, local.as_ref())?;
                     let left_out = past.left_out(spec.purpose, &rows);
                     let cuts = local.as_ref().map(|l| cuts(l, &rows)).unwrap_or_default();
+                    // The rules are held twice, here and in the matcher with its indexes.
+                    let bytes = rows
+                        .iter()
+                        .map(replay::row_bytes)
+                        .sum::<usize>()
+                        .saturating_mul(2)
+                        .saturating_add(
+                            local
+                                .as_ref()
+                                .map_or(0, |l| l.feeds().map(|(_, e)| e.bytes()).sum::<usize>()),
+                        );
                     let (feeds, p): (Vec<u32>, Vec<Rule>) =
                         rows.into_iter().map(|r| (r.order.position, r.rule)).unzip();
                     let matcher = (!p.is_empty()).then(|| {
@@ -200,6 +240,8 @@ pub fn in_bundle(
                         left_out,
                         cuts,
                         matcher,
+                        bytes,
+                        regex_bytes: AtomicUsize::new(0),
                     })
                 }
                 Err(n) => {
@@ -218,7 +260,8 @@ pub fn in_bundle(
                 if q.len() >= CACHED {
                     q.pop_front();
                 }
-                q.push_back((key, p.clone()));
+                q.push_back((key.clone(), p.clone()));
+                trim(&mut q, &key, CACHED_BYTES);
             }
             p
         }
@@ -237,7 +280,14 @@ pub fn in_bundle(
         let Some(m) = &patterns.matcher else {
             return Ok(false);
         };
-        m.match_dotted(name, &ctx)
+        let r = m.match_dotted(name, &ctx);
+        let regexes = m.regex_cache_stats().0;
+        if patterns.regex_bytes.fetch_max(regexes, Ordering::Relaxed) < regexes
+            && let Ok(mut q) = cache().lock()
+        {
+            trim(&mut q, &key, CACHED_BYTES);
+        }
+        r
     } else {
         let mut left_out = patterns.past.left_out(spec.purpose, &keyed);
         let mut cut = patterns
@@ -429,4 +479,49 @@ pub fn calls_for(p: &LookupProviderDef, qtype: &str) -> bool {
         .qtypes
         .iter()
         .any(|t| t.eq_ignore_ascii_case(qtype))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cached(key: &str, bytes: usize, regex_bytes: usize) -> Cached {
+        let p = Patterns {
+            rules: Arc::new([]),
+            feeds: Arc::new([]),
+            past: LeftOutRules::default(),
+            local: None,
+            left_out: HashSet::new(),
+            cuts: HashMap::new(),
+            matcher: None,
+            bytes,
+            regex_bytes: AtomicUsize::new(regex_bytes),
+        };
+        (key.into(), Arc::new(Ok(p)))
+    }
+
+    /// The cached bundles stay within their bytes, regexes included: the heaviest go first, and the
+    /// one in use stays even alone past the bound.
+    #[test]
+    fn cached_patterns_stay_within_their_bytes() {
+        let all = || {
+            VecDeque::from([
+                cached("small", 10, 0),
+                cached("large", 10, 50),
+                cached("larger", 60, 10),
+                ("past".to_string(), Arc::new(Err(MAX_PATTERNS))),
+            ])
+        };
+        for (keep, max, left) in [
+            ("small", 140, &["small", "large", "larger", "past"][..]),
+            ("small", 139, &["small", "large", "past"]),
+            ("larger", 139, &["small", "larger", "past"]),
+            ("larger", 5, &["larger", "past"]),
+        ] {
+            let mut q = all();
+            trim(&mut q, keep, max);
+            let keys: Vec<&str> = q.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(keys, left, "{keep} within {max}");
+        }
+    }
 }
