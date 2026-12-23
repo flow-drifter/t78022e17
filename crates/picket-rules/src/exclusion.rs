@@ -510,9 +510,9 @@ impl LocalExceptions {
             let mut kept: Vec<Reach> = Vec::new();
             for n in named.iter().filter(|n| n.level < level) {
                 if at.len() <= key.len() {
-                    narrow(&n.reach, at == key, key, &mut flags, &mut kept);
-                    if matches!(n.reach, Reach::Ordinary(_)) {
-                        ordinary.insert(key);
+                    // Any ordinary subtree the key is in exempts the same names of the block.
+                    if !matches!(n.reach, Reach::Ordinary(_)) || ordinary.insert(key) {
+                        narrow(&n.reach, at == key, key, &mut flags, &mut kept);
                     }
                     continue;
                 }
@@ -634,13 +634,13 @@ fn narrow(reach: &Reach, same: bool, key: &str, flags: &mut Flags, kept: &mut Ve
         Reach::Exact(_) if same => *flags = flags.without(Flags::ALL_EXACT),
         Reach::Exact(_) => {}
         // A key's labels are ordinary, so the key is exempt, and a name below it is when its
-        // labels below the key are.
+        // labels below the key are. The block carries the exception's own name, not the key's: every
+        // block below one exception then shares one rule, and `literal_punycode` lets a key hold a
+        // name that no exclusion can.
         Reach::Ordinary(_) => {
             *flags = flags.without(Flags::ALL_EXACT);
-            if flags.intersects(Flags::ALL_SUBS)
-                && let Ok(n) = RuleName::from_reversed(key)
-            {
-                kept.push(Reach::Ordinary(n));
+            if flags.intersects(Flags::ALL_SUBS) {
+                kept.push(reach.clone());
             }
         }
         Reach::Glob { glob, .. } => {

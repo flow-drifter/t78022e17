@@ -541,6 +541,62 @@ fn a_glob_ends_at_whole_labels() {
     assert_eq!(got, [Outcome::Exception, Outcome::Block]);
 }
 
+/// `@@||name^|` over more blocks than `rich.json` holds rules, and over a name only
+/// `literal_punycode` takes: the bundle builds, and below each block only the names with unusual
+/// bytes stay blocked.
+#[test]
+fn an_ordinary_exception_covers_any_number_of_blocks() {
+    let ace = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    let n = picket_bundle::rich::MAX_RULES + 1000;
+    let mut lines: Vec<String> = (0..n).map(|i| format!("||n{i}.com^")).collect();
+    lines.extend([
+        format!("||{ace}^"),
+        "@@||com^|".into(),
+        "@@||example.com^|".into(),
+    ]);
+    let mut cfg = picket_rules::formats::ParseConfig::new(
+        picket_rules::formats::Format::Adblock,
+        picket_rules::formats::DomainsAs::Exact,
+        picket_api::time::Timestamp::now(),
+    );
+    cfg.read.literal_punycode = true;
+    let mut rules = Vec::new();
+    picket_rules::formats::parse_lines(lines.join("\n").as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+    assert_eq!(rules.len(), lines.len());
+    let mut feeds = vec!["a"; rules.len()];
+    rules.extend(parse_rules(&["||n7.com^".into(), "||other.example^".into()]));
+    feeds.extend(["b", "b"]);
+    let below = |label: &str, name: &str| {
+        let mut q = Query::name(name);
+        if let Target::Name(l) = &mut q.target {
+            l.insert(0, label.as_bytes().to_vec());
+        }
+        q
+    };
+    let queries = [
+        (Query::name("n1.com"), false),
+        (below("www", "n1.com"), false),
+        (below("x!", "n1.com"), true),
+        (below("x!", "www.n1.com"), true),
+        (below("a.b", "n1.com"), true),
+        (below("x!", "unlisted.com"), false),
+        (Query::name(ace), false),
+        (below("www", ace), false),
+        (below("x!", ace), true),
+        // The other feed's blocks.
+        (Query::name("n7.com"), true),
+        (Query::name("other.example"), true),
+    ];
+    let m = BundleMatcher::by_feed(BundlePurpose::Block, rules.clone(), &feeds);
+    let l = compile_and_load_feeds(BundlePurpose::Block, &rules, Some(&feeds), 0, Tiering::AllHot);
+    for (q, blocked) in queries {
+        let got = compiled_outcome(&l, &q);
+        assert_eq!(got == Outcome::Block, blocked, "{:?}: {got:?}", q.target);
+        let want = reference_outcome(&m, &q);
+        assert_eq!(want == Outcome::Block, blocked, "{:?}: {want:?}", q.target);
+    }
+}
+
 /// Rules of two feeds with cancellations isolated: the compiled bundle decides as the reference,
 /// and some decisions differ from the same rules as one list.
 #[test]

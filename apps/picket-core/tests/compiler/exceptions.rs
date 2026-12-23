@@ -403,3 +403,23 @@ async fn two_lists_share_a_bundle_as_they_block_apart() {
         }
     }
 }
+
+/// An `@@||name^|` line over a name only `literal_punycode` takes doesn't stop the bundle: another
+/// feed's new block is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ordinary_exception_leaves_the_bundle_building() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let ace = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    let options = json!({"format_options": {"literal_punycode": true}});
+    lists
+        .set_as(&c, "ace", &format!("||{ace}^\n@@||example.com^|\n"), options)
+        .await;
+    lists.set(&c, "other", "||first.example^\n").await;
+    bundle(&c, "of", &[("ace", "hot"), ("other", "hot")]).await;
+    let unusual = format!("x!.{ace}");
+    let names = [ace, &unusual, "first.example", "second.example"];
+    assert_eq!(blocked(&c, "of", &names).await, [false, true, true, false]);
+    lists.set(&c, "other", "||second.example^\n").await;
+    assert_eq!(blocked(&c, "of", &names).await, [false, true, false, true]);
+}
