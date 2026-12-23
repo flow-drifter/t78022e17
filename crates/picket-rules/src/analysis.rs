@@ -39,12 +39,6 @@ pub fn syntax_config() -> syntax::Config {
 /// from URL-path rules, rules.md §2).
 pub const ORDINARY_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789-_.:";
 
-/// Bytes a name's text form can hold: printable ASCII except `A`–`Z` (rules.md §3); IP text is a
-/// subset.
-pub fn text_alphabet() -> Vec<u8> {
-    (0x20u8..=0x7e).filter(|b| !b.is_ascii_uppercase()).collect()
-}
-
 /// Can `regex` (Rust syntax, unanchored search) match some string made only of `alphabet` bytes?
 /// `None` when undecided (the DFA is over the limits).
 pub fn can_match(regex: &str, alphabet: &[u8]) -> Option<bool> {
@@ -232,22 +226,6 @@ fn dfa_can_match_after(regex: &str, prefix: &[u8], alphabet: &[u8]) -> Option<bo
         }
     }
     Some(false)
-}
-
-/// The compiler's drop test (rules.md §3): false only when the pattern provably can't match any
-/// name's text form, IP text, or `http://` plus either, according to its match target. A regex Go
-/// refuses matches nothing. Undecided → true (kept).
-pub fn pattern_can_match(spec: &PatternSpec) -> bool {
-    if spec.form == PatternForm::All {
-        return true;
-    }
-    let Some(re) = spec.regex() else { return false };
-    let alphabet = text_alphabet();
-    let prefix: &[u8] = match spec.target {
-        MatchTarget::Host => b"",
-        MatchTarget::HttpHost => URL_PREFIX.as_bytes(),
-    };
-    can_match_after(&re, prefix, &alphabet).unwrap_or(true)
 }
 
 /// Bounds for one overlap proof (states explored); past them the proof answers "overlaps".
@@ -808,6 +786,12 @@ mod tests {
     use super::*;
     use crate::adguard::pattern_rust_regex;
 
+    /// Bytes a name's text form can hold: printable ASCII except `A`–`Z`; IP text is a
+    /// subset.
+    fn text_alphabet() -> Vec<u8> {
+        (0x20u8..=0x7e).filter(|b| !b.is_ascii_uppercase()).collect()
+    }
+
     fn cm(go_pattern: &str, alphabet: &[u8]) -> Option<bool> {
         can_match(&pattern_rust_regex(go_pattern).unwrap(), alphabet)
     }
@@ -822,6 +806,7 @@ mod tests {
             "unicode class with ASCII letters"
         );
         assert_eq!(cm("/\\p{Greek}/", &t), Some(false));
+        assert_eq!(cm("/\\p{Cyrillic}|a/", &t), Some(true));
         assert_eq!(cm("/[^\\x00-\\x7f]/", &t), Some(false));
         assert_eq!(cm("/a\\nb/", &t), Some(false));
         assert_eq!(cm("/[!]/", &t), Some(true));
@@ -833,24 +818,5 @@ mod tests {
             Some(true)
         );
         assert_eq!(can_match_after("(?i)^https://", b"http://", &t), Some(false));
-    }
-
-    #[test]
-    fn drop_test_on_specs() {
-        use crate::classify::{Item, Line, classify_adblock_line};
-        let spec = |l: &str| match classify_adblock_line(l, false) {
-            Line::Items(v) => match &v[0] {
-                Item::Rule(r) => r.pattern_spec().unwrap(),
-                o => panic!("{o:?}"),
-            },
-            o => panic!("{o:?}"),
-        };
-        assert!(pattern_can_match(&spec("/\\p{L}{2,}\\.ex/")));
-        assert!(pattern_can_match(&spec("/\\p{Cyrillic}|a/")));
-        assert!(pattern_can_match(&spec("||ads*.example^")));
-        assert!(
-            !pattern_can_match(&spec("/(?=x)/")),
-            "Go refuses lookahead: matches nothing"
-        );
     }
 }

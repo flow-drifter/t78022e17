@@ -3,7 +3,6 @@
 //! guardrail, and the flag-level decision the DNS-blocked-name conditions use.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
 use crate::analysis::build_regex;
@@ -318,13 +317,6 @@ pub fn public_suffix_below_tld_section<F: Fn(&RuleName) -> Option<bool>>(
     (name.label_count() >= 2).then(|| suffix_section(&name)).flatten()
 }
 
-/// The public-suffix guardrail: a block of a public suffix below the top level,
-/// such as `duckdns.org`. `is_public_suffix` is core's PSL lookup (private-section wildcards
-/// excluded there). Not a broad block.
-pub fn blocks_public_suffix_below_tld<F: Fn(&RuleName) -> bool>(rule: &Rule, is_public_suffix: F) -> bool {
-    public_suffix_below_tld_section(rule, |n| is_public_suffix(n).then_some(true)).is_some()
-}
-
 /// True when a rule other than an IP rule can match an address's text: an IP-text pattern
 /// (rules.md §6, bundles.md §6 `ip_pattern_classes`). Keys whose labels are decimal octets match
 /// IPv4 text (a 4-label key at the address itself, a shorter one at its last labels with a
@@ -372,12 +364,6 @@ pub fn can_match_ip_text(rule: &Rule) -> bool {
         }
         _ => false,
     }
-}
-
-/// Deduplicates rules by storage identity, keeping the first (bundles.md §2 "dedupe").
-pub fn dedupe(rules: Vec<Rule>) -> Vec<Rule> {
-    let mut seen = HashSet::new();
-    rules.into_iter().filter(|r| seen.insert(r.clone())).collect()
 }
 
 #[cfg(test)]
@@ -515,14 +501,6 @@ mod tests {
 
     #[test]
     fn public_suffix() {
-        let psl = |n: &RuleName| matches!(n.as_str(), "duckdns.org" | "co.uk");
-        assert!(blocks_public_suffix_below_tld(&rule("||duckdns.org^"), psl));
-        assert!(!blocks_public_suffix_below_tld(&rule("||x.duckdns.org^"), psl));
-        assert!(!blocks_public_suffix_below_tld(&rule("@@||duckdns.org^"), psl));
-        assert!(!blocks_public_suffix_below_tld(&rule("||org^"), psl));
-        assert!(!blocks_public_suffix_below_tld(&rule("co.uk"), psl), "one name");
-        assert!(blocks_public_suffix_below_tld(&rule("*.co.uk^"), psl));
-
         let section = |n: &RuleName| match n.as_str() {
             "com.au" | "co.uk" => Some(true),
             "duckdns.org" => Some(false),
@@ -537,10 +515,15 @@ mod tests {
             Some(false)
         );
         assert_eq!(public_suffix_below_tld_section(&rule("||au^"), section), None);
-        assert_eq!(
-            public_suffix_below_tld_section(&rule("@@||com.au^"), section),
-            None
-        );
+        for line in ["@@||com.au^", "||x.duckdns.org^", "co.uk"] {
+            assert_eq!(
+                public_suffix_below_tld_section(&rule(line), section),
+                None,
+                "{line}"
+            );
+        }
+        let below = public_suffix_below_tld_section(&rule("*.co.uk^"), section);
+        assert_eq!(below, Some(true));
     }
 
     #[test]
@@ -548,6 +531,7 @@ mod tests {
         assert!(can_match_ip_text(&rule("||10.0.0^")));
         assert!(can_match_ip_text(&rule("0.0.0.0 1.2.3.4")));
         assert!(!can_match_ip_text(&rule("*.1.2.3.4^")));
+        assert!(!can_match_ip_text(&rule("/(?=1)/")), "Go refuses the regex");
         assert!(!can_match_ip_text(&rule("|10.0.0^")));
         assert!(
             !can_match_ip_text(&rule("||1.2.3.4^")),
