@@ -272,6 +272,9 @@ pub struct Have {
     /// doesn't report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activation: Option<ActivationStatus>,
+    /// What the edge serves now (the heartbeat's `versions`) was published by an attempt that hasn't
+    /// completed, so it can still be undone.
+    pub unfinished_attempt: bool,
     /// The secrets envelope whose values the edge's lookup providers use now (decision record
     /// 0131); empty while they use none. Its revisions say which version of each secret the edge
     /// uses (#169). A list, so a later release can report the stored ones after it.
