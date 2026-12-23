@@ -8,10 +8,10 @@ import {
   profileBlockedWarnings,
   overridesOf,
   validateProfile,
-  valueAt,
   valuesOf,
   withOverride,
 } from "../src/features/profiles/model";
+import { at as valueAt } from "../src/features/lists/inherit";
 import { withValueAt } from "../src/features/lists/value";
 import { CopyValue } from "./copy";
 import { dohUrl, dotName, encryptedDns } from "../src/features/network/edge-dns";

@@ -69,7 +69,6 @@ import {
   profileDisplayName,
   readEdgePath,
   resolveControllerPin,
-  setEdgePath,
   summarizeAdoption,
   summarizeDeviceProtection,
   summarizeEdgePoliciesForDelete,
@@ -87,6 +86,7 @@ import {
   unixSecondsToIso,
   type ConsolidatedGuardSummary,
 } from "@/features/edges/guard";
+import { put } from "@/features/lists/inherit";
 import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import { NEW_KEY, keyRefused } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
@@ -1628,7 +1628,7 @@ function buildEdgeStoredBody(
   draftOverrides: EdgeOverrideMap,
   validatedValues: EdgeValidatedValues,
 ): EdgeDef {
-  const out: Record<string, unknown> = structuredClone(currentStored);
+  let out: Record<string, unknown> = structuredClone(currentStored);
   out.id = edgeId;
   out.name = name;
   out.key = key;
@@ -1642,7 +1642,7 @@ function buildEdgeStoredBody(
     if (after === undefined) {
       deleteEdgePath(out, def.path);
     } else {
-      setEdgePath(out, def.path, validatedValues[def.path]);
+      out = put(out, def.path, validatedValues[def.path]);
     }
   }
   return out;

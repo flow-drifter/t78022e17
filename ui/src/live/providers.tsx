@@ -53,7 +53,7 @@ import type {
   SkippedCounts,
   SqsQueueDef,
 } from "@/api/types";
-import { keysOf } from "@/features/lists/inherit";
+import { at, keysOf, put } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
@@ -3142,47 +3142,25 @@ function isProviderDraftDirty(
   );
 }
 
-function readDotted(obj: Record<string, unknown>, segments: readonly string[]): unknown {
-  let cur: unknown = obj;
-  for (const seg of segments) {
-    if (!cur || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, seg)) return undefined;
-    cur = (cur as Record<string, unknown>)[seg];
-  }
-  return cur;
-}
-
-function writeDotted(target: Record<string, unknown>, segments: readonly string[], value: unknown) {
-  let cur = target;
-  for (let i = 0; i < segments.length - 1; i++) {
-    const seg = segments[i];
-    if (!seg) return;
-    const next = cur[seg];
-    if (!next || typeof next !== "object" || Array.isArray(next)) {
-      cur[seg] = {};
-    }
-    cur = cur[seg] as Record<string, unknown>;
-  }
-  const leaf = segments.at(-1);
-  if (leaf !== undefined) cur[leaf] = structuredClone(value);
-}
-
 function materializePresetLeaves(
-  nextConfig: Record<string, unknown>,
+  config: Record<string, unknown>,
   inheritedConfig: Record<string, unknown>,
   effectiveConfig: Record<string, unknown>,
   provenance: ResolvedView["provenance"] | undefined,
   resetSet: ReadonlySet<string>,
-) {
+): Record<string, unknown> {
+  let next = config;
   for (const [path, prov] of Object.entries(provenance ?? {})) {
     if (!path.startsWith("config.")) continue;
-    const segments = keysOf(path.slice("config.".length));
-    const topKey = segments[0];
+    const leaf = path.slice("config.".length);
+    const topKey = keysOf(leaf)[0];
     if (!topKey) continue;
     const needsPresetLeaf = prov.source === "preset" || (resetSet.has(topKey) && prov.inherited_from === "preset");
     if (!needsPresetLeaf) continue;
-    const val = readDotted(inheritedConfig, segments) ?? readDotted(effectiveConfig, segments);
-    if (val !== undefined) writeDotted(nextConfig, segments, val);
+    const val = at(inheritedConfig, leaf) ?? at(effectiveConfig, leaf);
+    if (val !== undefined) next = put(next, leaf, structuredClone(val));
   }
+  return next;
 }
 
 function applyDetachedTrigger(
@@ -3226,11 +3204,11 @@ function buildDetachedProviderBase(opts: {
     return next;
   }
 
-  const nextConfig = structuredClone(asRecord(stored.config));
-  for (const key of resetSet) Reflect.deleteProperty(nextConfig, key);
-  materializePresetLeaves(nextConfig, asRecord(inherited.config), asRecord(effective.config), provenance, resetSet);
+  const kept = structuredClone(asRecord(stored.config));
+  for (const key of resetSet) Reflect.deleteProperty(kept, key);
+  const config = materializePresetLeaves(kept, asRecord(inherited.config), asRecord(effective.config), provenance, resetSet);
 
-  const next: FeedProviderDef = { ...stored, preset: null, config: nextConfig };
+  const next: FeedProviderDef = { ...stored, preset: null, config };
   applyDetachedTrigger(next, inherited, effective, provenance, resetTrigger);
   return next;
 }
