@@ -24,7 +24,7 @@ use crate::fsx::{self, Dir, Root};
 use crate::hostinfo;
 use crate::install::{SSD_MARKER, parse_id};
 use crate::lock::{self, LOCK_WAIT};
-use crate::platform::{LAYOUT, Purpose, SSD_ID, SsdMount, UNIT_DIR, load_settings};
+use crate::platform::{LAYOUT, Purpose, SSD_ID, SsdMount, UNIT_DIR, check_root_only, load_settings};
 use crate::system::System;
 use crate::systemd::Systemd;
 use crate::units::{self, HELPER, UPDATE_SERVICE};
@@ -56,6 +56,8 @@ const NO_STATE: &str = "the edge's data directory can't be opened, so what it ma
 const GUARD_BLOCKS: &str = "picket-unifi-guard is installed on this gateway. While it enforces its rules it \
      blocks what UniFi's own resolver forwards, so clients left with that resolver lose DNS. Give clients an \
      outside DNS server or remove the guard as its README says, then add --ignore-gateway-guard if it stays";
+const NO_HELPER: &str = "picket-edge-helper.service is missing or masked, and without it DNS would stop with \
+     the edge. Unmask it or run `picket-edge-update install`, then uninstall again";
 const LEFT_RULES: &str = "A PicketEdge: NAT rule left in UniFi stops DNS on its network once the edge is \
      removed, until it is deleted there.";
 const KEEP_PICKET: &str = "To keep Picket instead, run `/data/picket/bin/current/picket-edge-update install`, \
@@ -316,6 +318,16 @@ impl Run<'_> {
                 LAYOUT.bin_dir
             );
         };
+        // As install accepts them: only root may have put them there, since root runs them.
+        for path in [PathBuf::from(LAYOUT.bin_dir), dir.clone(), dir.join(program)] {
+            let meta = std::fs::symlink_metadata(self.root.real(&path))
+                .with_context(|| format!("can't run {}", path.display()))?;
+            check_root_only(self.sys, &meta, &path, false).map_err(|why| {
+                Error::msg(format!(
+                    "{program} isn't run, because {why}; run install again first"
+                ))
+            })?;
+        }
         let what = format!("{program} {}", args.first().copied().unwrap_or_default());
         let out = self
             .sys
@@ -381,6 +393,9 @@ impl Run<'_> {
         } else if !f.units.is_empty() {
             failed.push(NO_STATE.into());
         }
+        if !f.units.is_empty() && !f.units.iter().any(|u| u == HELPER) {
+            failed.push(NO_HELPER.into());
+        }
         if f.guard && !self.opts.ignore_gateway_guard {
             failed.push(GUARD_BLOCKS.into());
         }
@@ -416,13 +431,12 @@ impl Run<'_> {
 
         if !f.units.is_empty() {
             if !has(HELPER) {
-                crate::bail!(
-                    "nothing was changed: {HELPER} is missing or masked, and without it DNS would stop \
-                     with the edge. Unmask it or run `picket-edge-update install`, then uninstall again"
-                );
+                crate::bail!("nothing was changed: {NO_HELPER}");
             }
             say("Sending clients' DNS to the gateway's own resolver");
-            sd.start(HELPER)
+            // Enabled too: after a reboot nothing else would start it, and the bypass would be gone.
+            sd.enable(HELPER)
+                .and_then(|()| sd.start(HELPER))
                 .and_then(|()| self.release("picket-edge-helper", &["dns-bypass", "on"], None, say))
                 .context(
                     "nothing was removed, because DNS would stop with the edge. \

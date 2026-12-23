@@ -664,11 +664,11 @@ async fn cleanup_unifi(
     }
     if opts.yes {
         print_cleanup_applied(&report, opts);
-        if let Some(why) = crate::controller::cleanup::unfinished(&report, opts, &state_path)? {
-            bail!("{why}");
-        }
     } else {
         print_cleanup_dry_run(&report, opts);
+    }
+    if let Some(why) = crate::controller::cleanup::unfinished(&report, opts, &state_path)? {
+        bail!("{why}");
     }
     Ok(())
 }

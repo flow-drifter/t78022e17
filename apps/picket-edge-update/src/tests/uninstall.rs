@@ -117,6 +117,7 @@ fn it_restores_the_state_before_the_install_in_an_order_that_keeps_dns_working()
     assert_eq!(
         calls,
         [
+            "systemctl enable picket-edge-helper.service",
             "systemctl start picket-edge-helper.service",
             "picket-edge-helper dns-bypass on",
             "systemctl disable --now picket-edge-accounts.service",
@@ -282,7 +283,18 @@ fn a_linked_install_directory_or_a_missing_helper_stops_it_before_any_change() {
     std::fs::remove_file(w.real("/etc/systemd/system/picket-edge-helper.service")).unwrap();
     let before = tree(&w);
     assert!(run(&w, yes()).0.unwrap_err().contains("missing or masked"));
-    assert_eq!((tree(&w), w.sys.calls().len()), (before, 0));
+    assert_eq!((tree(&w), w.sys.calls().len()), (before.clone(), 0));
+    let (r, _) = run(&w, UninstallOptions::default());
+    assert!(r.unwrap_err().contains("missing or masked"));
+    assert_eq!(tree(&w), before);
+
+    // Programs somebody other than root could have put there are never run.
+    let (w, _) = installed();
+    w.sys.set_owner("/data/picket/bin/1.4.0", 880, 880);
+    let before = tree(&w);
+    assert!(run(&w, yes()).0.unwrap_err().contains("not root"));
+    assert_eq!(tree(&w), before);
+    assert!(!w.sys.calls().iter().any(|c| c.starts_with("picket-edge")));
 }
 
 /// A run cut short in `bin/`: the programs are gone, `current` still names their version.

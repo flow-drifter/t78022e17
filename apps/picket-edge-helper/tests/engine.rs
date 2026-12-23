@@ -625,7 +625,11 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
         addr: ip("192.168.1.1"),
         prefix: 24,
     }];
-    let left = |b: &Arc<FakeBackend>| Engine::new(b.clone(), Shared::new()).redirects_left();
+    let left = |b: &Arc<FakeBackend>| {
+        Engine::new(b.clone(), Shared::new())
+            .redirect_left()
+            .map(|r| r.is_some())
+    };
     let nat = |to: &str| {
         format!(
             "*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -i br0 -p udp -m udp --dport 53 -j DNAT --to-destination {to}\nCOMMIT\n"
@@ -636,6 +640,9 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     assert_eq!(left(&g.b), Ok(true));
     // The port it is moving away from.
     g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.1:5336"));
+    assert_eq!(left(&g.b), Ok(true));
+    // Also once the edge has given its redirects up.
+    g.apply(&lan());
     assert_eq!(left(&g.b), Ok(true));
     g.b.st().save_fail = vec![(Family::V4, TableName::Nat)];
     left(&g.b).unwrap_err();
