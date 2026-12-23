@@ -519,6 +519,18 @@ impl<'a> View<'a> {
         Ok(Ok(a))
     }
 
+    /// The exceptions that act on their feed's own blocks, and the `$badfilter` rules on exceptions.
+    pub fn exceptions(
+        &self,
+        c: &Connection,
+        cap: usize,
+        bad: &mut u64,
+    ) -> entries::Result<Result<Vec<Row>, usize>> {
+        self.select(c, Special::Exceptions, cap, bad, |r| {
+            is_local_exception(r) || r.is_badfilter()
+        })
+    }
+
     /// The exceptions of each member feed that has any, and what of them is left out for their
     /// number. `None` for a bundle whose feeds act as one list.
     pub fn local_exceptions(
