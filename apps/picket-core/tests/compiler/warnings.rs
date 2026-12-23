@@ -929,10 +929,10 @@ async fn tiny_steps_give_the_same_head() {
         for i in 0..70 {
             ips.push_str(&format!("{}.{}.0.0/24\n{}.{}.7.9\n", 20 + i, i, 20 + i, i));
         }
-        save(c, "ipf", &ips).await;
+        save_only(c, "ipf", &ips, &["sb"]).await;
         let (_, f) = get(c, "/feeds/nf/file").await;
         let text = format!("{}||newpat*.example^\n", f["content"].as_str().unwrap());
-        save(c, "nf", &text).await;
+        save_only(c, "nf", &text, &["sb"]).await;
     }
     let ha = build(&a, "sb").await.unwrap();
     let mut job =

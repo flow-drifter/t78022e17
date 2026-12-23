@@ -495,7 +495,7 @@ async fn a_damaged_key_set_prunes_nothing_from_a_profile_list() {
         "||allowed.example^\n||allowed.example/x.js\n||blocked.example^\n||blocked.example/y.js\n",
     )
     .await;
-    save(&c, "af", "||allowed.example^\n").await;
+    save_only(&c, "af", "||allowed.example^\n", &["al"]).await;
     build(&c, "bl").await;
     build(&c, "al").await;
     let (_, mut p) = get(&c, "/profiles/default").await;
@@ -1573,7 +1573,7 @@ async fn suricata_generated_block_and_allow_rulesets() {
 
     // IP-only change updates the archive and ETag.
     time.advance(Duration::from_secs(300));
-    save(
+    save_only(
         &c,
         "f-ips",
         "2.0.0.1\n\
@@ -1582,6 +1582,7 @@ async fn suricata_generated_block_and_allow_rulesets() {
          192.0.2.4/30\n\
          203.0.113.5\n\
          2001:db8::/126\n",
+        &["sec-block"],
     )
     .await;
     build(&c, "sec-block").await;

@@ -706,7 +706,7 @@ async fn a_fresh_build_stages_its_keys() {
     for i in 0..25_000 {
         text.push_str(&format!("||s{i}.example^\n"));
     }
-    save(&c, "sf", &text).await;
+    save_only(&c, "sf", &text, &["sb"]).await;
     build(&c, "sb").await.unwrap();
     let before: Vec<(String, u64)> = c
         .state
@@ -885,7 +885,7 @@ async fn descendant_expansion_is_bounded_per_step() {
     save(&c, "ef", &text).await;
     build(&c, "eb").await.unwrap();
     text.push_str("||big.example^\n");
-    save(&c, "ef", &text).await;
+    save_only(&c, "ef", &text, &["eb"]).await;
     let mut job =
         picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "eb");
     assert_eq!(job.phase_name(), "setup");
@@ -1412,17 +1412,6 @@ fn oracle_entries(c: &Core) -> (usize, String, String) {
     )
 }
 
-/// Saves `feed` with automatic debounced dispatch suspended, then clears pending dirty marks for
-/// `bundles` before restoring the sink, so the test's own job is their only build.
-async fn save_only(c: &Core, feed: &str, text: &str, bundles: &[&str]) {
-    let _suppress = c.state.feeds.dirty().suppress_dispatch();
-    save(c, feed, text).await;
-    common::idle(c).await;
-    for b in bundles {
-        c.state.feeds.dirty().take(b);
-    }
-}
-
 /// The edges' first render at start asks for a compaction build of a bundle over an edge's overlay
 /// budget, and the start goes on while it runs. The build keeps the changes it has collected: here
 /// one feed's new rule, while it reads the many of the next feed. They were saved before core
@@ -1626,7 +1615,7 @@ async fn a_delta_build_between_the_steps_of_a_full_build() {
             )
             .await;
         }
-        save(&c, "pf", &list("a", 3000)).await;
+        save_only(&c, "pf", &list("a", 3000), &["pd", "pr"]).await;
         build(&c, "pd").await.unwrap();
         build(&c, "pr").await.unwrap();
         // As after a change of `pr`'s definition: its next build compiles every key again.

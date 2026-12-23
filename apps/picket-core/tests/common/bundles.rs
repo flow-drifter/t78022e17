@@ -184,6 +184,17 @@ pub async fn save(c: &Core, feed: &str, content: &str) {
     .await;
 }
 
+/// Saves `feed` with automatic debounced dispatch suspended, then clears pending dirty marks for
+/// `bundles` before restoring the sink, so the test's own job is their only build.
+pub async fn save_only(c: &Core, feed: &str, text: &str, bundles: &[&str]) {
+    let _suppress = c.state.feeds.dirty().suppress_dispatch();
+    save(c, feed, text).await;
+    super::idle(c).await;
+    for b in bundles {
+        c.state.feeds.dirty().take(b);
+    }
+}
+
 /// Waits (generously: CI is slow, and tests may run as root on a shared machine) until `f` holds,
 /// polling. For a condition over builds, heavy jobs or the configuration, prefer
 /// `super::wait::Signals::until`, which wakes on core's own signals.
