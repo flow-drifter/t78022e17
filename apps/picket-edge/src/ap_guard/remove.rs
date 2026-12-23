@@ -13,7 +13,6 @@ use super::{
     ApDeployStateFile, ApGuardConfig, DIR_NAME, TokenStore, host_key_alias, known_hosts_has_alias,
     read_devices, read_mgmt, run_ssh_command, ssh_auth,
 };
-use crate::controller::client::ControllerClient;
 use crate::fsutil;
 use crate::paths::DataLayout;
 
@@ -114,27 +113,44 @@ pub async fn run(layout: &DataLayout, cfg: &ApGuardConfig, yes: bool) -> Result<
     if aps.is_empty() {
         return Ok(Vec::new());
     }
-    let client = crate::controller::cleanup::build_cleanup_client(layout, &Default::default())?;
-    let site = crate::controller::cleanup::resolve_single_site(&client).await?;
-    let auth = ssh_auth(cfg, read_mgmt(&client, &site)).await?;
+    let access = async {
+        let client = crate::controller::cleanup::build_cleanup_client(layout, &Default::default())?;
+        let site = crate::controller::cleanup::resolve_single_site(&client).await?;
+        let auth = ssh_auth(cfg, read_mgmt(&client, &site)).await?;
+        Ok((read_devices(&client, &site).await?, auth))
+    };
+    let (devices, auth) = match access.await {
+        Ok(a) => a,
+        // Each is named still: these records are all that says where the guard is.
+        Err(e) => return Ok(none_reached(aps, &e)),
+    };
     let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
     let cmd = removal_cmd("/data/picket-unifi-guard", "/etc/systemd/system");
-    remove_each(layout, &client, &site, aps, yes, async |ip, alias| {
+    Ok(remove_each(layout, &devices, aps, yes, async |ip, alias| {
         run_ssh_command(ip, alias, &auth, &known_hosts, &cmd, b"").await
     })
-    .await
+    .await)
+}
+
+fn none_reached(aps: BTreeMap<String, Option<String>>, why: &anyhow::Error) -> Vec<Removal> {
+    let result = Err(crate::diag::cap_chain(why));
+    aps.into_keys()
+        .map(|mac| Removal {
+            mac,
+            name: None,
+            result: result.clone(),
+        })
+        .collect()
 }
 
 async fn remove_each(
     layout: &DataLayout,
-    client: &ControllerClient,
-    site: &str,
+    devices: &[WDevice],
     aps: BTreeMap<String, Option<String>>,
     yes: bool,
     uninstall: impl AsyncFn(Ipv4Addr, &str) -> Result<()>,
-) -> Result<Vec<Removal>> {
+) -> Vec<Removal> {
     let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
-    let devices = read_devices(client, site).await?;
     let mut out = Vec::new();
     for (mac, device_id) in aps {
         let device = devices.iter().find(|d| d.mac.trim().eq_ignore_ascii_case(&mac));
@@ -152,7 +168,7 @@ async fn remove_each(
             result: result.map_err(|e| crate::diag::cap_chain(&e)),
         });
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -191,7 +207,8 @@ mod tests {
         json!({ "_id": id, "mac": mac, "name": format!("ap-{id}"), "state": 1, "ip": ip, "type": "udm" })
     }
 
-    async fn controller(devices: Vec<serde_json::Value>) -> (Server, ControllerClient) {
+    /// Read from a controller as the command reads them.
+    async fn devices(devices: Vec<serde_json::Value>) -> Vec<WDevice> {
         let site = Site {
             id: "site1".into(),
             name: "default".into(),
@@ -200,15 +217,30 @@ mod tests {
             ..Site::default()
         };
         let server = Server::start(vec![site], std::time::Duration::ZERO).await;
-        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
-        (server, client)
+        let client =
+            crate::controller::client::ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback)
+                .unwrap();
+        read_devices(&client, "default").await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_ap_is_named_when_the_controller_cannot_be_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path());
+        let r = run(&l, &ApGuardConfig::default(), true).await.unwrap();
+        assert_eq!(
+            r.iter().map(|r| r.mac.as_str()).collect::<Vec<_>>(),
+            [AP1, AP2, AP3]
+        );
+        assert!(r.iter().all(|r| r.result.is_err()), "{r:?}");
+        assert_eq!(recorded(&l).unwrap().len(), 3);
     }
 
     #[tokio::test]
     async fn one_unreachable_ap_is_named_and_kept_while_the_others_are_cleaned() {
         let dir = tempfile::tempdir().unwrap();
         let l = layout(dir.path());
-        let (_server, client) = controller(vec![
+        let devices = devices(vec![
             device(AP1, "d1", "192.0.2.11"),
             device(AP2, "d2", "192.0.2.12"),
             device(AP3, "d3", "192.0.2.13"),
@@ -224,15 +256,11 @@ mod tests {
         };
 
         // A preview reaches no access point and forgets none.
-        let r = remove_each(&l, &client, "default", recorded(&l).unwrap(), false, ssh)
-            .await
-            .unwrap();
+        let r = remove_each(&l, &devices, recorded(&l).unwrap(), false, ssh).await;
         assert!(r.iter().all(|r| r.result.is_ok()) && r.len() == 3, "{r:?}");
         assert!(calls.borrow().is_empty());
 
-        let r = remove_each(&l, &client, "default", recorded(&l).unwrap(), true, ssh)
-            .await
-            .unwrap();
+        let r = remove_each(&l, &devices, recorded(&l).unwrap(), true, ssh).await;
         let ok: Vec<bool> = r.iter().map(|r| r.result.is_ok()).collect();
         assert_eq!(ok, [true, false, true], "{r:?}");
         assert_eq!(r[1].name.as_deref(), Some("ap-d2"));
@@ -250,17 +278,11 @@ mod tests {
         let l = layout(dir.path());
         let mut offline = device(AP2, "d2", "192.0.2.12");
         offline["state"] = json!(0);
-        let (_server, client) = controller(vec![device(AP1, "new", "192.0.2.11"), offline]).await;
-        let r = remove_each(
-            &l,
-            &client,
-            "default",
-            recorded(&l).unwrap(),
-            true,
-            async |_, _| panic!("contacted"),
-        )
-        .await
-        .unwrap();
+        let devices = devices(vec![device(AP1, "new", "192.0.2.11"), offline]).await;
+        let r = remove_each(&l, &devices, recorded(&l).unwrap(), true, async |_, _| {
+            panic!("contacted")
+        })
+        .await;
         let why: Vec<String> = r.into_iter().map(|r| r.result.unwrap_err()).collect();
         assert!(why[0].contains("adopted again"), "{why:?}");
         assert!(why[1].contains("isn't connected"), "{why:?}");

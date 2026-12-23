@@ -274,12 +274,27 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// How long `remove` waits for UniFi to take deleted redirects out of the kernel.
+const REDIRECTS_GONE: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn remove(state_dir: &Path, socket: &Path) -> anyhow::Result<()> {
     if std::os::unix::net::UnixStream::connect(socket).is_ok() {
         bail!("the helper is running and would put its rules back; stop picket-edge-helper.service first");
     }
     let b = Arc::new(RealBackend::new(state_dir.to_path_buf()));
-    let left = Engine::new(b, Shared::new()).remove();
+    let mut engine = Engine::new(b, Shared::new());
+    let deadline = std::time::Instant::now() + REDIRECTS_GONE;
+    while engine.redirects_left() {
+        if std::time::Instant::now() >= deadline {
+            eprintln!(
+                "warning: UniFi still redirects DNS to the edge. DNS on those networks stops until the \
+                 PicketEdge: NAT rules are deleted in UniFi"
+            );
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    let left = engine.remove();
     if !left.is_empty() {
         bail!("not everything could be removed: {}", left.join("; "));
     }

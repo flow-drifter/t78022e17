@@ -231,7 +231,16 @@ fn the_gateways_own_guard_keeps_the_account_it_exempts() {
         "g",
         0o644,
     );
-    let (r, text) = run(&w, yes());
+    // Clients would be left with a resolver the guard blocks: nothing happens unasked.
+    let before = tree(&w);
+    let (r, _) = run(&w, yes());
+    assert!(r.unwrap_err().contains("lose DNS"));
+    assert_eq!((tree(&w), w.sys.calls().len()), (before, 0));
+    let opts = UninstallOptions {
+        ignore_gateway_guard: true,
+        ..yes()
+    };
+    let (r, text) = run(&w, opts);
     r.unwrap();
     let db = |f: &str| std::fs::read_to_string(w.real(f)).unwrap();
     assert!(db("/etc/passwd").contains("picket:") && db("/etc/group").contains("picket:"));
@@ -260,6 +269,27 @@ fn an_unmounted_ssd_stops_it_before_any_change() {
 }
 
 #[test]
+fn it_never_skips_unifi_and_the_access_points_because_the_data_is_missing() {
+    let (w, _) = installed();
+    std::fs::rename(w.real("/data/picket/var"), w.real("/data/away")).unwrap();
+    let one = UninstallOptions {
+        ignore_unifi_errors: true,
+        ..yes()
+    };
+    for opts in [UninstallOptions::default(), yes(), one.clone()] {
+        let (r, _) = run(&w, opts);
+        assert!(r.unwrap_err().contains("can't be looked up"));
+        assert!(w.unit_text(EDGE).is_some() && w.exists("/data/picket/bin/1.4.0"));
+    }
+    let both = UninstallOptions {
+        ignore_ap_errors: true,
+        ..one
+    };
+    run(&w, both).0.unwrap();
+    assert!(w.unit_text(EDGE).is_none() && !w.exists("/data/picket"));
+}
+
+#[test]
 fn links_mounts_and_foreign_directories_are_left_and_named() {
     // Another gateway's drive.
     let (w, _) = installed();
@@ -275,6 +305,13 @@ fn links_mounts_and_foreign_directories_are_left_and_named() {
     let (r, text) = run(&w, yes());
     r.unwrap();
     assert!(w.exists("/data/picket/var/state.json"));
+    // Readable, so UniFi and the access points were cleaned from it.
+    assert!(
+        w.sys
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("picket-edge remove-ap-guards --yes"))
+    );
     assert!(
         text.contains("Left: /data/picket/var: something is mounted"),
         "{text}"
@@ -289,7 +326,6 @@ fn links_mounts_and_foreign_directories_are_left_and_named() {
     r.unwrap();
     assert!(w.exists("/data/elsewhere/state.json") && w.exists("/data/picket/notes"));
     assert!(text.contains("Left: /data/picket,"), "{text}");
-    assert!(text.contains("data directory is missing"), "{text}");
 
     // An account with Picket's name but not its IDs, a masked unit and a drop-in.
     let (w, _) = installed();

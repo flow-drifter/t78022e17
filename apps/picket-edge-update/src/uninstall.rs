@@ -39,6 +39,8 @@ pub struct UninstallOptions {
     pub ignore_unifi_errors: bool,
     /// Go on when an access point can't be cleaned.
     pub ignore_ap_errors: bool,
+    /// Go on although the gateway's own guard will block the resolver clients are left with.
+    pub ignore_gateway_guard: bool,
 }
 
 /// Where a gateway's own `picket-unifi-guard` lives. It exempts the `picket` account by name.
@@ -50,6 +52,14 @@ const GUARD_PATHS: [&str; 2] = [
 /// short never leaves half the state for the next one to read.
 const DELETING: &str = ".uninstalled";
 const MAX_NAMES: usize = 100_000;
+/// The access points and the UniFi objects can be found only from the edge's data.
+const NO_STATE: &str = "the edge's data directory can't be opened, so what it made in UniFi and on access \
+     points can't be looked up. If it is on a drive of its own, mount that; else check both by hand";
+const GUARD_BLOCKS: &str = "picket-unifi-guard is installed on this gateway. While it enforces its rules it \
+     blocks what UniFi's own resolver forwards, so clients left with that resolver lose DNS. Give clients an \
+     outside DNS server or remove the guard as its README says, then add --ignore-gateway-guard if it stays";
+const LEFT_RULES: &str = "A PicketEdge: NAT rule left in UniFi stops DNS on its network once the edge is \
+     removed, until it is deleted there.";
 const KEEP_PICKET: &str = "To keep Picket instead, run `/data/picket/bin/current/picket-edge-update install`, \
      then `/data/picket/bin/current/picket-edge-helper dns-bypass off`";
 
@@ -80,6 +90,8 @@ struct Found {
     units: Vec<String>,
     ssd: Option<Tree>,
     data: Option<Tree>,
+    /// Whether the edge's data is there to work from, deletable or not.
+    has_state: bool,
     /// The rest of the install directory, in the order it goes.
     dirs: Vec<Tree>,
     install_dir: Option<Tree>,
@@ -227,6 +239,7 @@ impl Found {
         };
         let data = Path::new(&settings.data_dir);
         self.data = tree(data, PICKET_UID)?;
+        self.has_state = fsx::resolve_dir(root, data).is_ok();
         self.dirs.extend(tree(
             Path::new(&format!("{}{DELETING}", settings.data_dir)),
             PICKET_UID,
@@ -333,20 +346,10 @@ impl Run<'_> {
         self.edge("cleanup-unifi", extra, say)
     }
 
-    /// The access points and the UniFi objects can be found only from the edge's data.
-    fn warn_without_data(&self, say: &mut dyn FnMut(&str)) {
-        if !self.found.units.is_empty() {
-            say(
-                "WARNING: the edge's data directory is missing, so what it made in UniFi and on access \
-                 points can't be looked up. Check both by hand.",
-            );
-        }
-    }
-
     fn preview(&self, say: &mut dyn FnMut(&str)) -> Result<()> {
         let f = &self.found;
         let mut failed = Vec::new();
-        if f.data.is_some() {
+        if f.has_state {
             say("In UniFi:");
             if let Err(e) = self.cleanup_unifi(say) {
                 failed.push(e.to_string());
@@ -361,8 +364,11 @@ impl Run<'_> {
             if let Err(e) = self.edge("remove-ap-guards", &[], say) {
                 failed.push(e.to_string());
             }
-        } else {
-            self.warn_without_data(say);
+        } else if !f.units.is_empty() {
+            failed.push(NO_STATE.into());
+        }
+        if f.guard && !self.opts.ignore_gateway_guard {
+            failed.push(GUARD_BLOCKS.into());
         }
         say("On this gateway:");
         say("  Picket's firewall rules, chains and ipsets");
@@ -390,6 +396,9 @@ impl Run<'_> {
         let f = &self.found;
         let sd = Systemd { sys: self.sys };
         let has = |unit: &str| f.units.iter().any(|u| u == unit);
+        if f.guard && !f.units.is_empty() && !self.opts.ignore_gateway_guard {
+            crate::bail!("nothing was changed: {GUARD_BLOCKS}");
+        }
 
         if has(HELPER) {
             say("Sending clients' DNS to the gateway's own resolver");
@@ -414,15 +423,17 @@ impl Run<'_> {
             }
         }
 
-        if f.data.is_some() {
+        if f.has_state {
             say("Removing Picket's objects from UniFi");
             let done = self.cleanup_unifi(say);
             self.go_on(done, self.opts.ignore_unifi_errors, "--ignore-unifi-errors", say)?;
             say("Removing picket-unifi-guard from access points");
             let done = self.edge("remove-ap-guards", &[], say);
             self.go_on(done, self.opts.ignore_ap_errors, "--ignore-ap-errors", say)?;
-        } else {
-            self.warn_without_data(say);
+        } else if !f.units.is_empty() {
+            let ignore = self.opts.ignore_unifi_errors && self.opts.ignore_ap_errors;
+            let flags = "--ignore-unifi-errors --ignore-ap-errors";
+            self.go_on(Err(Error::msg(NO_STATE)), ignore, flags, say)?;
         }
 
         if has(HELPER) {
@@ -446,13 +457,13 @@ impl Run<'_> {
     fn go_on(&self, done: Result<()>, ignore: bool, flag: &str, say: &mut dyn FnMut(&str)) -> Result<()> {
         match done {
             Err(e) if ignore => {
-                say(&format!("WARNING: {e}; going on because of {flag}"));
+                say(&format!("WARNING: {e}; going on because of {flag}. {LEFT_RULES}"));
                 Ok(())
             }
             Err(e) => crate::bail!(
                 "{e}. Picket's units and data were kept. The edge is stopped, and clients' DNS goes to \
                  the gateway's own resolver, unfiltered. Fix the cause and run `uninstall --yes` again, \
-                 or add {flag} to leave behind what is listed above. {KEEP_PICKET}"
+                 or add {flag} to go on without it. {LEFT_RULES} {KEEP_PICKET}"
             ),
             Ok(()) => Ok(()),
         }
@@ -570,8 +581,7 @@ impl Run<'_> {
         if self.found.guard {
             say(
                 "WARNING: picket-unifi-guard on this gateway stays, and while it enforces its rules it \
-                 blocks what UniFi's own resolver forwards. Give clients an outside DNS server, or remove \
-                 the guard as its README says.",
+                 blocks what UniFi's own resolver forwards.",
             );
         }
         say("Then delete this edge in Core, and its API key in UniFi.");

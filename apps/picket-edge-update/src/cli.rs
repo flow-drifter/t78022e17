@@ -40,6 +40,7 @@ usage:
       --keep-profile-objects              leave the Picket:Default: and Picket:Allow: groups and tags in UniFi
       --ignore-unifi-errors               go on when UniFi can't be cleaned up
       --ignore-ap-errors                  go on when an access point can't be cleaned
+      --ignore-gateway-guard              go on although picket-unifi-guard stays on this gateway
   picket-edge-update units                print the unit files this version writes, as JSON; changes nothing
 ";
 
@@ -76,6 +77,7 @@ pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Command, String> {
                 "--yes" => Some(&mut un.yes),
                 "--keep-profile-objects" => Some(&mut un.keep_profile_objects),
                 "--ignore-unifi-errors" => Some(&mut un.ignore_unifi_errors),
+                "--ignore-gateway-guard" => Some(&mut un.ignore_gateway_guard),
                 "--ignore-ap-errors" => Some(&mut un.ignore_ap_errors),
                 _ => None,
             }
