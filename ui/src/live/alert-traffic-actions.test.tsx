@@ -1,8 +1,8 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AlertDetail } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, reply } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
 afterEach(cleanup);
@@ -106,6 +106,7 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
           feed_runs: {},
           represents: { kind: "current_feeds", head: null, built_at: null },
           matches: [],
+          block_cancelled_in: [],
         },
       },
       {
@@ -137,6 +138,9 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     });
     fireEvent.click(blockBtn);
     expect(await screen.findByText("Custom Security Block")).toBeInTheDocument();
+    // What counts is whether the domain's line blocks the name that was asked for.
+    const explained = api.calls.find((c) => c.path === "/bundles/b-block/explain")!.query;
+    expect([explained.get("name"), explained.get("block")]).toEqual(["sub.malware.example", "malware.example"]);
     expect(screen.getByText("||malware.example^")).toBeInTheDocument();
     expect(screen.getByText("Main Block")).toBeInTheDocument();
     expect(screen.getAllByText("Kids Profile").length).toBeGreaterThan(0);
@@ -165,6 +169,52 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     // Historical alert remains intact (and security domain stays defanged).
     expect(screen.getAllByText(/sub\[\.\]malware\[\.\]example/).length).toBeGreaterThan(0);
     expect(api.calls.some((c) => c.method !== "GET" && c.path.startsWith("/alerts"))).toBe(false);
+  });
+
+  it("judges a block of a CNAME target's domain by the target that was answered (#1768)", async () => {
+    const detail = makeTrafficDetail({
+      id: 203,
+      kind: "category_answered",
+      details: {
+        name: "www.shop.example",
+        domain: "badcdn.example",
+        stage: "cname",
+        value: "tracker.badcdn.example",
+        profile: "kids",
+        add_to_manual_block: { feed: "custom-block", line: "||badcdn.example^" },
+      },
+    });
+    const api = mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/203", body: detail },
+      { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS.filter((f) => f.id === "custom-block"), next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/b-block/explain",
+        // The feed holds `@@||tracker.badcdn.example^`.
+        body: (c: Call) => ({
+          bundle: "b-block",
+          name: c.query.get("name"),
+          outcome: "none",
+          step: null,
+          built: "same",
+          feed_runs: {},
+          represents: { kind: "current_feeds", head: null, built_at: null },
+          matches: [],
+          block_cancelled_in: c.query.get("name") === "tracker.badcdn.example" ? ["custom-block"] : [],
+        }),
+      },
+    ]);
+    renderLive("/alerts/203");
+    await waitFor(() => expect(api.calls.some((c) => c.path === "/bundles/b-block/explain")).toBe(true));
+    await waitFor(() => {
+      const button = screen.getByRole("button", { name: /Block domain/i });
+      act(() => button.focus());
+      expect(screen.getByRole("tooltip")).toHaveTextContent(/Custom Security Block has an exception/);
+    });
+    expect(screen.getByRole("button", { name: /Block domain/i })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("explains evidence_retained=false separately from unrecorded_answers and expired logs while keeping Recorded evidence accessible", async () => {

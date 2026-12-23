@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use crate::common::Core;
 use crate::common::bundles::*;
+use crate::common::{Core, start_core};
 use picket_core::compiler::guard::unsupported_key;
 
 /// The bundle's decisions for `names`, from its published head read as an edge reads it, checked
@@ -513,6 +513,96 @@ async fn explain_applies_an_address_exception_beside_a_range() {
         let (_, e) = get(&c, &format!("/bundles/ea/explain?name={address}")).await;
         let want = if blocks { "block" } else { "exception" };
         assert_eq!(e["outcome"], want, "{address}: {e}");
+    }
+}
+
+/// Explain names the feeds in which a new block of the name, `||name^`, would do nothing: the
+/// feed's own exceptions and `$badfilter` rules that are in force, as adding the line shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_says_where_a_new_block_would_be_cancelled() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let line = "||ads.example.com^";
+    let cases = [
+        ("own", "@@||ads.example.com^", true),
+        ("parent", "@@||example.com^", true),
+        ("pattern", "@@||ads*.example.com^", true),
+        ("apex", "@@|ads.example.com^|", true),
+        ("child", "@@||www.ads.example.com^", false),
+        (
+            "off",
+            "@@||ads.example.com^\n@@||ads.example.com^$badfilter",
+            false,
+        ),
+        ("block-off", "||ads.example.com^$badfilter", true),
+        ("rewrite", "@@||ads.example.com^$dnsrewrite", false),
+    ];
+    for (id, text, _) in cases {
+        manual_feed(&c, id, json!({})).await;
+        save(&c, id, &format!("{text}\n")).await;
+    }
+    let feeds: Vec<(&str, &str)> = cases.iter().map(|(id, _, _)| (*id, "hot")).collect();
+    bundle(&c, "all", &feeds).await;
+    let path = "/bundles/all/explain?name=ads.example.com";
+    let (_, e) = get(&c, path).await;
+    let mut said: Vec<&str> = e["block_cancelled_in"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f.as_str().unwrap())
+        .collect();
+    said.sort_unstable();
+    let mut want: Vec<&str> = cases.iter().filter(|c| c.2).map(|c| c.0).collect();
+    want.sort_unstable();
+    assert_eq!(said, want, "{e}");
+
+    // Of a parent's block, only what cancels it for the name counts.
+    let (_, e) = get(
+        &c,
+        "/bundles/all/explain?name=www.ads.example.com&block=ads.example.com",
+    )
+    .await;
+    let said = e["block_cancelled_in"].as_array().unwrap();
+    assert!(
+        said.contains(&json!("child")) && !said.contains(&json!("apex")),
+        "{e}"
+    );
+
+    let (st, e) = get(
+        &c,
+        "/bundles/all/explain?name=www.ads.example.com&block=s.example.com",
+    )
+    .await;
+    assert_eq!(st.as_u16(), 400, "{e}");
+
+    // The answer is what adding the line to each feed does.
+    for (id, text, _) in cases {
+        save(&c, id, &format!("{text}\n{line}\n")).await;
+    }
+    let (_, e) = get(&c, path).await;
+    for (id, _, cancelled) in cases {
+        let role = e["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["feed"] == id && m["rule"] == line)
+            .map(|m| m["role"].clone());
+        assert_eq!(role.unwrap()["overridden"].is_null(), !cancelled, "{id}: {e}");
+    }
+
+    // An allow bundle blocks nothing, and an address is no name to block.
+    put_entity(
+        &c,
+        "bundles",
+        "ok",
+        json!({"id": "ok", "name": "ok", "purpose": "allow", "feeds": [{"feed": "own"}]}),
+    )
+    .await;
+    for path in [
+        "/bundles/ok/explain?name=ads.example.com",
+        "/bundles/all/explain?name=192.0.2.1",
+    ] {
+        let (_, e) = get(&c, path).await;
+        assert_eq!(e["block_cancelled_in"], json!([]), "{path}: {e}");
     }
 }
 

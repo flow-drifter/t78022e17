@@ -1674,6 +1674,7 @@ function buildTrafficLogContext(
   d: Record<string, unknown>,
   isBlocked: boolean,
   blockingBundleId: string | undefined,
+  qname: string | undefined,
 ): PermanentRuleLogContext | undefined {
   const profileId = strVal(d, "profile");
   if (!profileId) return undefined;
@@ -1684,6 +1685,7 @@ function buildTrafficLogContext(
     profile: profileId,
     decision: isBlocked ? "block" : (strVal(d, "decision") ?? "allow"),
     ...(isBlocked && blockingBundleId ? { reason: { bundle: blockingBundleId } } : {}),
+    ...(qname ? { qname } : {}),
     ...(qtype ? { qtype } : {}),
     ...(sourceAddr ? { source_addr: sourceAddr } : {}),
     ...(deviceMac ? { device: deviceMac } : {}),
@@ -1724,7 +1726,8 @@ export function TrafficAlertPolicyActions({
     ? (alert.bundle ??
       inferBlockingBundle(strVal(d, "profile"), blockingFeedIds, profilesQuery.data ?? [], bundlesQuery.data ?? []))
     : undefined;
-  const log = buildTrafficLogContext(d, isBlocked, blockingBundleId);
+  // What a rule has to block: the name a rule matched, which can be a CNAME target of the one asked for.
+  const log = buildTrafficLogContext(d, isBlocked, blockingBundleId, strVal(d, "value") ?? exactName);
   const contextNote = log
     ? undefined
     : "No specific profile was recorded on this alert. Review the affected bundles and profiles below before saving.";

@@ -3940,6 +3940,12 @@ export type ExplainValueType = 'name' | 'address';
  */
 export type Explanation = {
     /**
+     * Block bundles: the feeds in which a new line `||block^` (the query's `block`, by default the
+     * name) would not block the name, since an exception or a `$badfilter` rule of the same feed
+     * that is in force cancels it. Empty for an address.
+     */
+    block_cancelled_in: Array<string>;
+    /**
      * Whether the bundle's currently built version already holds the evaluated content.
      */
     built: BuiltMatch;
@@ -13350,6 +13356,10 @@ export type ExplainBundleData = {
         id: string;
     };
     query: {
+        /**
+         * The name in the line that `block_cancelled_in` judges: `name` (the default) or a parent.
+         */
+        block?: string;
         /**
          * The client's MAC ($client).
          */
