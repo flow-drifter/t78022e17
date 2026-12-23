@@ -1045,6 +1045,21 @@ impl Feeds {
         self.recompute_due(provider);
     }
 
+    /// The running check of `provider` gave a feed it added its first file: the check queued for
+    /// that feed isn't needed. One that an edit, "Check now" or a nudge queued stays.
+    pub(crate) fn first_check_done(&self, provider: &str) {
+        self.with(|i| {
+            if let Some(p) = i.providers.get_mut(provider)
+                && p.checking
+                && !p.edited_during
+            {
+                p.first = false;
+                p.queued = p.queued.filter(|c| !matches!(c, Cause::First | Cause::Edit));
+            }
+        });
+        self.recompute_due(provider);
+    }
+
     /// A check of `provider` for `cause` left these busy feeds out (feeds.md §3 step 1: a feed
     /// whose run is staged or waiting is left out until its run is stored; "Check now" waits the
     /// same way): each makes its provider due at once when it is freed ([`Feeds::release`]); one

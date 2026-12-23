@@ -2675,11 +2675,9 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{v}");
-        assert_eq!(
-            (v["provider"].as_str(), &v["feed"]),
-            (Some(id), &Value::Null),
-            "{v}"
-        );
+        // The reply names the feed if its first check has added it by then.
+        assert_eq!(v["provider"], id, "{v}");
+        assert!(v["feed"].is_null() || v["feed"] == id, "{v}");
     }
     for (id, _, format, domains_as, bare_ips) in DETECTED {
         wait_until("the detected feed", || async {
@@ -2781,6 +2779,141 @@ async fn a_url_without_a_format_is_detected_from_the_file() {
     assert_eq!(file["detect_candidates"], json!(["adblock", "hosts", "plain"]));
     assert_eq!(file["previews"].as_array().unwrap().len(), 3, "{file}");
     assert!(c.state.feeds.def("unclear").is_none());
+
+    // The check that detects the format gives the new feed the file it read, and no check is due soon
+    // to read it again. The module's probe for `Range` support asks for the head alone.
+    let downloads = |path: &str| {
+        let seen = srv.seen();
+        seen.iter()
+            .filter(|s| s.path == path && s.query.is_none() && s.header("range").is_none())
+            .count()
+    };
+    for id in DETECTED.map(|d| d.0).into_iter().chain(["unclear"]) {
+        settle(&c, id).await;
+        assert_eq!(downloads(&format!("/{id}.txt")), 1, "{id}");
+        let checks = "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1";
+        assert_eq!(q_i64(&c, checks, id).await, 1, "{id}");
+        if id != "unclear" {
+            assert_eq!(common::feeds::checks(&c, id).await, 1, "{id}");
+        }
+        let status = get_json(&c, &format!("/feed-providers/{id}/status")).await;
+        let time = |k: &str| status[k].as_str().unwrap().parse::<Timestamp>().unwrap();
+        let wait = time("next_check") - time("last_check");
+        assert!(wait.as_secs() > 5 * 60, "{id}: {status}");
+    }
+    let staged = std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, Iterator::count);
+    assert_eq!(staged, 0, "a list without a feed leaves no download behind");
+}
+
+/// A list that can't be read fails its provider's check and adds nothing; the check that reads it
+/// adds its feed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_that_fails_at_first_is_detected_once_it_answers() {
+    let up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answers = up.clone();
+    let srv = TestServer::start(&["lists.example"], move |_: &Seen| {
+        if answers.load(std::sync::atomic::Ordering::SeqCst) {
+            Reply::ok("||ads.example.com^\n")
+        } else {
+            Reply::status(500)
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let body = json!({"url": "https://lists.example/late.txt", "provider": "late"});
+    let (st, v) = post(&c, "/feed-providers-add-url", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("the failed check", || async {
+        get_json(&c, "/feed-providers/late/status").await["failing_since"].is_string()
+    })
+    .await;
+    settle(&c, "late").await;
+    assert!(c.state.feeds.def("late").is_none());
+    assert_eq!(
+        srv.seen().len(),
+        1,
+        "the failing source isn't asked again at once"
+    );
+    let file = &get_json(&c, "/feed-providers/late/listing").await["items"][0];
+    assert_eq!(file["detect_outcome"], "error", "{file}");
+
+    up.store(true, std::sync::atomic::Ordering::SeqCst);
+    srv.clear();
+    check_provider(&c, "late").await;
+    wait_until("the detected feed", || async {
+        c.state.feeds.def("late").is_some() && !newest_run(&c, "late").await.is_null()
+    })
+    .await;
+    settle(&c, "late").await;
+    assert_eq!(newest_run(&c, "late").await["status"], "accepted");
+    let seen = srv.seen();
+    assert_eq!(seen.iter().filter(|s| s.header("range").is_none()).count(), 1);
+    assert!(get_json(&c, "/feed-providers/late/status").await["failing_since"].is_null());
+}
+
+/// A damaged archive fails the check as a whole, and isn't downloaded again at once for its format.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_of_a_damaged_archive_is_downloaded_once() {
+    let mut damaged = picket_provider_sdk::testkit::gzip(b"||ads.example.com^\n");
+    damaged.truncate(damaged.len() / 2);
+    let srv = TestServer::start(&["lists.example"], move |_: &Seen| Reply::ok(damaged.clone())).await;
+    let c = core_with(Some(&srv), None).await;
+    let body = json!({"url": "https://lists.example/list.gz", "provider": "gz"});
+    let (st, v) = post(&c, "/feed-providers-add-url", body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("the failed check", || async {
+        get_json(&c, "/feed-providers/gz/status").await["failing_since"].is_string()
+    })
+    .await;
+    settle(&c, "gz").await;
+    assert_eq!(srv.seen().len(), 1);
+}
+
+/// A provider whose archive lists several files gets its state reset by an edit while it has no
+/// feed. The next check reads `response` itself and adds the other file's feed too, which still gets
+/// its own first check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_added_beside_the_file_a_check_read_gets_its_first_check() {
+    use picket_provider_sdk::testkit::tar;
+    let both = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let grown = both.clone();
+    let srv = TestServer::start(&["lists.example"], move |_: &Seen| {
+        let other: (&[u8], u8, &[u8]) = (b"other.txt", 0, b"||other.example^\n");
+        let response: (&[u8], u8, &[u8]) = (b"response", 0, b"||response.example^\n");
+        if grown.load(std::sync::atomic::Ordering::SeqCst) {
+            Reply::ok(tar(&[other, response]))
+        } else {
+            Reply::ok(tar(&[other]))
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let provider = json!({"id": "a", "name": "a", "module": "http",
+                          "config": {"url": "https://lists.example/lists.tar"}});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the listing", || async {
+        get_json(&c, "/feed-providers/a/status").await["listing"].is_object()
+    })
+    .await;
+    settle(&c, "a").await;
+    assert!(c.state.feeds.provider_feeds("a").is_empty());
+
+    both.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut p = get_json(&c, "/feed-providers/a").await;
+    p["config"]["headers"] = json!({"Accept": "text/plain"});
+    p["files"] = json!([{"match": "*"}]);
+    let (st, v) = put(&c, "/feed-providers/a", p).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("a run of each feed", || async {
+        let feeds = c.state.feeds.provider_feeds("a");
+        let mut read = 0;
+        for f in &feeds {
+            read += usize::from(!newest_run(&c, &f.id).await.is_null());
+        }
+        feeds.len() == 2 && read == 2
+    })
+    .await;
 }
 
 /// A-8, A-41: a provider's discoveries are its feeds that are on, in no bundle and not kept,
