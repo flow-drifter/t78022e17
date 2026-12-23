@@ -217,6 +217,41 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     expect(screen.getByRole("button", { name: /Block domain/i })).toHaveAttribute("aria-disabled", "true");
   });
 
+  it("judges a block of the domain by the name that was asked for when an address matched", async () => {
+    const detail = makeTrafficDetail({
+      id: 204,
+      kind: "category_answered",
+      details: {
+        name: "www.example.com",
+        domain: "example.com",
+        stage: "answer_ip",
+        value: "192.0.2.7",
+        profile: "kids",
+        add_to_manual_block: { feed: "custom-block", line: "||example.com^" },
+      },
+    });
+    const api = mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/204", body: detail },
+      { method: "GET", path: "/feeds", body: { items: SHARED_FEEDS, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/b-block/explain",
+        body: {
+          bundle: "b-block", name: "www.example.com", outcome: "none", step: null, built: "same", feed_runs: {},
+          represents: { kind: "current_feeds", head: null, built_at: null }, matches: [], block_cancelled_in: [],
+        },
+      },
+    ]);
+    renderLive("/alerts/204");
+    await waitFor(() => {
+      const query = api.calls.find((c) => c.path === "/bundles/b-block/explain")?.query;
+      expect([query?.get("name"), query?.get("block")]).toEqual(["www.example.com", "example.com"]);
+    });
+  });
+
   it("explains evidence_retained=false separately from unrecorded_answers and expired logs while keeping Recorded evidence accessible", async () => {
     const detail = makeTrafficDetail({
       id: 202,
