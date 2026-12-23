@@ -904,6 +904,9 @@ struct ExistingLineScanner<'a> {
     bang_line: bool,
     directive_head: [u8; 6],
     directive_len: usize,
+    /// At the start of a line, where the parser drops byte-order marks, and the bytes of one seen.
+    line_start: bool,
+    mark_len: usize,
 }
 
 impl<'a> ExistingLineScanner<'a> {
@@ -926,6 +929,8 @@ impl<'a> ExistingLineScanner<'a> {
             bang_line: false,
             directive_head: [0u8; 6],
             directive_len: 0,
+            line_start: true,
+            mark_len: 0,
         }
     }
 
@@ -952,6 +957,8 @@ impl<'a> ExistingLineScanner<'a> {
         self.overflowed = false;
         self.bang_line = false;
         self.directive_len = 0;
+        self.line_start = true;
+        self.mark_len = 0;
     }
 
     fn push_directive_byte(&mut self, b: u8) {
@@ -997,6 +1004,21 @@ impl<'a> ExistingLineScanner<'a> {
     }
 
     fn push(&mut self, b: u8) {
+        if self.line_start {
+            if body::BOM.get(self.mark_len) == Some(&b) {
+                self.mark_len = (self.mark_len + 1) % body::BOM.len();
+                return;
+            }
+            self.line_start = false;
+            // The start of another character.
+            for &m in body::BOM.iter().take(self.mark_len) {
+                self.push_text(m);
+            }
+        }
+        self.push_text(b);
+    }
+
+    fn push_text(&mut self, b: u8) {
         if b == b'\n' {
             self.flush();
         } else if self.bang_line {
@@ -1068,7 +1090,12 @@ fn stage_deduped_batch(
     let mut candidate_hashes = std::collections::HashSet::new();
     let mut max_candidate_len = 0usize;
     let mut if_depth = 0usize;
-    let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |l| {
+    let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |mut l| {
+        // The parser drops a byte-order mark at the start of a line. Without it, this check and that
+        // of a later append see the same line.
+        while let Some(rest) = l.strip_prefix(body::BOM) {
+            l = rest;
+        }
         if let Some((pre, read)) = pre_check
             && rule_err.is_none()
             && let Err(e) = validate_appended_rule_line(

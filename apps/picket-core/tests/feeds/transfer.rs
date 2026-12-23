@@ -561,6 +561,55 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
         }
     }
 
+    // As the parser, the check for repeated lines sees an `!#if` behind a byte-order mark.
+    create_feed(&c, feed("marked")).await;
+    let r = ui(&c, Method::POST, "/feeds/marked/file/lines")
+        .json(&json!({"lines": ["\u{feff}!#if adguard", "@@||marked.example/", "!#endif", "@@||marked.example/"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    runs_done(&c, "marked", 1).await;
+    let marked = entries(&c, "marked");
+    assert_eq!(types(&marked, "@@||marked.example/"), ["browser", "dns"]);
+    // So does the check against the lines an earlier append wrote.
+    for (n, lines) in [
+        (
+            2,
+            json!(["\u{feff}!#if adguard", "@@||later.example/", "!#endif"]),
+        ),
+        (3, json!(["@@||later.example/"])),
+    ] {
+        let r = ui(&c, Method::POST, "/feeds/marked/file/lines")
+            .json(&json!({"lines": lines}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        runs_done(&c, "marked", n).await;
+    }
+    // Two lists joined in one file keep the second one's mark.
+    let joined = "||a.example^\n\u{feff}!#if adguard\n@@||joined.example/\n!#endif\n";
+    let base = get_json(&c, "/feeds/marked/file").await;
+    save(
+        &c,
+        "marked",
+        &format!("{}{joined}", base["content"].as_str().unwrap()),
+    )
+    .await;
+    runs_done(&c, "marked", 4).await;
+    let r = ui(&c, Method::POST, "/feeds/marked/file/lines")
+        .json(&json!({"lines": ["@@||joined.example/"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["changed"], true);
+    runs_done(&c, "marked", 5).await;
+    let marked = entries(&c, "marked");
+    for raw in ["@@||later.example/", "@@||joined.example/"] {
+        assert_eq!(types(&marked, raw), ["browser", "dns"], "{raw}");
+    }
+
     // A feed that takes no browser rules has none to export either. A `$all` line would give nothing
     // between `!#if` and `!#endif`, so it stays outside and its DNS rule isn't lost.
     let options = json!({"all_as_dns": true});
