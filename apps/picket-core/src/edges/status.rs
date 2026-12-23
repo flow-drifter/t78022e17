@@ -499,7 +499,7 @@ pub struct ConditionAlert {
 /// What to do about [`ConditionContext::core_clock`].
 const CORE_CLOCK_STEPS: &str = "Check time synchronisation on core's host (timedatectl). If it finds its time servers by name through this edge, \
      it can't reach them while the edge refuses DNS: set at least one NTP server by IP address, or give the host a second DNS resolver. \
-     Setting the host's clock by hand to the correct time also lets core take the next controller read.";
+     If the edge's own clock is synchronised, setting the host's clock by hand to the correct time also lets core take the next controller read.";
 
 /// What an edge's condition alerts are built from besides the conditions: read before the
 /// writer transaction.
