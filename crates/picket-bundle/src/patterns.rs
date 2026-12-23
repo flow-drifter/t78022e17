@@ -33,8 +33,8 @@
 //! written entries' costs fit the limit together, so under the same budget it keeps every entry,
 //! and the edge never holds a different set than core's reference.
 //!
-//! **Edge memory.** Each pattern gets the smaller automaton the cost allows: a sparse DFA when its
-//! bytes fit [`DFA_CAP`] and either the cost or the lazy alternative, otherwise a lazy (hybrid)
+//! **Edge memory.** Each pattern gets the smaller automaton the cost allows: a minimised sparse DFA
+//! when its bytes fit [`DFA_CAP`] and either the cost or the lazy alternative, otherwise a lazy (hybrid)
 //! DFA whose fixed cache is the cost less its NFA (at most [`LAZY_CACHE`], at least the lazy DFA's
 //! minimum). The reference's cost holds two NFAs and fresh caches, so an automaton is usually well
 //! under it; the exceptions are near-literal regexes the reference runs as a bare prefilter
@@ -173,28 +173,30 @@ fn nfa_config() -> thompson::Config {
         .which_captures(thompson::WhichCaptures::None)
 }
 
-/// The automaton for a resident regex (see the module docs) and the bytes it holds.
-fn build_one(regex: &str, cost: usize) -> Result<(Built, usize), PatternFate> {
-    let dfa = dense::Builder::new()
+/// A minimised sparse DFA for `regex`, serialised, if one within [`DFA_CAP`] can be built.
+fn sparse_dfa(regex: &str) -> Option<Vec<u8>> {
+    dense::Builder::new()
         .syntax(syntax_config())
         .thompson(nfa_config())
         .configure(
             dense::Config::new()
                 .start_kind(StartKind::Unanchored)
                 .unicode_word_boundary(true)
-                .minimize(false)
+                .minimize(true)
                 .dfa_size_limit(Some(DFA_CAP))
                 .determinize_size_limit(Some(DETERMINIZE_CAP)),
         )
-        .build(regex);
-    let dfa = match dfa {
-        Ok(d) => d
-            .to_sparse()
-            .ok()
-            .map(|s| s.to_bytes_little_endian())
-            .filter(|b| b.len() <= DFA_CAP),
-        Err(_) => None,
-    };
+        .build(regex)
+        .ok()?
+        .to_sparse()
+        .ok()
+        .map(|s| s.to_bytes_little_endian())
+        .filter(|b| b.len() <= DFA_CAP)
+}
+
+/// The automaton for a resident regex (see the module docs) and the bytes it holds.
+fn build_one(regex: &str, cost: usize) -> Result<(Built, usize), PatternFate> {
+    let dfa = sparse_dfa(regex);
     if let Some(b) = &dfa
         && b.len() <= cost
     {
@@ -982,6 +984,72 @@ mod tests {
         assert_eq!(matches(&seg, "track12.net"), vec![1, 2]);
         assert_eq!(matches(&seg, "a!b.example"), vec![2, 3]);
         assert_eq!(seg.get(0).unwrap().source(), "||ads*.example^");
+    }
+
+    /// A minimised DFA decides as the regex the reference runs, and is no larger than the DFA it
+    /// was made from.
+    #[test]
+    fn minimised_dfas_match_as_their_regex() {
+        let lines = [
+            "||ads*.example^",
+            "||metrics.",
+            "|track*.net^",
+            ".banner*.org^",
+            "*pixel*stat*",
+            "/^track[0-9]+\\./",
+            "/(ad|banner|pixel)s?[0-9]{1,3}\\.(com|net)$/",
+            "/\\bstat\\b/",
+            "/[!]/",
+        ];
+        let labels = [
+            "ads", "ads12", "banner7", "track3", "pixel", "stat", "metrics", "x-stat", "a!b", "www",
+        ];
+        let ends = ["example", "com", "net", "org", "example.net"];
+        let mut smaller = 0;
+        for line in lines {
+            let regex = spec(line).regex.unwrap();
+            let reference = picket_rules::analysis::build_regex(&regex).unwrap();
+            let bytes = sparse_dfa(&regex).unwrap();
+            let (dfa, _) = sparse::DFA::from_bytes(&bytes).unwrap();
+            let unminimised = dense::Builder::new()
+                .syntax(syntax_config())
+                .thompson(nfa_config())
+                .configure(
+                    dense::Config::new()
+                        .start_kind(StartKind::Unanchored)
+                        .unicode_word_boundary(true),
+                )
+                .build(&regex)
+                .unwrap()
+                .to_sparse()
+                .unwrap()
+                .to_bytes_little_endian();
+            assert!(bytes.len() <= unminimised.len(), "{line}");
+            smaller += usize::from(bytes.len() < unminimised.len());
+            let mut hits = 0;
+            for a in labels {
+                for b in labels {
+                    for end in ends {
+                        for text in [
+                            format!("{a}.{end}"),
+                            format!("{a}.{b}.{end}"),
+                            format!("{a}{b}.{end}"),
+                        ] {
+                            for hay in [format!("http://{text}"), text] {
+                                let got = dfa
+                                    .try_search_fwd(&Input::new(&hay).earliest(true))
+                                    .unwrap()
+                                    .is_some();
+                                assert_eq!(got, reference.is_match(&hay), "{line} on {hay}");
+                                hits += usize::from(got);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(hits > 0, "{line} matched nothing");
+        }
+        assert!(smaller > 0);
     }
 
     #[test]
