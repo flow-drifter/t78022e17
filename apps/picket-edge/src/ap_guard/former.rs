@@ -88,6 +88,10 @@ pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) -> Res
             rec.former.get_or_insert_default();
             continue;
         };
+        if device_id.is_none() && rec.device_id.is_some() {
+            // It may be another adoption: the mark and its token stay until that is known.
+            continue;
+        }
         if let Some(token) = rec.former.take().and_then(|f| f.token)
             && token.device_id.as_deref() == *device_id
             && !tokens.by_mac.contains_key(mac)
@@ -130,12 +134,12 @@ fn verdict(device: Option<&WDevice>, device_id: Option<&str>) -> Verdict {
     let fits = d.kind == "udm" && TESTED_AP_GUARD_MODELS.contains(&d.model.as_str()) && arch_fits;
     if d.kind.is_empty() || d.model.is_empty() || d.id.is_none() {
         Verdict::Wait("UniFi doesn't list its type")
+    } else if d.id.as_deref() != device_id {
+        Verdict::Gone("it was adopted in UniFi again as another device")
     } else if fits && d.ip.as_deref().is_none_or(str::is_empty) {
         Verdict::Wait("UniFi lists no address for it")
     } else if fits {
         Verdict::Wait("Core no longer names it for the guard, though its type is supported")
-    } else if d.id.as_deref() != device_id {
-        Verdict::Gone("it was adopted in UniFi again as another device")
     } else {
         Verdict::Remove
     }
@@ -360,6 +364,7 @@ mod tests {
             verdict(None, Some("dev-1")),
             v(&device(|d| d.adopted = Some(false))),
             verdict(Some(&device(|d| d.model = "U6-Pro".into())), Some("dev-0")),
+            verdict(Some(&device(|d| d.ip = None)), Some("dev-0")),
         ] {
             assert!(matches!(gone, Verdict::Gone(_)), "{gone:?}");
         }
@@ -564,6 +569,16 @@ mod tests {
             .unwrap();
         h.try_with(&[device(|d| d.model = "U6-Pro".into())], false).await;
         assert!(h.left_behind().is_some());
+        // Named without its device ID: not known to be the same one yet.
+        h.targets(&[sample_target(None)]).await;
+        assert!(
+            h.saved().by_mac[&target.mac]
+                .former
+                .as_ref()
+                .unwrap()
+                .token
+                .is_some()
+        );
         h.targets(std::slice::from_ref(&target)).await;
         assert_eq!(h.left_behind(), None);
         assert_eq!(h.saved().by_mac[&target.mac].former, None);
