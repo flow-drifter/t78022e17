@@ -12,7 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::json;
 
-use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
+use crate::support::{Dirs, Lines, MockCore, dirs, wait_until, write_edge_json};
 use picket_api::edge_config::RevokedAllows;
 use picket_api::logs::Decision;
 use picket_api::time::Timestamp;
@@ -533,28 +533,8 @@ impl Activator for DiskStarts {
     }
 }
 
-/// What the edge logs on this thread.
-#[derive(Clone, Default)]
-struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Lines {
-    fn cant_run(&self) -> Vec<String> {
-        String::from_utf8_lossy(&self.0.lock().unwrap())
-            .lines()
-            .filter(|l| l.contains("can't run"))
-            .map(str::to_owned)
-            .collect()
-    }
+fn cant_run(lines: &Lines) -> Vec<String> {
+    lines.containing("can't run")
 }
 
 /// #468: startup and the bundle follower both start from disk while no config runs. The one that
@@ -611,13 +591,13 @@ async fn a_second_start_from_disk_ends_quietly_once_a_config_runs() {
     // Time for the second caller to go on to the older config, if it were to.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(*disk.tried.lock().unwrap(), [newest.clone(), newest.clone()]);
-    assert_eq!(lines.cant_run(), [""; 0]);
+    assert_eq!(cant_run(&lines), [""; 0]);
     assert_eq!(
         picket_edge::convergence::start_from_disk(&r.edge).await.as_ref(),
         Some(newest),
         "the config that runs"
     );
-    assert_eq!(lines.cant_run(), [""; 0]);
+    assert_eq!(cant_run(&lines), [""; 0]);
     r.shutdown().await;
 
     let disk = DiskStarts {
@@ -629,7 +609,7 @@ async fn a_second_start_from_disk_ends_quietly_once_a_config_runs() {
     let r = start(&d, tuning(&d), move |h| h.set_activator(Box::new(a))).await;
     assert_eq!(r.edge.active().config_hash.as_ref(), Some(older));
     assert_eq!(*disk.tried.lock().unwrap(), [newest.clone(), older.clone()]);
-    let warned = lines.cant_run();
+    let warned = cant_run(&lines);
     assert!(
         warned.iter().any(|l| l.contains("broken for the test")),
         "{warned:#?}"

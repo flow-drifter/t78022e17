@@ -754,7 +754,7 @@ pub fn read_known(c: &Connection, read_id: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Stores a read's metadata (`observed_at` already no later than `received_at`), keeping the
+/// Stores a read's metadata (`observed_at` as core dated it), keeping the
 /// newest reads and those a snapshot rests on.
 pub fn insert_read(
     tx: &Transaction<'_>,

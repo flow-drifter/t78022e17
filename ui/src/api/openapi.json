@@ -19420,7 +19420,7 @@
             "description": "Why it is incomplete; `multi_site_unsupported` for a controller with more than one site."
           },
           "observed_at": {
-            "description": "When it completed (never later than `received_at`).",
+            "description": "When it completed (at most a minute later than `received_at`).",
             "type": "string"
           },
           "read_id": {

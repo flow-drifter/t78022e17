@@ -30,7 +30,7 @@ use picket_rules::matcher::BundlePurpose;
 
 use crate::dnsh::*;
 use crate::helperkit;
-use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
+use crate::support::{Dirs, Lines, MockCore, dirs, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(10);
 const LAN: u32 = 10;
@@ -2930,20 +2930,6 @@ async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
     env.r.shutdown().await;
 }
 
-/// What the edge logs on this thread.
-#[derive(Clone, Default)]
-struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Lines {
-    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(b);
-        Ok(b.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// The edge's half of #1870: with its assignment expired it refuses DNS while core refuses its
 /// reads for core's unsynchronised clock, which it logs once however often it retries. Once core
 /// takes a read and issues the assignment again, DNS is answered.
@@ -2962,12 +2948,7 @@ async fn dns_returns_once_core_takes_a_read_it_refused_for_its_clock() {
             .with_writer(move || l.clone())
             .finish(),
     );
-    let warnings = || {
-        String::from_utf8_lossy(&lines.0.lock().unwrap())
-            .lines()
-            .filter(|l| l.contains("core's clock isn't synchronised"))
-            .count()
-    };
+    let warnings = || lines.containing("core's clock isn't synchronised").len();
     let controller = Server::start(
         vec![Site {
             id: "s1".into(),

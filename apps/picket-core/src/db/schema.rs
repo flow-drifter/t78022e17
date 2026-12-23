@@ -2571,7 +2571,7 @@ CREATE TABLE unifi_controllers (
 ) STRICT;
 
 -- The controller reads the edges sent: each edge's newest by arrival sequence (`seq`), and each a
--- snapshot rests on, are kept. observed_at is the edge's time, never later than received_at.
+-- snapshot rests on, are kept. observed_at is the edge's time, at most a minute later than received_at.
 CREATE TABLE unifi_reads (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     read_id TEXT NOT NULL UNIQUE,
