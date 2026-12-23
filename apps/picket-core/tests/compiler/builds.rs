@@ -799,9 +799,7 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
         }
     };
     // A build stopped right before its commit while retention runs.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb", None)
-        .await
-        .unwrap();
+    retire(&c, "gb").await;
     let mut job =
         picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
     while job.phase_name() != "commit" {
@@ -821,9 +819,7 @@ async fn blobs_of_a_build_in_progress_are_kept_and_its_leftovers_collected() {
     );
     // A build that never commits (stopped before its commit, then a start empties its work
     // tables): its files have rows, which retention collects.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "gb", None)
-        .await
-        .unwrap();
+    retire(&c, "gb").await;
     let mut job =
         picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "gb");
     while job.phase_name() != "commit" {
@@ -979,9 +975,7 @@ async fn exact_rewrite_order_incremental_equals_fresh() {
     let (_, st) = get(&c, "/bundles/rb/status").await;
     assert_eq!(st["stats"]["exact_rewrite_order"], true, "{st}");
     // From scratch.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb", None)
-        .await
-        .unwrap();
+    retire(&c, "rb").await;
     let fresh = build(&c, "rb").await.unwrap();
     assert_eq!(decisions_of(&c, &fresh, &names), want, "fresh");
 }

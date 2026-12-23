@@ -703,9 +703,7 @@ async fn badfilter_rewrite_orders_follow_incremental_builds() {
     save(&c, "bfa", "||pad.example^\n").await;
     let head = build(&c, "bfr").await.unwrap();
     let h4 = check(&head, Some("incremental"), false, "rewrites removed").await;
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "bfr", None)
-        .await
-        .unwrap();
+    retire(&c, "bfr").await;
     let head = build(&c, "bfr").await.unwrap();
     let h5 = check(&head, Some("fresh"), false, "from scratch").await;
     assert_eq!(layer_fields(&h5), layer_fields(&h4));
@@ -809,13 +807,9 @@ async fn the_same_inputs_give_byte_identical_outputs() {
     save(&c, "df", &text).await;
     build(&c, "det").await.unwrap();
     // Two builds from scratch over the same entries.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None)
-        .await
-        .unwrap();
+    retire(&c, "det").await;
     let h1 = build(&c, "det").await.unwrap();
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "det", None)
-        .await
-        .unwrap();
+    retire(&c, "det").await;
     let h2 = build(&c, "det").await.unwrap();
     assert_eq!(h1, h2, "byte-identical heads");
     let (_, _, head) = load(&c, &h1);
@@ -974,9 +968,7 @@ async fn fresh_builds_continue_the_shard_numbering() {
                 id = build(&c, "num").await.unwrap();
             }
             Retired => {
-                picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "num", None)
-                    .await
-                    .unwrap();
+                retire(&c, "num").await;
                 id = build(&c, "num").await.unwrap();
             }
             DamagedSame | DamagedChanged | DamagedColdRefilled => {
@@ -1129,9 +1121,7 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
     // so the bundle is new again.
     settle(&c, "rb").await;
     let reference_head = build_row(&c, "rb").await.unwrap().1.unwrap();
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "rb", None)
-        .await
-        .unwrap();
+    retire(&c, "rb").await;
     // Drive a build by hand into its key pass and stop it there.
     let mut job =
         picket_core::compiler::build::BuildJob::new(picket_core::compiler::BuildCx::of(&c.state), "rb");
@@ -2132,8 +2122,7 @@ async fn a_badfilter_cancels_only_its_own_feeds_rules() {
             // As the feeds changed, then from scratch.
             for mode in [mode, "fresh"] {
                 if mode == "fresh" {
-                    let cx = picket_core::compiler::BuildCx::of(&c.state);
-                    picket_core::compiler::retire(&cx, id, None).await.unwrap();
+                    retire(&c, id).await;
                 }
                 let head = build(&c, id).await.unwrap();
                 let (_, st) = get(&c, &format!("/bundles/{id}/status")).await;
