@@ -11,16 +11,14 @@ import type {
   ProfileDef,
   UpstreamGroupDef,
 } from "@/api/types";
-import {
-  validateBundleCheckInput,
-  validateDomainInput,
-} from "@/features/check/preview";
+import { validateRecordedName } from "@/features/check/preview";
 import { asReason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { ActionHint, Note, Section, State } from "../../console/primitives";
 import {
+  asResponseStage,
   evaluateAnswerValueCurrentFeeds,
   evaluateProfileCurrentFeeds,
   prerequisiteError,
@@ -30,13 +28,14 @@ import {
   profileCheckSnapshot,
   responseCheckSkipReason,
   shouldRunResponseChecks,
+  stageQtype,
   stageValueType,
   useAsyncCheckRunner,
+  validateStageValue,
   type AnswerCheckResult,
   type ProfileCurrentCheckResult,
+  type ResponseStage,
 } from "./profile-check";
-
-type ResponseStage = "cname" | "answer_ip" | "svcb_hint" | "svcb";
 
 interface QueryAnswerTarget {
   stage: ResponseStage;
@@ -76,18 +75,6 @@ type CheckAvailability =
   | { available: true; qname: string; profile: ProfileDef }
   | { available: false; severity: "info" | "warning"; reason: string; retry?: () => void };
 
-function asResponseStage(stage: string | undefined): ResponseStage | null {
-  if (stage === "cname" || stage === "answer_ip" || stage === "svcb_hint" || stage === "svcb") return stage;
-  return null;
-}
-
-function stageQtype(stage: ResponseStage, value: string, originalQtype: string): string {
-  if (stage === "cname") return "CNAME";
-  if (stage === "answer_ip") return !value.includes(":") ? "A" : "AAAA";
-  const upper = originalQtype.trim().toUpperCase();
-  return upper === "SVCB" || upper === "HTTPS" ? upper : "HTTPS";
-}
-
 function stageNoun(target: QueryAnswerTarget): string {
   if (target.stage === "cname") return "CNAME target";
   if (target.stage === "answer_ip") return "answer IP";
@@ -100,18 +87,26 @@ function pushUniqueTarget(
   seen: Set<string>,
   stage: ResponseStage,
   raw: string,
-  originalQtype: string,
+  detail: LogDetail,
 ) {
-  const normalized = validateBundleCheckInput(raw);
+  const normalized = validateStageValue(stage, raw);
   if (!normalized) return;
   const key = `${stage}:${normalized.toLowerCase()}`;
   if (seen.has(key)) return;
   seen.add(key);
-  out.push({
-    stage,
-    value: normalized,
-    qtype: stageQtype(stage, normalized, originalQtype),
-  });
+  const recorded = stage === "answer_ip" ? recordedAddressType(detail, normalized) : undefined;
+  out.push({ stage, value: normalized, qtype: stageQtype(stage, normalized, recorded ?? detail.qtype) });
+}
+
+/**
+ * The type of the retained answer's record that holds `address`, as the log writes it: an IPv4-mapped
+ * AAAA address in dotted form. Only another question than A or AAAA (`ANY`) needs it.
+ */
+function recordedAddressType(detail: LogDetail, address: string): string | undefined {
+  const message = detail.answer?.decoded ?? detail.response.decoded;
+  return message?.answer.find(
+    (r) => (r.type === "A" && r.data === address) || (r.type === "AAAA" && r.data === `::ffff:${address}`),
+  )?.type;
 }
 
 function collectQueryAnswerTargets(detail: LogDetail): QueryAnswerTarget[] {
@@ -123,16 +118,16 @@ function collectQueryAnswerTargets(detail: LogDetail): QueryAnswerTarget[] {
   const parsedReason = asReason(detail.reason);
   const reasonStage = asResponseStage(parsedReason?.stage);
   if (reasonStage && parsedReason?.value) {
-    pushUniqueTarget(out, seen, reasonStage, parsedReason.value, detail.qtype);
+    pushUniqueTarget(out, seen, reasonStage, parsedReason.value, detail);
   }
   for (const cname of detail.cname) {
-    pushUniqueTarget(out, seen, "cname", cname, detail.qtype);
+    pushUniqueTarget(out, seen, "cname", cname, detail);
   }
   for (const ans of detail.answers) {
-    pushUniqueTarget(out, seen, addressStage, ans, detail.qtype);
+    pushUniqueTarget(out, seen, addressStage, ans, detail);
   }
   for (const target of detail.targets) {
-    pushUniqueTarget(out, seen, "svcb", target, detail.qtype);
+    pushUniqueTarget(out, seen, "svcb", target, detail);
   }
   return out;
 }
@@ -241,7 +236,7 @@ function resolveCheckAvailability(detail: LogDetail, catalog: QueryCheckCatalog)
       reason: "This query record does not retain a domain name to check.",
     };
   }
-  const normalizedQname = validateDomainInput(rawName);
+  const normalizedQname = validateRecordedName(rawName);
   if (!normalizedQname) {
     return {
       available: false,

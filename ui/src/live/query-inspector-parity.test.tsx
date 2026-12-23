@@ -369,6 +369,56 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     expect(screen.queryByText("Incomplete current-profile check")).not.toBeInTheDocument();
   });
 
+  it.each([
+    { qtype: "AAAA", type: "AAAA" },
+    { qtype: "A", type: "A" },
+    { qtype: "ANY", type: "AAAA" },
+    { qtype: "ANY", type: "A" },
+  ])("checks a numeric query name as a name and a dotted address of an $type answer to $qtype as $type (#1701)", async ({ qtype, type }) => {
+    const blocked = type === "AAAA";
+    const recId = "2026112401_e-home_boot1_106";
+    const ip = "192.0.2.7";
+    const rule = "192.0.2.0/24$dnstype=AAAA";
+    const detail = makeDetail({ id: recId, qname: ip, qtype, decision: "allow", reason: null, answers: [ip], cname: [], targets: [] });
+    const record = { name: ip, type, class: "IN", ttl: 60, data: type === "AAAA" ? `::ffff:${ip}` : ip };
+    detail.response = {
+      ...detail.response,
+      decoded: { id: 1, rcode: "NOERROR", flags: ["qr"], question: [], answer: [record], authority: [], additional: [], complete: true },
+    } as unknown as typeof detail.response;
+    const explain = (bundle: string): Route => ({
+      method: "GET",
+      path: `/bundles/${bundle}/explain`,
+      // As Core applies an address rule limited to AAAA.
+      body: (c: Call) => {
+        const matched = bundle === "block-common" && c.query.get("value_type") !== "name" && c.query.get("qtype") === "AAAA";
+        return {
+          bundle,
+          name: c.query.get("name") ?? "",
+          outcome: matched ? "block" : "none",
+          step: matched ? "network" : null,
+          built: "same",
+          feed_runs: {},
+          represents: { kind: "current_feeds", head: null, built_at: null },
+          matches: matched ? [{ feed: "block-manual", line: 3, role: "decisive", rule }] : [],
+        };
+      },
+    });
+    const api = mockApi(inspectorRoutes(detail, [explain("allow-vip"), explain("block-common")]));
+
+    renderLive(`/queries/${recId}`);
+    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+
+    const heading = await screen.findByRole("heading", { name: /^Response check · answer IP/ });
+    expect(heading).toHaveTextContent(new RegExp(`\\(${type}\\)$`));
+    expect(within(heading.parentElement!).queryAllByText(rule)).toHaveLength(blocked ? 1 : 0);
+    expect(screen.queryAllByText(rule)).toHaveLength(blocked ? 1 : 0);
+    const calls = api.calls.filter((c) => c.path === "/bundles/block-common/explain");
+    expect(calls.map((c) => ["name", "qtype", "value_type"].map((k) => c.query.get(k)))).toEqual([
+      [ip, qtype, "name"],
+      [ip, type, "address"],
+    ]);
+  });
+
   it("reports removed profiles, unavailable inputs with retry, and failed bundle checks without claiming a clean result", async () => {
     const removedId = "2026112401_e-home_boot1_102";
     mockApi(

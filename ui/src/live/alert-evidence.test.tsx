@@ -619,7 +619,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     expect(within(checkSection1).getByText(/Published bundle builds may differ until rebuilt/i)).toBeInTheDocument();
     const explainCalls = api.calls.slice(callsBeforeCheck).filter((c) => c.path === "/bundles/block-sec/explain");
     expect(explainCalls.map((c) => [c.query.get("name"), c.query.get("qtype"), c.query.get("value_type")])).toEqual([
-      ["www.site.example", "A", null],
+      ["www.site.example", "A", "name"],
       ["tracker.badcdn.example", "CNAME", "name"],
     ]);
     expect(factValue(copy1Section, "Recorded decision")).toBe("Allowed");
@@ -671,7 +671,8 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     { what: "an address", qtype: "A", stage: "answer_ip", value: "198.51.100.9", noun: "answer IP", checked: "A", type: "address" },
     { what: "an IPv4 address of an AAAA answer", qtype: "AAAA", stage: "answer_ip", value: "198.51.100.9", noun: "answer IP", checked: "AAAA", type: "address" },
     { what: "the query name", qtype: "HTTPS", stage: "query", value: "front.example", noun: null, checked: null, type: null },
-  ])("checks a retro-match at the stage Core matched, on the triggering copy only: $what", async ({ qtype, stage, value, noun, checked, type }) => {
+    { what: "an address, with a query name that reads like it", qname: "198.51.100.9", qtype: "A", stage: "answer_ip", value: "198.51.100.9", noun: "answer IP", checked: "A", type: "address" },
+  ])("checks a retro-match at the stage Core matched, on the triggering copy only: $what", async ({ qname = "front.example", qtype, stage, value, noun, checked, type }) => {
     const alert = {
       id: 510,
       kind: "category_answered",
@@ -692,7 +693,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       details: { source: "feed", feed: "sec", name: "front.example", domain: "front.example", stage, value, rule: "/retro/", run: 3, record: "rec-trigger" },
     };
     // Both copies hold the value at every stage: only Core's says which one the rule matched.
-    const held = { qname: "front.example", qtype, decision: "allow", reason: { step: 6 }, answers: ["198.51.100.9"], targets: ["198.51.100.9"] };
+    const held = { qname, qtype, decision: "allow", reason: { step: 6 }, answers: ["198.51.100.9"], targets: ["198.51.100.9"] };
     const copies = [
       makeEvidenceCopy({ ...held, id: "rec-trigger", seq: 2 }),
       makeEvidenceCopy({ ...held, id: "rec-other", seq: 1 }),
@@ -758,7 +759,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     const headings = screen.queryAllByRole("heading", { name: /^Response check/ }).map((h) => h.textContent);
     expect(headings).toEqual(noun ? [`Response check · ${noun} ${value} (${checked})`] : []);
     expect(screen.queryAllByText("198.51.100.0/24")).toHaveLength(type === "address" ? 1 : 0);
-    const query = ["front.example", qtype, null];
+    const query = [qname, qtype, "name"];
     expect(explained()).toEqual(noun ? [query, [value, checked, type]] : [query]);
 
     const before = explained().length;
