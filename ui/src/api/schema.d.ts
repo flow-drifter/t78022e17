@@ -571,12 +571,13 @@ export type AlertsSettings = {
 export type AllEdges = 'all';
 
 /**
- * The names of a file's `||name^$all` rules: what `format_options.all_as_dns` blocks in DNS too,
- * with everything below each name and what has it as a CNAME target.
+ * The names of a file's `||name^$all` rules: what `format_options.all_as_dns` and
+ * `important_all_as_dns` block in DNS too, with everything below each name and what has it as a
+ * CNAME target.
  */
 export type AllRules = {
     /**
-     * Rules with it: only an exception that is important too undoes one.
+     * Rules with it (`important_all_as_dns`): only an exception that is important too undoes one.
      */
     important?: number;
     /**
@@ -584,7 +585,7 @@ export type AllRules = {
      */
     important_samples?: Array<string>;
     /**
-     * Rules without `$important`.
+     * Rules without `$important` (`all_as_dns`).
      */
     names?: number;
     /**
@@ -4610,9 +4611,9 @@ export type FormatInfoList = Array<FormatInfo>;
 export type FormatOptions = {
     /**
      * `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
-     * CNAME target in DNS too, not in browsers alone. `$important` keeps its priority. Rules with
-     * a path or another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run
-     * counts the rules in `all_rules`.
+     * CNAME target in DNS too, not in browsers alone. Rules with `$important` have their own option,
+     * and rules with a path or another option (`$all,domain=…`, `$third-party`) stay browser rules.
+     * Each run counts the rules in `all_rules`.
      */
     all_as_dns?: boolean | null;
     /**
@@ -4627,6 +4628,11 @@ export type FormatOptions = {
      * cover (`||name^`) keep it. `*.name` covers the name too with `subdomains`.
      */
     domains_as?: DomainsAs | null;
+    /**
+     * `adblock` format: the same for `||name^$important,all`. Such a block keeps its priority: only
+     * an exception that is important too undoes it.
+     */
+    important_all_as_dns?: boolean | null;
     /**
      * `plain`, `adblock` and `hosts` formats: block names with an `xn--` label that is no valid
      * internationalized name as they are written. Without it they are skipped, and each run counts
@@ -7346,7 +7352,8 @@ export type Page = {
  */
 export type ParseSummary = {
     /**
-     * The names of `||name^$all` rules, which `format_options.all_as_dns` applies to.
+     * The names of `||name^$all` rules, which `format_options.all_as_dns` and
+     * `important_all_as_dns` apply to.
      */
     all_rules?: AllRules;
     /**
@@ -16328,6 +16335,11 @@ export type ImportNewFeedData = {
          */
         id?: string;
         /**
+         * The format_options.important_all_as_dns of an adblock list. Another than an export's, or than
+         * the feed's: 422 (field format_options).
+         */
+        important_all_as_dns?: boolean;
+        /**
          * The format_options.literal_punycode of a plain, adblock or hosts list. Another than an
          * export's, or than the feed's: 422 (field format_options).
          */
@@ -16886,6 +16898,11 @@ export type ImportIntoFeedData = {
          * feed's when importing into one: 422 (field format).
          */
         format?: 'adblock' | 'hosts' | 'plain' | 'suricata' | 'misp-warninglist';
+        /**
+         * The format_options.important_all_as_dns of an adblock list. Another than an export's, or than
+         * the feed's: 422 (field format_options).
+         */
+        important_all_as_dns?: boolean;
         /**
          * The format_options.literal_punycode of a plain, adblock or hosts list. Another than an
          * export's, or than the feed's: 422 (field format_options).

@@ -396,13 +396,14 @@ pub fn starting_options(
         bare_ips: own.bare_ips.or(start.bare_ips),
         literal_punycode: own.literal_punycode.or(start.literal_punycode),
         all_as_dns: own.all_as_dns.or(start.all_as_dns),
+        important_all_as_dns: own.important_all_as_dns.or(start.important_all_as_dns),
         strict_hostnames: own.strict_hostnames,
     }
 }
 
 /// Drops the format options a template sets that its format, once detected, does not have: the entry
 /// is for files of any format.
-fn drop_foreign_options(template: &mut serde_json::Map<String, Value>) {
+pub(super) fn drop_foreign_options(template: &mut serde_json::Map<String, Value>) {
     let format = template
         .get("format")
         .and_then(|f| serde_json::from_value::<FeedFormat>(f.clone()).ok());

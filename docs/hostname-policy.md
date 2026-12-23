@@ -5,8 +5,9 @@ IDNA2008, enable **Strict hostnames** in the feed settings, or set
 `format_options.strict_hostnames` to `true` in the feed definition. Changing it re-reads the
 last accepted manual file or provider download. Provider imports are incremental merges. If a provider feed has only accepted imports (or a
 settings replay was rejected), editing `format`, `format_options.domains_as`,
-`format_options.bare_ips`, `format_options.literal_punycode`, `format_options.all_as_dns`, or
-`format_options.strict_hostnames` leaves existing entries active, including after a restart.
+`format_options.bare_ips`, `format_options.literal_punycode`, `format_options.all_as_dns`,
+`format_options.important_all_as_dns`, or `format_options.strict_hostnames` leaves existing entries
+active, including after a restart.
 Future downloads use the saved setting, and so do imports into a feed that has only imports. A
 feed with an accepted download takes no import until that file is read with the saved setting
 or the edit is taken back. If imports span both hostname policies,
@@ -33,8 +34,9 @@ removals toward the change and large-drop limits.
 
 To check a file before import, run
 `picket-core check-feed --format plain --strict-hostnames names.txt`. The default format is Adblock.
-`--domains-as subdomains`, `--bare-ips ignore`, `--literal-punycode` and `--all-as-dns` read it with
-those settings, and `--downloaded` reads hosts rows as those of a provider's list.
+`--domains-as subdomains`, `--bare-ips ignore`, `--literal-punycode`, `--all-as-dns` and
+`--important-all-as-dns` read it with those settings, and `--downloaded` reads hosts rows as those of
+a provider's list.
 
 ## Names and addresses by themselves
 
@@ -59,9 +61,10 @@ address may be noise in a list of names. Two format options decide, for each fee
   public suffix, since `*.min.js` is part of a URL.
 - A feed that sets neither option reads as `exact` and `keep`. A new feed stores what it starts
   with. A manual feed starts with those two. A downloaded one starts with `subdomains` if it is
-  Plain, and ignores bare addresses unless they are at least 80 % of its rule lines. Where the
-  format was given and nothing has read the file yet, its first download decides that. The MISP
-  provider writes indicators only, so its feeds keep `exact` and `keep`.
+  Plain or Adblock, and with `exact` if it is Hosts, where a row means its one name. It ignores bare
+  addresses unless they are at least 80 % of its rule lines. Where the format was given and nothing has
+  read the file yet, its first download decides that. The MISP provider writes indicators only, so its
+  feeds keep `exact` and `keep`.
 - A feed that reads names with their subdomains asks before it joins an allow bundle or a lookup
   exclusion, where a wider match lets something through. An edit of such a feed's settings there
   waits for approval if it lets more through (`docs/decisions/0300-parser-replay.md`, Settings and
@@ -126,26 +129,36 @@ their meaning.
 ## Names that are not valid Punycode
 
 Some lists have names such as `xn--2022kirazhesapavantajlari-1p5o.ml`, whose `xn--` label no
-internationalized name encodes to. DNS carries them all the same. They are skipped by default, and each
-run counts them as `InvalidPunycode`. With `format_options.literal_punycode` a block of such a name
-matches it as written. This covers ASCII names that fit DNS lengths, in blocks only. Exceptions,
-redirects and their targets, and Unicode names, are checked as before, and `strict_hostnames` refuses
-every invalid name.
+internationalized name encodes to, often for an invisible character in it. DNS carries them all the
+same. With `format_options.literal_punycode` a block of such a name matches it as written. Without it
+they are skipped, and each run counts them as `InvalidPunycode`. A new downloaded feed starts with the
+option on, a manual one with it off. This covers ASCII names that fit DNS lengths, in blocks only.
+Exceptions, redirects and their targets, and Unicode names, are checked as before, and
+`strict_hostnames` refuses every invalid name.
 
 ## `$all` rules
 
 `||example.com^$all` blocks a whole site in browsers, pop-ups and the page itself included. It is a
-browser rule, so it adds nothing to DNS. With `format_options.all_as_dns` it is a DNS block as well, and
-the browser rule stays. The option is off until someone turns it on for a feed. An update of Picket
-or a parser replay never does.
+browser rule, so by itself it adds nothing to DNS. Two options make it a DNS block as well; the browser
+rule stays:
 
-Before turning it on, look at **$all rules for a whole name** in the feed's last update, or at the
-preview of a provider's file. It has the number of such names with examples, and those with
-`$important` apart. In DNS each of them blocks:
+| Option | Rules | A new downloaded Adblock feed | A manual feed |
+|---|---|---|---|
+| `format_options.all_as_dns` | `\|\|name^$all` | on | off |
+| `format_options.important_all_as_dns` | `\|\|name^$important,all` | off | off |
+
+An update of Picket or a parser replay never changes them for a feed that exists.
+
+In DNS each such rule blocks:
 
 - the name and everything below it;
-- every site whose CNAME leads there, which can be many for a CDN (`||cloudflare.net^$important,all`);
+- every site whose CNAME leads there, which can be many for a CDN;
 - with `$important`, also what an exception of the list without `$important` would let through.
+
+Rules with `$important` start off because one public list has them for `cloudflare.com`,
+`cloudflare.net` and `cloudflare.org`, which would stop a large part of the web. Before turning them on,
+look at the names: the preview of a provider's file and the feed's settings have the number of rules of
+each kind, with examples.
 
 Only `||name^$all` and `||name^$important,all` count, in either order. A rule with a path, a wildcard, a
 port or any other option (`$all,domain=…`, `$third-party`, `$xhr`), an exception, and a rule between
@@ -163,10 +176,11 @@ it: the rule counts, how many bare names and addresses there are, and examples.
 A format that was chosen stays. A later download whose first 500 rules no longer read in it is
 rejected and the accepted entries stay.
 
-Lines that start with `//` are comments in Plain and Hosts lists, a commented-out URL included. A
-network rule or a regex that starts so (`//t100.ru^$third-party`, `//cdn.example.com/ads.js`) is not: it
-counts as an unreadable line there, so the parse-error gate still refuses a list in the wrong
-format. In Adblock lists such lines are the rules they were.
+Lines that start with `//` are comments in Adblock, Plain and Hosts lists, a commented-out name or URL
+included. A network rule or a regex that starts so (`//t100.ru^$third-party`,
+`//cdn.example.com/ads.js`) is not. It is a rule of an Adblock list. In the others it counts as an
+unreadable line, so the parse-error gate still refuses a list in the wrong format. `//#if` is a comment
+too: only `!#if` starts a condition.
 
 In an Adblock list a rule for a whole name may end with a note after `!--`:
 `||example.com^ !-- not sure about this one` is `||example.com^`. So may `@@||example.com^`, and either

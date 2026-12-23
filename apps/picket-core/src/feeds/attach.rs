@@ -44,7 +44,8 @@ pub struct WideFeed {
     pub options: BTreeSet<ReachOption>,
     /// `domains_as`: the bare names of the file its entries are from; null before its first run.
     pub names: Option<BareNames>,
-    /// `all_as_dns`: that file's `||name^$all` rules; null before its first run.
+    /// `all_as_dns` and `important_all_as_dns`: that file's `||name^$all` rules; null before its first
+    /// run.
     pub all_rules: Option<AllRules>,
 }
 
@@ -165,7 +166,10 @@ pub fn review(c: &Connection, before: &Model, after: &Model) -> anyhow::Result<O
                 feed: id.to_string(),
                 places: new,
                 names: names.filter(|_| options.contains(&ReachOption::DomainsAs)),
-                all_rules: all_rules.filter(|_| options.contains(&ReachOption::AllAsDns)),
+                all_rules: all_rules.filter(|_| {
+                    options.contains(&ReachOption::AllAsDns)
+                        || options.contains(&ReachOption::ImportantAllAsDns)
+                }),
                 options,
             });
         }

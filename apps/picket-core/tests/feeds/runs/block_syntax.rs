@@ -68,7 +68,8 @@ async fn reingested(c: &Core, feed: &str, body: Value) {
 }
 
 /// `$all` rules add no DNS block until the feed says so: not when they are downloaded, nor when a
-/// new parser reads the unchanged file again. With `all_as_dns` they block the name and everything
+/// new parser reads the unchanged file again. With `all_as_dns`, and `important_all_as_dns` for those
+/// with `$important`, they block the name and everything
 /// below it with their own priority, and the feed's own exceptions and cancellations still apply.
 /// Without it again, nothing stays.
 #[tokio::test(flavor = "multi_thread")]
@@ -119,6 +120,18 @@ async fn all_rules_block_in_dns_only_while_the_feed_says_so() {
     check(&c, "stops", &off).await;
 
     def["format_options"] = json!({"all_as_dns": true});
+    reingested(&c, "browser", def.clone()).await;
+    let plain_all = [
+        ("heroagigo.com", "block"),
+        ("ok.heroagigo.com", "none"),
+        ("cloudflare.com", "none"),
+        ("cloudflare.net", "none"),
+        ("cdn.cloudflare.net", "none"),
+        ("cloudflare.org", "none"),
+    ];
+    check(&c, "stops", &plain_all).await;
+
+    def["format_options"] = json!({"all_as_dns": true, "important_all_as_dns": true});
     reingested(&c, "browser", def.clone()).await;
     assert_eq!(browser(&c), rules, "the browser rules stay");
     check(

@@ -180,13 +180,20 @@ export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): st
   return parts.join(" · ");
 }
 
-/** How many `||name^$all` rules a file has, by example, those that outrank ordinary exceptions apart. */
-export function allRulesText(all: NonNullable<ParseSummary["all_rules"]>): string {
-  const some = (names: readonly string[] | undefined) => (names?.length ? ` (${names.map(escapeControl).join(", ")}…)` : "");
-  const parts = [];
-  if (all.names) parts.push(`${fmt(all.names)}${some(all.samples)}`);
-  if (all.important) parts.push(`${fmt(all.important)} with $important${some(all.important_samples)}`);
-  return parts.join(" · ");
+type AllRules = NonNullable<ParseSummary["all_rules"]>;
+
+/** How many `||name^$all` rules a file has of the kind an option is for, by example. Null for none. */
+export function allRulesOf(all: AllRules | undefined, option: "all_as_dns" | "important_all_as_dns"): string | null {
+  const [count, names] = option === "all_as_dns" ? [all?.names, all?.samples] : [all?.important, all?.important_samples];
+  if (!count) return null;
+  const examples = names?.length ? ` (${names.map(escapeControl).join(", ")}…)` : "";
+  return `${fmt(count)}${examples}`;
+}
+
+/** Both kinds of `||name^$all` rules, those that outrank ordinary exceptions apart. */
+function allRulesText(all: AllRules): string {
+  const important = allRulesOf(all, "important_all_as_dns");
+  return [allRulesOf(all, "all_as_dns"), important && `${important} with $important`].filter(Boolean).join(" · ");
 }
 
 /** The lines whose reading the feed's settings decide: names and addresses by themselves, `$all` rules. */

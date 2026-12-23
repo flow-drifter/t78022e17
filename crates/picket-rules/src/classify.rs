@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use crate::adguard::{self, MatchTarget};
 use crate::browser::{self, CosmeticParse};
 use crate::flags::Flags;
-use crate::formats::{BareIps, DomainsAs, ReadOptions, ip_indicator};
+use crate::formats::{BareIps, DomainsAs, Format, ReadOptions, comment_body, ip_indicator};
 use crate::ip::{IpRange, go_ip_string, parse_go_ip};
 use crate::modifiers::{ClientCond, DenyallowError, DnsTypeCond, TagCond, parse_denyallow_with};
 use crate::name::{MAX_NAME_LEN, NameError, RuleName, is_adguard_host_name};
@@ -90,7 +90,8 @@ pub enum Item {
     Error(ErrorReason),
     /// About the rule before it on the same line, which is kept.
     Notice(NoticeReason),
-    /// The DNS rule [`ReadOptions::all_as_dns`] would add to the `$all` rule before it.
+    /// The DNS rule [`ReadOptions::all_as_dns`] or [`ReadOptions::important_all_as_dns`] would add to
+    /// the `$all` rule before it.
     BrowserOnly(Rule),
 }
 
@@ -215,7 +216,7 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if line.is_empty() {
         return Line::Skipped;
     }
-    if line.starts_with('!') {
+    if comment_body(Format::Adblock, line).is_some() {
         return Line::Skipped;
     }
     if line.starts_with('[') && line.ends_with(']') && !line.contains('$') {
@@ -933,7 +934,11 @@ fn beside_browser_rule(
         return Some(Item::Notice(NoticeReason::BroadBrowser));
     }
     let rule = all_rule(pattern, &all?, read)?;
-    Some(if read.all_as_dns {
+    let in_dns = match rule.is_important() {
+        true => read.important_all_as_dns,
+        false => read.all_as_dns,
+    };
+    Some(if in_dns {
         Item::Rule(rule)
     } else {
         Item::BrowserOnly(rule)

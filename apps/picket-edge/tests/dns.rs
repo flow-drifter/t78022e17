@@ -642,7 +642,7 @@ async fn a_whole_label_star_blocks_cname_targets_of_several_labels() {
     env.shutdown().await;
 }
 
-/// `||cloudflare.net^$important,all` in a feed that blocks `$all` rules in DNS also stops an
+/// `||cloudflare.net^$important,all` in a feed that blocks such rules in DNS also stops an
 /// unrelated site whose CNAME leads below that name, for A and CNAME questions alike. In a feed that
 /// leaves them to browsers it stops nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -667,10 +667,11 @@ async fn a_converted_all_rule_blocks_cname_targets_only_on_request() {
     .await;
     let mut cfg = one_upstream(&up, "udp");
     cfg["profiles"]["default"]["block"] = json!(["site"]);
-    for (all_as_dns, stopped) in [(false, false), (true, true)] {
+    for (important_all_as_dns, stopped) in [(false, false), (true, true)] {
         let env = start(cfg.clone(), |_| {}).await;
         let read = picket_rules::formats::ReadOptions {
-            all_as_dns,
+            all_as_dns: true,
+            important_all_as_dns,
             ..Default::default()
         };
         let rules = [
@@ -699,7 +700,7 @@ async fn a_converted_all_rule_blocks_cname_targets_only_on_request() {
                 assert_eq!(
                     m.ede_codes().contains(&15),
                     blocked,
-                    "{name} {qtype} all_as_dns={all_as_dns}"
+                    "{name} {qtype} important_all_as_dns={important_all_as_dns}"
                 );
             }
         }

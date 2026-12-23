@@ -6,7 +6,7 @@ export type WidePlace =
   | { role: "lookup_exclusion"; bundle: string; provider: string; profile: string | null };
 
 /** An option of a feed that makes its rules cover subdomains (core's `ReachOption`). */
-export type ReachOption = "domains_as" | "all_as_dns";
+export type ReachOption = "domains_as" | "all_as_dns" | "important_all_as_dns";
 
 /** Core's `409 subdomains_review` details: feeds that cover the subdomains of their names, and the places a save gives them. */
 export interface SubdomainsReview {

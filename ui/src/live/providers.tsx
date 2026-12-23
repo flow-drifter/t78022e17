@@ -81,7 +81,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
-import { allRulesText, bareNamesText } from "./feed-history";
+import { allRulesOf, bareNamesText } from "./feed-history";
 import {
   composeProviderSettingsSave,
   fetchProviderResolved,
@@ -1701,11 +1701,9 @@ function bareNameExample(line: string, domainsAs: DomainsAs): string {
 /** What a file has that DNS blocks only if the feed is set to. */
 function unblockedRows({ parse, format_options }: FormatPreview): { label: string; value: string }[] {
   const rows = [];
-  if (parse.all_rules?.names || parse.all_rules?.important) {
-    rows.push({
-      label: format_options.all_as_dns ? "$all rules blocked in DNS too" : "$all rules blocked in browsers only",
-      value: allRulesText(parse.all_rules),
-    });
+  for (const [option, rules] of [["all_as_dns", "$all rules"], ["important_all_as_dns", "$important,all rules"]] as const) {
+    const value = allRulesOf(parse.all_rules, option);
+    if (value) rows.push({ label: `${rules} blocked in ${format_options[option] ? "DNS too" : "browsers only"}`, value });
   }
   const invalid = parse.warnings?.InvalidPunycode;
   if (invalid) rows.push({ label: "Invalid xn-- names skipped", value: fmt(invalid) });

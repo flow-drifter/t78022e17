@@ -26,8 +26,9 @@ function reachTexts({ options, names, all_rules: all }: WideFeed): string[] {
   if (!names && !all) return ["Its list has not been read yet."];
   const texts = [];
   if (options.includes("domains_as") && names) texts.push(sampleText(names.names, "names", names.samples[0]));
-  if (options.includes("all_as_dns") && all) {
-    texts.push(sampleText(all.names + all.important, "$all rules", all.samples[0] ?? all.important_samples[0]));
+  if (options.includes("all_as_dns") && all) texts.push(sampleText(all.names, "$all rules", all.samples[0]));
+  if (options.includes("important_all_as_dns") && all) {
+    texts.push(sampleText(all.important, "$important,all rules", all.important_samples[0]));
   }
   return texts;
 }
@@ -106,7 +107,7 @@ export function SubdomainsReviewDialog() {
             {options.has("domains_as") && (
               <p className="under">To match only the listed names, cancel and set the feed&apos;s domain matching to the name itself.</p>
             )}
-            {options.has("all_as_dns") && (
+            {(options.has("all_as_dns") || options.has("important_all_as_dns")) && (
               <p className="under">To leave $all rules to browsers, cancel and turn off blocking them in DNS in the feed&apos;s settings.</p>
             )}
             <div className="live-conflict-actions">

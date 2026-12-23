@@ -8,7 +8,7 @@
 //!   these three read bare names `exact` or with their subdomains (`format_options.domains_as`),
 //!   and take or skip names with an invalid `xn--` label (`format_options.literal_punycode`); all
 //!   but `hosts` take or ignore bare addresses (`format_options.bare_ips`); an `adblock` list's
-//!   `$all` rules may block in DNS too (`format_options.all_as_dns`); a MISP
+//!   `$all` rules may block in DNS too (`format_options.all_as_dns`, `important_all_as_dns`); a MISP
 //!   warninglist holds DNS and IP entries and is reference data only; `suricata` holds the DNS
 //!   and IP rules copied from Suricata rules (picket-rules `formats`, `misp`, `suricata`).
 //! - **A feed's settings:** a policy option applies where the format can hold what it governs
@@ -52,7 +52,13 @@ pub fn format_info(format: FeedFormat) -> FormatInfo {
         FeedFormat::Adblock => (
             vec![Dns, Ip, Browser],
             &["redirects", "client_rules", "browser_changes"],
-            &["domains_as", "bare_ips", "literal_punycode", "all_as_dns"],
+            &[
+                "domains_as",
+                "bare_ips",
+                "literal_punycode",
+                "all_as_dns",
+                "important_all_as_dns",
+            ],
         ),
         FeedFormat::Hosts => (vec![Dns], &["redirects"], &["domains_as", "literal_punycode"]),
         FeedFormat::Plain => (
@@ -179,12 +185,16 @@ pub fn feed(f: &FeedDef) -> BTreeMap<String, Applies> {
             format!("A {name} list skips names that are not valid"),
         ),
         ("all_as_dns", format!("A {name} list holds no $all rules")),
+        (
+            "important_all_as_dns",
+            format!("A {name} list holds no $all rules"),
+        ),
     ] {
         let applies = if !info.options.iter().any(|o| o == option) {
             no(why)
         } else if option == "literal_punycode" && f.format_options.strict_hostnames {
             no("Strict hostnames refuses names that are not valid")
-        } else if option == "all_as_dns" && f.modes.dns.mode == Mode::Drop {
+        } else if matches!(option, "all_as_dns" | "important_all_as_dns") && f.modes.dns.mode == Mode::Drop {
             no("The feed drops its DNS rules")
         } else {
             yes()

@@ -365,8 +365,9 @@ provenance entry. An override therefore never keeps a field of another variant (
 - **Code defaults:** they follow the format and the kind, so a format change brings its own.
   - `update_gates` and `modes`: the code's defaults.
   - `format_options`: strict hostnames off and, where the format has the option,
-    `domains_as: exact`, `bare_ips: keep`, and `literal_punycode` and `all_as_dns` off. A new
-    feed stores the ones it starts with, which for a downloaded one differ
+    `domains_as: exact`, `bare_ips: keep`, and `literal_punycode`, `all_as_dns` and
+    `important_all_as_dns` off. A new feed stores the ones it starts with, which for a downloaded one
+    differ
     (`docs/hostname-policy.md`).
   - `rule_policy`: a manual list keeps all three kinds of rule; a downloaded feed drops redirects
     and client rules.

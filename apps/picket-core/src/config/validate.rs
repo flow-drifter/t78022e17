@@ -2978,6 +2978,11 @@ fn feed_setting_rules(o: &mut Out, id: &str, f: &FeedDef) {
             f.format_options.all_as_dns.is_some(),
             read.all_as_dns.is_some(),
         ),
+        (
+            "important_all_as_dns",
+            f.format_options.important_all_as_dns.is_some(),
+            read.important_all_as_dns.is_some(),
+        ),
     ] {
         if set && !reads {
             o.err(

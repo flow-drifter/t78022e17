@@ -64,7 +64,7 @@ export function declaredOption(
 /** The first option that is on or off in the feed (`reads`) and the other way in an export. */
 function differentFlag(declared: unknown, reads: ReturnType<typeof effectiveOptions>): string | undefined {
   const theirs = (declared && typeof declared === "object" ? declared : {}) as Record<string, unknown>;
-  return (["literal_punycode", "all_as_dns"] as const).find((o) => reads[o] !== undefined && (theirs[o] ?? false) !== reads[o]);
+  return (["literal_punycode", "all_as_dns", "important_all_as_dns"] as const).find((o) => reads[o] !== undefined && (theirs[o] ?? false) !== reads[o]);
 }
 
 /**

@@ -1022,11 +1022,11 @@
         "type": "string"
       },
       "AllRules": {
-        "description": "The names of a file's `||name^$all` rules: what `format_options.all_as_dns` blocks in DNS too,\nwith everything below each name and what has it as a CNAME target.",
+        "description": "The names of a file's `||name^$all` rules: what `format_options.all_as_dns` and\n`important_all_as_dns` block in DNS too, with everything below each name and what has it as a\nCNAME target.",
         "properties": {
           "important": {
             "default": 0,
-            "description": "Rules with it: only an exception that is important too undoes one.",
+            "description": "Rules with it (`important_all_as_dns`): only an exception that is important too undoes one.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1041,7 +1041,7 @@
           },
           "names": {
             "default": 0,
-            "description": "Rules without `$important`.",
+            "description": "Rules without `$important` (`all_as_dns`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -8959,7 +8959,7 @@
       "FormatOptions": {
         "properties": {
           "all_as_dns": {
-            "description": "`adblock` format: `||name^$all` blocks the name, everything below it and what has it as a\nCNAME target in DNS too, not in browsers alone. `$important` keeps its priority. Rules with\na path or another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run\ncounts the rules in `all_rules`.",
+            "description": "`adblock` format: `||name^$all` blocks the name, everything below it and what has it as a\nCNAME target in DNS too, not in browsers alone. Rules with `$important` have their own option,\nand rules with a path or another option (`$all,domain=…`, `$third-party`) stay browser rules.\nEach run counts the rules in `all_rules`.",
             "type": [
               "boolean",
               "null"
@@ -8986,6 +8986,13 @@
               }
             ],
             "description": "`plain`, `adblock` and `hosts` formats: how a bare name matches, a line that is only a name\n(maybe with stars, `ad*.example.com`) or a blocked name of a hosts list. Single labels and\npublic suffixes (`com`, `github.io`) always match exactly, and rules that say what they\ncover (`||name^`) keep it. `*.name` covers the name too with `subdomains`."
+          },
+          "important_all_as_dns": {
+            "description": "`adblock` format: the same for `||name^$important,all`. Such a block keeps its priority: only\nan exception that is important too undoes it.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "literal_punycode": {
             "description": "`plain`, `adblock` and `hosts` formats: block names with an `xn--` label that is no valid\ninternationalized name as they are written. Without it they are skipped, and each run counts\nthem as `InvalidPunycode`. Exceptions and redirects of such names are always refused, and\nso is every one with `strict_hostnames`.",
@@ -15752,7 +15759,7 @@
         "properties": {
           "all_rules": {
             "$ref": "#/components/schemas/AllRules",
-            "description": "The names of `||name^$all` rules, which `format_options.all_as_dns` applies to."
+            "description": "The names of `||name^$all` rules, which `format_options.all_as_dns` and\n`important_all_as_dns` apply to."
           },
           "bare_ips": {
             "description": "The lines `format_options.bare_ips` applies to, kept or ignored.",
@@ -33409,6 +33416,15 @@
             }
           },
           {
+            "description": "The format_options.important_all_as_dns of an adblock list. Another than an export's, or than\nthe feed's: 422 (field format_options).",
+            "in": "query",
+            "name": "important_all_as_dns",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "The format_options.literal_punycode of a plain, adblock or hosts list. Another than an\nexport's, or than the feed's: 422 (field format_options).",
             "in": "query",
             "name": "literal_punycode",
@@ -34428,6 +34444,15 @@
                 "misp-warninglist"
               ],
               "type": "string"
+            }
+          },
+          {
+            "description": "The format_options.important_all_as_dns of an adblock list. Another than an export's, or than\nthe feed's: 422 (field format_options).",
+            "in": "query",
+            "name": "important_all_as_dns",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           },
           {

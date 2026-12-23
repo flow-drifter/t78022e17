@@ -1443,6 +1443,13 @@ async fn every_option_that_widens_a_read_waits_in_both_roles() {
             json!({"all_as_dns": true}),
         ),
         (
+            "important",
+            "adblock",
+            "||all.example^$important,all\n||kept.example^\n",
+            json!({}),
+            json!({"important_all_as_dns": true}),
+        ),
+        (
             "puny",
             "adblock",
             "||xn--2022kirazhesapavantajlari-1p5o.ml^\n||kept.example^\n",

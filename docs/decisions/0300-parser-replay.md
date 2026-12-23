@@ -143,8 +143,9 @@ an edit back that was never applied would then lose entries.
   when the edit was taken back.
 
 **An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`), or
-`||name^$all` in DNS too (`all_as_dns`), covers names its list never gave DNS. A save that puts one with DNS rules in an allow bundle, or in a
-bundle that a lookup provider leaves out (in its own scope or in a profile's attachment), is refused
+`||name^$all` in DNS too (`all_as_dns`, `important_all_as_dns`), covers names its list never gave DNS. A
+save that puts one with DNS rules in an allow bundle, or in a bundle that a lookup provider leaves out
+(in its own scope or in a profile's attachment), is refused
 with `409 subdomains_review`. The answer names the feeds, their new places and some of the names.
 The same save with `accept_subdomains=true` goes through, or the feed can do without the option
 (`feeds/attach.rs`).
