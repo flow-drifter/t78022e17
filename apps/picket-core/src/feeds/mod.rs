@@ -1612,20 +1612,18 @@ impl Feeds {
     }
 
     /// The run that reads the feed's file with its edited settings failed: it is tried again, after
-    /// a longer wait each time, so one that always fails costs little. True when it has failed
-    /// before for this edit.
-    pub(crate) fn reingest_failed(&self, state: &SharedState, feed: &str) -> bool {
-        let last = self
+    /// a longer wait each time, so one that always fails costs little.
+    pub(crate) fn reingest_failed(&self, state: &SharedState, feed: &str) {
+        let wait = self
             .with(|i| {
-                let f = i.feeds.get_mut(feed)?;
-                let last = f.reread_wait;
-                f.reread_wait = Some(last.map_or(REREAD_RETRY, |w| (w * 2).min(REREAD_RETRY_MAX)));
-                Some((last, f.reread_wait?))
+                let last = &mut i.feeds.get_mut(feed)?.reread_wait;
+                *last = Some(last.map_or(REREAD_RETRY, |w| (w * 2).min(REREAD_RETRY_MAX)));
+                *last
             })
             .flatten();
-        let Some((last, wait)) = last else { return false };
-        self.reingest_later(state, feed, wait);
-        last.is_some()
+        if let Some(wait) = wait {
+            self.reingest_later(state, feed, wait);
+        }
     }
 
     /// Looks at whether the feed's accepted file must be read again once its job in progress
