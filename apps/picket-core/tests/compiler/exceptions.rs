@@ -475,6 +475,30 @@ async fn two_lists_share_a_bundle_as_they_block_apart() {
     }
 }
 
+/// `@@||name^$all` and `@@||name/` lift the blocks written as they are, in their own feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exception_lifts_the_block_of_its_form() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let options = json!({"format_options": {"all_as_dns": true}});
+    let text = "||tracker.example^$all\n@@||ok.tracker.example^$all\n||ads.example.com/\n\
+                @@||ok.ads.example.com/\n||same.example^$all\n@@||same.example^$all\n";
+    lists.set_as(&c, "all", text, options).await;
+    lists.set(&c, "other", "||x.ok.tracker.example^\n").await;
+    bundle(&c, "fb", &[("all", "hot"), ("other", "hot")]).await;
+    let names = [
+        ("tracker.example", true),
+        ("ok.tracker.example", false),
+        ("x.ok.tracker.example", true),
+        ("ads.example.com", true),
+        ("ok.ads.example.com", false),
+        ("same.example", false),
+    ];
+    let ask: Vec<&str> = names.iter().map(|n| n.0).collect();
+    let want: Vec<bool> = names.iter().map(|n| n.1).collect();
+    assert_eq!(blocked(&c, "fb", &ask).await, want);
+}
+
 /// An `@@||name^|` line over a name only `literal_punycode` takes doesn't stop the bundle: another
 /// feed's new block is published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -49,16 +49,19 @@ others (the corpus groups marked `(picket)` check them):
   it. urlfilter finds its text in no name. Other regexes without slashes are dropped and counted
   (`BareRegex`).
 
-Picket reads three more lines as blocks where urlfilter finds nothing to match in a DNS name:
+Picket reads three more lines as rules where urlfilter finds nothing to match in a DNS name:
 
 - `||host/`, with or without DNS options, is `||host^`: every URL of a site starts with that slash.
-  `0.0.0.0 host/` is `0.0.0.0 host`. An exception, a rewrite, a path, or `host/` by itself in an
-  Adblock list is read as before. A `$badfilter` still has to have the same text, slash included.
+  `0.0.0.0 host/` is `0.0.0.0 host`. `@@||host/` is `@@||host^` likewise, besides the browser
+  rule it was, so an exception undoes a block written as it is; it undoes `||host^` too, which
+  urlfilter still blocks. A rewrite, a path, or `host/` by itself in an Adblock list is read as before.
+  A `$badfilter` still has to have the same text, slash included.
 - `0 name` is `0.0.0.0 name`.
 - With `format_options.all_as_dns`, which new downloaded lists start with, `||name^$all` is a DNS rule
-  besides the browser rule it always is. `format_options.important_all_as_dns`, off until someone turns
-  it on, does the same for `||name^$important,all`. `||name^$badfilter` cancels neither,
-  `||name^$all,badfilter` the first.
+  besides the browser rule it always is, and so is `@@||name^$all`. `format_options.important_all_as_dns`,
+  off until someone turns it on, does the same for `||name^$important,all`. An exception
+  `@@||name^$important,all` undoes blocks of both kinds, so either option turns it on.
+  `||name^$badfilter` cancels neither block, `||name^$all,badfilter` the first.
 
 A downloaded list differs from what a person writes in its hosts rows. The rest of `127.0.0.0/8`,
 `0.0.0.1` and `::1` block there too, and names a hosts file gives its own computer (`localhost`,

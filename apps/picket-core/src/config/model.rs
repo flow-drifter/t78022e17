@@ -681,9 +681,10 @@ pub struct FormatOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub literal_punycode: Option<bool>,
     /// `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
-    /// CNAME target in DNS too, not in browsers alone. Rules with `$important` have their own option,
-    /// and rules with a path or another option (`$all,domain=…`, `$third-party`) stay browser rules.
-    /// Each run counts the rules in `all_rules`.
+    /// CNAME target in DNS too, not in browsers alone, and `@@||name^$all` exempts them there. Rules with
+    /// `$important` have their own option, but either turns on an exception with it. Rules with a path or
+    /// another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run counts the rules in
+    /// `all_rules`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_as_dns: Option<bool>,
     /// `adblock` format: the same for `||name^$important,all`. Such a block keeps its priority: only

@@ -1698,12 +1698,12 @@ function bareNameExample(line: string, domainsAs: DomainsAs): string {
   return line.startsWith("*.") ? `www.${name} matches, ${name} does not` : `${name} matches, www.${name} does not`;
 }
 
-/** What a file has that DNS blocks only if the feed is set to. */
+/** What a file has that counts in DNS only if the feed is set to. */
 function unblockedRows({ parse, format_options }: FormatPreview): { label: string; value: string }[] {
   const rows = [];
   for (const [option, rules] of [["all_as_dns", "$all rules"], ["important_all_as_dns", "$important,all rules"]] as const) {
     const value = allRulesOf(parse.all_rules, option);
-    if (value) rows.push({ label: `${rules} blocked in ${format_options[option] ? "DNS too" : "browsers only"}`, value });
+    if (value) rows.push({ label: `${rules} applied in ${format_options[option] ? "DNS too" : "browsers only"}`, value });
   }
   const invalid = parse.warnings?.InvalidPunycode;
   if (invalid) rows.push({ label: "Invalid xn-- names skipped", value: fmt(invalid) });
