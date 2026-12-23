@@ -33,8 +33,9 @@ would renew the assignment.
 
 A wrong clock can't extend an assignment or bring back an older read:
 
-- A read is dated by the edge's synchronised clock, or by core's when that is behind, which ends the
-  assignment up to 60 seconds early, never late.
+- The read is dated by the edge's synchronised clock alone, so an error in core's clock moves neither
+  the end of the assignment nor the order of the reads. (Synchronised, core never dates a read later
+  than its own time.)
 - Normally a stored read dated ahead of core's clock gives way to any new one, because core's clock
   must have been set back. While the clock isn't synchronised, core can't tell which is newer, so it
   refuses the new read with `clock_unsynced` and keeps the stored one.
