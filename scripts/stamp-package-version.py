@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Add release metadata to copies of the executables for the synthetic E2 package."""
 
 import re

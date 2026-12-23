@@ -1,17 +1,27 @@
 """Fixed registry endpoints for scheduled checks. Only gh gets GitHub credentials."""
 
-from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta, timezone
 import json
-from pathlib import Path
 import re
 import subprocess
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
-from report import (CARGO_LOCK, GO, NODE_ROOTS, NPM_LOCK, TOOLS, files, go_requirements, npm_roots, public_env,
-                    read_json, toml)
-
+from report import (
+    CARGO_LOCK,
+    GO,
+    NODE_ROOTS,
+    NPM_LOCK,
+    TOOLS,
+    files,
+    go_requirements,
+    npm_roots,
+    public_env,
+    read_json,
+    toml,
+)
 
 # Routine releases wait as long as Dependabot's cooldown in .github/dependabot.yml.
 MINIMUM_AGE = timedelta(days=3)
@@ -50,7 +60,7 @@ def version(value):
 
 def aged(published, age=MINIMUM_AGE):
     # Some sources give only the day, so count whole days after it.
-    return date.fromisoformat(published[:10]) < datetime.now(timezone.utc).date() - age
+    return date.fromisoformat(published[:10]) < datetime.now(UTC).date() - age
 
 
 def newest_aged(pin, versions, published, age=MINIMUM_AGE):
@@ -119,7 +129,7 @@ def daily(pins):
                "Rust": github_update("Rust", pins["Rust"], "rust-lang/rust")}
     installer = Path("scripts/install-ci-tool.sh").read_text()
     for tool, repo in re.findall(r'^ {4}([\w-]+):Linux-x86_64\).*?url="https://github.com/([^/]+/[^/]+)/',
-                                 installer, re.M | re.S):
+                                 installer, re.MULTILINE | re.DOTALL):
         # Renovate leaves cargo-deny out (.github/renovate.json5).
         age = MINIMUM_AGE if tool == "cargo-deny" else RENOVATE_AGE
         updates[tool] = github_update(tool, pins[tool], repo, age)
@@ -288,7 +298,8 @@ def go_packages(repos):
 
 NOTICE = re.compile(r"maintenance[ -]mode|(?:project|repo(?:sitory)?|package|library|crate) "
                     r"(?:is )?no longer (?:actively )?(?:maintained|supported|receiving updates)"
-                    r"|will not receive (?:any )?(?:further )?updates|this (?:project|repository) is deprecated", re.I)
+                    r"|will not receive (?:any )?(?:further )?updates|this (?:project|repository) is deprecated",
+                    re.IGNORECASE)
 
 
 def github_repo(url):
@@ -315,7 +326,7 @@ def project_status(repo, info=None):
     if info["archived"]:
         return None if accepted("archived", repo) else f"Archived: {repo}"
     readme = subprocess.run(["gh", "api", f"repos/{repo}/readme", "-H", "Accept: application/vnd.github.raw+json"],
-                            capture_output=True, text=True)
+                            check=False, capture_output=True, text=True)
     if readme.returncode and "HTTP 404" in readme.stderr:
         return f"No README to check: {repo}"
     readme.check_returncode()

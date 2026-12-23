@@ -1,9 +1,8 @@
-#!/usr/bin/env python3
 """Rebuild strict hostname tables from the pinned Unicode Idna2008.txt file."""
 
 import hashlib
-from pathlib import Path
 import sys
+from pathlib import Path
 
 URL = "https://www.unicode.org/Public/17.0.0/idna/Idna2008.txt"
 SHA256 = "e4a7526a8a37539c0defa4da25f5dbf77d0212a14d4762d455cadea608a8921c"

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Fails on a new use of a pattern that has made tests flaky.
 
 - `released-port`: a listener bound, asked for its port and dropped in one statement, or in

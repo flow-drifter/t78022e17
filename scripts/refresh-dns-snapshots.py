@@ -1,8 +1,7 @@
-#!/usr/bin/env python3
 """Refresh the bundled root and public suffix data during release preparation."""
 
-from pathlib import Path
 import re
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 

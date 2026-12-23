@@ -109,7 +109,7 @@ def run_copies(out, binary, round_no):
     rows, codes = [], []
     for copy, log, p in running:
         codes.append(p.wait())
-        found = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", log.read_text(errors="replace"), re.M)
+        found = re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)", log.read_text(errors="replace"), re.MULTILINE)
         rows += [(copy, t, r) for t, r in sorted(found)]
     return rows, codes
 
@@ -163,10 +163,10 @@ def main():
     loads, syncs = zip(*samples[settled:])
     failed = [r for r in rows if r[3] == "FAILED"]
     summary = [
-        f"{platform.machine()}, {cores} cores: {COPIES} copies at --test-threads={TEST_THREADS}, "
-        f"{spinners} busy loops, {o.disk_writers} disk writers of {WRITE_MIB} MiB, {o.rounds} rounds",
-        f"load average: mean {sum(loads) / len(loads):.1f}, max {max(loads):.1f} "
-        f"({sum(loads) / len(loads) / cores:.1f} per core)",
+        (f"{platform.machine()}, {cores} cores: {COPIES} copies at --test-threads={TEST_THREADS}, "
+         f"{spinners} busy loops, {o.disk_writers} disk writers of {WRITE_MIB} MiB, {o.rounds} rounds"),
+        (f"load average: mean {sum(loads) / len(loads):.1f}, max {max(loads):.1f} "
+         f"({sum(loads) / len(loads) / cores:.1f} per core)"),
         f"4 KiB fsync: median {sorted(syncs)[len(syncs) // 2]:.1f} ms, max {max(syncs):.1f} ms",
         f"results: {sum(r[3] == 'ok' for r in rows)} ok, {len(failed)} failed",
         *(f"  round {n} copy {c}: {t}" for n, c, t, _ in failed),

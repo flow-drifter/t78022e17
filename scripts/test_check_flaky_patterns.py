@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Tests for check-flaky-patterns.py."""
 
 import contextlib

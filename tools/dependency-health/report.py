@@ -2,11 +2,11 @@
 
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import tomllib
 from collections import Counter
+from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
 APPS = ("ui", "browser-extension")
@@ -30,7 +30,7 @@ def toml(path):
 
 
 def ci_versions():
-    return dict(re.findall(r"^(\w+)=(\S+)$", Path("scripts/ci-versions.env").read_text(), re.M))
+    return dict(re.findall(r"^(\w+)=(\S+)$", Path("scripts/ci-versions.env").read_text(), re.MULTILINE))
 
 
 def pins():
@@ -38,12 +38,12 @@ def pins():
     versions = {
         "Node": Path(".node-version").read_text().strip(),
         "Rust": toml("rust-toolchain.toml")["toolchain"]["channel"],
-        "Go": re.search(r"^go (\S+)", GO.read_text(), re.M)[1],
+        "Go": re.search(r"^go (\S+)", GO.read_text(), re.MULTILINE)[1],
         "Zig": ci["ZIG_VERSION"],
         "cargo-deb": ci["CARGO_DEB_VERSION"],
     }
     pins_file = Path("scripts/install-ci-tool.sh").read_text()
-    versions.update(re.findall(r"^ {4}([\w-]+):Linux-x86_64\)\s+tag=[a-z-]*(\S+)", pins_file, re.M))
+    versions.update(re.findall(r"^ {4}([\w-]+):Linux-x86_64\)\s+tag=[a-z-]*(\S+)", pins_file, re.MULTILINE))
     return versions
 
 
@@ -52,9 +52,9 @@ def workflow_pins(versions):
         workflow = path.read_text()
         for setup in workflow.split("uses: actions/setup-node@")[1:]:
             step = setup.split("\n      - ", 1)[0]
-            if not re.search(r"node-version-file: (?:head/)?\.node-version\s*$", step, re.M):
+            if not re.search(r"node-version-file: (?:head/)?\.node-version\s*$", step, re.MULTILINE):
                 yield f"{path} should use .node-version"
-        for tool, value in re.findall(r"^ +([A-Z_]+)_VERSION: (\S+)", workflow, re.M):
+        for tool, value in re.findall(r"^ +([A-Z_]+)_VERSION: (\S+)", workflow, re.MULTILINE):
             name = tool.lower().replace("_", "-")
             if name in versions and value != versions[name]:
                 yield f"{path} and installer disagree on {name}"
@@ -62,7 +62,7 @@ def workflow_pins(versions):
 
 DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+[Aa][Ss]\s+(\S+))?")
-COMPOSE_IMAGE_RE = re.compile(r"^\s*image:\s*(\S+)", re.M)
+COMPOSE_IMAGE_RE = re.compile(r"^\s*image:\s*(\S+)", re.MULTILINE)
 
 
 def _dockerfile_digests(path):
@@ -130,7 +130,7 @@ def inconsistent(versions):
         if root.get("engines", {}).get("node", "") != supported:
             yield f"{directory}/package.json and {NPM_LOCK} disagree on the Node minimum"
     docker = Path("packaging/docker/provider-run/Dockerfile").read_text()
-    images = re.findall(r"^FROM (?:\S+/)?rust:([^\s-]+)", docker, re.M)
+    images = re.findall(r"^FROM (?:\S+/)?rust:([^\s-]+)", docker, re.MULTILINE)
     if images != [versions["Rust"]]:
         yield "Provider image and rust-toolchain.toml disagree"
     pw_image = ci_versions()["PLAYWRIGHT_IMAGE"]
@@ -246,7 +246,8 @@ def footprint():
 
 
 def unused_rust():
-    result = subprocess.run(["cargo-machete", "--with-metadata", "--json"], capture_output=True, text=True, env=public_env())
+    result = subprocess.run(["cargo-machete", "--with-metadata", "--json"], check=False, capture_output=True, text=True,
+                            env=public_env())
     # A skipped manifest is reported only on stderr, even when the exit code is zero.
     if "error when handling" in result.stderr:
         raise RuntimeError(result.stderr.strip())

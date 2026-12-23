@@ -1,9 +1,9 @@
 """Exercise artifact retries with a failing, partially extracting gh command."""
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("download-packages.sh")
 
@@ -35,7 +35,7 @@ echo complete > "$dest/manifest"
             sleep.write_text('#!/bin/sh\necho "$1" >> delays\n')
             sleep.chmod(0o755)
             result = subprocess.run(
-                ["bash", str(SCRIPT)], cwd=root, capture_output=True, text=True,
+                ["bash", str(SCRIPT)], cwd=root, check=False, capture_output=True, text=True,
                 env={**os.environ, "PATH": f"{commands}:{os.environ['PATH']}",
                      "RUN_ID": "123", "FAILURES": str(failures)},
             )

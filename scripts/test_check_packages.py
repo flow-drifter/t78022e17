@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit and regression tests for scripts/check-packages.sh and .github/workflows/packages.yml."""
 
 from __future__ import annotations
@@ -504,19 +503,23 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             (self.bin_dir / "nm", f"echo {symbol}"),
             (
                 self.bin_dir / "cargo",
-                'case $PWD in\n'
-                '*/tools/workload) mkdir -p "$CARGO_TARGET_DIR/release"\n'
-                '  cp "$FAKE_LOAD" "$CARGO_TARGET_DIR/release/picket-workload" ;;\n'
-                f'*) mkdir -p "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
-                f'  cd "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
-                '  echo "$RUSTFLAGS" | tee picket-edge > picket-test-edge ;;\n'
-                "esac",
+                (
+                    'case $PWD in\n'
+                    '*/tools/workload) mkdir -p "$CARGO_TARGET_DIR/release"\n'
+                    '  cp "$FAKE_LOAD" "$CARGO_TARGET_DIR/release/picket-workload" ;;\n'
+                    f'*) mkdir -p "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
+                    f'  cd "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
+                    '  echo "$RUSTFLAGS" | tee picket-edge > picket-test-edge ;;\n'
+                    "esac"
+                ),
             ),
             (self.root / "load", 'echo counters > "$LLVM_PROFILE_FILE"'),
             (
                 tools / "llvm-profdata",
-                'case $1 in\nmerge) cat "$4" > "$3" ;;\n'
-                f"show) printf '  {symbol}:\\nMaximum function count: %s\\n' \"$FAKE_COUNT\" ;;\nesac",
+                (
+                    'case $1 in\nmerge) cat "$4" > "$3" ;;\n'
+                    f"show) printf '  {symbol}:\\nMaximum function count: %s\\n' \"$FAKE_COUNT\" ;;\nesac"
+                ),
             ),
         ):
             path.write_text(f"#!/bin/sh\nset -eu\n{body}\n", encoding="utf-8")

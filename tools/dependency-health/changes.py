@@ -1,16 +1,16 @@
 """Compare a PR merge or main push with its actual base. A failed probe never clears a finding."""
-from collections import Counter
-from contextlib import contextmanager, chdir
-from functools import cache
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import time
 import tomllib
 import traceback
+from collections import Counter
+from contextlib import chdir, contextmanager
+from functools import cache
+from pathlib import Path
 
 import report
 import upstream
@@ -33,7 +33,7 @@ class Result:
         # Each tool and upstream can fail independently. Keep all earlier decisions.
         try:
             yield
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 (recorded below; the other probes still run)
             self.errors.add(f"{label} ({type(exc).__name__})")
             traceback.print_exc()
 
@@ -152,7 +152,7 @@ def check_cargo_owners(result, label, name, crate):
         login = owner.get("login", "")
         if not login:
             continue
-        check = subprocess.run(["gh", "api", f"users/{login}"], capture_output=True, text=True)
+        check = subprocess.run(["gh", "api", f"users/{login}"], check=False, capture_output=True, text=True)
         if check.returncode:
             if "HTTP 404" in check.stderr:
                 result.warnings.add(f"{label}: crates.io owner '{login}' missing on GitHub")
@@ -189,7 +189,7 @@ def registry(result, kind, name, version, source):
         latest = upstream.fetch(proxy + "/@latest")["Version"]
         result.notes.add(f"{label}: latest {latest}, verify licence manually")
         manifest = upstream.download(f"{proxy}/@v/{latest}.mod").decode()
-        if re.search(r"^// Deprecated:.*\n(?://.*\n)*module\s", manifest, re.M):
+        if re.search(r"^// Deprecated:.*\n(?://.*\n)*module\s", manifest, re.MULTILINE):
             result.block(f"{label}: deprecated")
     return upstream.go_repository(name)
 
@@ -309,7 +309,7 @@ def unreferenced(finding, directory):
     # Require both an unused declaration reported by the tool and no tracked reference.
     code = subprocess.run(["git", "grep", "-q", "-F", "-e", name, "--", ".",
                            ":!package.json", ":!package-lock.json", ":!Cargo.toml", ":!Cargo.lock"],
-                          cwd=root, env=report.public_env())
+                          cwd=root, check=False, env=report.public_env())
     if code.returncode not in (0, 1):
         code.check_returncode()
     return code.returncode == 1

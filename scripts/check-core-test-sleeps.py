@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Fails on a direct wall-clock sleep in core's integration tests (#309).
 
 A fixed sleep in a test stands in for "the work is done" or "nothing more happens", so the test
@@ -49,7 +48,7 @@ LITERAL = re.compile(
     r'|(?<!\w)[bc]?r(?P<h>#*)".*?"(?P=h)'
     r'|(?<!\w)[bc]?"(?:[^"\\]|\\.)*"'
     r"|'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'",
-    re.S,
+    re.DOTALL,
 )
 # The `use` keyword, not the raw identifier `r#use`.
 USE = re.compile(r"(?<![#\w])use\b([^;]*);")

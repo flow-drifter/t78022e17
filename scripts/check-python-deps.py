@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Fails on a Python dependency that OSV-Scanner (scripts/check-osv.sh) can't see.
 
 The scan reads Python lockfiles and requirements files. A package named only somewhere else is
@@ -56,7 +55,7 @@ INSTALLS = [
     re.compile(r"(?<![\w-])uvx[ \t]+\S"),
     re.compile(r"(?<![\w-])pipx[ \t]+(?:install|inject|run)\b"),
 ]
-INLINE = re.compile(r"^#[ \t]*///[ \t]*script\b", re.M)
+INLINE = re.compile(r"^#[ \t]*///[ \t]*script\b", re.MULTILINE)
 FOLDED_HEADER = re.compile(r"^([ \t]*)(?:-[ \t]+)?[\w.-]+:[ \t]*>[+-]?\d*[+-]?[ \t]*(?:#.*)?$")
 UV_CMD = re.compile(r"(?<![\w-])uv(?=[ \t])")
 # Only value-taking options from `uv --help` and `uv run --help` (boolean flags such as

@@ -1,10 +1,10 @@
 """Offline checks for the optional local thumbnail importer."""
 
 import io
-from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from pathlib import Path
 
 from PIL import Image, UnidentifiedImageError
 

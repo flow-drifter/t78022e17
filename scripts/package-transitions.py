@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Helpers for check-packages.sh stage E2 (#166): core's UI API and DNS over UDP.
 
 Standard library only, so it runs on a fresh runner. The shell script does what needs root,

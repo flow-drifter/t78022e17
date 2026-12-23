@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Unit tests for scripts/ci-rust-tests.sh and the workflow steps that call it.
 
 A stub `cargo` records its arguments, so nothing is compiled.

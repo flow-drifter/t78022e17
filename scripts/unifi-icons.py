@@ -6,12 +6,12 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path
 import re
 import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from PIL import Image
 

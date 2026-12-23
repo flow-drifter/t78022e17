@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Tests for the empty-allowlist and feature guards in scripts/check-updater-deps.sh (#150, decision 0001).
 
 cargo-deny allows every crate when `[bans] allow` is empty or missing, so the wrapper must refuse

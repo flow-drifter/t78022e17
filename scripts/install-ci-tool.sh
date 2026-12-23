@@ -3,7 +3,7 @@
 # `tag` is the release's tag. Renovate updates it with the checksum (.github/renovate.json5).
 set -eu
 
-tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|cargo-auditable|typos|zizmor|shellcheck|actionlint|hadolint|osv-scanner|uv}
+tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|cargo-auditable|typos|zizmor|shellcheck|actionlint|hadolint|osv-scanner|ruff|uv}
 platform="$(uname -s)-$(uname -m)"
 case "$tool:$platform" in
     cargo-machete:Linux-x86_64)
@@ -86,12 +86,17 @@ case "$tool:$platform" in
         checksum=a61d39d96e6567f80066a978f37374116392ebae7024f1e09130eb1c96402244
         url="https://github.com/hadolint/hadolint/releases/download/$tag/hadolint-linux-x86_64"
         ;;
+    ruff:Linux-x86_64)
+        tag=0.17.8
+        checksum=fdd7fac9ac7658db5c045c6683438e08e3f524f9bad68ed7e898b96e3915b96e
+        url="https://github.com/astral-sh/ruff/releases/download/$tag/ruff-x86_64-unknown-linux-musl.tar.gz"
+        ;;
     uv:Linux-x86_64)
         tag=0.13.17
         checksum=aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
         url="https://github.com/astral-sh/uv/releases/download/$tag/uv-x86_64-unknown-linux-gnu.tar.gz"
         ;;
-    cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | uv:*)
+    cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | ruff:* | uv:*)
         echo "no pinned $tool binary for $platform" >&2
         exit 1
         ;;

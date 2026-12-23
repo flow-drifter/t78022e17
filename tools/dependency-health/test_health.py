@@ -1,12 +1,12 @@
 """No network, npm install or Rust toolchain needed for these tests."""
-from contextlib import redirect_stdout
-from io import StringIO
 import json
 import os
 import subprocess
-from tempfile import NamedTemporaryFile
 import unittest
-from datetime import date, datetime, timedelta, timezone
+from contextlib import redirect_stdout
+from datetime import UTC, date, datetime, timedelta
+from io import StringIO
+from tempfile import NamedTemporaryFile
 from unittest.mock import patch
 
 import check
@@ -15,7 +15,7 @@ import upstream
 
 
 def days_ago(days):
-    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 class HealthTests(unittest.TestCase):
@@ -254,8 +254,8 @@ exclude (
 
     def test_group_failure_and_staleness(self):
         def run(name, result, when="2026-12-10"):
-            return dict(display_title=name + " - Update #1", status="completed", conclusion=result,
-                        created_at=when, html_url="link")
+            return {"display_title": name + " - Update #1", "status": "completed", "conclusion": result,
+                    "created_at": when, "html_url": "link"}
 
         runs = [run("cargo in /. for serde", "success"), run("cargo in /.", "failure"),
                 run("cargo in /.", "success"), run("docker in /packaging", "success", "2026-11-10"),
@@ -344,8 +344,8 @@ exclude (
         self.assertIn("serde", drift[0])
 
     def _run_health_publisher(self, *, gh_list_exit="0", result="success", inv_result="success", security="false"):
-        from pathlib import Path
         import stat
+        from pathlib import Path
         from tempfile import TemporaryDirectory
         wf = Path(".github/workflows/dependency-health.yml").read_text()
         marker = '          title="Dependency health review ($MODE)"\n'
