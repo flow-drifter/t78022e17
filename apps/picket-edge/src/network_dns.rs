@@ -909,7 +909,6 @@ mod tests {
             local: Some(vec![local.parse().unwrap()]),
             state: ListenerState::Bound,
             error: None,
-            tls: None,
         }
     }
 

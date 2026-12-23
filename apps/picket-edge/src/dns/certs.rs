@@ -78,9 +78,9 @@ pub struct CertInfo {
 /// What a slot serves: the key and the info that describes its certificate, swapped as one so that
 /// a reader never sees one without the other.
 #[derive(Clone, Default)]
-pub(super) struct Served {
-    pub(super) key: Option<Arc<CertifiedKey>>,
-    pub(super) info: Arc<CertInfo>,
+struct Served {
+    key: Option<Arc<CertifiedKey>>,
+    info: Arc<CertInfo>,
 }
 
 struct Retry {
@@ -139,9 +139,14 @@ impl CertSlot {
         Arc::clone(&self.served.load().info)
     }
 
-    /// The key and its info of one moment.
-    pub(super) fn served(&self) -> Arc<Served> {
-        self.served.load_full()
+    /// What `status` shows of the certificate served now.
+    pub fn status(&self) -> serde_json::Value {
+        let served = self.served.load_full();
+        let mut v = serde_json::to_value(&*served.info).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("has_cert".into(), served.key.is_some().into());
+        }
+        v
     }
 
     fn set(&self, key: Arc<CertifiedKey>, info: CertInfo) {
@@ -659,14 +664,14 @@ mod tests {
             });
             t.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    let now = slot.served();
+                    let now = slot.served.load_full();
                     let names = now.key.as_ref().map(|k| describe(&k.cert).names);
                     assert_eq!(names.unwrap_or_default(), now.info.names);
                 }
             });
             for (key, info) in certs.iter().cycle().take(20_000) {
                 slot.set(Arc::clone(key), info.clone());
-                let now = slot.served();
+                let now = slot.served.load_full();
                 let is_new = now.key.as_ref().is_some_and(|k| Arc::ptr_eq(k, key));
                 if !is_new || now.info.names != info.names {
                     done.store(true, std::sync::atomic::Ordering::Relaxed);
