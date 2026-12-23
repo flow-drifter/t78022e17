@@ -63,6 +63,17 @@ profile. Selection refusal returns REFUSED on DNS and DoT and HTTP 403 on named 
 Check a temporary allow against the requesting device and the authorised profile
 again after a policy change.
 
+A device's network may have no address on the edge yet, for example during boot. Its allow then
+waits, if the assignment permits it there; DNS stays refused meanwhile. A network whose gateway
+address went away ends the allow (#1920).
+
+A network can also lack only one of its subnets: a listed one the edge has not had yet, or the
+delegated IPv6 prefix of one of the device's addresses. If another address of the device is on that
+network, and all its networks permit the allow, the allow stays (#1935). The address without a subnet
+gets no DNS, and the next re-check closes its firewall entry, until its subnet is read. This needs a
+link with one network, and one that uses prefix delegation for a delegated prefix: otherwise nothing
+tells what the address may do, and an IP allow ends.
+
 ## Every edge has a controller
 
 The assignment is the only way an edge chooses a profile (#769). Earlier, an edge without a
