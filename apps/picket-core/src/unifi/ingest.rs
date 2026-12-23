@@ -9,6 +9,11 @@
 //! membership its two sides disagree on) or `future` (dated ahead of core's clock); `503`
 //! `clock_unsynced` (core can't date the read: the edge sends it again) or `unavailable`.
 //!
+//! While core's clock isn't synchronised, it takes only a read whose edge has a synchronised clock
+//! that agrees with core's to within [`super::MAX_SKEW_S`]. Refusing every read could last for
+//! ever: core may need this edge's DNS to find its time servers, and the edge refuses DNS until a
+//! new read renews its assignment (docs/clocks-and-lan-ca.md).
+//!
 //! The controller and its generation are checked in the transaction that stores the read, so a
 //! read made before the controller changed never lands in the new one's snapshot. A read is
 //! stored once by its id. A complete read replaces the edge's snapshot only when its last read
@@ -25,7 +30,7 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use picket_api::unifi::{Inventory, InventoryAck, MAX_INVENTORY_BYTES};
+use picket_api::unifi::{CLOCK_UNSYNCED, Inventory, InventoryAck, MAX_INVENTORY_BYTES};
 use rusqlite::OptionalExtension;
 use serde_json::json;
 
@@ -58,9 +63,18 @@ pub(super) fn retry(mut r: Response) -> Response {
     r
 }
 
+/// The answer to an upload core's own clock can't date.
+pub(super) fn clock_unsynced(what: &str) -> Response {
+    retry(error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        CLOCK_UNSYNCED,
+        format!("core's clock isn't synchronised, so it can't date the {what}"),
+    ))
+}
+
 /// Shared preamble for `POST /v1/unifi/inventory` and `POST /v1/unifi/topology`: verifies the edge
-/// has a controller and core's clock is synchronised, reads the bounded (optionally gzip) body,
-/// checks `refused_since`, decodes JSON as `T`, and runs `finish` on a blocking thread.
+/// has a controller, reads the bounded (optionally gzip) body, checks `refused_since`, decodes JSON
+/// as `T`, and runs `finish` on a blocking thread.
 pub(super) async fn decode_upload<T, F, O>(
     state: &SharedState,
     peer: &EdgePeer,
@@ -87,13 +101,6 @@ where
     // Checked again when the payload is stored.
     if controller.is_none() {
         return Err(no_controller());
-    }
-    if !state.clock.synced() {
-        return Err(retry(error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "clock_unsynced",
-            format!("core's clock isn't synchronised, so it can't date the {what}"),
-        )));
     }
     let gzip = headers
         .get(header::CONTENT_ENCODING)
@@ -185,8 +192,18 @@ pub async fn inventory(
         Ok(v) => v,
         Err(r) => return r,
     };
+    // One reading of the clock dates the whole read, so a step meanwhile can't separate the check
+    // from what is stored.
+    let (synced, now) = (state.clock.synced(), state.clock.now());
+    if !synced {
+        let off = inv.observed_at.as_second().abs_diff(now.as_second());
+        if !inv.clock_synced || off > super::MAX_SKEW_S.unsigned_abs() {
+            state.unifi.note_clock_refusal(&peer.edge_id, true);
+            return clock_unsynced("read");
+        }
+    }
     if inv.clock_synced {
-        let ahead = state.clock.now().as_second().saturating_add(super::MAX_SKEW_S);
+        let ahead = now.as_second().saturating_add(super::MAX_SKEW_S);
         if inv.observed_at.as_second() > ahead || inv.started_at.as_second() > ahead {
             return error(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -199,8 +216,9 @@ pub async fn inventory(
         .error
         .as_ref()
         .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE);
-    match store(&state, &peer.edge_id, &peer.fingerprint, inv).await {
+    match store(&state, &peer.edge_id, &peer.fingerprint, inv, now, synced).await {
         Ok(Some(ack)) => {
+            state.unifi.note_clock_refusal(&peer.edge_id, false);
             if ack.stored || is_multi_site {
                 state.edges.publisher.trigger(Some(&peer.edge_id));
             }
@@ -217,6 +235,10 @@ pub async fn inventory(
         }
         Ok(None) => crate::edge_api::api::key_gone(),
         Err(CoreError::ConflictCode(NO_CONTROLLER, _)) => no_controller(),
+        Err(CoreError::ConflictCode(CLOCK_UNSYNCED, _)) => {
+            state.unifi.note_clock_refusal(&peer.edge_id, true);
+            clock_unsynced("read")
+        }
         Err(CoreError::ConflictCode(STALE_GENERATION, m)) => {
             // The edge gets the generation in force.
             state.edges.publisher.trigger(Some(&peer.edge_id));
@@ -237,14 +259,16 @@ fn lost_capability(had: &picket_api::unifi::Capabilities, now: &picket_api::unif
     (had.groups && !now.groups) || (had.tags && !now.tags) || (had.adoption && !now.adoption)
 }
 
-/// Stores a checked read (module docs), returning `Ok(None)` when `key` no longer belongs to `edge`.
-pub async fn store(
+/// Stores a read checked at `now` on a clock that was `synced` or not (module docs), returning
+/// `Ok(None)` when `key` no longer belongs to `edge`.
+async fn store(
     state: &SharedState,
     edge: &str,
     key: &str,
     inv: Inventory,
+    now: jiff::Timestamp,
+    synced: bool,
 ) -> Result<Option<InventoryAck>, CoreError> {
-    let now = state.clock.now();
     let edge_name = state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_owned());
     let edge_id = edge.to_owned();
     let edge = edge.to_owned();
@@ -300,6 +324,11 @@ pub async fn store(
                     Vec::new(),
                     false,
                 )));
+            }
+            // A snapshot dated ahead of core's clock gives way to any read, since that clock was
+            // set back. Unsynchronised, it may as well be wrong now and the snapshot the newer.
+            if !synced && snapshot_time(&tx, &edge)?.is_some_and(|o| ahead_of(o, now)) {
+                return Err(CoreError::ConflictCode(CLOCK_UNSYNCED, String::new()));
             }
             let observed = if inv.clock_synced {
                 picket_api::time::clamp_to_now(inv.observed_at, now)
@@ -376,6 +405,15 @@ pub async fn store(
     Ok(Some(ack))
 }
 
+fn snapshot_time(tx: &rusqlite::Transaction<'_>, edge: &str) -> rusqlite::Result<Option<jiff::Timestamp>> {
+    Ok(super::store::snapshot_observed(tx, edge)?.and_then(|o| crate::util::parse_ts(&o)))
+}
+
+/// Whether `at` is further ahead of `now` than clocks may differ.
+fn ahead_of(at: jiff::Timestamp, now: jiff::Timestamp) -> bool {
+    at.as_second() > now.as_second().saturating_add(super::MAX_SKEW_S)
+}
+
 struct IngestCtx<'a> {
     alerts: &'a crate::alerts::Alerts,
     controller: &'a super::Controller,
@@ -411,9 +449,8 @@ fn store_complete_site(
         return Ok((false, RejectReason::None, Default::default(), Default::default()));
     };
     let ahead = ctx.now.as_second().saturating_add(super::MAX_SKEW_S);
-    let prev_observed =
-        super::store::snapshot_observed(tx, ctx.edge)?.and_then(|o| crate::util::parse_ts(&o));
-    let recovered_future = prev_observed.is_some_and(|o| o.as_second() > ahead);
+    let prev_observed = snapshot_time(tx, ctx.edge)?;
+    let recovered_future = prev_observed.is_some_and(|o| ahead_of(o, ctx.now));
     let newer = prev_observed.is_none_or(|o| o < ctx.observed || recovered_future);
     let lost = newer
         && super::store::site_capabilities(tx, ctx.edge)?

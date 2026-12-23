@@ -1043,7 +1043,7 @@
  {
   "kind": "edge_unifi_assignment",
   "title": "Edge refuses UniFi-assigned access",
-  "description": "An edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses DNS until one applies; it never falls back to broader permissions.",
+  "description": "An edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age, or core refuses the reads because its own clock isn't synchronised), or its clock isn't synchronised so the lease can't be checked. The edge refuses DNS until one applies; it never falls back to broader permissions.",
   "area": "health",
   "type": "operational",
   "delay": {

@@ -89,6 +89,9 @@ pub enum ClientError {
     NotFound,
     #[error("HTTP {0}")]
     Status(u16),
+    /// 503 `clock_unsynced`: core can't date what the edge sent.
+    #[error("core's clock isn't synchronised, so it can't date what this edge sends (HTTP 503)")]
+    CoreClock,
     /// A reply that broke a limit or failed verification.
     #[error("invalid reply: {0}")]
     Invalid(String),
@@ -521,10 +524,13 @@ impl CoreClient {
         if body.is_ok() {
             self.give_back(sender);
         }
-        if status != StatusCode::OK {
-            return Err(status_error(status));
+        match status {
+            StatusCode::OK => body,
+            StatusCode::SERVICE_UNAVAILABLE if body.is_ok_and(|b| is_clock_refusal(&b)) => {
+                Err(ClientError::CoreClock)
+            }
+            s => Err(status_error(s)),
         }
-        body
     }
 
     /// `POST /v1/unifi/inventory`: the edge's read of its controller, gzip JSON (#729). `Ok`
@@ -618,6 +624,12 @@ fn content_length<B>(r: &hyper::Response<B>) -> Option<u64> {
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse().ok())
+}
+
+/// Whether the error reply `body` carries the code of a core that can't date an upload.
+fn is_clock_refusal(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|v| v["error"]["code"] == picket_api::unifi::CLOCK_UNSYNCED)
 }
 
 fn status_error(s: StatusCode) -> ClientError {

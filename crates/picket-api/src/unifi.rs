@@ -92,6 +92,8 @@ pub fn profile_ctag(profile: &str) -> String {
 /// The error code of a read of a controller that lists more than one site: only single-site
 /// controllers are supported.
 pub const MULTI_SITE: &str = "multi_site_unsupported";
+/// The code of core's `503` to an upload it can't date, because its own clock isn't synchronised.
+pub const CLOCK_UNSYNCED: &str = "clock_unsynced";
 /// Most networks per site.
 pub const MAX_SITE_NETWORKS: usize = 256;
 /// Most clients per site (active and known, including offline group members).

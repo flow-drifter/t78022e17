@@ -14,6 +14,39 @@ LAN CA roots), retention's wall-clock deletes, expiry sweeps and the other jobs 
 with code `clock` and the edge keeps serving the certificate it has; a rotation (`lanca.zones`
 change) gets `503` and no root is staged.
 
+### UniFi controller reads
+
+An edge posts what it reads from its UniFi controller (`POST /v1/unifi/inventory`), and the time of
+a complete read decides when the edge's assignment ends (`max_age_s` later). While core's clock
+isn't synchronised, core takes a read only when both hold:
+
+- the edge says its own clock is synchronised (`clock_synced`);
+- the read's `observed_at` is within 60 seconds (`MAX_SKEW_S`) of core's clock, either way.
+
+Any other read gets `503` with code `clock_unsynced`, and so does every topology upload
+(`POST /v1/unifi/topology`). The edge reads again and retries.
+
+Without this exception, core and the edge can wait for each other for ever after core has been off
+for longer than `max_age_s`: the assignment has expired, so the edge refuses DNS; core can't look up
+its time servers through that edge, so its clock stays unsynchronised; and it refuses the reads that
+would renew the assignment.
+
+A wrong clock can't extend an assignment or bring back an older read:
+
+- A read is dated by the edge's synchronised clock, or by core's when that is behind, which ends the
+  assignment up to 60 seconds early, never late.
+- Normally a stored read dated ahead of core's clock gives way to any new one, because core's clock
+  must have been set back. While the clock isn't synchronised, core can't tell which is newer, so it
+  refuses the new read with `clock_unsynced` and keeps the stored one.
+
+The edge never answers from an expired assignment, so when core's clock is further off, DNS stays
+refused until the clock is corrected. The edge's `edge_unifi_assignment` alert then names core's
+clock as the cause, and the edge logs a warning when core first refuses a read.
+
+To avoid depending on that, make sure the core host can synchronise its clock without the edge's
+DNS: configure at least one NTP server by IP address, or give the host a second DNS resolver that
+doesn't go through the gateway.
+
 ### Log batches
 
 `POST /v1/logs` uses the clock for two decisions it can't take back: a record older than the log
@@ -38,8 +71,8 @@ helps the local clock be roughly right when the platform provides it; it isn't t
 mechanism, and the unit doesn't use `time-sync.target`, which can delay startup until a time
 server answers.
 
-Two things are created regardless of the clock. They are the only exceptions to the rule, and
-they apply on every path that creates or recovers them, not only on the first start:
+Two things are created regardless of the clock, on every path that creates or recovers them, not
+only on the first start. With the UniFi reads above, they are the only exceptions to the rule:
 
 ### The bootstrap root
 

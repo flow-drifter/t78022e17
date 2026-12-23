@@ -758,7 +758,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Edge refuses UniFi-assigned access",
-        "An edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses DNS until one applies; it never falls back to broader permissions.",
+        "An edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age, or core refuses the reads because its own clock isn't synchronised), or its clock isn't synchronised so the lease can't be checked. The edge refuses DNS until one applies; it never falls back to broader permissions.",
         Waits(delayed::EDGE_UNIFI_ASSIGNMENT),
         edge("unifi_assignment"),
         NotRaised,
