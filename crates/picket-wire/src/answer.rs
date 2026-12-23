@@ -457,7 +457,6 @@ pub struct ScrubbedAnswer {
     pub(crate) full: EncodedCopy,
     pub(crate) stripped: Option<EncodedCopy>,
     pub(crate) question_len: u16,
-    pub(crate) qtype: u16,
     /// What the answer says.
     pub facts: AnswerFacts,
     /// What the scrub removed.
@@ -504,7 +503,6 @@ pub fn check_answer(
         full,
         stripped,
         question_len: a.question_len,
-        qtype: a.qtype,
         facts: a.facts,
         removed: a.removed,
     })

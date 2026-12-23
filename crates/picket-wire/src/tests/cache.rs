@@ -432,7 +432,6 @@ fn value_accessors() {
     assert!(v.is_expired(now + std::time::Duration::from_secs(100)));
     assert!(v.weight() > wire.len());
     assert_eq!(v.received_at(), SystemTime::UNIX_EPOCH);
-    assert_eq!(v.qtype(), rtype::A);
 }
 
 /// Core rebuilds from the logged wire: the scrub is idempotent, so the value equals the edge's.

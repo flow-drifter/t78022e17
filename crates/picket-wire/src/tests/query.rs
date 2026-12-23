@@ -75,7 +75,6 @@ fn dotted_label_is_one_label() {
     assert_eq!(q.qname().num_labels(), 2);
     assert_eq!(q.qname().label(0), Some(&b"a.b"[..]));
     assert_eq!(q.qname().log_text(), "a\\046b.example");
-    assert_eq!(q.qname().adguard_text(), "a\\.b.example");
     let r = q.qname().reversed();
     assert_eq!(r.suffix(1), Some(&b"example"[..]));
     assert_eq!(r.suffix(2), None);

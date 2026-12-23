@@ -47,6 +47,5 @@ fuzz_target!(|data: &[u8]| {
     let name = Name::read(&mut d).expect("hickory reads the wire form");
     assert!(d.is_empty());
     assert_eq!(QName::from_hickory(&name).expect("from hickory").wire(), wire);
-    let _ = q.adguard_text();
     let _ = q.reversed().suffixes().count();
 });

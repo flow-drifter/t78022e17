@@ -17,7 +17,7 @@ hickory-proto.workspace = true
 # `std`, so a build reaching hickory-proto without another crate enabling `std` (`cargo test -p
 # picket-wire`, the fuzz workspaces) fails to link `_critical_section_1_0_acquire`.
 once_cell.workspace = true
-# names in logs and the AdGuard text form (picket_api::names), TTL clamps, block responses
+# names in logs (picket_api::names), TTL clamps, block responses
 picket-api.workspace = true
 # random upstream query IDs (edge.md §6, providers.md §5 `dns`)
 rand.workspace = true

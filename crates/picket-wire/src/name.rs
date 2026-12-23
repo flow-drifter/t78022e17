@@ -1,7 +1,5 @@
-//! Names: the query name in a fixed stack buffer with its wire label boundaries (edge.md §4
-//! "Parsing"), owned names for extracted facts, the reversed-label form bundles look up
-//! (bundles.md §6), and the two text forms: log text (api.md §5, via `picket_api::names`) and
-//! AdGuard Home's text form that patterns match (rules.md §3, `picket_api::names::adguard_text`).
+//! Names: the query name in a fixed stack buffer with its wire label boundaries, owned names for
+//! extracted facts, the reversed-label form bundles look up, and log text (via `picket_api::names`).
 //!
 //! Every name here is held in lowercase uncompressed wire form (length-prefixed labels ending with
 //! the root byte). Names come only from hickory's decoder, from labels, or from presentation text,
@@ -202,10 +200,6 @@ impl QName {
         usize::from(self.n)
     }
 
-    pub fn is_root(&self) -> bool {
-        self.n == 0
-    }
-
     /// Label `i`, counting from the left (0 is the leftmost label).
     pub fn label(&self, i: usize) -> Option<&[u8]> {
         if i >= self.num_labels() {
@@ -226,22 +220,6 @@ impl QName {
         }
     }
 
-    /// The name made of the last `n` labels (`n` ≤ the label count).
-    pub fn suffix(&self, n: usize) -> Option<NameRef<'_>> {
-        let count = self.num_labels();
-        if n > count {
-            return None;
-        }
-        if n == 0 {
-            return Some(NameRef(
-                self.buf
-                    .get(usize::from(self.len).checked_sub(1)?..usize::from(self.len))?,
-            ));
-        }
-        let start = usize::from(*self.starts.get(count.checked_sub(n)?)?);
-        Some(NameRef(self.buf.get(start..usize::from(self.len))?))
-    }
-
     /// The reversed-label form for bundle lookups (bundles.md §6).
     pub fn reversed(&self) -> ReversedName {
         let mut r = ReversedName::empty();
@@ -253,10 +231,6 @@ impl QName {
 
     pub fn log_text(&self) -> String {
         self.as_name().log_text()
-    }
-
-    pub fn adguard_text(&self) -> String {
-        self.as_name().adguard_text()
     }
 
     pub fn to_wire_name(&self) -> WireName {
@@ -357,10 +331,6 @@ impl<'a> NameRef<'a> {
         Labels { rest: self.0 }
     }
 
-    pub fn num_labels(self) -> usize {
-        self.labels().count()
-    }
-
     /// The name without its leftmost label; `None` at the root.
     pub fn parent(self) -> Option<NameRef<'a>> {
         let len = usize::from(*self.0.first()?);
@@ -390,16 +360,6 @@ impl<'a> NameRef<'a> {
     /// Log text (api.md §5): lowercase, bytes outside `a-z0-9-_` as `\DDD`; the root is `""`.
     pub fn log_text(self) -> String {
         picket_api::names::encode_labels(self.labels())
-    }
-
-    /// AdGuard Home's text form, which patterns match (rules.md §3).
-    pub fn adguard_text(self) -> String {
-        picket_api::names::adguard_text(self.labels())
-    }
-
-    /// Appends AdGuard Home's text form to `out`, so a caller can reuse one buffer.
-    pub fn push_adguard_text(self, out: &mut String) {
-        picket_api::names::push_adguard_text(out, self.labels());
     }
 
     /// The reversed-label form for bundle lookups (bundles.md §6).
@@ -530,10 +490,6 @@ impl WireName {
         self.as_name().log_text()
     }
 
-    pub fn adguard_text(&self) -> String {
-        self.as_name().adguard_text()
-    }
-
     pub fn reversed(&self) -> ReversedName {
         self.as_name().reversed()
     }
@@ -615,10 +571,6 @@ impl ReversedName {
         self.buf.get(..usize::from(self.len)).unwrap_or(&[])
     }
 
-    pub fn num_labels(&self) -> usize {
-        usize::from(self.n)
-    }
-
     /// The key for the suffix made of the last `n` labels (`1 ≤ n ≤` the label count), or
     /// `None` when one of those labels holds a `.` byte.
     pub fn suffix(&self, n: usize) -> Option<&[u8]> {
@@ -630,7 +582,7 @@ impl ReversedName {
     }
 
     /// The keys of every suffix that can match, most specific first, with each suffix's label
-    /// count (equal to [`Self::num_labels`] for the name itself).
+    /// count.
     pub fn suffixes(&self) -> impl Iterator<Item = (usize, &[u8])> + '_ {
         (1..=usize::from(self.clean))
             .rev()
@@ -656,10 +608,7 @@ mod tests {
         assert_eq!(q.label(1), Some(&b"www"[..]));
         assert_eq!(q.labels().next_back(), Some(&b"org"[..]));
         assert_eq!(q.log_text(), "ads.www.example.org");
-        assert_eq!(q.suffix(2).unwrap().wire(), b"\x07example\x03org\x00");
-        assert!(q.suffix(0).unwrap().is_root());
-        assert!(q.suffix(5).is_none());
-        assert!(QName::root().is_root());
+        assert!(QName::root().as_name().is_root());
         assert_eq!(QName::from_text(".").unwrap().wire(), &[0]);
         assert_eq!(QName::from_text("").unwrap().wire(), &[0]);
     }
@@ -670,10 +619,9 @@ mod tests {
         let q = QName::from_labels([&b"a.b"[..], b"Evil", b"example"]).unwrap();
         assert_eq!(q.num_labels(), 3);
         assert_eq!(q.log_text(), "a\\046b.evil.example");
-        assert_eq!(q.adguard_text(), "a\\.b.evil.example");
         let back = QName::from_text(&q.log_text()).unwrap();
         assert_eq!(back, q);
-        let back2 = QName::from_text(&q.adguard_text()).unwrap();
+        let back2 = QName::from_text("a\\.b.evil.example").unwrap();
         assert_eq!(back2, q);
         assert_eq!(QName::from_text("a\\033b.x").unwrap().label(0), Some(&b"a!b"[..]));
         assert_eq!(QName::from_text("a\\25"), Err(NameError::BadEscape));

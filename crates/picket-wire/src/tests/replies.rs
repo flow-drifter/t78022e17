@@ -385,7 +385,6 @@ fn rewrite_records() {
     let target = QName::from_text("target.example.net").unwrap();
     let mx = QName::from_text("mail.example.net").unwrap();
     let https = crate::testutil::svcb(1, ".", &[(1, b"\x02h2".to_vec()), (4, vec![192, 0, 2, 1])]);
-    let txt: [&[u8]; 2] = [b"v=spf1 -all", b""];
     let specs = [
         RecordSpec {
             owner: None,
@@ -408,7 +407,7 @@ fn rewrite_records() {
         RecordSpec {
             owner: Some(target.as_name()),
             ttl: 30,
-            data: RecordData::Txt(&txt),
+            data: RecordData::Txt(b"v=spf1 -all"),
         },
         RecordSpec {
             owner: Some(target.as_name()),
@@ -457,30 +456,6 @@ fn rewrite_records() {
     assert_eq!(h.svc_priority, 1);
     assert_eq!(r.ede, 0);
     super::differential::assert_domain_accepts(&buf[..r.len]);
-}
-
-#[test]
-fn txt_string_over_255_refused() {
-    let (_, q) = query("x.example", rtype::TXT, None);
-    let long = vec![b'a'; 256];
-    let txt: [&[u8]; 1] = [&long];
-    let specs = [RecordSpec {
-        owner: None,
-        ttl: 1,
-        data: RecordData::Txt(&txt),
-    }];
-    let mut buf = [0u8; 1232];
-    assert_eq!(
-        write_records(
-            &mut buf,
-            &q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD),
-            0,
-            &specs,
-            &[],
-            &[]
-        ),
-        Err(crate::wire::WriteError::TooLong)
-    );
 }
 
 #[test]
@@ -787,7 +762,7 @@ fn txt_split_into_character_strings() {
         let specs = [RecordSpec {
             owner: None,
             ttl: 10,
-            data: RecordData::TxtSplit(text),
+            data: RecordData::Txt(text),
         }];
         let to = q.reply_to(Transport::Udp, crate::EDGE_UDP_PAYLOAD);
         let r = write_records(&mut buf, &to, rcode::NOERROR, &specs, &[], &[]).unwrap();

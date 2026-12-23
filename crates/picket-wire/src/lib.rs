@@ -13,8 +13,7 @@
 //!
 //! Modules:
 //! - [`query`]: the query check (edge.md §4 "Parsing", §16).
-//! - [`name`]: query names in a stack buffer, owned names, reversed-label keys, log and AdGuard
-//!   text (rules.md §3, api.md §5).
+//! - [`name`]: query names in a stack buffer, owned names, reversed-label keys, log text.
 //! - [`reply`]: reply writers: rcode-only, negative with a synthesised SOA, sinkhole, generic
 //!   records, RFC 8482 ANY, local answers (edge.md §4), sized to the client and the listener's
 //!   `limits.udp_payload` (edge.md §5), padded to 468-byte blocks for padded DoT/DoH queries

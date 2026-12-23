@@ -177,11 +177,9 @@ pub enum RecordData<'a> {
         port: u16,
         target: NameRef<'a>,
     },
-    /// Character strings of at most 255 bytes each.
-    Txt(&'a [&'a [u8]]),
     /// One text of any length (a `$dnsrewrite` TXT value), written as character strings of 255
     /// bytes, the last one shorter; an empty text is one empty string.
-    TxtSplit(&'a [u8]),
+    Txt(&'a [u8]),
     Hinfo {
         cpu: &'a [u8],
         os: &'a [u8],
@@ -212,7 +210,7 @@ impl RecordData<'_> {
             Self::Ns(_) => rtype::NS,
             Self::Mx { .. } => rtype::MX,
             Self::Srv { .. } => rtype::SRV,
-            Self::Txt(_) | Self::TxtSplit(_) => rtype::TXT,
+            Self::Txt(_) => rtype::TXT,
             Self::Hinfo { .. } => rtype::HINFO,
             Self::Soa { .. } => rtype::SOA,
             Self::Raw { rtype, .. } => *rtype,
@@ -226,17 +224,7 @@ impl RecordData<'_> {
             Self::Cname(n) | Self::Ptr(n) | Self::Ns(n) => n.wire_len(),
             Self::Mx { exchange, .. } => exchange.wire_len().saturating_add(2),
             Self::Srv { target, .. } => target.wire_len().saturating_add(6),
-            Self::Txt(strings) => {
-                let mut n = 0usize;
-                for s in *strings {
-                    if s.len() > 255 {
-                        return Err(WriteError::TooLong);
-                    }
-                    n = n.saturating_add(s.len()).saturating_add(1);
-                }
-                n
-            }
-            Self::TxtSplit(text) => {
+            Self::Txt(text) => {
                 let strings = text.len().div_ceil(255).max(1);
                 text.len().saturating_add(strings)
             }
@@ -274,14 +262,7 @@ impl RecordData<'_> {
                 o.u16(*port)?;
                 o.put(target.wire())
             }
-            Self::Txt(strings) => {
-                for s in *strings {
-                    o.u8(u8::try_from(s.len()).map_err(|_| WriteError::TooLong)?)?;
-                    o.put(s)?;
-                }
-                Ok(())
-            }
-            Self::TxtSplit(text) => {
+            Self::Txt(text) => {
                 if text.is_empty() {
                     return o.u8(0);
                 }
