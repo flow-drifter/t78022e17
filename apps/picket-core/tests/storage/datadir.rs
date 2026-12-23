@@ -931,6 +931,41 @@ async fn a_build_context_keeps_the_directory_locked() {
     picket_core::instance::lock_data_dir(d.path()).expect("the directory is free once the context goes");
 }
 
+/// A database that outlives core's state (in a detached task, a stream) holds the directory's
+/// lock: when the lock is free, the last connection is closed and its WAL is gone, so the next
+/// start never reads the files while they change.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_database_keeps_the_directory_locked() {
+    type Keep = fn(&picket_core::state::AppState) -> Box<dyn std::any::Any>;
+    let holders: [(&str, Keep); 3] = [
+        ("core.db", |s| Box::new(s.db.clone())),
+        ("metrics.db", |s| Box::new(s.metrics_db.clone())),
+        ("a stream", |s| Box::new(s.db.stream_reader().unwrap())),
+    ];
+    let (d, _, _, _) = init_dir();
+    let locked = || picket_core::instance::lock_data_dir(d.path()).is_err();
+    for (what, keep) in holders {
+        let opts = picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            clock_synced: Some(true),
+            disk_watch: false,
+            ..Default::default()
+        };
+        let stop = tokio_util::sync::CancellationToken::new();
+        let headless = picket_core::run::open_headless(d.path(), stop, opts)
+            .await
+            .unwrap();
+        let held = keep(headless.state());
+        drop(headless);
+        assert!(locked(), "{what} is open");
+        drop(held);
+        assert!(!locked(), "{what} is closed");
+        for wal in ["core.db-wal", "metrics.db-wal"] {
+            assert!(!d.path().join(wal).exists(), "{wal} is there after {what} closed");
+        }
+    }
+}
+
 /// #18: a failure's write queued behind others keeps the directory's lock after its future is
 /// gone (a stop drops it) and core's state with it: the write runs on the database's writer
 /// later, and nothing else may open the directory until it has.

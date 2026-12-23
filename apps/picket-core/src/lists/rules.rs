@@ -77,15 +77,6 @@ fn load_active_metas(c: &rusqlite::Connection, feeds: &[String]) -> rusqlite::Re
     Ok(active)
 }
 
-fn open_read_conn(state: &SharedState) -> anyhow::Result<rusqlite::Connection> {
-    let c = rusqlite::Connection::open_with_flags(
-        state.db.path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    c.busy_timeout(std::time::Duration::from_secs(30))?;
-    Ok(c)
-}
-
 struct ChunkWriter {
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
     buf: Vec<u8>,
@@ -255,7 +246,7 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
         return r;
     }
 
-    let Ok(conn) = open_read_conn(s) else {
+    let Ok(conn) = s.db.stream_reader() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);

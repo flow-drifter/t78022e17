@@ -164,46 +164,41 @@ pub async fn open_headless(
         tokio::task::spawn_blocking(move || crate::recovery::upgrade::prepare(&dir).map(|at| (dir_lock, at)))
             .await
             .map_err(|e| failed(format!("cannot prepare the instance: {e}")))??;
-    // The lock stays held until a failure is recorded: the state goes with it only once built.
-    let mut lock = Some(dir_lock);
-    let opened = open_after_recovery(data_dir, shutdown, opts, &mut lock, at.clone()).await;
+    // Held here until a failure is recorded; the state and its databases share it.
+    let lock = Arc::new(dir_lock);
+    let opened = open_after_recovery(data_dir, shutdown, opts, &lock, at.clone()).await;
     let r = opened.map_err(|e| crate::recovery::start_failed(data_dir, &at, e));
     drop(lock);
     r
 }
 
 /// Runs `check` (the database check, which may build and rename `metrics.db` in place) off the
-/// runtime, with the data directory's lock moved into the blocking task and handed back when it
-/// ends. A caller that is cancelled while it waits (its future dropped) detaches the task but
-/// cannot release the lock under it: the lock goes only when the check, its side files and its
-/// rename included, has finished. A check that panics hands the lock back too, so the caller
-/// still holds it while it records the failure.
+/// runtime, sharing the data directory's lock with the blocking task. A caller that is cancelled
+/// while it waits (its future dropped) detaches the task but cannot release the lock under it:
+/// the lock goes only when the check, its side files and its rename included, has finished.
 async fn check_databases_holding<F>(
     data_dir: &Path,
-    dir_lock: &mut Option<instance::DataDirLock>,
+    dir_lock: &Arc<instance::DataDirLock>,
     check: F,
 ) -> Result<(), ExitError>
 where
     F: FnOnce(&Path) -> Result<(), ExitError> + Send + 'static,
 {
     let dir = data_dir.to_path_buf();
-    let held = dir_lock.take();
-    let (held, r) = tokio::task::spawn_blocking(move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check(&dir)))
-            .unwrap_or_else(|_| Err(ExitError::failed("the database check panicked")));
-        (held, r)
+    let held = Arc::clone(dir_lock);
+    tokio::task::spawn_blocking(move || {
+        let _held = held;
+        check(&dir)
     })
     .await
-    .map_err(|e| ExitError::failed(format!("the database check failed: {e}")))?;
-    *dir_lock = held;
-    r
+    .map_err(|e| ExitError::failed(format!("the database check failed: {e}")))?
 }
 
 async fn open_after_recovery(
     data_dir: &Path,
     shutdown: CancellationToken,
     opts: StartOptions,
-    dir_lock: &mut Option<instance::DataDirLock>,
+    dir_lock: &Arc<instance::DataDirLock>,
     at: crate::recovery::AtStart,
 ) -> Result<Headless, ExitError> {
     let marker = instance::require_marker(data_dir)?;
@@ -213,9 +208,9 @@ async fn open_after_recovery(
         .map_err(|e| failed(format!("cannot clean {}: {e:#}", data_dir.display())))?;
     check_databases_holding(data_dir, dir_lock, schema::check_databases).await?;
 
-    let db =
-        Db::open(DbOptions::core(data_dir)).map_err(|e| failed(format!("cannot open core.db: {e:#}")))?;
-    let metrics_db = Db::open(DbOptions::metrics(data_dir))
+    let db = Db::open_locked(DbOptions::core(data_dir), Arc::clone(dir_lock))
+        .map_err(|e| failed(format!("cannot open core.db: {e:#}")))?;
+    let metrics_db = Db::open_locked(DbOptions::metrics(data_dir), Arc::clone(dir_lock))
         .map_err(|e| failed(format!("cannot open metrics.db: {e:#}")))?;
     let identity = Identity::load(&identity::identity_dir(data_dir))
         .map_err(|e| failed(format!("cannot load core's identity: {e:#}")))?;
@@ -315,6 +310,7 @@ async fn open_after_recovery(
         crate::logs::LogStore::new(data_dir),
         db.options().clone(),
         config.edge_key_locks(),
+        Arc::downgrade(dir_lock),
     )
     .map_err(|e| failed(format!("cannot start the log writer: {e:#}")))?;
     // The feed stores (docs/decisions/0003-feed-storage.md, Start-up): a view per store from its
@@ -366,11 +362,7 @@ async fn open_after_recovery(
             services: std::sync::OnceLock::new(),
             edge_api: std::sync::OnceLock::new(),
             clock: clock.clone(),
-            dir_lock: Arc::new(
-                dir_lock.take().ok_or_else(|| {
-                    failed("the data directory's lock went before the state was built".into())
-                })?,
-            ),
+            dir_lock: Arc::clone(dir_lock),
             edges: crate::edges::Runtime::new(opts.release_dir.clone(), opts.release_keys.clone(), &clock),
             logs: Arc::new(crate::logs::Ingest::new(log_writer)),
             analysis: Arc::new(crate::logs::analysis::Analysis::new(entries.clone())),
@@ -910,8 +902,7 @@ mod tests {
     }
 
     /// A start cancelled while the database check runs off the runtime keeps the data
-    /// directory locked until that check (a `metrics.db` build and rename) has finished; one that
-    /// is not cancelled gets the lock back.
+    /// directory locked until that check (a `metrics.db` build and rename) has finished.
     #[tokio::test]
     async fn a_cancelled_start_keeps_the_lock_until_the_detached_check_ends() {
         let d = tempfile::tempdir().unwrap();
@@ -920,8 +911,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let dir = d.path().to_path_buf();
         let start = tokio::spawn(async move {
-            let mut held = Some(lock);
-            check_databases_holding(&dir, &mut held, move |_| {
+            check_databases_holding(&dir, &Arc::new(lock), move |_| {
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
                 Ok(())
@@ -952,22 +942,12 @@ mod tests {
         assert!(free.is_some(), "the lock goes once the check has ended");
         drop(free);
 
-        // A check that panics: the caller holds the lock again, and gets a retryable failure.
-        let mut held = Some(instance::lock_data_dir(d.path()).unwrap());
-        let e = check_databases_holding(d.path(), &mut held, |_| panic!("injected"))
+        // A check that panics is a retryable failure, and the caller still holds the lock.
+        let held = Arc::new(instance::lock_data_dir(d.path()).unwrap());
+        let e = check_databases_holding(d.path(), &held, |_| panic!("injected"))
             .await
             .unwrap_err();
         assert_eq!(e.code, 1);
-        assert!(held.is_some(), "the lock is handed back");
-        assert!(instance::lock_data_dir(d.path()).is_err());
-        drop(held);
-
-        // Not cancelled: the caller holds the lock again.
-        let mut held = Some(instance::lock_data_dir(d.path()).unwrap());
-        check_databases_holding(d.path(), &mut held, |_| Ok(()))
-            .await
-            .unwrap();
-        assert!(held.is_some());
         assert!(instance::lock_data_dir(d.path()).is_err());
     }
 }

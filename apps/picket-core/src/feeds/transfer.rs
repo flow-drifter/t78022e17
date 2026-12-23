@@ -266,16 +266,6 @@ pub struct Export {
     pub body: axum::body::Body,
 }
 
-/// Opens a read-only connection of its own (an export may take as long as its client).
-fn export_conn(state: &SharedState) -> anyhow::Result<rusqlite::Connection> {
-    let c = rusqlite::Connection::open_with_flags(
-        state.db.path(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    c.busy_timeout(std::time::Duration::from_secs(30))?;
-    Ok(c)
-}
-
 /// Streams chunks a blocking writer produces.
 struct Chunks {
     tx: tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
@@ -308,7 +298,7 @@ pub async fn export(
     slot: tokio::sync::OwnedSemaphorePermit,
 ) -> anyhow::Result<Export> {
     let def = def.clone();
-    let conn = export_conn(state)?;
+    let conn = state.db.stream_reader()?;
     let reg = state.entries.registry().clone();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
     let (head_tx, head_rx) = tokio::sync::oneshot::channel::<(&'static str, String)>();

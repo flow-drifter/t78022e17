@@ -22,6 +22,8 @@ use anyhow::{Context, Result, anyhow};
 use rusqlite::Connection;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
+use crate::instance::DataDirLock;
+
 /// Rows per chunk for large writes (core.md §3).
 pub const CHUNK_ROWS: usize = 50_000;
 /// Writer queue bound; senders wait when it is full.
@@ -156,16 +158,18 @@ type WriteJob = Box<dyn FnOnce(&mut Connection) + Send>;
 struct Inner {
     path: PathBuf,
     opts: DbOptions,
-    writer: mpsc::Sender<WriteJob>,
+    /// Declared before `writer`: the pool closes while the writer's thread, and the data
+    /// directory's lock with it ([`Db::open_locked`]), is still there.
     readers: Mutex<Vec<Connection>>,
     reader_permits: Arc<Semaphore>,
+    writer: mpsc::Sender<WriteJob>,
     /// Declared after `writer`, so it drops once the queue is closed.
     _writer_thread: WriterThread,
 }
 
 /// Joins the writer's thread when dropped: the last handle's drop returns only once the writer
-/// connection is closed (and SQLite has removed the WAL), so whatever is dropped after it, the
-/// data directory's lock included, comes after the files are settled.
+/// connection is closed (and SQLite has removed the WAL) and the thread's share of the data
+/// directory's lock is gone.
 struct WriterThread(Option<std::thread::JoinHandle<()>>);
 
 impl Drop for WriterThread {
@@ -201,6 +205,18 @@ impl Db {
     /// Opens the writer (on its own thread) and the read pool. The file must already hold its
     /// schema at this binary's version ([`schema::check`]).
     pub fn open(opts: DbOptions) -> Result<Self> {
+        Self::start(opts, None)
+    }
+
+    /// [`Db::open`], sharing the data directory's lock until the last connection is closed. A
+    /// handle can outlive the state it was cloned from (a detached task, a read whose caller
+    /// went away), and closing the last connection removes the WAL: the next start, which reads
+    /// these files as soon as it has the lock, must not see that happen.
+    pub fn open_locked(opts: DbOptions, lock: Arc<DataDirLock>) -> Result<Self> {
+        Self::start(opts, Some(lock))
+    }
+
+    fn start(opts: DbOptions, lock: Option<Arc<DataDirLock>>) -> Result<Self> {
         let mut writer_conn = open_connection(&opts, opts.writer_cache_kib)?;
         // Acquire the write lock at BEGIN so read-then-write transactions wait on `busy_timeout`
         // instead of failing immediately with SQLITE_BUSY on an upgrade behind an auxiliary
@@ -221,6 +237,10 @@ impl Db {
         let writer_thread = std::thread::Builder::new()
             .name(name)
             .spawn(move || {
+                // Dropped in reverse: the connection closes, then the lock goes. Held here and
+                // not in `Inner`, since a job may drop the last handle on this thread.
+                let _lock = lock;
+                let mut writer_conn = writer_conn;
                 while let Some(job) = rx.blocking_recv() {
                     // A panicking closure costs its caller an error (its oneshot is dropped),
                     // never the writer: an open transaction rolls back when it is dropped.
@@ -237,9 +257,9 @@ impl Db {
             inner: Arc::new(Inner {
                 path: opts.path.clone(),
                 opts,
-                writer: tx,
                 readers: Mutex::new(readers),
                 reader_permits: Arc::new(Semaphore::new(n)),
+                writer: tx,
                 _writer_thread: WriterThread(Some(writer_thread)),
             }),
         })
@@ -346,6 +366,20 @@ impl Db {
         .map_err(|e| E::from(anyhow!("database read failed: {e}")))?
     }
 
+    /// Opens a read-only connection outside the pool, for a stream that may take as long as its
+    /// client.
+    pub fn stream_reader(&self) -> Result<StreamReader> {
+        let conn = Connection::open_with_flags(
+            self.path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(30))?;
+        Ok(StreamReader {
+            conn,
+            _db: self.clone(),
+        })
+    }
+
     /// A truncating WAL checkpoint on the writer that never waits (#149): with a reader still on
     /// an older snapshot it copies what it can, answers `busy` and leaves the rest to the next
     /// try, instead of holding the writer for the busy timeout. When it finishes, the WAL file
@@ -387,6 +421,21 @@ impl Db {
             Ok(())
         });
         matches!(tokio::time::timeout(timeout, fut).await, Ok(Ok(())))
+    }
+}
+
+/// A connection of its own ([`Db::stream_reader`]) with the handle it came from, dropped after
+/// it: the database's writer, and the data directory's lock, outlast the stream.
+pub struct StreamReader {
+    conn: Connection,
+    _db: Db,
+}
+
+impl std::ops::Deref for StreamReader {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
     }
 }
 
@@ -437,6 +486,35 @@ mod tests {
             })
             .await;
         assert!(r.is_err());
+    }
+
+    /// A write whose caller went away can own the last handle, and then drops it on the writer's
+    /// own thread, whose connection is still open: the lock stays with it.
+    #[tokio::test]
+    async fn a_write_that_drops_the_last_handle_keeps_the_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().to_path_buf();
+        let mut opts = DbOptions::core(&dir);
+        opts.path = dir.join("t.db");
+        let lock = Arc::new(crate::instance::lock_data_dir(&dir).unwrap());
+        let db = Db::open_locked(opts, lock).unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (report, locked) = oneshot::channel();
+        let last = db.clone();
+        let reply = db
+            .enqueue_write(move |_| {
+                held.recv()?;
+                assert_eq!(Arc::strong_count(&last.inner), 1, "the last handle");
+                drop(last);
+                report.send(crate::instance::lock_data_dir(&dir).is_err()).ok();
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        drop(reply);
+        drop(db);
+        release.send(()).unwrap();
+        assert!(locked.await.unwrap(), "the writer's connection is still open");
     }
 
     #[tokio::test]

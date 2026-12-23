@@ -121,7 +121,8 @@ pub struct AppState {
     /// Whether the wall clock is synchronised (README §2 Clocks): retention waits for it.
     pub clock: Arc<crate::clock::Clock>,
     /// The data directory's lock, held for as long as this core runs, and by what may still write
-    /// after its state is dropped (a build's or a retention run's context).
+    /// after its state is dropped (a build's or a retention run's context) or still has a database
+    /// open ([`Db::open_locked`]).
     pub dir_lock: Arc<crate::instance::DataDirLock>,
     /// Edge sessions, live state, config publishing and the bundled release (core.md §4–§5).
     pub edges: crate::edges::Runtime,

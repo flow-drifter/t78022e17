@@ -17,14 +17,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
+use anyhow::Context as _;
 use jiff::Timestamp;
 use rusqlite::{ErrorCode, OptionalExtension, ToSql};
 use tokio::sync::{mpsc, oneshot};
 
 use super::partition::{LogStore, Partition};
 use crate::config::EdgeKeyLocks;
+use crate::instance::DataDirLock;
 use std::sync::PoisonError;
 
 /// Partitions kept open at once.
@@ -201,24 +203,30 @@ struct Open {
 struct KeyChecker {
     core_db: crate::db::DbOptions,
     locks: EdgeKeyLocks,
-    conn: Option<rusqlite::Connection>,
+    /// The data directory's lock. The thread can outlive core's state by a moment, and shares the
+    /// lock only while it has `core.db` open.
+    dir_lock: Weak<DataDirLock>,
+    /// The connection, then the lock it holds (dropped in that order).
+    conn: Option<(rusqlite::Connection, Arc<DataDirLock>)>,
 }
 
 impl KeyChecker {
-    fn new(core_db: crate::db::DbOptions, locks: EdgeKeyLocks) -> Self {
+    fn new(core_db: crate::db::DbOptions, locks: EdgeKeyLocks, dir_lock: Weak<DataDirLock>) -> Self {
         Self {
             core_db,
             locks,
+            dir_lock,
             conn: None,
         }
     }
 
     fn open(&mut self) -> anyhow::Result<&rusqlite::Connection> {
-        if let Some(ref conn) = self.conn {
+        if let Some((ref conn, _)) = self.conn {
             return Ok(conn);
         }
+        let lock = self.dir_lock.upgrade().context("core has stopped")?;
         let conn = crate::db::open_reader(&self.core_db)?;
-        Ok(self.conn.insert(conn))
+        Ok(&self.conn.insert((conn, lock)).0)
     }
 
     fn key_holds(&mut self, edge: &str, key: &str) -> anyhow::Result<bool> {
@@ -242,6 +250,7 @@ impl LogWriter {
         store: LogStore,
         core_db: crate::db::DbOptions,
         key_locks: EdgeKeyLocks,
+        dir_lock: Weak<DataDirLock>,
     ) -> anyhow::Result<Self> {
         let (tx, mut rx) = mpsc::channel::<Job>(QUEUE);
         let s2 = store.clone();
@@ -249,7 +258,7 @@ impl LogWriter {
             .name("log-writer".into())
             .spawn(move || {
                 let mut open: VecDeque<Open> = VecDeque::new();
-                let mut auth = KeyChecker::new(core_db, key_locks);
+                let mut auth = KeyChecker::new(core_db, key_locks, dir_lock);
                 let mut deferred = None;
                 loop {
                     // Only one optional chunk can be in flight. Service normal work
@@ -930,6 +939,7 @@ mod tests {
             LogStore::new(dir.path()),
             crate::db::DbOptions::core(dir.path()),
             EdgeKeyLocks::default(),
+            Weak::new(),
         )
         .unwrap();
         let hour = Timestamp::now();
