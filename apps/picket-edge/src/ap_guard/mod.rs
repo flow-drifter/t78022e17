@@ -55,6 +55,8 @@ use crate::controller::client::ControllerClient;
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
 
+pub mod remove;
+
 /// Subdirectory under `<data_dir>` holding AP guard TLS cert, tokens, cached binaries, and reports.
 pub const DIR_NAME: &str = "ap-guards";
 pub const REPORTS_SUBDIR: &str = "reports";
@@ -1204,7 +1206,11 @@ async fn controller_client_and_site(edge: &Edge) -> Result<(ControllerClient, St
 
 async fn fetch_controller_mgmt(edge: &Edge) -> Result<WMgmtSetting> {
     let (client, site) = controller_client_and_site(edge).await?;
-    let path = legacy(&site, "get/setting");
+    read_mgmt(&client, &site).await
+}
+
+async fn read_mgmt(client: &ControllerClient, site: &str) -> Result<WMgmtSetting> {
+    let path = legacy(site, "get/setting");
     let reply: Legacy<WMgmtSetting> = client
         .get(&path, 2 << 20)
         .await
@@ -1220,25 +1226,31 @@ async fn fetch_controller_mgmt(edge: &Edge) -> Result<WMgmtSetting> {
 
 async fn fetch_controller_device(edge: &Edge, mac: &str) -> Result<WDevice> {
     let (client, site) = controller_client_and_site(edge).await?;
-    let path = legacy(&site, "stat/device");
-    let reply: Legacy<WDevice> = client
-        .get(&path, 16 << 20)
-        .await
-        .map_err(|e| anyhow!("controller stat/device failed ({}): {}", e.code, e.detail))?;
-    let devices = reply
-        .ok(&path)
-        .map_err(|e| anyhow!("controller stat/device error ({}): {}", e.code, e.detail))?;
-    devices
+    read_devices(&client, &site)
+        .await?
         .into_iter()
         .find(|d| d.mac.trim().eq_ignore_ascii_case(mac))
         .ok_or_else(|| anyhow!("controller stat/device no longer lists AP {mac}"))
 }
 
-async fn resolve_ssh_auth(edge: &Edge, cfg: &ApGuardConfig) -> Result<SshAuth> {
+async fn read_devices(client: &ControllerClient, site: &str) -> Result<Vec<WDevice>> {
+    let path = legacy(site, "stat/device");
+    let reply: Legacy<WDevice> = client
+        .get(&path, 16 << 20)
+        .await
+        .map_err(|e| anyhow!("controller stat/device failed ({}): {}", e.code, e.detail))?;
+    reply
+        .ok(&path)
+        .map_err(|e| anyhow!("controller stat/device error ({}): {}", e.code, e.detail))
+}
+
+/// The SSH login for access points: `edge.json`'s, filled in from the controller's settings, which
+/// `mgmt` reads only if they are needed.
+async fn ssh_auth(cfg: &ApGuardConfig, mgmt: impl Future<Output = Result<WMgmtSetting>>) -> Result<SshAuth> {
     if let Some(ref key_path) = cfg.ssh_key_path {
         let user = match cfg.ssh_user.clone() {
             Some(u) => u,
-            None => fetch_controller_mgmt(edge)
+            None => mgmt
                 .await
                 .ok()
                 .and_then(|m| m.x_ssh_username)
@@ -1252,7 +1264,7 @@ async fn resolve_ssh_auth(edge: &Edge, cfg: &ApGuardConfig) -> Result<SshAuth> {
             password: None,
         });
     }
-    let mgmt = fetch_controller_mgmt(edge).await?;
+    let mgmt = mgmt.await?;
     if mgmt.x_ssh_enabled != Some(true) {
         bail!("UniFi controller device SSH is disabled (enable device SSH or set ap_guard.ssh_key_path)");
     }
@@ -1343,7 +1355,7 @@ async fn run_ssh_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let mut child = cmd.spawn().context("spawning ssh for AP guard deploy")?;
+    let mut child = cmd.spawn().context("spawning ssh")?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1369,7 +1381,7 @@ async fn run_ssh_command(
             }
         };
         let (write_res, out_res, err_res) = tokio::join!(write_fut, stdout_fut, stderr_fut);
-        let status = child.wait().await.context("waiting for ssh deploy command")?;
+        let status = child.wait().await.context("waiting for ssh")?;
         Ok::<_, anyhow::Error>((
             status,
             out_res.unwrap_or_default(),
@@ -1378,7 +1390,7 @@ async fn run_ssh_command(
         ))
     })
     .await
-    .context("ssh deploy command timed out")??;
+    .context("ssh timed out")??;
 
     if !status.success() {
         let stderr_s = String::from_utf8_lossy(&err_bytes);
@@ -1389,7 +1401,7 @@ async fn run_ssh_command(
             stdout_s.trim()
         };
         bail!(
-            "ssh deploy to {ip} failed ({status}): {}",
+            "ssh to {ip} failed ({status}): {}",
             crate::diag::truncate(detail, 300)
         );
     }
@@ -2331,7 +2343,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
 
         if ssh_auth_cache.is_none() {
             ssh_auth_cache = Some(
-                resolve_ssh_auth(ctx.edge, ctx.cfg)
+                ssh_auth(ctx.cfg, fetch_controller_mgmt(ctx.edge))
                     .await
                     .map_err(|e| crate::diag::cap_chain(&e)),
             );

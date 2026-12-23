@@ -1,0 +1,347 @@
+//! `picket-edge remove-ap-guards`: takes `picket-unifi-guard` off every access point this edge put
+//! it on, with the guard's own `uninstall`. It needs what the edge stored (the access points it
+//! deployed to, their SSH host keys, the UniFi API key), so it runs before that is deleted.
+
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use picket_unifi::api::WDevice;
+
+use super::{
+    ApDeployStateFile, ApGuardConfig, DIR_NAME, TokenStore, host_key_alias, known_hosts_has_alias,
+    read_devices, read_mgmt, run_ssh_command, ssh_auth,
+};
+use crate::controller::client::ControllerClient;
+use crate::fsutil;
+use crate::paths::DataLayout;
+
+/// One access point this edge deployed to.
+#[derive(Debug)]
+pub struct Removal {
+    pub mac: String,
+    /// Its name in UniFi, while the controller lists it.
+    pub name: Option<String>,
+    /// Whether the guard is gone (or, in a preview, can be removed); else why not.
+    pub result: Result<(), String>,
+}
+
+/// What an access point runs. `uninstall` comes first: only once it has succeeded are the guard's
+/// files deleted, the config before the rest, so a run cut short there is finished by the next one
+/// without the program. `dir` and `systemd_dir` hold no characters the shell would read.
+fn removal_cmd(dir: &str, systemd_dir: &str) -> String {
+    format!(
+        "set -e; d={dir}; b=\"$d/picket-unifi-guard\"; c=\"$d/egress.json\"; \
+         if [ -L \"$d\" ] || grep -q \" $d[ /]\" /proc/mounts; then \
+           echo \"$d is a link or holds a mount; left alone\" >&2; exit 1; \
+         fi; \
+         if [ -e \"$c\" ] || ls {systemd_dir}/picket-unifi-guard* >/dev/null 2>&1; then \
+           if [ ! -x \"$b\" ]; then echo \"$b is missing, so its uninstall can't run\" >&2; exit 1; fi; \
+           if ! out=$(\"$b\" --config \"$c\" uninstall 2>&1); then printf '%s\\n' \"$out\" >&2; exit 1; fi; \
+         fi; \
+         rm -f \"$c\"; rm -rf \"$d\""
+    )
+}
+
+/// The access points this edge deployed to, or began to (a token is stored before a deploy, its
+/// record after it), with their UniFi device IDs. A file that can't be read is an error, never an
+/// empty list.
+fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Option<String>>> {
+    let base = layout.root.join(DIR_NAME);
+    let state_path = base.join("state.json");
+    let state: ApDeployStateFile = match fsutil::read_bounded(&state_path, 256 << 10) {
+        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("invalid {}", state_path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ApDeployStateFile::default(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", state_path.display())),
+    };
+    let mut aps: BTreeMap<String, Option<String>> = state
+        .by_mac
+        .into_iter()
+        .map(|(mac, rec)| (mac, rec.device_id))
+        .collect();
+    // The token is the newer of the two after a re-adoption, and `known_hosts` goes with it.
+    let tokens = TokenStore::load(base.join("tokens.json"))?;
+    aps.extend(tokens.by_mac.into_iter().map(|(mac, rec)| (mac, rec.device_id)));
+    Ok(aps)
+}
+
+/// Drops an access point from the records, so the next run doesn't return to it.
+fn forget(layout: &DataLayout, mac: &str) -> Result<()> {
+    let base = layout.root.join(DIR_NAME);
+    let mut tokens = TokenStore::load(base.join("tokens.json"))?;
+    let keep: Vec<String> = tokens.by_mac.keys().filter(|m| *m != mac).cloned().collect();
+    tokens.retain_macs(&keep.iter().map(String::as_str).collect())?;
+    let state_path = base.join("state.json");
+    let mut state = ApDeployStateFile::load(&state_path);
+    if state.by_mac.remove(mac).is_some() {
+        state.save(&state_path)?;
+    }
+    Ok(())
+}
+
+/// Where to reach `mac` over SSH: the address the controller gives it now, with the host key the
+/// edge pinned when it deployed.
+fn locate(
+    device: Option<&WDevice>,
+    mac: &str,
+    device_id: Option<&str>,
+    known_hosts: &Path,
+) -> Result<(Ipv4Addr, String)> {
+    let dev = device.ok_or_else(|| anyhow!("the UniFi controller no longer lists it"))?;
+    if dev.id.as_deref() != device_id {
+        bail!("it was adopted again since the edge installed the guard");
+    }
+    if dev.state != Some(1) {
+        bail!("the UniFi controller says it isn't connected");
+    }
+    let ip = dev
+        .ip
+        .as_deref()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| anyhow!("the UniFi controller gives no IPv4 address for it"))?;
+    let alias = host_key_alias(mac, device_id);
+    if !known_hosts_has_alias(known_hosts, &alias) {
+        bail!("the edge has no SSH host key stored for it");
+    }
+    Ok((ip, alias))
+}
+
+/// Removes the guard from every recorded access point, or with `yes` false only says whether each
+/// could be reached. One that fails doesn't stop the others.
+pub async fn run(layout: &DataLayout, cfg: &ApGuardConfig, yes: bool) -> Result<Vec<Removal>> {
+    let aps = recorded(layout)?;
+    if aps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = crate::controller::cleanup::build_cleanup_client(layout, &Default::default())?;
+    let site = crate::controller::cleanup::resolve_single_site(&client).await?;
+    let auth = ssh_auth(cfg, read_mgmt(&client, &site)).await?;
+    let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
+    let cmd = removal_cmd("/data/picket-unifi-guard", "/etc/systemd/system");
+    remove_each(layout, &client, &site, aps, yes, async |ip, alias| {
+        run_ssh_command(ip, alias, &auth, &known_hosts, &cmd, b"").await
+    })
+    .await
+}
+
+async fn remove_each(
+    layout: &DataLayout,
+    client: &ControllerClient,
+    site: &str,
+    aps: BTreeMap<String, Option<String>>,
+    yes: bool,
+    uninstall: impl AsyncFn(Ipv4Addr, &str) -> Result<()>,
+) -> Result<Vec<Removal>> {
+    let known_hosts = layout.root.join(DIR_NAME).join("known_hosts");
+    let devices = read_devices(client, site).await?;
+    let mut out = Vec::new();
+    for (mac, device_id) in aps {
+        let device = devices.iter().find(|d| d.mac.trim().eq_ignore_ascii_case(&mac));
+        let result = match locate(device, &mac, device_id.as_deref(), &known_hosts) {
+            Ok((ip, alias)) if yes => match uninstall(ip, &alias).await {
+                Ok(()) => forget(layout, &mac),
+                Err(e) => Err(e),
+            },
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        };
+        out.push(Removal {
+            name: device.and_then(|d| d.name.clone()),
+            mac,
+            result: result.map_err(|e| crate::diag::cap_chain(&e)),
+        });
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::process::Output;
+
+    use picket_unifi::Trust;
+    use picket_unifi::testkit::{KEY, Server, Site};
+    use serde_json::json;
+
+    use super::*;
+
+    const AP1: &str = "02:00:00:00:00:01";
+    const AP2: &str = "02:00:00:00:00:02";
+    const AP3: &str = "02:00:00:00:00:03";
+
+    /// AP1 and AP2 deployed, AP3 cut short before its record was written.
+    fn layout(dir: &Path) -> DataLayout {
+        let base = dir.join(DIR_NAME);
+        std::fs::create_dir_all(&base).unwrap();
+        let token = |id: &str| json!({ "token": "t", "device_id": id, "report_name": "r" });
+        let tokens = json!({ AP1: token("d1"), AP3: token("d3") });
+        std::fs::write(base.join("tokens.json"), tokens.to_string()).unwrap();
+        let state = json!({ "by_mac": { AP1: { "device_id": "d1" }, AP2: { "device_id": "d2" } } });
+        std::fs::write(base.join("state.json"), state.to_string()).unwrap();
+        let hosts: String = [(AP1, "d1"), (AP2, "d2"), (AP3, "d3")]
+            .iter()
+            .map(|(mac, id)| format!("{} ssh-ed25519 AAAA\n", host_key_alias(mac, Some(id))))
+            .collect();
+        std::fs::write(base.join("known_hosts"), hosts).unwrap();
+        DataLayout::new(dir.to_path_buf())
+    }
+
+    fn device(mac: &str, id: &str, ip: &str) -> serde_json::Value {
+        json!({ "_id": id, "mac": mac, "name": format!("ap-{id}"), "state": 1, "ip": ip, "type": "udm" })
+    }
+
+    async fn controller(devices: Vec<serde_json::Value>) -> (Server, ControllerClient) {
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            devices,
+            ..Site::default()
+        };
+        let server = Server::start(vec![site], std::time::Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+        (server, client)
+    }
+
+    #[tokio::test]
+    async fn one_unreachable_ap_is_named_and_kept_while_the_others_are_cleaned() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path());
+        let (_server, client) = controller(vec![
+            device(AP1, "d1", "192.0.2.11"),
+            device(AP2, "d2", "192.0.2.12"),
+            device(AP3, "d3", "192.0.2.13"),
+        ])
+        .await;
+        let calls = RefCell::new(Vec::new());
+        let ssh = async |ip: Ipv4Addr, alias: &str| {
+            calls.borrow_mut().push((ip.to_string(), alias.to_owned()));
+            if ip.octets()[3] == 12 {
+                bail!("No route to host");
+            }
+            Ok(())
+        };
+
+        // A preview reaches no access point and forgets none.
+        let r = remove_each(&l, &client, "default", recorded(&l).unwrap(), false, ssh)
+            .await
+            .unwrap();
+        assert!(r.iter().all(|r| r.result.is_ok()) && r.len() == 3, "{r:?}");
+        assert!(calls.borrow().is_empty());
+
+        let r = remove_each(&l, &client, "default", recorded(&l).unwrap(), true, ssh)
+            .await
+            .unwrap();
+        let ok: Vec<bool> = r.iter().map(|r| r.result.is_ok()).collect();
+        assert_eq!(ok, [true, false, true], "{r:?}");
+        assert_eq!(r[1].name.as_deref(), Some("ap-d2"));
+        assert_eq!(
+            calls.borrow()[0],
+            ("192.0.2.11".to_owned(), host_key_alias(AP1, Some("d1")))
+        );
+        // Only the one that failed is left for the next run.
+        assert_eq!(recorded(&l).unwrap().into_keys().collect::<Vec<_>>(), [AP2]);
+    }
+
+    #[tokio::test]
+    async fn an_ap_that_is_gone_offline_or_adopted_again_is_never_contacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = layout(dir.path());
+        let mut offline = device(AP2, "d2", "192.0.2.12");
+        offline["state"] = json!(0);
+        let (_server, client) = controller(vec![device(AP1, "new", "192.0.2.11"), offline]).await;
+        let r = remove_each(
+            &l,
+            &client,
+            "default",
+            recorded(&l).unwrap(),
+            true,
+            async |_, _| panic!("contacted"),
+        )
+        .await
+        .unwrap();
+        let why: Vec<String> = r.into_iter().map(|r| r.result.unwrap_err()).collect();
+        assert!(why[0].contains("adopted again"), "{why:?}");
+        assert!(why[1].contains("isn't connected"), "{why:?}");
+        assert!(why[2].contains("no longer lists"), "{why:?}");
+        assert_eq!(recorded(&l).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn unreadable_records_are_an_error_and_missing_ones_mean_no_access_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let l = DataLayout::new(dir.path().to_path_buf());
+        assert!(recorded(&l).unwrap().is_empty());
+        std::fs::create_dir_all(dir.path().join(DIR_NAME)).unwrap();
+        std::fs::write(dir.path().join(DIR_NAME).join("state.json"), "{").unwrap();
+        recorded(&l).unwrap_err();
+    }
+
+    /// Runs the removal under `sh` on a guard whose `uninstall` exits with `status`.
+    fn on_ap(root: &Path, status: i32) -> Output {
+        let d = root.join("guard");
+        let units = root.join("units");
+        if d.is_dir() && d.join("picket-unifi-guard").exists() {
+            let body = format!(
+                "#!/bin/sh\n[ \"$1 $3\" = '--config uninstall' ] && [ -e \"$2\" ] || exit 9\n\
+                 echo why it failed\n[ {status} = 0 ] && rm -f {}/picket-unifi-guard*\nexit {status}\n",
+                units.display()
+            );
+            std::fs::write(d.join("picket-unifi-guard"), body).unwrap();
+        }
+        std::process::Command::new("sh")
+            .args(["-c", &removal_cmd(d.to_str().unwrap(), units.to_str().unwrap())])
+            .output()
+            .unwrap()
+    }
+
+    fn installed_ap() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("guard");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir_all(t.path().join("units")).unwrap();
+        for f in ["picket-unifi-guard", "egress.json", "ap-report-token"] {
+            std::fs::write(d.join(f), "").unwrap();
+        }
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(d.join("picket-unifi-guard"), mode).unwrap();
+        std::fs::write(t.path().join("units/picket-unifi-guard.service"), "").unwrap();
+        t
+    }
+
+    #[test]
+    fn the_guards_files_go_only_after_its_uninstall_succeeded() {
+        let t = installed_ap();
+        let guard = t.path().join("guard");
+        let out = on_ap(t.path(), 1);
+        assert!(!out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "why it failed\n");
+        assert!(guard.join("ap-report-token").exists());
+
+        assert!(on_ap(t.path(), 0).status.success());
+        assert!(!guard.exists());
+        // Again, with nothing left.
+        assert!(on_ap(t.path(), 0).status.success());
+
+        // Cut short while the files were being deleted: the program and config are gone.
+        std::fs::create_dir(&guard).unwrap();
+        std::fs::write(guard.join("ap-report-token"), "").unwrap();
+        assert!(on_ap(t.path(), 0).status.success());
+        assert!(!guard.exists());
+    }
+
+    #[test]
+    fn a_link_or_a_guard_without_its_program_is_left_alone() {
+        let t = installed_ap();
+        std::fs::remove_file(t.path().join("guard/picket-unifi-guard")).unwrap();
+        assert!(!on_ap(t.path(), 0).status.success());
+        assert!(t.path().join("guard/ap-report-token").exists());
+
+        let t = installed_ap();
+        std::fs::rename(t.path().join("guard"), t.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("elsewhere"), t.path().join("guard")).unwrap();
+        assert!(!on_ap(t.path(), 0).status.success());
+        assert!(t.path().join("elsewhere/ap-report-token").exists());
+    }
+}
