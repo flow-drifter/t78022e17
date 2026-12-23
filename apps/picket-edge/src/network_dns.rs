@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use picket_api::edge_config::{EdgeConfig, FwMode, Listener, ListenerProto};
@@ -393,7 +393,34 @@ fn destination_status(fs: &mut FamilyStatus, helper: &HelperConditions, l: &Link
     }
 }
 
-/// The heartbeat's `unifi_networks`.
+/// The heartbeat's `unifi_networks`, kept as what core was last told ([`wake_if_changed`]). The
+/// lock spans the sample, so [`run`] compares either with this one or before it was taken.
+pub fn report_heartbeat(edge: &Edge, active: &crate::edge::ActiveState) -> Vec<NetworkStatus> {
+    let mut reported = edge
+        .reported_networks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let current = report_in(edge, active);
+    reported.clone_from(&current);
+    current
+}
+
+/// Wakes a heartbeat when the networks' status differs from what core was last told, and counts
+/// it as told, so that it wakes only one. That heartbeat samples again, and replaces it with what
+/// it carries: if that was a passing state, the next pass wakes another.
+fn wake_if_changed(edge: &Edge) {
+    let mut reported = edge
+        .reported_networks
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let current = report(edge);
+    if *reported != current {
+        *reported = current;
+        edge.heartbeat_now.notify_one();
+    }
+}
+
+/// The networks' status now.
 pub fn report(edge: &Edge) -> Vec<NetworkStatus> {
     report_in(edge, &edge.active())
 }
@@ -496,7 +523,6 @@ const EVERY: Duration = Duration::from_secs(10);
 /// previous plain DNS listeners until the helper confirms every redirect has moved off them.
 pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
     let mut inventory = edge.dns.interfaces.subscribe_changes();
-    let mut last_reported = report(&edge);
     let mut next_probe = tokio::time::Instant::now() + EVERY;
     loop {
         let mut probed = false;
@@ -518,14 +544,7 @@ pub async fn run(edge: Arc<Edge>) -> anyhow::Result<()> {
         } else {
             sync_handover(&edge, None).await;
         }
-        // Wake the session only after sampling: a heartbeat it sends then carries this report or
-        // a later one. A wake before the sample could send an earlier state while this one is
-        // recorded as announced, leaving the change unsent until the next periodic heartbeat.
-        let current = report(&edge);
-        if current != last_reported {
-            last_reported = current;
-            edge.heartbeat_now.notify_one();
-        }
+        wake_if_changed(&edge);
     }
 }
 

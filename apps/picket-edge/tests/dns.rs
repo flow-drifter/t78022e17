@@ -6659,6 +6659,80 @@ async fn final_dns_report_reaches_core_promptly_after_a_port_move() {
     env.shutdown().await;
 }
 
+/// #1921: a heartbeat can catch a passing "waiting for the firewall policy", which hides every
+/// target. Once the policy is applied another follows, though the status is again what it was
+/// before. So does one after a reconnect, as the last session's may have been lost. There is no
+/// periodic heartbeat to fall back on, and a status core was told wakes none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_target_a_heartbeat_missed_is_reported_again_promptly() {
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        t.session.heartbeat = Duration::from_secs(600);
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let port = move_to_free_port(&env, &mut cfg).await;
+    let (core, edge) = (&env.core, env.edge());
+    let iface = || {
+        core.with(|s| {
+            s.heartbeats
+                .iter()
+                .rev()
+                .find_map(|hb| hb.unifi_networks.iter().find_map(|n| n.interface.clone()))
+        })
+    };
+    assert!(wait_until(T, || iface().is_some()).await);
+    // A redirect proven to this port shows that the port's own policy was applied: no apply still
+    // to come replaces the state set below.
+    set_helper_redirect(&h, &iface().unwrap(), port);
+    let last_has_target = || {
+        core.with(|s| {
+            s.heartbeats.last().is_some_and(|hb| {
+                hb.unifi_networks.iter().flat_map(|n| &n.families).any(|f| {
+                    f.dns == picket_api::unifi_nat::DnsState::Redirect
+                        && f.target.is_some_and(|t| t.port() == port)
+                })
+            })
+        })
+    };
+    let settled = || {
+        last_has_target() && *edge.reported_networks.lock().unwrap() == picket_edge::network_dns::report(edge)
+    };
+    assert!(wait_until(T, settled).await, "the target is reported");
+
+    let applied = edge.fw.state.load_full();
+    let mut waiting = (*applied).clone();
+    waiting.apply_error = Some("waiting for the firewall policy".into());
+    edge.fw.state.store(Arc::new(waiting));
+    edge.heartbeat_now.notify_one();
+    assert!(
+        wait_until(T, || !last_has_target()).await,
+        "a heartbeat without the target"
+    );
+    edge.fw.state.store(applied);
+    edge.dns.listeners.probe.notify_one();
+    assert!(wait_until(T, settled).await, "the target is reported again");
+
+    let sessions = core.with(|s| s.hellos.len());
+    core.kick();
+    // By time: the old session's last heartbeat may still arrive after the kick.
+    assert!(
+        wait_until(T, || core.with(|s| {
+            let sent = s.heartbeats.last().map(|hb| hb.ts);
+            s.hellos.len() > sessions && sent >= s.hellos.last().map(|h| h.ts)
+        }))
+        .await,
+        "a heartbeat follows the reconnect"
+    );
+    assert!(last_has_target());
+    env.shutdown().await;
+}
+
 /// The UniFi Network application stops (#1551): the NAT pass can't read the controller while the
 /// helper still proves the gateway's IPv4 DNS redirect reaches the listener. That is no redirect
 /// gap: no heartbeat reports a repair, and once the controller answers again the same rule reads

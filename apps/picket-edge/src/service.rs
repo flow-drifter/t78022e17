@@ -416,6 +416,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         guard: Arc::new(arc_swap::ArcSwapOption::empty()),
         fetch_now,
         heartbeat_now: Arc::new(Notify::new()),
+        reported_networks: Default::default(),
         secrets,
         update_result: tuning.update_result.clone(),
         stopping: Arc::new(std::sync::atomic::AtomicBool::new(false)),
