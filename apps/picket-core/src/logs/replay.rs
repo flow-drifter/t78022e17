@@ -1481,7 +1481,9 @@ impl ReplayCaches {
             }
             ControlFlow::Continue(())
         })?;
-        if exceptions > MAX_LOCAL_EXCEPTIONS {
+        // None applies, so nothing need cancel one.
+        let too_many = exceptions > MAX_LOCAL_EXCEPTIONS;
+        if too_many {
             found.rows = Vec::new();
             found.bytes = std::mem::size_of::<FeedPatterns>();
             found.over_cap = false;
@@ -1490,6 +1492,7 @@ impl ReplayCaches {
             src.special((feed, run), Special::Badfilters, &mut |e| {
                 if let Some(row) = view.row_of(e, &mut bad)
                     && matches!(row.rule.key_kind(), Kind::Pattern | Kind::Regex)
+                    && !(too_many && row.rule.is_exception())
                 {
                     found.bytes = found.bytes.saturating_add(row_bytes(&row));
                     found.over_cap = found.bytes > PATTERN_ROW_BYTES;

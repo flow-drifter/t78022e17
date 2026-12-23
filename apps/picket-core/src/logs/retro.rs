@@ -1929,13 +1929,17 @@ mod tests {
 
     impl OneFeed {
         fn new(lines: &[String]) -> OneFeed {
+            Self::of(lines.iter().map(|l| (adblock_rule(l), l.clone())).collect())
+        }
+
+        fn of(rules: Vec<(Rule, String)>) -> OneFeed {
             use crate::feeds::testkit;
             use crate::store::record::tests::run;
             let c = crate::store::control::tests::db();
             let entries = testkit::memory(&c).unwrap();
             let recs = (1u64..)
-                .zip(lines)
-                .map(|(id, l)| testkit::rule(id, &adblock_rule(l), l, run(1)))
+                .zip(&rules)
+                .map(|(id, (rule, line))| testkit::rule(id, rule, line, run(1)))
                 .collect();
             testkit::seed(&c, entries.registry(), "f", Some(1), recs).unwrap();
             c.execute(
@@ -1981,6 +1985,21 @@ mod tests {
             },
             other => panic!("expected rule, got {other:?}"),
         }
+    }
+
+    /// The rule of `line` with each of `n` other patterns, parsed once.
+    fn copies(line: &str, n: usize, pattern: impl Fn(usize) -> String) -> Vec<(Rule, String)> {
+        let rule = adblock_rule(line);
+        (0..n)
+            .map(|i| {
+                let mut r = rule.clone();
+                r.key = pattern(i);
+                if let Some(p) = &mut r.spec.pattern {
+                    p.clone_from(&r.key);
+                }
+                (r, line.to_string())
+            })
+            .collect()
     }
 
     /// A record of an answered query for `qname`, before every run.
@@ -2253,9 +2272,17 @@ mod tests {
     #[test]
     fn a_feed_past_its_pattern_exceptions_counts_every_block() {
         use crate::compiler::source::MAX_LOCAL_EXCEPTIONS;
-        let mut lines = vec!["||x.example^".to_string(), "@@||api-v*.x.example^|".into()];
-        lines.extend((0..MAX_LOCAL_EXCEPTIONS).map(|i| format!("@@||q{i}*.other.example^|")));
-        let feed = OneFeed::new(&lines);
+        let parsed = |l: &str| (adblock_rule(l), l.to_string());
+        let mut rules = vec![parsed("||x.example^"), parsed("@@||api-v*.x.example^|")];
+        rules.extend(copies("@@||q*.other.example^|", MAX_LOCAL_EXCEPTIONS, |i| {
+            format!("||q{i}*.other.example^|")
+        }));
+        // Nor need the rules on them fit.
+        let long = "x".repeat(60_000);
+        rules.extend(copies("@@||q*.other.example^|$badfilter", 300, |i| {
+            format!("||q{i}*{long}.other.example^|")
+        }));
+        let feed = OneFeed::of(rules);
         let (env, matcher) = (feed.env(), feed.matcher());
         let mut sm = StepMatch::new(&env, &matcher);
         assert!(sm.record(&answered("api-v2.x.example"), &|_| true).unwrap());
@@ -2267,9 +2294,11 @@ mod tests {
     #[test]
     fn a_record_is_skipped_when_the_pattern_exceptions_are_too_large() {
         let long = "x".repeat(60_000);
-        let mut lines = vec!["||x.example^".to_string()];
-        lines.extend((0..300).map(|i| format!("@@||q{i}*{long}.x.example^|")));
-        let feed = OneFeed::new(&lines);
+        let mut rules = vec![(adblock_rule("||x.example^"), String::new())];
+        rules.extend(copies("@@||q*.x.example^|", 300, |i| {
+            format!("||q{i}*{long}.x.example^|")
+        }));
+        let feed = OneFeed::of(rules);
         let (env, matcher) = (feed.env(), feed.matcher());
         let mut sm = StepMatch::new(&env, &matcher);
         assert!(!sm.record(&answered("www.x.example"), &|_| true).unwrap());
