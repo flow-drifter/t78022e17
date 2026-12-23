@@ -62,7 +62,7 @@ impl TrialBundleQuery {
         Ok((
             SaveOpts {
                 base_revision,
-                accept_subdomains: self.accept.accept_subdomains,
+                accept_subdomains: self.accept.parse()?,
                 ..SaveOpts::default()
             },
             bundle_revision,

@@ -106,8 +106,8 @@ pub struct SaveOpts {
     /// global slot before the batch's own additions run; the caller runs it once at the end.
     pub defer_capacity_retry: bool,
     /// Feeds that read names with their subdomains may let those through where the change puts
-    /// them ([`crate::feeds::attach`]); refused without this.
-    pub accept_subdomains: bool,
+    /// them ([`crate::feeds::attach`]); refused unless this names those feeds and places.
+    pub accept_subdomains: crate::feeds::attach::Accept,
 }
 
 /// What a change produced.
@@ -683,11 +683,8 @@ fn apply_kind<H: Handler>(
     H::cascade(&mut after, &id, opts, &mut cascade);
 
     validate_change::<H>(tx, now, &before, &after, &id, saves)?;
-    if saves
-        && !opts.accept_subdomains
-        && let Some(found) = crate::feeds::attach::review(tx, &before, &after)?
-    {
-        return Err(CoreError::SubdomainsReview(Box::new(found)));
+    if saves {
+        crate::feeds::attach::check(tx, &before, &after, opts.accept_subdomains)?;
     }
 
     // Storage, and what it sets off.

@@ -258,6 +258,12 @@ impl Drop for Core {
     }
 }
 
+/// What a save sends as `accept_subdomains` after the `409 subdomains_review` answer `v`.
+pub fn accept_of(v: &serde_json::Value) -> String {
+    let accept = v["error"]["details"]["accept"].as_str();
+    accept.unwrap_or_else(|| panic!("{v}")).to_string()
+}
+
 /// Inits and starts a core in-process, waiting for startup work to settle; `patch` adjusts settings first.
 pub async fn start_core(patch: Option<serde_json::Value>) -> Core {
     start_core_with(

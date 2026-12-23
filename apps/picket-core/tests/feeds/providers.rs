@@ -4284,22 +4284,27 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
         json!({"add": [file]})
     };
     let mut bundle = json!({"id": "more", "name": "More", "purpose": "allow", "feeds": []});
-    let (st, v) = post(&c, "/bundles?accept_subdomains=false", bundle.clone()).await;
+    let (st, v) = post(&c, "/bundles", bundle.clone()).await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     // One answer names every place of the request.
     let both = add(json!({"bundles": ["allow-common", "more"]}));
     let (st, v) = post(&c, "/feed-providers/wide/files/apply", both).await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["error"]["code"], "subdomains_review", "{v}");
+    let accept_both = v["error"]["details"]["accept"].clone();
     assert_eq!(
         v["error"]["details"],
-        json!({"total": 1, "feeds": [{"feed": "wide", "options": ["domains_as"], "names": null, "all_rules": null,
+        json!({"total": 1, "accept": accept_both, "feeds": [{"feed": "wide", "options": ["domains_as"], "names": null, "all_rules": null,
                "places": [{"role": "allow", "bundle": "allow-common"}, {"role": "allow", "bundle": "more"}]}]})
     );
     let model = c.state.config.model().await.unwrap();
     assert!(!model.feeds.contains_key("wide"), "nothing is added");
+    // Accepting those places is not accepting others.
     let mut accepted = add(json!({}));
-    accepted["accept_subdomains"] = json!(true);
+    accepted["accept_subdomains"] = accept_both;
+    let (st, v) = post(&c, "/feed-providers/wide/files/apply", accepted.clone()).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    accepted["accept_subdomains"] = json!(common::accept_of(&v));
     let (st, v) = post(&c, "/feed-providers/wide/files/apply", accepted).await;
     assert_eq!(
         (st, &v["bundles_updated"]),
@@ -4327,7 +4332,32 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
         (StatusCode::CONFLICT, &json!("subdomains_review")),
         "{v}"
     );
-    let (st, v) = put(&c, &format!("{path}&accept_subdomains=true"), bundle).await;
+    // Another feed of the same save covers subdomains by the time it is accepted: it is named too.
+    let accept_one = common::accept_of(&v);
+    let also = |domains_as: &str| json!({"id": "also", "name": "also", "format": "plain", "format_options": {"domains_as": domains_as}});
+    let (st, v) = post(&c, "/feeds", also("exact")).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    bundle["feeds"] = json!([{"feed": "wide"}, {"feed": "also"}]);
+    let (st, v) = put(&c, "/feeds/also", also("subdomains")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = put(
+        &c,
+        &format!("{path}&accept_subdomains={accept_one}"),
+        bundle.clone(),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["details"]["total"]),
+        (StatusCode::CONFLICT, &json!(2)),
+        "{v}"
+    );
+    assert_eq!(
+        get_json(&c, "/bundles/more").await["feeds"],
+        json!([]),
+        "nothing is attached"
+    );
+    let accept_two = common::accept_of(&v);
+    let (st, v) = put(&c, &format!("{path}&accept_subdomains={accept_two}"), bundle).await;
     assert_eq!(st, StatusCode::OK, "{v}");
 
     let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
@@ -4347,7 +4377,10 @@ async fn a_new_feed_joins_what_lets_through_only_when_accepted() {
         (StatusCode::CONFLICT, &json!("subdomains_review")),
         "{v}"
     );
-    let (st, v) = put(&c, &format!("{path}&accept_subdomains=true"), both).await;
+    let named = common::accept_of(&v);
+    let (st, v) = put(&c, &format!("{path}&accept_subdomains=true"), both.clone()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "it names nothing: {v}");
+    let (st, v) = put(&c, &format!("{path}&accept_subdomains={named}"), both).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let (st, v) = post(&c, "/feed-presets/alphamountain-threat-1000", json!({})).await;
     assert_eq!(st, StatusCode::OK, "{v}");

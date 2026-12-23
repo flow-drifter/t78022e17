@@ -66,7 +66,7 @@ pub enum CoreError {
     /// A save that puts feeds that read names with their subdomains where that lets more through
     /// ([`crate::feeds::attach`]): `409 subdomains_review`.
     #[error(
-        "{} would let the subdomains of its names through; set {} back, or save again with accept_subdomains",
+        "{} would let the subdomains of its names through; set {} back, or accept them (accept_subdomains) and save again",
         first_feed(.0),
         reaching(.0)
     )]

@@ -256,7 +256,7 @@ impl IntentSaveQuery {
     pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
         Ok(crate::config::SaveOpts {
             base_revision: parse_revision("base_revision", self.base_revision.as_deref())?,
-            accept_subdomains: self.accept.accept_subdomains,
+            accept_subdomains: self.accept.parse()?,
             ..Default::default()
         })
     }
@@ -282,20 +282,26 @@ impl BundleSaveQuery {
     pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
         Ok(crate::config::SaveOpts {
             base_revision: parse_revision("base_revision", self.base_revision.as_deref())?,
-            accept_subdomains: self.accept.accept_subdomains,
+            accept_subdomains: self.accept.parse()?,
             ..Default::default()
         })
     }
 }
 
 /// The query option of a save that can put a feed in an allow bundle or a lookup exclusion.
-#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct AcceptQuery {
     /// Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
-    /// and lookup exclusions this save puts them in. Without it such a save is refused with `409
-    /// subdomains_review`, `details` naming the feeds, their new places and some of the names.
-    #[serde(default, deserialize_with = "query_flag")]
-    pub accept_subdomains: bool,
+    /// and lookup exclusions this save puts them in: `details.accept` of the `409
+    /// subdomains_review` that named the feeds, their new places and some of the names. Without it
+    /// such a save is refused with that, and again when it opens others than those named.
+    pub accept_subdomains: Option<String>,
+}
+
+impl AcceptQuery {
+    pub(crate) fn parse(&self) -> ApiResult<crate::feeds::attach::Accept> {
+        crate::feeds::attach::Accept::parse(self.accept_subdomains.as_deref())
+    }
 }
 
 // serde(flatten) passes URL query values through as text.
@@ -330,7 +336,7 @@ async fn create_entity(
     body: Value,
 ) -> ApiResult<Response> {
     let opts = crate::config::SaveOpts {
-        accept_subdomains: accept.accept_subdomains,
+        accept_subdomains: accept.parse()?,
         ..Default::default()
     };
     let out = state
@@ -492,13 +498,13 @@ fn entity_routes(r: EntityRoute) -> Routes {
                   peer: Option<axum::Extension<PeerAddr>>,
                   ApiPath(id): ApiPath<String>,
                   ApiQuery(q): ApiQuery<LookupSaveQuery>,
-                  ApiJson(body): ApiJson<Value>| {
+                  ApiJson(body): ApiJson<Value>| async move {
                 let opts = crate::config::SaveOpts {
                     clear_cached_verdicts: q.clear_cached_verdicts,
-                    accept_subdomains: q.accept.accept_subdomains,
+                    accept_subdomains: q.accept.parse()?,
                     ..Default::default()
                 };
-                update_entity(s, kind, actor(peer), id, opts, body)
+                update_entity(s, kind, actor(peer), id, opts, body).await
             },
         ),
         EntityKind::Profile | EntityKind::Feed | EntityKind::FeedProvider => {

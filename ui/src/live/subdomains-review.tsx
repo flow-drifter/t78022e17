@@ -4,6 +4,7 @@ import { onSubdomainsReview, type SubdomainsReview, type WidePlace } from "@/api
 import { escapeControl } from "@/lib/text";
 import { useEntities } from "@/api/queries/entities";
 import { fmt } from "../../console/routes";
+import { useLiveSession } from "./provider";
 
 function placeText(place: WidePlace, name: (kind: "bundles" | "providers" | "profiles", id: string) => string): string {
   const bundle = name("bundles", place.bundle);
@@ -34,10 +35,15 @@ function reachTexts({ options, names, all_rules: all }: WideFeed): string[] {
 
 /**
  * Asks before a save lets the subdomains of a feed's names through: one dialog for every form whose
- * save can put a feed in an allow bundle or a lookup exclusion.
+ * save can put a feed in an allow bundle or a lookup exclusion. It goes with the session, which
+ * cancels the save that waits: once that has ended, the save would be refused.
  */
 export function SubdomainsReviewDialog() {
-  const [review, setReview] = useState<SubdomainsReview | null>(null);
+  return useLiveSession().signedIn ? <ReviewDialog /> : null;
+}
+
+function ReviewDialog() {
+  const [review, setReview] = useState<(SubdomainsReview & { again: boolean }) | null>(null);
   const answer = useRef<((accepted: boolean) => void) | null>(null);
   const open = review !== null;
   const feeds = useEntities("feeds", { enabled: open }).data;
@@ -47,16 +53,16 @@ export function SubdomainsReviewDialog() {
 
   useEffect(
     () =>
-      onSubdomainsReview((next) => {
+      onSubdomainsReview((next, again) => {
         answer.current?.(false);
-        setReview(next);
+        setReview({ ...next, again });
         return new Promise((resolve) => {
           answer.current = resolve;
         });
       }),
     [],
   );
-  // A save that waits when the console goes away is not accepted.
+  // A save that waits when the console goes away or the session ends is not accepted.
   useEffect(() => () => answer.current?.(false), []);
 
   function finish(accepted: boolean) {
@@ -83,6 +89,7 @@ export function SubdomainsReviewDialog() {
             <Dialog.Title>Let subdomains through?</Dialog.Title>
           </div>
           <div className="nested-create-body">
+            {review?.again && <p>What this save lets through changed since you accepted it. Nothing is saved yet.</p>}
             <p>
               {review?.total === 1 ? "This feed matches" : `These ${fmt(review?.total ?? 0)} feeds match`} each listed name and
               everything under it. Here that allows names, or skips a check of them, that the list never gave.
