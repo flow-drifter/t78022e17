@@ -20,12 +20,24 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
 RuntimeDirectory=picket
 RuntimeDirectoryMode=0770
 ReadWritePaths={{DATA_DIR}}
 {{SSD_READ_WRITE}}
 RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
 SystemCallFilter=@system-service
+SystemCallArchitectures=native
 LimitNOFILE=65536
 MemoryMax=810M
 Environment=MALLOC_ARENA_MAX=4
