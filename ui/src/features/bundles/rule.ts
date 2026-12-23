@@ -21,7 +21,10 @@ export type Action = "allow" | "block";
 export interface RuleReach {
   /** Bundles of the rule's kind that contain the list. */
   bundles: BundleDef[];
-  /** Profiles that use one of them as an allow (or block) list, with the bundle they use it through. */
+  /**
+   * Profiles that use one of them as an allow (or block) list, with the bundle they use it through. For a
+   * block, not those that also use an allow bundle with the list: the line allows the name for them.
+   */
   profiles: { profile: ProfileDef; bundle: string }[];
   /** Bundles of another kind that hold the list too, with what the rule does there. */
   elsewhere: { bundle: BundleDef; what: string; profiles: ProfileDef[] }[];
@@ -32,7 +35,7 @@ function elsewhereReason(action: Action, kind: string) {
     return "the line is an exception there: it lifts only this feed's own blocks of the name, not another feed's";
   }
   if (action === "block" && kind === "allow") {
-    return "a block line does nothing in an allow bundle";
+    return "every line allows there: a block line lets the name through";
   }
   return "the line changes what this bundle covers (a lookup's scope, or its findings), not what is blocked";
 }
@@ -46,18 +49,15 @@ function profilesUsingBundle(kind: string, bundleId: string, profiles: ProfileDe
 /**
  * Whom a rule added to `feed` reaches: the bundles holding the feed whose action is the rule's,
  * and the profiles that list one of them; and every other bundle that holds the feed, where the
- * same line does something else: an allow line (`@@`) in a block bundle is an exception to the
- * blocks of its own feed alone, so it never unblocks a name another feed blocks, and in a scope or
- * reference bundle it changes a lookup's scope or the bundle's findings, not what is blocked.
+ * same line does something else: a block line in an allow bundle allows the name, and allow bundles are
+ * asked first, so a profile that uses the feed both ways isn't blocked; an allow line (`@@`) in a block
+ * bundle is an exception to the blocks of its own feed alone, so it never unblocks a name another feed
+ * blocks; and in a scope or reference bundle a line changes a lookup's scope or the bundle's findings,
+ * not what is blocked.
  */
 export function ruleReach(action: Action, feed: string, bundles: BundleDef[], profiles: ProfileDef[]): RuleReach {
   const holding = bundles.filter((b) => (b.purpose ?? "block") === action && (b.feeds ?? []).some((f) => f.feed === feed));
   const ids = new Set(holding.map((b) => b.id));
-  const used: RuleReach["profiles"] = [];
-  for (const p of profiles) {
-    const via = ((action === "allow" ? p.allow : p.block) ?? []).find((b) => ids.has(b));
-    if (via) used.push({ profile: p, bundle: via });
-  }
   const elsewhere = bundles
     .filter((b) => (b.purpose ?? "block") !== action && (b.feeds ?? []).some((f) => f.feed === feed))
     .map((b) => {
@@ -68,5 +68,13 @@ export function ruleReach(action: Action, feed: string, bundles: BundleDef[], pr
         profiles: profilesUsingBundle(kind, b.id ?? "", profiles),
       };
     });
+  const letThrough = new Set(
+    action === "block" ? elsewhere.filter((e) => e.bundle.purpose === "allow").flatMap((e) => e.profiles) : [],
+  );
+  const used: RuleReach["profiles"] = [];
+  for (const p of profiles) {
+    const via = ((action === "allow" ? p.allow : p.block) ?? []).find((b) => ids.has(b));
+    if (via && !letThrough.has(p)) used.push({ profile: p, bundle: via });
+  }
   return { bundles: holding, profiles: used, elsewhere };
 }

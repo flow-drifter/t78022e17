@@ -136,22 +136,8 @@ function feedAcceptsRuleType(feed: FeedDef, ruleType: PermanentRuleType): boolea
   return ruleType === "ip" ? feed.modes?.ip?.mode !== "drop" : feed.modes?.dns?.mode !== "drop";
 }
 
-/** An allow line also lifts its own feed's blocks in the block bundles that hold the feed. */
-function addAllowElsewhereReach(
-  elsewhere: RuleReach["elsewhere"],
-  bundles: Set<string>,
-  profiles: Set<string>,
-) {
-  for (const item of elsewhere) {
-    if ((item.bundle.purpose ?? "block") !== "block" || !item.bundle.id) continue;
-    bundles.add(item.bundle.id);
-    for (const p of item.profiles) {
-      if (p.id) profiles.add(p.id);
-    }
-  }
-}
-
-function effectiveReachBundleAndProfileIds(action: Action, reach: RuleReach): {
+/** What Core checks before it saves: every allow or block bundle the line works in, and their profiles. */
+function effectiveReachBundleAndProfileIds(reach: RuleReach): {
   bundleIds: string[];
   profileIds: string[];
 } {
@@ -159,8 +145,11 @@ function effectiveReachBundleAndProfileIds(action: Action, reach: RuleReach): {
   const profiles = new Set<string>(
     reach.profiles.map(({ profile }) => profile.id).filter((id): id is string => Boolean(id)),
   );
-  if (action === "allow") {
-    addAllowElsewhereReach(reach.elsewhere, bundles, profiles);
+  for (const item of reach.elsewhere) {
+    if (item.bundle.id) bundles.add(item.bundle.id);
+    for (const p of item.profiles) {
+      if (p.id) profiles.add(p.id);
+    }
   }
   return {
     bundleIds: [...bundles].toSorted((a, b) => a.localeCompare(b)),
@@ -281,7 +270,7 @@ export function eligibleLiveManualFeeds(
     const check = destinationMatchesContext(reach, log, blockingReach);
     if (!check.matches) continue;
 
-    const ids = effectiveReachBundleAndProfileIds(action, reach);
+    const ids = effectiveReachBundleAndProfileIds(reach);
     out.push({
       feed: feed as FeedDef & { id: string },
       reach,
@@ -361,6 +350,10 @@ function rewriteOverriddenChoiceReason(rewrite: ActiveLiveRewrite, feedName: str
 
 function ownRuleReason(feedName: string): string {
   return `${escapeControl(feedName)} has an exception or $badfilter rule for this name, which cancels a block added to the same feed. Edit that rule instead.`;
+}
+
+function allowBundleReason(feedName: string, bundle: BundleDef): string {
+  return `This profile now uses the allow bundle ${escapeControl(bundle.name || bundle.id || "")}, which also holds ${escapeControl(feedName)}: a block line there allows the name.`;
 }
 
 /** Why the destination under review is no longer offered; null when it isn't for what the lists say. */
@@ -537,11 +530,11 @@ function RuleReachSummary({
         );
       })}
       {reach.elsewhere.map(({ bundle, what, profiles }) =>
-        !block && (bundle.purpose ?? "block") === "block" ? (
+        (bundle.purpose ?? "block") === "block" || bundle.purpose === "allow" ? (
           <FactList
             key={bundle.id}
             rows={[
-              { label: "Lifts this feed's own blocks in", value: escapeControl(bundle.name || bundle.id || "") },
+              { label: block ? "Allows the name instead in" : "Lifts this feed's own blocks in", value: escapeControl(bundle.name || bundle.id || "") },
               { label: "Used by", value: profiles.length ? profileListText(profiles) : "No profiles" },
             ]}
           />
@@ -623,7 +616,9 @@ function unavailableRuleReason(opts: {
       ? `No compatible enabled manual Adblock feed (including ${escapeControl(opts.suggestedFeed)}) is attached to an active profile.`
       : "No compatible enabled manual Adblock feed is attached to an active profile.";
   }
-  return "No compatible enabled manual Adblock feed covers this profile.";
+  return opts.block
+    ? "No compatible enabled manual Adblock feed can block this name for this profile. A feed that is also in one of its allow bundles would allow the name."
+    : "No compatible enabled manual Adblock feed covers this profile.";
 }
 
 function feedFileContainsRule(content: string | undefined, line: string): boolean {
@@ -801,7 +796,7 @@ function hasReachChanged(reviewed: ReviewedSnapshot | null, activeChoice: Manual
   );
 }
 
-async function recheckBlockRewriteBeforeSubmit(opts: {
+async function recheckBlockBeforeSubmit(opts: {
   qc: QueryClient;
   action: Action;
   ruleType: PermanentRuleType;
@@ -812,13 +807,7 @@ async function recheckBlockRewriteBeforeSubmit(opts: {
   reviewed: ReviewedSnapshot;
   activeChoice: ManualRuleDestination;
 }): Promise<void> {
-  if (
-    opts.action !== "block" ||
-    opts.ruleType !== "dns" ||
-    !opts.log?.profile
-  ) {
-    return;
-  }
+  if (opts.action !== "block" || !opts.log?.profile) return;
   let freshProfiles: ProfileDef[];
   try {
     freshProfiles = await opts.qc.query({
@@ -831,6 +820,11 @@ async function recheckBlockRewriteBeforeSubmit(opts: {
     throw new Error(escapeControl(errorMessage(e)), { cause: e });
   }
   const freshProfile = freshProfiles.find((p) => p.id === opts.log?.profile);
+  const allowing = opts.activeChoice.reach.elsewhere.find(({ bundle }) =>
+    (freshProfile?.allow ?? []).includes(bundle.id ?? ""),
+  );
+  if (allowing) throw new Error(allowBundleReason(opts.reviewed.feedName, allowing.bundle));
+  if (opts.ruleType !== "dns") return;
   const key = makeRewriteExplainKey(opts.cleanName, freshProfile, opts.log);
   let explanations: Record<string, Explanation | undefined>;
   try {
@@ -887,7 +881,7 @@ async function submitPermanentRule(opts: {
       "Destination eligibility or bundle reach changed while this panel was open. Review the updated reach before saving.",
     );
   }
-  await recheckBlockRewriteBeforeSubmit({
+  await recheckBlockBeforeSubmit({
     qc: opts.qc,
     action: opts.action,
     ruleType: opts.ruleType,
