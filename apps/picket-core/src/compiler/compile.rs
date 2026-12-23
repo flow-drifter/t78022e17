@@ -277,7 +277,9 @@ pub fn compile_patterns(
             continue;
         };
         let r = &row.rule;
-        if !matches!(r.key_kind(), Kind::Pattern | Kind::Regex) {
+        if !matches!(r.key_kind(), Kind::Pattern | Kind::Regex)
+            || wide.exceptions(row).is_some_and(|e| e.cancels_pattern(r))
+        {
             continue;
         }
         let Some(mut spec) = r.pattern_spec() else {

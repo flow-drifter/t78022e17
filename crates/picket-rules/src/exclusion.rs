@@ -6,7 +6,8 @@
 //!
 //! - [`Reach`] is what one exception exempts, when an indexed block can carry it.
 //! - [`LocalExceptions`] indexes one feed's exceptions, and gives what is left of a block of that
-//!   feed: [`LocalExceptions::restrict`] for a key, [`LocalExceptions::ranges_left`] for addresses.
+//!   feed: [`LocalExceptions::restrict`] for a key, [`LocalExceptions::ranges_left`] for addresses,
+//!   [`LocalExceptions::cancels_pattern`] for a wildcard or regular expression.
 //!
 //! Anything else is [`Unsupported`]: the block stays whole, so the bundle may block more than the
 //! feed alone would, never less. Which pairs of an exception and a block are supported depends on
@@ -14,7 +15,7 @@
 //! compiled bundle does. The one exception is a block with more than [`MAX_EXCLUSIONS`]
 //! ([`Restricted::cut`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Bound;
 
@@ -261,6 +262,9 @@ impl Reach {
                 Some((n, f)) if f.intersects(Flags::ALL_SUBS) => return Ok(Some(Reach::Ordinary(n))),
                 Some((n, f)) => (n, f),
                 None => {
+                    if let Some(name) = ipv4_name(&rule.key) {
+                        return Ok(Some(Reach::Exact(name)));
+                    }
                     return glob_of(&rule.key)
                         .map(|(anchor, glob)| Some(Reach::Glob { anchor, glob }))
                         .ok_or(Unsupported::Wildcard);
@@ -310,6 +314,24 @@ pub fn is_local_exception(rule: &Rule) -> bool {
         && !rule.spec.matches_nothing
 }
 
+/// The address a pattern spells out as the matcher writes it, anchored or not (`||2001:db8::1^`,
+/// `192.0.2.1`). Without anchors the pattern also matches longer texts (`192.0.2.10`), and after an
+/// IPv6 address `^` matches a `:`; an exception exempts the address it names and no other.
+pub fn address_text(pattern: &str) -> Option<IpAddr> {
+    let body = pattern.strip_prefix('|').unwrap_or(pattern);
+    let body = body.strip_prefix('|').unwrap_or(body);
+    let body = body.strip_suffix('|').unwrap_or(body);
+    let body = body.strip_suffix('^').unwrap_or(body);
+    let ip = body.parse().ok()?;
+    go_ip_string(ip).eq_ignore_ascii_case(body).then_some(ip)
+}
+
+/// The IPv4 address of [`address_text`], as the name that reads as it.
+fn ipv4_name(pattern: &str) -> Option<RuleName> {
+    let ip = address_text(pattern).filter(IpAddr::is_ipv4)?;
+    RuleName::parse(&ip.to_string()).ok()
+}
+
 /// The name that every name a supported exception exempts ends with ([`Reach::anchor`]), of an
 /// exception or of a `$badfilter` rule on one. When either comes or goes, the blocks that change
 /// are its feed's at that name, above it and below it. A rule no block can carry may have an
@@ -322,7 +344,7 @@ pub fn anchor(rule: &Rule) -> Option<RuleName> {
     match rule.key_kind() {
         Kind::Name | Kind::IpLiteral => rule.name(),
         Kind::Pattern => {
-            if let Some((name, _)) = glob_of(&rule.key) {
+            if let Some(name) = glob_of(&rule.key).map(|g| g.0).or_else(|| ipv4_name(&rule.key)) {
                 return Some(name);
             }
             let body = rule.key.strip_prefix('|')?;
@@ -334,7 +356,8 @@ pub fn anchor(rule: &Rule) -> Option<RuleName> {
     }
 }
 
-/// The addresses an exception exempts as an IP rule or as one address's name (`@@||192.0.2.1^|`).
+/// The addresses an exception exempts as an IP rule or as one address's text (`@@||192.0.2.1^|`,
+/// `@@||2001:db8::1^`).
 pub fn exempt_addresses(rule: &Rule) -> Option<IpRange> {
     if !is_local_exception(rule) || rule.spec.has_restriction() {
         return None;
@@ -346,14 +369,29 @@ pub fn exempt_addresses(rule: &Rule) -> Option<IpRange> {
     match rule.kind {
         Kind::IpLiteral | Kind::IpRange => rule.ip_range(),
         Kind::Name if rule.flags.intersects(Flags::ALL_EXACT) => one(&rule.name()?),
-        Kind::Pattern => one(&keyed_equivalent(rule)?.0),
+        Kind::Pattern => address_text(&rule.key).map(IpRange::single),
         _ => None,
     }
+}
+
+/// True for the exceptions that can cancel a wildcard or regular expression of the same text.
+fn is_pattern_exception(rule: &Rule) -> bool {
+    matches!(rule.kind, Kind::Pattern | Kind::Regex)
+        && is_local_exception(rule)
+        && !rule.spec.has_restriction()
+}
+
+/// True when exception `e` has the text of `b`, a wildcard or regular expression: one matches
+/// whatever the other does.
+pub fn same_pattern(e: &Rule, b: &Rule) -> bool {
+    e.kind == b.kind && e.key == b.key && is_pattern_exception(e)
 }
 
 /// Why exception `e` leaves a block of its feed whole, for a report on one that does.
 pub fn unsupported_cause(e: &Rule) -> Unsupported {
     match Reach::of(e) {
+        // An IPv6 address, which is taken out of every IP rule.
+        Err(Unsupported::Wildcard) if address_text(&e.key).is_some() => Unsupported::PatternBlock,
         Err(cause) => cause,
         // Only an IP rule's range is met through a name's last octets.
         Ok(Some(r)) if r.anchor().labels().all(|l| l.parse::<u8>().is_ok()) => Unsupported::AddressText,
@@ -381,6 +419,9 @@ pub fn carries(e: &Rule, b: &Rule, by_address: bool) -> bool {
     }
     if by_address {
         return exempt_addresses(e).is_some();
+    }
+    if same_pattern(e, b) {
+        return true;
     }
     if !matches!(b.key_kind(), Kind::Name | Kind::HostMapping | Kind::IpLiteral) {
         return false;
@@ -424,6 +465,8 @@ struct Named {
 pub struct LocalExceptions {
     by_name: BTreeMap<String, Vec<Named>>,
     addresses: Vec<(IpRange, Level)>,
+    /// The highest of each pattern's exceptions, by its kind and text.
+    patterns: HashMap<(Kind, String), Level>,
 }
 
 impl LocalExceptions {
@@ -444,6 +487,10 @@ impl LocalExceptions {
             if let Some(range) = exempt_addresses(r) {
                 out.addresses.push((range, level));
             }
+            if is_pattern_exception(r) {
+                let at = out.patterns.entry((r.kind, r.key.clone())).or_insert(level);
+                *at = level.min(*at);
+            }
         }
         // Wider scopes first, so what they cover isn't kept twice.
         for v in out.by_name.values_mut() {
@@ -461,7 +508,18 @@ impl LocalExceptions {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty() && self.addresses.is_empty()
+        self.by_name.is_empty() && self.addresses.is_empty() && self.patterns.is_empty()
+    }
+
+    /// True when an exception with the text of `rule`, a wildcard or regular expression, cancels it
+    /// ([`same_pattern`]).
+    pub fn cancels_pattern(&self, rule: &Rule) -> bool {
+        !rule.is_rewrite()
+            && rule.level().is_some_and(|level| {
+                self.patterns
+                    .get(&(rule.kind, rule.key.clone()))
+                    .is_some_and(|e| *e < level)
+            })
     }
 
     /// The keys whose blocks, or the blocks below them, may have more than [`MAX_EXCLUSIONS`]: every
@@ -818,6 +876,7 @@ mod tests {
             "@@||192.0.2.1^",
             "@@|192.0.2.1^|",
             "@@||2.1^",
+            "@@192.0.2.1",
         ] {
             let r = rule(l);
             let want = Reach::of(&r).unwrap().unwrap().anchor().clone();

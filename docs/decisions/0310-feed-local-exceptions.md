@@ -26,7 +26,7 @@ compiler in `picket-bundle`, the reference matcher and the edge all use it.
 ### Representation
 
 A rule in `rich.json` has a typed field, `except`, with five lists. Bundle `FORMAT` is 7 and
-`COMPILER_VERSION` is 6.
+`COMPILER_VERSION` is 7.
 
 | List | Written | Exempts |
 | --- | --- | --- |
@@ -49,8 +49,14 @@ A rule in `rich.json` has a typed field, `except`, with five lists. Bundle `FORM
   exception's name (`com`), not its own, so the plain blocks below one such exception share one rule
   in `rich.json`, however many there are. A key has only ordinary labels, so both names exempt the
   same names below it. Those keys stay hot.
-- **IP blocks need no format.** The exempt addresses are cut out of the range before runs are
-  folded.
+- **IP blocks need no format.** The exempt addresses are cut out of the range before runs are folded. An
+  exception names an address with any anchors or none (`@@||2001:db8::1^`, `@@192.0.2.1`), in the
+  form Go writes it. It exempts that address only. As text it would match others too:
+  `@@192.0.2.1` also `192.0.2.10`, and `@@||2001:db8::1^` also `2001:db8::1:2`, since `^` takes the
+  `:`. Those stay blocked, as a bare address blocks no other either. An IP rule left so isn't reported;
+  a key or a pattern is, as an odd overlap.
+- **A wildcard or regex block goes when an exception of its feed has the same text**, as one matches
+  whatever the other does. `||2001:db8::1^` is such a block: an IPv6 address has no key.
 - Host mappings are narrowed like blocks. `$dnsrewrite` rules and `@@…$dnsrewrite` keep acting
   across the bundle, and so do all exceptions in bundles that don't block.
 
@@ -72,7 +78,7 @@ The block stays whole and core reports the exception, its feed and the cause:
 - `conditional`: the exception has `$dnstype`, `$client`, `$ctag` or `$denyallow`, or a conditional
   `$badfilter` cancels it;
 - `regex`, `wildcard`: no fixed name bounds the keys it concerns;
-- `pattern_block`: the block is a wildcard or regex. Attaching an exclusion there works, but
+- `pattern_block`: the block is a wildcard or regex of another text. Attaching an exclusion there works, but
   changes the pattern segment (several MiB) for each edit. Two AdGuard rules are affected today;
 - `address_text`: the exception matches part of an IP rule's address by its text (`@@||3.4^` against
   `||1.2.3.4^`);
@@ -125,7 +131,8 @@ A block of a top-level name or a public suffix that its feed's exceptions cancel
 force, as if a `$badfilter` cancelled it. It raises no `broad_block` alert and is no blocked public
 suffix. An edit that ends the last such cancellation, by dropping the exception or by adding a
 `$badfilter` on it, gets the `review_broad` review, and the build that applies it raises the alert.
-An exception that leaves any of the block changes none of this.
+An exception that leaves any of the block changes none of this, nor does one with the text of a
+wildcard or regex block: a broad one is reviewed and raises its alert when it is added, exempt or not.
 
 ### What a published version keeps
 
@@ -149,7 +156,8 @@ its changed entries name:
   the block no longer covers the names below it as it did, as when a plain block gets its first
   exclusion, those names follow.
 
-An exception for an address also reruns the IP pass. No exception changes the patterns segment.
+An exception for an address also reruns the IP pass. Every build reads all patterns, with the
+exceptions that cancel one.
 
 Two cases compare every key. A feed with more than 100,000 exceptions applies none, so passing that
 number, or dropping back below it, changes blocks the edit doesn't name. And past 200,000 names above

@@ -171,7 +171,7 @@ fn gained<'a>(before: &[Row], after: &'a [Row]) -> Vec<&'a Row> {
 /// True when a change of `rule`, an exception or a `$badfilter` rule on one, may put a broad block
 /// back in force: only an exception at or above a block's name cancels all of it, and one more
 /// there may crowd out the one that did ([`picket_rules::exclusion::MAX_EXCLUSIONS`]). A pattern
-/// has no exceptions, and one address is little of a broad range.
+/// counts as in force whatever its exceptions, and one address is little of a broad range.
 pub(super) fn may_lift(rule: &Rule) -> bool {
     static ABOVE_SUFFIXES: OnceLock<HashSet<&str>> = OnceLock::new();
     let (names, wildcards) = public_suffix_names();

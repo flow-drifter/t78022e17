@@ -357,6 +357,13 @@ const IP_RULES: &[&str] = &[
     "||2001:db8::1^",
     "@@||10.0.0.1^",
     "@@||3.4^",
+    "10.0.0.0/30",
+    "2001:db8::/126",
+    "@@||2001:db8::1^",
+    "@@2001:db8::2",
+    "@@1.2.3.4",
+    "@@/^10\\./",
+    "@@||ads*^",
 ];
 
 const NAMES: &[&str] = &[
@@ -623,6 +630,111 @@ fn an_address_exception_with_no_keyed_rule() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An address spelled out in an exception, anchored or not, is exempt from every form of its feed's
+/// block of it, by priority. Of a pattern block only an exception of the same text is taken.
+#[test]
+fn an_address_exception_lifts_every_form_of_its_block() {
+    let purpose = BundlePurpose::Block;
+    let mut failures = Vec::new();
+    let (v4, v6) = (["192.0.2.1", "192.0.2.9"], ["2001:db8::1", "2001:db8::2"]);
+    for (rules, addresses, want) in [
+        (["2001:db8::/32", "@@||2001:db8::1^"], v6, [false, true]),
+        (["2001:db8::1", "@@||2001:db8::1^"], v6, [false, false]),
+        (["||2001:db8::1^", "@@||2001:db8::1^"], v6, [false, false]),
+        (["192.0.2.0/24", "@@||192.0.2.1^"], v4, [false, true]),
+        (["192.0.2.1", "@@192.0.2.1"], v4, [false, false]),
+        (["||192.0.2.1^", "@@192.0.2.1"], v4, [false, false]),
+        (["192.0.2.0/24", "@@192.0.2.1"], v4, [false, true]),
+        (["2001:db8::/32", "@@2001:db8::1"], v6, [false, true]),
+        (["2001:db8::/32", "@@|2001:DB8::1^|"], v6, [false, true]),
+        (["2001:db8::/32", "@@||2001:db8::1^$important"], v6, [false, true]),
+        (
+            ["||2001:db8::1^$important", "@@||2001:db8::1^"],
+            v6,
+            [true, false],
+        ),
+        (["||192.0.2.1^$important", "@@192.0.2.1"], v4, [true, false]),
+        (
+            ["||2001:db8::1^$important", "@@||2001:db8::1^$important"],
+            v6,
+            [false, false],
+        ),
+        // Not the text the address has, a condition, and a pattern block of another text.
+        (["2001:db8::/32", "@@||2001:0db8::1^"], v6, [true, true]),
+        (["2001:db8::/32", "@@||2001:db8::1^$dnstype=A"], v6, [true, true]),
+        (["||2001:db8::1^", "@@||2001:db8::1^|"], v6, [true, false]),
+    ] {
+        let rules = rules.map(String::from);
+        let parsed = parse_rules(&rules);
+        assert_eq!(parsed.len(), 2, "{rules:?}");
+        let mut queries = addresses.map(|ip| Query::ip(ip.parse().unwrap())).to_vec();
+        for (feeds, mine) in [(["a", "a"], true), (["a", "b"], false)] {
+            let m = BundleMatcher::by_feed(purpose, parsed.clone(), &feeds);
+            let got: Vec<bool> = queries[..2]
+                .iter()
+                .map(|q| reference_outcome(&m, q) == Outcome::Block)
+                .collect();
+            if mine {
+                assert_eq!(got, want, "{rules:?}");
+            } else {
+                assert!(got[0], "{rules:?}: another feed's exception");
+            }
+            // The address as a name's text too.
+            queries.push(Query::name(addresses[0]));
+            queries.push(Query::name(&format!("x.{}", addresses[0])));
+            check_rules(
+                "address",
+                purpose,
+                &rules,
+                &parsed,
+                Some(&feeds),
+                &queries,
+                &mut failures,
+            );
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// An exception with a pattern block's text cancels that block, and any other rule only for what it
+/// exempts by itself.
+#[test]
+fn an_exception_of_a_blocks_text_leaves_its_other_blocks() {
+    let mut dotted = Query::name("x");
+    dotted.target = Target::Name(vec![b"api1.b".to_vec(), b"c".to_vec()]);
+    let ip = |s: &str| Query::ip(s.parse().unwrap());
+    for (other, text, q, exempt) in [
+        ("2001:db8::/32", "||2001:db8::1^", ip("2001:db8::1:2"), false),
+        ("2001:db8::/32", "||2001:db8::1^", ip("2001:db8::1"), true),
+        ("192.0.2.0/24", "||192.0.2.1", ip("192.0.2.10"), false),
+        ("||192.0.2.10^", "||192.0.2.1", ip("192.0.2.10"), false),
+        ("192.0.2.0/24", "||192.0.2.1", ip("192.0.2.1"), true),
+        ("||c^", "||api*.b.c^", dotted.clone(), false),
+        ("||c^", "||api*.b.c^", Query::name("api1.b.c"), true),
+        ("||b.c^", "/^api/", Query::name("api1.b.c"), false),
+    ] {
+        let rules = [other.to_string(), text.to_string(), format!("@@{text}")];
+        let (parsed, feeds) = (parse_rules(&rules), ["a"; 3]);
+        assert_eq!(parsed.len(), 3, "{rules:?}");
+        let purpose = BundlePurpose::Block;
+        let mut failures = Vec::new();
+        let queries = [q];
+        check_rules(
+            "text",
+            purpose,
+            &rules,
+            &parsed,
+            Some(&feeds),
+            &queries,
+            &mut failures,
+        );
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        let m = BundleMatcher::by_feed(purpose, parsed, &feeds);
+        let blocked = reference_outcome(&m, &queries[0]) == Outcome::Block;
+        assert_eq!(blocked, !exempt, "{rules:?}");
+    }
 }
 
 /// Rules of two feeds with cancellations isolated: the compiled bundle decides as the reference,
