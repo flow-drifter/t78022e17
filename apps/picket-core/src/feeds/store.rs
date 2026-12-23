@@ -1222,6 +1222,11 @@ pub fn newest_with_blob(c: &Connection, feed: &str) -> rusqlite::Result<Option<R
     )
 }
 
+/// The feed's newest run that read its accepted file again, whatever its status.
+pub(super) fn newest_reread(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
+    one_run(c, "kind IN ('reingest', 'replay')", feed)
+}
+
 /// The feed's newest parser replay, whatever its status.
 pub(super) fn newest_replay(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
     one_run(c, "kind = 'replay'", feed)

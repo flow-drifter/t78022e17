@@ -364,9 +364,10 @@ pub struct ParserStatus {
     /// change or on request).
     pub state: String,
     /// The current parser read the entries, but with settings the feed no longer has: the edit is
-    /// what waits, since an allow bundle or a lookup exclusion holds the feed.
+    /// what waits, since an allow bundle or a lookup exclusion holds the feed, or what failed.
     pub settings: bool,
-    /// The replay that is `held` or was `rejected`, with what it would change (`parse.replay`).
+    /// The replay that is `held` or was `rejected`, with what it would change (`parse.replay`); the
+    /// `reingest` run that was, for an edit no bundle needs a review of.
     pub replay: Option<RunRow>,
     /// Entries that may still be what an earlier parser made, though the feed is `current`:
     /// neither its file nor their own line accounts for them.
@@ -390,19 +391,42 @@ pub(super) async fn status(s: &SharedState, def: &FeedDef) -> Result<Option<Pars
     Ok((status.state != "current" || status.unreprocessed.is_some()).then_some(status))
 }
 
+/// The run that failed to read the feed's file with settings `want`, which its entries were not read
+/// with: the last try, a replay or, while no bundle needs a review, a re-ingest. One that is
+/// superseded counts only without `replay_due`, the replay that starts instead: it is tried again,
+/// or was held for bundles that no longer need the review.
+fn failed_edit(c: &Connection, feed: &str, want: &IngestParams, replay_due: bool) -> Result<Option<RunRow>> {
+    if store::blob_to_reingest(c, feed, want)?.is_none() {
+        return Ok(None);
+    }
+    Ok(store::newest_reread(c, feed)?.filter(|r| {
+        r.status == Some(RunStatus::Rejected)
+            && !(replay_due && r.gate.as_deref() == Some("superseded"))
+            && r.params.as_ref().is_some_and(|p| !p.reads_differently(want))
+    }))
+}
+
 async fn current(s: &SharedState, def: &FeedDef) -> Result<ParserStatus> {
     let (feed, want) = (def.id.clone(), IngestParams::of(def));
-    let running = s.feeds.is_replaying(&feed);
+    let (running, busy) = (s.feeds.is_replaying(&feed), s.feeds.is_busy(&feed));
     let modules = s.config.modules.clone();
     s.db.read(move |c| {
         let waits = outstanding(c, &modules, &feed, &want)?;
-        let settings = waits.as_ref().is_some_and(|due| !due.parser);
+        let mut settings = waits.as_ref().is_some_and(|due| !due.parser);
         let waits = waits.is_some();
         let stopped = waits && due(c, &modules, &feed, &want)?.is_none();
-        let replay = match stopped && !running {
-            true => store::newest_replay(c, &feed)?,
-            false => None,
+        // The bundles that decide which run reads an edit can change after it failed: the last try counts.
+        let replay = match running {
+            true => None,
+            false => failed_edit(c, &feed, &want, waits)?,
         };
+        let replay = match stopped && !running && replay.is_none() {
+            true => store::newest_replay(c, &feed)?,
+            false => replay,
+        };
+        let failed = !stopped && replay.is_some();
+        settings |= failed;
+        let running = running || (failed && busy);
         let state = match replay.as_ref().and_then(|r| r.status) {
             _ if running => "running",
             Some(RunStatus::Held) => "held",

@@ -1293,7 +1293,8 @@ impl IngestJob {
         self.guard.set_run(run_id);
         let params = IngestParams::of(&def);
         self.replays_with = due.is_some().then(|| params.clone());
-        let has_source = due.as_ref().is_some_and(|d| d.source.is_some());
+        let has_source =
+            matches!(self.work, Work::Reingest) || due.as_ref().is_some_and(|d| d.source.is_some());
         let confirmed = !def.is_manual() && confirmed_fmt.as_deref() == Some(def.format.as_str());
         let refusal = self
             .refuse_unread(
@@ -1385,8 +1386,8 @@ impl IngestJob {
         Ok(true)
     }
 
-    /// Why the run refuses `blob` before it reads it (gate, reason): a replay whose accepted file
-    /// (`replays_source`) is gone, or content that is not in the format `confirmed` for a
+    /// Why the run refuses `blob` before it reads it (gate, reason): a replay or re-ingest whose
+    /// accepted file (`replays_source`) is gone, or content that is not in the format `confirmed` for a
     /// provider's feed, on a fresh download and any later evaluation. The active data stays.
     async fn refuse_unread(
         &mut self,

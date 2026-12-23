@@ -130,9 +130,13 @@ describe("a feed a Picket update reads differently", () => {
     await waitFor(() => expect(screen.getAllByText("Up to date").length).toBeGreaterThan(0));
   });
 
-  it("offers a rejected change again without approving anything", async () => {
-    const run: RunRow = { ...HELD, status: "rejected", gate: "source_missing", gate_kind: "outcome", error: null, parse: null };
-    const api = open({ state: "rejected", settings: false, replay: run, unreprocessed: null });
+  it.each([
+    { what: "a parser change", kind: "replay" as const, settings: false, gate: "source_missing", keeps: /as an earlier version read them/ },
+    { what: "a settings edit", kind: "reingest" as const, settings: true, gate: "parse_errors", keeps: /as its earlier settings read them/ },
+  ])("offers $what that failed again without approving anything", async ({ kind, settings, gate, keeps }) => {
+    const run: RunRow = { ...HELD, kind, status: "rejected", gate, gate_kind: "outcome", error: null, parse: null };
+    const api = open({ state: "rejected", settings, replay: run, unreprocessed: null });
+    expect(await screen.findByText(keeps)).toBeInTheDocument();
     expect(await screen.findByText("Could not read the feed again")).toBeInTheDocument();
     await waitFor(() => expect(screen.getAllByText("Change not applied")).toHaveLength(2));
     expect(screen.queryByRole("button", { name: "Approve changes" })).not.toBeInTheDocument();

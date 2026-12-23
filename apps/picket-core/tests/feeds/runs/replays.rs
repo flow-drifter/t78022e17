@@ -1427,6 +1427,72 @@ async fn a_feed_is_asked_about_as_its_entries_were_read() {
     );
 }
 
+/// An edit that no bundle needs a review of is no replay, but the feed says so too when the file
+/// can't be read with it, until it is tried again with success or taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_settings_edit_shows_where_no_approval_applies() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "||one.example^\n".into();
+    let def = |format: &str, errors: f64| {
+        let mut f = aggregate("f");
+        f["format"] = json!(format);
+        f["update_gates"] = json!({"max_parse_error_ratio": errors, "min_entries": 0});
+        f
+    };
+    create_feed(&c, def("adblock", 0.0)).await;
+    first_run(&c, "f").await;
+    assert_eq!(parser_status(&c, "f").await, Value::Null);
+    let failed = async |n: i64, kind: &str| {
+        wait_until("the failed run", || async {
+            runs(&c, "f").await == n && !c.state.feeds.is_busy("f")
+        })
+        .await;
+        let status = parser_status(&c, "f").await;
+        assert_eq!(
+            (&status["state"], &status["settings"]),
+            (&json!("rejected"), &json!(true)),
+            "{status}"
+        );
+        let run = newest_run(&c, "f").await;
+        assert_eq!(status["replay"]["id"], run["id"], "{status}");
+        assert_eq!(
+            (&run["kind"], &run["gate"]),
+            (&json!(kind), &json!("parse_errors"))
+        );
+    };
+    let again = async || {
+        let (code, answer) = parser_replay(&c, "f", json!({})).await;
+        assert_eq!(code, StatusCode::OK, "{answer}");
+    };
+    update_feed(&c, "f", def("plain", 0.0)).await;
+    failed(2, "reingest").await;
+    // The bundles decide which run tries it again, not whether it shows.
+    put_bundle(&c, "passes", "allow", &["f"]).await;
+    failed(2, "reingest").await;
+    again().await;
+    failed(3, "replay").await;
+    put_bundle(&c, "passes", "allow", &[]).await;
+    failed(3, "replay").await;
+    // It is never "current" on the way: the answer says that it is being read again.
+    let (code, answer) = parser_replay(&c, "f", json!({})).await;
+    assert_eq!(
+        (code, &answer["settings"]),
+        (StatusCode::OK, &json!(true)),
+        "{answer}"
+    );
+    failed(4, "reingest").await;
+
+    update_feed(&c, "f", def("adblock", 0.0)).await;
+    // The save answers before the feeds have taken the edit over.
+    wait_until("the failure to end", || async {
+        parser_status(&c, "f").await.is_null()
+    })
+    .await;
+    let (code, answer) = parser_replay(&c, "f", json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "nothing failed any more: {answer}");
+}
+
 /// Every option that lets a list's lines match more waits for approval where that lets more
 /// through, in an allow bundle and in a lookup exclusion, and so do the globs a wider reading widens.
 /// Addresses are not looked up, so keeping them changes no exclusion.

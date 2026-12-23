@@ -15983,10 +15983,10 @@
                 "type": "null"
               }
             ],
-            "description": "The replay that is `held` or was `rejected`, with what it would change (`parse.replay`)."
+            "description": "The replay that is `held` or was `rejected`, with what it would change (`parse.replay`); the\n`reingest` run that was, for an edit no bundle needs a review of."
           },
           "settings": {
-            "description": "The current parser read the entries, but with settings the feed no longer has: the edit is\nwhat waits, since an allow bundle or a lookup exclusion holds the feed.",
+            "description": "The current parser read the entries, but with settings the feed no longer has: the edit is\nwhat waits, since an allow bundle or a lookup exclusion holds the feed, or what failed.",
             "type": "boolean"
           },
           "state": {
