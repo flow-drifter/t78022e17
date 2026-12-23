@@ -61,7 +61,7 @@ use anyhow::Result;
 use picket_rules::badfilter::{
     BadfilterEffect, CANCELLATION_SAMPLE, CrossFeedReport, ScanLimits, cancels,
     cross_feed_cancellations_within, is_pattern_exception, keyed_equivalent_key, left_out_exceptions_within,
-    meets_ip_ranges,
+    meets_ip_ranges, spelled_key,
 };
 use picket_rules::compile::{has_scoped_audience, is_broad, public_suffix_below_tld_section};
 use picket_rules::exclusion::{Reach, Unsupported, unsupported_cause};
@@ -685,6 +685,8 @@ struct Pending {
     /// [`picket_rules::badfilter::CancellerReport::own_name`].
     own_name: bool,
     sample: Vec<String>,
+    /// A keyed block at the name it spells out or above it, for a sweep that stops before that key.
+    own_key: Option<String>,
 }
 
 impl Pending {
@@ -703,7 +705,14 @@ impl Pending {
     /// What the scan reports for it: nothing when it was found to cancel nothing in a complete
     /// scan. Its count is exact only when the sweep read every key (`whole`): a sweep of the
     /// changed keys finds what they add, so its count is a lower bound.
-    fn into_found(self, whole: bool) -> Option<Found> {
+    fn into_found(mut self, whole: bool) -> Option<Found> {
+        // A sweep that stopped early may not have met it; one that did set `own_name`.
+        if !self.complete
+            && !self.own_name
+            && let Some(block) = self.own_key.take()
+        {
+            self.add((1, true, vec![block]));
+        }
         if self.count == 0 && self.complete {
             return None;
         }
@@ -860,46 +869,28 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let end = (scan.next + CANCELLERS_PER_STEP).min(scan.cancellers.len());
         let chunk: Vec<Row> = scan.cancellers[scan.next..end].to_vec();
         scan.next = end;
-        if scan.work_left == 0 {
-            // The scan's budget is spent: the rest are reported unproven, as the scan does.
-            scan.gaps.insert(gap::WORK);
-            for r in chunk {
-                if is_pattern_exception(&r.rule) {
-                    scan.pending.push(Pending {
-                        row: r,
-                        count: 0,
-                        complete: false,
-                        own_name: false,
-                        sample: Vec::new(),
-                    });
-                } else {
-                    ctx.findings.cancellers.push(Found::unchecked(&r));
-                }
-            }
-        } else {
-            let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-            let entries = cx.entries.clone();
-            let work = scan.work_left.min(SCAN_WORK_PER_STEP);
-            let mut ordered = scan.ordered.take();
-            let mut patterns = scan.patterns.take();
-            let mut ip_rules = scan.ip_rules.take();
-            let (out, ordered_back, patterns_back, ip_rules_back) = cx
-                .db
-                .read(move |c| {
-                    let view = View::new(&entries, &spec, &runs);
-                    let out = scan_chunk(c, &view, &mut ordered, &mut patterns, &mut ip_rules, chunk, work)?;
-                    Ok::<_, anyhow::Error>((out, ordered, patterns, ip_rules))
-                })
-                .await?;
-            scan.ordered = ordered_back;
-            scan.patterns = patterns_back;
-            scan.ip_rules = ip_rules_back;
-            scan.work_left = scan.work_left.saturating_sub(out.spent);
-            scan.gaps.extend(out.gaps);
-            scan.unscanned.extend(out.unscanned);
-            ctx.findings.cancellers.extend(out.found);
-            ctx.findings.cleared.extend(out.cleared);
-        }
+        let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
+        let entries = cx.entries.clone();
+        let work = scan.work_left.min(SCAN_WORK_PER_STEP);
+        let mut ordered = scan.ordered.take();
+        let mut patterns = scan.patterns.take();
+        let mut ip_rules = scan.ip_rules.take();
+        let (out, ordered_back, patterns_back, ip_rules_back) = cx
+            .db
+            .read(move |c| {
+                let view = View::new(&entries, &spec, &runs);
+                let out = scan_chunk(c, &view, &mut ordered, &mut patterns, &mut ip_rules, chunk, work)?;
+                Ok::<_, anyhow::Error>((out, ordered, patterns, ip_rules))
+            })
+            .await?;
+        scan.ordered = ordered_back;
+        scan.patterns = patterns_back;
+        scan.ip_rules = ip_rules_back;
+        scan.work_left = scan.work_left.saturating_sub(out.spent);
+        scan.gaps.extend(out.gaps);
+        scan.unscanned.extend(out.unscanned);
+        ctx.findings.cancellers.extend(out.found);
+        ctx.findings.cleared.extend(out.cleared);
         if scan.next < scan.cancellers.len() || !scan.unscanned.is_empty() || !scan.pending.is_empty() {
             ctx.cancel = Some(scan);
             return Ok(false);
@@ -908,48 +899,37 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         // The exception patterns against the block patterns, a chunk per step with its own work.
         let end = CANCELLERS_PER_STEP.min(scan.unscanned.len());
         let chunk: Vec<Row> = scan.unscanned.drain(..end).collect();
-        if scan.work_left == 0 {
-            scan.gaps.insert(gap::WORK);
-            scan.pending.extend(chunk.into_iter().map(|row| Pending {
-                row,
-                count: 0,
-                complete: false,
-                own_name: false,
-                sample: Vec::new(),
-            }));
-        } else {
-            let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
-            let entries = cx.entries.clone();
-            let work = scan.work_left.min(SCAN_WORK_PER_STEP);
-            let mut patterns = scan.patterns.take();
-            let mut ip_rules = scan.ip_rules.take();
-            let (out, patterns_back, ip_rules_back) = cx
-                .db
-                .read(move |c| {
-                    let view = View::new(&entries, &spec, &runs);
-                    let out = scan_patterns(c, &view, &mut patterns, &mut ip_rules, chunk, work)?;
-                    Ok::<_, anyhow::Error>((out, patterns, ip_rules))
-                })
-                .await?;
-            scan.patterns = patterns_back;
-            scan.ip_rules = ip_rules_back;
-            scan.work_left = scan.work_left.saturating_sub(out.spent);
-            scan.gaps.extend(out.gaps);
-            // One an indexed block can carry only leaves patterns, and addresses it names by their
-            // last octets: else no key is left to meet it.
-            let isolated = ctx.spec.isolates_feeds();
-            let octets = |r: &Reach| r.anchor().labels().all(|l| l.parse::<u8>().is_ok());
-            let (met, pending): (Vec<Pending>, Vec<Pending>) = out
-                .pending
-                .into_iter()
-                .partition(|p| isolated && matches!(Reach::of(&p.row.rule), Ok(Some(r)) if !octets(&r)));
-            scan.pending.extend(pending);
-            for p in met {
-                let ident = Identity::from_row(&p.row);
-                match p.into_found(true) {
-                    Some(f) => ctx.findings.cancellers.push(f),
-                    None => ctx.findings.cleared.push(ident),
-                }
+        let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
+        let entries = cx.entries.clone();
+        let work = scan.work_left.min(SCAN_WORK_PER_STEP);
+        let mut patterns = scan.patterns.take();
+        let mut ip_rules = scan.ip_rules.take();
+        let (out, patterns_back, ip_rules_back) = cx
+            .db
+            .read(move |c| {
+                let view = View::new(&entries, &spec, &runs);
+                let out = scan_patterns(c, &view, &mut patterns, &mut ip_rules, chunk, work)?;
+                Ok::<_, anyhow::Error>((out, patterns, ip_rules))
+            })
+            .await?;
+        scan.patterns = patterns_back;
+        scan.ip_rules = ip_rules_back;
+        scan.work_left = scan.work_left.saturating_sub(out.spent);
+        scan.gaps.extend(out.gaps);
+        // One an indexed block can carry only leaves patterns, and addresses it names by their
+        // last octets: else no key is left to meet it.
+        let isolated = ctx.spec.isolates_feeds();
+        let octets = |r: &Reach| r.anchor().labels().all(|l| l.parse::<u8>().is_ok());
+        let (met, pending): (Vec<Pending>, Vec<Pending>) = out
+            .pending
+            .into_iter()
+            .partition(|p| isolated && matches!(Reach::of(&p.row.rule), Ok(Some(r)) if !octets(&r)));
+        scan.pending.extend(pending);
+        for p in met {
+            let ident = Identity::from_row(&p.row);
+            match p.into_found(true) {
+                Some(f) => ctx.findings.cancellers.push(f),
+                None => ctx.findings.cleared.push(ident),
             }
         }
         ctx.cancel = Some(scan);
@@ -1566,9 +1546,56 @@ fn scan_patterns(
             complete: complete && decided,
             own_name,
             sample,
+            own_key: None,
         });
     }
+    own_keys(c, view, &mut out.pending)?;
     Ok(out)
+}
+
+/// Finds the keyed blocks at the names that `pending` exception patterns spell out, and above them.
+fn own_keys(c: &rusqlite::Connection, view: &View<'_>, pending: &mut [Pending]) -> Result<()> {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for p in pending.iter() {
+        let mut key = spelled_key(&p.row.rule);
+        while let Some(k) = key {
+            key = k.rsplit_once('.').map(|(up, _)| up.to_string());
+            keys.insert(k);
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let (isolated, mut bad) = (view.spec.isolates_feeds(), 0u64);
+    let mut blocks = Vec::new();
+    for k in &keys {
+        blocks.extend(view.key_rules(c, k, &mut bad)?);
+    }
+    if isolated {
+        blocks = super::source::standing_rows(true, blocks);
+    }
+    blocks.retain(is_keyed_block);
+    let rows: Vec<&Row> = pending.iter().map(|p| &p.row).chain(&blocks).collect();
+    let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
+    let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
+    // With no work the scan looks at own names alone.
+    let report = scan(isolated, &rules, &feeds, 0);
+    let found: Vec<Option<String>> = (0..pending.len())
+        .map(|i| {
+            let first = report
+                .get(i)
+                .filter(|r| r.own_name)
+                .and_then(|r| r.sample.first());
+            let Some(block) = first.and_then(|b| rows.get(*b)) else {
+                return Ok(None);
+            };
+            Ok(render_sample(c, view, &[*block])?.pop())
+        })
+        .collect::<Result<_>>()?;
+    for (p, own_key) in pending.iter_mut().zip(found) {
+        p.own_key = own_key;
+    }
+    Ok(())
 }
 
 /// The IP ranges (`Kind::IpRange` blocks) an exception pattern step meets: one per feed, address
@@ -1584,6 +1611,13 @@ fn range_samples(ips: &[Row]) -> Vec<Row> {
         })
         .cloned()
         .collect()
+}
+
+/// A block the matcher meets through a key.
+fn is_keyed_block(r: &Row) -> bool {
+    matches!(r.rule.kind, Kind::Name | Kind::HostMapping | Kind::IpLiteral)
+        && !r.rule.is_exception()
+        && !r.rule.is_badfilter()
 }
 
 /// What a sweep step came to.
@@ -1619,11 +1653,6 @@ fn sweep_step(
     work: u64,
 ) -> Result<SweepOut> {
     let mut bad = 0u64;
-    let is_block = |r: &Row| {
-        matches!(r.rule.kind, Kind::Name | Kind::HostMapping | Kind::IpLiteral)
-            && !r.rule.is_exception()
-            && !r.rule.is_badfilter()
-    };
     let (blocks, next, fetched): (Vec<Row>, Option<SweepAt>, usize) = match &sweep.at {
         SweepAt::Changed(after) => {
             let keys = build.changed_after(after, sweep.page)?;
@@ -1637,7 +1666,7 @@ fn sweep_step(
                     blocks.extend(
                         view.key_rules_ordered(ord, k, &mut bad)?
                             .into_iter()
-                            .filter(is_block),
+                            .filter(is_keyed_block),
                     );
                 }
             }
@@ -1683,7 +1712,11 @@ fn sweep_step(
                     },
                 };
                 let fetched = rows.len();
-                break (rows.into_iter().filter(is_block).collect(), Some(next), fetched);
+                break (
+                    rows.into_iter().filter(is_keyed_block).collect(),
+                    Some(next),
+                    fetched,
+                );
             }
         }
     };
@@ -1693,7 +1726,7 @@ fn sweep_step(
         if let Ok(cancels) = view.badfilters(c, MAX_CANCELLERS, &mut bad)? {
             blocks.extend(cancels);
             blocks = super::source::standing_rows(true, blocks);
-            blocks.retain(is_block);
+            blocks.retain(is_keyed_block);
         }
     }
     let n = pats.len();
@@ -2684,6 +2717,7 @@ mod tests {
             row: row("@@/^ads\\./", "b"),
             count,
             complete,
+            own_key: None,
             own_name: false,
             sample: Vec::new(),
         };

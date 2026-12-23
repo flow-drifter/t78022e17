@@ -96,6 +96,9 @@ Most of what the scan finds are odd overlaps: `@@||ok.example^` can't exempt `ad
 rules meet at a name one of them names (`own_name`). Those lead the list and raise a warning; a feed
 with only the others raises an informational alert.
 
+The scan has a work limit. Whatever it stops before, it still checks each exception's own name, so
+one that stays blocked there is always marked and a manual save with one is always refused.
+
 A manual feed is held to the same rules. A save, or a change to the feed or a bundle, is refused
 when it would leave out an exception
 
