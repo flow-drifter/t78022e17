@@ -34,7 +34,7 @@ use picket_rules::Flags;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, effective_rich, resolve, resolve_by_feed};
 use picket_rules::compile::{KeyValue, Part, can_match_ip_text, covering_subs, is_subsumed};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
-use picket_rules::exclusion::{LocalExceptions, is_local_exception};
+use picket_rules::exclusion::{LocalExceptions, is_local_exception, next_left};
 use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission_of};
 use picket_rules::name::reverse_dotted;
@@ -177,10 +177,15 @@ pub fn rich_forms(
 ) {
     let exact = r.flags.exact().union(r.flags.subs_as_exact());
     let whole = |rich: Option<RichRule>| rich.map(|rr| RichRule { flags: exact, ..rr });
+    // An address or range that the feed exempts whole has no rule.
+    let has_range = || match (exceptions, r.level(), r.ip_range()) {
+        (Some(e), Some(level), Some(range)) if !r.is_rewrite() => next_left(e.exempt(level), range).is_some(),
+        (_, _, range) => range.is_some(),
+    };
     match r.key_kind() {
         Kind::Name | Kind::HostMapping | Kind::IpLiteral => {
             let literal = r.key_kind() == Kind::IpLiteral;
-            let ranged = whole(rich.clone().filter(|_| literal));
+            let ranged = whole(rich.clone().filter(|_| literal && has_range()));
             let key = if literal {
                 reverse_dotted(&r.key)
             } else {
@@ -193,7 +198,9 @@ pub fn rich_forms(
             left.iter().for_each(|rr| f(false, rr));
             ranged.iter().for_each(|rr| f(true, rr));
         }
-        Kind::IpRange => whole(rich).iter().for_each(|rr| f(true, rr)),
+        Kind::IpRange => whole(rich.filter(|_| has_range()))
+            .iter()
+            .for_each(|rr| f(true, rr)),
         Kind::Pattern | Kind::Regex if !exceptions.is_some_and(|e| e.cancels_pattern(r)) => {
             let held = rich.filter(|_| r.pattern_spec().is_some());
             whole(held).iter().for_each(|rr| f(false, rr));

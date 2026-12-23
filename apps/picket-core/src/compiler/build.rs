@@ -500,7 +500,7 @@ impl BuildJob {
                 match super::assemble::step(&cx, ctx, stage).await {
                     Ok(Some(next)) => Phase::Assemble(next),
                     Ok(None) => Phase::Commit,
-                    // Beside the rules of the previous version, which kept their places.
+                    // The rules that went still have their places in `rich.json`.
                     Err(e) if !fresh && matches!(e.downcast_ref(), Some(RichError::Limits)) => {
                         self.start_fresh()?
                     }
@@ -889,12 +889,10 @@ impl BuildJob {
             ctx.mode = Mode::Full;
         }
         ctx.state.exceptions_left_out.clone_from(&wide.too_many.feeds);
-        // Where the rules with conditions are cut moves with any change before it, and the rules that
-        // come in or go are anywhere. The previous version's fill `rich.json`: there is no room for
-        // others beside them.
+        // So does moving the place where the rules with conditions are cut, for those between.
         let cut = wide.rich_cut.as_ref().map(|cut| format!("{cut:?}"));
-        if ctx.mode != Mode::Fresh && ctx.state.rich_cut != cut {
-            return self.start_fresh();
+        if ctx.mode == Mode::Incremental && ctx.state.rich_cut != cut {
+            ctx.mode = Mode::Full;
         }
         ctx.state.rich_cut = cut;
         ctx.order = wide.exact_orders.then(|| OrderPass {
@@ -1892,6 +1890,7 @@ impl WidePass {
     /// The expansion of the candidates' entities within the cap, and the inputs.
     fn finish(&mut self) -> (BundleWide, HashSet<source::OrderKey>) {
         let mut candidates = std::mem::take(&mut self.candidates);
+        candidates.retain(|(order, _)| self.rich_cut.as_ref().is_none_or(|cut| order < cut));
         let (entities, refused) = compile::expand_entities(crate::psl::rules_list(), &mut candidates);
         (
             BundleWide {
@@ -2195,12 +2194,13 @@ fn above_pass(
         let was = old.map(|o| (o.part, picket_bundle::Value::from_stored(o.value).flags()));
         if covers(was) != covers(new) {
             wider.insert(key);
-        } else if [was, new]
-            .iter()
-            .flatten()
-            .any(|(_, f)| f.contains(Flags::HAS_RICH))
+        } else if was != new
+            || [was, new]
+                .iter()
+                .flatten()
+                .any(|(_, f)| f.contains(Flags::HAS_RICH))
         {
-            // A plain block carries no exclusion, so it is as it was.
+            // A plain block carries no exclusion: with the same flags it is as it was.
             above.alone.push(key);
         }
     }

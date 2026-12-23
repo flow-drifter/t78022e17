@@ -26,7 +26,7 @@ use picket_api::edge_config::LookupAttachment;
 use picket_rules::{BundleMatcher, Outcome, QueryCtx, Rule};
 
 use crate::compiler::compile::LeftOutRules;
-use crate::compiler::source::{Row, View, matcher_by_feed};
+use crate::compiler::source::{LocalByFeed, Row, View, cuts, matcher_by_feed};
 use crate::compiler::spec::{self, Runs, Spec};
 use crate::compiler::store;
 use crate::config::Model;
@@ -102,6 +102,8 @@ struct Patterns {
     feeds: Arc<[u32]>,
     /// What the bundle's build leaves out, and which patterns that is.
     past: LeftOutRules,
+    /// Its feeds' own exceptions.
+    local: Option<LocalByFeed>,
     left_out: HashSet<usize>,
     matcher: Option<Arc<BundleMatcher>>,
 }
@@ -173,7 +175,8 @@ pub fn in_bundle(
         None => {
             let p = match view.patterns(c, MAX_PATTERNS, &mut bad)? {
                 Ok(rows) => {
-                    let past = LeftOutRules::of(&view, c, None)?;
+                    let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
+                    let past = LeftOutRules::of(&view, c, local.as_ref())?;
                     let left_out = past.left_out(spec.purpose, &rows);
                     let (feeds, p): (Vec<u32>, Vec<Rule>) =
                         rows.into_iter().map(|r| (r.order.position, r.rule)).unzip();
@@ -189,6 +192,7 @@ pub fn in_bundle(
                         rules: p.into(),
                         feeds: feeds.into(),
                         past,
+                        local,
                         left_out,
                         matcher,
                     })
@@ -232,6 +236,11 @@ pub fn in_bundle(
     } else {
         let mut left_out = patterns.past.left_out(spec.purpose, &keyed);
         left_out.extend(patterns.left_out.iter().map(|i| keyed.len().saturating_add(*i)));
+        let cut = patterns
+            .local
+            .as_ref()
+            .map(|l| cuts(l, &keyed))
+            .unwrap_or_default();
         let (mut feeds, mut rules): (Vec<u32>, Vec<Rule>) =
             keyed.into_iter().map(|r| (r.order.position, r.rule)).unzip();
         rules.extend(patterns.rules.iter().cloned());
@@ -239,6 +248,7 @@ pub fn in_bundle(
         matcher_by_feed(spec.purpose, rules, &feeds)
             .with_regex_budget(spec.pattern_budget)
             .with_rules_left_out(left_out)
+            .with_cuts(cut)
             .with_public_suffix_list(crate::psl::rules_list())
             .match_dotted(name, &ctx)
     };

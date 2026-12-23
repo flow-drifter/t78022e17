@@ -148,8 +148,9 @@ out, in later feeds too, and every block that would carry exclusions keeps whole
 An alert gives the number for each feed.
 
 The place depends on the bundle's rules alone, so the build, replay, explain, previews, warning checks
-and lookup scopes each find the same one (`compiler/rich_cut.rs`). When it moves, the next build is a
-fresh one: the rules that come in don't fit beside those of the previous version.
+and lookup scopes each find the same one (`compiler/rich_cut.rs`). When it moves, the next build
+compares every key. Rules that go keep their places in `rich.json` until others take them. A build that
+leaves too many such places starts again as a fresh one.
 
 ### Broad blocks
 

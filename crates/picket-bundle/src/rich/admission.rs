@@ -1,7 +1,7 @@
 //! Which of a bundle's rules with conditions `rich.json` holds.
 //!
-//! [`RichBuilder::to_bytes`] refuses a segment past its limits, which would stop the whole bundle for
-//! one list. The compiler therefore asks [`RichAdmission`] first: it holds the distinct rules in
+//! [`super::RichBuilder::to_bytes`] refuses a segment past its limits, which would stop the whole bundle
+//! for one list. The compiler therefore asks [`RichAdmission`] first: it holds the distinct rules in
 //! bundle order while they fit, and leaves out every rule from the first that doesn't
 //! ([`RichAdmission::cut`]), as pattern admission does. The cut depends on the bundle's rules alone,
 //! not on the order they are offered in, so whoever decides from those rules finds the same one.
