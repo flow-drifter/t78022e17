@@ -415,9 +415,9 @@ impl<'a> View<'a> {
     }
 
     /// Every pattern and regex rule that `patterns.bin` can hold, and the `$badfilter` rules targeting
-    /// one. `Err(cap)` when there are more than `cap` or [`MAX_PATTERN_ROWS`]; `cap` counts a pattern
-    /// that several feeds list once, as the bundle holds it. A feed-local exception is none of them, as
-    /// blocks carry it, nor is a `$badfilter` rule on one.
+    /// one. `Err(cap)` when there are more than `cap` or [`MAX_PATTERN_ROWS`]; `cap` counts what the bundle
+    /// can hold ([`Self::are_within`]). A feed-local exception is none of them, as blocks carry it, nor is
+    /// a `$badfilter` rule on one.
     pub fn patterns(
         &self,
         c: &Connection,
@@ -430,14 +430,21 @@ impl<'a> View<'a> {
         Ok(rows.ok().filter(|rows| self.are_within(rows, cap)).ok_or(cap))
     }
 
-    /// True when the pattern rules `rows`, in bundle order, are at most `cap` without their copies.
+    /// True when the bundle holds at most `cap` patterns of `rows`, in bundle order: one that several feeds
+    /// list once, and none that `$badfilter` rules remove, nor those rules but for the ones that rewrite.
     fn are_within(&self, rows: &[Row], cap: usize) -> bool {
         rows.len() <= cap || {
             let isolates = self.spec.isolates_feeds();
             let effects = badfilter_effects(isolates, rows);
-            let rules = rows.iter().map(|r| &r.rule);
-            let copies = pattern_copies(self.spec.rules_action(), isolates, rules, &effects);
-            rows.len().saturating_sub(copies.len()) <= cap
+            let rules = rows.iter().map(|r| &r.rule).zip(effects);
+            let (left, effects): (Vec<&Rule>, Vec<_>) = rules
+                .filter(|(r, effect)| match r.is_badfilter() {
+                    true => r.is_rewrite(),
+                    false => !matches!(effect, BadfilterEffect::Removed { .. }),
+                })
+                .unzip();
+            let copies = pattern_copies(self.spec.rules_action(), isolates, left.iter().copied(), &effects);
+            left.len().saturating_sub(copies.len()) <= cap
         }
     }
 

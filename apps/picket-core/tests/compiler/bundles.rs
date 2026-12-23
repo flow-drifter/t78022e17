@@ -4635,3 +4635,35 @@ async fn patterns_two_feeds_share_count_once_for_the_limit() {
         "more than 65536 pattern rules; the build is refused"
     );
 }
+
+/// The limit on patterns counts those the bundle holds: neither a `$badfilter` rule nor a pattern its own
+/// feed's rule removes. What another feed lists of the same stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn badfilter_rules_do_not_count_for_the_limit_on_patterns() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    // The patterns removed and those left are each within the limit, but not together.
+    let n = picket_core::compiler::build::MAX_PATTERN_RULES / 2 + 1;
+    let own: String = (0..n)
+        .map(|i| format!("||ads*.n{i}.test^\n||ads*.n{i}.test^$badfilter\n||ads*.m{i}.test^\n"))
+        .collect();
+    lists.set(&c, "pa", &own).await;
+    lists.set(&c, "pb", "||ads*.n0.test^\n||second.example^\n").await;
+    let feeds = json!([{"feed": "pa"}, {"feed": "pb"}]);
+    let def = json!({"id": "bf", "name": "bf", "feeds": feeds});
+    put_entity(&c, "bundles", "bf", def).await;
+    let head = build(&c, "bf").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    assert_eq!(b.patterns().patterns.len(), n + 1);
+    for (name, blocked) in [
+        ("ads1.n0.test", true),
+        ("ads1.n1.test", false),
+        ("ads1.m1.test", true),
+        ("second.example", true),
+    ] {
+        assert_eq!(decide(&b, &pages, &Q::name(name)) == "block", blocked, "{name}");
+        let (st, v) = get(&c, &format!("/bundles/bf/explain?name={name}&head={head}")).await;
+        assert_eq!(st, 200, "{v}");
+        assert_eq!(v["outcome"] == "block", blocked, "{name}: {v}");
+    }
+}
