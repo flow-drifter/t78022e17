@@ -465,6 +465,10 @@ export function mockApi(routes: Route[] = []) {
     if (req.method === "GET" && (path === "/unifi/clients" || path === "/unifi/devices")) {
       return respond(200, []);
     }
+    // Every feed page and editor shows what uses the feed.
+    if (req.method === "GET" && /^\/feeds\/[^/]+\/uses$/.test(path)) {
+      return respond(200, { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], other_bundles: [] });
+    }
     // The shell's startup reads: a signed-in browser and its local account preferences.
     if (req.method === "GET" && path === "/session") {
       return respond(200, { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" });

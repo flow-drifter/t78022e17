@@ -14,6 +14,7 @@
 //! | `GET feed-providers/{id}/resolved`, `POST download-modules/{module}/resolve` | a provider's intent, what it inherits and runs with, each field's source (#70, [`live`]) |
 //! | `GET feeds/{id}/resolved`, `POST feed-drafts/resolve` | the same for a feed |
 //! | `GET feed-status`, `GET feeds/{id}/status` | every feed's status; one feed's status, metrics and learned schedule |
+//! | `GET feeds/{id}/uses` | whom the feed blocks and allows for, and the lookup providers its names are sent to or kept from |
 //! | `GET feeds/{id}/runs`, `GET feeds/{id}/runs/{run}` | run history, a run's result (counts, parse errors, policy drops) |
 //! | `POST feeds/{id}/parser-replay` | approve or retry reading the accepted file with a new parser |
 //! | `GET feeds/{id}/checks` | check history |
@@ -350,6 +351,16 @@ async fn feed_status(
 ) -> ApiResult<Json<FeedStatus>> {
     let def = def_of(&s, &id).await?;
     Ok(Json(status_of(&s, &def).await?))
+}
+
+async fn feed_uses(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Json<super::uses::FeedUses>> {
+    let model = s.config.model().await?;
+    let def = model.feeds.get(&id);
+    let def = def.ok_or_else(|| ApiError::not_found(format!("no feed {id:?}")))?;
+    Ok(Json(super::uses::of(&model, def)))
 }
 
 async fn all_status(
@@ -1651,6 +1662,16 @@ pub fn routes() -> Routes {
             )
             .ok::<FeedStatus>(),
             feed_status,
+        )
+        .route(
+            Op::get(
+                "/feeds/{id}/uses",
+                "getFeedUses",
+                "What uses the feed, by effect: the profiles it blocks or allows for, and the lookup providers its names are sent to or kept from",
+                "feeds",
+            )
+            .ok::<super::uses::FeedUses>(),
+            feed_uses,
         )
         .route(
             Op::get("/feeds/{id}/runs", "listFeedRuns", "The feed's runs, newest first; with from and to, those downloaded (else confirmed or applied) in the range", "feeds")

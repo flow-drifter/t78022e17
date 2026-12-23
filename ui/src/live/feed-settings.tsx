@@ -50,6 +50,7 @@ import {
   type IntentBaseline,
   type IntentConflict,
 } from "./intent-conflict";
+import { FeedUsesSummary } from "./feed-uses";
 import { useLiveSession } from "./provider";
 import { EntityConflictBanner } from "./references";
 import { mapWriteError } from "./write-feedback";
@@ -1843,6 +1844,7 @@ export function FeedSettingsTab({
           <p>{errorMessage(resolvedQuery.error)}</p>
         </Note>
       )}
+      <FeedUsesSummary feed={feed} go={go} />
       {resolvedQuery.data && (
         <FeedSettingsForm
           feed={feed}

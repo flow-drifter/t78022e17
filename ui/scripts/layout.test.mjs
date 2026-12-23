@@ -1367,6 +1367,18 @@ async function installLiveCoreStub(
       if (!status) return json(404, { error: { code: "not_found", message: "feed status not found" } });
       return json(200, status);
     }
+    if (apiPath.startsWith("/feeds/") && apiPath.endsWith("/uses") && req.method() === "GET") {
+      const bundles = ["core-block"];
+      const profiles = ["default", "children", "guests", "home-office", "television"];
+      return json(200, {
+        blocks: profiles.map((profile) => ({ profile, bundles })),
+        trials: [],
+        allows: [],
+        sent_to: [{ provider: "domain-reputation", profiles, bundles }],
+        kept_from: [],
+        other_bundles: ["reference-of-shared-infrastructure"],
+      });
+    }
     if (apiPath.startsWith("/feeds/") && apiPath.endsWith("/summaries") && req.method() === "GET") {
       const id = decodeURIComponent(apiPath.slice("/feeds/".length, -"/summaries".length));
       return json(200, data.feedSummaries[id] ?? []);

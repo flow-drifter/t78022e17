@@ -96,6 +96,7 @@ pub mod testkit;
 pub mod transfer;
 pub mod types;
 pub mod upkeep;
+pub mod uses;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

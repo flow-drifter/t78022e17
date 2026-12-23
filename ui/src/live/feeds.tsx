@@ -41,7 +41,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { ruleReach } from "@/features/bundles/rule";
-import { bundlesOf, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
+import { feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
@@ -90,6 +90,7 @@ import {
   FeedPendingUpdateBanner,
 } from "./feed-history";
 import { FeedSettingsTab } from "./feed-settings";
+import { FeedUsesSummary } from "./feed-uses";
 import type { TrackedManualSave } from "./manual-file";
 import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
@@ -1301,64 +1302,11 @@ function FeedPendingActions({
   );
 }
 
-function FeedUsedBundlesSection({
-  bundles,
-  usedBundles,
-  bundlesPending,
-  bundlesError,
-  onRetryBundles,
-  go,
-}: Readonly<{
-  bundles: readonly BundleDef[] | undefined;
-  usedBundles: readonly BundleDef[];
-  bundlesPending: boolean;
-  bundlesError: unknown;
-  onRetryBundles: () => void;
-  go: Go;
-}>) {
-  let body;
-  if (bundlesPending && bundles === undefined) {
-    body = <p className="muted">Loading bundle membership…</p>;
-  } else if (bundlesError != null && bundles === undefined) {
-    body = (
-      <Note
-        severity="warning"
-        title="Could not load bundle membership"
-        action={
-          <button type="button" className="text-link" onClick={onRetryBundles}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(bundlesError)}</p>
-      </Note>
-    );
-  } else if (usedBundles.length === 0) {
-    body = <p className="muted">No bundle uses this feed.</p>;
-  } else {
-    body = usedBundles.map((b) => (
-      <LinkRow
-        key={b.id}
-        go={go}
-        page="bundles"
-        id={b.id ?? ""}
-        label={escapeControl(b.name || b.id || "")}
-        meta={b.trial_profile ? "Trial" : (b.purpose ?? "block")}
-      />
-    ));
-  }
-  return <Section title="Bundles using this feed">{body}</Section>;
-}
-
 function FeedOverviewTab({
   feed,
   status,
   statusError,
   onRetryStatus,
-  bundles,
-  bundlesPending,
-  bundlesError,
-  onRetryBundles,
   go,
   onInspectRun,
 }: Readonly<{
@@ -1366,10 +1314,6 @@ function FeedOverviewTab({
   status: FeedStatus | undefined;
   statusError: unknown;
   onRetryStatus: () => void;
-  bundles: readonly BundleDef[] | undefined;
-  bundlesPending: boolean;
-  bundlesError: unknown;
-  onRetryBundles: () => void;
   go: Go;
   onInspectRun: (runId: number) => void;
 }>) {
@@ -1378,7 +1322,6 @@ function FeedOverviewTab({
 
   const state = feedState(feed, status);
   const pending = status?.pending_update;
-  const usedBundles = bundles ? bundlesOf(feed.id, [...bundles]) : [];
   const relatedAlert = pending
     ? (openAlertsQuery.data ?? []).find((a) => matchesHeldUpdateAlert(a, feed.id, pending.run))
     : undefined;
@@ -1461,14 +1404,7 @@ function FeedOverviewTab({
         <ActiveMatchKindsSection counts={status.active_by_kind} originalSignatures={status.original_signatures} />
       )}
 
-      <FeedUsedBundlesSection
-        bundles={bundles}
-        usedBundles={usedBundles}
-        bundlesPending={bundlesPending}
-        bundlesError={bundlesError}
-        onRetryBundles={onRetryBundles}
-        go={go}
-      />
+      <FeedUsesSummary feed={feed} go={go} />
 
       <DailySummariesSection feedId={feed.id} />
     </>
@@ -1847,7 +1783,7 @@ function FeedRecordsTab({
             <Pencil size={14} /> {effectiveViewMode === "lines" ? "Accepted records" : "Edit rules & comments"}
           </button>
         )}
-        {!feed.provider && <ManualFileEditorPanel feed={feed} status={status} onSaved={onSaved} />}
+        {!feed.provider && <ManualFileEditorPanel feed={feed} status={status} onSaved={onSaved} go={go} />}
         <ImportFeedPanel feed={feed} go={go} />
         <button
           type="button"
@@ -1884,14 +1820,17 @@ function FeedRecordsTab({
       <FeedExportStatusBanners sizeWarning={sizeWarning} exporter={exporter} />
 
       {effectiveViewMode === "lines" ? (
-        <ManualLinesEditor
-          key={feed.id}
-          feed={feed}
-          status={status}
-          search={search}
-          onSaved={onSaved}
-          onDirtyChange={setLinesDirty}
-        />
+        <>
+          <FeedUsesSummary feed={feed} go={go} />
+          <ManualLinesEditor
+            key={feed.id}
+            feed={feed}
+            status={status}
+            search={search}
+            onSaved={onSaved}
+            onDirtyChange={setLinesDirty}
+          />
+        </>
       ) : (
         <>
           {isSuricata && (
@@ -2027,10 +1966,6 @@ export function LiveFeedInspector({
             status={statusQuery.data}
             statusError={statusQuery.error}
             onRetryStatus={() => void statusQuery.refetch()}
-            bundles={bundlesQuery.data}
-            bundlesPending={bundlesQuery.isPending}
-            bundlesError={bundlesQuery.error}
-            onRetryBundles={() => void bundlesQuery.refetch()}
             go={go}
             onInspectRun={(runId) => {
               setSelectedRun({ feedId: feed.id, runId });
