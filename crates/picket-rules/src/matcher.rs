@@ -20,6 +20,7 @@
 //! matched-rule order ([`crate::order`]), not list order; the compiler stores each rewrite rule's
 //! [`crate::order::MatchOrder`] in `rich.json`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -174,6 +175,8 @@ struct PatternEntry {
     spec: PatternSpec,
     /// An exception (`@@`): admitted before every block pattern (#153 §6.7).
     allow: bool,
+    /// The entry this one repeats ([`pattern_copies`]).
+    copy_of: Option<usize>,
 }
 
 /// The default memory budget for compiled pattern regexes (core.md §6: patterns compiled lazily,
@@ -209,8 +212,10 @@ pub fn pattern_cost(regex: &str) -> Option<usize> {
 /// [`BundleMatcher`]'s regex cache, without keeping the regexes).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PatternAdmission {
-    /// Resident patterns, in bundle order: (rule index, [`pattern_cost`]).
+    /// Resident patterns, in bundle order: (rule index, [`pattern_cost`]). Of equal ones the first.
     pub resident: Vec<(usize, usize)>,
+    /// The other resident ones and the first each repeats ([`pattern_copies`]), in bundle order.
+    pub copies: Vec<(usize, usize)>,
     /// Patterns past the budget: they match nothing (rule indices, bundle order).
     pub over_budget: Vec<usize>,
     /// Patterns whose regex doesn't build (over the NFA limit), among those tried: they match
@@ -218,27 +223,112 @@ pub struct PatternAdmission {
     pub too_large: Vec<usize>,
 }
 
+impl PatternAdmission {
+    /// Adds the patterns of `copies` ([`pattern_copies`]), each decided as the first it repeats.
+    pub fn with_copies(mut self, copies: &HashMap<usize, usize>) -> PatternAdmission {
+        let resident: HashSet<usize> = self.resident.iter().map(|r| r.0).collect();
+        self.copies = copies
+            .iter()
+            .filter(|(_, first)| resident.contains(first))
+            .map(|(i, first)| (*i, *first))
+            .collect();
+        self.copies.sort_unstable();
+        for left_out in [&mut self.over_budget, &mut self.too_large] {
+            let firsts: HashSet<usize> = left_out.iter().copied().collect();
+            left_out.extend(copies.iter().filter(|c| firsts.contains(c.1)).map(|c| *c.0));
+            left_out.sort_unstable();
+        }
+        self
+    }
+}
+
+/// Everything that makes a pattern the same entry of the bundle as another.
+#[derive(PartialEq, Eq, Hash)]
+struct PatternIdentity<'a> {
+    kind: Kind,
+    source: &'a str,
+    matches_nothing: bool,
+    flags: Flags,
+    conditions: Option<RichRule>,
+    /// The number of its list of suppressors; 0 for none.
+    unless: usize,
+}
+
+/// The patterns among `rules` (in bundle order) that repeat an earlier one: the same text, flags and
+/// conditions, those `$badfilter` rules add included (`effects`). The bundle holds such a pattern once
+/// and charges it once, for the first. A pattern that a `$badfilter` rule or an exception of its own
+/// feed cancels takes its place in the order too, so a copy in another feed is decided as if both
+/// stood. A rewrite has an order of its own and repeats none. `by_feed` as for
+/// [`pattern_admission_of`].
+pub fn pattern_copies<'a>(
+    purpose: BundlePurpose,
+    by_feed: bool,
+    rules: impl IntoIterator<Item = &'a Rule>,
+    effects: &'a [BadfilterEffect],
+) -> HashMap<usize, usize> {
+    // The targets of one `$badfilter` rule share a list, which can be long: each is compared once.
+    let mut lists: HashMap<&[Suppressor], usize> = HashMap::new();
+    let mut known: HashMap<*const Suppressor, usize> = HashMap::new();
+    let mut firsts: HashMap<PatternIdentity<'_>, usize> = HashMap::new();
+    let mut copies = HashMap::new();
+    for (i, r) in rules.into_iter().enumerate() {
+        if !is_pattern(purpose, by_feed, r) || r.is_rewrite() {
+            continue;
+        }
+        let id = PatternIdentity {
+            kind: r.kind,
+            source: &r.key,
+            matches_nothing: r.spec.matches_nothing,
+            flags: r.flags.exact().union(r.flags.subs_as_exact()),
+            conditions: r.rich(),
+            unless: match effects.get(i) {
+                Some(BadfilterEffect::Suppressed { unless, .. }) => {
+                    *known.entry(unless.as_ptr()).or_insert_with(|| {
+                        let next = lists.len().saturating_add(1);
+                        *lists.entry(unless).or_insert(next)
+                    })
+                }
+                _ => 0,
+            },
+        };
+        match firsts.entry(id) {
+            Entry::Occupied(first) => {
+                copies.insert(i, *first.get());
+            }
+            Entry::Vacant(first) => {
+                first.insert(i);
+            }
+        }
+    }
+    copies
+}
+
 /// The reference matcher's pattern admission for `rules` (in bundle order) under `budget`: what
 /// [`BundleMatcher::patterns_over_budget`] and [`BundleMatcher::patterns_too_large`] report, plus
 /// each resident pattern's cost. picket-bundle's compiler drops exactly the patterns this drops,
 /// so the edge never holds a pattern core doesn't run, nor the reverse.
 pub fn pattern_admission(purpose: BundlePurpose, rules: &[Rule], budget: usize) -> PatternAdmission {
-    pattern_admission_of(purpose, rules, false, budget)
+    pattern_admission_of::<()>(purpose, rules, None, budget)
 }
 
-/// [`pattern_admission`]; `by_feed`: of a block bundle's rules as [`BundleMatcher::by_feed`] takes
+/// [`pattern_admission`]; `feeds`: of a block bundle's rules as [`BundleMatcher::by_feed`] takes
 /// them, whose exceptions are not among its patterns.
-pub fn pattern_admission_of(
+pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
     purpose: BundlePurpose,
     rules: &[Rule],
-    by_feed: bool,
+    feeds: Option<&[F]>,
     budget: usize,
 ) -> PatternAdmission {
+    let effects = match feeds {
+        Some(feeds) => resolve_by_feed(rules, feeds),
+        None => resolve(rules),
+    };
+    let copies = pattern_copies(purpose, feeds.is_some(), rules, &effects);
     let patterns: Vec<PatternEntry> = rules
         .iter()
         .enumerate()
-        .filter(|(_, r)| !by_feed || !is_local_exception(r))
-        .filter_map(|(i, r)| pattern_entry(purpose, i, r))
+        .filter(|(i, r)| is_pattern(purpose, feeds.is_some(), r) && !copies.contains_key(i))
+        .filter_map(|(i, r)| pattern_entry(i, r))
         .collect();
     let mut failed = HashSet::new();
     let (resident, over) = admit_in_order(
@@ -255,30 +345,31 @@ pub fn pattern_admission_of(
             .into_iter()
             .filter_map(|(pi, (), c)| rule(pi).map(|r| (r, c)))
             .collect(),
+        copies: Vec::new(),
         over_budget: over.into_iter().filter_map(rule).collect(),
         too_large,
     }
+    .with_copies(&copies)
 }
 
-/// The pattern a rule gives the reference matcher, if any (the filter [`BundleMatcher::new`]
-/// applies).
-fn pattern_entry(purpose: BundlePurpose, i: usize, r: &Rule) -> Option<PatternEntry> {
-    if r.kind.is_browser() || r.rule_type == RuleType::Browser {
-        return None;
-    }
-    if purpose == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
-        return None;
-    }
-    if r.is_badfilter() && !r.is_rewrite() {
-        return None;
-    }
-    if !matches!(r.key_kind(), Kind::Pattern | Kind::Regex) {
-        return None;
-    }
+/// True for a rule that is a pattern of the reference matcher (the filter [`BundleMatcher::new`]
+/// applies). `by_feed` as for [`pattern_admission_of`]: a block carries a feed-local exception.
+pub fn is_pattern(purpose: BundlePurpose, by_feed: bool, r: &Rule) -> bool {
+    !r.kind.is_browser()
+        && r.rule_type != RuleType::Browser
+        && (purpose != BundlePurpose::LookupScope || r.rule_type == RuleType::Dns)
+        && (!r.is_badfilter() || r.is_rewrite())
+        && matches!(r.key_kind(), Kind::Pattern | Kind::Regex)
+        && !(by_feed && is_local_exception(r))
+}
+
+/// The entry of rule `i`, one that [`is_pattern`].
+fn pattern_entry(i: usize, r: &Rule) -> Option<PatternEntry> {
     r.pattern_spec().map(|spec| PatternEntry {
         rule: i,
         spec,
         allow: r.is_exception(),
+        copy_of: None,
     })
 }
 
@@ -288,8 +379,8 @@ fn pattern_entry(purpose: BundlePurpose, i: usize, r: &Rule) -> Option<PatternEn
 /// build cost nothing and are skipped; each other one is built (`build` gives it and its cost, or
 /// `None` when it doesn't build, which records it in `failed`) and kept while the total fits
 /// `limit`; at the first that doesn't, it and every later pattern in that order are over the
-/// budget (not built). Returns the resident patterns (index, built value, cost) and those over the
-/// budget, each in bundle order.
+/// budget (not built). One that repeats an earlier one is passed over. Returns the resident patterns
+/// (index, built value, cost) and those over the budget, each in bundle order.
 fn admit_in_order<T>(
     patterns: &[PatternEntry],
     limit: usize,
@@ -306,7 +397,7 @@ fn admit_in_order<T>(
         .filter(|(_, p)| p.allow)
         .chain(patterns.iter().enumerate().filter(|(_, p)| !p.allow));
     for (pi, p) in order {
-        if p.spec.matches_all || failed.contains(&pi) {
+        if p.spec.matches_all || p.copy_of.is_some() || failed.contains(&pi) {
             continue;
         }
         if full {
@@ -718,7 +809,10 @@ impl BundleMatcher {
             .map(|r| r.is_badfilter().then(|| Suppressor::of(r)))
             .collect();
         let mut keyed: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut patterns = Vec::new();
+        let mut patterns: Vec<PatternEntry> = Vec::new();
+        let copies = pattern_copies(purpose, local.is_some(), &rules, &effects);
+        // Each pattern's entry, by its rule.
+        let mut entry_of: HashMap<usize, usize> = HashMap::new();
         let mut ip_rules = Vec::new();
         for (i, r) in rules.iter().enumerate() {
             if r.kind.is_browser() || r.rule_type == RuleType::Browser {
@@ -747,7 +841,9 @@ impl BundleMatcher {
                         continue;
                     }
                     // The same filter as `pattern_admission`, so both see one pattern list.
-                    if let Some(p) = pattern_entry(purpose, i, r) {
+                    if let Some(mut p) = pattern_entry(i, r) {
+                        p.copy_of = copies.get(&i).and_then(|first| entry_of.get(first)).copied();
+                        entry_of.insert(i, patterns.len());
                         patterns.push(p);
                     }
                 }
@@ -845,11 +941,7 @@ impl BundleMatcher {
     /// The rules whose regex is over the NFA limit ([`crate::analysis::NFA_SIZE_LIMIT`]) among
     /// those built (patterns past the budget aren't built): they match nothing either.
     pub fn patterns_too_large(&self) -> Vec<usize> {
-        self.dropped(|c| {
-            let mut v: Vec<usize> = c.failed.iter().copied().collect();
-            v.sort_unstable();
-            v
-        })
+        self.dropped(|c| c.failed.iter().copied().collect())
     }
 
     fn dropped(&self, f: impl Fn(&RegexCache) -> Vec<usize>) -> Vec<usize> {
@@ -860,9 +952,12 @@ impl BundleMatcher {
             return Vec::new();
         };
         c.admit(&self.patterns);
-        f(&c)
-            .into_iter()
-            .filter_map(|pi| self.patterns.get(pi).map(|p| p.rule))
+        let dropped: HashSet<usize> = f(&c).into_iter().collect();
+        self.patterns
+            .iter()
+            .enumerate()
+            .filter(|(pi, p)| dropped.contains(&p.copy_of.unwrap_or(*pi)))
+            .map(|(_, p)| p.rule)
             .collect()
     }
 
@@ -1179,6 +1274,8 @@ impl BundleMatcher {
             if !shortcut_present(p.spec.shortcut.as_deref(), text) || self.left_out.contains(&p.rule) {
                 continue;
             }
+            // Equal patterns share one regex.
+            let held = p.copy_of.unwrap_or(pi);
             let hit = if p.spec.matches_all {
                 true
             } else if let Some(provider) = &self.provider {
@@ -1192,7 +1289,7 @@ impl BundleMatcher {
                     .is_some_and(|src| provider.is_match(src, hay))
             } else {
                 let compiled = match self.regexes.lock() {
-                    Ok(mut c) => c.get(pi, &self.patterns),
+                    Ok(mut c) => c.get(held, &self.patterns),
                     Err(_) => None,
                 };
                 match compiled {
@@ -1211,7 +1308,7 @@ impl BundleMatcher {
                             Err(_) => (re.is_match(hay), 0),
                         };
                         if let Ok(mut c) = self.regexes.lock() {
-                            c.measured(pi, bytes);
+                            c.measured(held, bytes);
                         }
                         hit
                     }

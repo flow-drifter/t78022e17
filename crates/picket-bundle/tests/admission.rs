@@ -125,3 +125,140 @@ fn agreement_across_budgets() {
     assert!(built.pattern_fates.contains(&PatternFate::OverBudget));
     assert_eq!(built.pattern_fates.len(), c.patterns.len());
 }
+
+/// Compiles two feeds' rules as a block bundle at `budget` and loads it, with its reference.
+fn feeds_at_budget(
+    feeds: [&[String]; 2],
+    budget: usize,
+) -> (
+    picket_bundle::Bundle,
+    BundleMatcher,
+    picket_bundle::compile::Compiled,
+) {
+    let [a, b] = feeds.map(parse_rules);
+    let names: Vec<&str> = a.iter().map(|_| "a").chain(b.iter().map(|_| "b")).collect();
+    let rules: Vec<_> = a.into_iter().chain(b).collect();
+    let mut co = CompileOptions::new(BundlePurpose::Block, Some(psl()));
+    co.pattern_budget = budget;
+    co.feeds = Some(&names);
+    let c = compile_rules(&rules, &co);
+    let built = build(&c, &BuildOptions::new("adm", BundlePurpose::Block)).unwrap();
+    let pages = MemPages::default();
+    let b = load_bundle(&built.head_blob.bytes, &built.blobs, Some(&pages), budget).unwrap();
+    let r = BundleMatcher::by_feed(BundlePurpose::Block, rules, &names)
+        .with_public_suffix_list(psl())
+        .with_regex_budget(budget);
+    (b, r, c)
+}
+
+/// The outcome on both sides, which must be one: an edge finds nothing where the reference names the
+/// exception that cancelled a block.
+fn agreed(b: &picket_bundle::Bundle, r: &BundleMatcher, name: &str) -> Outcome {
+    let (got, want) = outcome_both(b, r, name);
+    let want = if want == Outcome::Exception {
+        Outcome::None
+    } else {
+        want
+    };
+    assert_eq!(got, want, "{name}");
+    got
+}
+
+/// What each of [`lines`] costs.
+fn cost_of_one() -> usize {
+    let spec = parse_rules(&lines(1))[0].pattern_spec().unwrap();
+    picket_rules::matcher::pattern_cost(&spec.regex.unwrap()).unwrap()
+}
+
+/// A list that two feeds have takes the room of one. What the second adds has the rest of the budget.
+#[test]
+fn a_pattern_two_feeds_list_is_charged_once() {
+    let ls = lines(40);
+    let one = cost_of_one();
+    // Room for 30 patterns: the 20 both list, the second feed's own ten.
+    let budget = (one * 30).div_ceil(3) * 4 + 4;
+    let second: Vec<String> = ls[..32].to_vec();
+    let (b, r, c) = feeds_at_budget([&ls[..20], &second], budget);
+    assert_eq!(b.patterns().patterns.len(), 30);
+    assert_eq!(b.patterns().patterns.over_budget(), 0);
+    assert_eq!(c.pattern_admission.resident.len(), 30);
+    assert_eq!(c.pattern_admission.copies.len(), 20);
+    assert_eq!(c.pattern_admission.over_budget, [50, 51]);
+    assert_eq!(r.patterns_over_budget(), [50, 51]);
+    for (i, want) in [(0, Outcome::Block), (29, Outcome::Block), (30, Outcome::None)] {
+        assert_eq!(agreed(&b, &r, &format!("ad{i:05}x.example")), want);
+    }
+    // Both feeds' rules are named for a name they block.
+    let m = r.match_dotted("ad00000x.example", &Default::default());
+    assert_eq!(m.matches.iter().map(|m| m.rule).collect::<Vec<_>>(), [0, 20]);
+}
+
+/// A feed's `$badfilter` rules and exceptions cancel its own copy of a pattern. The other feed's stays,
+/// also where the cancelled one comes first.
+#[test]
+fn cancelling_one_copy_leaves_the_other() {
+    let pattern = "/^ad00000[a-z]+\\./".to_string();
+    let plain = vec![pattern.clone()];
+    for cancel in [format!("{pattern}$badfilter"), format!("@@{pattern}")] {
+        let cancelled = vec![pattern.clone(), cancel.clone()];
+        for feeds in [[&cancelled[..], &plain[..]], [&plain[..], &cancelled[..]]] {
+            let (b, r, _) = feeds_at_budget(feeds, DEFAULT_BUDGET);
+            assert_eq!(b.patterns().patterns.len(), 1, "{cancel}");
+            assert_eq!(agreed(&b, &r, "ad00000x.example"), Outcome::Block, "{cancel}");
+        }
+        let (b, r, _) = feeds_at_budget([&cancelled, &cancelled], DEFAULT_BUDGET);
+        assert_eq!(b.patterns().patterns.len(), 0, "{cancel}");
+        assert_eq!(agreed(&b, &r, "ad00000x.example"), Outcome::None, "{cancel}");
+    }
+    // Cancelled for some queries only, a copy is another pattern.
+    let some = vec![pattern.clone(), format!("{pattern}$badfilter,dnstype=A")];
+    let (b, r, c) = feeds_at_budget([&some, &plain], DEFAULT_BUDGET);
+    assert_eq!(b.patterns().patterns.len(), 2);
+    assert_eq!(c.pattern_admission.resident.len(), 2);
+    assert_eq!(agreed(&b, &r, "ad00000x.example"), Outcome::Block);
+}
+
+/// Lists that share patterns with other flags and conditions, cancel some, and pass the budget at any
+/// place: compile, edge and reference keep the same.
+#[test]
+fn shared_patterns_agree_at_any_budget() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let one = cost_of_one();
+    for round in 0..150 {
+        let mut feed = || -> Vec<String> {
+            (0..12)
+                .map(|_| {
+                    let text = format!("/^ad{:05}[a-z]+\\./", below(8));
+                    match below(12) {
+                        0 => format!("{text}$badfilter"),
+                        1 => format!("{text}$badfilter,dnstype=A"),
+                        2 => format!("@@{text}"),
+                        3 => format!("{text}$important"),
+                        4 => format!("{text}$dnstype=A"),
+                        5 => format!("{text}$dnstype=AAAA"),
+                        6 => format!("{text}$dnsrewrite=192.0.2.1"),
+                        _ => text,
+                    }
+                })
+                .collect()
+        };
+        let (x, y) = (feed(), feed());
+        let budget = usize::try_from(1 + below(14)).unwrap() * one * 4 / 3 + 4;
+        let (b, r, c) = feeds_at_budget([&x, &y], budget);
+        assert_eq!(b.patterns().patterns.over_budget(), 0, "round {round}");
+        assert_eq!(
+            c.pattern_admission.over_budget,
+            r.patterns_over_budget(),
+            "round {round}"
+        );
+        for i in 0..8 {
+            agreed(&b, &r, &format!("ad{i:05}q.example"));
+        }
+    }
+}

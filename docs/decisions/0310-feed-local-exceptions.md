@@ -25,8 +25,8 @@ compiler in `picket-bundle`, the reference matcher and the edge all use it.
 
 ### Representation
 
-A rule in `rich.json` has a typed field, `except`, with five lists. Bundle `FORMAT` is 7 and
-`COMPILER_VERSION` is 8.
+A rule in `rich.json` has a typed field, `except`, with five lists. It came with bundle
+`FORMAT` 7 and `COMPILER_VERSION` 7.
 
 | List | Written | Exempts |
 | --- | --- | --- |

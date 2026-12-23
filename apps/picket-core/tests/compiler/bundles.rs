@@ -4172,3 +4172,97 @@ async fn restarted(c: Core) -> Core {
         session,
     }
 }
+
+/// Two feeds that list the same patterns take the room of one, in the build and wherever core decides
+/// as the edge does; and each feed's own `$badfilter` cancels only its own copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patterns_two_feeds_share_are_charged_once() {
+    let c = core().await;
+    let lines = |from: usize, to: usize| -> String {
+        (from..to).map(|i| format!("/^ad{i:05}[a-z]+\\./\n")).collect()
+    };
+    manual_feed(&c, "pa", json!({})).await;
+    manual_feed(&c, "pb", json!({})).await;
+    save(&c, "pa", &lines(0, 500)).await;
+    save(&c, "pb", "||plain.example^\n").await;
+    let feeds = json!([{"feed": "pa"}, {"feed": "pb"}]);
+    let def = json!({"id": "sp", "name": "sp", "pattern_budget_mib": 1, "feeds": feeds});
+    put_entity(&c, "bundles", "sp", def).await;
+    let head = build(&c, "sp").await.unwrap();
+    let kept = load(&c, &head).0.patterns().patterns.len();
+    assert!((20..480).contains(&kept), "{kept}");
+
+    // The first feed leaves room for ten more. The second lists its patterns too, then twenty new ones.
+    save(&c, "pa", &lines(0, kept - 10)).await;
+    save(
+        &c,
+        "pb",
+        &format!("/^ad00003[a-z]+\\./$badfilter\n{}", lines(0, kept + 10)),
+    )
+    .await;
+    let head = build(&c, "sp").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    assert_eq!(b.patterns().patterns.len(), kept);
+    assert_eq!(
+        load(&c, &head).2.segment("patterns.bin"),
+        reference_head(&c, "sp").await.segment("patterns.bin")
+    );
+    let alert = alert_of(&c, "bundle_guardrail:sp:patterns_over_budget").await;
+    assert_eq!(alert.details["count"], 10);
+    let reference = reference(&c, "sp").await;
+    for (i, blocked) in [
+        (0, true),
+        (3, true),
+        (kept - 1, true),
+        (kept, false),
+        (kept + 9, false),
+    ] {
+        let name = format!("ad{i:05}x.example");
+        let q = Q::name(&name);
+        assert_eq!(decide(&b, &pages, &q) == "block", blocked, "{name}");
+        assert_eq!(decide_ref(&reference, &q) == "block", blocked, "{name}");
+        let (_, v) = get(&c, &format!("/bundles/sp/explain?name={name}")).await;
+        assert_eq!(v["outcome"] == "block", blocked, "{name}: {v}");
+    }
+
+    // Replay leaves out the same, and names both feeds where both list a pattern past the cut.
+    save(&c, "pa", &lines(0, 500)).await;
+    // Cancelled for some queries, one of the second feed's is another pattern than the first feed's.
+    // Its last repeats one that is past the cut itself.
+    save(
+        &c,
+        "pb",
+        &format!(
+            "{}/^ad00004[a-z]+\\./$badfilter,dnstype=A\n{}",
+            lines(0, 5),
+            lines(499, 500)
+        ),
+    )
+    .await;
+    let head = build(&c, "sp").await.unwrap();
+    let entries = c.state.entries.clone();
+    let model = c.state.config.model().await.unwrap();
+    c.state
+        .db
+        .read(move |db| {
+            use picket_core::logs::replay;
+            let caches = replay::ReplayCaches::new(entries);
+            let v = replay::load_version(db, &caches.entries, "sp", &head, &model)?.unwrap();
+            let cut = caches.admission_cut(db, &v)?.unwrap();
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let rows = view.patterns(db, 10_000, &mut 0)?.unwrap();
+            let dropped = rows.iter().filter(|r| cut.drops(r));
+            // The second feed comes after the cut. Its first four patterns repeat the first feed's.
+            let of = |feed: &str| -> Vec<&str> {
+                let own = dropped
+                    .clone()
+                    .filter(|r| r.feed == feed && !r.rule.is_badfilter());
+                own.map(|r| r.rule.key.as_str()).collect()
+            };
+            assert_eq!(of("pa").len(), 500 - kept);
+            assert_eq!(of("pb"), [r"/^ad00004[a-z]+\./", r"/^ad00499[a-z]+\./"]);
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}

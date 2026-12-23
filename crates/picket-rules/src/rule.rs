@@ -583,7 +583,7 @@ pub struct Folded {
 }
 
 /// A wildcard or regex rule as `patterns.bin` holds it (bundles.md §4).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PatternSpec {
     /// The AdGuard pattern (`||ads*.example^`, `/regex/`).
     pub source: String,
