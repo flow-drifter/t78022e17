@@ -27,7 +27,7 @@ const require = createRequire(import.meta.url);
 const bin = path.join(path.dirname(require.resolve('addons-linter')), '..', 'bin', 'addons-linter');
 const r = spawnSync(
   process.execPath,
-  [bin, dir, '--self-hosted', '--output', 'json'],
+  ['--import', new URL('./linter-domutils.mjs', import.meta.url).href, bin, dir, '--self-hosted', '--output', 'json'],
   // No update check: the lint runs offline.
   { encoding: 'utf8', maxBuffer: 16 << 20, env: { ...process.env, NO_UPDATE_NOTIFIER: '1' } },
 );
