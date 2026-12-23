@@ -651,6 +651,16 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     let own = "*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp -m udp --dport 53 -j REDIRECT --to-ports 20201\nCOMMIT\n";
     g.b.set_table(Family::V4, TableName::Nat, own);
     assert_eq!(left(&g.b), Ok(false));
+    // So does its content filter, to a listener on the gateway.
+    g.b.st().addrs.push(IfAddr {
+        ifname: "lo".into(),
+        addr: ip("127.0.0.1"),
+        prefix: 8,
+    });
+    let filter = fx("ucgf-6.0.19/nat-dnsfilter-active.rules");
+    assert!(filter.contains("--to-destination 127.0.0.1:1053"));
+    g.b.set_table(Family::V4, TableName::Nat, &filter);
+    assert_eq!(left(&g.b), Ok(false));
     // Somebody else's redirect is no reason to wait.
     g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.9:5335"));
     assert_eq!(left(&g.b), Ok(false));
