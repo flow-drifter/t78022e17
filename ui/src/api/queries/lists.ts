@@ -74,6 +74,14 @@ export function useFeedStatus(id: string | undefined, opts?: { enabled?: boolean
   });
 }
 
+/** What uses a feed, by effect: profiles and lookup providers. */
+export function useFeedUses(id: string) {
+  return useQuery({
+    queryKey: qk.feedUses(id),
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/uses", { params: { path: { id } }, signal })),
+  });
+}
+
 export function useFeedRuns(
   id: string | undefined,
   query?: QueryParams<"listFeedRuns">,

@@ -4453,6 +4453,39 @@ export type FeedStatusPage = {
 };
 
 /**
+ * `GET feeds/{id}/uses`.
+ */
+export type FeedUses = {
+    /**
+     * Profiles that allow what its rules match.
+     */
+    allows: Array<ProfileUse>;
+    /**
+     * Profiles that block what the feed's rules match.
+     */
+    blocks: Array<ProfileUse>;
+    /**
+     * Lookup providers that leave out a bundle that holds the feed: a name it matches is not
+     * looked up there, also where it is in a bundle of `sent_to`.
+     */
+    kept_from: Array<ProviderUse>;
+    /**
+     * The other bundles that hold the feed: reference data, rules files, and those no profile uses
+     * or that take none of its rules.
+     */
+    other_bundles: Array<string>;
+    /**
+     * Lookup providers limited to bundles that hold the feed: a name it matches can be sent to
+     * them, unless a list decides it first or another limit leaves it out.
+     */
+    sent_to: Array<ProviderUse>;
+    /**
+     * Profiles that have the feed on trial: matches are counted, nothing is blocked.
+     */
+    trials: Array<ProfileUse>;
+};
+
+/**
  * The feeds the updates cover.
  */
 export type FeedsAt = {
@@ -8236,6 +8269,14 @@ export type ProfileUsage = {
 };
 
 /**
+ * A profile and the bundles through which the feed acts on it.
+ */
+export type ProfileUse = {
+    bundles: Array<string>;
+    profile: string;
+};
+
+/**
  * `GET /devices/{id}/protection`.
  */
 export type Protection = {
@@ -8443,6 +8484,15 @@ export type ProviderStatusPage = {
      * Pass as `cursor` for the next page; null on the last page.
      */
     next_cursor: string | null;
+};
+
+/**
+ * A lookup provider, the profiles that attach it so, and the bundles its scope or theirs names.
+ */
+export type ProviderUse = {
+    bundles: Array<string>;
+    profiles: Array<string>;
+    provider: string;
 };
 
 export type ProxyAuth = {
@@ -17368,6 +17418,37 @@ export type GetFeedSummariesResponses = {
 
 export type GetFeedSummariesResponse = GetFeedSummariesResponses[keyof GetFeedSummariesResponses];
 
+export type GetFeedUsesData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: never;
+    url: '/api/ui/v1/feeds/{id}/uses';
+};
+
+export type GetFeedUsesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetFeedUsesError = GetFeedUsesErrors[keyof GetFeedUsesErrors];
+
+export type GetFeedUsesResponses = {
+    /**
+     * Success
+     */
+    200: FeedUses;
+};
+
+export type GetFeedUsesResponse = GetFeedUsesResponses[keyof GetFeedUsesResponses];
+
 export type ListForwardZonesData = {
     body?: never;
     path?: never;
@@ -22383,6 +22464,7 @@ export interface components {
     FeedSim: FeedSim;
     FeedStatus: FeedStatus;
     FeedStatusPage: FeedStatusPage;
+    FeedUses: FeedUses;
     FeedsAt: FeedsAt;
     FeedsSettings: FeedsSettings;
     FileBody: FileBody;
@@ -22586,12 +22668,14 @@ export interface components {
     ProfileObjectState: ProfileObjectState;
     ProfileSelection: ProfileSelection;
     ProfileUsage: ProfileUsage;
+    ProfileUse: ProfileUse;
     Protection: Protection;
     Provenance: Provenance;
     ProviderCheckView: ProviderCheckView;
     ProviderFile: ProviderFile;
     ProviderStatus: ProviderStatus;
     ProviderStatusPage: ProviderStatusPage;
+    ProviderUse: ProviderUse;
     ProxyAuth: ProxyAuth;
     ProxyDef: ProxyDef;
     ProxyDefPage: ProxyDefPage;
@@ -22906,6 +22990,7 @@ export interface operations {
   getFeedSchedule: { method: "GET"; data: GetFeedScheduleData; response: GetFeedScheduleResponse };
   getFeedStatus: { method: "GET"; data: GetFeedStatusData; response: GetFeedStatusResponse };
   getFeedSummaries: { method: "GET"; data: GetFeedSummariesData; response: GetFeedSummariesResponse };
+  getFeedUses: { method: "GET"; data: GetFeedUsesData; response: GetFeedUsesResponse };
   listForwardZones: { method: "GET"; data: ListForwardZonesData; response: ListForwardZonesResponse };
   createForwardZones: { method: "POST"; data: CreateForwardZonesData; response: CreateForwardZonesResponse };
   deleteForwardZones: { method: "DELETE"; data: DeleteForwardZonesData; response: DeleteForwardZonesResponse };

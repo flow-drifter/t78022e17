@@ -10,7 +10,7 @@ import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
 import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
 import { Note, PanelAction, State } from "../../console/primitives";
-import { fmt } from "../../console/routes";
+import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
@@ -19,6 +19,7 @@ import {
   type ManualSaveOutcome,
   type TrackedManualSave,
 } from "./manual-file";
+import { FeedUsesSummary } from "./feed-uses";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -165,7 +166,9 @@ export function ManualFileEditorPanel({
   feed,
   status,
   onSaved,
+  go,
 }: Readonly<{
+  go: Go;
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   onSaved?: (saved: TrackedManualSave) => void;
@@ -226,6 +229,7 @@ export function ManualFileEditorPanel({
       title={`Edit ${escapeControl(feed.name || feed.id)}`}
       submit={review ? "Save anyway" : "Save file"}
       submitDisabled={blocked || saveFile.isPending}
+      unsaved={draft !== null}
       onOpenChange={(nextOpen) => {
         setOpened(nextOpen);
         setDraft(null);
@@ -290,6 +294,7 @@ export function ManualFileEditorPanel({
           onChange={(e) => setDraft(e.target.value)}
         />
       </label>
+      <FeedUsesSummary feed={feed} go={go} />
       <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
     </PanelAction>
   );

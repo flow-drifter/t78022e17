@@ -8706,6 +8706,62 @@
         ],
         "type": "object"
       },
+      "FeedUses": {
+        "description": "`GET feeds/{id}/uses`.",
+        "properties": {
+          "allows": {
+            "description": "Profiles that allow what its rules match.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileUse"
+            },
+            "type": "array"
+          },
+          "blocks": {
+            "description": "Profiles that block what the feed's rules match.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileUse"
+            },
+            "type": "array"
+          },
+          "kept_from": {
+            "description": "Lookup providers that leave out a bundle that holds the feed: a name it matches is not\nlooked up there, also where it is in a bundle of `sent_to`.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderUse"
+            },
+            "type": "array"
+          },
+          "other_bundles": {
+            "description": "The other bundles that hold the feed: reference data, rules files, and those no profile uses\nor that take none of its rules.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sent_to": {
+            "description": "Lookup providers limited to bundles that hold the feed: a name it matches can be sent to\nthem, unless a list decides it first or another limit leaves it out.",
+            "items": {
+              "$ref": "#/components/schemas/ProviderUse"
+            },
+            "type": "array"
+          },
+          "trials": {
+            "description": "Profiles that have the feed on trial: matches are counted, nothing is blocked.",
+            "items": {
+              "$ref": "#/components/schemas/ProfileUse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "blocks",
+          "trials",
+          "allows",
+          "sent_to",
+          "kept_from",
+          "other_bundles"
+        ],
+        "type": "object"
+      },
       "FeedsAt": {
         "description": "The feeds the updates cover.",
         "properties": {
@@ -17834,6 +17890,25 @@
         ],
         "type": "object"
       },
+      "ProfileUse": {
+        "description": "A profile and the bundles through which the feed acts on it.",
+        "properties": {
+          "bundles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profile": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile",
+          "bundles"
+        ],
+        "type": "object"
+      },
       "Protection": {
         "description": "`GET /devices/{id}/protection`.",
         "properties": {
@@ -18216,6 +18291,32 @@
         "required": [
           "items",
           "next_cursor"
+        ],
+        "type": "object"
+      },
+      "ProviderUse": {
+        "description": "A lookup provider, the profiles that attach it so, and the bundles its scope or theirs names.",
+        "properties": {
+          "bundles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profiles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "provider": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "profiles",
+          "bundles"
         ],
         "type": "object"
       },
@@ -35259,6 +35360,50 @@
           }
         },
         "summary": "Long-retention daily feed update summaries for one feed",
+        "tags": [
+          "feeds"
+        ]
+      }
+    },
+    "/api/ui/v1/feeds/{id}/uses": {
+      "get": {
+        "operationId": "getFeedUses",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FeedUses"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "What uses the feed, by effect: the profiles it blocks or allows for, and the lookup providers its names are sent to or kept from",
         "tags": [
           "feeds"
         ]

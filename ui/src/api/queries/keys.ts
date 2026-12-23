@@ -21,6 +21,8 @@ export const qk = {
   settings: ["settings"] as const,
   issues: ["config", "issues"] as const,
   changes: ["config", "changes"] as const,
+  /** Under `references`, which every configuration change reads again. */
+  feedUses: (id: string) => ["references", "feed-uses", id] as const,
   references: (kind: string, id: string) => ["references", kind, id] as const,
   secrets: ["config", "secrets"] as const,
   sqsQueueStatuses: ["sqs-queues", "status"] as const,

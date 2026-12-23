@@ -65,6 +65,15 @@ bundles that hold the feed. A changed rule does not count if the same rule with 
 coverage goes in the same run, so an exact rule made of a wider one passes. Other rules that may
 cover it already are not looked for: a needless hold costs a click.
 
+A lookup inclusion is not held. A provider, or a profile's attachment of one, that names
+`include_bundles` is sent only the names those bundles match, so a rule more sends more names to a
+third party. But it adds a check and skips none, and the list was attached to say what to send. An
+exception more, or a rule less, takes names from that check. That is not held either: an inclusion
+picks what to ask about, and leaves every other name unasked already.
+What a feed reaches, inclusions among it, is shown where the feed is edited instead (`feeds/uses.rs`).
+A new parser version can widen an inclusion without an edit; the run in the feed's history shows what
+changed.
+
 - A replay with such a change is stored as a held run (gate `parser_scope`) and the feed keeps its
   entries. `POST /feeds/{id}/parser-replay` with the run approves it. The file is then read again,
   through every other gate, and the settings, source, accepted run and bundles are checked again

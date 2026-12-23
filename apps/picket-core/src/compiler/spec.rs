@@ -234,7 +234,7 @@ pub fn rules_action(a: BundlePurpose) -> picket_rules::BundlePurpose {
     }
 }
 
-fn rule_type(t: crate::config::model::RuleType) -> RuleType {
+pub fn rule_type(t: crate::config::model::RuleType) -> RuleType {
     match t {
         crate::config::model::RuleType::Dns => RuleType::Dns,
         crate::config::model::RuleType::Ip => RuleType::Ip,
