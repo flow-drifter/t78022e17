@@ -9,7 +9,6 @@ use serde_json::{Value, json};
 use crate::common::bundles::*;
 use crate::common::{Core, start_core};
 use crate::compiler::incremental_exceptions::stats;
-use picket_core::compiler::BuildCx;
 use picket_core::compiler::guard::{cancel_key, unsupported_key};
 
 /// The bundle's decisions for `names`, from its published head read as an edge reads it, checked
@@ -1125,9 +1124,7 @@ async fn built_alike(c: &Core) -> (Value, [Vec<(String, String)>; 2]) {
     crate::common::idle(c).await;
     let head = build(c, "inc").await.unwrap();
     assert_eq!(stats(c, "inc", &head).await["mode"], "incremental");
-    picket_core::compiler::retire(&BuildCx::of(&c.state), "fresh", None)
-        .await
-        .unwrap();
+    retire(c, "fresh").await;
     let head = build(c, "fresh").await.unwrap();
     assert_eq!(stats(c, "fresh", &head).await["mode"], "fresh");
     let mut all = Vec::new();

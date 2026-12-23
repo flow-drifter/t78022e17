@@ -287,6 +287,18 @@ pub async fn settle(c: &Core, bundle: &str) -> Option<String> {
     build_row(c, bundle).await.and_then(|r| r.1)
 }
 
+/// Retires what `bundle` has built, so its next build is a fresh one. `compiler::retire` empties the
+/// work of the bundle's build, so one that runs meanwhile would publish without the keys it had
+/// collected. Saving a bundle or one of its feeds starts a build of its own: those end first, and no
+/// other starts until the bundle is retired.
+pub async fn retire(c: &Core, bundle: &str) {
+    let _suppress = c.state.feeds.dirty().suppress_dispatch();
+    super::idle(c).await;
+    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), bundle, None)
+        .await
+        .unwrap();
+}
+
 /// Blobs from core's blob store.
 pub struct DirBlobs(pub PathBuf);
 

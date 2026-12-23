@@ -6,7 +6,7 @@ use crate::common;
 
 use std::sync::{Arc, Mutex};
 
-use common::bundles::{build, manual_feed, put_entity, save};
+use common::bundles::{build, manual_feed, put_entity, retire, save};
 use picket_core::compiler::publication::{Committed, Publication};
 use picket_core::scheduler::BoxFuture;
 use serde_json::json;
@@ -67,8 +67,6 @@ async fn a_commit_names_what_it_publishes() {
         assert_ne!(e.kind, "bundle_version", "{:?}", e.data);
     }
     // A retirement goes through it too.
-    picket_core::compiler::retire(&picket_core::compiler::BuildCx::of(&c.state), "pb", None)
-        .await
-        .unwrap();
+    retire(&c, "pb").await;
     assert_eq!(*recorder.1.lock().unwrap(), ["pb"]);
 }

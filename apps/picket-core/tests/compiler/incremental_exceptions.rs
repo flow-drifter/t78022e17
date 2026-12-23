@@ -9,7 +9,6 @@ use common::Core;
 use common::bundles::*;
 use picket_api::logs::{BundleParts, BundleVersion};
 use picket_bundle::matcher::{Cold, ColdPart};
-use picket_core::compiler::BuildCx;
 use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 use picket_rules::{QueryCtx, Rule};
 use serde_json::{Value, json};
@@ -111,9 +110,7 @@ impl Pair {
             build_tiered(c, "fresh").await;
         }
         let head = build(c, "inc").await.unwrap();
-        picket_core::compiler::retire(&BuildCx::of(&c.state), "fresh", None)
-            .await
-            .unwrap();
+        retire(c, "fresh").await;
         let fresh = build(c, "fresh").await.unwrap();
         let what = format!("revision {}: a {a:?}, b {b:?}", self.revisions.len());
         let stats = stats(c, "inc", &head).await;
