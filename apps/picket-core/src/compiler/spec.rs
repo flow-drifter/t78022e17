@@ -28,8 +28,9 @@ use crate::entries::{Entries, Snapshot};
 /// bundle; version 6 gives a block the own name of an `@@||name^|` above it as its exclusion; version
 /// 7 applies exceptions for IPv6 addresses, and those with a pattern block's own text; version 8
 /// files a line read as a browser and a DNS rule once in urlfilter's rewrite order; version 9
-/// holds a pattern that several feeds list once. The shard and segment codecs are unchanged.
-pub const COMPILER_VERSION: u32 = 9;
+/// holds a pattern that several feeds list once; version 10 counts combinations of rules with
+/// conditions for their limit. The shard and segment codecs are unchanged.
+pub const COMPILER_VERSION: u32 = 10;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

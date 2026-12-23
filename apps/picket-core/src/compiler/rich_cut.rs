@@ -9,8 +9,8 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
-use picket_bundle::compile::{conditions, rich_forms, takes_part};
-use picket_bundle::rich::RichAdmission;
+use picket_bundle::compile::{conditions, rich_forms, set_name, takes_part};
+use picket_bundle::rich::{RichAdmission, is_conditional, names_entity};
 use picket_rules::RuleType;
 use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies};
 use picket_rules::order::MatchOrder;
@@ -35,35 +35,52 @@ pub fn find(
         return Ok(None);
     }
     let mut admission = RichAdmission::default();
+    let take = |admission: &mut RichAdmission<OrderKey>, row: &Row, by_address: bool, rule: &RichRule| {
+        admission.offer(&row.order, by_address, rule);
+        if let Some(name) = set_name(&row.rule).filter(|_| is_conditional(rule)) {
+            admission.note(&name, by_address, rule);
+        }
+    };
     let mut rewrites = 0u32;
     let mut last: Option<OrderKey> = None;
-    let mut offer =
-        |admission: &mut RichAdmission<OrderKey>, row: &Row, by_address: bool, rule: &RichRule| {
-            if rule.dnsrewrite.is_none() {
-                return admission.offer(&row.order, by_address, rule);
-            }
-            // The build gives each rewrite an order of its own. One on an address comes twice in a row.
-            if last.as_ref() != Some(&row.order) {
-                rewrites = rewrites.saturating_add(1);
-                last = Some(row.order.clone());
-            }
-            let order = Some(MatchOrder {
-                gram: None,
-                seq: rewrites,
-            });
-            let rule = RichRule {
-                order,
-                ..rule.clone()
-            };
-            admission.offer(&row.order, by_address, &rule);
+    let mut offer = |admission: &mut RichAdmission<OrderKey>, row: &Row, found: Found<'_>| {
+        let Found::Rule(by_address, rule) = found else {
+            return admission.offer_entity(&row.order);
         };
+        if rule.dnsrewrite.is_none() {
+            return take(admission, row, by_address, rule);
+        }
+        // The build gives each rewrite an order of its own. One on an address comes twice in a row.
+        if last.as_ref() != Some(&row.order) {
+            rewrites = rewrites.saturating_add(1);
+            last = Some(row.order.clone());
+        }
+        let order = Some(MatchOrder {
+            gram: None,
+            seq: rewrites,
+        });
+        let rule = RichRule {
+            order,
+            ..rule.clone()
+        };
+        take(admission, row, by_address, &rule);
+    };
     let scan = Scan::new(view, c, local, bad)?;
-    scan.conditions(bad, &mut |r, a, rule| offer(&mut admission, r, a, rule))?;
-    scan.near_exceptions(bad, &mut |r, a, rule| offer(&mut admission, r, a, rule))?;
+    scan.conditions(bad, &mut |r, found| offer(&mut admission, r, found))?;
+    scan.near_exceptions(bad, &mut |r, found| offer(&mut admission, r, found))?;
     // Any other block shares its exclusions with those below the same exception. Which come first
     // matters only when they may not all fit.
     if !admission.has_room_for(local.feeds().flat_map(|(_, e)| e.carried_below())) {
-        scan.blocks(bad, &mut |r, a, rule| offer(&mut admission, r, a, rule))?;
+        scan.blocks(bad, &mut |r, found| offer(&mut admission, r, found))?;
+    }
+    if admission.needs_shared() {
+        scan.conditions(&mut 0, &mut |r, found| {
+            if let Found::Rule(by_address, rule) = found
+                && let Some(name) = set_name(&r.rule).filter(|_| is_conditional(rule))
+            {
+                admission.offer_shared(&r.order, &name, by_address);
+            }
+        })?;
     }
     Ok(admission.cut())
 }
@@ -87,19 +104,15 @@ pub fn lost(
 ) -> entries::Result<Lost> {
     let mut out = Lost::default();
     let mut last: Option<(OrderKey, i64)> = None;
-    let mut count = |row: &Row, _: bool, rule: &RichRule| {
+    let mut count = |row: &Row, found: Found<'_>| {
+        let Found::Rule(_, rule) = found else { return };
         let id = Some((row.order.clone(), row.entry_id));
         // A rule on an address comes twice in a row, as its name and as its range.
         if row.order >= *cut && last != id {
             let n = out.by_feed.entry(row.feed.clone()).or_default();
             *n = n.saturating_add(1);
             last = id;
-            let conditions = RichRule {
-                flags: rule.flags,
-                except: rule.except.clone(),
-                ..RichRule::default()
-            };
-            out.exclusions |= !rule.except.is_empty() && conditions == *rule;
+            out.exclusions |= !is_conditional(rule);
         }
     };
     let scan = Scan::new(view, c, local, bad)?;
@@ -108,7 +121,15 @@ pub fn lost(
     Ok(out)
 }
 
-type Found<'f> = dyn FnMut(&Row, bool, &RichRule) + 'f;
+/// What a [`Scan`] finds of a rule.
+enum Found<'r> {
+    /// It names a `$denyallow` entity.
+    Entity,
+    /// A rule of `rich.json` it compiles to, and whether that is for its address range.
+    Rule(bool, &'r RichRule),
+}
+
+type OnFound<'f> = dyn FnMut(&Row, Found<'_>) + 'f;
 
 /// Reads the rules of a bundle that compile to one of `rich.json`.
 struct Scan<'s, 'v> {
@@ -150,7 +171,7 @@ impl<'s, 'v> Scan<'s, 'v> {
         })
     }
 
-    fn found(&self, row: &Row, effect: &BadfilterEffect, f: &mut Found<'_>) {
+    fn found(&self, row: &Row, effect: &BadfilterEffect, f: &mut OnFound<'_>) {
         let (purpose, isolates) = (self.view.spec.rules_action(), self.view.spec.isolates_feeds());
         if !takes_part(purpose, isolates, &row.rule) {
             return;
@@ -159,15 +180,19 @@ impl<'s, 'v> Scan<'s, 'v> {
         let left = conditions(&row.rule, effect, &mut copies);
         self.copies.set(copies);
         if let Ok(Some(rich)) = left {
+            if rich.as_ref().is_some_and(names_entity) {
+                f(row, Found::Entity);
+            }
             let exceptions = self.local.get(&row.feed);
             rich_forms(&row.rule, rich, exceptions, |by_address, rule| {
-                f(row, by_address, rule);
+                f(row, Found::Rule(by_address, rule));
             });
         }
     }
 
     /// The rules with conditions, their own or those of a `$badfilter` rule on them.
-    fn conditions(&self, bad: &mut u64, f: &mut Found<'_>) -> entries::Result<()> {
+    fn conditions(&self, bad: &mut u64, f: &mut OnFound<'_>) -> entries::Result<()> {
+        self.copies.set(SuppressorCopies::default());
         let src = self.view.entries().open(self.c);
         for feed in self.view.feeds() {
             src.special(feed, Special::Conditions, &mut |e| {
@@ -192,14 +217,14 @@ impl<'s, 'v> Scan<'s, 'v> {
     }
 
     /// `row` when [`Self::conditions`] doesn't read it.
-    fn plain(&self, row: &Row, f: &mut Found<'_>) {
+    fn plain(&self, row: &Row, f: &mut OnFound<'_>) {
         if !row.rule.spec.is_rich() && !self.cancelled.contains(&row.order.key) {
             self.found(row, &BadfilterEffect::Kept, f);
         }
     }
 
     /// The other blocks at the names of their feed's exceptions and above them.
-    fn near_exceptions(&self, bad: &mut u64, f: &mut Found<'_>) -> entries::Result<()> {
+    fn near_exceptions(&self, bad: &mut u64, f: &mut OnFound<'_>) -> entries::Result<()> {
         let src = self.view.entries().open(self.c);
         let mut seen: HashSet<&str> = HashSet::new();
         for (_, exceptions) in self.local.feeds() {
@@ -215,7 +240,7 @@ impl<'s, 'v> Scan<'s, 'v> {
     }
 
     /// Every other block of the feeds that have exceptions.
-    fn blocks(&self, bad: &mut u64, f: &mut Found<'_>) -> entries::Result<()> {
+    fn blocks(&self, bad: &mut u64, f: &mut OnFound<'_>) -> entries::Result<()> {
         let src = self.view.entries().open(self.c);
         let feeds = self.view.feeds().filter(|(id, _)| self.local.get(id).is_some());
         // An address has a key too, below those of its last octets.

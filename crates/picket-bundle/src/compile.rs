@@ -55,7 +55,7 @@ use crate::patterns::{PatternAdmit, PatternFate, PatternInput};
 use crate::reader::{
     ColdBaseBlobs, ColdShard, HotBaseBlobs, HotShard, IpShard, LoadError, PatternsPart, load_rich,
 };
-use crate::rich::{RichAdmission, RichBuilder};
+use crate::rich::{RichAdmission, RichBuilder, is_conditional, names_entity};
 use crate::runs::{IpRuleInput, fold_runs};
 use crate::shard_dir::{Histogram, ShardDir, plan};
 use crate::value::Value;
@@ -155,10 +155,6 @@ fn class_of(r: &Rule) -> IpPatternClass {
     }
 }
 
-fn has_entities(r: &RichRule) -> bool {
-    !r.denyallow_entities.is_empty() || r.unless.iter().any(|s| !s.denyallow_entities.is_empty())
-}
-
 /// True for a rule of a `purpose` bundle that compiles to something of its own. A feed-local exception
 /// acts through the blocks of its feed, and a `$badfilter` rule takes part only as a rewrite (AdGuard
 /// computes rewrites without it).
@@ -181,6 +177,16 @@ pub fn conditions(
         return Ok(Some(r.rich()));
     }
     effective_rich(r, effect, copies)
+}
+
+/// The name whose rules with conditions make one set of `rich.json` with those of `r`: its key, or an
+/// address's text reversed as one. `None` for a pattern, which has a set to itself.
+pub fn set_name(r: &Rule) -> Option<String> {
+    match r.key_kind() {
+        Kind::Name | Kind::HostMapping => Some(r.key.clone()),
+        Kind::IpLiteral | Kind::IpRange => Some(reverse_dotted(&r.key)),
+        _ => None,
+    }
 }
 
 /// Calls `f` with each rule of `rich.json` that `r` compiles to, given its conditions after
@@ -235,6 +241,8 @@ fn rich_cut(
     orders: &BTreeMap<usize, MatchOrder>,
 ) -> Option<usize> {
     let mut admission = RichAdmission::default();
+    // The rules with conditions of their own, by name.
+    let mut named: Vec<(usize, String, bool)> = Vec::new();
     let mut copies = UNCAPPED;
     for (i, (r, effect)) in rules.iter().zip(effects).enumerate() {
         if !takes_part(opts.purpose, opts.feeds.is_some(), r) {
@@ -249,9 +257,22 @@ fn rich_cut(
             rr.order = orders.get(&i).copied();
         }
         let exceptions = opts.feeds.and_then(|f| f.get(i)).and_then(|f| local.get(f));
+        if rich.as_ref().is_some_and(names_entity) {
+            admission.offer_entity(&i);
+        }
+        let name = set_name(r);
         rich_forms(r, rich, exceptions, |by_address, rr| {
             admission.offer(&i, by_address, rr);
+            if let Some(name) = name.as_ref().filter(|_| is_conditional(rr)) {
+                admission.note(name, by_address, rr);
+                named.push((i, name.clone(), by_address));
+            }
         });
+    }
+    if admission.needs_shared() {
+        for (i, name, by_address) in &named {
+            admission.offer_shared(i, name, *by_address);
+        }
     }
     admission.cut()
 }
@@ -306,7 +327,7 @@ pub fn compile_rules(rules: &[Rule], opts: &CompileOptions<'_>) -> Compiled {
             rr.order = orders.get(&i).copied();
         }
         if let Some(rr) = rich.as_mut()
-            && has_entities(rr)
+            && names_entity(rr)
             && let Some(x) = expander.as_mut()
             && !x.expand(rr)
         {

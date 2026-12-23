@@ -477,17 +477,32 @@ impl<'a> View<'a> {
         })
     }
 
-    /// Every rule naming a `$denyallow` entity (`$badfilter` rules too, whose suppressors carry it
-    /// to their targets).
+    /// Calls `f` with every rule naming a `$denyallow` entity (`$badfilter` rules too, whose
+    /// suppressors carry it to their targets) before `cut`, as for [`Self::rewrites`], until it breaks.
     pub fn entity_rules(
         &self,
         c: &Connection,
-        cap: usize,
+        cut: Option<&OrderKey>,
         bad: &mut u64,
-    ) -> entries::Result<Result<Vec<Row>, usize>> {
-        self.select(c, Special::Entities, cap, bad, |r| {
-            !r.rule.spec.denyallow_entities.is_empty()
-        })
+        mut f: impl FnMut(Row) -> ControlFlow<()>,
+    ) -> entries::Result<()> {
+        let src = self.entries.open(c);
+        for &feed in &self.pairs {
+            let mut flow = ControlFlow::Continue(());
+            src.special(feed, Special::Entities, &mut |e| {
+                if let Some(row) = self.row(e, bad)
+                    && !row.rule.spec.denyallow_entities.is_empty()
+                    && (row.rule.is_badfilter() || cut.is_none_or(|cut| row.order < *cut))
+                {
+                    flow = f(row);
+                }
+                flow
+            })?;
+            if flow.is_break() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// The rules the cancellation guardrail scans: every exception (any `@@` level) and

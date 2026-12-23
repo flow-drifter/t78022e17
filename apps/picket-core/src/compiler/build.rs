@@ -34,6 +34,7 @@
 //! (README §2 Restarts).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -77,7 +78,7 @@ pub const ORDER_ROWS_PER_STEP: usize = 100_000;
 pub const ANCESTOR_CACHE_CAP: usize = 65_536;
 /// Changed keys fetched per batch in [`expand_step`].
 const EXPAND_BATCH: usize = 512;
-/// The most `$dnsrewrite` or entity rules read for the bundle-wide pass.
+/// The most `$dnsrewrite` rules read for the bundle-wide pass.
 pub const MAX_WIDE_RULES: usize = 100_000;
 /// Provisional shard numbers of a fresh build: this + the key's directory index, until the
 /// directory is planned. The top 256 numbers: a fresh build continues the previous head's
@@ -1725,7 +1726,7 @@ enum WideAt {
     Exceptions,
     /// The `$dnsrewrite` rules (at most [`MAX_WIDE_RULES`]).
     Rewrites,
-    /// The `$denyallow` entity rules (at most [`MAX_WIDE_RULES`]).
+    /// The keys of the `$denyallow` entity rules.
     Entities,
     /// The rules stored under the entity rules' keys, after this key (one can be empty).
     Keys(Option<String>),
@@ -1838,20 +1839,24 @@ impl WidePass {
                 self.at = WideAt::Entities;
             }
             WideAt::Entities => {
-                let (rows, bad) = cx
+                let cut = self.rich_cut.clone();
+                let (keys, stored, bad) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
                         let mut bad = 0u64;
-                        let r = view
-                            .entity_rules(c, MAX_WIDE_RULES, &mut bad)?
-                            .map_err(|n| anyhow!("more than {n} $denyallow entity rules"))?;
-                        Ok::<_, anyhow::Error>((r, bad))
+                        let (mut keys, mut stored) = (BTreeSet::new(), BTreeSet::new());
+                        view.entity_rules(c, cut.as_ref(), &mut bad, |r| {
+                            keys.extend(source::domain_key(&r.rule));
+                            stored.insert(r.order.key);
+                            ControlFlow::Continue(())
+                        })?;
+                        Ok::<_, anyhow::Error>((keys, stored, bad))
                     })
                     .await?;
                 ctx.bad_rows += bad;
-                self.keys = rows.iter().filter_map(|r| source::domain_key(&r.rule)).collect();
-                self.stored = rows.into_iter().map(|r| r.order.key).collect();
+                self.keys = keys;
+                self.stored = stored;
                 self.at = WideAt::Keys(None);
             }
             WideAt::Keys(after) => {
@@ -1879,7 +1884,12 @@ impl WidePass {
                     .await?;
                 self.copies = copies;
                 ctx.bad_rows += bad;
-                self.candidates.extend(cands);
+                let cut = self.rich_cut.as_ref();
+                self.candidates.extend(
+                    cands
+                        .into_iter()
+                        .filter(|(order, _)| cut.is_none_or(|cut| order < cut)),
+                );
                 self.at = WideAt::Keys(Some(last));
             }
             WideAt::Done => return Ok(Some(self.finish())),
@@ -1890,7 +1900,6 @@ impl WidePass {
     /// The expansion of the candidates' entities within the cap, and the inputs.
     fn finish(&mut self) -> (BundleWide, HashSet<source::OrderKey>) {
         let mut candidates = std::mem::take(&mut self.candidates);
-        candidates.retain(|(order, _)| self.rich_cut.as_ref().is_none_or(|cut| order < cut));
         let (entities, refused) = compile::expand_entities(crate::psl::rules_list(), &mut candidates);
         (
             BundleWide {

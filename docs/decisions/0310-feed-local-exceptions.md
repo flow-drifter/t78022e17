@@ -149,6 +149,13 @@ still builds. Its rules are taken in bundle order while they fit
 out, in later feeds too, and every block that would carry exclusions keeps whole. Plain blocks stay.
 An alert gives the number for each feed.
 
+Two more things count:
+
+- **Combinations.** `rich.json` keeps each different combination of rules at a name, and has room for
+  262,144 with the rules. Only when they don't all fit is every rule of such a name counted as one more,
+  since any of them may be the last one left.
+- **Rules that name a `$denyallow` entity**, at most 100,000.
+
 The place depends on the bundle's rules alone, so the build, replay, explain, previews, warning checks
 and lookup scopes each find the same one (`compiler/rich_cut.rs`). When it moves, the next build
 compares every key. Rules that go keep their places in `rich.json` until others take them. A build that
