@@ -1651,7 +1651,8 @@ async fn all_rules_in_dns_join_what_lets_through_only_when_accepted() {
     for (f, on) in [("on", true), ("off", false), ("unread", false)] {
         create_feed(&c, def(f, on)).await;
         if f != "unread" {
-            save_and_run(&c, f, 1, "||all.example^$all\n||own.example^\n".into()).await;
+            let text = "||all.example^$all\n||own.example^\n@@||cdn.example^$important,all\n";
+            save_and_run(&c, f, 1, text.into()).await;
         }
     }
     let put = async |path: &str, body: &Value| {
@@ -1701,6 +1702,12 @@ async fn all_rules_in_dns_join_what_lets_through_only_when_accepted() {
         assert_eq!(
             (&feed["names"], &feed["all_rules"]["samples"]),
             (&Value::Null, &json!(["all.example"])),
+            "{v}"
+        );
+        let all = &feed["all_rules"];
+        assert_eq!(
+            (&all["important_exceptions"], &all["important_exception_samples"]),
+            (&json!(1), &json!(["cdn.example"])),
             "{v}"
         );
     }

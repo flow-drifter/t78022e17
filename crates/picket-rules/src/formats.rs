@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 7;
+pub const PARSER_VERSION: i64 = 8;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -234,18 +234,22 @@ impl BareNames {
 
 /// The names of a file's `||name^$all` rules: what browsers block, and DNS too with
 /// [`ReadOptions::all_as_dns`] or, for those with `$important`, [`ReadOptions::important_all_as_dns`].
-/// Exceptions count, as an allow bundle allows their names, and all as those without `$important`.
+/// Exceptions count, as an allow bundle allows their names.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AllRules {
-    /// Rules without `$important`, and exceptions.
+    /// Rules without `$important`.
     pub names: u64,
-    /// Rules with it, which an exception without it doesn't undo.
+    /// Blocks with it, which an exception without it doesn't undo.
     pub important: u64,
+    /// Exceptions with it, which either option turns on: they undo blocks of both kinds.
+    pub important_exceptions: u64,
     /// The first few of `names`.
     pub samples: Vec<String>,
     /// The first few of `important`.
     pub important_samples: Vec<String>,
+    /// The first few of `important_exceptions`.
+    pub important_exception_samples: Vec<String>,
 }
 
 impl AllRules {
@@ -254,10 +258,13 @@ impl AllRules {
         if rule.is_badfilter() {
             return;
         }
-        let (count, samples) = if rule.is_important() && !rule.is_exception() {
-            (&mut self.important, &mut self.important_samples)
-        } else {
-            (&mut self.names, &mut self.samples)
+        let (count, samples) = match (rule.is_important(), rule.is_exception()) {
+            (false, _) => (&mut self.names, &mut self.samples),
+            (true, false) => (&mut self.important, &mut self.important_samples),
+            (true, true) => (
+                &mut self.important_exceptions,
+                &mut self.important_exception_samples,
+            ),
         };
         *count = count.saturating_add(1);
         if samples.len() < MAX_NAME_SAMPLES {
@@ -835,7 +842,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (7, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (8, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -1122,6 +1129,7 @@ mod tests {
             important_samples: ["cloudflare.com", "cloudflare.net", "cloudflare.org"]
                 .map(String::from)
                 .into(),
+            ..AllRules::default()
         };
         assert_eq!(stats.all_rules, want);
 
@@ -1314,16 +1322,30 @@ mod tests {
         // For some browsers alone, `||name/` blocks in DNS and its exception counts there too.
         let text = "!#if env_mobile\n||a.example.com/\n@@||a.example.com/\n!#endif";
         assert_eq!(sub(rules(text, as_dns())), Outcome::Exception);
-        // Each stays a browser rule too, and the option's count has the one it applies to.
+        // The browser rule goes, and is counted as any other there.
+        let conditional = |line: &str| {
+            let text = format!("!#if env_mobile\n{line}\n!#endif");
+            let (entries, stats) = read(Format::Adblock, as_dns(), &text);
+            assert!(entries.iter().all(|e| e.raw == line), "{line}");
+            let warned = stats.warning_reasons.get("Conditional").copied();
+            (entries.len(), warned.unwrap_or(0))
+        };
+        assert_eq!(conditional("@@||a.example.com/"), (1, 1));
+        assert_eq!(conditional("@@||a.example.com/$third-party"), (0, 1));
+        assert_eq!(conditional("||a.example.com/"), (1, 0));
+        // Each stays a browser rule too, and is counted with what turns it on.
         for (exception, counted) in [
-            ("@@||a.example.com^$all", 1),
-            ("@@||a.example.com^$important,all", 1),
-            ("@@||a.example.com/", 0),
+            ("@@||a.example.com^$all", (1, 0, 0)),
+            ("@@||a.example.com^$important,all", (0, 0, 1)),
+            ("||a.example.com^$important,all", (0, 1, 0)),
+            ("@@||a.example.com/", (0, 0, 0)),
         ] {
             let (entries, stats) = read(Format::Adblock, as_dns(), exception);
             let types: Vec<_> = entries.iter().map(|e| e.rule.rule_type).collect();
             assert_eq!(types, [RuleType::Browser, RuleType::Dns], "{exception}");
-            assert_eq!(stats.all_rules.names, counted, "{exception}");
+            let all = stats.all_rules;
+            let got = (all.names, all.important, all.important_exceptions);
+            assert_eq!(got, counted, "{exception}");
         }
     }
 

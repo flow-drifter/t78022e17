@@ -1,4 +1,5 @@
 import { ApiError } from "@/api/errors";
+import type { ParseSummary } from "@/api/types";
 
 /** Where a feed's rules let something through (core's `feeds::attach::Place`). */
 export type WidePlace =
@@ -19,7 +20,7 @@ export interface SubdomainsReview {
     options: ReachOption[];
     /** Null before the feed's first run, or without the option they are for. */
     names: { names: number; samples: string[] } | null;
-    all_rules: { names: number; important: number; samples: string[]; important_samples: string[] } | null;
+    all_rules: NonNullable<ParseSummary["all_rules"]> | null;
   }[];
 }
 

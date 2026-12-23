@@ -15,7 +15,10 @@
 //! and `ip` rules written in network syntax, `$badfilter` rules, and `browser` network rules it
 //! reads as host-level (no `$domain`, no options other than `$important`/`$badfilter` and the DNS
 //! modifiers, and not both positive and negated request types), which never match a name but take
-//! slots. Host rules, hosts lines and `plain`/MISP names aren't network rules.
+//! slots. Host rules, hosts lines and `plain`/MISP names aren't network rules. Of a line Picket reads
+//! as a browser and a DNS rule, only the DNS rule of `@@||name/` is filed; neither of `||name^$all` is, as
+//! AdGuard's DNS engine doesn't index such a line. A rule that the bundle doesn't take has no place
+//! (`crates/picket-rules/PARITY.md`).
 //!
 //! [`urlfilter_order`] computes each rule's [`MatchOrder`] for a bundle; the compiler stores it with
 //! each `$dnsrewrite` rich rule, and the edge orders a query's matching rewrites with
@@ -158,10 +161,13 @@ fn network_rule(r: &Rule) -> Option<(String, String)> {
         if !host_level(&t.options, t.has_options) {
             return None;
         }
+        if crate::classify::is_site_exception(&t) {
+            return None;
+        }
         let pattern = adguard::normalize_pattern(&t.pattern);
         return Some((shortcut_text(&pattern), r.key.clone()));
     }
-    if r.spec.host_rule {
+    if r.spec.host_rule || r.spec.from_all {
         return None;
     }
     let pattern = r.adguard_pattern()?;
@@ -315,6 +321,41 @@ mod tests {
         assert_eq!(sequence("example.com", &cands), vec![2, 1, 0]);
         // A slice that occurs twice lists its rules twice.
         assert_eq!(sequence("example.example.com", &[o[1].unwrap()]), vec![0, 0]);
+    }
+
+    /// Of a line read as a browser and a DNS rule one is filed at most, whichever AdGuard has.
+    #[test]
+    fn a_line_read_twice_is_filed_as_adguard_has_it() {
+        use crate::formats::{DomainsAs, Format, ParseConfig, parse_lines};
+        let mut cfg = ParseConfig::new(
+            Format::Adblock,
+            DomainsAs::Exact,
+            picket_api::time::Timestamp::UNIX_EPOCH,
+        );
+        cfg.read.all_as_dns = true;
+        cfg.read.important_all_as_dns = true;
+        for (line, kept, filed) in [
+            ("@@||abc.company/", 2, 1),
+            ("@@||abc.company/$important", 2, 1),
+            ("@@||abc.company/$badfilter", 2, 1),
+            ("!#if env_mobile\n@@||abc.company/\n!#endif", 1, 1),
+            ("@@||abc.company/$dnsrewrite", 1, 1),
+            ("@@||abc.company/$third-party", 1, 0),
+            ("||abc.company/", 1, 1),
+            ("@@||abc.company^$all", 2, 0),
+            ("@@||abc.company^$important,all", 2, 0),
+            ("||abc.company^$all", 2, 0),
+            ("||abc.company^$all,badfilter", 2, 0),
+        ] {
+            let mut rules = Vec::new();
+            parse_lines(line.as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+            let orders = urlfilter_order(&rules);
+            assert_eq!(
+                (rules.len(), orders.iter().flatten().count()),
+                (kept, filed),
+                "{line}"
+            );
+        }
     }
 
     #[test]

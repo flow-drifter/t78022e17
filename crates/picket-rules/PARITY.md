@@ -394,6 +394,13 @@ FireHOL level 1 2,465 queries).
   `$dnstype`/`$denyallow` removes its target only for queries it matches.
 - Rewrites and `@@…$dnsrewrite` follow urlfilter's matched-rule order, including the exception it
   skips after one that removed an earlier rule (that one then merges as a value).
+- That order depends on every rule AdGuard files before the rewrites, also a browser rule without
+  browser-only options. Picket counts only rules the bundle takes. Not counted are browser rules between
+  `!#if` and `!#endif` or dropped by a feed's settings, and rules of a type that the feed or the bundle
+  leaves out (`@@||name/` counts as a DNS rule). So with `@@||abc.company/ads` inside an `!#if`, then
+  `||abc.com^$dnsrewrite=NXDOMAIN;;` and `||abc.com^$dnsrewrite=REFUSED;;`, Picket answers `abc.com` with
+  the first and AdGuard with the second. It takes two different answers for one name, and such a rule
+  whose text begins like theirs.
 - `@@…$dnsrewrite=…` with an MX, SRV or HTTPS/SVCB value cancels nothing (Go compares pointers).
 - `$denyallow` rules never match IP text; entities follow `matchWildcard` (public suffix from
   `x/net/publicsuffix`, ICANN only, and its text test); `||1.2.3.4^` also decides the name `1.2.3.4`

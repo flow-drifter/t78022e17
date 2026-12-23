@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import doc from "@/api/openapi.json";
 import fixtures from "@/test/fixtures/core.json";
 import type { ModuleInfo } from "@/api/types";
-import { FEED_FORMATS, LINE_FORMATS, defaultFeed, defaultFormat, effectiveOptions, formatRefusal, formatsNote, moduleFormats, readsAlike } from "./feed-formats";
+import { FEED_FORMATS, LINE_FORMATS, defaultFeed, defaultFormat, allRulesOf, effectiveOptions, formatRefusal, formatsNote, moduleFormats, readsAlike } from "./feed-formats";
 import { FEED_FORMAT } from "./terms";
 
 const modules = fixtures["/download-modules"] as unknown as ModuleInfo[];
@@ -90,5 +90,18 @@ describe("feed formats", () => {
     expect(readsAlike({ format: "hosts" }, { format: "hosts", format_options: { literal_punycode: true } })).toBe(false);
     expect(readsAlike({ format: "plain" }, { format: "plain", format_options: { all_as_dns: true } })).toBe(true);
     expect(readsAlike({}, { format: "adblock" })).toBe(true);
+  });
+
+  it("counts an $important,all exception with the option that turns it on, and once for both", () => {
+    const all = { names: 2, important: 3, important_exceptions: 1, samples: ["a.example"], important_samples: ["b.example"], important_exception_samples: ["e.example"] };
+    const counts = (all_as_dns: boolean, important_all_as_dns: boolean) =>
+      (["all_as_dns", "important_all_as_dns"] as const).map((o) => allRulesOf(all, o, { all_as_dns, important_all_as_dns }).count);
+    expect(counts(true, false)).toEqual([3, 3]);
+    expect(counts(false, true)).toEqual([2, 4]);
+    expect(counts(true, true)).toEqual([2, 4]);
+    // Either would turn it on.
+    expect(counts(false, false)).toEqual([3, 4]);
+    expect(allRulesOf(all, "all_as_dns", { all_as_dns: true })).toEqual({ count: 3, samples: ["a.example", "e.example"] });
+    expect(allRulesOf({}, "all_as_dns", {})).toEqual({ count: 0, samples: [] });
   });
 });

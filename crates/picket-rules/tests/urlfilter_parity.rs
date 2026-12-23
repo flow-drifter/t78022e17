@@ -353,3 +353,98 @@ fn record(t: &mut Tally, class: &str, case: &Case, q: &Query, ours: &str, theirs
     );
     t.classes.entry(class.to_string()).or_default().push(e);
 }
+
+/// Which of two rewrites answers depends on how many rules before them AdGuard files: one for
+/// `@@||name/`, which Picket keeps as a browser and as a DNS rule, and none for a `$all` rule, which
+/// `all_as_dns` makes a DNS rule too. Nor is it changed by a `!#if` around a line.
+#[test]
+fn rewrites_answer_in_adguards_order_beside_rules_read_twice() {
+    use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
+    let Ok(bin) = std::env::var("PICKET_URLFILTER_ORACLE") else {
+        eprintln!("PICKET_URLFILTER_ORACLE isn't set: skipped (crates/picket-rules/PARITY.md)");
+        return;
+    };
+    let before = [
+        "@@||abc.company/",
+        "@@||abc.company/$important",
+        "@@||abc.company/$badfilter",
+        "@@||abc.company/$dnstype=A",
+        "@@||abc.company/$third-party",
+        "@@||abc.company/$dnsrewrite",
+        "@@||abc.company/ads",
+        "@@||abc.company^",
+        "@@||abc.company^$all",
+        "@@||abc.company^$important,all",
+        "@@||abc.company/$all",
+        "@@||abc.company^$all,badfilter",
+        "||abc.company/",
+        "||abc.company^$all",
+        "||abc.company^$important,all",
+        "||abc.company/$third-party",
+    ];
+    let pairs = before
+        .iter()
+        .flat_map(|a| before.iter().map(move |b| vec![*a, *b]));
+    let mut cases = Vec::new();
+    for lines in before.iter().map(|l| vec![*l]).chain(pairs) {
+        for conditional in [false, true] {
+            // A browser rule there is not kept, so not counted (crates/picket-rules/PARITY.md).
+            if conditional
+                && lines
+                    .iter()
+                    .any(|l| l.ends_with("$dnsrewrite") || l.ends_with("/ads"))
+            {
+                continue;
+            }
+            let (open, close) = if conditional {
+                ("!#if env_mobile", "!#endif")
+            } else {
+                ("!", "!")
+            };
+            let mut rules: Vec<String> = vec![open.into()];
+            rules.extend(lines.iter().map(ToString::to_string));
+            rules.push(close.into());
+            for answer in ["NXDOMAIN;;", "REFUSED;;"] {
+                rules.push(format!("||abc.com^$dnsrewrite={answer}"));
+            }
+            cases.push(Case {
+                id: format!("o{}", cases.len()),
+                group: Group::Main,
+                rules,
+                queries: vec![Query {
+                    target: common::Target::Name(vec![b"abc".to_vec(), b"com".to_vec()]),
+                    qtype: 1,
+                    client_ip: None,
+                    client_name: None,
+                    tags: Vec::new(),
+                }],
+            });
+        }
+    }
+    let oracle = run_oracle(&bin, &cases);
+    let mut cfg = ParseConfig::new(
+        Format::Adblock,
+        DomainsAs::Exact,
+        picket_api::time::Timestamp::UNIX_EPOCH,
+    );
+    let mut wrong = Vec::new();
+    let mut answers = BTreeSet::new();
+    for (case, want) in cases.iter().zip(&oracle) {
+        for on in [false, true] {
+            cfg.read.all_as_dns = on;
+            cfg.read.important_all_as_dns = on;
+            let mut rules = Vec::new();
+            parse_lines(case.rules.join("\n").as_bytes(), &cfg, |e| rules.push(e.rule)).unwrap();
+            let got = decision(&evaluate(&block_matcher(rules), &case.queries[0]).outcome);
+            if got != want[0] {
+                wrong.push(format!(
+                    "{:?} options {on}: {got}, AdGuard {}",
+                    case.rules, want[0]
+                ));
+            }
+        }
+        answers.insert(want[0].clone());
+    }
+    assert_eq!(answers.len(), 2, "both answers come first somewhere: {answers:?}");
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}

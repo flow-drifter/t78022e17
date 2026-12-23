@@ -19,6 +19,7 @@ import type {
   TypeChange,
 } from "@/api/types";
 import { sum } from "@/features/feeds/state";
+import { allRulesOf, type AllOptions } from "@/lib/feed-formats";
 import { formatSeconds } from "@/lib/format";
 import { RULE_TYPE, UPDATE_GATE, UPDATE_KIND, UPDATE_STATUS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -182,18 +183,19 @@ export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): st
 
 type AllRules = NonNullable<ParseSummary["all_rules"]>;
 
-/** How many `||name^$all` rules a file has of the kind an option is for, by example. Null for none. */
-export function allRulesOf(all: AllRules | undefined, option: "all_as_dns" | "important_all_as_dns"): string | null {
-  const [count, names] = option === "all_as_dns" ? [all?.names, all?.samples] : [all?.important, all?.important_samples];
+/** How many `||name^$all` rules of a file an option turns on, by example ({@link allRulesOf}). Null for none. */
+export function allRulesText(all: AllRules | undefined, option: "all_as_dns" | "important_all_as_dns", on: AllOptions): string | null {
+  const { count, samples } = allRulesOf(all ?? {}, option, on);
   if (!count) return null;
-  const examples = names?.length ? ` (${names.map(escapeControl).join(", ")}…)` : "";
+  const examples = samples.length ? ` (${samples.map(escapeControl).join(", ")}…)` : "";
   return `${fmt(count)}${examples}`;
 }
 
 /** Both kinds of `||name^$all` rules, those that outrank ordinary exceptions apart. */
-function allRulesText(all: AllRules): string {
-  const important = allRulesOf(all, "important_all_as_dns");
-  return [allRulesOf(all, "all_as_dns"), important && `${important} with $important`].filter(Boolean).join(" · ");
+function bothKindsText(all: AllRules): string {
+  const both = { all_as_dns: true, important_all_as_dns: true };
+  const important = allRulesText(all, "important_all_as_dns", both);
+  return [allRulesText(all, "all_as_dns", both), important && `${important} with $important`].filter(Boolean).join(" · ");
 }
 
 /** The lines whose reading the feed's settings decide: names and addresses by themselves, `$all` rules. */
@@ -208,9 +210,8 @@ function bareLineRows(parse: ParseSummary): FactRow[] {
     const counts = [fmt(parse.bare_ips), ...(ignored > 0 ? [`${fmt(ignored)} ignored`] : [])];
     rows.push({ label: "Lines that are only an address", value: counts.join(" · ") });
   }
-  if (parse.all_rules?.names || parse.all_rules?.important) {
-    rows.push({ label: "$all rules for a whole name", value: allRulesText(parse.all_rules) });
-  }
+  const all = parse.all_rules && bothKindsText(parse.all_rules);
+  if (all) rows.push({ label: "$all rules for a whole name", value: all });
   return rows;
 }
 

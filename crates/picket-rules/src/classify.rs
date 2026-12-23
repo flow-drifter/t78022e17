@@ -1118,9 +1118,9 @@ fn classify_network_inner(
             spec,
         }
     };
-    // `@@||host/` lifts what browsers block of the site as well; for some browsers alone, it is a DNS
-    // rule as the block is.
-    if text.exception && site.is_some() && !in_conditional {
+    // `@@||host/` lifts what browsers block of the site as well. For some browsers alone that rule is
+    // dropped, with a warning; the DNS rule counts, as the block's does.
+    if text.exception && site.is_some() {
         *more = Some(Item::Rule(rule));
         return browser_item();
     }
@@ -1132,6 +1132,13 @@ fn classify_network_inner(
 fn root_path_block(pattern: &str) -> Option<String> {
     let host = crate::name::root_path_host(pattern.strip_prefix("||")?)?;
     Some(format!("||{host}^"))
+}
+
+/// True for `@@||host/` with DNS options or none, which is read as a DNS rule besides the browser rule.
+pub(crate) fn is_site_exception(text: &adguard::NetworkText) -> bool {
+    text.exception
+        && root_path_block(&adguard::normalize_pattern(&text.pattern)).is_some()
+        && matches!(read_options(&text.options, false), OptionsOutcome::Dns(d) if d.spec.dnsrewrite.is_none())
 }
 
 /// The DNS rule of a `$all` rule with `opts` whose pattern is a name and nothing more: `||name^`,

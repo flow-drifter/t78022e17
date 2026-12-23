@@ -38,7 +38,7 @@ import {
 } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { feedFormatLabel } from "./download-url";
-import { allRulesOf } from "./feed-history";
+import { allRulesText } from "./feed-history";
 import {
   composeFeedSettingsSave,
   fetchFeedResolved,
@@ -191,7 +191,7 @@ const FORMAT_FLAGS = [
   {
     key: "all_as_dns",
     label: "Block $all rules in DNS too",
-    help: "A rule such as ||example.com^$all blocks a whole site, but only in browsers. With this it also blocks the name in DNS, everything below it, and any name whose CNAME leads there. Rules with $important have their own switch. Rules with a path or other options stay in browsers.",
+    help: "A rule such as ||example.com^$all blocks a whole site, but only in browsers. With this it also blocks the name in DNS, everything below it, and any name whose CNAME leads there. Blocks with $important have their own switch; exceptions with it, such as @@||example.com^$important,all, count with either switch. Rules with a path or other options stay in browsers.",
   },
   {
     key: "important_all_as_dns",
@@ -1276,6 +1276,10 @@ function FeedSettingsForm({
   const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
   const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
   const domainsAsValue = resolveFieldValue(draft.domainsAs, effDomainsAs, inheritedDomainsAs);
+  const flagOn = (key: FormatFlag) => {
+    const inherited = layers.inherited.format_options?.[key] ?? false;
+    return resolveFieldValue(draft.formatFlags?.[key], layers.effective.format_options?.[key] ?? inherited, inherited);
+  };
   const domainsAsStored = isStoredOverride(layers.stored, "format_options", "domains_as");
   const domainsAsEdited = isFieldEdited(draft.domainsAs, domainsAsStored, (v) => v === effDomainsAs);
   const domainsAsOverridden = fieldIsOverridden(draft.domainsAs, domainsAsStored, domainsAsEdited);
@@ -1580,7 +1584,7 @@ function FeedSettingsForm({
               return Object.keys(flags).length > 0 ? { ...d, formatFlags: flags } : omitKey(d, "formatFlags");
             });
           };
-          const reach = key === "literal_punycode" ? null : allRulesOf(parsed?.all_rules, key);
+          const reach = key === "literal_punycode" ? null : allRulesText(parsed?.all_rules, key, { all_as_dns: flagOn("all_as_dns"), important_all_as_dns: flagOn("important_all_as_dns") });
           const skipped = key === "literal_punycode" ? (parsed?.warnings?.InvalidPunycode ?? 0) : 0;
           return (
             <InheritedField
