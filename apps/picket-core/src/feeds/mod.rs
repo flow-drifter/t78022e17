@@ -1647,7 +1647,7 @@ impl Feeds {
             Work::Import { import, source_gen } => Some((*import, *source_gen)),
             _ => None,
         };
-        let replay = matches!(work, Work::Replay { .. });
+        let reread = matches!(work, Work::Replay { .. } | Work::Reingest);
         let guard = JobGuard::new(state.clone(), feed);
         let job = IngestJob::new(state.clone(), feed, work, guard);
         if state.scheduler.heavy.submit(Priority::P1, Box::new(job)) == crate::scheduler::Submitted::Dropped {
@@ -1657,7 +1657,7 @@ impl Feeds {
                 return false;
             }
             tracing::warn!(feed = %feed, "the heavy lane is full; the feed's run waits for its next check");
-            if replay {
+            if reread {
                 self.reingest_later(state, feed);
             }
             // A manual feed has no next scheduled check: its run is tried again in a minute.
@@ -3521,7 +3521,8 @@ fn next_reload_retry(last: Option<Duration>) -> Duration {
     last.map_or(RELOAD_RETRY_MIN, |p| (p * 2).min(RELOAD_RETRY_MAX))
 }
 
-/// How long after a parser replay could not be queued, or looked for, it is asked for again.
+/// How long after the run that reads a feed's file again, for a new parser or an edit, could not be
+/// queued, or looked for, it is asked for again.
 const REPLAY_RETRY: Duration = Duration::from_secs(60);
 
 /// Reloads the feed set after every configuration commit, then marks the generation it read as
