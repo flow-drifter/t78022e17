@@ -96,6 +96,22 @@ than are checked (500,000).
 
 A bundle with any exception left out can't be a lookup exclusion: it would keep names from lookups
 that its feeds don't block. One with more exceptions than the scan takes (20,000) counts as such.
+A build that would make an exclusion one is refused. The refusal names the first few exceptions. No
+feed's changes reach the bundle until a build passes again.
+
+Core's own scope checks read a block bundle as its **published version**, its definition and feed
+runs, never as the feeds' latest runs. A name left out of lookups for being in the bundle is then
+one that version blocks, also while a build is refused, failed or still to run.
+
+| The bundle | A name is in it when |
+| --- | --- |
+| Block, with a published version | that version blocks it |
+| Block, with none yet | never, as on an edge that doesn't hold the bundle |
+| Block, with a version core can't read (its feed runs are gone, or another compiler built it) | undecided until the next build: no call is made |
+| Any other purpose | its current definition matches it at the feeds' latest runs |
+
+The last row is on purpose. These bundles block nothing, so no name goes without both checks, and an
+edit of a scope counts at once.
 
 ### What a published version keeps
 

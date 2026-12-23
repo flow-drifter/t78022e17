@@ -208,6 +208,9 @@ pub const CANCEL_PREVIEW: usize = 5;
 
 /// Bytes of a previewed rule's text the warning keeps.
 const PREVIEW_RULE_BYTES: usize = 512;
+/// The length a refused build's message gives each of [`left_out_sample`]'s rules: the message has
+/// 1,000 bytes for all of it.
+const LEFT_OUT_RULE_BYTES: usize = 80;
 
 /// The grouped cross-feed cancellation warning of `feed`'s rules in `bundle` (#1345).
 pub fn cancel_key(bundle: &str, feed: &str) -> String {
@@ -2348,6 +2351,58 @@ pub fn left_out(
         |r| r.get(0),
     )?;
     Ok(rows.saturating_add(i64::try_from(too_many.count()).unwrap_or(i64::MAX)))
+}
+
+/// The first [`CANCEL_PREVIEW`] things [`left_out`] counts: too many exceptions to check, then, each
+/// with its feed, the exceptions as their feeds write them and what the other caps leave out.
+pub fn left_out_sample(
+    tx: &rusqlite::Connection,
+    view: &View<'_>,
+    too_many: &super::source::LeftOutExceptions,
+) -> Result<Vec<String>> {
+    let src = view.entries().open(tx);
+    let mut out = Vec::new();
+    if too_many.unchecked {
+        out.push(format!(
+            "its feeds together have more than {MAX_CANCELLERS} exceptions, too many to check"
+        ));
+    }
+    let mut st = tx.prepare(
+        "SELECT identity_json FROM bundle_cancellers
+          WHERE bundle_id = ?1 ORDER BY own_name DESC, cancelled DESC, feed_id, rule_hash LIMIT ?2",
+    )?;
+    let rows = st.query_map(rusqlite::params![view.spec.id, CANCEL_PREVIEW], |r| {
+        r.get::<_, String>(0)
+    })?;
+    for ij in rows {
+        let i: Identity = serde_json::from_str(&ij?)?;
+        let line = src.identity_at((&i.feed, read_at(view.runs, &i.feed)), &i.ident())?;
+        let rule = line.map_or(i.key, |(rule, _)| rule);
+        out.push(format!(
+            "{} (feed {})",
+            crate::util::sanitize_for_message(&rule, LEFT_OUT_RULE_BYTES),
+            i.feed
+        ));
+    }
+    let under = |what: &str, (feed, key): &(String, String)| {
+        let name = crate::util::sanitize_for_message(&reverse_dotted(key), LEFT_OUT_RULE_BYTES);
+        format!("{what} {name} (feed {feed})")
+    };
+    out.extend(too_many.conditional.iter().map(|b| under("the exception for", b)));
+    out.extend(
+        too_many
+            .blocks
+            .iter()
+            .map(|b| under("exceptions to the block of", b)),
+    );
+    out.extend(
+        too_many
+            .feeds
+            .iter()
+            .map(|f| format!("every exception of feed {f}")),
+    );
+    out.truncate(CANCEL_PREVIEW);
+    Ok(out)
 }
 
 /// Why the exception of a stored row leaves blocks of its feed whole.

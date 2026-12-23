@@ -383,9 +383,10 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 params![b, runs_json, def_hash, head_id2, now, stats_s, state_s, incarnation],
             )?;
             // Alerts.
+            let view = super::source::View::new(&entries, &spec, &runs);
             super::guard::apply(
                 tx,
-                &super::source::View::new(&entries, &spec, &runs),
+                &view,
                 &alerts,
                 &b,
                 &compiled,
@@ -396,8 +397,15 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             )?;
             let left_out = super::guard::left_out(tx, &b, purpose, &too_many)?;
             if left_out > 0 && crate::lookups::scope::excludes(tx, &b)? {
+                // Said here: returning the error takes back the rows and alerts just written.
+                let mut named = super::guard::left_out_sample(tx, &view, &too_many)?;
+                let more = usize::try_from(left_out).unwrap_or(usize::MAX).saturating_sub(named.len());
+                if more > 0 {
+                    named.push(format!("and {more} more"));
+                }
                 return Err(anyhow!(
-                    "{left_out} exceptions can't fully apply, so the bundle would keep names from lookups that its feeds don't block; it is in a lookup exclusion, and its previous version stays"
+                    "the bundle is a lookup exclusion, and not all its exceptions are sure to apply in full, so it could keep names from lookups that its feeds don't block. Its previous version stays, and the changes of all its feeds wait until the feeds no longer have these exceptions or the blocks they meet, the feeds that have them leave the bundle, or it is no longer a lookup exclusion (a lookup scope bundle of the same feeds can be one instead): {}",
+                    named.join("; ")
                 ));
             }
             // The same head built again carries the reading that built it last.
