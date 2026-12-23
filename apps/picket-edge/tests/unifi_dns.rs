@@ -556,6 +556,7 @@ async fn start_at(extra: Value, helper: Option<&std::path::Path>) -> Env {
     );
     // The reader's first kernel read is done: the test's table is the last one set.
     assert!(wait_until(T, || edge.dns.interfaces.available()).await);
+    edge.dns.interfaces.set(table());
     let n = &edge.neighbours;
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
     let up_on = |a: &str, m: u8, link: u32| {
@@ -1899,6 +1900,48 @@ async fn an_allow_waits_while_its_device_is_away() {
     assert!(held());
     back();
     assert!(wait_until(T, || !held()).await, "seen, and kids withdrawn");
+    env.r.shutdown().await;
+}
+
+/// An allow stays while its device's network has no address yet (#1920), its queries refused, and
+/// lifts its block once the address comes. It ends if the address goes away again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_waits_for_its_networks_address() {
+    const LATE: u32 = 30;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let held = || edge.allows.list().iter().any(|a| a.allow_id == "own");
+    let ip: IpAddr = "192.168.30.5".parse().unwrap();
+    let ask = || {
+        let client = SocketAddr::new(ip, 53_000);
+        serve_keeping_table(&edge, client, Some(LATE), Proto::Udp, "blocked.example")
+    };
+    let mut a = assignment();
+    a.networks.push(net("late", "192.168.30.1/24", Some("kids"), &[]));
+    env.assign(&a, 3600).await;
+    edge.allows
+        .upsert(allow("own", 60, "kids", "192.168.30.5"))
+        .unwrap();
+    let seen = Change::Upsert { ip, mac: mac(60) };
+    edge.neighbours.apply_on(&[(seen, LATE)]);
+    edge.bypass.recheck_all(&edge).await;
+    assert!(held(), "its network has no address yet");
+    // Set again: a refused query asks for a kernel read, but not this soon after a table.
+    edge.dns.interfaces.set(table());
+    assert_eq!(ask().await, Heard::Refused);
+
+    let mut with_late = table();
+    with_late.names.insert(LATE, "br30".into());
+    with_late.addrs.insert("192.168.30.1".parse().unwrap(), LATE);
+    with_late.nets.push(("192.168.30.0/24".parse().unwrap(), LATE));
+    edge.dns.interfaces.set(with_late);
+    edge.bypass.recheck_all(&edge).await;
+    assert!(held());
+    assert_eq!(ask().await, Heard::Answered);
+
+    edge.dns.interfaces.set(table());
+    edge.bypass.recheck_all(&edge).await;
+    assert!(!held(), "its network is gone");
     env.r.shutdown().await;
 }
 

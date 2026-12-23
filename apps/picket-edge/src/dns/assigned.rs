@@ -46,7 +46,7 @@ use picket_api::logs::{Refusal, Selected};
 use picket_api::session::condition_kind::UNIFI_ASSIGNMENT_CONFLICT;
 use picket_api::unifi::{Adoption, Assignment, Who, rights};
 
-use super::interfaces::Table;
+use super::interfaces::{SeenAddrs, Snapshot, Table};
 use super::profiles::{Choice, Device, DeviceKey};
 use super::runtime::DnsRuntime;
 use crate::assignment::{Held, refusal};
@@ -487,7 +487,8 @@ pub fn resolve_arrived(
     named: Option<&str>,
     origin: Option<Verdict>,
 ) -> Resolved {
-    resolve_arrived_with_slot(edge, None, rt, config, ip, ingress, named, origin)
+    let ifs = edge.dns.interfaces.snapshot();
+    resolve_arrived_with_slot(edge, &ifs, None, rt, config, ip, ingress, named, origin)
 }
 
 /// Like [`resolve_arrived`], reading the assignment from `active`'s config-local slot so a
@@ -508,6 +509,7 @@ pub fn resolve_arrived_in(
 ) -> Resolved {
     resolve_arrived_with_slot(
         edge,
+        &edge.dns.interfaces.snapshot(),
         active.assignment.as_deref(),
         rt,
         config,
@@ -524,6 +526,7 @@ pub fn resolve_arrived_in(
 )]
 fn resolve_arrived_with_slot(
     edge: &Edge,
+    snap: &Snapshot,
     slot: Option<&crate::assignment::Slot>,
     rt: &DnsRuntime,
     config: Option<&str>,
@@ -532,8 +535,7 @@ fn resolve_arrived_with_slot(
     named: Option<&str>,
     origin: Option<Verdict>,
 ) -> Resolved {
-    let snap = edge.dns.interfaces.snapshot();
-    let (mut s, device, key) = identity_in(edge, &snap, ip, ingress);
+    let (mut s, device, key) = identity_in(edge, snap, ip, ingress);
     if s.local {
         s.origin = origin.unwrap_or(Verdict::Unproven);
     }
@@ -747,21 +749,23 @@ pub fn ordinary_profile(
     mac: Mac,
 ) -> Option<Arc<str>> {
     let active = edge.active();
-    ordinary_profile_in(edge, &active, rt, ip, link, mac)
+    ordinary_profile_in(edge, &active, &edge.dns.interfaces.snapshot(), rt, ip, link, mac)
 }
 
-/// Snapshot-consistent [`ordinary_profile`] evaluated against `active`'s config and assignment slot.
+/// [`ordinary_profile`] under `active`'s config and assignment slot and the interface read `ifs`.
 pub fn ordinary_profile_in(
     edge: &Edge,
     active: &crate::edge::ActiveState,
+    ifs: &Snapshot,
     rt: &DnsRuntime,
     ip: IpAddr,
     link: Option<u32>,
     mac: Mac,
 ) -> Option<Arc<str>> {
-    let r = resolve_arrived_in(
+    let r = resolve_arrived_with_slot(
         edge,
-        active,
+        ifs,
+        active.assignment.as_deref(),
         rt,
         active.config_version.as_deref(),
         ip,
@@ -790,13 +794,27 @@ pub fn authorised(
     profile: &str,
 ) -> bool {
     let active = edge.active();
-    authorised_in(edge, &active, rt, ip, link, mac, profile)
+    authorised_in(
+        edge,
+        &active,
+        &edge.dns.interfaces.snapshot(),
+        rt,
+        ip,
+        link,
+        mac,
+        profile,
+    )
 }
 
-/// Snapshot-consistent [`authorised`] evaluated against `active`'s config and assignment slot.
+/// [`authorised`] under `active`'s config and assignment slot and the interface read `ifs`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one device's right judged against one captured state and interface read"
+)]
 pub fn authorised_in(
     edge: &Edge,
     active: &crate::edge::ActiveState,
+    ifs: &Snapshot,
     rt: &DnsRuntime,
     ip: IpAddr,
     link: Option<u32>,
@@ -804,9 +822,10 @@ pub fn authorised_in(
     profile: &str,
 ) -> bool {
     let ok = |named| {
-        let r = resolve_arrived_in(
+        let r = resolve_arrived_with_slot(
             edge,
-            active,
+            ifs,
+            active.assignment.as_deref(),
             rt,
             active.config_version.as_deref(),
             ip,
@@ -818,6 +837,66 @@ pub fn authorised_in(
     };
     let dns_name = rt.profile(profile).map(|p| p.dns_name.as_ref());
     ok(None) || dns_name.is_some_and(|n| ok(Some(n)))
+}
+
+/// `ifs` as it will be once the networks a device is on have their gateway address, or `None`
+/// when none is awaited. `owned` is the device's addresses with their links; `was` those its allow
+/// was made at, which name the network while only addresses no subnet lists (link-local ones, a
+/// delegated prefix's) are known.
+///
+/// A network is awaited on a link that has no address yet (a link-local one names no network), and
+/// only while its gateway was in no table read so far: one that was is gone, not late.
+pub(crate) fn with_awaited_networks(
+    ifs: &Snapshot,
+    seen: &SeenAddrs,
+    a: &Assignment,
+    owned: &[(IpAddr, Option<u32>)],
+    was: &[IpAddr],
+) -> Option<Snapshot> {
+    let table = ifs.last_table();
+    let homes = |ips: &[IpAddr]| -> Vec<(IpAddr, IpNet)> {
+        a.networks
+            .iter()
+            .filter(|n| !n.routed)
+            .flat_map(|n| n.subnets.iter().filter_map(|s| subnet(s)))
+            .filter(|(_, net)| ips.iter().any(|ip| net.contains(ip)))
+            .collect()
+    };
+    let mut links: Vec<u32> = owned.iter().filter_map(|&(_, l)| l).collect();
+    links.sort_unstable();
+    links.dedup();
+    links.retain(|l| {
+        !table
+            .nets
+            .iter()
+            .any(|(n, on)| on == l && !is_link_local(n.addr()))
+    });
+    let mut next: Option<Table> = None;
+    for link in links {
+        let here: Vec<IpAddr> = owned
+            .iter()
+            .filter(|&&(_, l)| l == Some(link))
+            .map(|&(ip, _)| ip)
+            .collect();
+        let mut nets = homes(&here);
+        if nets.is_empty() {
+            nets = homes(was);
+        }
+        if nets.is_empty() || nets.iter().any(|(gw, _)| seen.contains(gw)) {
+            continue;
+        }
+        let t = next.get_or_insert_with(|| Table::clone(table));
+        for (gw, net) in nets {
+            t.addrs.insert(gw, link);
+            t.nets.push((net, link));
+        }
+        // A delegated prefix comes with the network, one /64 a link.
+        t.nets.extend(here.iter().filter_map(|ip| match ip {
+            IpAddr::V6(v6) => Some((IpNet::V6(ipnet::Ipv6Net::new(*v6, 64).ok()?.trunc()), link)),
+            IpAddr::V4(_) => None,
+        }));
+    }
+    next.map(|t| ifs.with_table(t))
 }
 
 /// `aa:bb:cc:dd:ee:ff` on the stack, for `$client` (nothing allocated on the query path).
