@@ -102,8 +102,8 @@ impl Compiled {
         });
         for &(net, link) in &table.nets {
             let IpNet::V6(v6) = net else { continue };
-            // Global unicast (2000::/3) on a SLAAC LAN.
-            if v6.prefix_len() != 64 || !(0x2000..=0x3fff).contains(&v6.network().segments()[0]) {
+            // On a SLAAC LAN.
+            if v6.prefix_len() != 64 || !is_global_v6(v6.network().into()) {
                 continue;
             }
             let Some(nets) = compiled.links.get_mut(&link) else {
@@ -250,6 +250,11 @@ fn is_link_local(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_unicast_link_local(),
     }
+}
+
+/// Global unicast (2000::/3): what a delegated prefix is part of.
+fn is_global_v6(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(v6) if (0x2000..=0x3fff).contains(&v6.segments()[0]))
 }
 
 /// The one network of `nets` holding `ip`; `None` for none or several.
@@ -847,7 +852,8 @@ pub fn authorised_in(
 /// A network is awaited on a link that has no address yet (a link-local one names no network), and
 /// only while its gateway was in no table read so far: one that was is gone, not late. Where the
 /// addresses fit several networks (overlapping subnets), nothing tells which one is awaited. One
-/// such link gives `None` for all: the others alone can't say what the device may use.
+/// link that has no network's gateway and awaits none gives `None` for all: the others alone can't
+/// say what the device may use.
 pub(crate) fn with_awaited_networks(
     ifs: &Snapshot,
     seen: &SeenAddrs,
@@ -874,21 +880,29 @@ pub(crate) fn with_awaited_networks(
     let mut links: Vec<u32> = owned.iter().filter_map(|&(_, l)| l).collect();
     links.sort_unstable();
     links.dedup();
+    // A link with a network's gateway is judged as it is.
     links.retain(|l| {
-        !table
-            .nets
+        !a.networks
             .iter()
-            .any(|(n, on)| on == l && !is_link_local(n.addr()))
+            .flat_map(|n| n.subnets.iter().filter_map(|s| subnet(s)))
+            .any(|(gw, _)| table.addrs.get(&gw) == Some(l))
     });
     let mut next: Option<Table> = None;
     for link in links {
+        if table
+            .nets
+            .iter()
+            .any(|&(n, on)| on == link && !is_link_local(n.addr()))
+        {
+            return None;
+        }
         let here: Vec<IpAddr> = owned
             .iter()
             .filter(|&&(_, l)| l == Some(link))
             .map(|&(ip, _)| ip)
             .collect();
         let mut home = homes(&here);
-        if home.is_empty() {
+        if home.is_empty() && here.iter().all(|&ip| is_link_local(ip) || is_global_v6(ip)) {
             home = homes(was);
         }
         let [nets] = &home[..] else { return None };
