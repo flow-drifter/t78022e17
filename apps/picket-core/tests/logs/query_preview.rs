@@ -488,6 +488,51 @@ async fn badfilters_stay_in_their_feed_across_serving_proposed_and_historical_pr
     c.stop.cancel();
 }
 
+/// The rules a build leaves out for the cap on `$denyallow` entities decide nothing in a preview of the
+/// published version, nor in one of a changed definition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_past_the_entity_cap_block_nothing_in_previews() {
+    let (c, edge) = setup().await;
+    let mut text: String = (0..8)
+        .map(|i| format!("||e{i}.preview.demo^$denyallow=x{i}.*\n"))
+        .collect();
+    text.push_str("||key.preview.demo^$denyallow=ninth.*\n||pat*.preview.demo^$denyallow=ninth.*\n");
+    save(&c, &text).await;
+    for (name, outcome) in [
+        ("e7.preview.demo", "block_response"),
+        ("key.preview.demo", "answer"),
+        ("pat1.preview.demo", "answer"),
+    ] {
+        let mut b = body(&edge, name);
+        b["after"] = json!("proposed");
+        b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{
+            "id":"preview-block","name":"Preview block","purpose":"block",
+            "feeds":[{"feed":"preview-feed","rule_types":["dns"]}]}});
+        let r = preview(&c, b).await;
+        assert_eq!(r["before"]["outcome"], outcome, "{r}");
+        assert_eq!(r["after"]["outcome"], outcome, "{r}");
+    }
+    // Finding which entities fit spends the same work as reading the rules.
+    manual_feed(&c, "preview-entity-feed", json!({})).await;
+    let text: String = (0..4200)
+        .map(|i| format!("||u{i}.other.demo^$denyallow=x{i}.*\n"))
+        .collect();
+    let text = format!("{text}||key.preview.demo^$denyallow=ninth.*\n||plain.preview.demo^\n");
+    save_feed(&c, "preview-entity-feed", &text).await;
+    for (name, outcome) in [
+        ("key.preview.demo", "unknown"),
+        ("plain.preview.demo", "block_response"),
+    ] {
+        let mut b = body(&edge, name);
+        b["policy"] = json!("proposed");
+        b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{
+            "id":"preview-block","name":"Many entities","purpose":"block","feeds":[{"feed":"preview-entity-feed"}]}});
+        let r = preview(&c, b).await;
+        assert_eq!(r["before"]["outcome"], outcome, "{r}");
+    }
+    c.stop.cancel();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn preview_has_no_provider_upstream_grant_log_metrics_or_config_side_effects() {
     let (c, edge) = setup().await;

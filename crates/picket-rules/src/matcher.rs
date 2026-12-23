@@ -605,9 +605,9 @@ pub struct BundleMatcher {
     regexes: Mutex<RegexCache>,
     /// Compiled patterns come from here instead of `regexes` when set.
     provider: Option<Arc<dyn RegexProvider>>,
-    /// Rules (indices) whose pattern matches nothing here: the patterns a compile of the whole
-    /// bundle left out ([`BundleMatcher::with_patterns_dropped`]).
-    dropped: HashSet<usize>,
+    /// Rules (indices) that match nothing here: a compile of the whole bundle left them out
+    /// ([`BundleMatcher::with_rules_left_out`]).
+    left_out: HashSet<usize>,
 }
 
 /// What [`BundleMatcher::by_feed`] knows of the feeds.
@@ -783,7 +783,7 @@ impl BundleMatcher {
                 ..RegexCache::default()
             }),
             provider: None,
-            dropped: HashSet::new(),
+            left_out: HashSet::new(),
         }
     }
 
@@ -797,13 +797,13 @@ impl BundleMatcher {
         self
     }
 
-    /// Makes the patterns of `rules` (indices into this matcher's rules) match nothing, as the
-    /// patterns past the budget or over the NFA limit do in a compile: for a matcher over part of
-    /// a bundle (core's replay of one value's candidates), whose own admission would differ from
-    /// the whole bundle's (bundles.md §2 Determinism). The rules stay otherwise (a `$badfilter`
-    /// among them still cancels what it names).
-    pub fn with_patterns_dropped(mut self, rules: impl IntoIterator<Item = usize>) -> BundleMatcher {
-        self.dropped.extend(rules);
+    /// Makes `rules` (indices into this matcher's rules) match nothing, as the rules a compile
+    /// leaves out do: patterns past the budget or over the NFA limit, and rules whose `$denyallow`
+    /// entities don't fit the bundle ([`crate::entity::EntityExpander`]). Which ones depends on the
+    /// whole bundle, and a matcher may hold part of it. A `$badfilter` rule among them still
+    /// cancels what it names.
+    pub fn with_rules_left_out(mut self, rules: impl IntoIterator<Item = usize>) -> BundleMatcher {
+        self.left_out.extend(rules);
         self
     }
 
@@ -964,6 +964,7 @@ impl BundleMatcher {
             .ip_rules
             .overlapping(range)
             .filter(|&i| !matches!(self.effects.get(i), Some(BadfilterEffect::Removed { .. })))
+            .filter(|i| !self.left_out.contains(i))
             .collect();
         out.sort_unstable();
         out
@@ -1013,6 +1014,7 @@ impl BundleMatcher {
     ) -> Vec<usize> {
         let mut out: Vec<usize> = cands
             .iter()
+            .filter(|c| !self.left_out.contains(&c.rule))
             .filter(|c| {
                 let Some(Some(rich)) = self.rich.get(c.rule) else {
                     return false;
@@ -1141,7 +1143,7 @@ impl BundleMatcher {
         todo.sort_unstable();
         for pi in todo {
             let Some(p) = self.patterns.get(pi) else { continue };
-            if !shortcut_present(p.spec.shortcut.as_deref(), text) || self.dropped.contains(&p.rule) {
+            if !shortcut_present(p.spec.shortcut.as_deref(), text) || self.left_out.contains(&p.rule) {
                 continue;
             }
             let hit = if p.spec.matches_all {
@@ -1234,7 +1236,13 @@ impl BundleMatcher {
         // Conditions, then `$badfilter`.
         let mut live: Vec<Cand> = Vec::new();
         for mut c in cands {
-            let Some(r) = self.rules.get(c.rule) else { continue };
+            let Some(r) = self
+                .rules
+                .get(c.rule)
+                .filter(|_| !self.left_out.contains(&c.rule))
+            else {
+                continue;
+            };
             let sem = semantics(c.how);
             if let Some(Some(rich)) = self.rich.get(c.rule) {
                 let ok = match mode {
@@ -1701,16 +1709,16 @@ mod tests {
         // (bundles.md §2 Determinism), with or without a provider.
         let lines = ["/block\\.example/", "@@/block\\.example/"];
         assert_eq!(out(&m(&lines), "block.example"), Outcome::Exception);
-        let dropped = m(&lines).with_patterns_dropped([1]);
+        let dropped = m(&lines).with_rules_left_out([1]);
         assert_eq!(out(&dropped, "block.example"), Outcome::Block);
         assert_eq!(
-            out(&m(&lines).with_patterns_dropped([0, 1]), "block.example"),
+            out(&m(&lines).with_rules_left_out([0, 1]), "block.example"),
             Outcome::None
         );
         // A `$badfilter` among the rules still cancels what it names.
         let bf = ["/block\\.example/", "/block\\.example/$badfilter"];
         assert_eq!(
-            out(&m(&bf).with_patterns_dropped([1]), "block.example"),
+            out(&m(&bf).with_rules_left_out([1]), "block.example"),
             Outcome::None
         );
     }

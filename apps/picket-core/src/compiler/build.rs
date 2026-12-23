@@ -1651,19 +1651,13 @@ enum WideAt {
     Rewrites,
     /// The `$denyallow` entity rules (at most [`MAX_WIDE_RULES`]).
     Entities,
-    /// The rules at the entity rules' keys, after this key.
-    Keys(String),
-    /// The patterns, when an entity rule is one.
-    Patterns,
-    /// The IP rules, when an entity rule is one: staged ([`super::ipfold`]), then read a range
-    /// group at a time from this position.
-    Ips(Option<super::ipfold::StageCursor>),
+    /// The rules stored under the entity rules' keys, after this key (one can be empty).
+    Keys(Option<String>),
     Done,
 }
 
-/// The bundle-wide inputs (urlfilter's rewrite orders and the entity table, bundles.md §2;
-/// rules.md §3) read a bounded step at a time (core.md §3): the rewrites, the entity rules, the
-/// rules of their keys a page per step, their pattern and IP groups when there are any, then the
+/// The bundle-wide inputs (urlfilter's rewrite orders and the entity table) read a bounded step at a
+/// time: the rewrites, the entity rules, the rules stored under their keys a page per step, then the
 /// expansion. The same inputs as one read of everything.
 pub struct WidePass {
     at: WideAt,
@@ -1673,14 +1667,14 @@ pub struct WidePass {
     exact: bool,
     orders: HashMap<source::OrderKey, picket_rules::order::MatchOrder>,
     wanted: HashSet<source::OrderKey>,
+    /// The domain keys of the entity rules.
     keys: BTreeSet<String>,
-    pattern_group: bool,
-    ip_group: bool,
+    /// The keys they are stored under.
+    stored: BTreeSet<String>,
     candidates: Vec<(source::OrderKey, picket_rules::rule::RichRule)>,
     /// The candidates' suppressor copies (counted apart from the key, pattern and IP passes',
     /// which copy the same suppressors again).
     copies: picket_rules::badfilter::SuppressorCopies,
-    ordered: Option<OrderedEntries>,
 }
 
 impl WidePass {
@@ -1694,11 +1688,9 @@ impl WidePass {
             orders: HashMap::new(),
             wanted: HashSet::new(),
             keys: BTreeSet::new(),
-            pattern_group: false,
-            ip_group: false,
+            stored: BTreeSet::new(),
             candidates: Vec::new(),
             copies: Default::default(),
-            ordered: None,
         }
     }
 
@@ -1710,7 +1702,6 @@ impl WidePass {
     ) -> Result<Option<(BundleWide, HashSet<source::OrderKey>)>> {
         let (spec, runs) = (ctx.spec.clone(), ctx.runs.clone());
         let entries = cx.entries.clone();
-        let (purpose, isolate) = (self.purpose.0, spec.isolates_feeds());
         match std::mem::replace(&mut self.at, WideAt::Done) {
             WideAt::Exceptions => {
                 let (local, bad) = cx
@@ -1765,142 +1756,37 @@ impl WidePass {
                     })
                     .await?;
                 ctx.bad_rows += bad;
-                for r in &rows {
-                    match source::domain_key(&r.rule) {
-                        Some(k) => {
-                            self.keys.insert(k);
-                        }
-                        None => match r.rule.key_kind() {
-                            picket_rules::Kind::Pattern | picket_rules::Kind::Regex => {
-                                self.pattern_group = true
-                            }
-                            _ => self.ip_group = true,
-                        },
-                    }
-                }
-                self.at = WideAt::Keys(String::new());
+                self.keys = rows.iter().filter_map(|r| source::domain_key(&r.rule)).collect();
+                self.stored = rows.into_iter().map(|r| r.order.key).collect();
+                self.at = WideAt::Keys(None);
             }
             WideAt::Keys(after) => {
                 use std::ops::Bound::{Excluded, Unbounded};
                 let page: Vec<String> = self
-                    .keys
-                    .range::<str, _>((Excluded(after.as_str()), Unbounded))
+                    .stored
+                    .range::<str, _>((after.as_deref().map_or(Unbounded, Excluded), Unbounded))
                     .take(cx.compiler.step_rows(WIDE_KEYS_PER_STEP))
                     .cloned()
                     .collect();
-                let last = page.last().cloned();
-                if !page.is_empty() {
-                    let ordered_in = self.ordered.take();
-                    let mut copies = self.copies;
-                    let (cands, bad, ordered_back, copies) = cx
-                        .db
-                        .read(move |_c| {
-                            let view = View::new(&entries, &spec, &runs);
-                            let mut ordered = match ordered_in {
-                                Some(o) => o,
-                                None => view.open_ordered()?,
-                            };
-                            let mut bad = 0u64;
-                            let mut out = Vec::new();
-                            for k in &page {
-                                let group = view.key_rules_ordered(&mut ordered, k, &mut bad)?;
-                                out.extend(compile::entity_candidates(
-                                    purpose,
-                                    isolate,
-                                    &group,
-                                    &mut copies,
-                                )?);
-                            }
-                            Ok::<_, anyhow::Error>((out, bad, ordered, copies))
-                        })
-                        .await?;
-                    self.copies = copies;
-                    ctx.bad_rows += bad;
-                    self.candidates.extend(cands);
-                    if last.is_some() {
-                        self.ordered = Some(ordered_back);
-                    }
-                } else {
-                    self.ordered = None;
-                }
-                self.at = match last {
-                    Some(k) => WideAt::Keys(k),
-                    None => {
-                        self.ordered = None;
-                        if self.pattern_group {
-                            WideAt::Patterns
-                        } else if self.ip_group {
-                            WideAt::Ips(None)
-                        } else {
-                            return Ok(Some(self.finish()));
-                        }
-                    }
+                let Some(last) = page.last().cloned() else {
+                    return Ok(Some(self.finish()));
                 };
-            }
-            WideAt::Patterns => {
                 let mut copies = self.copies;
                 let (cands, bad, copies) = cx
                     .db
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
                         let mut bad = 0u64;
-                        let pats = view
-                            .patterns(c, MAX_PATTERN_RULES, &mut bad)?
-                            .map_err(|n| anyhow!("more than {n} pattern rules"))?;
-                        let cands = compile::entity_candidates(purpose, isolate, &pats, &mut copies)?;
-                        Ok::<_, anyhow::Error>((cands, bad, copies))
+                        let mut work = usize::MAX;
+                        let v =
+                            compile::entity_candidates_at(&view, c, &page, &mut copies, &mut work, &mut bad)?;
+                        Ok::<_, anyhow::Error>((v.unwrap_or_default(), bad, copies))
                     })
                     .await?;
                 self.copies = copies;
                 ctx.bad_rows += bad;
                 self.candidates.extend(cands);
-                self.at = if self.ip_group {
-                    WideAt::Ips(None)
-                } else {
-                    return Ok(Some(self.finish()));
-                };
-            }
-            WideAt::Ips(None) => {
-                // `$badfilter` only relates rules of one range: the staged groups give the
-                // candidates the whole IP group would.
-                self.at = if super::ipfold::load_step(cx, ctx).await? {
-                    WideAt::Ips(Some(super::ipfold::fam_start(0)))
-                } else {
-                    WideAt::Ips(None)
-                };
-            }
-            WideAt::Ips(Some(cursor)) => {
-                let bundle = ctx.spec.id.clone();
-                let rows = cx.compiler.step_rows(super::ipfold::FOLD_ROWS);
-                let b2 = bundle.clone();
-                let mut copies = self.copies;
-                let (cands, next, bad, copies) = cx
-                    .keys
-                    .with_work(&b2, move |c| {
-                        let mut bad = 0u64;
-                        let (groups, cur, next) =
-                            super::ipfold::read_groups(c, &bundle, &cursor, rows, &mut bad)?;
-                        let mut out = Vec::new();
-                        for g in &groups {
-                            out.extend(compile::entity_candidates(purpose, isolate, g, &mut copies)?);
-                        }
-                        let next = next.map(|(fam, _)| {
-                            if fam == cur.0 {
-                                cur
-                            } else {
-                                super::ipfold::fam_start(fam)
-                            }
-                        });
-                        Ok::<_, anyhow::Error>((out, next, bad, copies))
-                    })
-                    .await?;
-                self.copies = copies;
-                ctx.bad_rows += bad;
-                self.candidates.extend(cands);
-                self.at = match next {
-                    Some(c) => WideAt::Ips(Some(c)),
-                    None => return Ok(Some(self.finish())),
-                };
+                self.at = WideAt::Keys(Some(last));
             }
             WideAt::Done => return Ok(Some(self.finish())),
         }

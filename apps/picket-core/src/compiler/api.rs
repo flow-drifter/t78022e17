@@ -1185,8 +1185,10 @@ async fn explain(
                 .local_exceptions(c, &mut bad)?
                 .map(|(l, _)| super::source::cuts(&l, &rows))
                 .unwrap_or_default();
+            let left_out = super::compile::EntityCut::of(&view, c)?.left_out(spec.purpose, &rows);
             let matcher = super::source::reference_matcher(spec.purpose, &rows)
                 .with_cuts(cuts)
+                .with_rules_left_out(left_out)
                 .with_regex_budget(spec.pattern_budget)
                 .with_public_suffix_list(crate::psl::rules_list());
             let tags: Vec<String> = q

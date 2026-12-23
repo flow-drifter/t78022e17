@@ -1,7 +1,7 @@
 //! Offline query previews. This module has no DNS, lookup, firewall, log-writer or edge client.
 //! Retained policies use replay's compiled inputs, including pattern admission (decision 0110).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::rc::Rc;
 
@@ -16,6 +16,7 @@ use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::error::{ApiError, ApiJson, ApiResult};
+use crate::compiler::compile::EntityCut;
 use crate::compiler::source::{LocalByFeed, OrderKey, PreviewSpecials, Row, View, cuts, reference_matcher};
 use crate::compiler::spec::{self, Spec};
 use crate::config::Model;
@@ -26,6 +27,7 @@ use picket_rules::exclusion::is_local_exception;
 const MAX_RECORDS: usize = 64;
 const MAX_SAMPLE_BYTES: usize = 16 * 1024;
 const MAX_RULES: usize = 4096;
+const PAST_WORK: &str = "Proposed rule inputs are incomplete at the cumulative 4096-entry work bound";
 
 mod types;
 use types::*;
@@ -139,6 +141,8 @@ struct Evaluator<'a> {
     matchers: BTreeMap<String, Vec<BuiltMatcher>>,
     /// Each changed bundle's feeds' own exceptions ([`View::local_exceptions`]).
     locals: BTreeMap<String, Option<Rc<LocalByFeed>>>,
+    /// Each changed bundle's cut at the cap on `$denyallow` entities.
+    entity_cuts: BTreeMap<String, Rc<EntityCut>>,
     /// Decisions by (bundle, value, type): provider scopes and repeated values reuse them.
     decided: HashMap<(String, replay::Value, u16), BundleDecision>,
     /// Changed-bundle matchers built in this evaluation.
@@ -175,6 +179,7 @@ impl<'a> Evaluator<'a> {
             specials: BTreeMap::new(),
             matchers: BTreeMap::new(),
             locals: BTreeMap::new(),
+            entity_cuts: BTreeMap::new(),
             decided: HashMap::new(),
             #[cfg(test)]
             matcher_builds: 0,
@@ -261,6 +266,7 @@ impl Evaluator<'_> {
         spec: &Spec,
         rows: &[Row],
         cuts: HashMap<usize, String>,
+        left_out: HashSet<usize>,
     ) -> Rc<picket_rules::BundleMatcher> {
         let built = self.matchers.entry(bundle.into()).or_default();
         if let Some(i) = built.iter().position(|b| b.holds(rows)) {
@@ -272,6 +278,7 @@ impl Evaluator<'_> {
         let matcher = Rc::new(
             reference_matcher(spec.purpose, rows)
                 .with_cuts(cuts)
+                .with_rules_left_out(left_out)
                 .with_regex_budget(spec.pattern_budget)
                 .with_public_suffix_list(crate::psl::rules_list()),
         );
@@ -355,6 +362,31 @@ impl Evaluator<'_> {
         Ok(local.map(|l| cuts(&l, rows)).unwrap_or_default())
     }
 
+    /// The rules among a changed bundle's `rows` past the cap on `$denyallow` entities, read only
+    /// where one names an entity; `None` when that takes more than the work left.
+    fn proposed_left_out(
+        &mut self,
+        bundle: &str,
+        view: &View<'_>,
+        rows: &[Row],
+    ) -> ApiResult<Option<HashSet<usize>>> {
+        if rows.iter().all(|r| r.rule.spec.denyallow_entities.is_empty()) {
+            return Ok(Some(HashSet::new()));
+        }
+        let cut = match self.entity_cuts.get(bundle) {
+            Some(cut) => cut.clone(),
+            None => {
+                let Some(cut) = EntityCut::within(view, self.c, &mut self.proposed_work_left)? else {
+                    return Ok(None);
+                };
+                let cut = Rc::new(cut);
+                self.entity_cuts.insert(bundle.into(), cut.clone());
+                cut
+            }
+        };
+        Ok(Some(cut.left_out(view.spec.purpose, rows)))
+    }
+
     fn decide(
         &mut self,
         bundle: &str,
@@ -403,16 +435,18 @@ impl Evaluator<'_> {
                 )
                 .map_err(anyhow::Error::from)?;
             let Some(rows) = rows else {
-                self.incomplete(
-                    "Proposed rule inputs are incomplete at the cumulative 4096-entry work bound",
-                );
+                self.incomplete(PAST_WORK);
                 return Ok((Outcome::None, None));
             };
             if bad > 0 {
                 self.incomplete("Proposed rule inputs include unreadable rules");
             }
             let cut = self.proposed_cuts(bundle, &view, &rows)?;
-            let matcher = self.proposed_matcher(bundle, &spec, &rows, cut);
+            let Some(left_out) = self.proposed_left_out(bundle, &view, &rows)? else {
+                self.incomplete(PAST_WORK);
+                return Ok((Outcome::None, None));
+            };
+            let matcher = self.proposed_matcher(bundle, &spec, &rows, cut, left_out);
             let r = self.ctx.eval_with(&matcher, value, qt);
             if let Some(row) = self
                 .ctx
