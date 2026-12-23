@@ -91,6 +91,8 @@ impl Out {
 pub const MAX_ENTITIES: usize = 10_000;
 pub const MAX_LIST: usize = 4096;
 pub const MAX_NAME: usize = 128;
+/// The longest id ([`is_slug`]).
+pub const MAX_SLUG: usize = 64;
 pub const MAX_DESCRIPTION: usize = 500;
 
 /// Entities per kind (README §2, Bounded). Every save loads, validates and clones the whole
@@ -557,7 +559,7 @@ fn scope_widened(
 /// An id usable in URLs and object keys: 1–64 of `a-z0-9-_`, starting with a letter or digit.
 pub fn is_slug(s: &str) -> bool {
     !s.is_empty()
-        && s.len() <= 64
+        && s.len() <= MAX_SLUG
         && s.bytes()
             .next()
             .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
