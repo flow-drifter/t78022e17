@@ -274,4 +274,44 @@ mod tests {
             0
         );
     }
+
+    /// The IDs of queries vary, and a reply with another ID is ignored.
+    #[tokio::test]
+    async fn udp_query_ids_vary_and_must_match() {
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let udp = UdpTransport::new(server.local_addr().unwrap());
+        let q = picket_wire::QName::from_text("example.com").unwrap();
+        let mut msg = [0u8; 512];
+        let params = picket_wire::upstream::QueryParams {
+            id: 0,
+            cd: false,
+            do_bit: false,
+            pad: false,
+        };
+        let n = picket_wire::upstream::write_query(&mut msg, q.as_name(), 1, 1, &params).unwrap();
+        let answer = async {
+            let mut ids = std::collections::HashSet::new();
+            for _ in 0..16 {
+                let mut buf = [0u8; 512];
+                let (n, from) = server.recv_from(&mut buf).await.unwrap();
+                ids.insert([buf[0], buf[1]]);
+                buf[2] |= 0x80;
+                buf[1] ^= 1;
+                buf[3] = 3; // the forged one says NXDOMAIN
+                server.send_to(&buf[..n], from).await.unwrap();
+                buf[1] ^= 1;
+                buf[3] = 0;
+                server.send_to(&buf[..n], from).await.unwrap();
+            }
+            ids
+        };
+        let ask = async {
+            for _ in 0..16 {
+                let (reply, _) = udp.query(&msg[..n], Duration::from_secs(5)).await.unwrap();
+                assert_eq!(reply[3] & 0x0F, 0, "the reply with another ID was taken");
+            }
+        };
+        let (ids, ()) = tokio::join!(answer, ask);
+        assert!(ids.len() > 1, "{ids:?}");
+    }
 }
