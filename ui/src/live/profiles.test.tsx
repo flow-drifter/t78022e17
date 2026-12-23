@@ -455,6 +455,9 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
               matches: [{ role: "decisive", feed: "f-block", rule: "||refuse.example^$dnsrewrite=NXDOMAIN" }],
             };
           }
+          if (name === "partial.example") {
+            return { outcome: "none", built: "same", feed_runs: {}, matches: [], partial: true };
+          }
           if (name === "boom.example") {
             return reply(500, { error: { code: "internal", message: "explain failed" } });
           }
@@ -531,6 +534,12 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.click(checkBtn);
     expect(await within(inspector).findByText("Unknown")).toBeInTheDocument();
     expect(within(inspector).getByText(/Could not check Common blocks/i)).toBeInTheDocument();
+
+    // A bundle whose patterns Core didn't read -> Unknown too.
+    fireEvent.change(domainInput, { target: { value: "partial.example" } });
+    fireEvent.click(checkBtn);
+    expect(await within(inspector).findByText(/Common blocks: This bundle has too many wildcard/)).toBeInTheDocument();
+    expect(within(inspector).getByText("Unknown")).toBeInTheDocument();
 
     // Unsaved draft change in Settings does not alter saved-profile Check a name.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));

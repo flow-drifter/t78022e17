@@ -7753,6 +7753,10 @@
           "outcome": {
             "description": "The reference matcher's outcome (`none`, `block`, `exception`, `allow`, `in_scope`, a\nrewrite or host mapping)."
           },
+          "partial": {
+            "description": "True when the bundle has more than 200,000 wildcard and regular expression rules: none of them\nwas checked, so the outcome and the matches can be wrong.",
+            "type": "boolean"
+          },
           "represents": {
             "$ref": "#/components/schemas/Represents"
           },
@@ -7768,6 +7772,7 @@
           "name",
           "outcome",
           "matches",
+          "partial",
           "block_cancelled_in",
           "feed_runs",
           "built",

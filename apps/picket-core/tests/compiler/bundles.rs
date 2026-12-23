@@ -2881,6 +2881,99 @@ async fn explain_matches_an_address_by_its_text_too() {
     }
 }
 
+/// Explain decides an address as the published bundle does with more IP rules than it could read at
+/// once: it looks up those that cover the address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_finds_an_address_among_any_number_of_ip_rules() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let mut text = String::from("192.0.2.0/24\n@@||192.0.2.7^|\n");
+    for i in 0..200_000u32 {
+        text.push_str(&format!("{}\n", std::net::Ipv4Addr::from(0x0a00_0000 + 2 * i)));
+    }
+    lists.set(&c, "many", &text).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ipb",
+        json!({"id": "ipb", "name": "ipb", "feeds": [{"feed": "many"}]}),
+    )
+    .await;
+    let head = build(&c, "ipb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    for (addr, blocked, rule) in [
+        ("192.0.2.8", true, Some("192.0.2.0/24")),
+        ("192.0.2.7", false, Some("192.0.2.0/24")),
+        ("10.0.0.2", true, Some("10.0.0.2")),
+        ("10.0.0.3", false, None),
+    ] {
+        assert_eq!(decide(&b, &pages, &Q::ip(addr)) == "block", blocked, "{addr}");
+        let (_, e) = get(&c, &format!("/bundles/ipb/explain?name={addr}")).await;
+        assert_eq!(e["outcome"] == "block", blocked, "{addr}: {e}");
+        assert_eq!(e["partial"], false, "{addr}: {e}");
+        let matched: Vec<&str> = e["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["rule"].as_str())
+            .collect();
+        match rule {
+            Some(rule) => assert!(matched.contains(&rule), "{addr}: {e}"),
+            None => assert!(matched.is_empty(), "{addr}: {e}"),
+        }
+    }
+}
+
+/// Which of two rewrites of an address answers depends on the rules before them in the bundle, which
+/// needn't cover the address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_orders_an_addresss_rewrites_as_the_bundle_does() {
+    let c = core().await;
+    manual_feed(&c, "rf", json!({})).await;
+    save(
+        &c,
+        "rf",
+        "||1.2.3.5^\n||1.2.3.4^$dnsrewrite=NXDOMAIN\n||1.2.3.4^$dnsrewrite=REFUSED\n",
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "rb",
+        json!({"id": "rb", "name": "rb", "feeds": [{"feed": "rf"}]}),
+    )
+    .await;
+    let head = build(&c, "rb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    let (_, e) = get(&c, "/bundles/rb/explain?name=1.2.3.4").await;
+    assert_eq!(decide(&b, &pages, &Q::ip("1.2.3.4")), "rewrite rcode 5");
+    assert_eq!(e["outcome"]["rewrite"]["rcode"], 5, "{e}");
+}
+
+/// Explain says so when a bundle has more patterns than it reads: it checked none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_says_when_it_left_the_patterns_out() {
+    let c = core().await;
+    manual_feed(&c, "pf", json!({})).await;
+    let mut text = String::from("||keyed.example^\n");
+    for i in 0..200_001 {
+        text.push_str(&format!("||p{i}*.example.org^\n"));
+    }
+    save(&c, "pf", &text).await;
+    put_entity(
+        &c,
+        "bundles",
+        "pb",
+        json!({"id": "pb", "name": "pb", "purpose": "lookup_scope", "feeds": [{"feed": "pf"}]}),
+    )
+    .await;
+    for (name, outcome) in [("keyed.example", "in_scope"), ("p7x.example.org", "none")] {
+        let (_, e) = get(&c, &format!("/bundles/pb/explain?name={name}")).await;
+        assert_eq!(e["outcome"], outcome, "{e}");
+        assert_eq!(e["partial"], true, "{e}");
+    }
+}
+
 /// A CNAME or service target can be spelled like an address: `value_type` says which it is, for the
 /// feeds as they stand and for a retained version. An IP range rule takes the address only, a rule
 /// keyed at the text's labels both, as on the edge. Without it, such text is an address (#1688).

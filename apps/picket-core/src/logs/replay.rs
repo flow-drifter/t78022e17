@@ -2130,7 +2130,7 @@ fn value_text(value: &Value) -> String {
 
 /// The IP rules of `spec`'s member feeds at `runs` whose range covers `ip`, plus the
 /// `$badfilter` rules targeting one.
-fn ip_rules_covering(
+pub(crate) fn ip_rules_covering(
     c: &Connection,
     entries: &Entries,
     spec: &Spec,

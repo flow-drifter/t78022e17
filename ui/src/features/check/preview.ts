@@ -29,6 +29,10 @@ import { isIpAddress, isIpv4Address, isIpv6Address } from "@/lib/ip";
 
 export type StepKind = "special_name" | "forward_zone" | "allow_bundle" | "block_bundle" | "trial_bundle" | "lookup";
 
+/** What to say of an Explain answer that is `partial`. */
+export const PARTIAL_EXPLANATION =
+  "This bundle has too many wildcard and regular expression rules to check here. None of them was checked, so the result can be wrong.";
+
 /** How a bundle's built version relates to what Explain read (current feed content). */
 export type Built = BuiltMatch;
 
