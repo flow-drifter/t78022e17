@@ -96,7 +96,9 @@ Most of what the scan finds are odd overlaps: `@@||ok.example^` can't exempt `ad
 rules meet at a name one of them names (`own_name`). Those lead the list and raise a warning; a feed
 with only the others raises an informational alert.
 
-The scan has a work limit. Whatever it stops before, it still checks each exception's own name, so
+The scan has a work limit, 2.5 times what the 114 public lists need together. It takes the exceptions
+to the block patterns a page of patterns at a time, since preparing a pattern costs most of the work.
+Whatever it stops before, it still checks each exception's own name, so
 one that stays blocked there is always marked and a manual save with one is always refused.
 
 An exception depends on the rules of its own feed alone. An incremental build therefore scans all of

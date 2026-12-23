@@ -106,7 +106,32 @@ direction counts.
 
 - **Counts stay right.** Before, `@@||smartpixel.tv` went from 97,600 cancelled blocks to 3 when its list
   lost 200 other lines.
-- **The first build** scans in 4.0 s of about 380 s. Its work limit still stops it, so counts are lower
-  bounds.
+- **The first build** scanned in 4.0 s of about 380 s and stopped at its work limit, so counts were lower
+  bounds. The next section ends that.
 - **Own names.** Three exceptions are marked as blocked at their own name, before two: the third is
   `@@||smartpixel.tv`, which a scan that stopped early missed. 43 are left undecided, before 53.
+
+## Finishing the scan
+
+The scan never finished on these lists. A step may spend 50 million work units, and preparing the block
+patterns takes several times that, however few exceptions there are. The exceptions now meet the block
+patterns a page of patterns per step, and the whole scan may spend 2 billion units instead of 500 million.
+
+The 114 lists in one bundle, on `916b140b` (before) and with the change. Each is one run on a machine with
+other work, so the times only show that neither got worse.
+
+| | Before | Now |
+|---|---:|---:|
+| Exceptions reported | 334 | 291 |
+| ... of them with an exact count | 0 | 291 |
+| ... of them undecided | 43 | 0 |
+| Fresh build | 414 s | 299 s |
+| Core's peak memory in it (RSS) | 302 MiB | 280 MiB |
+| AdGuard's list loses 200 lines: build | 4.1 s | 3.4 s |
+| A list without exceptions gains 5,000 names: build | 3.2 s | 3.0 s |
+
+- **Work.** The whole scan takes 0.79 billion units in 65 steps, the longest 0.2 s: 0.39 billion for 334
+  exceptions against 1,850 block patterns, and 0.40 billion for the 54 that no key stands for against the
+  444,000 keys of the lists that have them. In one step the first part would need about 340 million.
+- **What each list needs alone:** AdGuard's 234 million, the others at most 39 million. The check of a
+  manual feed's save may spend 500 million, before 200 million.

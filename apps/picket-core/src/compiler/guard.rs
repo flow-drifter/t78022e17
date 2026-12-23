@@ -97,10 +97,14 @@ pub const BELOW_PER_CANCELLER: usize = 1000;
 pub const SWEEP_KEYS_PER_STEP: usize = 10_000;
 /// The fewest keys a sweep step reads.
 pub const SWEEP_KEYS_MIN: usize = 64;
-/// The scan's work cap for the whole bundle (a fraction of picket-rules' default).
-pub const SCAN_WORK: u64 = 500_000_000;
+/// The scan's work cap for the whole bundle. The 114 public lists of
+/// `docs/benchmarks/feed-local-exceptions.md` need 0.8 billion.
+pub const SCAN_WORK: u64 = 2_000_000_000;
 /// The scan's work in one heavy step (core.md §3: bounded steps; about a second of CPU).
 pub const SCAN_WORK_PER_STEP: u64 = 50_000_000;
+/// Block patterns the first step takes that meets the exceptions with them. Later ones take more or
+/// fewer, by what they cost.
+pub const PATTERNS_PER_STEP: usize = 128;
 /// Cancellers one step scans.
 pub const CANCELLERS_PER_STEP: usize = 1000;
 /// Patterns or host-IP mappings past which a bundle warns (bundles.md §2).
@@ -284,6 +288,17 @@ impl Findings {
             self.dropped += 1;
         } else if !self.items.iter().any(|x| x.dedupe_key == f.dedupe_key) {
             self.items.push(f);
+        }
+    }
+
+    /// Adds the cancellers the scan is done with, but for the keys of an incremental build's sweep.
+    fn finish(&mut self, done: Vec<Pending>) {
+        for p in done {
+            let ident = Identity::from_row(&p.row);
+            match p.into_found(true) {
+                Some(f) => self.cancellers.push(f),
+                None => self.cleared.push(ident),
+            }
         }
     }
 
@@ -641,19 +656,19 @@ pub fn incomplete_key(bundle: &str) -> String {
 }
 
 /// The cross-feed scan of a build in progress: the bundle's cancellers (exceptions and
-/// `$badfilter` rules), scanned a chunk per step (core.md §3), then the exception patterns
-/// against the keys a page per step, and the work left of the scan's total budget.
+/// `$badfilter` rules), scanned a chunk per step, then the exceptions against the block patterns and
+/// the exception patterns against the keys, a page per step, and the work left of the scan's total
+/// budget.
 pub struct CancelScan {
     cancellers: Vec<Row>,
     next: usize,
     work_left: u64,
-    /// The exception patterns ([`is_pattern_exception`]) of the chunks scanned, waiting for their
-    /// own steps against the block patterns.
-    unscanned: Vec<Row>,
-    /// The exception patterns: what they were found to cancel among the patterns, completed by
-    /// the key sweep.
+    /// The exceptions of the chunks scanned: what they were found to cancel so far, completed by the
+    /// block patterns and, for an exception pattern ([`is_pattern_exception`]), the key sweep.
     pending: Vec<Pending>,
-    /// The key sweep, once the chunks are done.
+    /// The next page of block patterns and exceptions; `None`: every pattern was met.
+    pages: Option<Page>,
+    /// The key sweep, once the block patterns are done.
     sweep: Option<Sweep>,
     /// The sweep reads every keyed block of the bundle, not only the changed keys: an exception
     /// pattern was added in an incremental build, or the scan before it was skipped (the keys
@@ -682,11 +697,11 @@ pub struct CancelScan {
     ip_rules: Option<Option<Arc<Vec<Row>>>>,
 }
 
-/// What a step found one exception pattern to cancel: how many rules, whether at an own name, and
+/// What a step found one exception to cancel: how many rules, whether at an own name, and
 /// the first of them.
 type Hits = (u64, bool, Vec<String>);
 
-/// An exception pattern while the scan runs.
+/// A canceller while the scan runs.
 #[derive(Clone, Debug)]
 struct Pending {
     row: Row,
@@ -703,20 +718,29 @@ struct Pending {
 }
 
 impl Pending {
+    fn asked(&self) -> Asked {
+        Asked {
+            rule: self.row.rule.clone(),
+            feed: self.row.feed.clone(),
+            full: self.sample.len() >= CANCELLATION_SAMPLE,
+            own_name: self.own_name,
+        }
+    }
+
     /// The scan stopped before it met every rule it may cancel.
     fn cut(&mut self) {
         self.complete = false;
         self.cut = true;
     }
 
+    /// Adds what a page found. The samples come out as from one page of all blocks: the first met at an
+    /// own name, then the others as they were met.
     fn add(&mut self, (count, own_name, mut sample): Hits) {
         self.count = self.count.saturating_add(count);
-        if own_name && !self.own_name {
-            sample.append(&mut self.sample);
-            self.sample = sample;
-        } else {
-            self.sample.append(&mut sample);
+        if own_name && !self.own_name && !sample.is_empty() {
+            self.sample.insert(0, sample.remove(0));
         }
+        self.sample.append(&mut sample);
         self.sample.truncate(CANCELLATION_SAMPLE);
         self.own_name |= own_name;
     }
@@ -748,6 +772,15 @@ impl Pending {
     }
 }
 
+/// An exception as a page of blocks meets it.
+struct Asked {
+    rule: Rule,
+    feed: String,
+    /// It has the samples it reports.
+    full: bool,
+    own_name: bool,
+}
+
 /// Where the key sweep stands.
 #[derive(Clone, Debug)]
 enum SweepAt {
@@ -774,14 +807,15 @@ const SWEEP_TYPES: [RuleType; 2] = [RuleType::Dns, RuleType::Ip];
 
 /// One step of the cross-feed guardrail: each `@@` / `$badfilter` rule that cancels rules of
 /// another feed of the bundle is listed behind its feed's grouped warning. The first step reads
-/// the cancellers; each later step scans [`CANCELLERS_PER_STEP`] of them against the rules they
-/// can cancel (their keys, the keys above and, with a subdomain flag, below them, every pattern,
-/// and the IP rules when one is an IP rule) within [`SCAN_WORK_PER_STEP`], out of [`SCAN_WORK`]
-/// for the whole scan. An exception pattern can cancel a keyed block at any key, so it meets the
-/// patterns in its chunk and then every changed key (every key in a fresh or full build, or in
-/// an incremental build that added one) in a sweep of [`SWEEP_KEYS_PER_STEP`] keys a step. In a block
-/// bundle it meets every key of its own feed, and an incremental build scans the exceptions of the
-/// feeds that changed ([`Coverage::Feeds`]).
+/// the cancellers; each later step scans [`CANCELLERS_PER_STEP`] of them against the rules they can
+/// cancel by key (their keys, the keys above and, with a subdomain flag, below them, and the IP rules
+/// when one is an IP rule). Then the exceptions meet the block patterns, a page of these per step:
+/// preparing a pattern costs most of the work, however few exceptions meet it. An exception pattern can
+/// cancel a keyed block at any key, so it meets every changed key too (every key in a fresh or full
+/// build, or in an incremental build that added one) in a sweep of [`SWEEP_KEYS_PER_STEP`] keys a step.
+/// In a block bundle it meets every key of its own feed, and an incremental build scans the exceptions
+/// of the feeds that changed ([`Coverage::Feeds`]). A step stays within [`SCAN_WORK_PER_STEP`], out of
+/// [`SCAN_WORK`] for the whole scan: a page that doesn't fit is taken again at half the size.
 ///
 /// What the scan couldn't check is never shown as an absence: a canceller left unchecked is
 /// reported as "may cancel", one whose candidates were cut as cancelling "at least" what was
@@ -896,8 +930,8 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                     cancellers,
                     next: 0,
                     work_left: SCAN_WORK,
-                    unscanned: Vec::new(),
                     pending: Vec::new(),
+                    pages: Some(Page::FIRST),
                     sweep: None,
                     all_keys,
                     feeds,
@@ -920,64 +954,43 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         let entries = cx.entries.clone();
         let work = scan.work_left.min(SCAN_WORK_PER_STEP);
         let mut ordered = scan.ordered.take();
-        let mut patterns = scan.patterns.take();
         let mut ip_rules = scan.ip_rules.take();
-        let (out, ordered_back, patterns_back, ip_rules_back) = cx
+        let (out, ordered_back, ip_rules_back) = cx
             .db
             .read(move |c| {
                 let view = View::new(&entries, &spec, &runs);
-                let out = scan_chunk(c, &view, &mut ordered, &mut patterns, &mut ip_rules, chunk, work)?;
-                Ok::<_, anyhow::Error>((out, ordered, patterns, ip_rules))
+                let out = scan_chunk(c, &view, &mut ordered, &mut ip_rules, chunk, work)?;
+                Ok::<_, anyhow::Error>((out, ordered, ip_rules))
             })
             .await?;
         scan.ordered = ordered_back;
-        scan.patterns = patterns_back;
         scan.ip_rules = ip_rules_back;
         scan.work_left = scan.work_left.saturating_sub(out.spent);
         scan.gaps.extend(out.gaps);
-        scan.unscanned.extend(out.unscanned);
-        ctx.findings.cancellers.extend(out.found);
-        ctx.findings.cleared.extend(out.cleared);
-        if scan.next < scan.cancellers.len() || !scan.unscanned.is_empty() || !scan.pending.is_empty() {
+        let (exceptions, others): (Vec<Pending>, Vec<Pending>) = out
+            .met
+            .into_iter()
+            .partition(|p| !(p.row.rule.is_badfilter() || p.row.rule.is_rewrite()));
+        scan.pending.extend(exceptions);
+        ctx.findings.finish(others);
+        if scan.next < scan.cancellers.len() || !scan.pending.is_empty() {
             ctx.cancel = Some(scan);
             return Ok(false);
         }
-    } else if !scan.unscanned.is_empty() {
-        // The exception patterns against the block patterns, a chunk per step with its own work.
-        let end = CANCELLERS_PER_STEP.min(scan.unscanned.len());
-        let chunk: Vec<Row> = scan.unscanned.drain(..end).collect();
-        let (spec, runs) = (scan.spec.clone(), ctx.runs.clone());
-        let entries = cx.entries.clone();
-        let work = scan.work_left.min(SCAN_WORK_PER_STEP);
-        let mut patterns = scan.patterns.take();
-        let mut ip_rules = scan.ip_rules.take();
-        let (out, patterns_back, ip_rules_back) = cx
-            .db
-            .read(move |c| {
-                let view = View::new(&entries, &spec, &runs);
-                let out = scan_patterns(c, &view, &mut patterns, &mut ip_rules, chunk, work)?;
-                Ok::<_, anyhow::Error>((out, patterns, ip_rules))
-            })
-            .await?;
-        scan.patterns = patterns_back;
-        scan.ip_rules = ip_rules_back;
-        scan.work_left = scan.work_left.saturating_sub(out.spent);
-        scan.gaps.extend(out.gaps);
-        // One an indexed block can carry only leaves patterns, and addresses it names by their
-        // last octets: else no key is left to meet it.
-        let isolated = ctx.spec.isolates_feeds();
-        let octets = |r: &Reach| r.anchor().labels().all(|l| l.parse::<u8>().is_ok());
-        let (met, pending): (Vec<Pending>, Vec<Pending>) = out
-            .pending
-            .into_iter()
-            .partition(|p| isolated && matches!(Reach::of(&p.row.rule), Ok(Some(r)) if !octets(&r)));
-        scan.pending.extend(pending);
-        for p in met {
-            let ident = Identity::from_row(&p.row);
-            match p.into_found(true) {
-                Some(f) => ctx.findings.cancellers.push(f),
-                None => ctx.findings.cleared.push(ident),
-            }
+    } else if !scan.pending.is_empty() && scan.pages.is_some() {
+        blocks_step(cx, ctx, &mut scan).await?;
+        if scan.pages.is_none() {
+            // Only the exception patterns meet the keys. One an indexed block can carry leaves no
+            // key of its feed whole, but for the addresses it names by their last octets.
+            let isolated = ctx.spec.isolates_feeds();
+            let octets = |r: &Reach| r.anchor().labels().all(|l| l.parse::<u8>().is_ok());
+            let (done, pending): (Vec<Pending>, Vec<Pending>) =
+                std::mem::take(&mut scan.pending).into_iter().partition(|p| {
+                    !is_pattern_exception(&p.row.rule)
+                        || isolated && matches!(Reach::of(&p.row.rule), Ok(Some(r)) if !octets(&r))
+                });
+            scan.pending = pending;
+            ctx.findings.finish(done);
         }
         ctx.cancel = Some(scan);
         return Ok(false);
@@ -1003,11 +1016,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         } else {
             let (spec, runs, b2) = (scan.spec.clone(), ctx.runs.clone(), bundle.clone());
             let work = scan.work_left.min(SCAN_WORK_PER_STEP);
-            let pats: Vec<(Rule, String)> = scan
-                .pending
-                .iter()
-                .map(|p| (p.row.rule.clone(), p.row.feed.clone()))
-                .collect();
+            let pats: Vec<Asked> = scan.pending.iter().map(Pending::asked).collect();
             let input = sweep.clone();
             let entries = cx.entries.clone();
             let keyset = cx.keys.clone();
@@ -1109,6 +1118,146 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     Ok(true)
 }
 
+/// Meets the scan's next page of block patterns and exceptions; `scan.pages` is `None` after the last.
+/// With the scan's work spent, one step looks at the own names alone, over all the patterns left.
+async fn blocks_step(cx: &BuildCx, ctx: &Ctx, scan: &mut CancelScan) -> Result<()> {
+    let Some(page) = scan.pages.take() else {
+        return Ok(());
+    };
+    let spent_all = scan.work_left == 0;
+    let work = scan.work_left.min(SCAN_WORK_PER_STEP);
+    let page = if spent_all { page.rest() } else { page };
+    let who = page.exceptions(scan.pending.len());
+    let asked: Vec<Asked> = scan
+        .pending
+        .get(who.clone())
+        .unwrap_or(&[])
+        .iter()
+        .map(Pending::asked)
+        .collect();
+    let (spec, runs, entries) = (scan.spec.clone(), ctx.runs.clone(), cx.entries.clone());
+    let mut patterns = scan.patterns.take();
+    let (met, patterns) = cx
+        .db
+        .read(move |c| {
+            let view = View::new(&entries, &spec, &runs);
+            let met = match patterns_of(c, &view, &mut patterns)? {
+                Some(all) => {
+                    let blocks = all.get(page.patterns(all.len())).unwrap_or(&[]);
+                    Some((meet(c, &view, &asked, blocks, work)?, all.len()))
+                }
+                None => None,
+            };
+            Ok::<_, anyhow::Error>((met, patterns))
+        })
+        .await?;
+    scan.patterns = patterns;
+    let Some((met, total)) = met else {
+        scan.gaps.insert(gap::PATTERNS);
+        scan.pending.iter_mut().for_each(Pending::cut);
+        return Ok(());
+    };
+    scan.work_left = scan.work_left.saturating_sub(met.spent);
+    if met.capped && scan.work_left > 0 {
+        scan.pages = page.smaller(scan.pending.len(), total);
+        if scan.pages.is_some() {
+            return Ok(());
+        }
+    }
+    if met.capped {
+        scan.gaps.insert(gap::WORK);
+    }
+    for (p, found) in scan
+        .pending
+        .get_mut(who)
+        .unwrap_or(&mut [])
+        .iter_mut()
+        .zip(met.hits)
+    {
+        if met.capped {
+            p.cut();
+        }
+        // The look at own names finds again what an exception already has.
+        if !(spent_all && p.own_name) {
+            p.add(found);
+        }
+    }
+    scan.pages = page.next(scan.pending.len(), total, met.spent < SCAN_WORK_PER_STEP / 4);
+    Ok(())
+}
+
+/// A page of the scan's block patterns, and the group of its exceptions that meets it. All of them do,
+/// a group after the other, before the next patterns are taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Page {
+    pattern: usize,
+    patterns: usize,
+    exception: usize,
+    exceptions: usize,
+}
+
+impl Page {
+    const FIRST: Page = Page {
+        pattern: 0,
+        patterns: PATTERNS_PER_STEP,
+        exception: 0,
+        exceptions: MAX_CANCELLERS,
+    };
+
+    fn patterns(self, total: usize) -> std::ops::Range<usize> {
+        self.pattern.min(total)..self.pattern.saturating_add(self.patterns).min(total)
+    }
+
+    fn exceptions(self, total: usize) -> std::ops::Range<usize> {
+        self.exception.min(total)..self.exception.saturating_add(self.exceptions).min(total)
+    }
+
+    /// Every pattern left, with every exception.
+    fn rest(self) -> Page {
+        Page {
+            pattern: self.pattern,
+            patterns: usize::MAX,
+            exception: 0,
+            exceptions: usize::MAX,
+        }
+    }
+
+    /// The page at half the size, after one that didn't fit a step: fewer patterns, since preparing one
+    /// costs the same for any number of exceptions, then fewer exceptions. `None`: it can't be less.
+    fn smaller(self, exceptions: usize, patterns: usize) -> Option<Page> {
+        let (took, met) = (self.patterns(patterns).len(), self.exceptions(exceptions).len());
+        // The exceptions before this group have met all these patterns.
+        if took > 1 && self.exception == 0 {
+            Some(Page {
+                patterns: took / 2,
+                ..self
+            })
+        } else {
+            (met > 1).then_some(Page {
+                exceptions: met / 2,
+                ..self
+            })
+        }
+    }
+
+    /// The page after this one, larger after a `cheap` one. `None`: this was the last.
+    fn next(self, exceptions: usize, patterns: usize, cheap: bool) -> Option<Page> {
+        let mut next = self;
+        next.exception = self.exceptions(exceptions).end;
+        if cheap && self.exceptions < exceptions {
+            next.exceptions = self.exceptions.saturating_mul(2);
+        }
+        if next.exception >= exceptions {
+            next.exception = 0;
+            next.pattern = self.patterns(patterns).end;
+            if cheap && self.exceptions >= exceptions {
+                next.patterns = self.patterns.saturating_mul(2).min(SWEEP_KEYS_PER_STEP);
+            }
+        }
+        (next.pattern < patterns).then_some(next)
+    }
+}
+
 /// Raises or clears the warning on exceptions left out for their number or a `$badfilter`.
 fn left_out_condition(ctx: &mut Ctx) {
     let bundle = ctx.spec.id.clone();
@@ -1200,22 +1349,6 @@ pub struct Found {
     sample: Vec<String>,
 }
 
-impl Found {
-    /// A cancelling rule the scan didn't check.
-    fn unchecked(r: &Row) -> Found {
-        Found {
-            ident: Identity::from_row(r),
-            count: 0,
-            proven: false,
-            exhaustive: false,
-            cut: true,
-            merge: false,
-            own_name: false,
-            sample: Vec::new(),
-        }
-    }
-}
-
 /// Resolves unique `(feed, entry_id)` raw lines in ascending `(feed, id)` order for better
 /// `IdChunkCache` and `BlockCache` locality, returning a lookup table for callers to populate
 /// findings and samples in their original order.
@@ -1275,340 +1408,313 @@ fn add_related_slice(rows: &mut BTreeMap<OrderKey, Row>, slice: &[Row]) -> bool 
     true
 }
 
-/// What one chunk's scan found: the findings of its keyed and `$badfilter` cancellers, its
-/// exception patterns (left for their own steps), what it couldn't check, and the work spent.
+/// What one chunk's scan found for each of its cancellers, what it couldn't check, and the work spent.
+#[derive(Default)]
 struct ChunkOut {
-    found: Vec<Found>,
-    /// Keyed and `$badfilter` cancellers checked in full and found cancelling nothing.
-    cleared: Vec<Identity>,
-    unscanned: Vec<Row>,
+    met: Vec<Pending>,
     gaps: BTreeSet<&'static str>,
     spent: u64,
 }
 
-/// Scans one chunk of cancellers within `work`. Keyed and `$badfilter` cancellers meet the rules
-/// they can cancel (their keys, the keys above and, with a subdomain flag, below them, every
-/// pattern, the IP rules when one is an IP rule or an exception with an address); exception
-/// patterns are left for [`scan_patterns`] and the key sweep.
+/// The bundle's block patterns, or `None` past the cap: of a bundle that isolates its feeds, those no
+/// `$badfilter` rule of their feed removes.
+fn patterns_of(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    cached: &mut Option<Option<Arc<Vec<Row>>>>,
+) -> Result<Option<Arc<Vec<Row>>>> {
+    if let Some(p) = cached {
+        return Ok(p.clone());
+    }
+    let read = view.patterns(c, super::build::MAX_PATTERN_RULES, &mut 0)?;
+    let blocks = read.ok().map(|mut rows| {
+        rows.retain(|r| !r.rule.is_exception());
+        if view.spec.isolates_feeds() {
+            rows = super::source::standing_rows(true, rows);
+        }
+        rows.retain(|r| !r.rule.is_badfilter());
+        // The scan meets the patterns a key stands for first, whatever the page holds.
+        rows.sort_by_key(|r| keyed_equivalent_key(&r.rule).is_none());
+        Arc::new(rows)
+    });
+    *cached = Some(blocks.clone());
+    Ok(blocks)
+}
+
+/// The bundle's IP rules, or `None` past [`MAX_RELATED`].
+fn ip_rules_of(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    cached: &mut Option<Option<Arc<Vec<Row>>>>,
+) -> Result<Option<Arc<Vec<Row>>>> {
+    if cached.is_none() {
+        *cached = Some(view.ip_rules(c, MAX_RELATED, &mut 0)?.ok().map(Arc::new));
+    }
+    Ok(cached.clone().flatten())
+}
+
+/// Scans one chunk of cancellers within `work` against the rules they can cancel by key or address.
+/// Exceptions meet the block patterns later ([`blocks_step`]); a `$badfilter` rule or an
+/// `@@…$dnsrewrite` written as a pattern meets here the patterns with its own text, the only ones it
+/// concerns.
 fn scan_chunk(
     c: &rusqlite::Connection,
     view: &View<'_>,
     ordered: &mut Option<OrderedEntries>,
-    cached_patterns: &mut Option<Option<Arc<Vec<Row>>>>,
-    cached_ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
+    ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
     cancellers: Vec<Row>,
     work: u64,
 ) -> Result<ChunkOut> {
-    let mut bad = 0u64;
-    let (pats, keyed): (Vec<Row>, Vec<Row>) = cancellers
+    let at_key_only = |r: &Row| r.rule.is_badfilter() || r.rule.is_rewrite();
+    let (own_key, exceptions): (Vec<Row>, Vec<Row>) = cancellers.into_iter().partition(at_key_only);
+    let (patterns, keyed): (Vec<Row>, Vec<Row>) = exceptions
         .into_iter()
         .partition(|r| is_pattern_exception(&r.rule));
-    let mut out = ChunkOut {
-        found: Vec::new(),
-        cleared: Vec::new(),
-        unscanned: pats,
-        gaps: BTreeSet::new(),
-        spent: 0,
-    };
-    if !keyed.is_empty() {
-        if cached_patterns.is_none() {
-            let loaded = view
-                .patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)?
-                .ok()
-                .map(Arc::new);
-            *cached_patterns = Some(loaded);
-        }
-        let patterns = cached_patterns.as_ref().and_then(Option::as_ref);
-        if patterns.is_none() {
-            out.gaps.insert(gap::PATTERNS);
-        }
-        let mut rows: BTreeMap<OrderKey, Row> = BTreeMap::new();
-        let mut fits = true;
-        // Cancellers whose candidates were cut.
-        let mut cut: HashSet<OrderKey> = HashSet::new();
-        let mut ip_cancellers: Vec<OrderKey> = Vec::new();
-        let mut lookup_keys: BTreeSet<String> = BTreeSet::new();
-        let mut below_keys: BTreeMap<String, Vec<OrderKey>> = BTreeMap::new();
-        for r in &keyed {
-            let key = super::source::domain_key(&r.rule)
-                .map(|k| (k, r.rule.flags))
-                .or_else(|| keyed_equivalent_key(&r.rule));
-            // A `$badfilter` rule or an `@@…$dnsrewrite` meets only the rules at its own key.
-            let at_key_only = r.rule.is_badfilter() || r.rule.is_rewrite();
-            if let Some((k, flags)) = key {
-                let mut s: &str = &k;
-                while let Some(i) = s.rfind('.').filter(|_| !at_key_only) {
-                    s = &s[..i];
-                    lookup_keys.insert(s.to_string());
-                }
-                if !at_key_only && flags.intersects(Flags::ALL_SUBS) {
-                    below_keys.entry(k.clone()).or_default().push(r.order.clone());
-                }
-                lookup_keys.insert(k);
-            }
-            if matches!(r.rule.key_kind(), Kind::IpLiteral | Kind::IpRange) || meets_ip_ranges(&r.rule) {
-                ip_cancellers.push(r.order.clone());
-            }
-        }
-        if !lookup_keys.is_empty() {
-            let ord = match ordered {
-                Some(o) => o,
-                None => ordered.insert(view.open_ordered()?),
-            };
-            for k in &lookup_keys {
-                fits &= add_related(&mut rows, view.key_rules_ordered(ord, k, &mut bad)?);
-            }
-        }
-        match patterns {
-            Some(p) => fits &= add_related_slice(&mut rows, p.as_ref()),
-            // Without the patterns, those that can cancel one weren't fully checked: an
-            // exception, or a `$badfilter` rule or `@@…$dnsrewrite` written as a pattern.
-            None => cut.extend(
-                keyed
-                    .iter()
-                    .filter(|r| {
-                        !(r.rule.is_badfilter() || r.rule.is_rewrite())
-                            || matches!(r.rule.key_kind(), Kind::Pattern | Kind::Regex)
-                    })
-                    .map(|r| r.order.clone()),
-            ),
-        }
-        if !ip_cancellers.is_empty() {
-            if cached_ip_rules.is_none() {
-                let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
-                *cached_ip_rules = Some(loaded);
-            }
-            match cached_ip_rules.as_ref().and_then(Option::as_ref) {
-                Some(ips) => fits &= add_related_slice(&mut rows, ips.as_ref()),
-                None => {
-                    out.gaps.insert(gap::IPS);
-                    cut.extend(ip_cancellers);
-                }
-            }
-        }
-        // Last: they may be many, and must not take the place of what can block a canceller's own name.
-        if !below_keys.is_empty() {
-            let ord = match ordered {
-                Some(o) => o,
-                None => ordered.insert(view.open_ordered()?),
-            };
-            for (k, orders) in &below_keys {
-                // One more than it keeps tells a full page from an omission.
-                let mut below = view.below_ordered(c, ord, k, BELOW_PER_CANCELLER + 1, &mut bad)?;
-                if below.len() > BELOW_PER_CANCELLER {
-                    below.truncate(BELOW_PER_CANCELLER);
-                    out.gaps.insert(gap::BELOW);
-                    cut.extend(orders.iter().cloned());
-                }
-                fits &= add_related(&mut rows, below);
-            }
-        }
-        if !fits {
-            out.gaps.insert(gap::RELATED);
-            cut.extend(keyed.iter().map(|r| r.order.clone()));
-        }
-        let mine: BTreeSet<OrderKey> = keyed.iter().map(|r| r.order.clone()).collect();
-        for r in keyed {
-            rows.insert(r.order.clone(), r);
-        }
-        let isolated = view.spec.isolates_feeds();
-        let mut rows: Vec<Row> = rows.into_values().collect();
-        if isolated {
-            rows = super::source::standing_rows(true, rows);
-        }
-        let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
-        let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
-        let report = scan(isolated, &rules, &feeds, work);
-        out.spent = report.work;
-        if report.capped {
-            out.gaps.insert(gap::WORK);
-        }
-        let mut reported: HashSet<&OrderKey> = HashSet::new();
-        let mut need_raw: Vec<&Row> = Vec::new();
-        for rep in &report.cancellers {
-            let Some(row) = rows.get(rep.canceller) else {
-                continue;
-            };
-            if !mine.contains(&row.order) {
-                continue;
-            }
-            reported.insert(&row.order);
-            for i in &rep.sample {
-                if let Some(s) = rows.get(*i) {
-                    need_raw.push(s);
-                }
-            }
-        }
-        let raw_map = resolve_raw_batch(c, view, &need_raw)?;
-
-        for rep in &report.cancellers {
-            let Some(row) = rows.get(rep.canceller) else {
-                continue;
-            };
-            // Other exceptions among the related rules are their own chunk's.
-            if !mine.contains(&row.order) {
-                continue;
-            }
-            let sample: Vec<String> = rep
-                .sample
-                .iter()
-                .filter_map(|i| rows.get(*i))
-                .map(|r| {
-                    let raw = raw_map
-                        .get(&(r.feed.clone(), r.entry_id))
-                        .and_then(Option::as_ref)
-                        .map(|x| x.0.as_str())
-                        .unwrap_or("");
-                    format!("{raw} ({})", r.feed)
-                })
-                .collect();
-            out.found.push(Found {
-                ident: Identity::from_row(row),
-                count: rep.count,
-                proven: rep.proven,
-                exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
-                cut: report.capped || cut.contains(&row.order),
-                merge: false,
-                own_name: rep.own_name,
-                sample,
-            });
-        }
-        // Found cancelling nothing among candidates that were cut: it may still. Among all of
-        // them (a scan the work cap stopped lists those it didn't reach unproven): it doesn't.
-        for row in rows.iter().filter(|r| mine.contains(&r.order)) {
-            if reported.contains(&row.order) {
-                continue;
-            }
-            if cut.contains(&row.order) {
-                out.found.push(Found::unchecked(row));
-            } else {
-                out.cleared.push(Identity::from_row(row));
-            }
-        }
-    }
+    let mut out = ChunkOut::default();
+    scan_own_keys(c, view, own_key, work, &mut out)?;
+    scan_keyed(c, view, ordered, ip_rules, keyed, work, &mut out)?;
+    scan_ranges(c, view, ip_rules, patterns, work, &mut out)?;
     Ok(out)
 }
 
-/// What a step of exception patterns found against the block patterns.
-struct PatternsOut {
-    pending: Vec<Pending>,
-    gaps: BTreeSet<&'static str>,
-    spent: u64,
-}
-
-/// Scans exception patterns against the block patterns (their keyed-equivalent ones included) and
-/// a sample of the IP ranges ([`range_samples`]), within `work`; the key sweep then meets them with
-/// the keyed blocks.
-fn scan_patterns(
+/// Scans `$badfilter` rules and `@@…$dnsrewrite` exceptions against the rules at their own key, or for a
+/// pattern or a range, those stored as they are.
+fn scan_own_keys(
     c: &rusqlite::Connection,
     view: &View<'_>,
-    cached_patterns: &mut Option<Option<Arc<Vec<Row>>>>,
-    cached_ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
-    pats: Vec<Row>,
+    cancellers: Vec<Row>,
     work: u64,
-) -> Result<PatternsOut> {
+    out: &mut ChunkOut,
+) -> Result<()> {
+    // An address can be stored as more than one text (`192.0.2.1.`), all at one key.
+    let keys: BTreeSet<(bool, String)> = cancellers
+        .iter()
+        .map(|r| match domain_key(&r.rule) {
+            Some(key) => (true, key),
+            None => (false, r.order.key.clone()),
+        })
+        .collect();
+    let mut rows: BTreeMap<OrderKey, Row> = BTreeMap::new();
+    let mut fits = true;
+    for (by_name, key) in keys {
+        let found = if by_name {
+            view.key_rules(c, &key, &mut 0)?
+        } else {
+            view.stored_at(c, &key, None, &mut 0)?
+        };
+        fits &= add_related(&mut rows, found);
+    }
+    if !fits {
+        out.gaps.insert(gap::RELATED);
+    }
+    report_chunk(c, view, rows, cancellers, |_| !fits, work, out)
+}
+
+/// Scans keyed exceptions against the keyed blocks and the IP rules they can cancel.
+fn scan_keyed(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    ordered: &mut Option<OrderedEntries>,
+    ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
+    cancellers: Vec<Row>,
+    work: u64,
+    out: &mut ChunkOut,
+) -> Result<()> {
+    if cancellers.is_empty() {
+        return Ok(());
+    }
     let mut bad = 0u64;
-    let mut out = PatternsOut {
-        pending: Vec::new(),
-        gaps: BTreeSet::new(),
-        spent: 0,
+    let mut rows: BTreeMap<OrderKey, Row> = BTreeMap::new();
+    let mut fits = true;
+    // Cancellers whose candidates were cut.
+    let mut cut: HashSet<OrderKey> = HashSet::new();
+    let mut ip_cancellers: Vec<OrderKey> = Vec::new();
+    let mut lookup_keys: BTreeSet<String> = BTreeSet::new();
+    let mut below_keys: BTreeMap<String, Vec<OrderKey>> = BTreeMap::new();
+    for r in &cancellers {
+        let key = super::source::domain_key(&r.rule)
+            .map(|k| (k, r.rule.flags))
+            .or_else(|| keyed_equivalent_key(&r.rule));
+        if let Some((k, flags)) = key {
+            let mut s: &str = &k;
+            while let Some(i) = s.rfind('.') {
+                s = &s[..i];
+                lookup_keys.insert(s.to_string());
+            }
+            if flags.intersects(Flags::ALL_SUBS) {
+                below_keys.entry(k.clone()).or_default().push(r.order.clone());
+            }
+            lookup_keys.insert(k);
+        }
+        if matches!(r.rule.key_kind(), Kind::IpLiteral | Kind::IpRange) || meets_ip_ranges(&r.rule) {
+            ip_cancellers.push(r.order.clone());
+        }
+    }
+    let ord = match ordered {
+        Some(o) => o,
+        None => ordered.insert(view.open_ordered()?),
     };
-    if cached_patterns.is_none() {
-        let loaded = view
-            .patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)?
-            .ok()
-            .map(Arc::new);
-        *cached_patterns = Some(loaded);
+    for k in &lookup_keys {
+        fits &= add_related(&mut rows, view.key_rules_ordered(ord, k, &mut bad)?);
+    }
+    if !ip_cancellers.is_empty() {
+        match ip_rules_of(c, view, ip_rules)? {
+            Some(ips) => fits &= add_related_slice(&mut rows, ips.as_ref()),
+            None => {
+                out.gaps.insert(gap::IPS);
+                cut.extend(ip_cancellers);
+            }
+        }
+    }
+    // Last: they may be many, and must not take the place of what can block a canceller's own name.
+    for (k, orders) in &below_keys {
+        // One more than it keeps tells a full page from an omission.
+        let mut below = view.below_ordered(c, ord, k, BELOW_PER_CANCELLER + 1, &mut bad)?;
+        if below.len() > BELOW_PER_CANCELLER {
+            below.truncate(BELOW_PER_CANCELLER);
+            out.gaps.insert(gap::BELOW);
+            cut.extend(orders.iter().cloned());
+        }
+        // A pattern's text can read as a key below (`com.example.com^`): the pages meet it.
+        below.retain(|r| domain_key(&r.rule).is_some());
+        fits &= add_related(&mut rows, below);
+    }
+    if !fits {
+        out.gaps.insert(gap::RELATED);
+    }
+    report_chunk(c, view, rows, cancellers, |o| !fits || cut.contains(o), work, out)
+}
+
+/// Scans `cancellers` against `rows` within `work`, and adds what each was found to cancel to `out`.
+/// `cut` tells those whose candidates `rows` doesn't all hold.
+fn report_chunk(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    mut rows: BTreeMap<OrderKey, Row>,
+    cancellers: Vec<Row>,
+    cut: impl Fn(&OrderKey) -> bool,
+    work: u64,
+    out: &mut ChunkOut,
+) -> Result<()> {
+    if cancellers.is_empty() {
+        return Ok(());
     }
     let isolated = view.spec.isolates_feeds();
-    let blocks: Option<Vec<Row>> = cached_patterns.as_ref().and_then(Option::as_ref).map(|p| {
-        let mut rows: Vec<Row> = p.iter().filter(|r| !r.rule.is_exception()).cloned().collect();
-        if isolated {
-            rows = super::source::standing_rows(true, rows);
-        }
-        rows.retain(|r| !r.rule.is_badfilter());
-        rows
-    });
-    if blocks.is_none() {
-        out.gaps.insert(gap::PATTERNS);
+    let mine: BTreeSet<OrderKey> = cancellers.iter().map(|r| r.order.clone()).collect();
+    for r in cancellers {
+        rows.insert(r.order.clone(), r);
     }
-    let blocks = blocks.unwrap_or_default();
-    if cached_ip_rules.is_none() {
-        let loaded = view.ip_rules(c, MAX_RELATED, &mut bad)?.ok().map(Arc::new);
-        *cached_ip_rules = Some(loaded);
+    let mut rows: Vec<Row> = rows.into_values().collect();
+    if isolated {
+        rows = super::source::standing_rows(true, rows);
     }
-    let ips = cached_ip_rules.as_ref().and_then(Option::as_ref);
-    let ranges = ips.map(|ips| range_samples(ips.as_slice())).unwrap_or_default();
-    // Past the cap the ranges weren't met: those that may meet one may cancel more.
-    let undecided: Vec<bool> = pats
-        .iter()
-        .map(|r| ips.is_none() && meets_ip_ranges(&r.rule))
-        .collect();
-    let no_blocks = blocks.is_empty() && ranges.is_empty();
-    let mut rows: Vec<Row> = pats.clone();
-    rows.extend(blocks);
-    rows.extend(ranges);
     let rules: Vec<Rule> = rows.iter().map(|r| r.rule.clone()).collect();
     let feeds: Vec<&str> = rows.iter().map(|r| r.feed.as_str()).collect();
-    // No block pattern or IP range: nothing for the scanner to find.
-    let report = if no_blocks {
-        CrossFeedReport::default()
-    } else {
-        scan(view.spec.isolates_feeds(), &rules, &feeds, work)
-    };
-    out.spent = report.work;
+    let report = scan(isolated, &rules, &feeds, work.saturating_sub(out.spent));
+    out.spent = out.spent.saturating_add(report.work);
     if report.capped {
         out.gaps.insert(gap::WORK);
     }
-    let complete = out.gaps.is_empty();
-    if undecided.contains(&true) {
-        out.gaps.insert(gap::IPS);
-    }
-    let mut need_raw: Vec<&Row> = Vec::new();
-    for i in 0..pats.len() {
-        if let Some(rep) = report.get(i) {
-            for j in &rep.sample {
-                if let Some(s) = rows.get(*j) {
-                    need_raw.push(s);
-                }
-            }
-        }
-    }
-    let raw_map = resolve_raw_batch(c, view, &need_raw)?;
-    for (i, (row, undecided)) in pats.into_iter().zip(undecided).enumerate() {
-        // Undecided (against the IP ranges, or without them): it may cancel more.
-        let decided = report.get(i).is_none_or(|r| r.proven) && !undecided;
-        let (count, own_name, sample) = match report.get(i) {
-            Some(rep) => (
-                rep.count,
-                rep.own_name,
-                rep.sample
-                    .iter()
-                    .filter_map(|j| rows.get(*j))
-                    .map(|r| {
-                        let raw = raw_map
-                            .get(&(r.feed.clone(), r.entry_id))
-                            .and_then(Option::as_ref)
-                            .map(|x| x.0.as_str())
-                            .unwrap_or("");
-                        format!("{raw} ({})", r.feed)
-                    })
-                    .collect(),
-            ),
-            None => (0, false, Vec::new()),
-        };
-        out.pending.push(Pending {
-            row,
-            count,
-            complete: complete && decided,
-            cut: !complete || undecided,
-            own_name,
-            sample,
+    // Other cancellers among the related rules are their own chunk's.
+    for (i, row) in rows.iter().enumerate().filter(|(_, r)| mine.contains(&r.order)) {
+        let rep = report.get(i);
+        let sample: Vec<&Row> = rep
+            .iter()
+            .flat_map(|r| &r.sample)
+            .filter_map(|j| rows.get(*j))
+            .collect();
+        // A scan that stopped lists each canceller it didn't get to.
+        let cut = report.capped && rep.is_some() || cut(&row.order);
+        out.met.push(Pending {
+            row: row.clone(),
+            count: rep.map_or(0, |r| r.count),
+            complete: !cut && rep.is_none_or(|r| r.proven),
+            cut,
+            own_name: rep.is_some_and(|r| r.own_name),
+            sample: render_sample(c, view, &sample)?,
             own_key: None,
         });
     }
-    own_keys(c, view, &mut out.pending)?;
-    Ok(out)
+    Ok(())
+}
+
+/// Scans exception patterns against a sample of the IP ranges ([`range_samples`]).
+fn scan_ranges(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    ip_rules: &mut Option<Option<Arc<Vec<Row>>>>,
+    patterns: Vec<Row>,
+    work: u64,
+    out: &mut ChunkOut,
+) -> Result<()> {
+    if patterns.is_empty() {
+        return Ok(());
+    }
+    let ips = ip_rules_of(c, view, ip_rules)?;
+    // Past the cap the ranges weren't met: those that may meet one may cancel more.
+    let unmet: HashSet<OrderKey> = patterns
+        .iter()
+        .filter(|r| ips.is_none() && meets_ip_ranges(&r.rule))
+        .map(|r| r.order.clone())
+        .collect();
+    if !unmet.is_empty() {
+        out.gaps.insert(gap::IPS);
+    }
+    let ranges = ips.map(|ips| range_samples(ips.as_slice())).unwrap_or_default();
+    let ranges = ranges.into_iter().map(|r| (r.order.clone(), r)).collect();
+    let from = out.met.len();
+    report_chunk(c, view, ranges, patterns, |o| unmet.contains(o), work, out)?;
+    own_keys(c, view, out.met.get_mut(from..).unwrap_or(&mut []))
+}
+
+/// What a page of blocks came to.
+struct Met {
+    /// What each exception was found to cancel in it.
+    hits: Vec<Hits>,
+    /// The work ran out in it.
+    capped: bool,
+    spent: u64,
+}
+
+/// Meets `exceptions` with `blocks` within `work`.
+fn meet(
+    c: &rusqlite::Connection,
+    view: &View<'_>,
+    exceptions: &[Asked],
+    blocks: &[Row],
+    work: u64,
+) -> Result<Met> {
+    let n = exceptions.len();
+    let mut met = Met {
+        hits: vec![(0u64, false, Vec::new()); n],
+        capped: false,
+        spent: 0,
+    };
+    if blocks.is_empty() {
+        return Ok(met);
+    }
+    let of_blocks = blocks.iter().map(|r| (&r.rule, r.feed.as_str()));
+    let (rules, feeds): (Vec<Rule>, Vec<&str>) = exceptions
+        .iter()
+        .map(|e| (&e.rule, e.feed.as_str()))
+        .chain(of_blocks)
+        .map(|(rule, feed)| (rule.clone(), feed))
+        .unzip();
+    let report = scan(view.spec.isolates_feeds(), &rules, &feeds, work);
+    (met.capped, met.spent) = (report.capped, report.work);
+    for rep in &report.cancellers {
+        let (Some(h), Some(e)) = (met.hits.get_mut(rep.canceller), exceptions.get(rep.canceller)) else {
+            continue;
+        };
+        let sample: Vec<&Row> = rep
+            .sample
+            .iter()
+            .filter(|_| !e.full || rep.own_name && !e.own_name)
+            .filter_map(|i| i.checked_sub(n).and_then(|b| blocks.get(b)))
+            .collect();
+        *h = (rep.count, rep.own_name, render_sample(c, view, &sample)?);
+    }
+    Ok(met)
 }
 
 /// Finds the keyed blocks at the names that `pending` exception patterns spell out, and above them.
@@ -1706,7 +1812,7 @@ fn sweep_step(
     view: &View<'_>,
     ordered: &mut Option<OrderedEntries>,
     build: &impl BuildKeys,
-    pats: &[(Rule, String)],
+    pats: &[Asked],
     sweep: &Sweep,
     work: u64,
 ) -> Result<SweepOut> {
@@ -1742,7 +1848,7 @@ fn sweep_step(
             // The feeds whose blocks no exception pattern can meet: across feeds, the only one with
             // any; within each feed, those without.
             let isolated = view.spec.isolates_feeds();
-            let skip = |f: &str| pats.iter().all(|(_, pf)| (pf == f) != isolated);
+            let skip = |f: &str| pats.iter().all(|p| (p.feed == f) != isolated);
             let (mut fi, mut ti, mut cur) = (*feed, *rule_type, cursor.clone());
             loop {
                 let Some(&(f, _)) = feeds.get(fi) else {
@@ -1787,42 +1893,17 @@ fn sweep_step(
             blocks.retain(is_keyed_block);
         }
     }
-    let n = pats.len();
-    let mut rules: Vec<Rule> = pats.iter().map(|(r, _)| r.clone()).collect();
-    let mut feeds: Vec<&str> = pats.iter().map(|(_, f)| f.as_str()).collect();
-    rules.extend(blocks.iter().map(|r| r.rule.clone()));
-    feeds.extend(blocks.iter().map(|r| r.feed.as_str()));
-    let report = if blocks.is_empty() {
-        CrossFeedReport::default()
-    } else {
-        scan(view.spec.isolates_feeds(), &rules, &feeds, work)
-    };
-    let mut hits = vec![(0u64, false, Vec::new()); n];
-    for rep in &report.cancellers {
-        let Some(h) = hits.get_mut(rep.canceller) else {
-            continue;
-        };
-        let sample: Vec<&Row> = rep
-            .sample
-            .iter()
-            .filter_map(|i| i.checked_sub(n).and_then(|b| blocks.get(b)))
-            .collect();
-        *h = (rep.count, rep.own_name, render_sample(c, view, &sample)?);
-    }
+    let Met { hits, capped, spent } = meet(c, view, pats, &blocks, work)?;
     // A smaller read of a page that held fewer than the page asked for must hold fewer still.
-    if report.capped && fetched > SWEEP_KEYS_MIN {
+    if capped && fetched > SWEEP_KEYS_MIN {
         return Ok(SweepOut {
             outcome: SweepOutcome::Retry { hits, fetched },
-            spent: report.work,
+            spent,
         });
     }
     Ok(SweepOut {
-        outcome: SweepOutcome::Done {
-            hits,
-            capped: report.capped,
-            next,
-        },
-        spent: report.work,
+        outcome: SweepOutcome::Done { hits, capped, next },
+        spent,
     })
 }
 
@@ -2771,6 +2852,91 @@ mod tests {
         ] {
             assert_eq!(broad_block_severity(&rule(l), false), Severity::Critical, "{l}");
         }
+    }
+
+    /// The samples of a report don't depend on where its pages end.
+    #[test]
+    fn samples_are_those_of_one_page() {
+        for own in [None, Some(0), Some(3), Some(8)] {
+            // As the scan samples blocks `from..to`.
+            let page = |from: usize, to: usize| -> Hits {
+                let met = (from..to).filter(|b| Some(*b) != own);
+                let first = own.filter(|b| (from..to).contains(b));
+                let sample = first.into_iter().chain(met).take(CANCELLATION_SAMPLE);
+                let sample = sample.map(|b| b.to_string()).collect();
+                ((to - from) as u64, first.is_some(), sample)
+            };
+            let of = |pages: &[(usize, usize)]| {
+                let mut p = Pending {
+                    row: row("@@/^ads\\./", "b"),
+                    count: 0,
+                    complete: true,
+                    cut: false,
+                    own_name: false,
+                    sample: Vec::new(),
+                    own_key: None,
+                };
+                pages.iter().for_each(|(from, to)| p.add(page(*from, *to)));
+                (p.count, p.own_name, p.sample)
+            };
+            for a in 0..=9 {
+                for b in a..=9 {
+                    assert_eq!(of(&[(0, a), (a, b), (b, 9)]), of(&[(0, 9)]), "{own:?} {a} {b}");
+                }
+            }
+        }
+    }
+
+    /// Whatever the pairs cost, the pages of a scan end, and each exception meets each block pattern once;
+    /// only a pair that alone doesn't fit a step is given up.
+    #[test]
+    fn pages_meet_every_pair_once() {
+        let fit = SCAN_WORK_PER_STEP;
+        for (exceptions, patterns) in [(1, 1), (3, 700), (700, 3), (90, 130), (1, 0)] {
+            for (prepare, pair) in [
+                (0, 0),
+                (fit / 100, 1),
+                (fit / 100, fit / 50),
+                (0, fit / 2),
+                (fit, fit),
+            ] {
+                let mut met = vec![0; exceptions * patterns];
+                let (mut page, mut steps, mut given_up) = (Some(Page::FIRST), 0, 0);
+                while let Some(p) = page {
+                    steps += 1;
+                    let (who, what) = (p.exceptions(exceptions), p.patterns(patterns));
+                    let pairs = who.len() as u64 * what.len() as u64;
+                    let cost = what.len() as u64 * prepare + pairs * pair;
+                    if cost > fit {
+                        if let Some(smaller) = p.smaller(exceptions, patterns) {
+                            page = Some(smaller);
+                            continue;
+                        }
+                        given_up += pairs;
+                    }
+                    for e in who {
+                        for b in what.clone() {
+                            met[e * patterns + b] += 1;
+                        }
+                    }
+                    page = p.next(exceptions, patterns, cost < fit / 4);
+                }
+                let case = (exceptions, patterns, prepare, pair, steps);
+                assert!(met.iter().all(|n| *n == 1), "{case:?}");
+                let alone = if prepare + pair > fit { met.len() as u64 } else { 0 };
+                assert_eq!(given_up, alone, "{case:?}");
+                assert!(steps <= 4 * met.len() + 60, "{case:?}");
+            }
+        }
+        // With no work left, one page takes the rest.
+        let rest = Page {
+            pattern: 5,
+            exception: 7,
+            ..Page::FIRST
+        }
+        .rest();
+        assert_eq!((rest.exceptions(9), rest.patterns(8)), (0..9, 5..8));
+        assert_eq!(rest.next(9, 8, true), None);
     }
 
     #[test]
