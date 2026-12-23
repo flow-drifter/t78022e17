@@ -159,9 +159,11 @@ What this leaves out:
   drop both (`picket-edge flush-cache`).
 - **The allocator.** glibc can keep freed heap in its arenas, so RSS can stay above what is
   accounted. Trimming it between the steps of a cautious attempt (`malloc_trim`) would need
-  `unsafe`, which the workspace forbids, and the glibc tunables that return memory sooner without
-  code didn't lower RSS over the plan's peak across #88's cases, so neither is added (the unit keeps
-  only its existing `MALLOC_ARENA_MAX=4`).
+  `unsafe`, which the workspace forbids, so it isn't done. The unit fixes glibc's mmap threshold at
+  256 KiB (`MALLOC_MMAP_THRESHOLD_`), so freed shards go back to the system without code. This
+  record first rejected that, because it didn't lower RSS across #88's cases. Those bundles were
+  small. With two full-size bundles, 13 of 16 edges without it got stuck or were killed within
+  eight updates, and none of 16 with it (#1752, `docs/benchmarks/edge-allocator.md`).
 - **The kernel.** On UniFi, `MemoryHigh` already makes the kernel reclaim page cache
   (the cold pages are file-backed) before `MemoryMax`.
 
