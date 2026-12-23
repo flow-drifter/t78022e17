@@ -25,8 +25,9 @@ use crate::config::model::{BundleDef, BundlePurpose, Model, Tier};
 use crate::entries::{Entries, Snapshot};
 
 /// Included in every definition hash. Version 4 resolves `$badfilter` within each feed of a block
-/// bundle. The shard and segment codecs are unchanged.
-pub const COMPILER_VERSION: u32 = 5;
+/// bundle; version 6 gives a block the own name of an `@@||name^|` above it as its exclusion. The shard
+/// and segment codecs are unchanged.
+pub const COMPILER_VERSION: u32 = 6;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -26,7 +26,7 @@ compiler in `picket-bundle`, the reference matcher and the edge all use it.
 ### Representation
 
 A rule in `rich.json` has a typed field, `except`, with five lists. Bundle `FORMAT` is 7 and
-`COMPILER_VERSION` is 5.
+`COMPILER_VERSION` is 6.
 
 | List | Written | Exempts |
 | --- | --- | --- |
@@ -43,6 +43,12 @@ A rule in `rich.json` has a typed field, `except`, with five lists. Bundle `FORM
 - A block with exclusions is a rich rule, so its key stays hot, isn't pruned and doesn't prune the
   keys below it. If another feed blocks the same key outright, the narrowed block is dropped and the
   key is plain again.
+- **A block at or below the name of an `ordinary` exception still blocks the names with other bytes
+  below it.** `||n1.com^` with `@@||com^|` passes `n1.com` and `www.n1.com` and blocks `x!.n1.com`, as
+  the list does alone; dropping the block would pass that name too. The block carries the
+  exception's name (`com`), not its own, so the plain blocks below one such exception share one rule
+  in `rich.json`, however many there are. A key has only ordinary labels, so both names exempt the
+  same names below it. Those keys stay hot.
 - **IP blocks need no format.** The exempt addresses are cut out of the range before runs are
   folded.
 - Host mappings are narrowed like blocks. `$dnsrewrite` rules and `@@…$dnsrewrite` keep acting
