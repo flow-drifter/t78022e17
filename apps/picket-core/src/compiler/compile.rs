@@ -42,6 +42,7 @@ use picket_rules::order::MatchOrder;
 use picket_rules::rule::{Folded, RichRule};
 use picket_rules::{Flags, Kind, Rule, RuleType};
 
+use super::ipfold::Input;
 use super::source::{LeftOutExceptions, LocalByFeed, OrderKey, Row, View, badfilter_effects, domain_key};
 use crate::entries::EntrySource;
 
@@ -333,12 +334,13 @@ pub fn compile_patterns(
 /// Compiles every IP rule (rows in bundle order) into the inputs runs fold from, each with its
 /// place in bundle order. `$badfilter` only relates rules with
 /// one identity (one range), so a group holding every rule of its ranges compiles as the whole
-/// bundle would ([`super::ipfold`] compiles one range group at a time).
+/// bundle would ([`super::ipfold`] compiles one range group at a time). The sweep cuts out what the
+/// feed's own exceptions exempt.
 pub fn compile_ips_ordered(
     wide: &BundleWide,
     rows: &[Row],
     counts: &mut CompileCounts,
-) -> Result<Vec<(OrderKey, IpRuleInput)>, TooManySuppressors> {
+) -> Result<Vec<Input>, TooManySuppressors> {
     let effects = badfilter_effects(wide.isolates(), rows);
     let mut out = Vec::new();
     for (i, row) in rows.iter().enumerate() {
@@ -359,15 +361,12 @@ pub fn compile_ips_ordered(
             }
             None => (exact, None),
         };
-        // The addresses the feed's own exceptions leave.
-        let ranges = match (wide.exceptions(row), r.level()) {
-            (Some(e), Some(level)) if !r.is_rewrite() => e.ranges_left(range, level),
-            _ => vec![range],
+        let exempt = match (wide.exceptions(row), r.level()) {
+            (Some(e), Some(level)) if !r.is_rewrite() => e.exempt(level).clone(),
+            _ => Arc::default(),
         };
-        for range in ranges {
-            let rich = rich.clone();
-            out.push((row.order.clone(), IpRuleInput { range, flags, rich }));
-        }
+        let rule = IpRuleInput { range, flags, rich };
+        out.extend(Input::new(row.order.clone(), rule, exempt));
     }
     Ok(out)
 }

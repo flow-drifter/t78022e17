@@ -14,6 +14,7 @@
 //! large to check. Left to the build's report: a scan its work limit stops, and the rules an
 //! aggregating feed keeps from earlier files.
 
+use std::collections::HashSet;
 use std::io::BufRead;
 
 use picket_rules::badfilter::{BadfilterEffect, ScanLimits, left_out_exceptions_within, resolve};
@@ -92,8 +93,14 @@ pub fn left_out<R: BufRead>(
         return Ok(Ok(Vec::new()));
     }
     let (mut rules, mut lines, mut past) = (Vec::new(), Vec::new(), false);
+    let mut seen = HashSet::new();
     picket_rules::formats::parse_feed(&open, &cfg, |e| {
-        if !takes(&e.rule) {
+        let r = &e.rule;
+        // Import keeps one of an exception's copies.
+        if !takes(r)
+            || r.is_exception()
+                && !seen.insert((r.rule_type, r.kind, r.key.clone(), r.flags.bits(), r.value_json()))
+        {
             return;
         }
         past |= rules.len() >= MAX_CHECKED_RULES;
@@ -360,6 +367,18 @@ mod tests {
             text.push_str(&format!("@@||n{i}.other.org^\n"));
         }
         assert!(checked(&text).unwrap_err().contains("exceptions"));
+    }
+
+    /// Import keeps one of an exception's copies, so they fill neither a block nor a feed.
+    #[test]
+    fn copies_of_an_exception_count_once() {
+        let copies = "@@|ok.example.com^\n".repeat(MAX_LOCAL_EXCEPTIONS + 1);
+        assert_eq!(check(&format!("||example.com^\n{copies}")), []);
+        let l = check(&format!("||example.com^\n{copies}@@||*x\n@@||*x\n"));
+        assert_eq!(
+            l.iter().map(|l| l.cause).collect::<Vec<_>>(),
+            [Unsupported::Wildcard]
+        );
     }
 
     #[test]

@@ -49,7 +49,7 @@ A rule in `rich.json` has a typed field, `except`, with five lists. Bundle `FORM
   exception's name (`com`), not its own, so the plain blocks below one such exception share one rule
   in `rich.json`, however many there are. A key has only ordinary labels, so both names exempt the
   same names below it. Those keys stay hot.
-- **IP blocks need no format.** The exempt addresses are cut out of the range before runs are folded. An
+- **IP blocks need no format.** The exempt addresses are cut out of the range as runs are folded. An
   exception names an address with any anchors or none (`@@||2001:db8::1^`, `@@192.0.2.1`), in the
   form Go writes it. It exempts that address only. As text it would match others too:
   `@@192.0.2.1` also `192.0.2.10`, and `@@||2001:db8::1^` also `2001:db8::1:2`, since `^` takes the

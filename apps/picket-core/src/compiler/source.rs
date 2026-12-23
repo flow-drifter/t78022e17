@@ -580,13 +580,12 @@ impl<'a> View<'a> {
         }
         for (feed, e) in &out {
             for key in e.crowded() {
-                let rows = self.key_rules_from(&src, &key, bad)?;
-                let own: Vec<Row> = rows.into_iter().filter(|r| r.feed == *feed).collect();
-                // Any block below a name that has too many itself carries only part of them.
-                if !cuts(&out, &own).is_empty()
+                // A name that has too many itself leaves any block below it only part of them.
+                if self.is_cut(&src, feed, &key, &out, bad)?
                     || e.restrict(&format!("{key}.x"), Level::Block, picket_rules::Flags::B_SUBS)
                         .cut
                         .is_some()
+                        && self.cut_below(&src, feed, &key, &out, bad)?
                 {
                     too_many.blocks.push((feed.clone(), key));
                 }
@@ -595,6 +594,62 @@ impl<'a> View<'a> {
         too_many.blocks.sort();
         too_many.unchecked = read > super::guard::MAX_CANCELLERS;
         Ok(Some((out, too_many)))
+    }
+
+    /// True when a block of `feed` at `key` that no `$badfilter` rule removes carries only part of the
+    /// feed's exceptions.
+    fn is_cut(
+        &self,
+        src: &impl EntrySource,
+        feed: &str,
+        key: &str,
+        local: &LocalByFeed,
+        bad: &mut u64,
+    ) -> entries::Result<bool> {
+        let mut own = self.key_rules_from(src, key, bad)?;
+        own.retain(|r| r.feed == feed);
+        Ok(!cuts(local, &standing_rows(true, own)).is_empty())
+    }
+
+    /// [`Self::is_cut`] for some key below `key`. An address isn't stored below the key of its last
+    /// octets; the scan reports each exception that meets one there.
+    fn cut_below(
+        &self,
+        src: &impl EntrySource,
+        feed: &str,
+        key: &str,
+        local: &LocalByFeed,
+        bad: &mut u64,
+    ) -> entries::Result<bool> {
+        let run = (feed, self.run_of(feed));
+        let (lo, hi) = (format!("{key}."), format!("{key}/"));
+        let mut cursor = None;
+        loop {
+            let page = src.feed_keys(
+                run,
+                RuleType::Dns,
+                Some((&lo, &hi)),
+                KeyFilter::KeyedBlocks,
+                cursor.as_ref(),
+                ORDER_PAGE,
+            )?;
+            let rows: Vec<Row> = page
+                .entries
+                .into_iter()
+                .filter_map(|e| self.row(e, bad))
+                .collect();
+            for i in cuts(local, &rows).into_keys() {
+                if let Some(k) = rows.get(i).and_then(|r| domain_key(&r.rule))
+                    && self.is_cut(src, feed, &k, local, bad)?
+                {
+                    return Ok(true);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(false);
+            }
+        }
     }
 
     /// Keyed rules whose key starts with a digit: the ones that may match an address's text
