@@ -83,6 +83,7 @@ pub use matcher::{Bundle, ColdCheck, Decision, Reason};
 pub use page::{PAGE_SIZE, PageReader};
 pub use value::Value;
 
-/// The schema version of bundle heads, manifests and verdict heads. A format change rebuilds every shard
-/// (bundles.md §4 "Shards"); a reader refuses a version it doesn't know.
-pub const FORMAT: u32 = 7;
+/// The schema version of bundle heads, manifests and verdict heads, and of the rule that picks a
+/// key's shard ([`hash`]). A format change rebuilds every shard; a reader refuses a version it
+/// doesn't know.
+pub const FORMAT: u32 = 8;

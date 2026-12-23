@@ -1,13 +1,20 @@
-//! Key hashing (bundles.md §4 "Shards", providers.md §4 "Verdict cache").
+//! Key hashing.
 //!
-//! A domain key's routing hash is `xxh3_128(hash_seed, reversed name)`: the low 64 bits feed the
-//! binary fuse filter and place a record in a page file, the top 8 bits of the high half index the
-//! 256-entry shard directory, and the whole 128 bits place keys in the overlays (bundles.md §6). A verdict
-//! set hashes the name itself with its own seed.
+//! A domain key is a reversed name. Its hash is `xxh3_128(hash_seed, key)` with the top five bits
+//! replaced by those of the same hash over the key's start: the TLD and up to three bytes of the
+//! next label (see `start`). The low 64 bits feed the binary fuse filter and place a record in
+//! a page file, the top 8 bits of the high half index the 256-entry shard directory, and the whole
+//! 128 bits place keys in the overlays.
+//!
+//! Names that start alike therefore share a shard, whose FST stores their common prefixes once.
+//! The three directory bits left to the whole key let a crowded start still split eight ways.
+//!
+//! A verdict set hashes the name itself with its own seed, by the same rule. It has no shards, so
+//! the rule changes nothing for it.
 //!
 //! `hash_seed` is derived from the bundle id (or the lookup provider and its cache generation)
-//! and the format version, so the same inputs always give the same files (bundles.md §2
-//! "Determinism"); it changes only with a format change, which rebuilds every shard.
+//! and the format version, so the same inputs always give the same files; it changes only with a
+//! format change, which rebuilds every shard.
 
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
@@ -18,13 +25,15 @@ use crate::FORMAT;
 pub struct KeyHash(pub u128);
 
 impl KeyHash {
-    /// `xxh3_128(seed, bytes)`.
+    /// The hash of a key: `xxh3_128(seed, bytes)`, its top five bits taken from the key's start.
     pub fn of(seed: u64, bytes: &[u8]) -> KeyHash {
         #[cfg(feature = "testkit")]
         if let Some(h) = testkit::lookup(seed, bytes) {
             return h;
         }
-        KeyHash(xxh3_128_with_seed(bytes, seed))
+        let whole = xxh3_128_with_seed(bytes, seed);
+        let start = xxh3_128_with_seed(start(bytes), seed);
+        KeyHash((start & !WHOLE_KEY_BITS) | (whole & WHOLE_KEY_BITS))
     }
 
     /// The low 64 bits: the filter's key and the page-file placement.
@@ -52,6 +61,26 @@ impl KeyHash {
         let b = crate::bytes::from_hex::<16>(s)?;
         Some(KeyHash(u128::from_be_bytes(b)))
     }
+}
+
+/// The bits of a [`KeyHash`] taken from the whole key: all but the top five.
+const WHOLE_KEY_BITS: u128 = u128::MAX >> 5;
+
+/// The start of a reversed name: the first label and up to three bytes of the next. When that next
+/// label is three bytes or shorter, as in `uk.co`, up to three bytes of the label after it too.
+fn start(key: &[u8]) -> &[u8] {
+    let mut end = 0usize;
+    for (i, label) in key.split(|b| *b == b'.').take(3).enumerate() {
+        end = end.saturating_add(match i {
+            0 => label.len(),
+            // The dot before the label counts too.
+            _ => label.len().min(3).saturating_add(1),
+        });
+        if i > 0 && label.len() > 3 {
+            break;
+        }
+    }
+    key.get(..end).unwrap_or(key)
 }
 
 /// Process-wide hash overrides for exercising collisions across runtime workers.
@@ -192,6 +221,61 @@ mod tests {
         drop(overlap);
         assert_eq!(name_hash(seed, "listed"), original);
         assert_ne!(name_hash(seed, "collision"), h);
+    }
+
+    #[test]
+    fn the_start_is_the_tld_and_three_bytes_of_the_next_label() {
+        for (key, want) in [
+            // One label, whole at any length.
+            ("", ""),
+            ("com", "com"),
+            ("localhost", "localhost"),
+            // Up to three bytes of the next label.
+            ("com.example", "com.exa"),
+            ("com.example.www", "com.exa"),
+            ("com.exam", "com.exa"),
+            // A label of three bytes or fewer adds up to three of the one after it.
+            ("com.abc", "com.abc"),
+            ("com.t", "com.t"),
+            ("uk.co.example", "uk.co.exa"),
+            ("com.abc.www.cdn", "com.abc.www"),
+            ("uk.co.bb.www", "uk.co.bb"),
+            // Empty labels and a trailing dot end inside the key.
+            (".", "."),
+            ("com.", "com."),
+            ("com..example", "com..exa"),
+            ("com.ab.", "com.ab."),
+        ] {
+            assert_eq!(start(key.as_bytes()), want.as_bytes(), "{key}");
+        }
+        // Bytes, not characters: a cut inside a character is fine, the hash takes bytes.
+        assert_eq!(start("com.\u{fc}\u{fc}ber".as_bytes()), b"com.\xc3\xbc\xc3");
+        assert_eq!(start(b"com.\xff\xfe\xfd\xfc"), b"com.\xff\xfe\xfd");
+    }
+
+    #[test]
+    fn the_top_five_bits_follow_the_start_and_the_rest_the_whole_key() {
+        let seed = bundle_hash_seed("routing");
+        let of = |k: &str| KeyHash::of(seed, k.as_bytes());
+        for key in ["", "com", "com.example", "uk.co.example.www", "com.\u{fc}ber"] {
+            let whole = xxh3_128_with_seed(key.as_bytes(), seed);
+            let start = xxh3_128_with_seed(start(key.as_bytes()), seed);
+            assert_eq!(of(key).0 >> 123, start >> 123, "{key}");
+            assert_eq!(of(key).0 << 5, whole << 5, "{key}");
+        }
+        // Names of one start share the top five bits and use all eight slots below them.
+        let slots: std::collections::BTreeSet<u8> = (0..1000)
+            .map(|i| of(&format!("com.example{i}")).dir_index())
+            .collect();
+        assert_eq!(slots.len(), 8);
+        assert_eq!(
+            slots
+                .iter()
+                .map(|s| s >> 3)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            1
+        );
     }
 
     #[test]

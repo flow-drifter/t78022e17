@@ -15,7 +15,13 @@ use picket_bundle::writer::HotBaseWriter;
 use picket_rules::Flags;
 use picket_rules::matcher::BundlePurpose;
 
+/// `n` names of many different starts, so they spread over the directory.
 fn keys(n: usize) -> Vec<String> {
+    (0..n).map(|i| format!("com.{i:05}k")).collect()
+}
+
+/// `n` names that all start alike, so they share the eight directory slots of one start.
+fn crowded(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("com.example.k{i:05}")).collect()
 }
 
@@ -81,6 +87,46 @@ fn splits_and_merges_keep_keys_in_one_shard() {
     let p4 = plan(&start, &hist(seed, &ks), 1, 1).unwrap();
     assert!(p4.dir.entries().iter().all(|e| e.prefix_bits <= 8));
     assert!(!p4.cant_split.is_empty());
+}
+
+/// Names of one start hold eight of the 256 directory slots. They still split eight ways, past
+/// empty shards for the starts nothing uses; past eight they are reported, a second plan of the
+/// same names changes nothing, and they merge again once most are deleted.
+#[test]
+fn a_crowded_start_splits_eight_ways_then_reports_and_merges() {
+    let seed = bundle_hash_seed("shards");
+    let ks = crowded(5000);
+    let hist_all = hist(seed, &ks);
+    let p = plan(&ShardDir::single(0), &hist_all, 1000, 1).unwrap();
+    let counts = owners(&p.dir, seed, &ks);
+    assert_eq!(counts.len(), 8, "{counts:?}");
+    assert!(counts.values().all(|&c| c <= 1000), "{counts:?}");
+    assert_eq!(counts.values().sum::<usize>(), ks.len());
+    assert!(p.cant_split.is_empty());
+    // One empty shard for each of the five bits above the start's slots.
+    let empty = |dir: &ShardDir, h: &Histogram| dir.entries().iter().filter(|e| h.count(e) == 0).count();
+    assert_eq!(empty(&p.dir, &hist_all), 5, "{:?}", p.dir.entries());
+
+    // Past eight shards' worth none can split again: all eight are over the cap and reported.
+    let over = plan(&p.dir, &hist_all, 500, p.next).unwrap();
+    assert!(over.steps.is_empty(), "{:?}", over.steps);
+    assert_eq!(over.cant_split.len(), 8);
+    assert_eq!(empty(&over.dir, &hist_all), 5);
+
+    // The same names again: the same directory, no shard number used.
+    for (cap, was) in [(1000, &p), (500, &over)] {
+        let again = plan(&was.dir, &hist_all, cap, was.next).unwrap();
+        assert!(again.steps.is_empty(), "{:?}", again.steps);
+        assert_eq!((again.dir, again.next), (was.dir.clone(), was.next));
+        assert_eq!(again.cant_split, was.cant_split);
+    }
+
+    // Most names deleted: the rest merge into one shard, the empty ones with them.
+    let few = &ks[..300];
+    let merged = plan(&over.dir, &hist(seed, few), 500, over.next).unwrap();
+    assert_eq!(merged.dir.entries().len(), 1, "{:?}", merged.dir.entries());
+    assert!(merged.cant_split.is_empty());
+    assert_eq!(owners(&merged.dir, seed, few).values().sum::<usize>(), 300);
 }
 
 #[test]
