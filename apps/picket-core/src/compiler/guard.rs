@@ -14,10 +14,10 @@
 //!   leaves the bundle. An open finding whose severity the policy now puts elsewhere (an older
 //!   release's, or a re-evaluation) is reclassified in place at the next commit: one alert, its
 //!   count and history kept, the change noted in its history.
-//! - **Cancelled rules** raise none of the above: a rule a `$badfilter` removes for every query
-//!   isn't in force ([`in_force`]). Its alert resolves when the `$badfilter` enters, and is
-//!   raised, reopened if need be, when the last one leaves. [`super::broad`] shows
-//!   an operator the same rules before an edit makes them effective.
+//! - **Cancelled rules** raise none of the above: a rule a `$badfilter` removes for every query, or
+//!   that its own feed's exceptions cancel whole, isn't in force ([`in_force`]). Its alert resolves
+//!   when the cancellation enters, and is raised, reopened if need be, when the last one leaves.
+//!   [`super::broad`] shows an operator the same rules before an edit makes them effective.
 //! - **`bundle_guardrail`** for public suffixes (#49): one per (bundle, feed) whose rules block a
 //!   public suffix below the top level (private-section wildcards excluded), keyed
 //!   `bundle_guardrail:{bundle}:public_suffix:{feed}` whatever the suffixes are. The affected rules
@@ -74,7 +74,7 @@ use serde_json::{Value, json};
 use super::BuildCx;
 use super::build::Ctx;
 use super::keyset::BuildKeys;
-use super::source::{KeyCursor, OrderKey, Row, View, badfilter_effects};
+use super::source::{KeyCursor, LocalByFeed, OrderKey, Row, View, badfilter_effects, domain_key};
 use super::spec::{Member, Runs, Spec, isolates_feeds};
 use crate::alerts::{Changes, RaiseSpec, Severity};
 use crate::config::model::BundlePurpose;
@@ -374,23 +374,43 @@ pub(super) fn breadth(rule: &Rule) -> Option<Breadth> {
     })
 }
 
-/// The rules `$badfilter` removes for every query, so that the bundle doesn't apply them, resolved
-/// once per key as they are asked for.
+/// True when the exceptions `local` holds of a block's feed leave nothing of it.
+pub(super) fn exempted(local: Option<&LocalByFeed>, feed: &str, rule: &Rule) -> bool {
+    let Some(exceptions) = local.and_then(|l| l.get(feed)) else {
+        return false;
+    };
+    !rule.is_exception()
+        && !rule.is_badfilter()
+        && domain_key(rule).is_some_and(|key| exceptions.apply(rule, &key, None).is_none())
+}
+
+/// The rules the bundle doesn't apply: those `$badfilter` removes for every query, resolved once
+/// per key as they are asked for, and the blocks their feed's exceptions cancel whole.
 struct Cancelled<'v, 'a> {
     view: &'v View<'a>,
+    /// [`super::compile::BundleWide::local`].
+    local: Option<&'v LocalByFeed>,
     /// By stored key and, where feeds are isolated, feed.
     removed: HashMap<(String, Option<String>), HashSet<Identity>>,
 }
 
 impl<'v, 'a> Cancelled<'v, 'a> {
-    fn new(view: &'v View<'a>) -> Self {
+    fn new(view: &'v View<'a>, local: Option<&'v LocalByFeed>) -> Self {
         Cancelled {
             view,
+            local,
             removed: HashMap::new(),
         }
     }
 
     fn has(&mut self, c: &rusqlite::Connection, ident: &Identity) -> Result<bool> {
+        if self.local.is_some_and(|l| l.contains_key(&ident.feed))
+            && ident
+                .rule()
+                .is_some_and(|r| exempted(self.local, &ident.feed, &r))
+        {
+            return Ok(true);
+        }
         let isolated = self.view.spec.isolates_feeds();
         let at = (ident.key.clone(), isolated.then(|| ident.feed.clone()));
         if let Some(removed) = self.removed.get(&at) {
@@ -417,6 +437,7 @@ impl<'v, 'a> Cancelled<'v, 'a> {
 pub(super) fn in_force(
     c: &rusqlite::Connection,
     view: &View<'_>,
+    local: Option<&LocalByFeed>,
     feed: &str,
     lifted: &[Rule],
     mut hits: Vec<Hit>,
@@ -450,7 +471,7 @@ pub(super) fn in_force(
             }
         }
     }
-    let mut cancelled = Cancelled::new(view);
+    let mut cancelled = Cancelled::new(view, local);
     let mut out = Vec::with_capacity(hits.len());
     for h in hits {
         if !cancelled.has(c, &h.identity)? {
@@ -458,6 +479,23 @@ pub(super) fn in_force(
         }
     }
     Ok(out)
+}
+
+/// The hits of member `m`'s blocks that are in force again because its exceptions no longer cancel
+/// them ([`super::broad::lifted`]).
+pub(super) fn lifted_by_exceptions(
+    c: &rusqlite::Connection,
+    entries: &crate::entries::Entries,
+    spec: &Spec,
+    m: &Member,
+    runs: (&Runs, &Runs),
+) -> Result<Vec<Hit>> {
+    let rows = super::broad::lifted(c, entries, spec, m, runs)?;
+    let hit = |r: &Row| {
+        let o = &r.order;
+        check_entry(spec, m, r.rule.rule_type, o.kind, &o.key, o.flags, &o.value_json)
+    };
+    Ok(rows.iter().filter_map(hit).collect())
 }
 
 /// A broad rule or a blocked public suffix [`check_entry`] found.
@@ -1706,11 +1744,12 @@ pub type PslMembers = Vec<(String, Vec<String>)>;
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "one commit's transaction, view, bundle and findings"
+    reason = "one commit's transaction, view, exceptions, bundle and findings"
 )]
 pub fn apply(
     tx: &rusqlite::Transaction<'_>,
     view: &View<'_>,
+    local: Option<&LocalByFeed>,
     alerts: &crate::alerts::Alerts,
     bundle: &str,
     compiled: &[(String, Vec<String>)],
@@ -1721,7 +1760,7 @@ pub fn apply(
 ) -> Result<()> {
     let src = view.entries().open(tx);
     let (purpose, members, runs) = (view.spec.purpose, &view.spec.members, view.runs);
-    let mut cancelled = Cancelled::new(view);
+    let mut cancelled = Cancelled::new(view, local);
     for f in &findings.items {
         if let Some(open) = open_severity(tx, &f.dedupe_key)? {
             // Already open: no new occurrence; only a broad block's severity the policy now puts

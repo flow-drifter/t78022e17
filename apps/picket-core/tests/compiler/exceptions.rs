@@ -515,3 +515,129 @@ async fn explain_applies_an_address_exception_beside_a_range() {
         assert_eq!(e["outcome"], want, "{address}: {e}");
     }
 }
+
+/// The rules of `bundle`'s open `broad_block` alerts.
+async fn broad(c: &Core, bundle: &str) -> Vec<String> {
+    let open = open_alerts(c, "broad_block", bundle).await;
+    let mut rules: Vec<String> = open
+        .iter()
+        .map(|a| a.details["rule"].as_str().unwrap().to_string())
+        .collect();
+    rules.sort();
+    rules
+}
+
+/// Saves `text` as manual feed `id`'s file with a review of its broad blocks: the rules a refusal
+/// names, each with its line, or none once saved and read.
+async fn reviewed(c: &Core, id: &str, text: &str) -> Vec<(String, Option<i64>)> {
+    let before = runs(c, id).await;
+    let (_, file) = get(c, &format!("/feeds/{id}/file")).await;
+    let version = file["version"].as_str().unwrap();
+    let path = format!("/feeds/{id}/file?review_broad=true&base_version={version}");
+    let r = ui(c, reqwest::Method::PUT, &path)
+        .header("content-type", "text/plain")
+        .body(text.to_string())
+        .send()
+        .await
+        .unwrap();
+    let (st, v): (_, Value) = (r.status().as_u16(), r.json().await.unwrap());
+    if st == 200 {
+        wait("the save's run", || async {
+            runs(c, id).await > before && !c.state.feeds.is_busy(id)
+        })
+        .await;
+        return Vec::new();
+    }
+    assert_eq!(v["error"]["code"], "broad_blocks_review", "{st} {v}");
+    let rules = v["error"]["details"]["rules"].as_array().unwrap();
+    rules
+        .iter()
+        .map(|r| (r["rule"].as_str().unwrap().to_string(), r["line"].as_i64()))
+        .collect()
+}
+
+/// A broad block that its feed's own exceptions cancel whole isn't in force: it raises no alert, and
+/// a manual save that takes the exception away, or cancels it, is one to review. An exception for
+/// part of the block changes neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broad_block_its_feed_exempts_is_reviewed_when_that_ends() {
+    let c = crate::common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "mf", json!({})).await;
+    manual_feed(&c, "ma", json!({"modes": {"dns": {"mode": "aggregate"}}})).await;
+    bundle(&c, "mb", &[("mf", "hot")]).await;
+    bundle(&c, "ab", &[("ma", "hot")]).await;
+    let blocks = "||ads.example^\n||com^\n||co.uk^\n";
+    let part = format!("{blocks}@@||shop.com^\n@@.co.uk^\n");
+    let whole = format!("{part}@@||com^\n@@|co.uk^\n");
+    let all = vec![("||com^".to_string(), Some(2)), ("||co.uk^".to_string(), Some(3))];
+    save(&c, "mf", &whole).await;
+    let names = ["x.com", "co.uk", "x.co.uk"];
+    assert_eq!(blocked(&c, "mb", &names).await, [false; 3]);
+    assert!(broad(&c, "mb").await.is_empty());
+    let suffixes = async || get(&c, "/bundles/mb/public-suffixes?feed=mf").await.1["total"].clone();
+    assert_eq!(suffixes().await, 0);
+    // The rest of the exceptions goes, or a `$badfilter` cancels it.
+    assert_eq!(reviewed(&c, "mf", &part).await, all);
+    let cancelled = format!("{whole}@@||com^$badfilter\n");
+    assert_eq!(reviewed(&c, "mf", &cancelled).await, all[..1]);
+    assert_eq!(blocked(&c, "mb", &names).await, [false; 3]);
+    // An edit elsewhere isn't held up.
+    let more = format!("{whole}||more.example^\n");
+    assert!(reviewed(&c, "mf", &more).await.is_empty());
+    save(&c, "mf", &part).await;
+    assert_eq!(blocked(&c, "mb", &names).await, [true, true, false]);
+    assert_eq!(broad(&c, "mb").await, ["||com^"]);
+    assert_eq!(suffixes().await, 1);
+    // Those blocks are in force already: losing an exception for part of one raises nothing more.
+    let com = open_alerts(&c, "broad_block", "mb").await;
+    let com = com.iter().find(|a| a.details["rule"] == "||com^").unwrap();
+    let r = ui(&c, reqwest::Method::POST, &format!("/alerts/{}/resolve", com.id))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.status());
+    assert!(reviewed(&c, "mf", blocks).await.is_empty());
+    build(&c, "mb").await.unwrap();
+    assert!(broad(&c, "mb").await.is_empty());
+    // Exempt again, then not.
+    save(&c, "mf", &whole).await;
+    build(&c, "mb").await.unwrap();
+    assert!(broad(&c, "mb").await.is_empty());
+    assert_eq!(suffixes().await, 0);
+    save(&c, "mf", &format!("{whole}@@||com^$badfilter\n")).await;
+    build(&c, "mb").await.unwrap();
+    assert_eq!(broad(&c, "mb").await, ["||com^"]);
+
+    // A feed that keeps the rules its file drops keeps the exception and the block too.
+    save(&c, "ma", "||com^\n@@||com^\n").await;
+    assert!(reviewed(&c, "ma", "||com^\n||a.example^\n").await.is_empty());
+    let found = reviewed(&c, "ma", "||b.example^\n@@||com^$badfilter\n").await;
+    assert_eq!(found, [("||com^".to_string(), None)]);
+}
+
+/// The same alerts for a downloaded list, and the review of a bundle that gains one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downloaded_broad_block_alerts_only_while_no_exception_cancels_it() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    lists.set(&c, "la", "||com^\n@@||com^\n").await;
+    lists.set(&c, "lb", "||net^\n@@||a.net^\n").await;
+    bundle(&c, "db", &[("la", "hot")]).await;
+    build(&c, "db").await.unwrap();
+    assert!(broad(&c, "db").await.is_empty());
+    lists.set(&c, "la", "||com^\n@@||other.example^\n").await;
+    build(&c, "db").await.unwrap();
+    assert_eq!(broad(&c, "db").await, ["||com^"]);
+    lists.set(&c, "la", "||com^\n@@||com^\n").await;
+    build(&c, "db").await.unwrap();
+    assert!(broad(&c, "db").await.is_empty());
+    // Another feed's exception cancels nothing.
+    bundle(&c, "nb", &[]).await;
+    let gains = json!({"id": "nb", "name": "nb", "feeds": [{"feed": "la"}, {"feed": "lb"}]});
+    let (st, v) = try_put(&c, "/bundles/nb?review_broad=true", gains).await;
+    assert_eq!(st, 409, "{v}");
+    let details = &v["error"]["details"];
+    assert_eq!(details["total"], 1, "{v}");
+    assert_eq!(details["rules"][0]["rule"], "||net^", "{v}");
+}

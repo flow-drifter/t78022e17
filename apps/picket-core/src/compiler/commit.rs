@@ -95,7 +95,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
     let mode = ctx.mode;
     let prev_head = ctx.prev.as_ref().map(|p| p.head_id.clone());
     let findings = ctx.findings.clone();
-    let (purpose, too_many) = (ctx.spec.purpose, ctx.wide.too_many.clone());
+    let (purpose, wide) = (ctx.spec.purpose, ctx.wide.clone());
     let ips = ctx.ips.clone().unwrap_or_default();
     let mut st = ctx.state.clone();
     st.last_build_at = Some(now.clone());
@@ -387,6 +387,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
             super::guard::apply(
                 tx,
                 &view,
+                wide.local.as_deref(),
                 &alerts,
                 &b,
                 &compiled,
@@ -395,10 +396,10 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 &clock.now_ts(),
                 &mut ch,
             )?;
-            let left_out = super::guard::left_out(tx, &b, purpose, &too_many)?;
+            let left_out = super::guard::left_out(tx, &b, purpose, &wide.too_many)?;
             if left_out > 0 && crate::lookups::scope::excludes(tx, &b)? {
                 // Said here: returning the error takes back the rows and alerts just written.
-                let mut named = super::guard::left_out_sample(tx, &view, &too_many)?;
+                let mut named = super::guard::left_out_sample(tx, &view, &wide.too_many)?;
                 let more = usize::try_from(left_out).unwrap_or(usize::MAX).saturating_sub(named.len());
                 if more > 0 {
                     named.push(format!("and {more} more"));

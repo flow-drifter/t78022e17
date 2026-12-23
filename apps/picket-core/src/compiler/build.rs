@@ -112,6 +112,9 @@ pub struct Touched {
     pub pattern_exception: bool,
     pub ip: bool,
     pub browser: bool,
+    /// The member feeds whose changed exceptions may have put broad blocks back in force
+    /// ([`super::broad::may_lift`]).
+    pub lifted: BTreeSet<String>,
     /// The member feeds that lost a compiled rule: the cross-feed scan's counts of what they
     /// held may have dropped.
     pub removed_from: BTreeSet<String>,
@@ -1009,6 +1012,10 @@ impl BuildJob {
         }
         let ctx = self.ctx()?;
         let Some(m) = ctx.spec.members.get(at.member).cloned() else {
+            if let Some(feed) = ctx.touched.lifted.pop_first() {
+                self.lifted_blocks(feed).await?;
+                return Ok(Phase::Collect(at));
+            }
             return Ok(match ctx.mode {
                 Mode::Incremental => Phase::Above,
                 Mode::Fresh | Mode::Full => Phase::Keys {
@@ -1168,17 +1175,9 @@ impl BuildJob {
             if ctx.mode == Mode::Incremental
                 && ctx.spec.isolates_feeds()
                 && Flags(flags).intersects(Flags::ALL_ALLOW)
-                && let Some(name) = picket_rules::Rule::from_stored(rt.as_str(), kind, key, flags, value_json)
-                    .ok()
-                    .as_ref()
-                    .and_then(anchor)
+                && let Ok(rule) = picket_rules::Rule::from_stored(rt.as_str(), kind, key, flags, value_json)
             {
-                // The feed's own blocks at the name, above it and below it.
-                let k = name.reversed();
-                ctx.above.add(&k);
-                keys.push(k);
-                // `@@|192.0.2.1^|` exempts the address from the feed's ranges too.
-                ctx.touched.ip |= name.as_str().parse::<std::net::Ipv4Addr>().is_ok();
+                keys.extend(ctx.exception_changed(&m.feed, &rule));
             }
             // A `$badfilter` rule on an exception pattern puts it in or out of force.
             if t.pattern
@@ -1203,10 +1202,11 @@ impl BuildJob {
         }
         if !(hits.is_empty() && lifted.is_empty()) {
             let (spec, runs, feed) = (ctx.spec.clone(), ctx.runs.clone(), m.feed.clone());
+            let local = ctx.wide.local.clone();
             let hits = db
                 .read(move |c| {
                     let view = View::new(&entries_store, &spec, &runs);
-                    super::guard::in_force(c, &view, &feed, &lifted, hits)
+                    super::guard::in_force(c, &view, local.as_deref(), &feed, &lifted, hits)
                 })
                 .await?;
             ctx.findings.take(hits);
@@ -1215,6 +1215,22 @@ impl BuildJob {
         keys.dedup();
         ctx.stats.changed_keys += keys.len() as u64;
         self.add_changed(keys).await?;
+        Ok(())
+    }
+
+    /// Finds the broad blocks of `feed` its changed exceptions put back in force.
+    async fn lifted_blocks(&mut self, feed: String) -> Result<()> {
+        let entries = self.cx.entries.clone();
+        let db = self.cx.db.clone();
+        let ctx = self.ctx()?;
+        let Some(m) = ctx.spec.member(&feed).cloned() else {
+            return Ok(());
+        };
+        let (spec, old, new) = (ctx.spec.clone(), ctx.old_runs.clone(), ctx.runs.clone());
+        let hits = db
+            .read(move |c| super::guard::lifted_by_exceptions(c, &entries, &spec, &m, (&old, &new)))
+            .await?;
+        ctx.findings.take(hits);
         Ok(())
     }
 
@@ -1612,6 +1628,21 @@ enum Entry {
 }
 
 impl Ctx {
+    /// Notes what a changed exception of `feed`, or a `$badfilter` rule on one, reaches: the key to
+    /// compile with those below it, and the keys above.
+    fn exception_changed(&mut self, feed: &str, rule: &picket_rules::Rule) -> Option<String> {
+        if super::broad::may_lift(rule) {
+            self.touched.lifted.insert(feed.to_string());
+        }
+        let name = anchor(rule)?;
+        // The feed's own blocks at the name, above it and below it.
+        let key = name.reversed();
+        self.above.add(&key);
+        // `@@|192.0.2.1^|` exempts the address from the feed's ranges too.
+        self.touched.ip |= name.as_str().parse::<std::net::Ipv4Addr>().is_ok();
+        Some(key)
+    }
+
     /// The domain keys of the bundle-wide rules (their rich rules follow the orders and the
     /// entity table, so every build recomputes them). A `$badfilter` rule's key is its target's,
     /// as [`source::touch`] gives it: a `$badfilter,dnsrewrite` rule compiles there as a rewrite.

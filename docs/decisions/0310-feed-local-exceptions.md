@@ -119,6 +119,14 @@ one that version blocks, also while a build is refused, failed or still to run.
 The last row is on purpose. These bundles block nothing, so no name goes without both checks, and an
 edit of a scope counts at once.
 
+### Broad blocks
+
+A block of a top-level name or a public suffix that its feed's exceptions cancel whole is out of
+force, as if a `$badfilter` cancelled it. It raises no `broad_block` alert and is no blocked public
+suffix. An edit that ends the last such cancellation, by dropping the exception or by adding a
+`$badfilter` on it, gets the `review_broad` review, and the build that applies it raises the alert.
+An exception that leaves any of the block changes none of this.
+
 ### What a published version keeps
 
 - **The compiler version, in its own column** (`bundle_versions.compiler`). A later compiler may
