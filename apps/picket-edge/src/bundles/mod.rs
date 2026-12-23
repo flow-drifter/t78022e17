@@ -1515,6 +1515,11 @@ impl BundleManager {
             }
         }
         next.attempt_id = attempt_id;
+        next.undoable = match mode {
+            SwapAttempt::Clear => false,
+            SwapAttempt::Preserve => prev.undoable,
+            SwapAttempt::Tag => transferred || prev.undoable,
+        };
         next.publication_id = Some(edge.next_publication_id());
         self.store_active(edge, next);
         sync_cold(edge, &ab);
@@ -3468,6 +3473,7 @@ impl BundleManager {
                 dns: Some(Arc::new(rt)),
                 services: Arc::default(),
                 attempt_id: disk_window,
+                undoable: false,
                 publication_id: Some(edge.next_publication_id()),
                 assignment: Some(assignment),
             },
