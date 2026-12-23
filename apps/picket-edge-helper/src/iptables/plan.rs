@@ -273,11 +273,12 @@ pub struct Plan {
     /// IPv6 DNS reject interfaces: whether their `PICKET-DNS6` jumps are in place and every
     /// port-53 query arriving on them is proven to reach the hooks they sit in.
     pub dns6_reached: Vec<(String, bool)>,
-    /// IPv6 DNS reject interfaces whose port-53 jumps, wanted whatever `Want::dns6_block_dot`
-    /// is, are all in place: if one's object isn't, only its DoT jump is missing or moved.
-    pub dns6_dns_ok: Vec<String>,
-    /// Desired rule body for each needed Picket chain (`PICKET-FWD`, `PICKET-MON`, `PICKET-DNS6`).
-    pub chain_rules: HashMap<&'static str, Vec<String>>,
+    /// The rules wanted for each needed Picket chain (its body) and each IPv6 DNS reject
+    /// interface (its jumps, by hook chain).
+    pub wanted: HashMap<Obj, Vec<String>>,
+    /// The rules the table holds for the same objects, comparable with `wanted`. A reject
+    /// interface's jumps are those in place, the DoT one included when it isn't wanted.
+    pub held: HashMap<Obj, Vec<String>>,
     /// Per-device kernel sets referenced by stale rules removed from `PICKET-FWD`/`PICKET-MON`
     /// while disabled, so the engine can destroy them once unreferenced.
     pub stale_pair_sets: Vec<String>,
@@ -540,7 +541,12 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
                 chain_rules(w.family, name, &pairs)
             };
             if needed {
-                p.chain_rules.insert(name, expected.clone());
+                let body = expected.iter().map(|r| norm_text(r)).collect();
+                p.wanted.insert(Obj::Chain(name), body);
+                if let Some(c) = t.chain(name) {
+                    let body = c.rules.iter().map(|r| r.norm().unwrap_or_default()).collect();
+                    p.held.insert(Obj::Chain(name), body);
+                }
             }
             match t.chain(name) {
                 Some(c) if needed => {
@@ -669,19 +675,21 @@ pub fn plan(t: &Table, w: &Want<'_>) -> Plan {
     if !w.disabled && w.family == Family::V6 {
         let (input, forward) = layout::DNS6_HOOKS;
         for iface in w.dns6 {
-            let hooks = [(input, false), (forward, w.dns6_block_dot)];
-            let in_place = |hooks: [(&str, bool); 2]| {
-                hooks
-                    .iter()
-                    .all(|(h, block_dot)| dns6_rules(iface, *block_dot).iter().all(|r| first_in(h, r)))
+            let jumps = |block_dot: bool| {
+                [(input, false), (forward, block_dot)]
+                    .into_iter()
+                    .flat_map(|(h, dot)| dns6_rules(iface, dot).into_iter().map(move |r| (h, r)))
             };
-            let all_ok = in_place(hooks);
-            if in_place([(input, false), (forward, false)]) {
-                p.dns6_dns_ok.push(iface.clone());
-            }
-            let any_present = hooks
-                .iter()
-                .any(|(h, block_dot)| dns6_rules(iface, *block_dot).iter().any(|r| present(h, r)));
+            let text = |(h, r): (&str, String)| format!("{h} {r}");
+            let all_ok = jumps(w.dns6_block_dot).all(|(h, r)| first_in(h, &r));
+            let obj = Obj::Dns6(iface.clone());
+            p.wanted
+                .insert(obj.clone(), jumps(w.dns6_block_dot).map(text).collect());
+            p.held.insert(
+                obj,
+                jumps(true).filter(|(h, r)| first_in(h, r)).map(text).collect(),
+            );
+            let any_present = jumps(w.dns6_block_dot).any(|(h, r)| present(h, &r));
             let state = if all_ok {
                 ObjState::Ok
             } else if any_present {
