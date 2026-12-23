@@ -268,6 +268,15 @@ describe("feed state precedence, import mismatches, lookup scope refusals, and n
     ).toBe("ok");
     expect(feedState({ enabled: true }, baseStatus)).toBe("ok");
     expect(FEED_STATE.failing.tone).toBe("critical");
+
+    // A change of how the file is read is told from a download, and comes after one in the same state.
+    const reads = (state: string, extra: object = {}) =>
+      feedState({ enabled: true }, { ...baseStatus, busy: true, parser: { state, settings: true }, ...extra });
+    expect(reads("held")).toBe("change_held");
+    expect(reads("rejected")).toBe("change_rejected");
+    expect(reads("held", { pending_update: { status: "held" } })).toBe("held");
+    expect(reads("rejected", { pending_update: { status: "held" } })).toBe("change_rejected");
+    expect(reads("current", { busy: false })).toBe("ok");
   });
 
   it("matches bundle membership and detects export format or option mismatches safely", () => {

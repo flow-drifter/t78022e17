@@ -74,7 +74,7 @@ function open(first: ParserStatus, path = "/feeds/allowed") {
   let parser: ParserStatus | null = first;
   const api = mockApi([
     { method: "GET", path: "/feeds", body: { items: [FEED], next_cursor: null } },
-    { method: "GET", path: "/feed-status", pure: true, body: () => [status(parser)] },
+    { method: "GET", path: "/feed-status", pure: true, body: () => ({ items: [status(parser)], next_cursor: null }) },
     { method: "GET", path: "/feeds/allowed/status", pure: true, body: () => status(parser) },
     { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
     { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
@@ -116,10 +116,25 @@ describe("a feed a Picket update reads differently", () => {
     await waitFor(() => expect(screen.queryByText("A Picket update needs your approval")).not.toBeInTheDocument());
   });
 
+  it("shows a held settings change in the feed list and overview until it is approved", async () => {
+    open({ state: "held", settings: true, replay: HELD, unreprocessed: null }, "/feeds/allowed?show=held");
+    // The list stays behind the open feed.
+    const list = await screen.findByRole("table", { name: "Feeds" });
+    expect(await within(list).findByText("Change needs approval")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByText("Change needs approval")).toHaveLength(2));
+    expect(screen.queryByText("Update held")).not.toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Approve changes" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Approve changes" }));
+    await waitFor(() => expect(screen.queryByText("Change needs approval")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText("Up to date").length).toBeGreaterThan(0));
+  });
+
   it("offers a rejected change again without approving anything", async () => {
     const run: RunRow = { ...HELD, status: "rejected", gate: "source_missing", gate_kind: "outcome", error: null, parse: null };
     const api = open({ state: "rejected", settings: false, replay: run, unreprocessed: null });
     expect(await screen.findByText("Could not read the feed again")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getAllByText("Change not applied")).toHaveLength(2));
     expect(screen.queryByRole("button", { name: "Approve changes" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Try again" }));

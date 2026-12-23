@@ -10,7 +10,17 @@ export const sum = (c: Counts) => (c?.dns ?? 0) + (c?.ip ?? 0) + (c?.browser ?? 
 // ---------------------------------------------------------------------------------------------
 // State in words
 
-export type FeedState = "off" | "failing" | "rejected" | "held" | "retry" | "busy" | "empty" | "ok";
+export type FeedState =
+  | "off"
+  | "failing"
+  | "rejected"
+  | "change_rejected"
+  | "held"
+  | "change_held"
+  | "retry"
+  | "busy"
+  | "empty"
+  | "ok";
 
 /** One word for where a feed stands, worst first. A provider feed is checked; a manual list is not. */
 export function feedState(feed: Pick<FeedDef, "enabled">, st: FeedStatus | undefined): FeedState | null {
@@ -18,7 +28,9 @@ export function feedState(feed: Pick<FeedDef, "enabled">, st: FeedStatus | undef
   if (!st) return null;
   if (st.failures > 0) return "failing";
   if (st.pending_update?.status === "rejected") return "rejected";
+  if (st.parser?.state === "rejected") return "change_rejected";
   if (st.pending_update?.status === "held") return "held";
+  if (st.parser?.state === "held") return "change_held";
   if (st.manual_retry_at) return "retry";
   if (st.busy) return "busy";
   if (sum(st.totals) + st.original_signatures === 0) return "empty";
@@ -29,12 +41,20 @@ export const FEED_STATE = {
   off: { label: "Off", tone: "neutral" },
   failing: { label: "Checks failing", tone: "critical" },
   rejected: { label: "Update rejected", tone: "critical" },
+  // Changed settings or a new parser: the feed's file read again, not a download.
+  change_rejected: { label: "Change not applied", tone: "critical" },
   held: { label: "Update held", tone: "attention" },
+  change_held: { label: "Change needs approval", tone: "attention" },
   retry: { label: "Update waiting to run", tone: "attention" },
   busy: { label: "Updating now", tone: "info" },
   empty: { label: "No entries", tone: "neutral" },
   ok: { label: "Up to date", tone: "ok" },
 } as const satisfies Record<FeedState, { label: string; tone: string }>;
+
+/** Something of the feed waits for approval or was refused: a download, or a change of how its file is read. */
+export function hasHeldOrRejected(st: FeedStatus | undefined): boolean {
+  return [st?.pending_update?.status, st?.parser?.state].some((s) => s === "held" || s === "rejected");
+}
 
 /** The bundles a feed is a member of. */
 export function bundlesOf(id: string, bundles: BundleDef[] | undefined): BundleDef[] {
