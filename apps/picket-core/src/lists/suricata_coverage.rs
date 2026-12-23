@@ -790,9 +790,7 @@ fn process_ip_row(
     sid_index: &mut SidTargetIndex,
     acc: &mut CoverageAccumulator,
 ) {
-    if !takes_part(v.spec.rules_action(), v.spec.isolates_feeds(), &row.rule)
-        || (ctx.purpose == BundlePurpose::Block && row.rule.flags.intersects(Flags::ALL_ALLOW))
-    {
+    if !takes_part(v.spec.rules_action(), v.spec.isolates_feeds(), &row.rule) {
         return;
     }
     let is_rich = row.rule.rich().is_some() || row.rule.flags.contains(Flags::HAS_RICH);
