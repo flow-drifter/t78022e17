@@ -15,7 +15,8 @@ pub const PAGE_BYTES: usize = 128 << 10;
 /// The longest line text in a page; a longer line is cut, marked with `…`. Also the longest line
 /// core and the edge log ([`capped_line`]). Picket's own longest lines are lists of ids: every
 /// bundle an edge holds (512 ids of at most 64 bytes, about 34 KB) or the feeds a provider's
-/// listing added (about 14 KB at the default `feeds.max_per_provider`).
+/// listing added (about 14 KB at the default `feeds.max_per_provider`). Only a core line that
+/// names many hundreds of feeds loses the end of its list.
 pub const MAX_LINE: usize = 64 << 10;
 /// The longest text filter, in characters.
 pub const MAX_QUERY_TEXT: usize = 256;
@@ -37,6 +38,16 @@ pub fn capped_line(
     };
     let formatted = format(&mut w);
     if w.cut { w.out.write_str(CUT) } else { formatted }
+}
+
+/// `line` cut as [`capped_line`] cuts: for a line redacted after it was formatted, which can make
+/// it longer (`[redacted]` in place of a shorter value).
+pub fn capped(mut line: String) -> String {
+    if line.len() > MAX_LINE {
+        line.truncate(line.floor_char_boundary(MAX_LINE - CUT.len()));
+        line.push_str(CUT);
+    }
+    line
 }
 
 /// What [`capped_line`] gives its formatter: an error once the line is cut.
