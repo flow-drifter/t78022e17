@@ -2,11 +2,12 @@ use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
+use crate::command::system_command;
 use crate::config::ConsoleCspConfig;
 
 pub const DEFAULT_UNIFI_HTTP_CONFIG_DIR: &str = "/data/unifi-core/config/http";
@@ -68,7 +69,7 @@ impl NginxControl for SystemNginx {
     }
 
     fn version(&self) -> Result<(u32, u32, u32)> {
-        let out = Command::new("nginx")
+        let out = system_command("nginx")
             .arg("-v")
             .stdin(Stdio::null())
             .output()
@@ -87,7 +88,7 @@ impl NginxControl for SystemNginx {
     }
 
     fn supports_sub_filter(&self) -> Result<bool> {
-        let out = Command::new("nginx")
+        let out = system_command("nginx")
             .arg("-V")
             .stdin(Stdio::null())
             .output()
@@ -105,7 +106,7 @@ impl NginxControl for SystemNginx {
     }
 
     fn test_config(&self) -> Result<()> {
-        let out = Command::new("nginx")
+        let out = system_command("nginx")
             .arg("-t")
             .stdin(Stdio::null())
             .output()
@@ -118,7 +119,7 @@ impl NginxControl for SystemNginx {
     }
 
     fn reload(&self) -> Result<()> {
-        let out = Command::new("nginx")
+        let out = system_command("nginx")
             .args(["-s", "reload"])
             .stdin(Stdio::null())
             .output()

@@ -2,13 +2,14 @@ use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::command::system_command;
 use crate::config::{GuardConfig, load_config, resolve_uids};
 use crate::iptables::{
     BackstopSnatCoverage, backstop_snat_coverage, detect_local_gateway_ipv4s, nat_exemption_active,
@@ -423,7 +424,7 @@ fn spawn_stderr_monitor(stderr: std::process::ChildStderr, tx: mpsc::SyncSender<
 }
 
 fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
-    let child = Command::new("ip")
+    let child = system_command("ip")
         .args(["-4", "monitor", "address"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

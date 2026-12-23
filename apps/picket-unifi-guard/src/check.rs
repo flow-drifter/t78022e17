@@ -13,6 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::command::system_command;
 use crate::config::{
     DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, HealthReportConfig,
     Mode, ProbeTarget, ResolvedUids, Role, iface_pattern_matches, load_config, lookup_system_user,
@@ -299,6 +300,7 @@ fn spawn_probe_as_uid(uid: u32, gid: u32, target: &ProbeTarget, timeout_secs: f6
     let timeout_arg = timeout_ms.to_string();
 
     let mut cmd = Command::new(exe);
+    cmd.env_clear();
     cmd.args([
         "probe-connect",
         "--target",
@@ -424,7 +426,7 @@ fn devices(tokens: &[&str]) -> Vec<String> {
 
 fn run_ip(args: &[&str]) -> Result<String> {
     let cmd = format!("ip {}", args.join(" "));
-    let out = Command::new("ip")
+    let out = system_command("ip")
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -646,7 +648,7 @@ pub fn detect_picket_edge_status() -> EdgeServiceStatus {
         Path::new(DEFAULT_PICKET_EDGE_UNIT_PATH),
         Path::new(DEFAULT_PICKET_EDGE_CURRENT_LINK),
         || {
-            Command::new("systemctl")
+            system_command("systemctl")
                 .args(["is-active", "--quiet", "picket-edge.service"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -1985,7 +1987,7 @@ pub fn check_watch_service_with(
 fn check_watch_service(cfg: &GuardConfig) -> WatchCheckOutcome {
     let systemd_running = fs::metadata(DEFAULT_SYSTEMD_RUNTIME_DIR).is_ok_and(|meta| meta.is_dir());
     check_watch_service_with(cfg, systemd_running, || {
-        let out = match Command::new("systemctl")
+        let out = match system_command("systemctl")
             .args([
                 "show",
                 WATCH_UNIT,

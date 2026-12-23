@@ -1,5 +1,6 @@
 mod bluetooth;
 mod check;
+mod command;
 mod config;
 mod csp;
 mod files;
