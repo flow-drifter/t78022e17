@@ -179,7 +179,8 @@ async fn explain_says_when_it_does_not_know_which_rewrite_answers() {
                 ||both.example^$dnsrewrite=192.0.2.1\n||both.example^$dnsrewrite=2001:db8::1\n\
                 ||gone.example^$dnsrewrite=NXDOMAIN\n||gone.example^$dnsrewrite=REFUSED\n\
                 ||gone.example^$dnsrewrite=REFUSED,badfilter\n\
-                ||refused.example^$dnsrewrite=REFUSED\n||refused.example^$dnsrewrite=192.0.2.1\n";
+                ||refused.example^$dnsrewrite=REFUSED\n||refused.example^$dnsrewrite=192.0.2.1\n\
+                ||lifted.example^$dnsrewrite=REFUSED\n@@||lifted.example^$dnsrewrite=REFUSED\n";
     save(&c, "uf", &format!("||abc.co.uk^\n{PAIR}{rest}")).await;
     let unknown = async |names: &[&str]| {
         let mut out = Vec::new();
@@ -188,11 +189,18 @@ async fn explain_says_when_it_does_not_know_which_rewrite_answers() {
         }
         out
     };
-    // One rewrite, no rewrite, answers that merge, and a code that answers before any record.
-    let sure = ["one.example", "block.example", "both.example", "refused.example"];
+    // One rewrite, no rewrite, answers that merge, a code that answers before any record, and an
+    // exception that cancels the only rewrite.
+    let sure = [
+        "one.example",
+        "block.example",
+        "both.example",
+        "refused.example",
+        "lifted.example",
+    ];
     // Not built, built, and edited since.
     assert_eq!(unknown(&["abc.com"]).await, [true]);
-    assert_eq!(unknown(&sure).await, [false; 4]);
+    assert_eq!(unknown(&sure).await, [false; 5]);
     let head = build(&c, "ub").await.unwrap();
     check(
         &c,
@@ -204,7 +212,7 @@ async fn explain_says_when_it_does_not_know_which_rewrite_answers() {
     .await;
     save(&c, "uf", &format!("{PAIR}{rest}")).await;
     assert_eq!(unknown(&["abc.com"]).await, [true]);
-    assert_eq!(unknown(&sure).await, [false; 4]);
+    assert_eq!(unknown(&sure).await, [false; 5]);
     check(&c, "ub", &head, &["abc.com"], false).await;
 
     // The version is kept, but not its `rich.json`.

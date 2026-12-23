@@ -937,13 +937,14 @@ impl BundleMatcher {
     }
 
     /// True when the order of the `$dnsrewrite` rules among `rules` (indices) can change what they
-    /// answer: two of them would answer alone, or one is an exception, which can cancel another
-    /// exception first. Rewrites that give records merge, and give way to one that answers alone.
+    /// answer: two of them answer alone, or two are exceptions, of which one can cancel the other
+    /// first. Rewrites that give records merge, and give way to one that answers alone; a single
+    /// exception cancels the same ones wherever it comes.
     pub fn rewrite_order_matters(&self, rules: impl IntoIterator<Item = usize>) -> bool {
         if self.purpose == BundlePurpose::Allow {
             return false;
         }
-        let (mut count, mut alone, mut exception) = (0usize, 0usize, false);
+        let (mut alone, mut exceptions) = (0usize, 0usize);
         for i in rules {
             let removed = matches!(self.effects.get(i), Some(BadfilterEffect::Removed { .. }));
             let Some(r) = self
@@ -953,13 +954,13 @@ impl BundleMatcher {
             else {
                 continue;
             };
-            if let Some(rw) = &r.spec.dnsrewrite {
-                count = count.saturating_add(1);
-                alone = alone.saturating_add(usize::from(!r.is_exception() && rw.answers_alone()));
-                exception |= r.is_exception();
+            match &r.spec.dnsrewrite {
+                Some(_) if r.is_exception() => exceptions = exceptions.saturating_add(1),
+                Some(rw) if rw.answers_alone() => alone = alone.saturating_add(1),
+                _ => {}
             }
         }
-        alone > 1 || (exception && count > 1)
+        alone > 1 || exceptions > 1
     }
 
     /// Sets the memory budget for compiled pattern regexes (default [`REGEX_CACHE_BUDGET`]); the
