@@ -1503,13 +1503,13 @@ impl EntrySource for SegEntries<'_> {
         let (sects, features): (&[Sect], u8) = match sel {
             Special::Patterns => (&[Sect::Other], feature::PATTERN | feature::BADFILTER),
             Special::IpRules => (&[Sect::Addr], 0),
-            Special::Rewrites => (&[Sect::Other, Sect::Addr], feature::REWRITE),
+            Special::Rewrites => (&[Sect::Other, Sect::Addr], feature::CONDITION),
             Special::Entities => (&[Sect::Other, Sect::Addr], feature::ENTITY),
             Special::Exceptions => (&[Sect::Other, Sect::Addr], feature::ALLOW),
             Special::Badfilters => (&[Sect::Other, Sect::Addr], feature::BADFILTER),
             Special::NumericKeys => (&[Sect::Plain, Sect::Other, Sect::Addr], feature::DNS),
             Special::HostMappings => (&[Sect::Other, Sect::Addr], feature::MAPPING),
-            Special::Conditions => (&[Sect::Other, Sect::Addr], 0),
+            Special::Conditions => (&[Sect::Other, Sect::Addr], feature::CONDITION),
         };
         for sect in sects {
             let mut m = Merge::with_features(&v.segs, *sect, features);
