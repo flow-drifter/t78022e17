@@ -28,11 +28,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use picket_bundle::compile::CompiledPattern;
+use picket_bundle::compile::{CompiledPattern, conditions, takes_part};
 use picket_bundle::head::IpPatternClass;
 use picket_bundle::patterns::PatternAdmit;
 use picket_bundle::runs::IpRuleInput;
-use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppressors, effective_rich};
+use picket_rules::badfilter::{BadfilterEffect, SuppressorCopies, TooManySuppressors};
 use picket_rules::compile::{KeyValue, can_match_ip_text};
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE, needed};
 use picket_rules::exclusion::{LocalExceptions, is_local_exception};
@@ -40,7 +40,7 @@ use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission_of};
 use picket_rules::order::MatchOrder;
 use picket_rules::rule::{Folded, RichRule};
-use picket_rules::{Flags, Kind, Rule, RuleType};
+use picket_rules::{Flags, Kind, Rule};
 
 use super::ipfold::Input;
 use super::source::{LeftOutExceptions, LocalByFeed, OrderKey, Row, View, badfilter_effects, domain_key};
@@ -116,30 +116,6 @@ pub struct CompileCounts {
 
 fn has_entities(r: &RichRule) -> bool {
     !r.denyallow_entities.is_empty() || r.unless.iter().any(|s| !s.denyallow_entities.is_empty())
-}
-
-/// True for a rule of a `purpose` bundle that compiles to something of its own. A feed-local exception
-/// acts through the blocks of its feed, and a `$badfilter` rule takes part only as a rewrite (AdGuard
-/// computes rewrites without it).
-pub(super) fn takes_part(purpose: BundlePurpose, isolate_feeds: bool, r: &Rule) -> bool {
-    !r.kind.is_browser()
-        && r.rule_type != RuleType::Browser
-        && (purpose != BundlePurpose::LookupScope || r.rule_type == RuleType::Dns)
-        && !(isolate_feeds && is_local_exception(r))
-        && (!r.is_badfilter() || r.is_rewrite())
-}
-
-/// What `effect` leaves of the conditions of `r`, a rule that [`takes_part`]: `None` when nothing is
-/// left of the rule, `Some(None)` for one without conditions.
-pub(super) fn conditions(
-    r: &Rule,
-    effect: &BadfilterEffect,
-    copies: &mut SuppressorCopies,
-) -> Result<Option<Option<RichRule>>, TooManySuppressors> {
-    if r.is_badfilter() {
-        return Ok(Some(r.rich()));
-    }
-    effective_rich(r, effect, copies)
 }
 
 /// A rule's effective rich rule after `$badfilter`, rewrite order and entities: `None` when it
