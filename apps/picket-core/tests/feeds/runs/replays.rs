@@ -1401,6 +1401,35 @@ async fn a_failed_settings_edit_is_tried_again() {
     );
 }
 
+/// Once no bundle needs a settings edit approved, its held replay is over, also when the run that
+/// then reads the file fails: a held one would start that run again with every configuration change.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_settings_edit_ends_the_wait_for_approval() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "one.example.com\n".into();
+    create_feed(&c, feed_def("f", "exact")).await;
+    first_run(&c, "f").await;
+    put_bundle(&c, "passes", "allow", &["f"]).await;
+    common::settled(&c).await;
+    update_feed(&c, "f", feed_def("f", "subdomains")).await;
+    assert_eq!(replayed(&c, "f").await["status"], "held");
+    exec(
+        &c,
+        "CREATE TRIGGER refuse_run BEFORE INSERT ON feed_runs
+         WHEN NEW.kind = 'reingest' AND NEW.status = 'accepted'
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .await;
+    put_bundle(&c, "passes", "allow", &[]).await;
+    wait_until("the failed run", || async {
+        newest_run(&c, "f").await["gate"] == "replay_failed" && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    let held = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'held'";
+    assert_eq!(q_i64(&c, held, "f").await, 0);
+}
+
 /// A stored file that cannot be read fails every time, so an edit that needs it is rejected, as a
 /// parser replay is. Its alert ends when the edit is taken back.
 #[tokio::test(flavor = "multi_thread")]

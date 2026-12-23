@@ -1616,9 +1616,9 @@ impl Feeds {
     pub(crate) fn reingest_failed(&self, state: &SharedState, feed: &str) {
         let wait = self
             .with(|i| {
-                let last = &mut i.feeds.get_mut(feed)?.reread_wait;
-                *last = Some(last.map_or(REREAD_RETRY, |w| (w * 2).min(REREAD_RETRY_MAX)));
-                *last
+                let f = i.feeds.get_mut(feed)?;
+                f.reread_wait = Some(next_reread_retry(f.reread_wait));
+                f.reread_wait
             })
             .flatten();
         if let Some(wait) = wait {
@@ -1933,6 +1933,8 @@ impl Feeds {
             let f = i.feeds.get_mut(feed)?;
             f.idle_for_reingest()?;
             f.busy = true;
+            // This run takes the place of the retry that waits.
+            f.reread_at = None;
             Some(())
         });
         if start.flatten().is_some() {
@@ -3575,6 +3577,12 @@ const REREAD_RETRY: Duration = Duration::from_secs(60);
 /// The longest wait between two tries of a run for an edit that keeps failing.
 const REREAD_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
+/// The wait before the next try of a run for an edit that failed: `last` is the wait before this
+/// one, none for the first.
+fn next_reread_retry(last: Option<Duration>) -> Duration {
+    last.map_or(REREAD_RETRY, |w| (w * 2).min(REREAD_RETRY_MAX))
+}
+
 /// Reloads the feed set after every configuration commit, then marks the generation it read as
 /// seen ([`Feeds::config_seen`]). A reload that can't read the definitions marks nothing: it is
 /// tried again after a pause that doubles up to [`RELOAD_RETRY_MAX`], or at once on a newer
@@ -4397,5 +4405,14 @@ mod lifecycle_tests {
             "recreated provider must not reuse a pre-removal retry generation"
         );
         assert!(f.schedule_gen(P) > pre_remove_gen);
+    }
+
+    #[test]
+    fn a_failing_edit_waits_longer_each_time_up_to_an_hour() {
+        let waits = std::iter::successors(Some(next_reread_retry(None)), |w| {
+            Some(next_reread_retry(Some(*w)))
+        });
+        let minutes: Vec<u64> = waits.take(9).map(|w| w.as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
     }
 }
