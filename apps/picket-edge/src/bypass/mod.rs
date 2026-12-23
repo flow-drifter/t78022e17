@@ -10011,6 +10011,12 @@ pub(crate) mod tests {
                     vec![early()],
                 ),
                 (
+                    "nor its global one",
+                    lan(),
+                    "2001:db8:30::10 fe80::10",
+                    vec![early()],
+                ),
+                (
                     "the link has another network's address",
                     lan(),
                     "192.168.1.10",
@@ -10030,25 +10036,34 @@ pub(crate) mod tests {
     async fn an_allow_waits_only_if_every_awaited_network_permits_it() {
         let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
         let (early, br0_read) = (&[][..], &["192.168.1.1/24"][..]);
-        for (why, on_br0, iot, overlap, prefix, kept) in [
-            ("both permit it", early, "lan", false, false, true),
-            ("both permit it, one read", br0_read, "lan", false, false, true),
-            ("one permits none", early, "strict", false, false, false),
+        let (prefix, shared) = (&["2001:db8:20::1/64"][..], &["192.168.20.1/24"][..]);
+        for (why, on_br0, iot, overlap, on_iot, kept) in [
+            ("both permit it", early, "lan", false, early, true),
+            ("both permit it, one read", br0_read, "lan", false, early, true),
+            ("one permits none", early, "strict", false, early, false),
             (
                 "the one not read permits none",
                 br0_read,
                 "strict",
                 false,
-                false,
+                early,
                 false,
             ),
-            ("one link fits two networks", early, "strict", true, false, false),
+            ("one link fits two networks", early, "strict", true, early, false),
             (
                 "one link has its delegated prefix only",
                 early,
                 "strict",
                 false,
-                true,
+                prefix,
+                false,
+            ),
+            (
+                "one link's gateway is on another too",
+                early,
+                "strict",
+                false,
+                shared,
                 false,
             ),
         ] {
@@ -10064,9 +10079,13 @@ pub(crate) mod tests {
             }
             crate::testkit::hold(&edge, a, CONFIG);
             let mut table = table_without_br0(on_br0);
-            if prefix {
-                table.addrs.insert("2001:db8:20::1".parse().unwrap(), 3);
-                table.nets.push(("2001:db8:20::/64".parse().unwrap(), 3));
+            for n in on_iot {
+                let n: ipnet::IpNet = n.parse().unwrap();
+                table.addrs.insert(n.addr(), 3);
+                table.nets.push((n.trunc(), 3));
+                if n.addr().is_ipv4() {
+                    table.shared.insert(n.addr());
+                }
             }
             edge.dns.interfaces.set(table);
             edge.neighbours.replace_on(&[
