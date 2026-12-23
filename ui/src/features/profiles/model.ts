@@ -7,6 +7,7 @@ import { deepEqual } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, LOOKUP_TIMING, PRIVATE_REVERSE, PROFILE_COLOUR, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { at as valueAt, put } from "@/features/lists/inherit";
 import { isIpv4Address, isIpv6Address } from "@/features/network/addresses";
 
 export const PROFILE_SCHEMA = "ProfileDef";
@@ -197,19 +198,12 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
  */
 export function bodyOf(v: ProfileValues, saved?: ProfileDef): ProfileDef {
   const sent = soundValues(v, saved);
-  const body: Record<string, unknown> = {};
+  let body: Record<string, unknown> = {};
   for (const k of PROFILE_MANAGED) body[k] = k === "name" ? sent.name.trim() : sent[k];
   for (const path of sent.$overrides) {
     const value = valueAt(sent, path);
     if (value === undefined) continue;
-    const keys = path.split(".");
-    let cur = body;
-    for (const k of keys.slice(0, -1)) {
-      if (!isPlainObject(cur[k])) cur[k] = {};
-      cur = cur[k] as Record<string, unknown>;
-    }
-    const last = keys.at(-1) ?? path;
-    cur[last] = path === "block_response" ? blockResponseOf(sent.block_response) : value;
+    body = put(body, path, path === "block_response" ? blockResponseOf(sent.block_response) : value);
   }
   return body;
 }
@@ -304,13 +298,6 @@ export function fieldOf(path: string): ProfileField | null {
     const g = Object.hasOwn(GROUP_FIRST, at) ? GROUP_FIRST[at] : undefined;
     if (g) return g;
   }
-}
-
-/** A value inside the profile, by its path. */
-export function valueAt(v: ProfileValues, path: string): unknown {
-  let cur: unknown = v;
-  for (const k of path.split(".")) cur = cur !== null && typeof cur === "object" ? (cur as Record<string, unknown>)[k] : undefined;
-  return cur;
 }
 
 /** The fields whose value differs between two versions of the profile. */

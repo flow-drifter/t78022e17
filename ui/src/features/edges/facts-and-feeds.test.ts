@@ -20,7 +20,6 @@ import {
   releaseNextWords,
   releaseOf,
   resolveControllerPin,
-  setEdgePath,
   summarizeEdgePoliciesForDelete,
   unavailableCapabilities,
   validateEdgeIntField,
@@ -208,9 +207,9 @@ describe("edge facts and release wording", () => {
       value: null,
     });
 
-    const obj: Record<string, unknown> = { firewall: { ack_wait_ms: 20 }, unifi: { networks: [] } };
+    const obj: Record<string, unknown> = { firewall: { ack_wait_ms: 20 }, logging: { ssd_spool_max_mib: null }, unifi: { networks: [] } };
     expect(readEdgePath(obj, "firewall.ack_wait_ms")).toEqual({ present: true, value: 20 });
-    setEdgePath(obj, "logging.ssd_spool_max_mib", null);
+    expect(readEdgePath(obj, "firewall.grace_s")).toEqual({ present: false, value: undefined });
     expect(readEdgePath(obj, "logging.ssd_spool_max_mib")).toEqual({ present: true, value: null });
     deleteEdgePath(obj, "firewall.ack_wait_ms");
     expect(obj.firewall).toBeUndefined();

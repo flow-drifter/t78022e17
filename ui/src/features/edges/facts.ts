@@ -7,6 +7,7 @@ import type {
   UnifiDeviceView,
   UnifiEdgeStatus,
 } from "@/api/types";
+import { at } from "@/features/lists/inherit";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { derFingerprint, pemProblem, rootCertificate } from "@/lib/pem";
 import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
@@ -459,38 +460,8 @@ function isObjectRecord(value: unknown): value is Record<string, unknown> {
 
 /** Reads a dotted path (`cache.size_mib`) from a nested settings object; returns `{ present, value }`. */
 export function readEdgePath(obj: unknown, path: string): { present: boolean; value: unknown } {
-  const parts = path.split(".");
-  let cur: unknown = obj;
-  for (const part of parts) {
-    if (!isObjectRecord(cur) || !Object.hasOwn(cur, part)) {
-      return { present: false, value: undefined };
-    }
-    cur = cur[part];
-  }
-  return { present: true, value: cur };
-}
-
-/** Sets a dotted path on a mutable settings object, creating intermediate objects as needed. */
-export function setEdgePath(root: Record<string, unknown>, path: string, value: unknown): void {
-  const parts = path.split(".");
-  const leaf = parts.at(-1);
-  if (!leaf) return;
-  let cur = root;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    const seg = parts[i];
-    if (!seg) continue;
-    const next = cur[seg];
-    if (isObjectRecord(next)) {
-      const cloned = { ...next };
-      cur[seg] = cloned;
-      cur = cloned;
-    } else {
-      const created: Record<string, unknown> = {};
-      cur[seg] = created;
-      cur = created;
-    }
-  }
-  cur[leaf] = value;
+  const value = at(obj, path);
+  return { present: value !== undefined, value };
 }
 
 /** Removes a dotted path from a mutable settings object and prunes any parent objects left empty. */

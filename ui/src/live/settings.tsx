@@ -22,6 +22,7 @@ import type {
   Issue,
   SettingsView,
 } from "@/api/types";
+import { put } from "@/features/lists/inherit";
 import { formatExactDuration, parseCoreDuration, parseRetentionDuration } from "@/lib/duration";
 import { validateBindAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
@@ -286,6 +287,7 @@ function readSettingValue(view: SettingsView, path: string): string | boolean {
   }
 }
 
+/** Sets a setting in the patch, in place. The resolver's draft value is a group's id or the system sentinel. */
 function setNestedPath(target: Record<string, unknown>, path: string, value: unknown) {
   if (path === "resolver") {
     if (value === null) target.resolver = null;
@@ -293,18 +295,7 @@ function setNestedPath(target: Record<string, unknown>, path: string, value: unk
     else target.resolver = { group: value };
     return;
   }
-  const parts = path.split(".");
-  let cursor = target;
-  for (let i = 0; i < parts.length - 1; i++) {
-    const key = parts[i] ?? "";
-    const existing = cursor[key];
-    if (!existing || typeof existing !== "object" || Array.isArray(existing)) {
-      cursor[key] = {};
-    }
-    cursor = cursor[key] as Record<string, unknown>;
-  }
-  const leaf = parts.at(-1) ?? "";
-  cursor[leaf] = value;
+  Object.assign(target, put(target, path, value));
 }
 
 function validateMetricsPort(
