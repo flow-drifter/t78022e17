@@ -2590,10 +2590,19 @@ async fn provider_listing(
             FileRow::File(f) => items.push(f),
         }
     }
+    let (p, module) = (p.clone(), model.modules.downloads.get(&p.module));
     let items =
         s.db.read(move |c| {
             for f in items.iter_mut().filter(|f| f.detect_outcome.is_some()) {
                 f.previews = store::provider_file_previews(c, &id, &f.file)?;
+                // An edit of the `files` entry may have changed what a feed would start with.
+                if let (Some(m), Some(probed)) = (&module, file_formats.get(&f.file)) {
+                    f.previews.retain(|x| {
+                        let only = probed.addresses_only;
+                        x.format_options
+                            == super::select::file_options(&p, m.as_ref(), &f.file, x.format, only)
+                    });
+                }
             }
             Ok::<_, anyhow::Error>(items)
         })

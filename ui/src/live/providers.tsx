@@ -3631,6 +3631,17 @@ export function LiveProviderInspector({
   const savedSingleGlob = savedGlobs.length === 1 ? (savedGlobs[0]?.match ?? "") : "";
   const patternDirty =
     filesState.patternDraft !== null && filesState.patternDraft.trim() !== savedSingleGlob;
+  // A preview reads a file with the options its files entry sets. A selected file that the page no
+  // longer lists keeps the one it was selected with: an edit of the entries ends it.
+  const entries = provider && JSON.stringify([provider.files, provider.exclude]);
+  const [previewedEntries, setPreviewedEntries] = useState(entries);
+  if (entries !== previewedEntries) {
+    setPreviewedEntries(entries);
+    setFilesState((prev) => ({
+      ...prev,
+      selectedMap: new Map(Array.from(prev.selectedMap, ([path, file]) => [path, { ...file, previews: [] }])),
+    }));
+  }
   const pendingReview = discoveriesQuery.data?.pending ?? [];
   const pendingReviewIds = new Set(pendingReview.map((p) => p.feed));
   const activeReviewSelectedCount = Array.from(filesState.review.selected).filter((id) =>

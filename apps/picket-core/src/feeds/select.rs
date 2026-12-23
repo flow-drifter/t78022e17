@@ -425,6 +425,28 @@ pub(super) fn drop_foreign_options(template: &mut serde_json::Map<String, Value>
     }
 }
 
+/// The format options a feed added for `file` as `format` starts with: those of the `files` entry
+/// that selects it, then [`starting_options`]. Adding a file ends an exclusion of that file alone.
+pub(super) fn file_options(
+    p: &FeedProviderDef,
+    m: &dyn DownloadModule,
+    file: &str,
+    format: FeedFormat,
+    addresses_only: bool,
+) -> FormatOptions {
+    let start = starting_options(m, format, Some(addresses_only));
+    let mut p = p.clone();
+    p.exclude.retain(|x| x != file && *x != glob::escape(file));
+    let Some(Value::Object(mut template)) = selects(&p, m, file).flatten() else {
+        return start;
+    };
+    template.insert("format".into(), json!(format.as_str()));
+    drop_foreign_options(&mut template);
+    let mut template = Value::Object(template);
+    crate::config::feed_live::with_starting_options(&mut template, &start);
+    serde_json::from_value(template["format_options"].take()).unwrap_or(start)
+}
+
 /// Checks a `files` entry's `feed` template at save time. Without a `format`, the feed is added
 /// once the file's content shows one ([`super::check::probe_files`]).
 pub fn check_template(t: Option<&Value>) -> Result<(), String> {
