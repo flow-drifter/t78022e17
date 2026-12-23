@@ -3495,7 +3495,7 @@ async fn a_core_started_on_an_unsynced_clock_renews_an_expired_assignment() {
 }
 
 /// Core dates nothing on an unsynchronised clock that may be wrong: `503 clock_unsynced` with a
-/// retry hint, nothing stored. Within the skew it takes a read, dated no later than either clock.
+/// retry hint, nothing stored. Within the skew it takes a read, dated by the edge's clock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unsynced_core_refuses_reads_its_clock_disagrees_with() {
     let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
@@ -3537,20 +3537,15 @@ async fn an_unsynced_core_refuses_reads_its_clock_disagrees_with() {
         .await;
         lease(&e1, None).await["observed_at"].as_i64().unwrap()
     };
-    assert_eq!(
-        observed(of("r-60-behind", at(-60))).await,
-        at(-60).as_second(),
-        "by the edge's clock"
-    );
-    assert_eq!(
-        observed(of("r-60-ahead", at(60))).await,
-        at(0).as_second(),
-        "never after core's own time"
-    );
+    assert_eq!(observed(of("r-60-behind", at(-60))).await, at(-60).as_second());
+    assert_eq!(observed(of("r-60-ahead", at(60))).await, at(60).as_second());
 
-    // Synchronised, core takes what it refused.
+    // Core's clock is corrected: an older read that arrives late doesn't replace the one taken
+    // before, and core takes what it refused.
     c.state.clock.pin(true);
     time.step_wall(jiff::SignedDuration::from_secs(61));
+    let (st, v) = post_read_as(&e1, &of("r-late", at(-31))).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(false)), "{v}");
     assert_eq!(observed(of("r-ahead", at(0))).await, at(0).as_second());
 }
 
@@ -3565,9 +3560,14 @@ async fn an_unsynced_core_never_replaces_a_read_dated_ahead_of_its_clock() {
     c.state.clock.pin(false);
     time.step_wall(jiff::SignedDuration::from_secs(-61));
     let late = read("r-older", time.now(), true, "Before");
-    let (st, v) = post_read(&c, &e1, &late).await;
-    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
-    assert_eq!(v["error"]["code"], picket_api::unifi::CLOCK_UNSYNCED, "{v}");
+    // Nor by one of another site, which would start a new controller generation.
+    let mut other_site = read("r-site", time.now(), true, "Before");
+    other_site["site"]["id"] = json!("s2");
+    for body in [&late, &other_site] {
+        let (st, v) = post_read(&c, &e1, body).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        assert_eq!(v["error"]["code"], picket_api::unifi::CLOCK_UNSYNCED, "{v}");
+    }
     assert_eq!(edge_status(&c, &e1).await["site"]["read_id"], "r-newer");
 
     c.state.clock.pin(true);

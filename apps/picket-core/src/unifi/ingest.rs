@@ -10,7 +10,7 @@
 //! `clock_unsynced` (core can't date the read: the edge sends it again) or `unavailable`.
 //!
 //! While core's clock isn't synchronised, it takes only a read whose edge has a synchronised clock
-//! that agrees with core's to within [`super::MAX_SKEW_S`]. Refusing every read could last for
+//! that agrees with core's to within [`super::MAX_SKEW_S`], and dates it by that clock. Refusing every read could last for
 //! ever: core may need this edge's DNS to find its time servers, and the edge refuses DNS until a
 //! new read renews its assignment (docs/clocks-and-lan-ca.md).
 //!
@@ -296,6 +296,11 @@ async fn store(
                     "the read was made under a controller since replaced".into(),
                 ));
             }
+            // A snapshot dated ahead of core's clock gives way to any read, since that clock was
+            // set back. Unsynchronised, it may as well be wrong now and the snapshot the newer.
+            if !synced && snapshot_time(&tx, &edge)?.is_some_and(|o| ahead_of(o, now)) {
+                return Err(CoreError::ConflictCode(CLOCK_UNSYNCED, String::new()));
+            }
             // Another site under the same settings is another controller: its generation starts
             // anew, so nothing proven of the old site (snapshot, writes, topology, NAT rules)
             // carries over, and the edge reads again under the new one.
@@ -325,12 +330,11 @@ async fn store(
                     false,
                 )));
             }
-            // A snapshot dated ahead of core's clock gives way to any read, since that clock was
-            // set back. Unsynchronised, it may as well be wrong now and the snapshot the newer.
-            if !synced && snapshot_time(&tx, &edge)?.is_some_and(|o| ahead_of(o, now)) {
-                return Err(CoreError::ConflictCode(CLOCK_UNSYNCED, String::new()));
-            }
-            let observed = if inv.clock_synced {
+            let observed = if !synced {
+                // The edge's clock is the synchronised one: clamped to core's, which may be behind,
+                // this read would lose its place to an older one that arrives later.
+                inv.observed_at
+            } else if inv.clock_synced {
                 picket_api::time::clamp_to_now(inv.observed_at, now)
             } else {
                 now
