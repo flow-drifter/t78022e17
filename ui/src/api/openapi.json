@@ -229,7 +229,7 @@
           },
           "retry_at": {
             "default": null,
-            "description": "When the next attempt starts; `None` when there is none (`blocked`).",
+            "description": "When the next attempt starts or, with `blocked`, core is next asked for the file it lost.\n`None` when neither is due.",
             "type": [
               "string",
               "null"
@@ -267,7 +267,7 @@
           },
           {
             "const": "blocked",
-            "description": "`target` can't run until core sends another object.",
+            "description": "`target` can't run until core sends another object or, when core lost a file it needs, has\nthat file again (the edge asks at `failure.retry_at`).",
             "type": "string"
           },
           {

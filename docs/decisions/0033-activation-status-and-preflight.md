@@ -78,7 +78,9 @@ fetching it again returns the same bytes. It was retried forever; it is now a pe
 
 - `applied`: the object runs. `activating`: an attempt is under way and none has failed (also
   before the first fetch, with no target). `retrying`: the last attempt failed and another is
-  scheduled (`failure.retry_at`). `blocked`: the object can't run until core sends another.
+  scheduled (`failure.retry_at`). `blocked`: the object can't run until core sends another, or has
+  a file it lost again ([0150](0150-activation-budget-planner.md)); `failure.retry_at` is then the
+  next check.
 - A fetch that only confirms the object (304) doesn't touch it. `have.in_progress.config` is now
   set for every object being activated, config change or not, and `have.in_progress.bundles`
   keeps a bundle whose head moved while parts of the older one are still active.

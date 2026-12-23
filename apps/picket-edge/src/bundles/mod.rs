@@ -253,6 +253,7 @@ fn outcome(e: StepError) -> Activation {
             at: Box::new(Component::config()),
             stage: e.stage.into(),
             reason: e.reason,
+            lost: e.lost,
         }
     } else {
         Activation::Retry {
@@ -3028,6 +3029,7 @@ impl BundleManager {
                 at: Box::new(Component::config()),
                 stage: "lookup modules".into(),
                 reason,
+                lost: None,
             };
         }
         if t.from_disk && edge.active().config.is_some() {
@@ -3057,6 +3059,7 @@ impl BundleManager {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
                     reason,
+                    lost: None,
                 };
             }
             Err(e) => {
@@ -3064,6 +3067,7 @@ impl BundleManager {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
                     reason: crate::diag::cap(e),
+                    lost: None,
                 };
             }
         };

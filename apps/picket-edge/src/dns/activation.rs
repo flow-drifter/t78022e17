@@ -41,6 +41,7 @@ impl Activator for DnsActivator {
                 at: Box::new(Component::config()),
                 stage: "lookup modules".into(),
                 reason,
+                lost: None,
             };
         }
         if let Err(reason) = crate::gateway::loops::check_async(edge, &t.config.policy).await {
@@ -62,6 +63,7 @@ impl Activator for DnsActivator {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
                     reason,
+                    lost: None,
                 };
             }
             Err(e) => {
@@ -69,6 +71,7 @@ impl Activator for DnsActivator {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
                     reason: crate::diag::cap(e),
+                    lost: None,
                 };
             }
         };

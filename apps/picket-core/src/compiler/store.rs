@@ -399,6 +399,24 @@ pub fn ip_shard_rows(c: &Connection, bundle: &str) -> rusqlite::Result<BTreeMap<
     Ok(out)
 }
 
+/// A file version `head_id` of `bundle` names that the blob store no longer has, if any.
+pub fn missing_file(
+    c: &Connection,
+    data_dir: &std::path::Path,
+    bundle: &str,
+    head_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let mut st =
+        c.prepare_cached("SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2")?;
+    for b3 in st.query_map([bundle, head_id], |r| r.get::<_, String>(0))? {
+        let b3 = b3?;
+        if !crate::blobs::path(data_dir, &b3)?.try_exists()? {
+            return Ok(Some(b3));
+        }
+    }
+    Ok(None)
+}
+
 /// The head a bundle's build row names, read from the blob store and checked.
 pub fn read_head(
     c: &Connection,

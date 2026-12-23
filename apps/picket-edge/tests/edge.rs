@@ -526,6 +526,7 @@ impl Activator for DiskStarts {
                 at: Box::new(Component::config()),
                 stage: "build".into(),
                 reason: "broken for the test".into(),
+                lost: None,
             };
         }
         picket_edge::bundles::EdgeActivator.activate(edge, t).await

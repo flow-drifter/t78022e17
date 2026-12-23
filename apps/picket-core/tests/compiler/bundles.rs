@@ -1159,6 +1159,53 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
     assert_eq!(c.state.keys.work_files(), 0, "no scratch rows left");
 }
 
+/// "Build now" writes a published version's files again when the store has lost one: a new version
+/// with every file, which edges take. With every file there it keeps the version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn build_now_writes_a_lost_bundle_file_again() {
+    use picket_bundle::compile::BlobSource;
+    use picket_bundle::head::Manifest;
+    let c = core().await;
+    manual_feed(&c, "lf", json!({})).await;
+    let text: String = (0..12).map(|i| format!("||l{i}.example^\n")).collect();
+    save(&c, "lf", &text).await;
+    put_entity(
+        &c,
+        "bundles",
+        "lost",
+        json!({"id": "lost", "name": "lost", "max_shard_keys": 4, "feeds": [{"feed": "lf"}]}),
+    )
+    .await;
+    let first = build(&c, "lost").await.unwrap();
+    let build_now = || async {
+        let mut events = c.state.compiler.events();
+        let r = ui(&c, Method::POST, "/bundles/lost/build").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        let e = common::wait::next_build(&c, &mut events, "lost").await;
+        assert!(
+            !matches!(e, picket_core::compiler::BuildEvent::Failed { .. }),
+            "{e:?}"
+        );
+        settle(&c, "lost").await.unwrap()
+    };
+    assert_eq!(build_now().await, first, "nothing is missing");
+
+    let blobs = DirBlobs(c.dir.path().to_path_buf());
+    let head = load(&c, &first).2;
+    let shard = head.shards.last().unwrap();
+    let m = Manifest::from_bytes(&blobs.blob(&shard.base).unwrap()).unwrap();
+    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    std::fs::remove_file(picket_core::blobs::path(c.dir.path(), &file).unwrap()).unwrap();
+    let again = build_now().await;
+    assert_ne!(again, first, "a new version");
+    assert!(blobs.blob(&file).is_some(), "the file is back");
+    let (b, pages, _) = load(&c, &again);
+    for i in 0..12 {
+        let name = format!("l{i}.example");
+        assert_eq!(decide(&b, &pages, &Q::name(&name)), "block", "{name}");
+    }
+}
+
 async fn alert(c: &Core, key: &str) -> Option<(String, Value)> {
     c.state.alerts.get_by_key(key).await.unwrap().map(|a| {
         (

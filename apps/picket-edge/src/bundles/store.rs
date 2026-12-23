@@ -75,8 +75,11 @@ pub struct StepError {
     pub stage: &'static str,
     pub reason: String,
     /// The object can't run as it stands (it doesn't fit the budget, or core sent something
-    /// invalid): not retried until core sends another object.
+    /// invalid, or lost a file): not attempted again until core sends another object or, for a
+    /// lost file, has it again.
     pub permanent: bool,
+    /// The key of the file core lost, when that is why ([`Self::lost`]).
+    pub lost: Option<String>,
 }
 
 impl StepError {
@@ -85,6 +88,7 @@ impl StepError {
             stage,
             reason: crate::diag::cap(reason.into()),
             permanent: false,
+            lost: None,
         }
     }
     pub fn permanent(stage: &'static str, reason: impl Into<String>) -> Self {
@@ -92,6 +96,14 @@ impl StepError {
             stage,
             reason: crate::diag::cap(reason.into()),
             permanent: true,
+            lost: None,
+        }
+    }
+    /// Core names the file `key` but answers 404 for it.
+    pub fn lost(stage: &'static str, key: &str) -> Self {
+        Self {
+            lost: Some(key.to_owned()),
+            ..Self::permanent(stage, format!("{key}: core doesn't have it (404)"))
         }
     }
 }
@@ -265,11 +277,9 @@ fn client_error(stage: &'static str, key: &str, e: ClientError) -> StepError {
     match e {
         // Core sent something that fails verification or a limit: core is untrusted (README §2).
         ClientError::Invalid(m) => StepError::retry("verify", format!("{key}: {m}")),
-        // A blob a head names that core no longer has is lost, not late (#153 §5.3): asking
-        // again gives the same answer until core names another head.
-        ClientError::NotFound if key.starts_with("blobs/") => {
-            StepError::permanent("fetch", format!("{key}: core doesn't have it (404)"))
-        }
+        // A blob a head names that core no longer has is lost, not late: an attempt would end the
+        // same way until core names another head or has the file again.
+        ClientError::NotFound if key.starts_with("blobs/") => StepError::lost(stage, key),
         other => StepError::retry(stage, format!("{key}: {other}")),
     }
 }

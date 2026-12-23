@@ -334,7 +334,8 @@ pub enum ActivationState {
     Activating,
     /// The last attempt failed; the next one starts at `failure.retry_at`.
     Retrying,
-    /// `target` can't run until core sends another object.
+    /// `target` can't run until core sends another object or, when core lost a file it needs, has
+    /// that file again (the edge asks at `failure.retry_at`).
     Blocked,
     /// An attempt failed after it published part of an object, and the edge is going back to the
     /// state that attempt started from (#153 §3.7), filtering with states of the attempt
@@ -380,7 +381,8 @@ pub struct ActivationFailure {
     #[serde(with = "crate::time::micros")]
     #[schemars(with = "String")]
     pub at: Timestamp,
-    /// When the next attempt starts; `None` when there is none (`blocked`).
+    /// When the next attempt starts or, with `blocked`, core is next asked for the file it lost.
+    /// `None` when neither is due.
     #[serde(with = "crate::time::micros_opt")]
     #[schemars(with = "Option<String>")]
     pub retry_at: Option<Timestamp>,
