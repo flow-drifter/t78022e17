@@ -201,7 +201,7 @@ const FORMAT_FLAGS = [
 ] as const satisfies readonly { key: FormatOptionKey; label: string; help: string }[];
 type FormatFlag = (typeof FORMAT_FLAGS)[number]["key"];
 
-const MODE_LABELS: Record<FeedModeKey, string> = {
+export const MODE_LABELS: Record<FeedModeKey, string> = {
   dns: `${RULE_TYPE.dns?.label ?? "DNS"} rules`,
   ip: `${RULE_TYPE.ip?.label ?? "IP"} rules`,
   browser: `${RULE_TYPE.browser?.label ?? "Browser"} rules`,

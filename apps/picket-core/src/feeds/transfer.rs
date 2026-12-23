@@ -83,6 +83,10 @@ pub struct ExportSettings {
     pub format: FeedFormat,
     pub format_options: FormatOptions,
     pub rule_policy: RulePolicy,
+    /// How the feed keeps each rule type; `drop` only for one it has no entry of. A new feed made
+    /// from the export drops those types too, so that a line which gives two rules doesn't bring one
+    /// back.
+    pub modes: Modes,
     pub category: Category,
     /// A `misp-warninglist` feed's list `type`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,8 +102,18 @@ impl ExportSettings {
     /// the run behind them ([`super::store::accepted_run_at`]). After a `format` or
     /// `format_options` edit and before the run that re-reads the feed in it is applied, the
     /// entries are still the previous format's lines, and an export says so; a `misp-warninglist`
-    /// run's list `type` likewise.
-    fn of(def: &FeedDef, run: Option<&super::store::RunRow>, has_open: bool) -> Self {
+    /// run's list `type` likewise. `open` counts the entries of each rule type, and `signatures` is
+    /// whether the feed has original Suricata signatures: after an edit that drops a type, they stay
+    /// until the feed is read again.
+    fn of(
+        def: &FeedDef,
+        run: Option<&super::store::RunRow>,
+        open: &crate::store::feed::PerType<u64>,
+        signatures: bool,
+    ) -> Self {
+        use crate::store::feed::type_index;
+        use picket_rules::RuleType;
+        let has_open = open.iter().any(|&n| n > 0);
         let params = run.and_then(|r| r.params.as_ref());
         let (format, mut format_options) = match params {
             Some(p) if p.format_changed(&super::types::IngestParams::of(def)) => (p.format, p.format_options),
@@ -116,6 +130,17 @@ impl ExportSettings {
                     .and_then(|p| p.misp_type.clone())
             })
             .flatten();
+        let mut modes = params.map_or(&def.modes, |p| &p.modes).clone();
+        for (spec, has) in [
+            (&mut modes.dns, open[type_index(RuleType::Dns)] > 0),
+            (&mut modes.ip, open[type_index(RuleType::Ip)] > 0),
+            (&mut modes.browser, open[type_index(RuleType::Browser)] > 0),
+            (&mut modes.suricata, signatures),
+        ] {
+            if has && spec.mode == Mode::Drop {
+                spec.mode = Mode::Replace;
+            }
+        }
         Self {
             id: def.id.clone(),
             name: def.name.clone(),
@@ -124,6 +149,7 @@ impl ExportSettings {
             format,
             format_options,
             rule_policy: def.rule_policy.resolved(def.is_manual()),
+            modes,
             category: def.category,
             misp_type,
             mixed_format_settings,
@@ -242,8 +268,15 @@ pub async fn export(
                 Some(v) => super::store::accepted_run_at(&conn, &feed, v.head_run).map_err(|_| ())?,
                 None => None,
             };
-            let has_open = view.as_ref().is_some_and(|v| v.open.iter().any(|&n| n > 0));
-            let settings = ExportSettings::of(&def, run.as_ref(), has_open);
+            let open = view.as_ref().map(|v| v.open).unwrap_or_default();
+            let signatures = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM feed_suricata_signatures WHERE feed_id = ?1)",
+                    [&feed],
+                    |r| r.get(0),
+                )
+                .map_err(|_| ())?;
+            let settings = ExportSettings::of(&def, run.as_ref(), &open, signatures);
             let format = settings.format;
             let head = match (as_file, format) {
                 (false, _) => ("application/json", format!("{feed}.json")),
@@ -301,7 +334,8 @@ pub async fn export(
             let each_extra_suricata = |seen: &std::collections::HashSet<(u32, u32, u32)>,
                                        f: &mut dyn FnMut(&str, &str, &str) -> Result<(), ()>|
              -> Result<(), ()> {
-                if format != FeedFormat::Suricata {
+                // None that a run stored since: the settings above say there are none.
+                if format != FeedFormat::Suricata || !signatures {
                     return Ok(());
                 }
                 let mut st = conn
@@ -476,6 +510,7 @@ fn header_lines(c: &str, s: &ExportSettings, now: &str) -> String {
         h.push_str(&format!("{c} mixed_format_settings: true\n"));
     }
     h.push_str(&format!("{c} rule_policy: {}\n", j(&s.rule_policy)));
+    h.push_str(&format!("{c} modes: {}\n", j(&s.modes)));
     h.push_str(&format!("{c} category: {}\n", s.category.as_str()));
     h
 }
@@ -516,7 +551,7 @@ pub fn read_header<R: BufRead>(r: R) -> Option<Value> {
             "name" | "provider" | "format" | "category" | "exported_at" => {
                 m.insert(k.into(), Value::String(v.into()));
             }
-            "format_options" | "rule_policy" | "mixed_format_settings" => {
+            "format_options" | "rule_policy" | "modes" | "mixed_format_settings" => {
                 if let Ok(x) = serde_json::from_str::<Value>(v) {
                     m.insert(k.into(), x);
                 }
@@ -1318,8 +1353,8 @@ fn new_format_options(
 /// `format_options`, `rule_policy`, `category` and `safety_check_against` from the export where it declares
 /// them, else from the query (the admin's picks for a plain list), else the manual-feed
 /// defaults. A query setting that differs from one the export declares is refused, naming it;
-/// one equal to it is fine. Every rule type is `replace` (`browser` included) and the feed has
-/// no provider.
+/// one equal to it is fine. A rule type the export's `modes` drop is dropped, every other one is
+/// `replace` (`browser` included), and the feed has no provider.
 fn new_manual_def(
     id: &str,
     name: Option<String>,
@@ -1394,15 +1429,18 @@ fn new_manual_def(
         }
         *slot = Some(v);
     }
-    let replace = ModeSpec {
-        mode: Mode::Replace,
+    let mode = |exported: &ModeSpec| ModeSpec {
+        mode: match exported.mode {
+            Mode::Drop if has("modes") => Mode::Drop,
+            _ => Mode::Replace,
+        },
         expire_after: None,
     };
     let modes = Modes {
-        dns: replace.clone(),
-        ip: replace.clone(),
-        browser: replace.clone(),
-        suricata: replace,
+        dns: mode(&s.modes.dns),
+        ip: mode(&s.modes.ip),
+        browser: mode(&s.modes.browser),
+        suricata: mode(&s.modes.suricata),
     };
     // The import chose how the file is read (#70, `feed_live`): those settings are the new
     // feed's own; its update gates follow the release's defaults.

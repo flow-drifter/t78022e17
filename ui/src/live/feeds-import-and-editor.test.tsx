@@ -1,7 +1,7 @@
 // Regression tests for live feed imports (latest-input invalidation, reverse completion order,
 // switching to pasted text, cancelling, and error isolation) and the manual file editor (first
 // save on a new manual feed with expected 404, real load errors, and 409 version conflicts).
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { resync } from "@/api/events";
 import { qk } from "@/api/queries/keys";
@@ -1242,6 +1242,46 @@ describe("live manual file editor for new feeds, load errors, and version confli
       expect(cells).toEqual(["||b.example^", "||c-edited.example^", "||c.example^"]);
       expect(await savedBody(api, "manual-last")).toBe("||b.example^\n||c-edited.example^\n||c.example^\n");
     });
+  });
+
+  it("says before importing which rule types an export leaves out (#1844)", async () => {
+    const exported = (as: "json" | "file") => {
+      const modes = { dns: { mode: "drop" }, ip: { mode: "replace" }, browser: { mode: "replace" } };
+      return as === "json"
+        ? JSON.stringify({ picket_feed_export: 1, feed: { id: "src", format: "adblock", modes }, entries: [] })
+        : `! picket-feed-export: 1\n! feed: src\n! format: adblock\n! modes: ${JSON.stringify(modes)}\n@@||a.example/\n`;
+    };
+    const { textarea } = await openNewFeedImport();
+    for (const as of ["json", "file"] as const) {
+      fireEvent.change(textarea, { target: { value: exported(as) } });
+      expect(await screen.findByText(/Not stored in the new feed, as in the exported one: DNS rules\./)).toBeInTheDocument();
+      fireEvent.change(textarea, { target: { value: "||a.example^\n" } });
+      await waitFor(() => expect(screen.queryByText(/Not stored in the new feed/)).not.toBeInTheDocument());
+    }
+    cleanup();
+
+    mockApi([
+      ...manualFeedRoutes("manual-imp", "Manual imp"),
+      { method: "GET", path: "/feeds/manual-imp/file", body: manualFileReply(null) },
+    ]);
+    renderLive("/feeds/manual-imp/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: exported("file") } });
+    expect(await screen.findByText(/Stored in this feed, but not in the exported one: DNS rules\./)).toBeInTheDocument();
+    cleanup();
+
+    // An import adds to a provider feed only the types it keeps adding to.
+    for (const [dns, warns] of [["aggregate", true], ["replace", false]] as const) {
+      const routes = manualFeedRoutes("got", "Got");
+      const provided = { id: "got", name: "Got", provider: "http", format: "adblock", category: "mixed", enabled: true, modes: { dns: { mode: dns } } };
+      mockApi(routes.map((r) => (r.path === "/feeds" ? { ...r, body: { items: [provided], next_cursor: null } } : r)));
+      renderLive("/feeds/got/records");
+      fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+      fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: exported("file") } });
+      expect(await screen.findByText(/Detected input/)).toBeInTheDocument();
+      expect(screen.queryAllByText(/Stored in this feed, but not in the exported one/)).toHaveLength(warns ? 1 : 0);
+      cleanup();
+    }
   });
 
   it("sends bare-list rule policy options (redirects, client_rules, browser_changes) on adblock import (#1297)", async () => {
