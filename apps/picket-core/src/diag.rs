@@ -16,14 +16,13 @@ use std::io::{self, Write};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use jiff::Timestamp;
+use picket_api::log_format::Capped;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::format::{Format, Full, Writer, format};
-use tracing_subscriber::fmt::time::FormatTime;
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::format;
 use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// The bytes of lines the buffer keeps (text, target and [`RECORD_OVERHEAD`] each): the oldest
@@ -534,28 +533,6 @@ where
                 ))
                 .with_writer(Buffered),
         )
-}
-
-/// `tracing`'s own format, each line bounded as it is formatted
-/// ([`picket_api::diag::capped_line`]).
-struct Capped<T>(Format<Full, T>);
-
-impl<S, N, T> FormatEvent<S, N> for Capped<T>
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-    T: FormatTime + Clone,
-{
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &tracing::Event<'_>,
-    ) -> std::fmt::Result {
-        // A new `Writer` has no colours of its own.
-        let format = self.0.clone().with_ansi(writer.has_ansi_escapes());
-        picket_api::diag::capped_line(&mut writer, |w| format.format_event(ctx, Writer::new(w), event))
-    }
 }
 
 #[cfg(test)]

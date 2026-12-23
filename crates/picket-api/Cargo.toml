@@ -27,6 +27,9 @@ thiserror = { workspace = true, optional = true }
 # `roots` only: Mozilla's roots as Picket trusts them (core, picket-edge, picket-download).
 webpki-roots = { workspace = true, optional = true }
 rustls-pki-types = { workspace = true, optional = true }
+# `log-format` only: core and picket-edge.
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
 
 [dev-dependencies]
 # the DoH path rule's test: `url` (core's client) and `http` (the edge's) read an accepted path alike
@@ -39,5 +42,7 @@ package-ci = ["picket-helper-api/package-ci"]
 testkit = ["picket-helper-api/testkit"]
 # The secrets envelope (decision record 0131), for core and picket-edge.
 envelope = ["dep:aws-lc-rs", "dep:thiserror"]
+# The log's bounded event formatter (`log_format`), for core and picket-edge.
+log-format = ["dep:tracing", "dep:tracing-subscriber"]
 # Mozilla's roots less those with a TLS distrust-after date (`roots`, #73).
 roots = ["dep:webpki-roots", "dep:rustls-pki-types"]

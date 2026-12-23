@@ -11,11 +11,11 @@
 
 use std::fmt::Display;
 
+use picket_api::log_format::Capped;
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::fmt::format::{Format, Full, Writer, format};
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::fmt::format::{Format, Full, format};
 use tracing_subscriber::fmt::time::FormatTime;
-use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
-use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// Longest error text in an `event` record (`reason`) or an admin reply.
@@ -64,28 +64,6 @@ where
         .with_ansi(ansi)
         .event_format(Capped(format.with_target(false)))
         .finish()
-}
-
-/// `tracing`'s own format, each line bounded as it is formatted
-/// ([`picket_api::diag::capped_line`]).
-struct Capped<T>(Format<Full, T>);
-
-impl<S, N, T> FormatEvent<S, N> for Capped<T>
-where
-    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
-    N: for<'a> FormatFields<'a> + 'static,
-    T: FormatTime + Clone,
-{
-    fn format_event(
-        &self,
-        ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
-        event: &tracing::Event<'_>,
-    ) -> std::fmt::Result {
-        // A new `Writer` has no colours of its own.
-        let format = self.0.clone().with_ansi(writer.has_ansi_escapes());
-        picket_api::diag::capped_line(&mut writer, |w| format.format_event(ctx, Writer::new(w), event))
-    }
 }
 
 /// Truncates `s` to at most `max` bytes on a char boundary, marking a cut with `…`.

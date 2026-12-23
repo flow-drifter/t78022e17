@@ -28,6 +28,8 @@ pub use picket_helper_api::helper;
 pub mod histogram;
 pub mod host;
 pub mod ids;
+#[cfg(feature = "log-format")]
+pub mod log_format;
 pub mod logs;
 pub mod names;
 #[cfg(feature = "roots")]
