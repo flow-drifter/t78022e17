@@ -258,11 +258,6 @@ impl Scratch {
         lock(&self.open).remove(bundle);
     }
 
-    /// Every work file goes.
-    pub fn end_all(&self) {
-        lock(&self.open).clear();
-    }
-
     /// Active builds with work state now.
     pub fn len(&self) -> usize {
         lock(&self.open).len()
@@ -313,7 +308,8 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
         drop(b);
-        s.end_all();
+        s.end("a");
+        s.end("b");
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 

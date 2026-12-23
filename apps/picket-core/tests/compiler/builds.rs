@@ -1423,6 +1423,92 @@ async fn save_only(c: &Core, feed: &str, text: &str, bundles: &[&str]) {
     }
 }
 
+/// The edges' first render at start asks for a compaction build of a bundle over an edge's overlay
+/// budget, and the start goes on while it runs. The build keeps the changes it has collected: here
+/// one feed's new rule, while it reads the many of the next feed. They were saved before core
+/// stopped and are in no build yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compaction_at_start_keeps_the_newest_rules() {
+    let c = core().await;
+    for feed in ["ca", "cz"] {
+        manual_feed(&c, feed, json!({})).await;
+        save(&c, feed, &format!("||{feed}.example^\n")).await;
+    }
+    put_entity(
+        &c,
+        "bundles",
+        "cb",
+        json!({"id": "cb", "name": "cb", "feeds": [{"feed": "ca"}, {"feed": "cz"}]}),
+    )
+    .await;
+    block_in_default(&c, "cb").await;
+    edge_with_overlay(&c, "e1", 1).await;
+    build(&c, "cb").await.unwrap();
+    save(&c, "ca", "||ca.example^\n||ca2.example^\n").await;
+    build(&c, "cb").await.unwrap();
+    // The builds the configuration changes ask for end first: one could take in the saves below.
+    common::settled(&c).await;
+    let head = build_row(&c, "cb").await.unwrap().1.unwrap();
+    save_only(
+        &c,
+        "ca",
+        "||ca.example^\n||ca2.example^\n||new.example^\n",
+        &["cb"],
+    )
+    .await;
+    let many: String = (0..60_000).map(|i| format!("||z{i:05}.example^\n")).collect();
+    save_only(&c, "cz", &many, &["cb"]).await;
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    c.stop.cancel();
+    drop(c);
+    // An overlay past the edge's budget, without the tens of thousands of changes one takes.
+    let db = rusqlite::Connection::open(dir.path().join("core.db")).unwrap();
+    let big = 2 * 1024 * 1024;
+    assert_eq!(
+        db.execute(
+            "UPDATE bundle_shards SET overlay_bytes = ?1 WHERE bundle_id = 'cb' AND deltas > 0",
+            [big]
+        )
+        .unwrap(),
+        1
+    );
+    db.execute(
+        "UPDATE bundle_versions SET stats_json = json_set(stats_json, '$.overlay_bytes', ?1) WHERE head_id = ?2",
+        rusqlite::params![big, head],
+    )
+    .unwrap();
+    drop(db);
+
+    let c = common::start_core_in(
+        dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let asked: i64 = q(
+        &c,
+        "SELECT count(*) FROM bundle_versions
+         WHERE bundle_id = 'cb' AND stats_json LIKE '%overlay budget of edge e1%'",
+    )
+    .await;
+    assert!(asked >= 1, "the first render asked for a compaction build");
+    let head = settle(&c, "cb").await.unwrap();
+    let names = [
+        "ca.example",
+        "ca2.example",
+        "new.example",
+        "z00000.example",
+        "z59999.example",
+    ];
+    let blocked: BTreeMap<String, String> = names.map(|n| (n.into(), "block".into())).into();
+    assert_eq!(decisions_of(&c, &head, &names), blocked);
+}
+
 /// The head and the mode of `bundle`'s last build.
 async fn last_build(c: &Core, bundle: &str) -> (String, String) {
     let head = build_row(c, bundle).await.unwrap().1.unwrap();
@@ -1872,7 +1958,7 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         // 4. Interrupted mid-build recovery: suppress debounced auto-dispatch via `save_only` so
         //    the manual BuildJob owns the bundle guard, drive it until BuildWork (and spilled key,
         //    op, and IP-run scratch files under forced limits) exist on disk while still active,
-        //    drop the job, then run production `compiler::recover` + settle (no manual `end_build`).
+        //    drop the job, then ask for the builds as a start does + settle (no manual `end_build`).
         let mut cancel_hosts = String::new();
         for i in 0..80 {
             cancel_hosts.push_str(&format!("0.0.0.0 cancel{i:03}.example\n"));
@@ -1886,9 +1972,10 @@ async fn production_build_job_with_forced_spills_matches_unspilled_across_mixed_
         )
         .await;
         step_manual_build_until_spill(&c, "m-edge", force_spills).await;
-        let recovered = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state))
-            .await
-            .unwrap();
+        let recovered =
+            picket_core::compiler::derive_pending(&picket_core::compiler::BuildCx::of(&c.state), "start")
+                .await
+                .unwrap();
         assert!(recovered >= 1, "expected recover to schedule interrupted bundle");
         let h4 = settle_tiered(&c, "m-edge").await.unwrap();
         assert_eq!(c.state.keys.work_files(), 0);

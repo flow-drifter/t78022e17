@@ -930,20 +930,17 @@ pub async fn derive_pending(cx: &BuildCx, reason: &str) -> anyhow::Result<usize>
     Ok(due.len())
 }
 
-/// What start does after a stop that may have interrupted builds (README §2 Restarts): empties
-/// the work tables (scratch of builds that will start over) and requests a build of every bundle
-/// behind its feeds or definition. Returns how many were requested.
-pub async fn recover(cx: &BuildCx) -> anyhow::Result<usize> {
-    cx.db
-        .write(|c| {
-            for t in store::WORK_TABLES {
-                c.execute(&format!("DELETE FROM {t}"), [])?;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await?;
-    cx.keys.end_builds();
-    derive_pending(cx, "start").await
+/// Empties the work tables of builds a stop interrupted, which start over; their work files went as
+/// the state was opened. Only before the heavy lane's worker starts: a build that runs has its own
+/// work there.
+pub async fn clear_interrupted(db: &crate::db::Db) -> anyhow::Result<()> {
+    db.write(|c| {
+        for t in store::WORK_TABLES {
+            c.execute(&format!("DELETE FROM {t}"), [])?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
 }
 
 /// A bundle whose key set is damaged: the mark is recorded in its row (a restart keeps it) and
@@ -983,16 +980,16 @@ fn damaged_key_set(cx: &BuildCx, bundle: &str, why: &str) {
     );
 }
 
-/// Starts the compiler: empties the work tables, registers with the feeds' dirty set, builds what
-/// is behind, and keeps the triggers and timers running.
+/// Starts the compiler: registers with the feeds' dirty set, builds what is behind, and keeps the
+/// triggers and timers running. Builds may run by now ([`clear_interrupted`]).
 pub async fn start(core: &SharedState) -> anyhow::Result<()> {
     let cx = &BuildCx::of(core);
     core.feeds.dirty().set_sink(Box::new(Sink(Arc::downgrade(core))));
-    // Subscribed before `recover` reads the model: a change committed meanwhile is seen again by
+    // Subscribed before `derive_pending` reads the model: a change committed meanwhile is seen again by
     // the watch below, never missed.
     let config = cx.config.subscribe();
     let start_generation = *config.borrow();
-    let n = recover(cx).await?;
+    let n = derive_pending(cx, "start").await?;
     if n > 0 {
         tracing::info!(bundles = n, "bundles behind their feeds or definition build now");
     }
