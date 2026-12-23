@@ -1001,8 +1001,9 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
     let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
     let c = core_with(Some(&srv)).await;
     agg_feed(&c).await;
-    // Accepted, then the format changes before its run.
-    let gate = block_heavy_lane(&c).await;
+    // Accepted, then the format changes before its run, which waits in the lane. The lane has room
+    // for the edit's run after it.
+    let gate = block_heavy_lane_with(&c, false).await;
     let (st, v) = import(
         &c,
         "/feeds/agg/import?mode=merge",
@@ -1022,15 +1023,10 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
     })
     .await;
     gate.notify_one();
-    wait_until("the heavy lane to drain", || async {
-        c.state.scheduler.heavy.stats().queued == 0
-    })
-    .await;
-    picket_core::feeds::resume_imports_now(&c.state).await;
-    wait_until("the stale import's run", || async {
-        pending_imports(&c).await == 0 && !c.state.feeds.is_busy("agg")
-    })
-    .await;
+    // The import's run, and the one that reads the file with the new options: until that one has
+    // ended, the next import would be refused.
+    runs_done(&c, "agg", 3).await;
+    assert_eq!(pending_imports(&c).await, 0);
     let items = get_json(&c, "/feeds/agg/runs?limit=10").await["items"].clone();
     let imp = items
         .as_array()
@@ -1134,6 +1130,52 @@ async fn an_import_is_bound_to_the_feed_and_settings_it_was_checked_against() {
     let (st, v) = req.await.unwrap();
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
     assert_eq!(pending_imports(&c2).await, 0);
+}
+
+/// An edit of how a feed is read whose run the full heavy lane refuses is read a minute later, on
+/// its own: until then the feed takes no import.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_met_a_full_heavy_lane_is_read_later() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::ok("live.example\n")).await;
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: picket_download::testkit::http_options(&srv),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    agg_feed(&c).await;
+    let gate = block_heavy_lane(&c).await;
+    put_feed(&c, "agg", |v| {
+        v["format_options"] = json!({"domains_as": "subdomains"})
+    })
+    .await;
+    let edited = *c.state.config.subscribe().borrow();
+    wait_until("the edit's run to be refused", || async {
+        c.state.feeds.config_seen().get() >= edited && !c.state.feeds.is_busy("agg")
+    })
+    .await;
+    gate.notify_one();
+    wait_until("the heavy lane to drain", || async {
+        c.state.scheduler.heavy.idle()
+    })
+    .await;
+    assert_eq!(runs(&c, "agg").await, 1);
+    let merge = || import(&c, "/feeds/agg/import?mode=merge", b"imported.example\n".to_vec());
+    let (st, v) = merge().await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("edit_waits")),
+        "{v}"
+    );
+    time.advance(std::time::Duration::from_secs(60));
+    runs_done(&c, "agg", 2).await;
+    let (st, v) = merge().await;
+    assert_eq!(st, StatusCode::OK, "{v}");
 }
 
 async fn import_attempts(c: &Core) -> i64 {
