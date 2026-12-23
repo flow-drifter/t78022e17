@@ -1557,8 +1557,9 @@ fn store_one(
                             ctx.name,
                             crate::util::sanitize_for_message(&target, 160)
                         ),
+                        // `boot` and `at` tell a heartbeat made before the failure from a later one.
                         json!({"edge": edge, "target": t, "part": e.fields.get("part"), "stage": e.fields.get("stage"),
-                               "reason": e.fields.get("reason")}),
+                               "reason": e.fields.get("reason"), "boot": e.h.boot, "at": crate::util::ts(&e.h.ts)}),
                     )
                     .edge(edge);
                     ctx.alerts.raise_in(tx, &spec, &mut fx.alerts)?;

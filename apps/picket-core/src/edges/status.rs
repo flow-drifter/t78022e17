@@ -1861,7 +1861,7 @@ pub async fn on_heartbeat(
                 &mut ch,
             )?;
             if let Some(v) = &hb2.versions {
-                resolve_activations_in(&alerts, &tx, &edge_id, v, &mut ch)?;
+                resolve_activations_in(&alerts, &tx, &edge_id, &hb2, v, &mut ch)?;
             }
             if let Some((spec, since, threshold)) = &spike {
                 alerts.condition_in(&tx, spec, *since, *threshold, now, &mut ch)?;
@@ -2025,6 +2025,35 @@ pub fn enroll_key(
     Ok(n > 0)
 }
 
+/// Whether a report shows `id` of `kind` and `target` active, every part of it. A config and an
+/// envelope are reported by their own ids (decision record 0131): one is active once the edge
+/// reports that id, nothing else.
+fn runs(
+    kind: &str,
+    target: &str,
+    id: &str,
+    versions: Option<&Versions>,
+    have: &picket_api::session::Have,
+) -> bool {
+    let is = |v: &str| !id.is_empty() && (v == id || v == picket_api::ids::short_id(id));
+    match kind {
+        "config" => versions.is_some_and(|v| is(&v.config)),
+        "bundle" => {
+            versions.is_some_and(|v| matches!(v.bundles.get(target), Some(BundleVersion::Plain(h)) if is(h)))
+        }
+        // A verdict set is active when it is the first head `have` lists for its provider.
+        "verdict_set" => have
+            .verdict_sets
+            .get(target)
+            .and_then(|l| l.first())
+            .is_some_and(|h| h == id),
+        // The envelope is active once the edge reports it first: it has applied its values
+        // (#169: a rotation is done only then).
+        "secrets" => have.secrets.first().is_some_and(|h| h == id),
+        _ => false,
+    }
+}
+
 /// Marks the named versions a report shows active (`edge_named.active_at`) and returns, per
 /// kind, `convergence_lag_s`: the largest lag of the versions core names now, a pending one
 /// counting with its age so far (core.md §10).
@@ -2047,21 +2076,7 @@ fn converge(
     let now_s = crate::util::ts(&now);
     let mut lags: BTreeMap<String, f64> = BTreeMap::new();
     for (kind, target, id, named_at, active_at) in rows {
-        let short = picket_api::ids::short_id(&id);
-        // A config and an envelope are reported by their own ids (decision record 0131): the
-        // named one is active once the edge reports that id, nothing else.
-        let active_now = active_at.is_some() || match kind.as_str() {
-            "config" => versions.is_some_and(|v| v.config == short || v.config == id),
-            "bundle" => versions.is_some_and(
-                |v| matches!(v.bundles.get(&target), Some(BundleVersion::Plain(h)) if h == short || *h == id),
-            ),
-            // A verdict set is active when it is the first head `have` lists for its provider.
-            "verdict_set" => have.verdict_sets.get(&target).and_then(|l| l.first()) == Some(&id),
-            // The envelope is active once the edge reports it first: it has applied its values
-            // (#169: a rotation is done only then).
-            "secrets" => have.secrets.first() == Some(&id),
-            _ => false,
-        };
+        let active_now = active_at.is_some() || runs(&kind, &target, &id, versions, have);
         let active_at = match active_at {
             Some(a) => Some(a),
             None if active_now => {
@@ -2124,13 +2139,21 @@ async fn fw_drift_gauges(state: &AppState, edge: &str, conditions: &[Condition])
     state.metrics.gauges(&state.metrics_db, &state.clock, items).await;
 }
 
-/// Resolves, in `tx`, the `edge_activation_failed` alerts whose head a heartbeat's `versions`
-/// names in its plain form (every part active), or whose config it names (core.md §9); never
-/// on a matching `head` inside the object form.
+/// Resolves, in `tx`, the `edge_activation_failed` alerts whose cause the heartbeat `hb` shows gone:
+/// - the edge runs the version that failed, every part of it (never on a matching `head` inside the
+///   object form);
+/// - core names another version of that config, bundle or verdict set now, and the edge fully runs
+///   that one;
+/// - core names none for the edge any more, and the edge runs the config core names, which is without
+///   it.
+///
+/// A heartbeat the edge made before the failure, in the boot that reported it, resolves nothing.
+/// Ids are compared for equality only: core can go back to an older version.
 fn resolve_activations_in(
     alerts: &Alerts,
     tx: &Transaction<'_>,
     edge: &str,
+    hb: &Heartbeat,
     v: &Versions,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
@@ -2143,22 +2166,51 @@ fn resolve_activations_in(
         st.query_map([edge], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
+    let named = |kind: &str, target: &str| {
+        tx.prepare_cached("SELECT id FROM edge_named WHERE edge_id = ?1 AND kind = ?2 AND target = ?3")?
+            .query_row([edge, kind, target], |r| r.get::<_, String>(0))
+            .optional()
+    };
+    let runs = |kind: &str, target: &str, id: &str| runs(kind, target, id, Some(v), &hb.have);
     for (key, details) in open {
         let details: Value = serde_json::from_str(&details).unwrap_or(Value::Null);
-        let t = &details["target"];
-        let head = t["head"].as_str().unwrap_or_default();
-        let short = picket_api::ids::short_id(head);
-        let active = if let Some(b) = t["bundle"].as_str() {
-            matches!(v.bundles.get(b), Some(BundleVersion::Plain(h)) if !head.is_empty() && (h == short || h == head))
-        } else if let Some(cfg) = t["config"].as_str() {
-            let s = picket_api::ids::short_id(cfg);
-            !cfg.is_empty() && (v.config == s || v.config == cfg)
-        } else {
-            false
-        };
-        if active {
-            alerts.resolve_in(tx, &key, Some(&json!({"by": "heartbeat versions"})), ch)?;
+        let before = details["boot"] == hb.boot.as_str()
+            && details["at"]
+                .as_str()
+                .and_then(crate::util::parse_ts)
+                .is_some_and(|at| hb.ts < at);
+        if before {
+            continue;
         }
+        let t = &details["target"];
+        let (kind, target, failed) = if let Some(b) = t["bundle"].as_str() {
+            ("bundle", b, &t["head"])
+        } else if let Some(p) = t["verdict_set"].as_str() {
+            ("verdict_set", p, &t["head"])
+        } else {
+            ("config", "", &t["config"])
+        };
+        // A target core never offered has none.
+        let Some(failed) = failed.as_str() else { continue };
+        let by = if runs(kind, target, failed) {
+            json!({"by": "heartbeat versions"})
+        } else {
+            let not_loaded = match kind {
+                "bundle" => v.not_loaded.cold.iter().any(|b| b == target),
+                "verdict_set" => v.not_loaded.verdict_sets.iter().any(|p| p == target),
+                _ => false,
+            };
+            match named(kind, target)? {
+                Some(id) if id != failed && !not_loaded && runs(kind, target, &id) => {
+                    json!({"by": "replaced", "runs": id})
+                }
+                None if named("config", "")?.is_some_and(|cfg| runs("config", "", &cfg)) => {
+                    json!({"by": "no longer named"})
+                }
+                _ => continue,
+            }
+        };
+        alerts.resolve_in(tx, &key, Some(&by), ch)?;
     }
     Ok(())
 }
@@ -3659,6 +3711,148 @@ mod tests {
         assert_eq!(step("e4", "b1", 2, 1), FwAckLateEffect::None);
         assert_eq!(step("e4", "b1", 4, 2), FwAckLateEffect::None);
         assert_eq!(step("e4", "b1", 6, 3), FwAckLateEffect::None);
+    }
+
+    /// Every kind of target: when a heartbeat ends the warning about a version that failed.
+    #[tokio::test]
+    async fn a_heartbeat_resolves_a_failed_version_the_edge_moved_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let alerts = Alerts::new(db.clone(), crate::state::UiEvents::new(), Arc::default());
+        let id = |s: &str| picket_api::ids::object_id(s.as_bytes());
+        let short = |s: &str| picket_api::ids::short_id(&id(s)).to_owned();
+        let failed_at: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let later = failed_at + jiff::SignedDuration::from_secs(1);
+        // Whether the warning about `failed` of `kind` is open after a heartbeat of an edge that
+        // runs config `cfg` and `running` of `kind`, core naming config "c" and `names` of `kind`.
+        struct Case {
+            kind: &'static str,
+            failed: &'static str,
+            names: Option<&'static str>,
+            cfg: &'static str,
+            running: Option<&'static str>,
+            not_loaded: bool,
+            at: Timestamp,
+            boot: &'static str,
+        }
+        let open_after = |t: Case| {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            crate::db::schema::create(&mut conn, &crate::db::schema::CORE).unwrap();
+            let tx = conn.transaction().unwrap();
+            let (target, details) = match t.kind {
+                "config" => ("", json!({"config": id(t.failed)})),
+                kind => ("x", json!({kind: "x", "head": id(t.failed)})),
+            };
+            let mut named = vec![("config", "", "c")];
+            if t.kind == "config" {
+                named.clear();
+            }
+            named.extend(t.names.map(|n| (t.kind, target, n)));
+            for (kind, target, n) in named {
+                tx.execute(
+                    "INSERT INTO edge_named(edge_id, kind, target, id, named_at) VALUES ('e1', ?1, ?2, ?3, 'x')",
+                    params![kind, target, id(n)],
+                )
+                .unwrap();
+            }
+            let spec = RaiseSpec::new(
+                "edge_activation_failed",
+                Severity::Warning,
+                "k",
+                "t",
+                json!({"target": details, "boot": "b1", "at": crate::util::ts(&failed_at)}),
+            )
+            .edge("e1");
+            let mut ch = Changes::default();
+            alerts.raise_in(&tx, &spec, &mut ch).unwrap();
+            let mut hb = Heartbeat {
+                ts: t.at,
+                boot: t.boot.into(),
+                ..Default::default()
+            };
+            let mut v = Versions {
+                config: short(t.cfg),
+                ..Default::default()
+            };
+            match (t.kind, t.running) {
+                ("bundle", Some(r)) => {
+                    v.bundles.insert("x".into(), BundleVersion::Plain(short(r)));
+                }
+                ("verdict_set", Some(r)) => {
+                    hb.have.verdict_sets.insert("x".into(), vec![id(r)]);
+                }
+                _ => {}
+            }
+            if t.not_loaded {
+                v.not_loaded.cold.push("x".into());
+                v.not_loaded.verdict_sets.push("x".into());
+            }
+            resolve_activations_in(&alerts, &tx, "e1", &hb, &v, &mut ch).unwrap();
+            Alerts::is_open_in(&tx, "k").unwrap()
+        };
+        for kind in ["bundle", "verdict_set"] {
+            let case = |names, running| Case {
+                kind,
+                failed: "f",
+                names,
+                cfg: "c",
+                running,
+                not_loaded: false,
+                at: later,
+                boot: "b1",
+            };
+            assert!(
+                !open_after(case(Some("f"), Some("f"))),
+                "{kind}: it runs after all"
+            );
+            assert!(!open_after(case(Some("n"), Some("n"))), "{kind}: replaced");
+            assert!(
+                open_after(case(Some("f"), Some("o"))),
+                "{kind}: still named, gone back"
+            );
+            assert!(
+                open_after(case(Some("n"), Some("o"))),
+                "{kind}: the replacement isn't running"
+            );
+            assert!(open_after(case(Some("n"), None)), "{kind}: nothing reported");
+            assert!(!open_after(case(None, None)), "{kind}: no longer named");
+            let mut t = case(None, Some("o"));
+            t.cfg = "old";
+            assert!(
+                open_after(t),
+                "{kind}: the edge still runs the config that names it"
+            );
+            let mut t = case(Some("n"), Some("n"));
+            t.not_loaded = true;
+            assert!(open_after(t), "{kind}: not all of it is loaded");
+            let mut t = case(Some("n"), Some("n"));
+            t.at = failed_at - jiff::SignedDuration::from_secs(1);
+            assert!(open_after(t), "{kind}: a heartbeat made before the failure");
+            // Another boot's clock says nothing about this one's.
+            let mut t = case(Some("n"), Some("n"));
+            (t.at, t.boot) = (failed_at - jiff::SignedDuration::from_secs(1), "b2");
+            assert!(!open_after(t), "{kind}: a later boot with its clock behind");
+        }
+        let config = |names, cfg| Case {
+            kind: "config",
+            failed: "f",
+            names,
+            cfg,
+            running: None,
+            not_loaded: false,
+            at: later,
+            boot: "b1",
+        };
+        assert!(!open_after(config(Some("f"), "f")), "it runs after all");
+        assert!(!open_after(config(Some("n"), "n")), "replaced");
+        assert!(
+            open_after(config(Some("n"), "o")),
+            "the replacement isn't running"
+        );
+        assert!(open_after(config(Some("f"), "o")), "still named");
+        assert!(open_after(config(None, "o")), "core names nothing");
     }
 
     #[tokio::test]

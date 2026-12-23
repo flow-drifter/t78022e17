@@ -257,6 +257,159 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
     assert_eq!(fleet(&c, "edge-b").await["state"], "unconfirmed");
 }
 
+/// The warning about a version that failed resolves once the edge fully runs the version core names
+/// instead. It stays while the edge runs the version before, while the replacement fails or is
+/// only partly active, and through a report made before the failure. The same goes for a bundle core
+/// no longer names for the edge, once the edge runs the config without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_versions_warning_ends_when_the_edge_runs_its_replacement() {
+    use common::bundles::{build, manual_feed, put_entity, save};
+    let c = common::start_core(plain()).await;
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    manual_feed(&c, "rf", json!({})).await;
+    save(&c, "rf", "||one.example^\n").await;
+    put_entity(
+        &c,
+        "bundles",
+        "rb",
+        json!({"id": "rb", "name": "rb", "feeds": [{"feed": "rf"}]}),
+    )
+    .await;
+    build(&c, "rb").await.unwrap();
+    let mut profile = get(&c, "profiles/default").await;
+    let without = profile.clone();
+    profile["block"].as_array_mut().unwrap().push(json!("rb"));
+    put_entity(&c, "profiles", "default", profile).await;
+    // What core names: the config, and the bundle's head while it names one.
+    let names = || async {
+        let (cfg, bundles) = named(&c, &a.id).await;
+        let head = bundles.into_iter().find(|(b, _)| b == "rb").map(|(_, h)| h);
+        (cfg, head)
+    };
+    let publish = |text: &'static str| {
+        let (c, names) = (&c, &names);
+        async move {
+            save(c, "rf", text).await;
+            let head = build(c, "rb").await.unwrap();
+            assert_eq!(names().await.1.as_ref(), Some(&head));
+            head
+        }
+    };
+    let (cfg1, h1) = names().await;
+    let h1 = h1.unwrap();
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let seq = std::cell::Cell::new(0u64);
+    let next = || {
+        seq.set(seq.get() + 1);
+        seq.get()
+    };
+    let fail = |fields: Value| {
+        let mut e = json!({"t": "event", "ts": now(), "boot": "b1", "seq": next(), "kind": "activation_failed",
+                           "stage": "fetch", "reason": "core doesn't have it (404)"});
+        e.as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        let a = &a;
+        async move { assert_eq!(a.post_logs(&[e]).await.status(), 200) }
+    };
+    let failed_head = |h: &str| fail(json!({"bundle": "rb", "head": h, "part": "shards/1"}));
+    let open = |target: String| {
+        let (c, a) = (&c, &a);
+        async move {
+            let key = format!("edge_activation_failed:{}:{target}", a.id);
+            let alert = c.state.alerts.get_by_key(&key).await.unwrap().expect("raised");
+            alert.state == picket_core::alerts::AlertState::Open
+        }
+    };
+    // Sends a report and waits until core has stored it: its alert changes commit with it.
+    macro_rules! reports {
+        ($cfg:expr, $rb:expr, $not_loaded:expr, $at:expr) => {{
+            let n = next();
+            let bundles: Value = $rb.map_or(json!({}), |v: Value| json!({"rb": v}));
+            let mut hb = report(n, $cfg, bundles, $not_loaded, json!(null));
+            hb["data"]["ts"] = json!($at);
+            send(&mut ws, hb).await;
+            let stored = || async {
+                let (id, up) = (a.id.clone(), i64::try_from(1000 * n).unwrap());
+                c.state
+                    .db
+                    .read(move |db| {
+                        Ok::<_, anyhow::Error>(db.query_row(
+                            "SELECT json_extract(heartbeat_json, '$.up_ms') = ?2 FROM edge_status WHERE edge_id = ?1",
+                            rusqlite::params![id, up],
+                            |r| r.get::<_, Option<bool>>(0),
+                        )?)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap_or(false)
+            };
+            assert!(eventually(stored).await, "report {n} stored");
+        }};
+    }
+    let short = |h: &str| json!(picket_api::ids::short_id(h));
+    reports!(&cfg1, Some(short(&h1)), json!({}), now());
+
+    // The new version fails and the edge goes back to the one before.
+    let h2 = publish("||two.example^\n").await;
+    let before = now();
+    failed_head(&h2).await;
+    let two = format!("bundle:rb:{h2}");
+    reports!(&cfg1, Some(short(&h1)), json!({}), now());
+    assert!(open(two.clone()).await, "the edge runs the version before");
+    // Its replacement: named, then failing too, then partly active, then without its cold part.
+    let h3 = publish("||three.example^\n").await;
+    reports!(&cfg1, Some(short(&h1)), json!({}), now());
+    assert!(open(two.clone()).await, "the replacement isn't running yet");
+    failed_head(&h3).await;
+    let three = format!("bundle:rb:{h3}");
+    let parts = json!({"head": short(&h3), "shards": {"0": short(&h3)}, "ip_shards": {}, "segments": {}});
+    reports!(&cfg1, Some(parts), json!({}), now());
+    assert!(
+        open(two.clone()).await && open(three.clone()).await,
+        "partly active"
+    );
+    reports!(&cfg1, Some(short(&h3)), json!({"cold": ["rb"]}), now());
+    assert!(open(two.clone()).await, "its cold part isn't loaded");
+    // A report from before the failure says nothing about it.
+    failed_head(&h2).await;
+    reports!(&cfg1, Some(short(&h3)), json!({}), before);
+    assert!(open(two.clone()).await, "a report made before the failure");
+    reports!(&cfg1, Some(short(&h3)), json!({}), now());
+    assert!(!open(two).await && !open(three).await, "the replacement runs");
+
+    // A failed version of a bundle core stops naming, and a failed config core replaces.
+    let h4 = publish("||four.example^\n").await;
+    failed_head(&h4).await;
+    let four = format!("bundle:rb:{h4}");
+    put_entity(&c, "profiles", "default", without.clone()).await;
+    let (cfg2, gone) = names().await;
+    assert_eq!(gone, None);
+    fail(json!({"config": cfg2, "part": null})).await;
+    let config = format!("config:{cfg2}");
+    reports!(&cfg1, Some(short(&h3)), json!({}), now());
+    assert!(
+        open(four.clone()).await,
+        "the edge still runs the config with the bundle"
+    );
+    let mut renamed = without;
+    renamed["block_response"] = json!({"type": "nxdomain", "ttl": 77});
+    put_entity(&c, "profiles", "default", renamed).await;
+    let (cfg3, _) = names().await;
+    assert_ne!(cfg3, cfg2);
+    reports!(&cfg1, Some(short(&h3)), json!({}), now());
+    assert!(open(four.clone()).await && open(config.clone()).await);
+    reports!(&cfg3, None::<Value>, json!({}), now());
+    assert!(
+        !open(four).await && !open(config).await,
+        "the edge runs the config without it"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_activation_status_is_bounded_and_never_ends_the_session() {
     let c = common::start_core(plain()).await;
