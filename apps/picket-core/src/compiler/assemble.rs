@@ -241,7 +241,7 @@ impl CostedAdmission {
     }
 }
 
-/// The patterns pass while it runs: the rules read (at most [`MAX_PATTERN_RULES`]), the digest of
+/// The patterns pass while it runs: the rules read ([`View::patterns`]), the digest of
 /// what decides their admission, and the admission as it is computed a few patterns per step
 /// when the cached one doesn't match ([`Admitting`]).
 pub struct PatternPass {

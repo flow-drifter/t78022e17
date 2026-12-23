@@ -17,6 +17,7 @@ use std::ops::ControlFlow;
 use picket_rules::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use picket_rules::exclusion::{LocalExceptions, Reach, is_local_exception};
 use picket_rules::flags::{Flags, Level};
+use picket_rules::matcher::pattern_copies;
 use picket_rules::name::reverse_dotted;
 use picket_rules::rule::RichRule;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
@@ -414,17 +415,30 @@ impl<'a> View<'a> {
     }
 
     /// Every pattern and regex rule that `patterns.bin` can hold, and the `$badfilter` rules targeting
-    /// one. `Err(cap)` when there are more than `cap`. A feed-local exception is none of them, as blocks
-    /// carry it, nor is a `$badfilter` rule on one.
+    /// one. `Err(cap)` when there are more than `cap` or [`MAX_PATTERN_ROWS`]; `cap` counts a pattern
+    /// that several feeds list once, as the bundle holds it. A feed-local exception is none of them, as
+    /// blocks carry it, nor is a `$badfilter` rule on one.
     pub fn patterns(
         &self,
         c: &Connection,
         cap: usize,
         bad: &mut u64,
     ) -> entries::Result<Result<Vec<Row>, usize>> {
-        self.select(c, Special::Patterns, cap, bad, |r| {
+        let rows = self.select(c, Special::Patterns, cap.max(MAX_PATTERN_ROWS), bad, |r| {
             matches!(r.rule.key_kind(), Kind::Pattern | Kind::Regex) && !self.is_carried(r)
-        })
+        })?;
+        Ok(rows.ok().filter(|rows| self.are_within(rows, cap)).ok_or(cap))
+    }
+
+    /// True when the pattern rules `rows`, in bundle order, are at most `cap` without their copies.
+    fn are_within(&self, rows: &[Row], cap: usize) -> bool {
+        rows.len() <= cap || {
+            let isolates = self.spec.isolates_feeds();
+            let effects = badfilter_effects(isolates, rows);
+            let rules = rows.iter().map(|r| &r.rule);
+            let copies = pattern_copies(self.spec.rules_action(), isolates, rules, &effects);
+            rows.len().saturating_sub(copies.len()) <= cap
+        }
     }
 
     /// [`Self::patterns`], with the feed-local exceptions written as a pattern and the `$badfilter`
@@ -454,7 +468,7 @@ impl<'a> View<'a> {
                     if carried <= MAX_LOCAL_EXCEPTIONS {
                         exceptions.push(row);
                     }
-                } else if out.len() >= cap {
+                } else if out.len() >= cap.max(MAX_PATTERN_ROWS) {
                     over = true;
                     return ControlFlow::Break(());
                 } else {
@@ -468,6 +482,10 @@ impl<'a> View<'a> {
             if carried > MAX_LOCAL_EXCEPTIONS {
                 exceptions.truncate(before);
             }
+        }
+        out.sort_by(|a, b| a.order.cmp(&b.order));
+        if !self.are_within(&out, cap) {
+            return Ok(Err(cap));
         }
         out.append(&mut exceptions);
         out.sort_by(|a, b| a.order.cmp(&b.order));
@@ -984,6 +1002,10 @@ impl<const N: usize> From<[(String, LocalExceptions); N]> for LocalByFeed {
         }
     }
 }
+
+/// The most pattern rules read for a bundle, the copies of those that several feeds list included: they are
+/// all held at once.
+pub const MAX_PATTERN_ROWS: usize = 4 * super::build::MAX_PATTERN_RULES;
 
 /// The most exceptions one feed's index holds. None of a feed with more apply: its blocks stay
 /// whole, and the build reports it.

@@ -4588,3 +4588,50 @@ async fn patterns_two_feeds_share_are_charged_once() {
         .await
         .unwrap();
 }
+
+/// The limit on patterns counts one that two feeds list once, as the bundle holds it. More than the
+/// limit of different ones still refuse the build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patterns_two_feeds_share_count_once_for_the_limit() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let half = picket_core::compiler::build::MAX_PATTERN_RULES / 2;
+    let list = |from: usize| -> String {
+        let own = (from..from + half + 1).map(|i| format!("||ads*.n{i}.test^\n"));
+        own.collect()
+    };
+    lists.set(&c, "pa", &list(0)).await;
+    lists
+        .set(&c, "pb", &format!("||second.example^\n{}", list(0)))
+        .await;
+    lists.set(&c, "pc", &list(half + 1)).await;
+    let feeds = json!([{"feed": "pa"}, {"feed": "pb"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "tw",
+        json!({"id": "tw", "name": "tw", "feeds": feeds}),
+    )
+    .await;
+    let feeds = json!([{"feed": "pa"}, {"feed": "pc"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "un",
+        json!({"id": "un", "name": "un", "feeds": feeds}),
+    )
+    .await;
+    let head = build(&c, "tw").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    assert_eq!(b.patterns().patterns.len(), half + 1);
+    assert_eq!(decide(&b, &pages, &Q::name("ads1.n0.test")), "block");
+    assert_eq!(decide(&b, &pages, &Q::name("second.example")), "block");
+    wait("the refused build's alert", || async {
+        !open_alerts(&c, "bundle_build_failed", "un").await.is_empty()
+    })
+    .await;
+    assert_eq!(
+        alert_of(&c, "bundle_build_failed:un").await.details["error"],
+        "more than 65536 pattern rules; the build is refused"
+    );
+}
