@@ -443,7 +443,7 @@ export function safetyChecks(s: DemoState, id: string) {
     .flatMap((b) => {
       const block = b.def.id ?? "";
       const feeds = (b.def.feeds ?? []).map((f) => f.feed ?? "");
-      const checked = { state: "checked", checked_at: iso(b.builtAt), limit: 2_000_000, pending: null, reason: null, over: null };
+      const checked = { state: "checked", checked_at: iso(b.builtAt), limit: null, pending: null, reason: null, over: null };
       const warn = feeds.filter((f) => warnOn(f).includes("warn-common"));
       const allow = [...new Set(s.profiles.filter((p) => (p.block ?? []).includes(block)).flatMap((p) => p.allow ?? []))].sort(compareCodeUnits);
       return [

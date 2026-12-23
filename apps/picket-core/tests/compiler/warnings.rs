@@ -467,12 +467,140 @@ async fn the_warn_matcher_respects_rule_types() {
             let spec = picket_core::compiler::spec::Spec::of(&model.bundles["warnip"], &model);
             let m = picket_core::compiler::warn::Matcher::load(&entries, db, &spec)?;
             let ip = m.matches_ip(&picket_rules::ip::IpRange::from_text("10.1.2.3").unwrap());
-            Ok::<_, anyhow::Error>((m.matches_key("example.ads"), ip))
+            Ok::<_, anyhow::Error>((m.matches_key("example.ads")?, ip))
         })
         .await
         .unwrap();
     assert_eq!(dns, None, "an IP-only warn bundle never matches a DNS name");
     assert_eq!(ip.as_deref(), Some("ipf"), "its IP rules still match");
+}
+
+/// Each name's flags and first feed.
+type HeldNames = std::collections::BTreeMap<String, (picket_rules::Flags, String)>;
+
+/// The feed named for `key` by the names in memory: its own exact rule, else the nearest parent's
+/// rule for subdomains, unless an exception wins in a bundle that isn't an allow bundle.
+fn feed_of_match(held: &HeldNames, key: &str, allow: bool) -> Option<String> {
+    use picket_rules::Flags;
+    let own = held.get(key);
+    let mut applying = own.map_or(Flags::NONE, |h| h.0.exact());
+    let mut feed = own.filter(|h| !h.0.exact().is_empty()).map(|h| &h.1);
+    for (i, _) in key.rmatch_indices('.') {
+        if let Some((flags, f)) = held.get(&key[..i]) {
+            applying = applying.union(flags.subs_as_exact());
+            feed = feed.or((!flags.subs().is_empty()).then_some(f));
+        }
+    }
+    let matches = applying.top_level().is_some_and(|l| allow || !l.is_allow());
+    feed.filter(|_| matches).cloned()
+}
+
+/// A reference bundle's names are looked up in its feeds. The answer for any key, the walk over the
+/// names and their number are what the rules read into memory give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn names_looked_up_match_as_the_rules_in_memory_do() {
+    use picket_core::compiler::spec::{Spec, snapshot};
+    use picket_core::compiler::{source::View, warn::Matcher, warn_names::Names};
+    use picket_rules::{Flags, Kind};
+    let c = core().await;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % n as u64).unwrap()
+    };
+    let labels = ["a", "b", "a-b", "ab", "c"];
+    let mut name = |parts: usize| -> String {
+        let n = 1 + below(parts);
+        let v: Vec<&str> = (0..n).map(|_| labels[below(labels.len())]).collect();
+        format!("{}.test", v.join("."))
+    };
+    let probes: Vec<String> = (0..200).map(|_| name(5)).collect();
+    let mut seed = 7usize;
+    for feed in ["m0", "m1", "m2"] {
+        manual_feed(&c, feed, json!({})).await;
+        let mut text = String::new();
+        for _ in 0..40 {
+            seed = (seed * 1_103 + 377) % 65_521;
+            let n = name(4);
+            text.push_str(&match seed % 9 {
+                0 => format!("|{n}^\n"),
+                1 => format!("@@||{n}^\n"),
+                2 => format!("||{n}^$important\n"),
+                3 => format!("@@|{n}^\n"),
+                4 => format!("||{n}^\n||{n}^$badfilter\n"),
+                5 => format!("10.0.0.1 {n}\n"),
+                6 => format!("||{n}^$denyallow=e{}.*\n", seed % 12),
+                7 => format!("/^x{seed}[0-9]\\./\n"),
+                _ => format!("||{n}^\n"),
+            });
+        }
+        // More than the walk reads ahead.
+        for i in 0..1_500 {
+            text.push_str(&format!("||n{}.fill.test^\n", i * (seed % 3 + 1)));
+        }
+        save(&c, feed, &text).await;
+    }
+    let feeds = json!([{"feed": "m0"}, {"feed": "m1"}, {"feed": "m2"}]);
+    for (id, purpose) in [("ref", "reference"), ("alw", "allow")] {
+        let def = json!({"id": id, "name": id, "purpose": purpose, "feeds": feeds});
+        put_entity(&c, "bundles", id, def).await;
+    }
+    let model = c.state.config.model().await.unwrap();
+    let entries = c.state.entries.clone();
+    c.state
+        .db
+        .read(move |db| {
+            for id in ["ref", "alw"] {
+                let mut spec = Spec::of(&model.bundles[id], &model);
+                // An allow bundle's manual feeds aren't read.
+                spec.members.iter_mut().for_each(|m| m.downloaded = true);
+                let matcher = Matcher::load(&entries, db, &spec)?;
+                let snap = snapshot(&entries, &spec);
+                let view = View::new(&entries, &spec, &snap.runs);
+                let past = picket_core::compiler::compile::LeftOutRules::of(&view, db, None)?;
+                let mut held = HeldNames::new();
+                view.for_each_in_order(db, &mut 0, |r| {
+                    if matches!(r.rule.kind, Kind::Name | Kind::HostMapping)
+                        && past.left_out(spec.purpose, std::slice::from_ref(r)).is_empty()
+                    {
+                        let none = (Flags::NONE, r.feed.clone());
+                        let at = held.entry(r.rule.key.clone()).or_insert(none);
+                        at.0 = at.0.union(r.rule.flags.and(Flags::ALL_LEVELS));
+                    }
+                })?;
+                assert_eq!(matcher.count(), held.len() as u64, "{id}");
+                assert!(held.len() > 2_100, "{}", held.len());
+                let feeds: Vec<(String, i64)> = view.feeds().map(|(f, run)| (f.to_string(), run)).collect();
+                let mut names = Names::open(&entries, &spec, &snap.runs, &feeds, past)?;
+                let (mut walked, mut last) = (Vec::new(), String::new());
+                while let Some((key, flags)) = names.after(&last)? {
+                    assert!(key > last, "{id}: {key}");
+                    assert_eq!(flags, held.get(&key).map(|h| h.0), "{id}: {key}");
+                    if flags.is_some() {
+                        walked.push(key.clone());
+                    }
+                    last = key;
+                }
+                assert!(walked.iter().eq(held.keys()), "{id}");
+                // As a build asks: every key of a range, most of them not held.
+                let sorted: std::collections::BTreeSet<String> = (0..3_000)
+                    .map(|i| format!("test.fill.n{i}"))
+                    .chain((0..500).map(|i| format!("test.fill.n{i}.www")))
+                    .collect();
+                let keys = probes
+                    .iter()
+                    .map(|n| n.split('.').rev().collect::<Vec<_>>().join("."));
+                for key in keys.chain(held.keys().cloned()).chain(sorted.clone()) {
+                    let want = feed_of_match(&held, &key, id == "alw");
+                    assert_eq!(matcher.matches_key(&key)?, want, "{id}: {key}");
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
 }
 
 /// CR6 (bundles.md §3): removing an IP rule from its block feed resolves its warning.
@@ -1009,7 +1137,7 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     assert_eq!(k["kind"], "warn");
     assert_eq!(k["state"], "checked", "{k}");
     assert_eq!(k["names"], 2);
-    assert_eq!(k["limit"], 2_000_000);
+    assert!(k["limit"].is_null(), "{k}");
     assert_eq!(k["feeds"], json!(["wf", "wg"]));
     assert!(
         k["pending"].is_null() && k["reason"].is_null() && k["checked_at"].is_string(),
@@ -1043,7 +1171,7 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
         .write(|db| {
             db.execute("DELETE FROM warning_rechecks", [])?;
             db.execute(
-                "UPDATE safety_checks SET state = 'skipped', over = 'names', count = 2000001, max = 2000000",
+                "UPDATE safety_checks SET state = 'skipped', over = 'ip_rules', count = 2000001, max = 2000000",
                 [],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -1054,10 +1182,10 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
     let k = check(&st, "wb", "warn-common");
     assert_eq!(k["state"], "skipped", "{k}");
     assert_eq!(k["reason"], "reference_too_large");
-    assert_eq!(k["over"], "names");
+    assert_eq!(k["over"], "ip_rules");
     assert_eq!(
         (k["names"].clone(), k["limit"].clone()),
-        (json!(2_000_001), json!(2_000_000))
+        (Value::Null, json!(2_000_000))
     );
     // Never checked: pending; a re-check of warn-common records the pair checked again.
     c.state
@@ -1567,8 +1695,8 @@ async fn compiled_totals_deduplicated_and_global_category_safety_checks() {
         .write(|db| {
             db.execute(
                 "INSERT INTO safety_checks(bundle_id, reference_id, state, over, count, max, checked_at)
-                 VALUES ('#unassigned', 'warn-common', 'skipped', 'names', 2000001, 2000000, '2026-01-01T00:00:00Z')
-                 ON CONFLICT(bundle_id, reference_id) DO UPDATE SET state = 'skipped', over = 'names', count = 2000001",
+                 VALUES ('#unassigned', 'warn-common', 'skipped', 'ip_rules', 2000001, 2000000, '2026-01-01T00:00:00Z')
+                 ON CONFLICT(bundle_id, reference_id) DO UPDATE SET state = 'skipped', over = 'ip_rules', count = 2000001",
                 [],
             )?;
             Ok::<_, anyhow::Error>(())

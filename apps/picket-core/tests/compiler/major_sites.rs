@@ -220,3 +220,58 @@ async fn a_pattern_past_the_budget_blocks_no_site() {
     settle(&c, "b").await.unwrap();
     check(&c, "b", &[found]).await;
 }
+
+/// The comparison with a reference bundle and the check of major sites, of the same names. A reference
+/// list's names, wildcards and text all count; a feed's own wildcards are for the sites' check alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_list_and_the_sites_agree_on_the_same_names() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let reference =
+        "||github.com^\n||rebill.example.com\n|http://r.example.org^\n||goo*le.com^\n||fonts.gstat\n";
+    save(&c, "manual-warn", reference).await;
+    build(&c, "warn-common").await;
+    let names = "google.com\nfonts.gstatic.com\ngithub.com\na.rebill.example.com\nr.example.org\n\
+                 a.r.example.org\nbing.com\nother.example.net\n";
+    for (id, text) in [("names", names), ("wild", "||goo*le.com^\n||git*hub.com\n")] {
+        manual_feed(&c, id, json!({"category": "security"})).await;
+        save(&c, id, text).await;
+    }
+    put_entity(&c, "bundles", "b", def("b", &["names", "wild"])).await;
+    settle(&c, "b").await.unwrap();
+    let found: Vec<(String, String)> = c
+        .state
+        .db
+        .read(|db| {
+            let mut found = db.prepare(
+                "SELECT feed_id, value FROM warnings
+                 WHERE status = 'open' AND by_bundle_id = 'warn-common' AND bundle_id = 'b' ORDER BY 1, 2",
+            )?;
+            let rows = found.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok::<_, anyhow::Error>(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap();
+    let want = [
+        "a.rebill.example.com",
+        "fonts.gstatic.com",
+        "github.com",
+        "google.com",
+        "r.example.org",
+    ];
+    assert_eq!(found, want.map(|n| ("names".to_string(), n.to_string())));
+    let found = sites(&c, "b").await;
+    let of = |feed: &str| {
+        found[feed]
+            .iter()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(
+        of("names"),
+        ["bing.com", "fonts.gstatic.com", "github.com", "google.com"].into()
+    );
+    assert!(
+        of("wild").is_superset(&["github.com", "google.com"].into()),
+        "{found:?}"
+    );
+}

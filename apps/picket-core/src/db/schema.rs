@@ -2222,8 +2222,8 @@ CREATE TABLE warning_pairing (
 -- Whether a safety check ran (A-42, compiler::warn): per block bundle and warn or allow bundle,
 -- how the newest check of the pair ended. `checked` (a build's check, or a re-check, compared
 -- them; `count`: the names the reference bundle held) or `skipped` (the reference bundle was too
--- large to load: `over` is `names`, `patterns` or `ip_rules`, `count` how many it had read and
--- `max` the limit). A pair without a row, or with a re-check recorded in `warning_rechecks`, is
+-- large to load: `over` is `patterns` or `ip_rules`, `count` how many it had read and `max` the
+-- limit). A pair without a row, or with a re-check recorded in `warning_rechecks`, is
 -- pending; a row whose pair the configuration no longer makes is ignored.
 CREATE TABLE safety_checks (
     bundle_id TEXT NOT NULL,

@@ -21264,13 +21264,16 @@
             "type": "string"
           },
           "limit": {
-            "description": "The limit of `over` when skipped, else the names limit (2,000,000).",
+            "description": "The limit of `over` when skipped; null otherwise.",
             "format": "uint64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "names": {
-            "description": "The names the reference bundle held at the newest recorded check; skipped over `names`,\nhow many it had read when it passed the limit; null when never checked or skipped over\nsomething else.",
+            "description": "The names the reference bundle held at the newest recorded check, of any number; null when never\nchecked or skipped.",
             "format": "uint64",
             "minimum": 0,
             "type": [
@@ -21279,7 +21282,7 @@
             ]
           },
           "over": {
-            "description": "With `reason`: what passed its limit, `names`, `patterns` or `ip_rules`.",
+            "description": "With `reason`: what passed its limit, `patterns` or `ip_rules`.",
             "type": [
               "string",
               "null"
@@ -21315,7 +21318,6 @@
           "reference",
           "kind",
           "state",
-          "limit",
           "feeds"
         ],
         "type": "object"

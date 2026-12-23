@@ -74,6 +74,7 @@ pub mod spec;
 pub mod store;
 pub mod tier;
 pub mod warn;
+pub mod warn_names;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -250,6 +251,8 @@ pub struct Compiler {
     /// Per bundle: the digest of its pattern rules and the reference's admission of them, so a
     /// build whose patterns didn't change skips building every regex to cost it.
     admissions: Mutex<HashMap<String, (String, assemble::CostedAdmission)>>,
+    /// Per reference or allow bundle, how many names it held when a warning check last counted them.
+    names: Mutex<HashMap<String, (warn::Source, u64)>>,
     /// Tiering dry runs aren't submitted (tests watching a split held for its dry run).
     dry_runs_paused: std::sync::atomic::AtomicBool,
     /// Per bundle, the lock one tiering dry-run step holds ([`tier::DryRunJob`]).
@@ -438,6 +441,18 @@ impl Compiler {
             .get(bundle)
             .filter(|(d, _)| d == digest)
             .map(|(_, a)| a.clone())
+    }
+
+    /// The names reference or allow bundle `id` holds, when they were counted as `source` has them.
+    pub(crate) fn names_of(&self, id: &str, source: &warn::Source) -> Option<u64> {
+        let names = self.names.lock().ok()?;
+        names.get(id).filter(|(s, _)| s == source).map(|(_, n)| *n)
+    }
+
+    pub(crate) fn remember_names(&self, id: &str, source: warn::Source, names: u64) {
+        if let Ok(mut m) = self.names.lock() {
+            m.insert(id.to_string(), (source, names));
+        }
     }
 
     pub(crate) fn remember_admission(&self, bundle: &str, digest: String, a: assemble::CostedAdmission) {

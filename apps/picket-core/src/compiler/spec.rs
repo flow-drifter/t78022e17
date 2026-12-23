@@ -30,8 +30,8 @@ use crate::entries::{Entries, Snapshot};
 /// files a line read as a browser and a DNS rule once in urlfilter's rewrite order; version 9
 /// holds a pattern that several feeds list once; version 10 counts combinations of rules with
 /// conditions for their limit; version 11 holds text and wildcard rules without an automaton, at their
-/// own cost.
-pub const COMPILER_VERSION: u32 = 11;
+/// own cost; version 12 checks blocks against reference and allow bundles with any number of names.
+pub const COMPILER_VERSION: u32 = 12;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
