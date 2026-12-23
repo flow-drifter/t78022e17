@@ -136,6 +136,20 @@ async fn explain_and_replay_order_rewrites_as_the_bundle_does() {
     check(&c, "rb", &old, &values, false).await;
 }
 
+/// A lookup scope holds a name whose first rewrite refuses it, not one rewritten to itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_scopes_rewrites_are_ordered_too() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "sf", json!({})).await;
+    let def = json!({"id": "sb", "name": "sb", "purpose": "lookup_scope", "feeds": [{"feed": "sf"}]});
+    put_entity(&c, "bundles", "sb", def).await;
+    let rules = "||abc.co.uk^\n||abc.com^$dnsrewrite=abc.com\n||abc.com^$dnsrewrite=REFUSED\n";
+    save(&c, "sf", rules).await;
+    let head = build(&c, "sb").await.unwrap();
+    assert_eq!(edge(&c, &head, &["abc.com"]), ["in-scope"]);
+    check(&c, "sb", &head, &["abc.com"], true).await;
+}
+
 /// A build after a bundle's feeds are reordered can publish the version it had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explain_orders_rewrites_after_the_feeds_are_reordered() {
@@ -164,7 +178,8 @@ async fn explain_says_when_it_does_not_know_which_rewrite_answers() {
     let rest = "||one.example^$dnsrewrite=REFUSED\n||block.example^\n\
                 ||both.example^$dnsrewrite=192.0.2.1\n||both.example^$dnsrewrite=2001:db8::1\n\
                 ||gone.example^$dnsrewrite=NXDOMAIN\n||gone.example^$dnsrewrite=REFUSED\n\
-                ||gone.example^$dnsrewrite=REFUSED,badfilter\n";
+                ||gone.example^$dnsrewrite=REFUSED,badfilter\n\
+                ||refused.example^$dnsrewrite=REFUSED\n||refused.example^$dnsrewrite=192.0.2.1\n";
     save(&c, "uf", &format!("||abc.co.uk^\n{PAIR}{rest}")).await;
     let unknown = async |names: &[&str]| {
         let mut out = Vec::new();
@@ -173,11 +188,11 @@ async fn explain_says_when_it_does_not_know_which_rewrite_answers() {
         }
         out
     };
-    // One rewrite, no rewrite, and answers that merge whatever their order.
-    let sure = ["one.example", "block.example", "both.example"];
+    // One rewrite, no rewrite, answers that merge, and a code that answers before any record.
+    let sure = ["one.example", "block.example", "both.example", "refused.example"];
     // Not built, built, and edited since.
     assert_eq!(unknown(&["abc.com"]).await, [true]);
-    assert_eq!(unknown(&sure).await, [false; 3]);
+    assert_eq!(unknown(&sure).await, [false; 4]);
     let head = build(&c, "ub").await.unwrap();
     check(
         &c,
@@ -189,7 +204,7 @@ async fn explain_says_when_it_does_not_know_which_rewrite_answers() {
     .await;
     save(&c, "uf", &format!("{PAIR}{rest}")).await;
     assert_eq!(unknown(&["abc.com"]).await, [true]);
-    assert_eq!(unknown(&sure).await, [false; 3]);
+    assert_eq!(unknown(&sure).await, [false; 4]);
     check(&c, "ub", &head, &["abc.com"], false).await;
 
     // The version is kept, but not its `rich.json`.

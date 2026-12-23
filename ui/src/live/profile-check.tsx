@@ -262,7 +262,9 @@ function formatProfileDecision(params: {
   const bundleName = (id: string) => escapeControl(bundles.find((b) => b.id === id)?.name || id);
   const notes = collectDecisionNotes(preview, bundles, providers, missingLookupIds);
   const { decision, steps } = preview;
-  if ("bundle" in decision && explanations[decision.bundle]?.rewrite_order_unknown) notes.push(REWRITE_ORDER_UNKNOWN);
+  if (steps.some((s) => s.step.endsWith("_bundle") && s.result !== "skipped" && explanations[s.id]?.rewrite_order_unknown)) {
+    notes.push(REWRITE_ORDER_UNKNOWN);
+  }
 
   switch (decision.kind) {
     case "local":

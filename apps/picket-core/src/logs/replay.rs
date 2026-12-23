@@ -2015,8 +2015,10 @@ impl Value {
 }
 
 /// One candidate rule.
-struct GatheredRow {
+struct GatheredRow<'a> {
     row: Row,
+    /// The version it was read at.
+    at: &'a VersionInfo,
     /// The format its version's run read ([`VersionInfo::formats`]).
     format: Option<String>,
     /// Which of [`Gathered::versions`] it was read at.
@@ -2030,7 +2032,7 @@ struct GatheredRow {
 struct Gathered<'a> {
     /// The bundle's feeds keep their exceptions to themselves.
     isolated: bool,
-    rows: Vec<GatheredRow>,
+    rows: Vec<GatheredRow<'a>>,
     /// The versions rows were read at, of an isolated bundle.
     versions: Vec<&'a VersionInfo>,
     seen: HashSet<(usize, i64)>,
@@ -2070,6 +2072,7 @@ impl<'a> Gathered<'a> {
             let format = v.formats.get(&r.feed).cloned();
             self.rows.push(GatheredRow {
                 row: r,
+                at: v,
                 format,
                 version: n,
                 left_out,
@@ -2366,7 +2369,9 @@ pub fn candidates(
     let mut formats = Vec::with_capacity(g.rows.len());
     let mut versions = Vec::with_capacity(g.rows.len());
     let mut left_out = Vec::new();
+    let mut read_at = Vec::with_capacity(g.rows.len());
     for (i, r) in g.rows.into_iter().enumerate() {
+        read_at.push(r.at);
         rows.push(r.row);
         formats.push(r.format);
         versions.push(r.version);
@@ -2401,14 +2406,19 @@ pub fn candidates(
     let mut partial = g.partial;
     let mut orders = HashMap::new();
     if matcher.rewrite_order_matters(0..rows.len()) {
-        for (i, row) in rows.iter().enumerate().filter(|(_, r)| r.rule.is_rewrite()) {
-            let Some(v) = versions.get(i).and_then(|&n| g.versions.get(n)) else {
-                continue;
+        let mut taken: HashMap<u32, i64> = HashMap::new();
+        let rewrites = rows.iter().zip(&read_at).enumerate();
+        for (i, (row, v)) in rewrites.filter(|(_, (r, _))| r.rule.is_rewrite()) {
+            let Some(stored) = caches.rewrite_orders(c, v)? else {
+                partial = true;
+                break;
             };
-            match caches.rewrite_orders(c, v)? {
-                Some(stored) => orders.extend(stored.get(row).map(|o| (i, o))),
-                None => partial = true,
-            }
+            let Some(order) = stored.get(row) else { continue };
+            // Mid-activation, rules of two versions can have the same place.
+            partial |= taken
+                .insert(order.seq, row.entry_id)
+                .is_some_and(|other| other != row.entry_id);
+            orders.insert(i, order);
         }
         matcher = matcher.with_rewrite_orders(&orders);
     }
