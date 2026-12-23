@@ -835,6 +835,9 @@ impl<'a> StepMatch<'a> {
         let Some(entries) = self.entries(value, held)? else {
             return Ok(None);
         };
+        if entries.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
         let bundles = self.bundles(r)?;
         let mut out = Vec::new();
         // The entries that block the value for this record.
@@ -2198,6 +2201,26 @@ mod tests {
         assert_eq!((done, hits), ((Some(8), true, 0), 9));
         let (done, hits, _) = step(&recs[9..], max);
         assert_eq!((done, hits), ((Some(11), false, 0), 3));
+    }
+
+    /// A `$badfilter` rule that also rewrites still cancels an exception or a block of its text.
+    #[test]
+    fn a_rewriting_badfilter_cancels_a_pattern() {
+        let block = "/x0|wide\\.example$/".to_string();
+        let rewriting = "$badfilter,dnsrewrite=192.0.2.1";
+        for (more, hits) in [
+            (vec![], 1),
+            (vec![format!("@@{block}")], 0),
+            (vec![format!("@@{block}"), format!("@@{block}{rewriting}")], 1),
+            (vec![format!("{block}{rewriting}")], 0),
+        ] {
+            let lines: Vec<String> = std::iter::once(block.clone()).chain(more).collect();
+            let feed = OneFeed::new(&lines);
+            let (env, matcher) = (feed.env(), feed.matcher());
+            let mut sm = StepMatch::new(&env, &matcher);
+            assert!(sm.record(&answered("wide.example"), &|_| true).unwrap());
+            assert_eq!(sm.tally.hits, hits, "{lines:?}");
+        }
     }
 
     #[test]
