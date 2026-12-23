@@ -724,9 +724,9 @@ async fn a_rebuild_preserves_each_imports_domains_as_flags() {
 }
 
 /// Imports spanning different `format` or `domains_as` settings mark the accepted view as mixed
-/// so the next full download or re-ingest replaces all entries and advances `replay_from`.
+/// so the next full download replaces all entries and advances `replay_from`.
 #[tokio::test(flavor = "multi_thread")]
-async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest() {
+async fn mixed_format_imports_are_reconciled_by_the_next_full_download() {
     use picket_core::feeds::testkit;
     use picket_rules::flags::Flags;
 
@@ -954,89 +954,45 @@ async fn mixed_format_imports_are_reconciled_by_next_full_download_and_reingest(
         ]
     );
 
-    // Part B: `mixed_format_settings` itself triggers `blob_to_reingest` even when the source
-    // run, latest accepted import, and current feed definition all share identical format settings.
-    let mut re_def = json!({
-        "id": "ag-mix-re",
-        "name": "AG Mixed Reingest",
-        "provider": "http",
-        "provider_config": {"url": format!("https://{HOST}/re.txt")},
-        "format": "adblock",
-        "format_options": {},
-        "modes": {"dns": {"mode": "aggregate"}},
-        "update_gates": {"max_parse_error_ratio": 0.0, "min_entries": 1}
-    });
-    create_feed(&c, re_def.clone()).await;
+    // Part B: a feed with a file cannot come to mix settings. While its file is not read with the
+    // edited ones, here since that run was rejected, an import is refused, so taking the edit back
+    // keeps every entry.
+    let re_def = |format: &str| {
+        json!({
+            "id": "ag-mix-re",
+            "name": "AG Mixed Reingest",
+            "provider": "http",
+            "provider_config": {"url": format!("https://{HOST}/re.txt")},
+            "format": format,
+            "modes": {"dns": {"mode": "aggregate"}},
+            "update_gates": {"max_parse_error_ratio": 0.0, "min_entries": 1}
+        })
+    };
+    create_feed(&c, re_def("adblock")).await;
     first_run(&c, "ag-mix-re").await;
-    assert_eq!(open_rules("ag-mix-re"), vec![("example.a".to_string(), subs)]);
-
-    re_def["format"] = json!("plain");
-    re_def["format_options"] = json!({"domains_as": "exact"});
-    update_feed(&c, "ag-mix-re", re_def.clone()).await;
+    import("ag-mix-re", "||b.example^\n", 2).await;
+    let entries = vec![("example.a".to_string(), subs), ("example.b".to_string(), subs)];
+    assert_eq!(open_rules("ag-mix-re"), entries);
+    update_feed(&c, "ag-mix-re", re_def("plain")).await;
     wait_until("the rejected plain reingest", || async {
-        runs(&c, "ag-mix-re").await == 2
+        runs(&c, "ag-mix-re").await == 3
             && newest_run(&c, "ag-mix-re").await["gate"] == "parse_errors"
             && !c.state.feeds.is_busy("ag-mix-re")
     })
     .await;
-
-    import("ag-mix-re", "b.example\n", 3).await;
+    let r = ui(&c, Method::POST, "/feeds/ag-mix-re/import?mode=merge")
+        .header("content-type", "text/plain")
+        .body("c.example\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    update_feed(&c, "ag-mix-re", re_def("adblock")).await;
+    import("ag-mix-re", "||c.example^\n", 4).await;
+    check_now(&c, "ag-mix-re").await;
     assert_eq!(
         open_rules("ag-mix-re"),
-        vec![("example.a".to_string(), subs), ("example.b".to_string(), exact)]
-    );
-
-    // Revert format to `adblock` while gating re-ingest with `min_entries: 2`, then import an
-    // `adblock` rule so source D1, latest accepted import Run 5, and `def` all read alike;
-    // only `mixed_format_settings` on Run 5 distinguishes the mixed view.
-    re_def["format"] = json!("adblock");
-    re_def["format_options"] = json!({});
-    re_def["update_gates"] = json!({"max_parse_error_ratio": 0.0, "min_entries": 2});
-    update_feed(&c, "ag-mix-re", re_def.clone()).await;
-    wait_until("the entries-gated adblock reingest", || async {
-        runs(&c, "ag-mix-re").await == 4
-            && newest_run(&c, "ag-mix-re").await["gate"] == "entries"
-            && !c.state.feeds.is_busy("ag-mix-re")
-    })
-    .await;
-
-    import("ag-mix-re", "||c.example^\n", 5).await;
-    assert_eq!(
-        open_rules("ag-mix-re"),
-        vec![
-            ("example.a".to_string(), subs),
-            ("example.b".to_string(), exact),
-            ("example.c".to_string(), subs),
-        ]
-    );
-
-    // Lower `min_entries` back to 1 (format unchanged) and trigger a rebuild so `after_rebuild`
-    // runs `maybe_reingest`: `blob_to_reingest` must trigger solely because of `mixed_format_settings`.
-    re_def["update_gates"] = json!({"max_parse_error_ratio": 0.0, "min_entries": 1});
-    update_feed(&c, "ag-mix-re", re_def).await;
-    let gen_after = *c.state.config.subscribe().borrow();
-    wait_until("the gate edit", || async {
-        c.state.feeds.config_seen().get() >= gen_after
-    })
-    .await;
-    let dir = testkit::view(&c.state, "ag-mix-re").unwrap().dir;
-    assert!(
-        c.state
-            .entries
-            .registry()
-            .mark_damaged(dir, "trigger after_rebuild reingest")
-    );
-    wait_until("the reconciling reingest after rebuild", || async {
-        runs(&c, "ag-mix-re").await == 7
-            && newest_run(&c, "ag-mix-re").await["kind"] == "reingest"
-            && newest_run(&c, "ag-mix-re").await["status"] == "accepted"
-            && !c.state.feeds.is_busy("ag-mix-re")
-    })
-    .await;
-    assert_eq!(
-        open_rules("ag-mix-re"),
-        vec![("example.a".to_string(), subs)],
-        "mixed_format_settings alone must trigger blob_to_reingest and close mismatched imports"
+        [entries, vec![("example.c".to_string(), subs)]].concat()
     );
 }
 

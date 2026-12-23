@@ -1184,6 +1184,7 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         e @ (E::Conflict { .. } | E::Replaced | E::Edited(_)) => {
             ApiError::new(StatusCode::CONFLICT, "conflict", e.to_string())
         }
+        e @ E::EditWaits => ApiError::new(StatusCode::CONFLICT, "edit_waits", e.to_string()),
         E::Broad(found) => ApiError::broad_blocks(&found),
         e @ E::TooLarge(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e.to_string()),
         e @ E::Encoding(_) => ApiError::new(
@@ -1797,7 +1798,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "409",
-                "`conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. Nothing is stored.",
+                "`conflict`: the manual feed was deleted and created again with its id, or edited to read files otherwise (format, format_options or MISP type), then base_version isn't its current file version (checked again when the import is stored); or the provider feed was deleted, created again or edited (its source, format, format_options or MISP type) before the import was stored. `edit_waits`: the provider feed's accepted file has not been read with its current format and format_options yet, as while such an edit waits for approval or after its run was rejected; approve the edit or take it back first. Nothing is stored.",
             ),
             import_into,
         )

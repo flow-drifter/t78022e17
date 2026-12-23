@@ -125,8 +125,19 @@ made meanwhile is held too, and `POST /feeds/{id}/parser-replay` approves it.
 - Once applied it is a run of kind `reingest`, so retro-match and activity count it as before.
 
 The hold ends when the edit is taken back, or when no such bundle holds the feed any more; then the
-settings apply. An import is read with the new settings, since an admin adds its lines. It ends no
-hold: the feed counts as read with them only once its file is.
+settings apply.
+
+**An import meanwhile.** While a feed's accepted file has not been read with its current format and
+format options, an import into the feed is refused with `409 edit_waits`: while the edit waits for
+approval, before its run, and after that run was rejected. The import would be read with the new
+settings and leave entries of both, which the file replaces whatever becomes of the edit. Taking
+an edit back that was never applied would then lose entries.
+
+- Reading the import with the old settings does not help: approving the edit replaces it.
+- Keeping it would need the settings that each entry was read with, in the store and in every
+  join, or the import kept aside until the edit ends. An admin who can import can also approve the
+  edit or take it back, so the refusal costs little.
+- A feed that has only imports has no file to read again, so it still takes imports after an edit.
 
 **An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`), or
 `||name^$all` in DNS too (`all_as_dns`), covers names its list never gave DNS. A save that puts one with DNS rules in an allow bundle, or in a

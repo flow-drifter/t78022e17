@@ -7,7 +7,9 @@ last accepted manual file or provider download. Provider imports are incremental
 settings replay was rejected), editing `format`, `format_options.domains_as`,
 `format_options.bare_ips`, `format_options.literal_punycode`, `format_options.all_as_dns`, or
 `format_options.strict_hostnames` leaves existing entries active, including after a restart.
-Future downloads and imports use the saved setting. If imports span both hostname policies,
+Future downloads use the saved setting, and so do imports into a feed that has only imports. A
+feed with an accepted download takes no import until that file is read with the saved setting
+or the edit is taken back. If imports span both hostname policies,
 an export uses compatible mode so it can carry every active rule. If imports span multiple
 formats or `domains_as` settings, an export remains available for backup and marks
 `mixed_format_settings: true` (refused on direct re-import so rules are not silently widened

@@ -86,6 +86,15 @@ pub enum SaveError {
     /// (`409`; [`Needs`]).
     #[error("the feed was edited while the file was saved: {0}; reload it and try again")]
     Edited(&'static str),
+    /// The feed's entries were read with another format or other format options than it has now:
+    /// an import would be read with the new ones, and be lost once the edit is applied or taken
+    /// back (`409 edit_waits`).
+    #[error(
+        "the feed's format or format options changed, but its entries are still as the earlier ones read them, \
+         and an import now could be lost: approve the change on the feed's page or take it back, then import \
+         again (if the feed is being read again, wait for that)"
+    )]
+    EditWaits,
     #[error("the file would be larger than the download size cap ({0} bytes)")]
     TooLarge(u64),
     #[error("Content-Encoding {0:?} isn't supported (gzip or none)")]
