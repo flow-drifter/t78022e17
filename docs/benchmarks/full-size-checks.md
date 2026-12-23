@@ -79,7 +79,8 @@ bundle.
   them. In four early runs the edge took the new version, most likely because Core had put the missing or damaged
   file back that way first. A separate test removed such a file, and Core wrote it again three times out of
   three. It replaces a damaged one in the same way (`write_file` in `apps/picket-core/src/blobs.rs`), which was
-  not tested. Those runs are left out. The one-bundle runs above waited for both builds, and the edge refused every file at fault.
+  not tested. Those runs are left out. The one-bundle runs above waited for both builds, and the edge refused
+  every file at fault.
 
 ## Core's warning checks
 
@@ -120,9 +121,9 @@ each name with the bundle before it can skip the call. Two runs per architecture
 | No provider | 0.2 to 0.3 ms | 25 to 26 MiB |
 | Provider limited to the full bundle | 2.3 to 2.4 ms, arm64 3.7 to 3.9 | 121 to 128 MiB |
 
-All 1,000 names were found to be out of scope in every run. A lookup job took 4 to 5 ms on average, on arm64 6 to
-8. Core kept up with about 90 names a second: it was done
-about a second later than without a provider.
+All 1,000 names were found to be out of scope in every run. A lookup job took 4 to 5 ms on average,
+on arm64 6 to 8. Core kept up with about 90 names a second: it was done about a second later than without a
+provider.
 
 ## Historical attribution
 
