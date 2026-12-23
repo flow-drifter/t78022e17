@@ -332,9 +332,16 @@ impl LogLookupTiming {
     }
 }
 
-/// `GET logs` filters (query log search).
+/// The longest values the query-log filters take.
+const MAX_EDGE_ID: usize = 256;
+const MAX_SOURCE_ADDR: usize = 64;
+const MAX_QNAME: usize = 253;
+/// Of a profile, bundle or lookup provider id.
+pub const MAX_ID: usize = 128;
+
+/// The filters of `GET logs` and `GET logs/totals`.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
-pub struct LogQuery {
+pub struct LogFilters {
     /// Oldest event time (RFC 3339); default the retention window's start.
     #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
@@ -343,8 +350,10 @@ pub struct LogQuery {
     #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// An edge id (all or absent: every edge).
+    #[schemars(length(max = MAX_EDGE_ID))]
     pub edge: Option<String>,
     /// The client's address.
+    #[schemars(length(max = MAX_SOURCE_ADDR))]
     pub source_addr: Option<String>,
     /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
     /// now): the records that name its MAC. `source_addr` finds the rest by their address.
@@ -353,6 +362,7 @@ pub struct LogQuery {
     /// requests when viewing client traffic served by that gateway); not with `device`.
     pub exclude_device: Option<String>,
     /// A query name.
+    #[schemars(length(max = MAX_QNAME))]
     pub qname: Option<String>,
     /// How qname matches: exact, suffix (default: the name and every name below it) or
     /// substring.
@@ -362,18 +372,29 @@ pub struct LogQuery {
     /// Comma-separated decisions: allow, block, rewrite, refused or servfail.
     pub decision: Option<String>,
     /// A profile id.
+    #[schemars(length(max = MAX_ID))]
     pub profile: Option<String>,
     /// The deciding bundle.
+    #[schemars(length(max = MAX_ID))]
     pub bundle: Option<String>,
     /// The records a trial of this bundle counted (a would-block of it; with `profile=`, that
     /// profile's trial): the queries behind a trial's figures.
+    #[schemars(length(max = MAX_ID))]
     pub would_block: Option<String>,
     /// Records decided by or checked against this lookup provider (inline or background trace).
+    #[schemars(length(max = MAX_ID))]
     pub lookup_provider: Option<String>,
     /// Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
     /// `after_answer` trace), or `none` (no recorded inline or background lookup).
     #[schemars(extend("enum" = ["inline", "background", "none"]))]
     pub lookup_timing: Option<String>,
+}
+
+/// `GET logs`: query log search.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct LogQuery {
+    #[serde(flatten)]
+    pub filters: LogFilters,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
@@ -426,7 +447,7 @@ fn has_bg_trace_row(core: &Connection, edge: &str, boot: &str, seq: i64) -> Resu
 /// Returns `Ok(None)` when the filter does not depend on background lookup traces.
 pub fn load_bg_traces(
     core: &Connection,
-    q: &LogQuery,
+    q: &LogFilters,
     retention: std::time::Duration,
     now: Timestamp,
 ) -> Result<Option<BgTraceIndex>> {
@@ -501,7 +522,7 @@ pub fn enrich_page_async_lookups(
 }
 
 impl Filters {
-    fn of(q: &LogQuery, retention: std::time::Duration, now: Timestamp) -> Result<Self> {
+    fn of(q: &LogFilters, retention: std::time::Duration, now: Timestamp) -> Result<Self> {
         let oldest = crate::util::window_start(now, retention);
         // Left out: the default; present: one of the values, never empty (#413).
         let mode = match q.match_.as_deref() {
@@ -527,17 +548,17 @@ impl Filters {
         let f = Self {
             from: from.unwrap_or(oldest).max(oldest),
             to: time("to", &q.to)?.unwrap_or(now),
-            edge: short("edge", &q.edge, 256)?.filter(|e| e != "all"),
-            source_addr: short("source_addr", &q.source_addr, 64)?,
+            edge: short("edge", &q.edge, MAX_EDGE_ID)?.filter(|e| e != "all"),
+            source_addr: short("source_addr", &q.source_addr, MAX_SOURCE_ADDR)?,
             device,
             exclude_device,
-            qname: short("qname", &q.qname, 253)?.map(|n| n.trim_end_matches('.').to_ascii_lowercase()),
+            qname: short("qname", &q.qname, MAX_QNAME)?.map(|n| n.trim_end_matches('.').to_ascii_lowercase()),
             mode,
             decisions,
-            profile: short("profile", &q.profile, 128)?,
-            bundle: short("bundle", &q.bundle, 128)?,
-            would_block: short("would_block", &q.would_block, 128)?,
-            lookup_provider: short("lookup_provider", &q.lookup_provider, 128)?,
+            profile: short("profile", &q.profile, MAX_ID)?,
+            bundle: short("bundle", &q.bundle, MAX_ID)?,
+            would_block: short("would_block", &q.would_block, MAX_ID)?,
+            lookup_provider: short("lookup_provider", &q.lookup_provider, MAX_ID)?,
             lookup_timing,
         };
         // Half-open `[from, to)`: an explicit range must not be empty or reversed, and one that
@@ -743,66 +764,10 @@ pub struct LogTotals {
 /// `GET logs/totals`: the filters of `GET logs`, without paging.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct LogTotalsQuery {
-    /// Oldest event time (RFC 3339); default the retention window's start.
-    #[schemars(extend("format" = "date-time"))]
-    pub from: Option<String>,
-    /// End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
-    /// `range_not_retained` when at or before the retention window's start.
-    #[schemars(extend("format" = "date-time"))]
-    pub to: Option<String>,
-    /// An edge id (all or absent: every edge).
-    pub edge: Option<String>,
-    /// The client's address.
-    pub source_addr: Option<String>,
-    /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
-    /// now).
-    pub device: Option<String>,
-    /// Exclude this controller device ID (for example a gateway's own requests); not with `device`.
-    pub exclude_device: Option<String>,
-    /// A query name.
-    pub qname: Option<String>,
-    /// How qname matches: exact, suffix (default) or substring.
-    #[serde(rename = "match")]
-    #[schemars(extend("enum" = ["exact", "suffix", "substring"]))]
-    pub match_: Option<String>,
-    /// Comma-separated decisions: allow, block, rewrite, refused or servfail.
-    pub decision: Option<String>,
-    /// A profile id.
-    pub profile: Option<String>,
-    /// The deciding bundle.
-    pub bundle: Option<String>,
-    /// The records a trial of this bundle counted.
-    pub would_block: Option<String>,
-    /// Records decided by or checked against this lookup provider (inline or background trace).
-    pub lookup_provider: Option<String>,
-    /// Filter by recorded lookup timing: `inline`, `background`, or `none`.
-    #[schemars(extend("enum" = ["inline", "background", "none"]))]
-    pub lookup_timing: Option<String>,
+    #[serde(flatten)]
+    pub filters: LogFilters,
     /// Also the names and devices with the most of them.
     pub most: Option<bool>,
-}
-
-impl From<LogTotalsQuery> for LogQuery {
-    fn from(q: LogTotalsQuery) -> Self {
-        LogQuery {
-            from: q.from,
-            to: q.to,
-            edge: q.edge,
-            source_addr: q.source_addr,
-            device: q.device,
-            exclude_device: q.exclude_device,
-            qname: q.qname,
-            match_: q.match_,
-            decision: q.decision,
-            profile: q.profile,
-            bundle: q.bundle,
-            would_block: q.would_block,
-            lookup_provider: q.lookup_provider,
-            lookup_timing: q.lookup_timing,
-            cursor: None,
-            limit: None,
-        }
-    }
 }
 
 /// Hourly partitions `GET logs/totals` counts at most, newest first: as many as a summary reads,
@@ -812,11 +777,11 @@ pub const TOTALS_MAX_PARTITIONS: usize = SUMMARY_MAX_PARTITIONS;
 // The descriptions that state it say 74.
 const _: () = assert!(TOTALS_MAX_PARTITIONS == 74);
 
-/// The totals of `GET logs`'s filters (`cursor` and `limit` are ignored), over the newest
+/// The totals of the records `q` matches, over the newest
 /// [`TOTALS_MAX_PARTITIONS`] partitions of the range.
 pub fn totals(
     store: &LogStore,
-    q: &LogQuery,
+    q: &LogFilters,
     most: bool,
     retention: std::time::Duration,
     now: Timestamp,
@@ -828,7 +793,7 @@ pub fn totals(
 /// while scanning hourly log partitions.
 pub fn totals_with_bg(
     store: &LogStore,
-    q: &LogQuery,
+    q: &LogFilters,
     most: bool,
     retention: std::time::Duration,
     now: Timestamp,
@@ -1029,7 +994,7 @@ pub fn search_with_bg(
         Some(n) if (1..=MAX_LIMIT).contains(&n) => n,
         Some(_) => return Err(bad(format!("limit: 1 to {MAX_LIMIT}"))),
     };
-    let f = Filters::of(q, retention, now)?;
+    let f = Filters::of(&q.filters, retention, now)?;
     let (from, to) = (f.from, f.to);
     let cursor: Option<Cursor> = match q.cursor.as_deref() {
         None => None,
@@ -3926,6 +3891,20 @@ mod summary_tests {
 mod totals_tests {
     use super::*;
 
+    /// The first page of what `filters` match.
+    fn search(
+        store: &LogStore,
+        filters: &LogFilters,
+        retention: std::time::Duration,
+        now: Timestamp,
+    ) -> Result<LogPage> {
+        let q = LogQuery {
+            filters: filters.clone(),
+            ..LogQuery::default()
+        };
+        super::search(store, &q, retention, now)
+    }
+
     /// A range of more hourly partitions than totals count is cut to the newest, and says so
     /// (`complete: false`, `from` where counting began); the range's end is exclusive.
     #[test]
@@ -3946,10 +3925,10 @@ mod totals_tests {
         }
         let retention = std::time::Duration::from_secs(400 * 3600);
         let end = now + SignedDuration::from_hours(1);
-        let q = |from: Timestamp, to: Timestamp| LogQuery {
+        let q = |from: Timestamp, to: Timestamp| LogFilters {
             from: Some(crate::util::ts(&from)),
             to: Some(crate::util::ts(&to)),
-            ..LogQuery::default()
+            ..LogFilters::default()
         };
         let oldest = now - SignedDuration::from_hours(crate::util::sat_i64(hours));
         let t = totals(&store, &q(oldest, end), false, retention, end).unwrap();
@@ -4004,13 +3983,13 @@ mod totals_tests {
                 )
                 .unwrap();
         }
-        let q = |from: Option<Timestamp>, to: Option<Timestamp>| LogQuery {
+        let q = |from: Option<Timestamp>, to: Option<Timestamp>| LogFilters {
             from: from.map(|t| crate::util::ts(&t)),
             to: to.map(|t| crate::util::ts(&t)),
-            ..LogQuery::default()
+            ..LogFilters::default()
         };
         let mins = |m: i64| SignedDuration::from_mins(m);
-        let not_retained = |q: &LogQuery| {
+        let not_retained = |q: &LogFilters| {
             let e = search(&store, q, retention, end).unwrap_err();
             let r = e
                 .downcast_ref::<RangeNotRetained>()
@@ -4027,7 +4006,7 @@ mod totals_tests {
         not_retained(&q(Some(oldest - mins(30)), Some(oldest)));
         not_retained(&q(None, Some(oldest)));
         // A bad filter is refused first.
-        let bad_filter = LogQuery {
+        let bad_filter = LogFilters {
             qname: Some("a".repeat(300)),
             ..q(Some(oldest - mins(30)), Some(oldest))
         };
@@ -4220,11 +4199,11 @@ mod totals_tests {
         drop(p);
         let retention = std::time::Duration::from_secs(24 * 3600);
         let end = now + SignedDuration::from_hours(1);
-        let q = |decision: &str| LogQuery {
+        let q = |decision: &str| LogFilters {
             from: Some(crate::util::ts(&now)),
             to: Some(crate::util::ts(&end)),
             decision: Some(decision.to_string()),
-            ..LogQuery::default()
+            ..LogFilters::default()
         };
 
         let page = search(&store, &q("block,servfail,block"), retention, end).unwrap();

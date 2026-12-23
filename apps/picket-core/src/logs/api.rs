@@ -125,7 +125,7 @@ fn scope(
     Ok((sc, used))
 }
 
-async fn resolve_device_filters(s: &SharedState, q: &mut query::LogQuery) -> ApiResult<()> {
+async fn resolve_device_filters(s: &SharedState, q: &mut query::LogFilters) -> ApiResult<()> {
     let has_device = q.device.as_deref().is_some_and(|id| !id.is_empty());
     let has_exclude = q.exclude_device.as_deref().is_some_and(|id| !id.is_empty());
     if has_device && has_exclude {
@@ -144,12 +144,12 @@ async fn search(
     State(s): State<SharedState>,
     ApiQuery(mut q): ApiQuery<query::LogQuery>,
 ) -> ApiResult<Json<query::LogPage>> {
-    resolve_device_filters(&s, &mut q).await?;
+    resolve_device_filters(&s, &mut q.filters).await?;
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.short_term.as_duration();
     let now = s.clock.now();
-    let bg = if q.lookup_provider.is_some() || q.lookup_timing.is_some() {
-        let q_bg = q.clone();
+    let bg = if q.filters.lookup_provider.is_some() || q.filters.lookup_timing.is_some() {
+        let q_bg = q.filters.clone();
         s.db.read(move |c| query::load_bg_traces(c, &q_bg, retention, now))
             .await
             .map_err(map_err)?
@@ -157,6 +157,7 @@ async fn search(
         None
     };
     let lp = q
+        .filters
         .lookup_provider
         .as_deref()
         .map(str::trim)
@@ -188,7 +189,7 @@ async fn totals(
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.short_term.as_duration();
     let most = q.most.unwrap_or(false);
-    let mut q: query::LogQuery = q.into();
+    let mut q = q.filters;
     resolve_device_filters(&s, &mut q).await?;
     let now = s.clock.now();
     let bg = if q.lookup_provider.is_some() || q.lookup_timing.is_some() {
@@ -490,6 +491,7 @@ pub struct SummaryQuery {
     /// now).
     pub device: Option<String>,
     /// A profile id (instead of device).
+    #[schemars(length(max = query::MAX_ID))]
     pub profile: Option<String>,
     /// 1h, 6h, 24h (default) or 72h, ending now; 422 past the query-log retention. Not with
     /// from and to.
@@ -510,7 +512,7 @@ async fn summary(
         q.profile.filter(|p| !p.is_empty()),
     ) {
         (Some(d), None) => Subject::Device(filter_mac(&s, "device", q.edge.as_deref(), &d).await?),
-        (None, Some(p)) if p.len() <= 128 => Subject::Profile(p),
+        (None, Some(p)) if p.len() <= query::MAX_ID => Subject::Profile(p),
         _ => return Err(ApiError::bad_request("name one device or one profile")),
     };
     let (sc, mut used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
@@ -554,8 +556,10 @@ async fn summary(
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct TrialQuery {
     /// The profile id.
+    #[schemars(length(max = query::MAX_ID))]
     pub profile: String,
     /// The trial bundle id.
+    #[schemars(length(max = query::MAX_ID))]
     pub bundle: String,
     /// 1h, 6h, 24h (default) or 72h, ending now; 422 past the query-log retention. Not with
     /// from and to.
@@ -695,7 +699,11 @@ async fn trial_results(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<TrialQuery>,
 ) -> ApiResult<Json<query::TrialResults>> {
-    if q.profile.is_empty() || q.profile.len() > 128 || q.bundle.is_empty() || q.bundle.len() > 128 {
+    if q.profile.is_empty()
+        || q.profile.len() > query::MAX_ID
+        || q.bundle.is_empty()
+        || q.bundle.len() > query::MAX_ID
+    {
         return Err(ApiError::bad_request("profile and bundle: ids"));
     }
     let device = device_filter(&s, q.edge.as_deref(), q.device.clone()).await?;

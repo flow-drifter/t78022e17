@@ -75,6 +75,11 @@ pub async fn sources(State(s): State<SharedState>) -> ApiResult<Json<Vec<DiagSou
     Ok(Json(std::iter::once(core).chain(edges).collect()))
 }
 
+/// The longest text a filter takes, in characters.
+const MAX_TEXT: usize = 256;
+/// The longest cursor passed on to an edge.
+const MAX_EDGE_CURSOR: usize = 256;
+
 /// `?severity=…&from=…&to=…&q=…&cursor=…&limit=…`
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct DiagQuery {
@@ -87,7 +92,7 @@ pub struct DiagQuery {
     #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line or its module holds, ignoring case.
-    #[schemars(length(max = 256))]
+    #[schemars(length(max = MAX_TEXT))]
     pub q: Option<String>,
     /// The `next_cursor` of the previous page: older lines.
     #[schemars(length(min = 1))]
@@ -116,8 +121,8 @@ fn filter(
 ) -> ApiResult<Filter> {
     let text = q.filter(|t| !t.is_empty());
     // Characters, as the schema's `maxLength` counts them.
-    if text.as_ref().is_some_and(|t| t.chars().count() > 256) {
-        return Err(ApiError::bad_request("q: at most 256 characters"));
+    if text.as_ref().is_some_and(|t| t.chars().count() > MAX_TEXT) {
+        return Err(ApiError::bad_request(format!("q: at most {MAX_TEXT} characters")));
     }
     Ok(Filter {
         severity,
@@ -176,10 +181,10 @@ pub struct EdgeDiagQuery {
     #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line holds, ignoring case.
-    #[schemars(length(max = 256))]
+    #[schemars(length(max = MAX_TEXT))]
     pub q: Option<String>,
     /// The `next_cursor` of the previous page: older lines.
-    #[schemars(length(min = 1, max = 256))]
+    #[schemars(length(min = 1, max = MAX_EDGE_CURSOR))]
     pub cursor: Option<String>,
     /// Lines per page (default and most 200).
     #[schemars(range(min = 1, max = 200))]
@@ -266,7 +271,10 @@ pub async fn edge(
     use crate::edges::hub::DiagFailure;
     let limit = limit_param(q.limit, PAGE_RECORDS, PAGE_RECORDS)?;
     let f = filter(q.severity, q.from.as_deref(), q.to.as_deref(), q.q)?;
-    if q.cursor.as_ref().is_some_and(|c| c.is_empty() || c.len() > 256) {
+    if q.cursor
+        .as_ref()
+        .is_some_and(|c| c.is_empty() || c.len() > MAX_EDGE_CURSOR)
+    {
         return Err(ApiError::bad_request("bad cursor"));
     }
     if !s.config.model().await?.edges.contains_key(&edge) {
@@ -316,7 +324,7 @@ pub struct EdgeDiagExportQuery {
     #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line holds, ignoring case.
-    #[schemars(length(max = 256))]
+    #[schemars(length(max = MAX_TEXT))]
     pub q: Option<String>,
 }
 
@@ -544,7 +552,7 @@ pub struct DiagExportQuery {
     #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line or its module holds, ignoring case.
-    #[schemars(length(max = 256))]
+    #[schemars(length(max = MAX_TEXT))]
     pub q: Option<String>,
 }
 

@@ -19,16 +19,19 @@ use super::error::{ApiError, ApiResult};
 /// The longest range a read takes: a year (no source keeps more).
 const MAX_SPAN_S: i64 = 366 * 24 * 3600;
 
+/// The longest `from` or `to` it parses.
+const MAX_INSTANT: usize = 64;
+
 /// The `from` and `to` query parameters.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct RangeQuery {
     /// The range's start, inclusive (RFC 3339 with an offset, e.g. `2026-11-29T06:36:52Z`). Not
     /// with `window`.
-    #[schemars(extend("format" = "date-time"))]
+    #[schemars(length(max = MAX_INSTANT), extend("format" = "date-time"))]
     pub from: Option<String>,
     /// The range's end, exclusive (RFC 3339 with an offset); with `from` left out of it, now.
     /// Only with `from`.
-    #[schemars(extend("format" = "date-time"))]
+    #[schemars(length(max = MAX_INSTANT), extend("format" = "date-time"))]
     pub to: Option<String>,
 }
 
@@ -84,7 +87,7 @@ pub fn not_retained(retained_from: Timestamp) -> ApiError {
 }
 
 fn instant(name: &str, v: &str) -> ApiResult<Timestamp> {
-    if v.len() > 64 {
+    if v.len() > MAX_INSTANT {
         return Err(ApiError::bad_request(format!("{name}: an RFC 3339 instant")));
     }
     v.parse::<Timestamp>()

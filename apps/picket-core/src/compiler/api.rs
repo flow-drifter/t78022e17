@@ -307,10 +307,17 @@ pub enum ExplainValueType {
     Address,
 }
 
+/// The longest `name`, without the dot it may end in.
+const MAX_EXPLAIN_NAME: usize = 253;
+/// The shortest and longest `head`.
+const MIN_HEAD: usize = 16;
+const MAX_HEAD: usize = 64;
+
 /// `?name=…&value_type=…&qtype=…&source_addr=…&client=…&tags=…`
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct ExplainQuery {
     /// A DNS name, or an address (matched as an answer address).
+    #[schemars(length(max = MAX_EXPLAIN_NAME + 1))]
     pub name: String,
     /// What `name` is: a CNAME or service target can be spelled like an address (`1.2.3.4`), and IP
     /// rules don't apply to it. Without it, text that reads as an address is one.
@@ -329,6 +336,7 @@ pub struct ExplainQuery {
     /// prefix is `400`): explain with that version's members and feed runs, "as decided then",
     /// instead of the feeds as they stand now. `410 version_not_retained` when core no longer
     /// keeps it (A-17).
+    #[schemars(length(max = MAX_HEAD))]
     pub head: Option<String>,
 }
 
@@ -1157,7 +1165,7 @@ async fn explain(
         .ok_or_else(|| ApiError::not_found("no such bundle"))?;
     let current = Spec::of(def, &model);
     let name = q.name.trim().trim_end_matches('.').to_ascii_lowercase();
-    if name.is_empty() || name.len() > 253 {
+    if name.is_empty() || name.len() > MAX_EXPLAIN_NAME {
         return Err(ApiError::bad_request("name: a DNS name or an address"));
     }
     let block = q.block.as_deref().unwrap_or(&name).trim_end_matches('.');
@@ -1189,7 +1197,7 @@ async fn explain(
     let head = q.head.clone().filter(|h| !h.is_empty());
     // A record's 16 characters at least: a shorter prefix could name any of several versions.
     if let Some(h) = &head
-        && !(16..=64).contains(&h.len())
+        && !(MIN_HEAD..=MAX_HEAD).contains(&h.len())
     {
         return Err(ApiError::bad_request(
             "head: a version id, 16 hex characters or the whole id",

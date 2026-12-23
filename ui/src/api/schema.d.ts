@@ -18004,7 +18004,7 @@ export type GetLogTotalsData = {
         decision?: string;
         /**
          * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
-         * now).
+         * now): the records that name its MAC. `source_addr` finds the rest by their address.
          */
         device?: string;
         /**
@@ -18012,7 +18012,8 @@ export type GetLogTotalsData = {
          */
         edge?: string;
         /**
-         * Exclude this controller device ID (for example a gateway's own requests); not with `device`.
+         * Exclude the controller's ID of a client or UniFi device (for example a gateway's own
+         * requests when viewing client traffic served by that gateway); not with `device`.
          */
         exclude_device?: string;
         /**
@@ -18024,11 +18025,13 @@ export type GetLogTotalsData = {
          */
         lookup_provider?: string;
         /**
-         * Filter by recorded lookup timing: `inline`, `background`, or `none`.
+         * Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
+         * `after_answer` trace), or `none` (no recorded inline or background lookup).
          */
         lookup_timing?: 'inline' | 'background' | 'none';
         /**
-         * How qname matches: exact, suffix (default) or substring.
+         * How qname matches: exact, suffix (default: the name and every name below it) or
+         * substring.
          */
         match?: 'exact' | 'suffix' | 'substring';
         /**
@@ -18053,7 +18056,8 @@ export type GetLogTotalsData = {
          */
         to?: string;
         /**
-         * The records a trial of this bundle counted.
+         * The records a trial of this bundle counted (a would-block of it; with `profile=`, that
+         * profile's trial): the queries behind a trial's figures.
          */
         would_block?: string;
     };

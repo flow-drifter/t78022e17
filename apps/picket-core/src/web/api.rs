@@ -299,6 +299,7 @@ pub struct AcceptQuery {
     /// and lookup exclusions this save puts them in: `details.accept` of the `409
     /// subdomains_review` that named the feeds, their new places and some of the names. Without it
     /// such a save is refused with that, and again when it opens others than those named.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
     pub accept_subdomains: Option<String>,
 }
 
@@ -1654,6 +1655,10 @@ pub struct ConfigChange {
     pub diff: Value,
 }
 
+/// The longest `entity` and `entity_id` filters.
+const MAX_ENTITY: usize = 64;
+const MAX_ENTITY_ID: usize = 256;
+
 /// `GET config-changes`: the change journal, newest first, optionally of one object and in a
 /// range (A-32, A-1).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
@@ -1666,8 +1671,10 @@ pub struct ConfigChangeQuery {
     pub limit: Option<usize>,
     /// Only changes of this kind of object (`profile`, `feed`, `settings`, …: the rows'
     /// `entity`).
+    #[schemars(length(max = MAX_ENTITY))]
     pub entity: Option<String>,
     /// Only changes of this object (with `entity`; the rows' `entity_id`).
+    #[schemars(length(max = MAX_ENTITY_ID))]
     pub entity_id: Option<String>,
     #[serde(flatten)]
     pub range: super::range::RangeQuery,
@@ -1703,7 +1710,9 @@ async fn config_changes(
     if entity_id.is_some() && entity.is_none() {
         return Err(ApiError::bad_request("entity_id is only taken with entity"));
     }
-    if entity.as_ref().is_some_and(|e| e.len() > 64) || entity_id.as_ref().is_some_and(|e| e.len() > 256) {
+    if entity.as_ref().is_some_and(|e| e.len() > MAX_ENTITY)
+        || entity_id.as_ref().is_some_and(|e| e.len() > MAX_ENTITY_ID)
+    {
         return Err(ApiError::bad_request("entity and entity_id: names"));
     }
     let now = s.clock.now();

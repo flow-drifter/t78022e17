@@ -27290,6 +27290,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -27443,6 +27444,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -28308,6 +28310,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -28506,6 +28509,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -28775,6 +28779,7 @@
             "name": "head",
             "required": false,
             "schema": {
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -28784,6 +28789,7 @@
             "name": "name",
             "required": true,
             "schema": {
+              "maxLength": 254,
               "type": "string"
             }
           },
@@ -29379,6 +29385,7 @@
             "name": "entity",
             "required": false,
             "schema": {
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -29388,6 +29395,7 @@
             "name": "entity_id",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           },
@@ -29398,6 +29406,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -29419,6 +29428,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           }
@@ -29560,6 +29570,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -29608,6 +29619,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           }
@@ -29724,6 +29736,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -29734,6 +29747,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -29825,6 +29839,7 @@
             "name": "q",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           },
@@ -29906,6 +29921,7 @@
             "name": "q",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           },
@@ -29986,6 +30002,7 @@
             "name": "cursor",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "minLength": 1,
               "type": "string"
             }
@@ -30031,6 +30048,7 @@
             "name": "q",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           },
@@ -30164,6 +30182,7 @@
             "name": "q",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           },
@@ -30371,6 +30390,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -30425,6 +30445,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           }
@@ -31126,6 +31147,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -32379,6 +32401,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -32482,6 +32505,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -32492,6 +32516,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           }
@@ -32688,6 +32713,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -32709,6 +32735,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           }
@@ -33172,6 +33199,7 @@
             "name": "prefix",
             "required": false,
             "schema": {
+              "maxLength": 4096,
               "type": "string"
             }
           },
@@ -33181,6 +33209,7 @@
             "name": "q",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           }
@@ -33713,6 +33742,7 @@
             "name": "id",
             "required": false,
             "schema": {
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -33740,6 +33770,7 @@
             "name": "name",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -33980,6 +34011,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -35113,6 +35145,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -35134,6 +35167,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           }
@@ -36186,6 +36220,7 @@
             "name": "bundle",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -36223,6 +36258,7 @@
             "name": "edge",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           },
@@ -36262,6 +36298,7 @@
             "name": "lookup_provider",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -36299,6 +36336,7 @@
             "name": "profile",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -36308,6 +36346,7 @@
             "name": "qname",
             "required": false,
             "schema": {
+              "maxLength": 253,
               "type": "string"
             }
           },
@@ -36317,6 +36356,7 @@
             "name": "source_addr",
             "required": false,
             "schema": {
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -36336,6 +36376,7 @@
             "name": "would_block",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           }
@@ -36381,6 +36422,7 @@
             "name": "bundle",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -36394,7 +36436,7 @@
             }
           },
           {
-            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow).",
+            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow): the records that name its MAC. `source_addr` finds the rest by their address.",
             "in": "query",
             "name": "device",
             "required": false,
@@ -36408,11 +36450,12 @@
             "name": "edge",
             "required": false,
             "schema": {
+              "maxLength": 256,
               "type": "string"
             }
           },
           {
-            "description": "Exclude this controller device ID (for example a gateway's own requests); not with `device`.",
+            "description": "Exclude the controller's ID of a client or UniFi device (for example a gateway's own\nrequests when viewing client traffic served by that gateway); not with `device`.",
             "in": "query",
             "name": "exclude_device",
             "required": false,
@@ -36436,11 +36479,12 @@
             "name": "lookup_provider",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
           {
-            "description": "Filter by recorded lookup timing: `inline`, `background`, or `none`.",
+            "description": "Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded\n`after_answer` trace), or `none` (no recorded inline or background lookup).",
             "in": "query",
             "name": "lookup_timing",
             "required": false,
@@ -36454,7 +36498,7 @@
             }
           },
           {
-            "description": "How qname matches: exact, suffix (default) or substring.",
+            "description": "How qname matches: exact, suffix (default: the name and every name below it) or\nsubstring.",
             "in": "query",
             "name": "match",
             "required": false,
@@ -36482,6 +36526,7 @@
             "name": "profile",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -36491,6 +36536,7 @@
             "name": "qname",
             "required": false,
             "schema": {
+              "maxLength": 253,
               "type": "string"
             }
           },
@@ -36500,6 +36546,7 @@
             "name": "source_addr",
             "required": false,
             "schema": {
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -36514,11 +36561,12 @@
             }
           },
           {
-            "description": "The records a trial of this bundle counted.",
+            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, that\nprofile's trial): the queries behind a trial's figures.",
             "in": "query",
             "name": "would_block",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           }
@@ -36830,6 +36878,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -37028,6 +37077,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -37371,6 +37421,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -37390,6 +37441,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -37724,6 +37776,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -37923,6 +37976,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38079,6 +38133,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -38089,6 +38144,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -38211,6 +38267,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38341,6 +38398,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38471,6 +38529,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38601,6 +38660,7 @@
             "name": "accept_subdomains",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -39115,6 +39175,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -39124,6 +39185,7 @@
             "name": "profile",
             "required": false,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -39134,6 +39196,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -39195,6 +39258,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -39205,6 +39269,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -39277,6 +39342,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -39287,6 +39353,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -40482,6 +40549,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -40517,6 +40585,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           }
@@ -40572,6 +40641,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -40607,6 +40677,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -40667,6 +40738,7 @@
             "name": "bundle",
             "required": true,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -40695,6 +40767,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },
@@ -40704,6 +40777,7 @@
             "name": "profile",
             "required": true,
             "schema": {
+              "maxLength": 128,
               "type": "string"
             }
           },
@@ -40714,6 +40788,7 @@
             "required": false,
             "schema": {
               "format": "date-time",
+              "maxLength": 64,
               "type": "string"
             }
           },

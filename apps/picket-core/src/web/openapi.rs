@@ -696,7 +696,7 @@ fn param_schema(defs: &Map<String, Value>, s: &Value) -> Value {
     if let Some(v) = values {
         out.insert("enum".into(), Value::Array(v));
     }
-    for k in ["minimum", "maximum", "minLength"] {
+    for k in ["minimum", "maximum", "minLength", "maxLength"] {
         if let Some(v) = s.get(k) {
             out.insert(k.into(), v.clone());
         }
@@ -1642,7 +1642,7 @@ mod tooltip_tests {
                             times += 1;
                             assert_eq!(s["format"], "date-time", "{path}");
                         }
-                        Some("base_revision" | "bundle_revision") => {
+                        Some("base_revision" | "bundle_revision" | "accept_subdomains") => {
                             revisions += 1;
                             assert_eq!(*s, revision, "{path}");
                         }
@@ -1657,7 +1657,7 @@ mod tooltip_tests {
             }
         }
         assert!(
-            times >= 44 && revisions >= 12,
+            times >= 44 && revisions >= 25,
             "{times} times, {revisions} revisions"
         );
         let kind = &d["paths"]["/api/ui/v1/bundles/{id}/suricata-coverage"]["get"]["parameters"];
@@ -1672,6 +1672,62 @@ mod tooltip_tests {
         let bounds = |f: &str| (c[f]["minimum"].clone(), c[f]["maximum"].clone());
         assert_eq!(bounds("refresh_s"), (60.into(), 3600.into()));
         assert_eq!(bounds("max_age_s"), (900.into(), 604_800.into()));
+    }
+
+    /// The query parameters whose length core checks state it, and no others do.
+    #[test]
+    fn query_parameters_state_the_lengths_core_checks() {
+        let d = super::document();
+        let mut stated = std::collections::BTreeMap::new();
+        let mut times = 0;
+        for (path, item) in d["paths"].as_object().unwrap() {
+            for op in item.as_object().unwrap().values() {
+                for p in op["parameters"].as_array().into_iter().flatten() {
+                    let Some(max) = p["schema"]["maxLength"].as_u64() else {
+                        continue;
+                    };
+                    let (path, name) = (
+                        path.trim_start_matches(super::PREFIX),
+                        p["name"].as_str().unwrap(),
+                    );
+                    if matches!(name, "from" | "to") {
+                        assert_eq!(max, 64, "{path}");
+                        times += 1;
+                    } else {
+                        stated.entry(path).or_insert_with(Vec::new).push((name, max));
+                    }
+                }
+            }
+        }
+        for v in stated.values_mut() {
+            v.sort_unstable();
+        }
+        let log = vec![
+            ("bundle", 128),
+            ("edge", 256),
+            ("lookup_provider", 128),
+            ("profile", 128),
+            ("qname", 253),
+            ("source_addr", 64),
+            ("would_block", 128),
+        ];
+        let expected = [
+            ("/bundles/{id}/explain", vec![("head", 64), ("name", 254)]),
+            ("/config-changes", vec![("entity", 64), ("entity_id", 256)]),
+            ("/diagnostics/core", vec![("q", 256)]),
+            ("/diagnostics/core/export", vec![("q", 256)]),
+            ("/diagnostics/edges/{id}", vec![("cursor", 256), ("q", 256)]),
+            ("/diagnostics/edges/{id}/export", vec![("q", 256)]),
+            ("/feed-providers/{id}/listing", vec![("prefix", 4096), ("q", 256)]),
+            ("/feeds/import", vec![("id", 64), ("name", 128)]),
+            ("/logs", log.clone()),
+            ("/logs/totals", log),
+            ("/query-summary", vec![("profile", 128)]),
+            ("/trial-results", vec![("bundle", 128), ("profile", 128)]),
+        ];
+        assert_eq!(stated, expected.into());
+        // Every operation that takes `RangeQuery`.
+        assert_eq!(times, 32);
     }
 
     /// The patterns the document gives a revision and a key hash agree with their parsers.

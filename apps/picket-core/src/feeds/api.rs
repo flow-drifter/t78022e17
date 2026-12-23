@@ -2445,6 +2445,7 @@ pub const MAX_LISTING_PREFIX: usize = 4096;
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct ListingQuery {
     /// The files whose path starts with it (a folder: ending in /); at most 4096 bytes, else 400.
+    #[schemars(length(max = MAX_LISTING_PREFIX))]
     pub prefix: Option<String>,
     /// / rolls the files past prefix up into common prefixes; left out or empty (as in S3), every
     /// file under prefix; any other value is 400.
@@ -2452,6 +2453,7 @@ pub struct ListingQuery {
     pub delimiter: Option<String>,
     /// Search instead: a substring of the path, case-insensitive (each character lowercased,
     /// Unicode), under prefix, no grouping; at most 256 characters, else 400.
+    #[schemars(length(max = MAX_LISTING_Q))]
     pub q: Option<String>,
     /// The `next_cursor` of the previous page.
     #[schemars(length(min = 1))]
@@ -4228,8 +4230,10 @@ impl ImportSettingsQuery {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct ImportNewQuery {
     /// The new feed's id (default: the export's).
+    #[schemars(length(max = crate::config::validate::MAX_SLUG))]
     pub id: Option<String>,
     /// Its name (default: the export's).
+    #[schemars(length(max = crate::config::validate::MAX_NAME))]
     pub name: Option<String>,
     #[serde(flatten)]
     pub settings: ImportSettingsQuery,
