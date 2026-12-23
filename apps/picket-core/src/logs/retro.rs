@@ -2254,7 +2254,7 @@ mod tests {
         ]
         .map(String::from)
         .into();
-        lines.extend((0..MAX_PATTERNS_PER_RUN).map(|i| format!("||q{i}*.other.example^")));
+        lines.extend((0..=MAX_PATTERNS_PER_RUN).map(|i| format!("||q{i}*.other.example^")));
         let feed = OneFeed::new(&lines);
         let (env, matcher) = (feed.env(), feed.matcher());
         for (name, hits) in [
