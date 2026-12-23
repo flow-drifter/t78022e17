@@ -1004,7 +1004,7 @@ pub struct IngestJob {
     work: Work,
     phase: Phase,
     run: Option<Run>,
-    /// The settings a parser replay was set up with, for the record of its failure.
+    /// The settings a parser replay or a re-ingest was set up with, for the record of its failure.
     replays_with: Option<IngestParams>,
     guard: super::JobGuard,
 }
@@ -1292,7 +1292,7 @@ impl IngestJob {
         };
         self.guard.set_run(run_id);
         let params = IngestParams::of(&def);
-        self.replays_with = due.is_some().then(|| params.clone());
+        self.replays_with = (due.is_some() || matches!(self.work, Work::Reingest)).then(|| params.clone());
         let has_source =
             matches!(self.work, Work::Reingest) || due.as_ref().is_some_and(|d| d.source.is_some());
         let confirmed = !def.is_manual() && confirmed_fmt.as_deref() == Some(def.format.as_str());
@@ -2970,7 +2970,7 @@ impl HeavyJob for IngestJob {
                     // tries again when the job is dropped).
                     self.phase = Phase::Done;
                     self.run = None;
-                    self.replay_failed(&e).await;
+                    self.reread_failed(&e).await;
                     if let Some(run) = self.guard.run() {
                         match store::forget_run(&self.state.db, run).await {
                             Ok(_) => {
@@ -3012,11 +3012,15 @@ impl Run {
 }
 
 impl IngestJob {
-    /// Stores a parser replay whose job failed, so it does not start again by itself. One that
-    /// met a damaged store waits for the rebuild instead.
-    async fn replay_failed(&mut self, error: &anyhow::Error) {
-        let (Work::Replay { .. }, Some(run)) = (&self.work, self.guard.run()) else {
-            return;
+    /// Stores a run whose job failed while it read the feed's file again: a parser replay, which
+    /// does not start again by itself then, or one for an edit, which does later
+    /// ([`super::Feeds::reingest_failed`]). One that met a damaged store waits for the rebuild
+    /// instead.
+    async fn reread_failed(&mut self, error: &anyhow::Error) {
+        let kind = match self.work {
+            Work::Replay { .. } => RunKind::Replay,
+            Work::Reingest => RunKind::Reingest,
+            _ => return,
         };
         let state = &self.state;
         let live = state.entries.registry().live(&self.feed);
@@ -3025,7 +3029,8 @@ impl IngestJob {
         {
             return;
         }
-        let Some(want) = self.replays_with.take() else {
+        let again = kind == RunKind::Reingest && state.feeds.reingest_failed(state, &self.feed);
+        let (Some(run), Some(want)) = (self.guard.run(), self.replays_with.take()) else {
             return;
         };
         let Some(def) = state.feeds.def(&self.feed) else {
@@ -3036,7 +3041,16 @@ impl IngestJob {
         let error = crate::util::sanitize_for_message(&format!("{error:#}"), 1000);
         let stored = state
             .db
-            .write(move |c| replay::record_failure(c, &modules, &alerts, &def, run, &want, &error, &now))
+            .write(move |c| {
+                let failed = replay::Failed {
+                    kind,
+                    run,
+                    again,
+                    error: &error,
+                    now: &now,
+                };
+                replay::record_failure(c, &modules, &alerts, &def, &want, &failed)
+            })
             .await;
         match stored {
             Ok(Some(ch)) => {
@@ -3045,7 +3059,7 @@ impl IngestJob {
             }
             Ok(None) => {}
             Err(e) => tracing::warn!(feed = %self.feed, run, error = %format!("{e:#}"),
-                "cannot store why a parser replay failed; the next start tries it again"),
+                "cannot store why reading a feed's file again failed"),
         }
     }
 
@@ -3118,11 +3132,11 @@ impl IngestJob {
                 Ok(Step::More)
             }
             Phase::Parse(mut p) => {
-                let replay = matches!(self.work, Work::Replay { .. });
+                let reread = matches!(self.work, Work::Replay { .. } | Work::Reingest);
                 self.phase = match parse_step(&mut p).await {
                     Ok(None) => Phase::Parse(p),
                     Ok(Some(parsed)) => self.finish_parse(parsed).await?,
-                    Err(e) if replay && e.downcast_ref::<Unreadable>().is_some() => {
+                    Err(e) if reread && e.downcast_ref::<Unreadable>().is_some() => {
                         let run = self.run.as_mut().context("no run")?;
                         run.refusal = Some(("source_unreadable", format!("{e:#}")));
                         Phase::Gates

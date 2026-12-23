@@ -285,53 +285,87 @@ pub(super) async fn held_feeds(state: &SharedState) -> Vec<String> {
     })
 }
 
-/// Stores a replay whose job failed, as run `run`: its attempt, so the same one does not start
-/// again at once or at the next start. `None` when the feed is gone or the run was stored.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the attempt: its feed, run, settings and error"
-)]
+/// A run that read a feed's file again and failed: a `replay`, or a `reingest` for an edit.
+pub(super) struct Failed<'a> {
+    pub kind: RunKind,
+    pub run: i64,
+    /// It has failed before for this edit: the run stored then stands for this one too.
+    pub again: bool,
+    pub error: &'a str,
+    pub now: &'a str,
+}
+
+/// Stores `failed`, with its alert: a replay's attempt, so the same one does not start again at
+/// once or at the next start, and an edit's, which is not applied. `None` when the feed is gone, or
+/// nothing new was stored.
 pub(super) fn record_failure(
     c: &mut Connection,
     modules: &Catalogues,
     alerts: &Alerts,
     def: &FeedDef,
-    run: i64,
     want: &IngestParams,
-    error: &str,
-    now: &str,
+    failed: &Failed<'_>,
 ) -> Result<Option<Changes>> {
     let feed = def.id.as_str();
     let tx = c.transaction()?;
-    if !store::run_open(&tx, run)? || store::purge_pending(&tx, feed)? {
+    if !store::run_open(&tx, failed.run)? || store::purge_pending(&tx, feed)? {
         return Ok(None);
     }
-    let Some(due) = outstanding(&tx, modules, feed, want)? else {
-        return Ok(None);
+    let replay = failed.kind == RunKind::Replay;
+    let (source, observed) = if replay {
+        let Some(due) = outstanding(&tx, modules, feed, want)? else {
+            return Ok(None);
+        };
+        let observed = due.observed();
+        (due.source, observed)
+    } else {
+        if store::blob_to_reingest(&tx, feed, want)?.is_none() {
+            return Ok(None);
+        }
+        if failed.again
+            && tx.execute(
+                "UPDATE feed_runs SET error = ?2, downloaded_at = ?3
+                 WHERE id = (SELECT max(id) FROM feed_runs WHERE feed_id = ?1 AND kind = 'reingest')
+                   AND gate = 'replay_failed'",
+                params![feed, failed.error, failed.now],
+            )? > 0
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        (None, None)
+    };
+    let downloaded_at = match replay {
+        true => source.and_then(|r| r.downloaded_at),
+        false => Some(failed.now.to_string()),
     };
     let zero = serde_json::to_string(&TypeCounts::default())?;
     tx.execute(
         "INSERT INTO feed_runs(id, feed_id, downloaded_at, status, added_json, removed_json, total_json, error, kind,
             params_json, gate, parser_version, observed_run, replayed_at)
-         VALUES (?1, ?2, ?3, 'rejected', ?4, ?4, ?4, ?5, 'replay', ?6, 'replay_failed', ?7, ?8, ?9)",
+         VALUES (?1, ?2, ?3, 'rejected', ?4, ?4, ?4, ?5, ?6, ?7, 'replay_failed', ?8, ?9, ?10)",
         params![
-            run,
+            failed.run,
             feed,
-            due.source.as_ref().and_then(|r| r.downloaded_at.clone()),
+            downloaded_at,
             zero,
-            error,
+            failed.error,
+            failed.kind.as_str(),
             serde_json::to_string(want)?,
             PARSER_VERSION,
-            due.observed(),
-            now,
+            observed,
+            replay.then_some(failed.now),
         ],
     )?;
-    tx.execute("DELETE FROM feed_runs_open WHERE run_id = ?1", [run])?;
-    tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [run])?;
-    let end = store::Resolution::new("superseded", "replay", run, None, now.to_string());
-    end_wait(&tx, feed, &end)?;
+    tx.execute("DELETE FROM feed_runs_open WHERE run_id = ?1", [failed.run])?;
+    tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [failed.run])?;
+    if replay {
+        let end = store::Resolution::new("superseded", "replay", failed.run, None, failed.now.to_string());
+        end_wait(&tx, feed, &end)?;
+    }
     let mut ch = Changes::default();
-    let details = json!({"run": run, "status": "rejected", "gate": "replay_failed", "reason": error});
+    let details =
+        json!({"run": failed.run, "status": "rejected", "gate": "replay_failed", "reason": failed.error});
     alerts.raise_in(
         &tx,
         &alert(feed, &def.name, RunStatus::Rejected, details),

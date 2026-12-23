@@ -98,6 +98,12 @@ for it. The same file, settings, gates and version are not tried again, at a sta
 one of them changes, the store is rebuilt, a check restores the file, or an admin asks. A waiting download is not
 touched. A run that a stop interrupts has stored nothing, and the next start runs it.
 
+A settings edit that no replay is needed for (below) is read by a `reingest` run. If an internal
+error stops that run, it is stored as a rejected run too and raises the same alert, but it is tried
+again by itself: the edit is what an admin asked for, and nothing else reads the file. The waits
+double from a minute to an hour, and further failures of the edit only update that run. A file that
+cannot be read is a rejection, which only an edit, a request, a restored file or a start tries again.
+
 **Damaged stores.** The rebuild (0060 §5) runs first. It reads only files the current parser has read
 in a run of the feed before, so no unjudged parse is published; a replay after it reads the newest
 file. If a rebuild loses

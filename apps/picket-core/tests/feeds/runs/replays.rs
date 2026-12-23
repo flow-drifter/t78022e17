@@ -1289,6 +1289,141 @@ async fn a_settings_edit_that_allows_more_waits_for_approval() {
     .await;
 }
 
+/// A re-read for a settings edit that starts and then fails is stored and tried again: after a
+/// minute, then with longer waits. However often it fails it is one run and one alert, which end when
+/// the edit is applied or taken back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_settings_edit_is_tried_again() {
+    let (srv, body) = list_server().await;
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: picket_download::testkit::http_options(&srv),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let def = |id: &str, domains_as: &str| {
+        let mut f = aggregate(id);
+        f["format_options"] = json!({"domains_as": domains_as});
+        f
+    };
+    // Core's database refuses to store the run that is applied.
+    let fails = async |why: &str| {
+        exec(
+            &c,
+            &format!(
+                "DROP TRIGGER IF EXISTS refuse_run;
+                 CREATE TRIGGER refuse_run BEFORE INSERT ON feed_runs
+                 WHEN NEW.kind = 'reingest' AND NEW.status = 'accepted'
+                 BEGIN SELECT RAISE(ABORT, '{why}'); END;"
+            ),
+        )
+        .await;
+    };
+    let failed = async |f: &str, why: &str| {
+        wait_until("the failed run", || async {
+            let run = newest_run(&c, f).await;
+            run["error"].as_str().is_some_and(|e| e.contains(why)) && !c.state.feeds.is_busy(f)
+        })
+        .await;
+        newest_run(&c, f).await
+    };
+    let alert = |f: &str| format!("feed_parser_replay:{f}");
+    let raised = async |f: &str| c.state.alerts.get_by_key(&alert(f)).await.unwrap().unwrap().count;
+    *body.lock().unwrap() = "one.example.com\n".into();
+    for f in ["applied", "back"] {
+        create_feed(&c, def(f, "exact")).await;
+        first_run(&c, f).await;
+    }
+    let before = open(&c, "applied");
+    fails("first failure").await;
+    for f in ["applied", "back"] {
+        update_feed(&c, f, def(f, "subdomains")).await;
+        let run = failed(f, "first failure").await;
+        assert_eq!(
+            (&run["kind"], &run["status"], &run["gate"], &run["gate_kind"]),
+            (
+                &json!("reingest"),
+                &json!("rejected"),
+                &json!("replay_failed"),
+                &json!("outcome")
+            ),
+            "{run}"
+        );
+        assert_eq!(alert_state(&c, &alert(f)).await.as_deref(), Some("open"));
+    }
+    assert_eq!(open(&c, "applied"), before);
+
+    update_feed(&c, "back", def("back", "exact")).await;
+    wait_until("the alert of the edit taken back", || async {
+        alert_state(&c, &alert("back")).await.as_deref() == Some("resolved")
+    })
+    .await;
+
+    let first = newest_run(&c, "applied").await["id"].clone();
+    for (wait, why) in [(60, "second failure"), (120, "third failure")] {
+        fails(why).await;
+        time.advance(std::time::Duration::from_secs(wait));
+        assert_eq!(failed("applied", why).await["id"], first);
+        assert_eq!(raised("applied").await, 1);
+    }
+    exec(&c, "DROP TRIGGER refuse_run").await;
+    time.advance(std::time::Duration::from_secs(240));
+    wait_until("the edit", || async {
+        open(&c, "applied")["name:com.example.one"].flags == 3 && !c.state.feeds.is_busy("applied")
+    })
+    .await;
+    assert_eq!(
+        alert_state(&c, &alert("applied")).await.as_deref(),
+        Some("resolved")
+    );
+    merge(&c, "applied", "imported.example.com\n").await;
+    assert_eq!(
+        (
+            runs(&c, "back").await,
+            open(&c, "back")["name:com.example.one"].flags
+        ),
+        (2, 1)
+    );
+}
+
+/// A stored file that cannot be read fails every time, so an edit that needs it is rejected, as a
+/// parser replay is, and not tried again by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_edit_whose_file_cannot_be_read_is_rejected() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "one.example.com\n".into();
+    create_feed(&c, feed_def("f", "exact")).await;
+    first_run(&c, "f").await;
+    let blob = newest_run(&c, "f").await["blob"].as_str().unwrap().to_string();
+    let gz = picket_core::blobs::path(&c.state.data_dir, &blob)
+        .unwrap()
+        .with_extension("gz");
+    assert!(gz.exists());
+    std::fs::write(&gz, b"not gzip").unwrap();
+    update_feed(&c, "f", feed_def("f", "subdomains")).await;
+    wait_until("the rejected edit", || async {
+        runs(&c, "f").await == 2 && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    let run = newest_run(&c, "f").await;
+    assert_eq!(
+        (&run["kind"], &run["status"], &run["gate"]),
+        (
+            &json!("reingest"),
+            &json!("rejected"),
+            &json!("source_unreadable")
+        ),
+        "{run}"
+    );
+    assert_eq!(open(&c, "f")["name:com.example.one"].flags, 1);
+}
+
 /// While an edit of how a feed is read waits, an import is refused and told why: the edit's own run,
 /// or taking the edit back, would close what it added. Taking the edit back loses nothing, and after
 /// each way the wait can end an import is taken and stays.
