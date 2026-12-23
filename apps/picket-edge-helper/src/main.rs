@@ -288,8 +288,8 @@ fn wait_redirects_gone(state_dir: &Path) -> anyhow::Result<()> {
     let b = Arc::new(RealBackend::new(state_dir.to_path_buf()));
     let deadline = std::time::Instant::now() + REDIRECTS_GONE;
     loop {
-        let left = Engine::new(b.clone(), Shared::new()).redirects_left();
-        if left == Ok(false) {
+        let left = Engine::new(b.clone(), Shared::new()).redirect_left();
+        if left == Ok(None) {
             return Ok(());
         }
         if std::time::Instant::now() >= deadline {
@@ -297,7 +297,11 @@ fn wait_redirects_gone(state_dir: &Path) -> anyhow::Result<()> {
                 "{}",
                 match left {
                     Err(e) => format!("can't tell whether UniFi still redirects DNS to the edge: {e}"),
-                    Ok(_) => "a NAT rule still redirects DNS to a port of this gateway".into(),
+                    Ok(rule) => format!(
+                        "a NAT rule still redirects DNS to a port of this gateway, the edge's or another \
+                         DNS server's: {}",
+                        rule.unwrap_or_default()
+                    ),
                 }
             );
         }
