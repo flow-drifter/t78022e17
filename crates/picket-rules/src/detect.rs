@@ -76,6 +76,21 @@ fn looks_binary(sample: &[u8]) -> bool {
     check.contains(&0)
 }
 
+/// Whether `sample` is UTF-8, but for a character split at its end, where the file was cut.
+fn is_utf8(sample: &[u8]) -> bool {
+    std::str::from_utf8(sample).map_or_else(|e| e.error_len().is_none(), |_| true)
+}
+
+/// Whether a sample that isn't UTF-8 can be a list with some text in another encoding, for the line
+/// scan to judge. Binary data has control characters, but for a PDF whose streams aren't compressed,
+/// and lists hardly ever have lines that start with `<`, as a web page does. The scan can't tell:
+/// Adblock reads most lines.
+fn is_legacy_text(text: &str) -> bool {
+    !text.trim_start().starts_with("%PDF-")
+        && !text.contains(|c: char| c.is_ascii_control() && !c.is_ascii_whitespace())
+        && !text.lines().any(|l| l.trim_start().starts_with('<'))
+}
+
 fn looks_html_or_xml(text: &str) -> bool {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     let prefix: String = trimmed.chars().take(64).collect();
@@ -200,6 +215,11 @@ fn is_comment_or_blank(line: &str) -> bool {
 #[derive(Default)]
 struct LineStats {
     adblock_header: bool,
+    /// Lines that aren't UTF-8. Each is an encoding error to the parsers, whatever it holds, so it
+    /// is no format's line and not among `rule_lines`.
+    unreadable: usize,
+    /// The other lines, comments among them, but for blank ones.
+    readable: usize,
     rule_lines: usize,
     suricata_ok: usize,
     hosts_ok: usize,
@@ -215,21 +235,6 @@ struct LineStats {
 impl LineStats {
     fn pct(&self, n: usize) -> usize {
         n.saturating_mul(100).checked_div(self.rule_lines).unwrap_or(0)
-    }
-}
-
-fn decode_sample_text(trimmed_bytes: &[u8]) -> Option<&str> {
-    let sample_len = trimmed_bytes.len().min(MAX_DETECT_BYTES);
-    let sample_slice = trimmed_bytes.get(..sample_len).unwrap_or(trimmed_bytes);
-    match std::str::from_utf8(sample_slice) {
-        Ok(s) => Some(s),
-        // Only trim an incomplete multi-byte UTF-8 sequence split at the sample cut; any actual
-        // invalid UTF-8 byte sequence (`error_len().is_some()`) or empty valid prefix is
-        // unrecognized (never `Empty`).
-        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => sample_slice
-            .get(..e.valid_up_to())
-            .and_then(|s| std::str::from_utf8(s).ok()),
-        Err(_) => None,
     }
 }
 
@@ -262,15 +267,14 @@ fn scan_line_stats<R: BufRead>(mut reader: R, max_rules: Option<usize>) -> io::R
     let mut s = LineStats::default();
     let mut buf = Vec::new();
     while max_rules.is_none_or(|m| s.rule_lines < m) {
-        let line = match read_bounded_line(&mut reader, &mut buf, DEFAULT_MAX_LINE_LEN)? {
+        match read_bounded_line(&mut reader, &mut buf, DEFAULT_MAX_LINE_LEN)? {
             ReadLine::Eof => break,
-            ReadLine::Line => std::str::from_utf8(&buf).ok(),
-            ReadLine::TooLong => None,
-        };
-        match line {
-            Some(line) => s.count(line.trim_start_matches('\u{feff}').trim()),
+            ReadLine::Line => match std::str::from_utf8(&buf) {
+                Ok(line) => s.count(line.trim_start_matches('\u{feff}').trim()),
+                Err(_) => s.unreadable = s.unreadable.saturating_add(1),
+            },
             // No format reads it.
-            None => s.rule_lines = s.rule_lines.saturating_add(1),
+            ReadLine::TooLong => s.rule_lines = s.rule_lines.saturating_add(1),
         }
     }
     Ok(s)
@@ -278,6 +282,9 @@ fn scan_line_stats<R: BufRead>(mut reader: R, max_rules: Option<usize>) -> io::R
 
 impl LineStats {
     fn count(&mut self, line: &str) {
+        if !line.is_empty() {
+            self.readable = self.readable.saturating_add(1);
+        }
         if let Some(fmt) = declared_format(line) {
             self.declared = Some(fmt);
         }
@@ -329,6 +336,10 @@ impl LineStats {
     }
 
     fn detection(&self) -> Detection {
+        // Not text, or no text to judge by: never `Empty`, which passes as any format.
+        if self.unreadable > self.readable || (self.unreadable > 0 && self.rule_lines == 0) {
+            return unrecognized();
+        }
         Detection {
             addresses_only: self.addresses > 0 && self.pct(self.addresses) >= 80,
             ..classify_line_stats(self)
@@ -420,10 +431,11 @@ fn sniff(sample: &[u8]) -> Sniffed {
     if sample.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') {
         return Sniffed::Json;
     }
-    match decode_sample_text(sample) {
-        Some(text) if !looks_html_or_xml(text) => Sniffed::Lines,
-        _ => Sniffed::Done(unrecognized()),
+    let text = String::from_utf8_lossy(sample);
+    if looks_html_or_xml(&text) || (!is_utf8(sample) && !is_legacy_text(&text)) {
+        return Sniffed::Done(unrecognized());
     }
+    Sniffed::Lines
 }
 
 /// Detects the format of a whole file: Adblock, Hosts, Plain, Suricata, a MISP warninglist, or an
@@ -839,6 +851,84 @@ mod tests {
         assert_eq!(detect_format(plain_with_header), plain_names());
         assert!(check_compatible(Format::Plain, plain_with_header).is_ok());
         assert!(check_compatible(Format::Adblock, plain_with_header).is_ok());
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_decide_the_format() {
+        let hosts = b"0.0.0.0 ads.example\n0.0.0.0 b.example\n";
+        let adblock = b"||ads.example^\n||b.example^\n";
+        let plain = b"ads.example\nb.example\n";
+        for (format, rules, want) in [
+            (Format::Hosts, &hosts[..], detected(Format::Hosts)),
+            (Format::Adblock, &adblock[..], detected(Format::Adblock)),
+            (Format::Plain, &plain[..], plain_names()),
+        ] {
+            // A Latin-1 comment, and a rule with a bad byte, which is no Adblock rule either.
+            for bad in [&b"# Andr\xe9\n"[..], b"||caf\xe9.example^\n"] {
+                let early = [bad, rules].concat();
+                // The same line after the bytes that are sniffed.
+                let late = [&rules.repeat(MAX_DETECT_BYTES / rules.len() + 1), bad].concat();
+                for file in [early, late] {
+                    assert_eq!(detect_format(&file), want, "{format:?} {bad:?}");
+                    assert_eq!(check_compatible(format, &file), Ok(()), "{format:?} {bad:?}");
+                }
+            }
+        }
+        // As many lines that can't be read as ones that can.
+        assert_eq!(
+            detect_format(b"# Andr\xe9\n0.0.0.0 ads.example\n"),
+            detected(Format::Hosts)
+        );
+        // A long header doesn't use up the lines a later file is checked on.
+        let long_header = [b"# Andr\xe9\n".repeat(300), hosts.repeat(MAX_SAMPLE_LINES)].concat();
+        assert_eq!(detect_format(&long_header), detected(Format::Hosts));
+        assert_eq!(check_compatible(Format::Hosts, &long_header), Ok(()));
+        // It does not let another format through.
+        assert!(check_compatible(Format::Hosts, b"# Andr\xe9\n||ads.example^\n||b.example^\n").is_err());
+    }
+
+    #[test]
+    fn a_character_split_at_the_end_of_the_sample_is_read_whole() {
+        // The two bytes of the `é` are on either side of the cut.
+        // Only a file that isn't UTF-8 is refused for a `<` line, and this one is UTF-8.
+        let mut file = b"0.0.0.0 ads.example\n".repeat(MAX_DETECT_BYTES / 20 - 1);
+        file.extend_from_slice(b"<br>\n");
+        file.extend_from_slice(b"# ");
+        file.resize(MAX_DETECT_BYTES - 1, b'x');
+        file.extend_from_slice("é\n0.0.0.0 b.example\n".as_bytes());
+        assert_eq!(detect_format(&file), detected(Format::Hosts));
+    }
+
+    #[test]
+    fn data_that_is_not_a_list_stays_unrecognized() {
+        let utf16: Vec<u8> = "\u{feff}0.0.0.0 ads.example\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let files: [&[u8]; 11] = [
+            &utf16,
+            // Compressed, with no NUL near its start.
+            b"BZh91AY&SY\xd8\x72\x01\x2f\x01\x57\x80\x10\nads.example\nb.example\n",
+            b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\nendobj\nstream\nx\x9c\x03\x12\nendstream\n%%EOF\n",
+            // One without control characters or lines that start with `<`.
+            b"\n%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Size 1 >>\n%%EOF\n",
+            b"<!DOCTYPE html>\n<title>Acc\xe8s refus\xe9</title>\n<p>403</p>\n",
+            b"\n <html><body>\xc9chec</body></html>\n",
+            b"<!-- cache -->\n<html>\n<title>Acc\xe8s refus\xe9</title>\n<p>403</p>\n",
+            // Mostly unreadable, with a line that would be a list by itself.
+            b"\xe9t\xe9\n\xe0 la\nads.example\n",
+            b"192.0.2.1\n\xff\n\xff\n",
+            // No rule to tell a format by.
+            b"# Andr\xe9\n",
+            b"# Andr\xe9\n# no entries today\n",
+        ];
+        for file in files {
+            let shown = String::from_utf8_lossy(file);
+            assert_eq!(detect_format(file), unrecognized(), "{shown}");
+            for format in [Format::Adblock, Format::Hosts, Format::Plain, Format::Suricata] {
+                assert!(check_compatible(format, file).is_err(), "{format:?} {shown}");
+            }
+        }
     }
 
     #[test]
