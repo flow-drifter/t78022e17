@@ -78,7 +78,8 @@ impl Sampler {
     }
 }
 
-/// Names that share no structure (the FST can't fold them away).
+/// Names that share no structure (the FST can't fold them away). They start differently, so they
+/// spread over the shards.
 fn names(seed: u64, n: usize) -> Vec<String> {
     let mut x = seed;
     (0..n)
@@ -86,7 +87,7 @@ fn names(seed: u64, n: usize) -> Vec<String> {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            format!("||p{seed}-{i}-{:016x}.example^", x)
+            format!("||{x:016x}-p{seed}-{i}.example^")
         })
         .collect()
 }

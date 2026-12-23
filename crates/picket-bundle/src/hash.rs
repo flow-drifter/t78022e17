@@ -2,9 +2,9 @@
 //!
 //! A domain key is a reversed name. Its hash is `xxh3_128(hash_seed, key)` with the top five bits
 //! replaced by those of the same hash over the key's start: the TLD and up to three bytes of the
-//! next label (see `start`). The low 64 bits feed the binary fuse filter and place a record in
-//! a page file, the top 8 bits of the high half index the 256-entry shard directory, and the whole
-//! 128 bits place keys in the overlays.
+//! next label (see `start`). The low 64 bits feed the binary fuse filter, the top 8 bits of the
+//! high half index the 256-entry shard directory, and the whole 128 bits place keys in the
+//! overlays.
 //!
 //! Names that start alike therefore share a shard, whose FST stores their common prefixes once.
 //! The three directory bits left to the whole key let a crowded start still split eight ways.
@@ -36,7 +36,7 @@ impl KeyHash {
         KeyHash((start & !WHOLE_KEY_BITS) | (whole & WHOLE_KEY_BITS))
     }
 
-    /// The low 64 bits: the filter's key and the page-file placement.
+    /// The low 64 bits: the filter's key.
     pub fn low64(self) -> u64 {
         halves(self.0).0
     }

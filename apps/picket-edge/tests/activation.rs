@@ -3508,9 +3508,10 @@ fn resharded_cold(
     (head, store)
 }
 
-/// Cold rules `c{i}.cold.demo` for `range`, and one hot rule.
+/// Cold rules `c{i}.cold` for `range`, which start differently and spread over the shards, and one
+/// hot rule.
 fn cold_lines(range: std::ops::Range<usize>) -> Vec<String> {
-    let mut v: Vec<String> = range.map(|i| format!("||c{i}.cold.demo^")).collect();
+    let mut v: Vec<String> = range.map(|i| format!("||c{i}.cold^")).collect();
     v.push("||hot.example^".into());
     v
 }
@@ -3541,6 +3542,17 @@ async fn a_cold_split_beside_unchanged_cold_shards_completes() {
     assert!(b1.head.cold_shard_dir.len() >= 3, "{:?}", b1.head.cold_shard_dir);
     let n = b1.head.cold_shards[0].shard;
     let (h2, s2) = split_cold(&b1, n);
+    // A name of the shard that splits.
+    let dir = picket_bundle::shard_dir::ShardDir::new(b1.head.cold_shard_dir.clone()).unwrap();
+    let moved = (0..48)
+        .find(|i| {
+            let key = picket_rules::name::reverse_dotted(&format!("c{i}.cold"));
+            dir.shard_of(picket_bundle::hash::KeyHash::of(
+                b1.head.hash_seed,
+                key.as_bytes(),
+            )) == n
+        })
+        .expect("a name in the shard");
     let kept = h2
         .cold_shards
         .iter()
@@ -3569,8 +3581,8 @@ async fn a_cold_split_beside_unchanged_cold_shards_completes() {
         "every shard under the new head"
     );
     drop(served);
-    for i in [0, 17, 47] {
-        assert!(blocked(&r, &format!("c{i}.cold.demo")).await, "c{i}.cold.demo");
+    for i in [0, 17, 47, moved] {
+        assert!(blocked(&r, &format!("c{i}.cold")).await, "c{i}.cold");
     }
     assert!(blocked(&r, "hot.example").await);
     r.shutdown().await;
@@ -3686,7 +3698,7 @@ async fn interrupted_cold_phases_keep_one_previous_half() {
     }
     assert_eq!(cold_depth(&r, "b"), 1, "one previous half, not one per phase");
     for i in [0, 30] {
-        assert!(blocked(&r, &format!("c{i}.cold.demo")).await, "c{i}.cold.demo");
+        assert!(blocked(&r, &format!("c{i}.cold")).await, "c{i}.cold");
     }
 
     core.with(|s| s.unavailable.remove(&held3));
@@ -3694,7 +3706,7 @@ async fn interrupted_cold_phases_keep_one_previous_half() {
     wait_head(&r, "b", &id3).await;
     assert_eq!(cold_depth(&r, "b"), 0, "settled");
     for i in [0, 30, 50, 63, 79] {
-        assert!(blocked(&r, &format!("c{i}.cold.demo")).await, "c{i}.cold.demo");
+        assert!(blocked(&r, &format!("c{i}.cold")).await, "c{i}.cold");
     }
     r.shutdown().await;
 }
@@ -3723,7 +3735,7 @@ async fn a_cold_merge_after_an_interrupted_activation_names_the_version_still_se
     // The second version drops a name of the upper sibling; that shard's delta stays withheld.
     let gone = (0..48)
         .find(|i| {
-            let key = picket_rules::name::reverse_dotted(&format!("c{i}.cold.demo"));
+            let key = picket_rules::name::reverse_dotted(&format!("c{i}.cold"));
             dir.shard_of(KeyHash::of(b1.head.hash_seed, key.as_bytes())) == hi.shard
         })
         .expect("a name in the shard");
@@ -3794,7 +3806,7 @@ async fn a_cold_merge_after_an_interrupted_activation_names_the_version_still_se
         "the third stops after its cold merge: {:#?}",
         events(&core, "activation_failed")
     );
-    let name = format!("c{gone}.cold.demo");
+    let name = format!("c{gone}.cold");
     assert!(
         blocked(&r, &name).await,
         "the first version's half still blocks it"
@@ -8405,16 +8417,8 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    let mut lines: Vec<String> = (0..48).map(|i| format!("||c{i}.demo^")).collect();
-    lines.push("||hot.example^".into());
-    let place = |k: &str, _: picket_rules::Flags| {
-        if k.starts_with("demo.c") {
-            picket_rules::compile::Part::Cold
-        } else {
-            picket_rules::compile::Part::Hot
-        }
-    };
-    let b1 = build_sharded("b", &str_refs(&lines), Some(&place), 8);
+    let lines = cold_lines(0..48);
+    let b1 = build_sharded("b", &str_refs(&lines), Some(&cold_if(&["cold"])), 8);
     assert!(b1.head.cold_shards.len() >= 3, "{:?}", b1.head.cold_shard_dir);
     let n = b1.head.cold_shards[0].shard;
     let (h2, s2) = split_cold(&b1, n);
@@ -8423,7 +8427,7 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
     let label = (0..48)
         .map(|i| format!("c{i}"))
         .find(|c| {
-            let key = picket_rules::name::reverse_dotted(&format!("{c}.demo"));
+            let key = picket_rules::name::reverse_dotted(&format!("{c}.cold"));
             dir.shard_of(KeyHash::of(b1.head.hash_seed, key.as_bytes())) == n
         })
         .expect("a key in the shard");
@@ -8444,7 +8448,7 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
     assert_eq!(old.len(), 1, "only the split shard's page file goes: {old:?}");
     let readable = || {
         let pages = held.bundles.pages.as_deref().expect("a page reader");
-        let x = held.bundles.bundles["b"].lookup_cold_labels(&[label.as_bytes(), b"demo".as_slice()], pages);
+        let x = held.bundles.bundles["b"].lookup_cold_labels(&[label.as_bytes(), b"cold".as_slice()], pages);
         x.matched.is_some() && !x.failed
     };
     assert!(readable(), "read before the split");
@@ -8464,7 +8468,7 @@ async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_befor
         wait_until(T, || r.edge.bundles.pages.get(&old[0]).is_none()).await,
         "unregistered once freed"
     );
-    assert!(blocked(&r, &format!("{label}.demo")).await);
+    assert!(blocked(&r, &format!("{label}.cold")).await);
     r.shutdown().await;
 }
 

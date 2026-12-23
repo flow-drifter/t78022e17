@@ -1306,7 +1306,7 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
         let kv = keys.build(&core, B, false);
         let mut ops = Vec::new();
         for i in 0..2000usize {
-            let k = format!("com.op20.host{i:04}");
+            let k = format!("com.{i:04}.op20");
             let h = KeyHash::of(seed, k.as_bytes());
             let s = dir20.shard_of(h);
             ops.push(Op {
@@ -1318,6 +1318,12 @@ fn tiered_compaction_scan_counts_and_safety_guards() {
                 rank_at: None,
             });
         }
+        let touched: BTreeSet<u32> = ops.iter().filter_map(|o| o.new).map(|n| n.1).collect();
+        assert!(
+            touched.len() > 16,
+            "more than one window of shards: {}",
+            touched.len()
+        );
         kv.write(&ops).unwrap();
         assert_eq!(kv.rich_values().unwrap().len(), 2000);
         let mut changes_total = 0usize;

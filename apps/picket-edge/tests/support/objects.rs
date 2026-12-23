@@ -120,7 +120,8 @@ pub const VERDICT_NAMES: [&str; 2] = ["map.demo", "news.demo"];
 /// of the two before it.
 pub const PAD_DRAWS: u64 = 3;
 
-/// `n` names no query asks, as block rules, a fresh draw.
+/// `n` names no query asks, as block rules, a fresh draw. They start differently, so they spread
+/// over the shards.
 fn names(rng: &mut Rng, name: &str, n: u64) -> Vec<String> {
     let mut x = rng.next();
     (0..n)
@@ -128,7 +129,7 @@ fn names(rng: &mut Rng, name: &str, n: u64) -> Vec<String> {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            format!("||p{i}-{:012x}.pad-{name}.demo^", x >> 16)
+            format!("||p{i}.{:012x}.pad-{name}^", x >> 16)
         })
         .collect()
 }
