@@ -1001,7 +1001,7 @@ async fn mixed_format_imports_are_reconciled_by_the_next_full_download() {
 /// 2. Missing newest source blob never promotes an older source download to `Listing::Full`.
 /// 3. Dropped-and-refreshed imports keep original `first_seen_at` without expiry and adopt the
 ///    new `first_seen_at` after expiry closes the entry.
-/// 4. No-op/empty imports and post-expiry empty stores do not spuriously mark a view mixed.
+/// 4. A no-op import does not mark a view mixed, and none is taken while an edit is unread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing_lifetime() {
     use picket_core::feeds::testkit;
@@ -1040,6 +1040,20 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
                 runs(c, feed).await == want_runs && !c.state.feeds.is_busy(feed)
             })
             .await;
+        }
+    };
+    let refused = |feed: &'static str| {
+        let c = &c;
+        async move {
+            let before = runs(c, feed).await;
+            let r = ui(c, Method::POST, &format!("/feeds/{feed}/import?mode=merge"))
+                .header("content-type", "text/plain")
+                .body("fresh.example\n")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::CONFLICT, "{feed}");
+            assert_eq!(runs(c, feed).await, before, "{feed}");
         }
     };
     let rebuild = |feed: &'static str, want_runs: i64| {
@@ -1299,8 +1313,8 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
         "empty import under B must not cause a later A download to wipe A aggregate entries"
     );
 
-    // 4b. Importing under setting B after `Expire` emptied the store must not mark mixed even
-    // when `latest_applied` still records the pre-expiry non-zero total.
+    // 4b. An import under setting B is refused while the file was read with A, also when `Expire`
+    // emptied the store: a later download with A would replace it.
     let mut exp_def = json!({
         "id": "exp-empty",
         "name": "Expire Empty",
@@ -1329,8 +1343,7 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     })
     .await;
     assert!(open_snapshot("exp-empty").is_empty());
-    // Gate the empty source re-ingest so `latest_applied` remains Run 2 (`exact`, total = 1)
-    // while the live store has `open = 0`.
+    // Gate the empty source re-ingest, so the file stays read as `exact`.
     exp_def["format_options"] = json!({"domains_as": "subdomains"});
     exp_def["update_gates"] = json!({"min_entries": 1});
     update_feed(&c, "exp-empty", exp_def).await;
@@ -1340,42 +1353,10 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
             && !c.state.feeds.is_busy("exp-empty")
     })
     .await;
-    import("exp-empty", "fresh.example\n", 5).await;
-    let (_, export, _, _) = visible(&c, "exp-empty").await;
-    assert!(export["feed"].get("mixed_format_settings").is_none());
+    refused("exp-empty").await;
 
-    // 5a. A no-op Plain import after a rejected MISP -> Plain edit preserves the MISP list type.
-    set_body(
-        "/misp-noop.json",
-        Some(r#"{"name":"cidr","type":"cidr","list":["203.0.113.0/24"]}"#),
-    );
-    let mut misp_def = json!({
-        "id": "misp-noop",
-        "name": "MISP Noop",
-        "provider": "http",
-        "provider_config": {"url": format!("https://{HOST}/misp-noop.json")},
-        "format": "misp-warninglist",
-        "modes": {"ip": {"mode": "aggregate"}},
-        "update_gates": {"max_parse_error_ratio": 0.0}
-    });
-    create_feed(&c, misp_def.clone()).await;
-    first_run(&c, "misp-noop").await;
-    misp_def["format"] = json!("plain");
-    misp_def["format_options"] = json!({"domains_as": "exact"});
-    update_feed(&c, "misp-noop", misp_def).await;
-    wait_until("rejected plain reingest of MISP blob", || async {
-        runs(&c, "misp-noop").await == 2
-            && newest_run(&c, "misp-noop").await["gate"] == "parse_errors"
-            && !c.state.feeds.is_busy("misp-noop")
-    })
-    .await;
-    import("misp-noop", "", 3).await;
-    let (_, export, _, _) = visible(&c, "misp-noop").await;
-    assert_eq!(export["feed"]["format"], "misp-warninglist");
-    assert_eq!(export["feed"]["misp_type"], "cidr");
-
-    // 5b. Missing newest source blob must prevent `blob_to_reingest` from falling back to an
-    // older D1 blob (whether for a settings change or mixed-settings reconciliation).
+    // 5a. Missing newest source blob must prevent `blob_to_reingest` from falling back to an
+    // older D1 blob. No import is taken either: the next download replaces what it added.
     set_body("/old-src.txt", Some("||d1.example^\n"));
     let mut old_src_def = json!({
         "id": "mix-old-src",
@@ -1415,7 +1396,7 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
     })
     .await;
     assert_eq!(runs(&c, "mix-old-src").await, 2);
-    import("mix-old-src", "imp.example\n", 3).await;
+    refused("mix-old-src").await;
     // Return to `adblock` with `strict_hostnames: true` (differing from D1's params too):
     // D2's blob is missing, so re-ingest must still not fall back to D1 and wipe `d2.example`.
     old_src_def["format"] = json!("adblock");
@@ -1426,13 +1407,13 @@ async fn a_rebuild_respects_import_eligibility_missing_head_blob_and_pre_listing
         c.state.feeds.config_seen().get() >= gen_after && !c.state.feeds.is_busy("mix-old-src")
     })
     .await;
-    assert_eq!(runs(&c, "mix-old-src").await, 3);
+    assert_eq!(runs(&c, "mix-old-src").await, 2);
     assert!(
         open_snapshot("mix-old-src").iter().any(|r| r.0 == "example.d2"),
         "D2 entry must not be wiped by older D1 blob"
     );
 
-    // 5c. Pre-listing `first_seen_at` survives when the listing repeats an import's identical blob,
+    // 5b. Pre-listing `first_seen_at` survives when the listing repeats an import's identical blob,
     // and resets when an expiry closed an earlier lifetime of the same blob.
     create_feed(
         &c,
