@@ -80,6 +80,7 @@ pub const KEYS: &[&str] = &[
     "safety_checks.security",
     "safety_checks.privacy",
     "safety_checks.mixed",
+    "safety_checks.major_sites",
 ];
 
 /// Sections stored per field that `null` resets whole in a patch (`{"crosscheck": null}`): the
@@ -584,7 +585,7 @@ impl AlertsSettings {
     }
 }
 
-/// Global safety-check reference bundles per feed category.
+/// Global safety checks: the reference bundles per feed category, and the major sites.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SafetyChecksSettings {
@@ -597,6 +598,10 @@ pub struct SafetyChecksSettings {
     /// Reference bundles checked against `mixed` feeds (unassigned or in block bundles).
     #[schemars(extend("x-picket-ref" = "bundle"))]
     pub mixed: Vec<String>,
+    /// Raise an alert when a feed of a block bundle blocks a site much of the web needs, such as
+    /// `google.com` or names below `gstatic.com`, by any of its rules. Default true. It changes no
+    /// decision.
+    pub major_sites: bool,
 }
 
 impl Default for SafetyChecksSettings {
@@ -605,6 +610,7 @@ impl Default for SafetyChecksSettings {
             security: vec!["warn-common".into()],
             privacy: Vec::new(),
             mixed: Vec::new(),
+            major_sites: true,
         }
     }
 }

@@ -642,6 +642,25 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
         more: 0,
       },
     });
+    const guardrailMajor = makeDetail({
+      id: 138,
+      kind: "bundle_guardrail",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      feed: "f-block",
+      title: "Feed f-block in bundle b-main blocks major sites: google.com, *.gstatic.com",
+      details: {
+        warning: "major_site",
+        bundle: "b-main",
+        feed: "f-block",
+        count: 2,
+        sites: [
+          { name: "google.com", rule: "||goo*le.com^", line: 7 },
+          { name: "*.gstatic.com", rule: "||gstatic.com^", line: null },
+        ],
+      },
+    });
     const guardrailPatterns = makeDetail({
       id: 136,
       kind: "bundle_guardrail",
@@ -685,6 +704,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
             guardrailCancel.alert,
             guardrailPatterns.alert,
             guardrailShards.alert,
+            guardrailMajor.alert,
           ],
           next_cursor: null,
         },
@@ -696,6 +716,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       { method: "GET", path: "/alerts/135", body: guardrailCancel },
       { method: "GET", path: "/alerts/136", body: guardrailPatterns },
       { method: "GET", path: "/alerts/137", body: guardrailShards },
+      { method: "GET", path: "/alerts/138", body: guardrailMajor },
       {
         method: "GET",
         path: "/bundles/b-main/cancellations",
@@ -740,6 +761,11 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       },
     ]);
 
+    renderLive("/alerts/138");
+    expect(await screen.findByText("||goo*le.com^")).toBeInTheDocument();
+    expect(screen.getByText("*.gstatic.com")).toBeInTheDocument();
+
+    cleanup();
     renderLive("/alerts/131");
     expect(await screen.findByText("rule count exceeded shard budget")).toBeInTheDocument();
     expect(screen.getByText("Previous published bundle version retained")).toBeInTheDocument();

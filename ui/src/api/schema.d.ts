@@ -9907,9 +9907,15 @@ export type SafetyCheck = {
 };
 
 /**
- * Global safety-check reference bundles per feed category.
+ * Global safety checks: the reference bundles per feed category, and the major sites.
  */
 export type SafetyChecksSettings = {
+    /**
+     * Raise an alert when a feed of a block bundle blocks a site much of the web needs, such as
+     * `google.com` or names below `gstatic.com`, by any of its rules. Default true. It changes no
+     * decision.
+     */
+    major_sites?: boolean;
     /**
      * Reference bundles checked against `mixed` feeds (unassigned or in block bundles).
      */
@@ -10499,9 +10505,15 @@ export type SettingsPatch = {
         short_term?: Duration | null;
     };
     /**
-     * Global safety-check reference bundles per feed category.
+     * Global safety checks: the reference bundles per feed category, and the major sites.
      */
     safety_checks?: {
+        /**
+         * Raise an alert when a feed of a block bundle blocks a site much of the web needs, such as
+         * `google.com` or names below `gstatic.com`, by any of its rules. Default true. It changes no
+         * decision.
+         */
+        major_sites?: boolean | null;
         /**
          * Reference bundles checked against `mixed` feeds (unassigned or in block bundles).
          */

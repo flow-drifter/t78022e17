@@ -28,9 +28,10 @@ import { mapWriteError } from "./write-feedback";
 
 const CATEGORIES = ["security", "privacy", "mixed"] as const;
 export type SafetyCategory = (typeof CATEGORIES)[number];
-export type SafetyDraft = Partial<Record<SafetyCategory, string[] | null>>;
+export type SafetyDraft = Partial<Record<SafetyCategory, string[] | null>> & { major_sites?: boolean | null };
 
-export const SAFETY_SETTING_PATHS: readonly string[] = CATEGORIES.map((cat) => `safety_checks.${cat}`);
+const MAJOR_SITES = "safety_checks.major_sites";
+export const SAFETY_SETTING_PATHS: readonly string[] = [...CATEGORIES.map((cat) => `safety_checks.${cat}`), MAJOR_SITES];
 
 const DEFAULT_SAFETY: Record<SafetyCategory, readonly string[]> = {
   security: ["warn-common"],
@@ -75,8 +76,14 @@ export function isSafetyCategoryOverridden(
   return stored.has(`safety_checks.${cat}`);
 }
 
+/** Whether `safety_checks.major_sites` has a value of its own, with the draft applied. */
+function isMajorSitesOverridden(draft: SafetyDraft, stored: ReadonlySet<string>): boolean {
+  return draft.major_sites === undefined ? stored.has(MAJOR_SITES) : draft.major_sites !== null;
+}
+
 export function countSafetyOverrides(draft: SafetyDraft, stored: ReadonlySet<string>): number {
-  return CATEGORIES.filter((cat) => isSafetyCategoryOverridden(draft, stored, cat)).length;
+  const major = isMajorSitesOverridden(draft, stored) ? 1 : 0;
+  return CATEGORIES.filter((cat) => isSafetyCategoryOverridden(draft, stored, cat)).length + major;
 }
 
 function categoryBaselineLabel(cat: SafetyCategory, references: readonly BundleDef[]): string {
@@ -237,12 +244,13 @@ function buildSafetySettingsPatch(
   savedCfg: SafetyChecksSettings | undefined,
   stored: ReadonlySet<string>,
 ): Record<string, unknown> {
-  const safety_checks: Record<string, string[] | null> = {};
+  const safety_checks: Record<string, string[] | boolean | null> = {};
   for (const cat of CATEGORIES) {
     if (!isSafetyCategoryDirty(draft, savedCfg, stored, cat)) continue;
     const val = draft[cat];
     safety_checks[cat] = val === null ? null : (val ?? readCategoryRefs(savedCfg, cat));
   }
+  if (draft.major_sites !== undefined) safety_checks.major_sites = draft.major_sites;
   return { safety_checks };
 }
 
@@ -350,18 +358,39 @@ export function LiveSafetySettingsSection({
   };
   const isDirty = (cat: SafetyCategory) => hasSettings && isSafetyCategoryDirty(draft, savedCfg, stored, cat);
   const isOverridden = (cat: SafetyCategory) => isSafetyCategoryOverridden(draft, stored, cat);
-  const dirty = CATEGORIES.some((cat) => isDirty(cat));
+  // The draft holds it only while it differs from what is saved.
+  const majorDirty = hasSettings && draft.major_sites !== undefined;
+  const majorOn = draft.major_sites === undefined ? (savedCfg?.major_sites ?? true) : (draft.major_sites ?? true);
+  const majorVisible = !overridesOnly || isMajorSitesOverridden(draft, stored) || majorDirty;
+  const dirty = majorDirty || CATEGORIES.some((cat) => isDirty(cat));
   const visibleCategories = CATEGORIES.filter((cat) => !overridesOnly || isOverridden(cat) || isDirty(cat));
 
-  function updateCategoryDraft(cat: SafetyCategory, nextVal: string[] | null | undefined) {
-    if (!hasSettings) return;
+  function clearErrors(fieldKey: string) {
     conflictReload.clearReloadError();
     setStaleConflict(null);
     setSaveError("");
-    const fieldKey = `safety_checks.${cat}`;
     setFieldErrors((prev) =>
       prev[fieldKey] ? Object.fromEntries(Object.entries(prev).filter(([k]) => k !== fieldKey)) : prev,
     );
+  }
+
+  function putDraft(next: SafetyDraft) {
+    replaceDraft(next);
+    if (Object.keys(next).length === 0) setPinnedVersion(null);
+    else if (pinnedVersion === null && settingsQuery.data?.version) setPinnedVersion(settingsQuery.data.version);
+  }
+
+  function updateMajorSites(nextVal: boolean | null) {
+    if (!hasSettings) return;
+    clearErrors(MAJOR_SITES);
+    const { major_sites: _, ...next }: SafetyDraft = draft;
+    const same = nextVal === null ? !stored.has(MAJOR_SITES) : nextVal === (savedCfg?.major_sites ?? true);
+    putDraft(same ? next : { ...next, major_sites: nextVal });
+  }
+
+  function updateCategoryDraft(cat: SafetyCategory, nextVal: string[] | null | undefined) {
+    if (!hasSettings) return;
+    clearErrors(`safety_checks.${cat}`);
     const next: SafetyDraft = { ...draft };
     const saved = readCategoryRefs(savedCfg, cat);
     if (nextVal === undefined || (Array.isArray(nextVal) && sameList(nextVal, saved))) {
@@ -369,10 +398,7 @@ export function LiveSafetySettingsSection({
     } else {
       next[cat] = nextVal;
     }
-    replaceDraft(next);
-    const hasPending = CATEGORIES.some((c) => Object.hasOwn(next, c));
-    if (!hasPending) setPinnedVersion(null);
-    else if (pinnedVersion === null && settingsQuery.data?.version) setPinnedVersion(settingsQuery.data.version);
+    putDraft(next);
   }
 
   function toggleRef(cat: SafetyCategory, refId: string) {
@@ -424,7 +450,7 @@ export function LiveSafetySettingsSection({
 
   const hasAlertsOrErrors =
     incompleteAlerts.length > 0 || settingsQuery.isError || bundlesQuery.isError || refFindingsQuery.isError;
-  if (overridesOnly && visibleCategories.length === 0 && !dirty && !hasAlertsOrErrors) {
+  if (overridesOnly && visibleCategories.length === 0 && !majorVisible && !dirty && !hasAlertsOrErrors) {
     return null;
   }
 
@@ -507,6 +533,33 @@ export function LiveSafetySettingsSection({
             />
           );
         })}
+        {majorVisible && (
+          <InheritedField
+            label="Major sites"
+            description="Raise an alert when a feed of a block bundle blocks a site much of the web needs, such as google.com, or what loads from below gstatic.com, by a name, a wildcard or a regex. It changes no answer."
+            baseline="On"
+            reset={
+              draft.major_sites !== null && (stored.has(MAJOR_SITES) || majorDirty) ? () => updateMajorSites(null) : undefined
+            }
+          >
+            {draft.major_sites === null && <small className="muted">Resetting to Picket default (On)</small>}
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={majorOn}
+                disabled={!hasSettings}
+                data-unsaved={majorDirty ? "true" : undefined}
+                onChange={() => updateMajorSites(!majorOn)}
+              />
+              <span>Warn when a feed blocks a major site</span>
+            </label>
+            {fieldErrors[MAJOR_SITES] && (
+              <span className="field-error" role="alert">
+                {fieldErrors[MAJOR_SITES]}
+              </span>
+            )}
+          </InheritedField>
+        )}
       </InlineEdit>
 
       <ReferenceFindingsSection

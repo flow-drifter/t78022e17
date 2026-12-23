@@ -302,14 +302,16 @@ pub fn probe_matches(rule: &Rule) -> Option<usize> {
     Some(n)
 }
 
-/// The public-suffix guardrail: returns `Some(true)` if `rule` blocks an ICANN public suffix below
-/// the top level, `Some(false)` for a private-section public suffix, or `None` otherwise.
-/// Not a broad block.
+/// The public-suffix guardrail: returns `Some(true)` if `rule` blocks the names below an ICANN public
+/// suffix that is itself below the top level, `Some(false)` for a private-section public suffix, or
+/// `None` otherwise. Not a broad block. A block of the suffix alone, as a bare `biz.id` is, blocks one
+/// name.
 pub fn public_suffix_below_tld_section<F: Fn(&RuleName) -> Option<bool>>(
     rule: &Rule,
     suffix_section: F,
 ) -> Option<bool> {
-    if rule.kind != Kind::Name || rule.is_exception() || !rule.flags.intersects(Flags::ALL_BLOCK) {
+    let below = rule.flags.intersects(Flags::ALL_SUBS);
+    if rule.kind != Kind::Name || rule.is_exception() || !rule.flags.intersects(Flags::ALL_BLOCK) || !below {
         return None;
     }
     let name = rule.name()?;
@@ -518,6 +520,8 @@ mod tests {
         assert!(!blocks_public_suffix_below_tld(&rule("||x.duckdns.org^"), psl));
         assert!(!blocks_public_suffix_below_tld(&rule("@@||duckdns.org^"), psl));
         assert!(!blocks_public_suffix_below_tld(&rule("||org^"), psl));
+        assert!(!blocks_public_suffix_below_tld(&rule("co.uk"), psl), "one name");
+        assert!(blocks_public_suffix_below_tld(&rule("*.co.uk^"), psl));
 
         let section = |n: &RuleName| match n.as_str() {
             "com.au" | "co.uk" => Some(true),

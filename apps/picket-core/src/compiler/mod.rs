@@ -64,6 +64,7 @@ pub mod compile;
 pub mod guard;
 pub mod ipfold;
 pub mod keyset;
+pub mod major;
 pub mod publication;
 pub mod retention;
 pub mod rich_cut;
@@ -1046,7 +1047,7 @@ fn spawn_config_watch(
                     })
                     .unwrap_or(false);
                 if changed {
-                    warn::pairing_changed(&cx, d).await;
+                    warn::pairing_changed(&cx, d, model.settings.safety_checks.major_sites).await;
                 }
             }
             cx.compiler.saw_config(generation);

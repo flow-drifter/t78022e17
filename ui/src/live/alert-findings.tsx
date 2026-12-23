@@ -1419,6 +1419,35 @@ function buildGuardrailFacts(
   return genericGuardrailFacts(warning, d, flagged);
 }
 
+/** The major sites a feed blocks, each with a rule that does. */
+function MajorSites({ sites }: Readonly<{ sites: unknown }>) {
+  const rows = (Array.isArray(sites) ? sites : []).map(asRecord).flatMap((site) => {
+    const name = strVal(site, "name");
+    if (!name) return [];
+    const line = numVal(site, "line");
+    return [
+      {
+        label: escapeControl(name),
+        value: (
+          <>
+            <code>{escapeControl(strVal(site, "rule") ?? "")}</code>
+            {line !== undefined && ` (line ${fmt(line)})`}
+          </>
+        ),
+      },
+    ];
+  });
+  return (
+    <Section title="Major sites blocked">
+      <FactList rows={rows} />
+      <p className="under">
+        *.name stands for the names below it in general. To unblock one, add an exception for it to an allow bundle, or
+        to the feed itself if you write it. If the blocks are meant, turn off the warning under Settings, Safety checks.
+      </p>
+    </Section>
+  );
+}
+
 export function BundleGuardrailSection({
   alert,
   kindInfo,
@@ -1452,6 +1481,7 @@ export function BundleGuardrailSection({
         <BundleCancellations key={alert.id} alert={alert} unsupported={isUnsupportedException} />
       )}
       {isPublicSuffix && <PublicSuffixGuardrail key={alert.id} alert={alert} flagged={flagged} />}
+      {warning === "major_site" && <MajorSites sites={d.sites} />}
       <Section
         title={warning === "patterns_over_budget" ? "Pattern admission" : "Bundle guardrail"}
         action={

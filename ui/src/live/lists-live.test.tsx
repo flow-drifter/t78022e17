@@ -1023,6 +1023,13 @@ describe("live #1001, #1002, and #1003 console flows", () => {
         safety_checks: { privacy: ["warn-common"] },
       });
     });
+
+    fireEvent.click(await screen.findByLabelText("Warn when a feed blocks a major site"));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/settings");
+      expect(puts.at(-1)?.body).toEqual({ safety_checks: { major_sites: false } });
+    });
   });
 
   it("sends mode=replace for replacement imports and non-JSON file media type for MISP warninglists (#1001)", async () => {

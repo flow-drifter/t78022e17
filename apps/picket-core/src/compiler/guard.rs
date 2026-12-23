@@ -280,6 +280,8 @@ pub struct Findings {
     pub cancel_coverage: Coverage,
     /// Aggregate conditions: dedupe key → the alert to raise (`None`: resolve).
     pub conditions: BTreeMap<String, Option<RaiseSpec>>,
+    /// The major sites each feed blocks ([`super::major`]).
+    pub major_sites: super::major::Found,
 }
 
 impl Findings {
@@ -360,6 +362,7 @@ fn may_be_broad(kind: Kind, key: &str, f: Flags, blocks: bool) -> bool {
             let tld = !key.contains('.') && f.intersects(Flags::ALL_SUBS);
             let psl = blocks
                 && f.intersects(Flags::ALL_BLOCK)
+                && f.intersects(Flags::ALL_SUBS)
                 && key.contains('.')
                 && is_public_suffix_candidate(&reverse_dotted(key));
             tld || psl
@@ -1994,6 +1997,7 @@ pub fn apply(
             }
         }
     }
+    super::major::apply(tx, alerts, bundle, &findings.major_sites, now, ch)?;
     apply_public_suffix(
         tx,
         &mut cancelled,
@@ -2776,7 +2780,7 @@ pub fn retire_build_warnings(
     for key in broad.into_iter().chain(aggregates).chain(others) {
         alerts.resolve_in(tx, &key, Some(&detail), ch)?;
     }
-    Ok(())
+    super::major::retire(tx, alerts, bundle, &detail, ch)
 }
 
 /// An aggregate `bundle_guardrail` condition for `bundle` (raised with `detail` when `on`).
