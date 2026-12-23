@@ -286,12 +286,23 @@ fn decide(ctx: &ReconcileCtx<'_>, mac: &str, devices: &[WDevice]) -> Step {
     }
 }
 
-/// Notes how a check ended. A failure to save it is only logged: the next save has it too.
+/// Notes how a check ended. A record is dropped only once that is saved: until then the next check
+/// finds the guard gone and tries again. For anything else a failed save is only logged, since the
+/// next one has it too and a restart in between loses no more than a few counted checks.
 fn record(ctx: &mut ReconcileCtx<'_>, mac: &str, found: Found, counts: bool) {
     if let Found::Removed = found {
         tracing::info!(mac = %mac, "removed picket-unifi-guard from an AP that is no target any more");
-        ctx.deploy_state.by_mac.remove(mac);
-    } else if let Some(rec) = ctx.deploy_state.by_mac.get_mut(mac)
+        let mut next = ctx.deploy_state.clone();
+        next.by_mac.remove(mac);
+        match next.save(ctx.state_path) {
+            Ok(()) => *ctx.deploy_state = next,
+            Err(e) => {
+                tracing::warn!(error = %crate::diag::cap_chain(&e), "saving former AP guard targets failed");
+            }
+        }
+        return;
+    }
+    if let Some(rec) = ctx.deploy_state.by_mac.get_mut(mac)
         && let Some(former) = &mut rec.former
     {
         let one = u32::from(counts);
@@ -486,6 +497,28 @@ mod tests {
         assert_eq!(h.try_with(&changed, true).await, [token]);
         assert_eq!(h.left_behind(), None);
         assert!(h.saved().by_mac.is_empty());
+    }
+
+    /// Else a restart would bring the record back without the host key that reaches its AP.
+    #[tokio::test]
+    async fn a_removal_that_cannot_be_saved_keeps_the_record_for_the_next_check() {
+        let (mut h, target) = left_out().await;
+        let changed = [device(|d| d.model = "U6-Pro".into())];
+        // A directory in its place: the save's rename fails.
+        std::fs::remove_file(&h.state_path).unwrap();
+        std::fs::create_dir(&h.state_path).unwrap();
+        assert_eq!(h.try_with(&changed, true).await.len(), 1);
+        h.targets(&[]).await;
+        assert!(h.deploy_state.by_mac.contains_key(&target.mac));
+        assert!(
+            std::fs::read_to_string(&h.known_hosts)
+                .unwrap()
+                .contains("ssh-ed25519")
+        );
+
+        std::fs::remove_dir(&h.state_path).unwrap();
+        assert_eq!(h.try_with(&changed, true).await.len(), 1);
+        assert!(h.saved().by_mac.is_empty() && h.deploy_state.by_mac.is_empty());
     }
 
     #[tokio::test]
