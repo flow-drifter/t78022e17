@@ -260,6 +260,10 @@ struct FeedRt {
     /// Reads the accepted file again when the feed is free, if its settings or core's parser ask
     /// for it ([`Feeds::maybe_reingest`]).
     pending_reingest: bool,
+    /// When that is looked at again, after the run could not be queued or failed.
+    reread_at: Option<tokio::time::Instant>,
+    /// How long it waited last after the run for an edit failed; `None` while that edit's has not.
+    reread_wait: Option<Duration>,
     /// The feed's busy with a parser replay ([`replay`]), queued or running, and its bundles wait
     /// for how it ends.
     replaying: bool,
@@ -1582,16 +1586,46 @@ impl Feeds {
         cx.compiler.feed_settled(&cx, feed);
     }
 
-    /// Looks at the feed again in [`REPLAY_RETRY`]: nothing else asks before the next start.
-    fn reingest_later(&self, state: &SharedState, feed: &str) {
+    /// Looks at the feed again after `wait`: nothing else asks before the next start. A later call
+    /// takes the place of an earlier one.
+    fn reingest_later(&self, state: &SharedState, feed: &str, wait: Duration) {
         let (s, f) = (state.clone(), feed.to_string());
-        let at = self.clock.instant() + REPLAY_RETRY;
-        tokio::spawn(async move {
-            tokio::select! {
-                () = s.shutdown.cancelled() => {}
-                () = s.clock.sleep_until(at) => s.feeds.maybe_reingest(&s, &f).await,
+        let at = self.clock.instant() + wait;
+        self.with(|i| {
+            if let Some(f) = i.feeds.get_mut(feed) {
+                f.reread_at = Some(at);
             }
         });
+        tokio::spawn(async move {
+            tokio::select! {
+                () = s.shutdown.cancelled() => return,
+                () = s.clock.sleep_until(at) => {}
+            }
+            let due = s
+                .feeds
+                .with(|i| i.feeds.get_mut(&f)?.reread_at.take_if(|t| *t == at))
+                .flatten();
+            if due.is_some() {
+                s.feeds.maybe_reingest(&s, &f).await;
+            }
+        });
+    }
+
+    /// The run that reads the feed's file with its edited settings failed: it is tried again, after
+    /// a longer wait each time, so one that always fails costs little. True when it has failed
+    /// before for this edit.
+    pub(crate) fn reingest_failed(&self, state: &SharedState, feed: &str) -> bool {
+        let last = self
+            .with(|i| {
+                let f = i.feeds.get_mut(feed)?;
+                let last = f.reread_wait;
+                f.reread_wait = Some(last.map_or(REREAD_RETRY, |w| (w * 2).min(REREAD_RETRY_MAX)));
+                Some((last, f.reread_wait?))
+            })
+            .flatten();
+        let Some((last, wait)) = last else { return false };
+        self.reingest_later(state, feed, wait);
+        last.is_some()
     }
 
     /// Looks at whether the feed's accepted file must be read again once its job in progress
@@ -1673,7 +1707,7 @@ impl Feeds {
             }
             tracing::warn!(feed = %feed, "the heavy lane is full; the feed's run waits for its next check");
             if reread {
-                self.reingest_later(state, feed);
+                self.reingest_later(state, feed, REREAD_RETRY);
             }
             // A manual feed has no next scheduled check: its run is tried again in a minute.
             self.retry_manual(feed, self.clock.now() + jiff::SignedDuration::from_mins(1));
@@ -1881,7 +1915,7 @@ impl Feeds {
             .unwrap_or_else(|e| {
                 tracing::warn!(feed = %feed, error = %format!("{e:#}"),
                     "cannot tell whether the feed's file must be read again");
-                self.reingest_later(state, feed);
+                self.reingest_later(state, feed, REREAD_RETRY);
                 None
             });
         if !matches!(work, Some((Work::Replay { .. }, _)))
@@ -2540,6 +2574,7 @@ impl Feeds {
                     }
                     Some(old) => {
                         if IngestParams::of(&old).reads_differently(&IngestParams::of(def)) {
+                            f.reread_wait = None;
                             reingest.push(id.clone());
                         }
                         if old.update_gates != def.update_gates {
@@ -3537,8 +3572,10 @@ fn next_reload_retry(last: Option<Duration>) -> Duration {
 }
 
 /// How long after the run that reads a feed's file again, for a new parser or an edit, could not be
-/// queued, or looked for, it is asked for again.
-const REPLAY_RETRY: Duration = Duration::from_secs(60);
+/// queued, or looked for, it is asked for again; also the first wait after one for an edit failed.
+const REREAD_RETRY: Duration = Duration::from_secs(60);
+/// The longest wait between two tries of a run for an edit that keeps failing.
+const REREAD_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
 
 /// Reloads the feed set after every configuration commit, then marks the generation it read as
 /// seen ([`Feeds::config_seen`]). A reload that can't read the definitions marks nothing: it is
