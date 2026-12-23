@@ -991,12 +991,7 @@ fn remove_v6_rule(g: &Env, chain: &str, part: &str) {
 fn a_requested_ipv6_dot_reject_is_not_a_repair() {
     const DOT: &str = "--dport 853";
     let (input, forward) = ("UBIOS_INPUT_USER_HOOK", "UBIOS_FORWARD_USER_HOOK");
-    let mut g = unifi("filter-block-all-reject.rules");
-    g.b.set_table(
-        Family::V6,
-        TableName::Filter,
-        &fx("filter6-block-all-reject.rules"),
-    );
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     g.b.set_table(Family::V4, TableName::Nat, &fx("nat-redirect-present.rules"));
     let mut r = lan();
     r.redirect = vec![redirect(false)];
@@ -1033,12 +1028,7 @@ fn a_requested_ipv6_dot_reject_is_not_a_repair() {
 
 #[test]
 fn a_dot_reject_added_after_a_failed_write_is_not_a_repair() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    g.b.set_table(
-        Family::V6,
-        TableName::Filter,
-        &fx("filter6-block-all-reject.rules"),
-    );
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
     r.redirect = vec![redirect(false)];
     r.unifi_dot_managed = true;
@@ -1059,12 +1049,7 @@ fn a_jump_removed_while_the_dot_reject_is_added_is_a_repair() {
         (input, "-i br0 -p udp -m udp --dport 53 -j PICKET-DNS6"),
         (forward, "-i br0 -p tcp -m tcp --dport 853 -j PICKET-DNS6"),
     ] {
-        let mut g = unifi("filter-block-all-reject.rules");
-        g.b.set_table(
-            Family::V6,
-            TableName::Filter,
-            &fx("filter6-block-all-reject.rules"),
-        );
+        let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
         let mut r = lan();
         r.redirect = vec![redirect(false)];
         r.unifi_dot_managed = true;
@@ -1092,14 +1077,100 @@ fn a_jump_removed_while_the_dot_reject_is_added_is_a_repair() {
 }
 
 #[test]
+fn chain_tampering_is_a_repair_when_the_request_changes_too() {
+    let one = req(&[("br0", FwMode::Enforce)]);
+    let repaired = |g: &mut Env| g.take_events().repaired.map(|ev| ev.missing);
+    let fwd = Some(vec![
+        "chain4:PICKET-FWD".to_string(),
+        "chain6:PICKET-FWD".to_string(),
+    ]);
+    // What something else does to PICKET-FWD before the edge asks for a second interface.
+    type Tamper = fn(&mut Vec<(String, u64)>);
+    let flush: Tamper = |rules| rules.clear();
+    let extra: Tamper = |rules| rules.push(("-j ACCEPT".into(), 0));
+    for (tamper, expected) in [(None, None), (Some(flush), fwd.clone()), (Some(extra), fwd)] {
+        let mut g = unifi("filter-block-all-reject.rules");
+        assert!(g.apply(&one).rules_ok);
+        if let Some(tamper) = tamper {
+            for f in Family::BOTH {
+                let mut t = g.b.table(f, TableName::Filter);
+                tamper(&mut t.chains.iter_mut().find(|c| c.name == FWD).unwrap().rules);
+                g.b.st().tables.insert((f, TableName::Filter), t);
+            }
+        }
+        assert!(g.apply(&lan()).rules_ok);
+        for f in Family::BOTH {
+            assert_eq!(g.chain(f, FWD), chain_rules(f, FWD, &lan_pairs()));
+        }
+        assert_eq!(repaired(&mut g), expected);
+        // Back to one interface, with nothing tampered.
+        assert!(g.apply(&one).rules_ok);
+        assert_eq!(repaired(&mut g), None);
+    }
+}
+
+#[test]
+fn a_verified_dot_jump_removed_after_a_failed_write_is_a_repair() {
+    const DOT: &str = "-i br0 -p tcp -m tcp --dport 853 -j PICKET-DNS6";
+    let forward = "UBIOS_FORWARD_USER_HOOK";
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
+    let mut r = lan();
+    let mut red = redirect(false);
+    red.interfaces = vec!["br0".into()];
+    r.redirect = vec![red.clone()];
+    assert!(g.apply(&r).rules_ok);
+    r.unifi_dot_managed = true;
+    assert!(g.apply(&r).rules_ok);
+    // Something else brings the dropped jump back, so it is there when it is wanted again.
+    g.b.restore(Family::V6, &format!("*filter\n-I {forward} 1 {DOT}\nCOMMIT\n"))
+        .unwrap();
+    r.unifi_dot_managed = false;
+    red.interfaces.push("br10".into());
+    r.redirect = vec![red];
+    g.b.push_restore_error(TableName::Filter, ExecError::LockTimeout);
+    assert!(!g.apply(&r).rules_ok);
+    remove_v6_rule(&g, forward, DOT);
+    g.e.pass(Mode::Reassert);
+    let missing = g.take_events().repaired.map(|ev| ev.missing);
+    assert_eq!(missing, Some(vec!["moved-dns6:br0".to_string()]));
+}
+
+#[test]
+fn a_dot_reject_added_after_its_removal_was_not_read_back_is_not_a_repair() {
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
+    let mut r = lan();
+    r.redirect = vec![redirect(false)];
+    assert!(g.apply(&r).rules_ok);
+    r.unifi_dot_managed = true;
+    g.b.st().fail_reads_after_restore = vec![(Family::V6, TableName::Filter)];
+    assert!(!g.apply(&r).rules_ok);
+    g.b.st().save_fail.clear();
+    r.unifi_dot_managed = false;
+    assert!(g.apply(&r).rules_ok);
+    let ev = g.take_events().repaired;
+    assert!(ev.is_none(), "{ev:?}");
+}
+
+#[test]
+fn a_jump_removed_while_the_dot_reject_is_dropped_is_a_repair() {
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
+    let mut r = lan();
+    r.redirect = vec![redirect(false)];
+    assert!(g.apply(&r).rules_ok);
+    r.unifi_dot_managed = true;
+    let change = "*filter\n-D UBIOS_INPUT_USER_HOOK -i br0 -p udp -m udp --dport 53 -j PICKET-DNS6\nCOMMIT\n";
+    g.b.st()
+        .change_after_restore
+        .push((Family::V6, change.to_string()));
+    assert!(g.apply(&r).rules_ok);
+    let missing = g.take_events().repaired.map(|ev| ev.missing);
+    assert_eq!(missing, Some(vec!["moved-dns6:br0".to_string()]));
+}
+
+#[test]
 fn a_dot_jump_moved_after_its_removal_failed_is_a_repair() {
     let forward = "UBIOS_FORWARD_USER_HOOK";
-    let mut g = unifi("filter-block-all-reject.rules");
-    g.b.set_table(
-        Family::V6,
-        TableName::Filter,
-        &fx("filter6-block-all-reject.rules"),
-    );
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
     r.redirect = vec![redirect(false)];
     assert!(g.apply(&r).rules_ok);
@@ -1115,18 +1186,14 @@ fn a_dot_jump_moved_after_its_removal_failed_is_a_repair() {
 
 #[test]
 fn a_dns6_chain_flushed_while_disabled_is_a_repair_after_a_bypass() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    g.b.set_table(
-        Family::V6,
-        TableName::Filter,
-        &fx("filter6-block-all-reject.rules"),
-    );
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
     r.redirect = vec![redirect(false)];
     assert!(g.apply(&r).rules_ok);
     // Disabling keeps the chain, so the bypass doesn't remove it.
     g.e.disable();
     g.e.dns_bypass(true);
+    g.apply(&r);
     g.e.dns_bypass(false);
     remove_v6_rule(&g, DNS6, "");
     assert!(g.e.enable().rules_ok);
@@ -1136,12 +1203,7 @@ fn a_dns6_chain_flushed_while_disabled_is_a_repair_after_a_bypass() {
 
 #[test]
 fn removing_the_ipv6_dns_reject_for_a_bypass_is_not_a_repair() {
-    let mut g = unifi("filter-block-all-reject.rules");
-    g.b.set_table(
-        Family::V6,
-        TableName::Filter,
-        &fx("filter6-block-all-reject.rules"),
-    );
+    let mut g = env("filter-block-all-reject.rules", "filter6-block-all-reject.rules");
     let mut r = lan();
     r.redirect = vec![redirect(false)];
     assert!(g.apply(&r).rules_ok);
