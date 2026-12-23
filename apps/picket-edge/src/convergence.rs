@@ -867,6 +867,12 @@ pub async fn start_from_disk(edge: &Edge) -> Option<String> {
     }
 }
 
+/// The time `wait` after `now`, if it can be told.
+fn after(now: Timestamp, wait: Duration) -> Option<Timestamp> {
+    let wait = jiff::SignedDuration::try_from(wait).ok()?;
+    now.checked_add(wait).ok()
+}
+
 /// The convergence loop.
 pub struct Convergence {
     edge: Arc<Edge>,
@@ -880,8 +886,12 @@ pub struct Convergence {
     pending_write: Option<(String, Arc<Vec<u8>>)>,
     /// The object whose contents fully run.
     converged: Option<String>,
-    /// An object that can't be built: not retried until core sends another.
+    /// An object that can't be built: not retried until core sends another, or has a file it
+    /// `lost` again.
     failed: Option<String>,
+    /// The file core answered 404 for that `failed` needs: (the object, the file's key). Core is
+    /// asked for it at `retry_at`, and the object attempted again once it is there.
+    lost: Option<(String, String)>,
     last_failure: Option<(Option<String>, String, String, String)>,
     retry_at: Option<Instant>,
     backoff: Duration,
@@ -926,6 +936,7 @@ impl Convergence {
             pending_write: None,
             converged: None,
             failed: None,
+            lost: None,
             last_failure: None,
             retry_at: None,
             backoff: timings.retry_min,
@@ -985,11 +996,7 @@ impl Convergence {
             attempts,
             since,
             at: now,
-            retry_at: retry_in.and_then(|d| {
-                jiff::SignedDuration::try_from(d)
-                    .ok()
-                    .and_then(|d| now.checked_add(d).ok())
-            }),
+            retry_at: retry_in.and_then(|d| after(now, d)),
         });
         let state = if retry_in.is_some() {
             ActivationState::Retrying
@@ -1093,6 +1100,9 @@ impl Convergence {
     /// UniFi assignment failed during this attempt.
     async fn converge_config(&mut self, f: &Fetched) -> bool {
         if self.retry_at.is_none_or(|t| Instant::now() >= t) {
+            if self.still_lost(f).await {
+                return false;
+            }
             // Targets the edge didn't live through are held back before their config is even
             // fetched or parsed (#56).
             if self.hold_if_killed(f).await {
@@ -1801,8 +1811,20 @@ impl Convergence {
             Activation::Retry { at, stage, reason } => {
                 self.fail(f, Some(&attempt_id), *at, &stage, &reason, false)
             }
-            Activation::Failed { at, stage, reason } => {
-                self.fail(f, Some(&attempt_id), *at, &stage, &reason, true)
+            Activation::Failed {
+                at,
+                stage,
+                reason,
+                lost,
+            } => {
+                self.fail(f, Some(&attempt_id), *at, &stage, &reason, true);
+                // With a revert pending the object is attempted on the backoff instead.
+                if let Some(key) = lost
+                    && self.failed.as_deref() == Some(f.id.as_str())
+                {
+                    self.lost = Some((f.id.clone(), key));
+                    self.check_lost_later();
+                }
             }
         }
         (done, staged_assignment_failed)
@@ -1943,6 +1965,40 @@ impl Convergence {
         self.fail_with(f, None, at, STAGE_KILLED, &reason, retry);
         self.attempts_override = None;
         true
+    }
+
+    /// Asks core for the lost file again after the longest retry wait. The object stays `blocked`
+    /// with its failure, so core goes on showing it as failed.
+    fn check_lost_later(&mut self) {
+        let wait = self.timings.retry_max;
+        self.retry_at = Some(Instant::now() + wait);
+        if !self.rejected
+            && let Some(failure) = &mut self.status.failure
+        {
+            failure.retry_at = after(Timestamp::now(), wait);
+            self.publish_status();
+        }
+    }
+
+    /// Whether `f` waits for a file core lost and still doesn't have. Only that file is asked
+    /// for: an attempt would load the rest again, publish part of it and go back.
+    async fn still_lost(&mut self, f: &Fetched) -> bool {
+        let Some((object, key)) = &self.lost else {
+            return false;
+        };
+        // The status moved on with another object, and core went back to this one: `converge` tries
+        // it once more, so that it reports its own failure.
+        let refused = *object == f.id && !self.attempts(f);
+        if refused && !matches!(self.client.has_object(key).await, Ok(true)) {
+            self.check_lost_later();
+            return true;
+        }
+        // It is back, or core sent another object.
+        if self.failed.as_ref() == Some(object) {
+            self.failed = None;
+        }
+        self.lost = None;
+        false
     }
 
     fn next_backoff(&mut self) -> Duration {

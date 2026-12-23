@@ -141,8 +141,16 @@ replacement, a 16 MiB budget). The refusal came after the bundles had already be
 - After the swap it is retired, and the activation waits (bounded) for its readers.
 
 **A blob core answers 404 for is lost.** The fetch fails permanently (`Activation::Failed`), so
-the edge doesn't retry until core sends another object. A network fault stays retryable. Heads
-stay retryable on 404. Core answers 404 only when the blob's row or its file is gone (ENOENT).
+the edge makes no other attempt until core sends another object or has the file again.
+- **The edge asks for that file alone** at its longest retry wait, 5 minutes, with a `HEAD`. A whole
+  attempt would load the other parts again, publish some of them and go back, and could detach a
+  running verdict set. It attempts the object once the file is there (#1846).
+- **The object stays `blocked`** meanwhile, so core goes on showing the rollout as failed with the
+  same reason. `failure.retry_at` is the next check.
+- **"Build now"** and the daily compaction look for the published version's files. When one is
+  missing the build is a fresh one: it writes every file again as a new version.
+
+A network fault stays retryable. Heads stay retryable on 404. Core answers 404 only when the blob's row or its file is gone (ENOENT).
 Any other failure to reach the file (EMFILE, EIO, EACCES, ESTALE, ENOTDIR) answers 500, which
 the edge retries.
 

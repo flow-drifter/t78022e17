@@ -610,6 +610,7 @@ impl BuildJob {
         let dd = self.cx.data_dir.clone();
         let spec2 = spec.clone();
         let entries = self.cx.entries.clone();
+        let force = request.force;
         let read = self
             .cx
             .db
@@ -645,7 +646,12 @@ impl BuildJob {
                     Some(_) => None,
                     None => layout_seed(c, &dd, &bundle)?,
                 };
-                Ok(Some((snapshot, row, prev, seed_head, incarnation)))
+                // A routine build writes only what changes, so it wouldn't see a lost file.
+                let lost_file = match prev.as_ref().filter(|_| force) {
+                    Some(p) => store::missing_file(c, &dd, &bundle, &p.head_id)?,
+                    None => None,
+                };
+                Ok(Some((snapshot, row, prev, seed_head, incarnation, lost_file)))
             })
             .await?;
         let Some((
@@ -658,6 +664,7 @@ impl BuildJob {
             prev,
             seed_head,
             incarnation,
+            lost_file,
         )) = read
         else {
             // Deleted since the model was read: as above.
@@ -706,7 +713,10 @@ impl BuildJob {
         if no_index && has_state {
             tracing::info!(bundle = %self.bundle, "the bundle's side index is missing; this build is a fresh one");
         }
-        let mode = if !has_state || damaged.is_some() || no_index || start_fresh {
+        if let Some(file) = &lost_file {
+            tracing::warn!(bundle = %self.bundle, file = %file, "a file of the bundle's published version is missing; this build writes every file again");
+        }
+        let mode = if !has_state || damaged.is_some() || no_index || lost_file.is_some() || start_fresh {
             Mode::Fresh
         } else if old_hash != spec.def_hash || !replayable {
             Mode::Full

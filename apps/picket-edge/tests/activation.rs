@@ -2187,6 +2187,83 @@ async fn a_refused_activation_gives_back_the_bundles_it_loaded() {
     r.shutdown().await;
 }
 
+/// A bundle file core lost blocks the version that needs it, and the edge goes on asking core for
+/// that file alone: nothing else is fetched, loaded or published again while it is missing. Once it
+/// is back the edge takes the version by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edge_takes_a_version_by_itself_once_the_file_core_lost_is_back() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let v1: Vec<String> = (0..32).map(|i| format!("||o{i}.demo^")).collect();
+    let v2: Vec<String> = (0..32).map(|i| format!("||n{i}.demo^")).collect();
+    let b1 = build_sharded("b", &str_refs(&v1), None, 8);
+    let b2 = build_sharded("b", &str_refs(&v2), None, 8);
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    t.convergence.retry_max = Duration::from_millis(100);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let last = &b2.head.shards.last().unwrap().base;
+    let m = picket_bundle::head::Manifest::from_bytes(&b2.blobs[last]).unwrap();
+    let lost = format!("blobs/{}", m.files[picket_bundle::head::DOMAINS_FST].blake3);
+    let bytes = core
+        .with(|s| s.objects.remove(&lost))
+        .expect("only the new head's");
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    let status = || r.edge.convergence.load().activation.clone().unwrap();
+    let blocked_on = |s: &picket_api::session::ActivationStatus| {
+        s.state == ActivationState::Blocked && s.target.as_deref() == Some(cfg2.as_str())
+    };
+    assert!(wait_until(T, || blocked_on(&status())).await, "{:?}", status());
+    let failure = status().failure.unwrap();
+    assert_eq!(failure.stage, "fetch");
+    assert!(failure.reason.contains("404"), "{failure:?}");
+    assert!(
+        failure.retry_at.is_some(),
+        "the next check is announced: {failure:?}"
+    );
+
+    // Several checks later: only the lost file was asked for, and no attempt was made.
+    let gets = || core.with(|s| s.object_gets.clone());
+    let before = gets();
+    assert!(
+        wait_until(T, || gets()[&lost] >= before[&lost] + 3).await,
+        "asked for again: {:?}",
+        status()
+    );
+    let blobs = |g: &std::collections::HashMap<String, u32>| -> std::collections::BTreeMap<String, u32> {
+        g.iter()
+            .filter(|(k, _)| **k != lost && (k.starts_with("blobs/") || k.starts_with("bundles/")))
+            .map(|(k, n)| (k.clone(), *n))
+            .collect()
+    };
+    assert_eq!(blobs(&gets()), blobs(&before), "nothing else is fetched again");
+    let now = status();
+    assert!(blocked_on(&now), "{now:?}");
+    assert_eq!(now.failure.unwrap().attempts, 1);
+    assert_eq!(events(&core, "activation_failed").len(), 1);
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    assert!(blocked(&r, "o3.demo").await && !blocked(&r, "n3.demo").await);
+
+    core.with(|s| s.objects.insert(lost, bytes));
+    wait_live(&r, &cfg2).await;
+    wait_head(&r, "b", &id2).await;
+    assert!(
+        wait_until(T, || status().state == ActivationState::Applied).await,
+        "{:?}",
+        status()
+    );
+    assert!(blocked(&r, "n3.demo").await && !blocked(&r, "o3.demo").await);
+    r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_firewall_changes_only_when_the_config_goes_live() {
     let h = helperkit::start();

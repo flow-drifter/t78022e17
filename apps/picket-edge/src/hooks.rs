@@ -81,11 +81,13 @@ pub enum Activation {
         reason: String,
     },
     /// The object can't be run (it can't be built): the active one keeps running and this object
-    /// isn't retried until core sends another.
+    /// isn't retried until core sends another or, when it `lost` a file, has that file again.
     Failed {
         at: Box<Component>,
         stage: String,
         reason: String,
+        /// The key of a file the object needs and core answers 404 for.
+        lost: Option<String>,
     },
 }
 

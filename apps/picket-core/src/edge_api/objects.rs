@@ -148,8 +148,8 @@ async fn blob_object(
     if !servable {
         return Err(Miss::NotFound); // raw downloads and manual files (api.md §2)
     }
-    // A blob is missing only when its row or its file is gone: an edge takes that 404 as lost for
-    // good. Any other failure to reach the file (EMFILE, EIO, EACCES, ESTALE) is core's, and
+    // A blob is missing only when its row or its file is gone: an edge takes that 404 as lost and
+    // makes no attempt with it until it is back. Any other failure to reach the file (EMFILE, EIO, EACCES, ESTALE) is core's, and
     // retryable.
     let path = crate::blobs::path(&state.data_dir, b3).map_err(|_| Miss::Internal)?;
     let len = match tokio::fs::metadata(&path).await {

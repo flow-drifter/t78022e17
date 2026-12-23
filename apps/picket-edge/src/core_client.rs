@@ -310,6 +310,21 @@ impl CoreClient {
         }
     }
 
+    /// Whether core has `/objects/<key>` now (a `HEAD`, so nothing is transferred).
+    pub async fn has_object(&self, key: &str) -> Result<bool, ClientError> {
+        check_key(key)?;
+        let path = format!("{}{key}", paths::OBJECTS);
+        let (resp, sender) = self
+            .send(|| self.request(Method::HEAD, &path, Bytes::new(), &[]))
+            .await?;
+        self.give_back(sender);
+        match resp.status() {
+            StatusCode::OK => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            s => Err(status_error(s)),
+        }
+    }
+
     /// Streams `GET /objects/<key>` into `dir/<expected_blake3>` (tmp → fsync → rename), at most
     /// `max` bytes, verifying the BLAKE3 before the rename. Charge the change in allocated
     /// bytes after the directory sync, even if the caller stops waiting during installation.

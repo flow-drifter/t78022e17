@@ -503,7 +503,12 @@ pub fn activation_failure(cfg: &EdgeConfig, reason: String) -> crate::hooks::Act
     if find(cfg, &Context::default()).is_empty() {
         Activation::Retry { at, stage, reason }
     } else {
-        Activation::Failed { at, stage, reason }
+        Activation::Failed {
+            at,
+            stage,
+            reason,
+            lost: None,
+        }
     }
 }
 
