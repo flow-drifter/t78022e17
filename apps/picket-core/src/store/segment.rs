@@ -2511,7 +2511,7 @@ pub(crate) mod tests {
         // An address section without exceptions costs a scan for them no read at all.
         m.count_only(&[Op::Read]);
         let before = m.calls();
-        let special = feature::ALLOW | feature::BADFILTER | feature::REWRITE | feature::ENTITY;
+        let special = feature::ALLOW | feature::BADFILTER | feature::CONDITION | feature::ENTITY;
         assert!(walk(Sect::Addr, special).is_empty());
         assert_eq!(m.calls(), before);
         assert_eq!(walk(Sect::Addr, feature::IP).len(), 3000);

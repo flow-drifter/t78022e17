@@ -599,10 +599,6 @@ impl<'a> View<'a> {
         too_many.blocks.sort();
         too_many.unchecked = read > super::guard::MAX_CANCELLERS;
         out.rich_cut = super::rich_cut::find(self, c, &out, bad)?;
-        too_many.past_rich = out.rich_cut.as_ref().is_some_and(|cut| {
-            let past = |(f, _): (&str, _)| self.members.get(f).is_some_and(|m| m.0 >= cut.position);
-            out.feeds().any(past)
-        });
         Ok(Some((out, too_many)))
     }
 
@@ -933,7 +929,8 @@ pub struct LeftOutExceptions {
     pub conditional: Vec<(String, String)>,
     /// More exceptions than the scan for unsupported ones takes: some may be.
     pub unchecked: bool,
-    /// Some feed's exceptions may meet blocks past [`LocalByFeed::rich_cut`], which keep whole.
+    /// Some blocks past [`LocalByFeed::rich_cut`] keep whole. The build finds out
+    /// ([`super::rich_cut::lost`]).
     pub past_rich: bool,
 }
 

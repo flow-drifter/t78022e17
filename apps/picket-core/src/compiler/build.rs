@@ -1786,7 +1786,7 @@ impl WidePass {
         let entries = cx.entries.clone();
         match std::mem::replace(&mut self.at, WideAt::Done) {
             WideAt::Exceptions => {
-                let (local, cut, past_rich, bad) = cx
+                let (local, cut, lost, bad) = cx
                     .db
                     .read(move |c| {
                         let mut bad = 0u64;
@@ -1797,19 +1797,20 @@ impl WidePass {
                             Some((own, _)) => (own, own.rich_cut.clone()),
                             None => (&none, rich_cut::find(&view, c, &none, &mut bad)?),
                         };
-                        let past = match &cut {
-                            Some(cut) => rich_cut::left_out(&view, c, own, cut, &mut bad)?,
-                            None => BTreeMap::new(),
+                        let lost = match &cut {
+                            Some(cut) => rich_cut::lost(&view, c, own, cut, &mut bad)?,
+                            None => rich_cut::Lost::default(),
                         };
-                        Ok::<_, anyhow::Error>((l, cut, past, bad))
+                        Ok::<_, anyhow::Error>((l, cut, lost, bad))
                     })
                     .await?;
                 ctx.bad_rows += bad;
                 self.rich_cut = cut;
-                self.past_rich = past_rich;
+                self.past_rich = lost.by_feed;
                 if let Some((local, too_many)) = local {
                     self.local = Some(Arc::new(local));
                     self.too_many = too_many;
+                    self.too_many.past_rich = lost.exclusions;
                 }
                 self.at = WideAt::Rewrites;
             }

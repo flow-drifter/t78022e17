@@ -65,24 +65,38 @@ pub fn find(
     Ok(admission.cut())
 }
 
-/// How many rules of each feed are left out from `cut` on, or block more than their feed alone does
-/// for want of their exclusions.
-pub fn left_out(
+/// What a bundle loses past its limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lost {
+    /// How many rules of each feed are left out, or are blocks that keep whole.
+    pub by_feed: BTreeMap<String, u64>,
+    /// Some block keeps whole, and so blocks names that its feed alone doesn't.
+    pub exclusions: bool,
+}
+
+/// What the build of `view`'s bundle loses from `cut` on.
+pub fn lost(
     view: &View<'_>,
     c: &Connection,
     local: &LocalByFeed,
     cut: &OrderKey,
     bad: &mut u64,
-) -> entries::Result<BTreeMap<String, u64>> {
-    let mut out = BTreeMap::new();
+) -> entries::Result<Lost> {
+    let mut out = Lost::default();
     let mut last: Option<(OrderKey, i64)> = None;
-    let mut count = |row: &Row, _: bool, _: &RichRule| {
+    let mut count = |row: &Row, _: bool, rule: &RichRule| {
         let id = Some((row.order.clone(), row.entry_id));
         // A rule on an address comes twice in a row, as its name and as its range.
         if row.order >= *cut && last != id {
-            let n: &mut u64 = out.entry(row.feed.clone()).or_default();
+            let n = out.by_feed.entry(row.feed.clone()).or_default();
             *n = n.saturating_add(1);
             last = id;
+            let conditions = RichRule {
+                flags: rule.flags,
+                except: rule.except.clone(),
+                ..RichRule::default()
+            };
+            out.exclusions |= !rule.except.is_empty() && conditions == *rule;
         }
     };
     let scan = Scan::new(view, c, local, bad)?;
@@ -198,12 +212,14 @@ impl<'s, 'v> Scan<'s, 'v> {
     /// Every other block of the feeds that have exceptions.
     fn blocks(&self, bad: &mut u64, f: &mut Found<'_>) -> entries::Result<()> {
         let src = self.view.entries().open(self.c);
-        for feed in self.view.feeds().filter(|(id, _)| self.local.get(id).is_some()) {
+        let feeds = self.view.feeds().filter(|(id, _)| self.local.get(id).is_some());
+        // An address has a key too, below those of its last octets.
+        for (feed, rule_type) in feeds.flat_map(|f| [(f, RuleType::Dns), (f, RuleType::Ip)]) {
             let mut cursor = None;
             loop {
                 let page = src.feed_keys(
                     feed,
-                    RuleType::Dns,
+                    rule_type,
                     None,
                     KeyFilter::KeyedBlocks,
                     cursor.as_ref(),

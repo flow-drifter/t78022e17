@@ -272,8 +272,8 @@ pub mod feature {
     pub const ALLOW: u8 = 0x01;
     /// Kind `badfilter`.
     pub const BADFILTER: u8 = 0x02;
-    /// A value naming `dnsrewrite`.
-    pub const REWRITE: u8 = 0x04;
+    /// A value with a condition or an answer.
+    pub const CONDITION: u8 = 0x04;
     /// A value naming `denyallow_entities`.
     pub const ENTITY: u8 = 0x08;
     /// Kind `pattern` or `regex`.
@@ -299,8 +299,8 @@ impl Rec {
             Kind::HostMapping => f |= feature::MAPPING,
             _ => {}
         }
-        if has_dnsrewrite(&self.value_json) {
-            f |= feature::REWRITE;
+        if has_conditions(&self.value_json) {
+            f |= feature::CONDITION;
         }
         if self.value_json.contains("\"denyallow_entities\"") {
             f |= feature::ENTITY;

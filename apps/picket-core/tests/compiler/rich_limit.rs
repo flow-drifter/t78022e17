@@ -69,6 +69,19 @@ async fn replayed(c: &Core, head: &str, names: Vec<String>) -> Vec<String> {
         .unwrap()
 }
 
+/// How version `head` was built.
+async fn mode(c: &Core, head: &str) -> String {
+    let head = head.to_string();
+    c.state
+        .db
+        .read(move |db| {
+            let sql = "SELECT json_extract(stats_json, '$.mode') FROM bundle_versions WHERE head_id = ?1";
+            Ok::<_, anyhow::Error>(db.query_row(sql, [head], |r| r.get(0))?)
+        })
+        .await
+        .unwrap()
+}
+
 /// `n` rewrites with 500 names in their conditions each, which fill `rich.json` as many small rules do.
 fn rewrites(n: usize) -> String {
     let names: String = (0..500).map(|i| format!("|k{i}.aa")).collect();
@@ -86,6 +99,11 @@ const BLOCKS: usize = 4_000;
 /// More rules than fit, and one of each other kind past the limit.
 fn long_list() -> String {
     let mut s = rewrites(1_000);
+    // An address blocked by its text carries the exception for the name of its last octets.
+    for i in 0..300 {
+        let last = format!("{}.{}.7", i >> 8, i & 255);
+        writeln!(s, "||10.{last}^\n@@||{last}^|").unwrap();
+    }
     for i in 0..BLOCKS {
         writeln!(s, "||n{i}.test^\n@@||ok.n{i}.test^").unwrap();
     }
@@ -200,6 +218,7 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
         )
         .await;
     let head = build(&c, "rb").await.unwrap();
+    assert_eq!(mode(&c, &head).await, "incremental");
     let (b, pages, _) = load(&c, &head);
     assert_eq!(decide(&b, &pages, &Q::name("new.example")), "block");
     assert_eq!(decide(&b, &pages, &Q::name("ok.n0.test")), "none");
@@ -251,6 +270,7 @@ async fn an_edit_that_changes_most_rules_builds_afresh() {
         )
         .await;
     let head = build(&c, "rb").await.unwrap();
+    assert_eq!(mode(&c, &head).await, "fresh");
     let (b, pages, _) = load(&c, &head);
     for name in ["new.example", "r0.example", "r899.example"] {
         let got = decide(&b, &pages, &Q::name(name));
