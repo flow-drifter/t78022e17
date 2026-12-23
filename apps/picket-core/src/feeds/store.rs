@@ -1291,8 +1291,8 @@ pub fn latest_applied_blob(c: &Connection, feed: &str) -> rusqlite::Result<Optio
     )
 }
 
-/// A full source file to re-read after an edit. A later import can leave the stored
-/// view with mixed parse settings even when the source itself was read with the saved ones.
+/// A full source file to re-read after an edit. An import never has other parse settings than the
+/// file ([`format_edit_waits`]), so the file's run alone tells.
 /// Never falls back to an older source blob when the newest accepted source run's blob is gone.
 pub(super) fn blob_to_reingest(
     c: &Connection,
@@ -1302,18 +1302,8 @@ pub(super) fn blob_to_reingest(
     let Some(source) = latest_applied_source(c, feed)? else {
         return Ok(None);
     };
-    if source.blob.is_none() {
-        return Ok(None);
-    }
     let changed = source.params.as_ref().is_none_or(|p| p.reads_differently(want));
-    let has_open = open_totals(c, feed)?.total() > 0;
-    if changed
-        || (has_open && applied_listing(c, feed)?.is_some_and(|r| r.retains_other_parse_settings(want)))
-    {
-        Ok(source.blob)
-    } else {
-        Ok(None)
-    }
+    Ok(source.blob.filter(|_| changed))
 }
 
 /// True when the feed's accepted file was read with another format or other format options than
