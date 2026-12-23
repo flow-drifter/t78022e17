@@ -1191,18 +1191,45 @@ async fn build_now_writes_a_lost_bundle_file_again() {
     assert_eq!(build_now().await, first, "nothing is missing");
 
     let blobs = DirBlobs(c.dir.path().to_path_buf());
-    let head = load(&c, &first).2;
-    let shard = head.shards.last().unwrap();
-    let m = Manifest::from_bytes(&blobs.blob(&shard.base).unwrap()).unwrap();
-    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
-    std::fs::remove_file(picket_core::blobs::path(c.dir.path(), &file).unwrap()).unwrap();
-    let again = build_now().await;
-    assert_ne!(again, first, "a new version");
-    assert!(blobs.blob(&file).is_some(), "the file is back");
-    let (b, pages, _) = load(&c, &again);
-    for i in 0..12 {
-        let name = format!("l{i}.example");
-        assert_eq!(decide(&b, &pages, &Q::name(&name)), "block", "{name}");
+    let mut last = first;
+    for lost in ["shard", "rich.json", "side index", "head"] {
+        let head = load(&c, &last).2;
+        let file = match lost {
+            "shard" => {
+                let base = &head.shards.last().unwrap().base;
+                let m = Manifest::from_bytes(&blobs.blob(base).unwrap()).unwrap();
+                m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+            }
+            "rich.json" => head.segment(picket_bundle::head::RICH).unwrap().to_owned(),
+            "side index" => c
+                .state
+                .db
+                .read(|db| Ok::<_, anyhow::Error>(picket_core::compiler::store::build_row(db, "lost")?))
+                .await
+                .unwrap()
+                .and_then(|r| r.state.override_index)
+                .unwrap(),
+            _ => last.clone(),
+        };
+        std::fs::remove_file(picket_core::blobs::path(c.dir.path(), &file).unwrap()).unwrap();
+        let again = build_now().await;
+        assert_ne!(again, last, "{lost}: a new version");
+        // A head is of its own version; the other files hold the same bytes again.
+        assert!(
+            lost == "head" || blobs.blob(&file).is_some(),
+            "{lost}: the file is back"
+        );
+        let (b, pages, new) = load(&c, &again);
+        assert_eq!(
+            new.shard_dir, head.shard_dir,
+            "{lost}: the shards keep their numbers"
+        );
+        assert!(new.shards[0].seq > head.shards[0].seq, "{lost}");
+        for i in 0..12 {
+            let name = format!("l{i}.example");
+            assert_eq!(decide(&b, &pages, &Q::name(&name)), "block", "{lost}: {name}");
+        }
+        last = again;
     }
 }
 

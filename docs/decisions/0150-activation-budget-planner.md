@@ -147,8 +147,9 @@ the edge makes no other attempt until core sends another object or has the file 
   running verdict set. It attempts the object once the file is there (#1846).
 - **The object stays `blocked`** meanwhile, so core goes on showing the rollout as failed with the
   same reason. `failure.retry_at` is the next check.
-- **"Build now"** and the daily compaction look for the published version's files. When one is
-  missing the build is a fresh one: it writes every file again as a new version.
+- **"Build now"**, the daily compaction and the first build after a failed one look for the
+  published version's files. When one is missing the build is a fresh one: it writes every file
+  again as a new version. It reads the head from the version's row, whose file may be the lost one.
 
 A network fault stays retryable. Heads stay retryable on 404. Core answers 404 only when the blob's row or its file is gone (ENOENT).
 Any other failure to reach the file (EMFILE, EIO, EACCES, ESTALE, ENOTDIR) answers 500, which

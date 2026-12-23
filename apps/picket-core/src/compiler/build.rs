@@ -621,16 +621,24 @@ impl BuildJob {
                 let snapshot = spec::snapshot(&entries, &spec2);
                 // A row another incarnation left is not this bundle's: it builds afresh.
                 let row = store::build_row(c, &bundle)?.filter(|r| r.incarnation == incarnation);
+                // A routine build writes only what changes, so it wouldn't see a lost file. One is
+                // looked for when a build is asked for, and after a build that failed.
+                let lost_file = match row.as_ref().filter(|r| force || r.status != "ok") {
+                    Some(r) => store::missing_file(c, &dd, &bundle, r)?,
+                    None => None,
+                };
                 let prev = match row.as_ref().and_then(|r| r.head_id.clone()) {
-                    Some(h) => match store::read_head(c, &dd, &h)? {
-                        Some((head, _)) => {
-                            let rich_id = head.segment(picket_bundle::head::RICH).unwrap_or("").to_string();
-                            let rich_bytes = crate::blobs::read(c, &dd, &rich_id)?.unwrap_or_default();
+                    Some(h) => match store::previous_head(c, &dd, &bundle, &h, lost_file.is_some())? {
+                        Some(head) => {
+                            // A fresh build, as after a lost file, reads neither of these.
+                            let read = |id: Option<&str>| match id {
+                                Some(id) if lost_file.is_none() => crate::blobs::read(c, &dd, id),
+                                _ => Ok(None),
+                            };
+                            let rich_bytes =
+                                read(head.segment(picket_bundle::head::RICH))?.unwrap_or_default();
                             let override_index =
-                                match row.as_ref().and_then(|r| r.state.override_index.as_ref()) {
-                                    Some(id) => crate::blobs::read(c, &dd, id)?,
-                                    None => None,
-                                };
+                                read(row.as_ref().and_then(|r| r.state.override_index.as_deref()))?;
                             Some(Prev {
                                 head,
                                 head_id: h,
@@ -645,11 +653,6 @@ impl BuildJob {
                 let seed_head = match prev {
                     Some(_) => None,
                     None => layout_seed(c, &dd, &bundle)?,
-                };
-                // A routine build writes only what changes, so it wouldn't see a lost file.
-                let lost_file = match prev.as_ref().filter(|_| force) {
-                    Some(p) => store::missing_file(c, &dd, &bundle, &p.head_id)?,
-                    None => None,
                 };
                 Ok(Some((snapshot, row, prev, seed_head, incarnation, lost_file)))
             })

@@ -2221,14 +2221,18 @@ async fn an_edge_takes_a_version_by_itself_once_the_file_core_lost_is_back() {
     let blocked_on = |s: &picket_api::session::ActivationStatus| {
         s.state == ActivationState::Blocked && s.target.as_deref() == Some(cfg2.as_str())
     };
-    assert!(wait_until(T, || blocked_on(&status())).await, "{:?}", status());
+    let announced = |s: &picket_api::session::ActivationStatus| {
+        blocked_on(s) && s.failure.as_ref().is_some_and(|f| f.retry_at.is_some())
+    };
+    assert!(
+        wait_until(T, || announced(&status())).await,
+        "blocked, with the next check announced: {:?}",
+        status()
+    );
     let failure = status().failure.unwrap();
     assert_eq!(failure.stage, "fetch");
     assert!(failure.reason.contains("404"), "{failure:?}");
-    assert!(
-        failure.retry_at.is_some(),
-        "the next check is announced: {failure:?}"
-    );
+    assert_eq!(events_soon(&core, "activation_failed").await.len(), 1);
 
     // Several checks later: only the lost file was asked for, and no attempt was made.
     let gets = || core.with(|s| s.object_gets.clone());

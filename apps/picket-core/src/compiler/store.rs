@@ -399,22 +399,52 @@ pub fn ip_shard_rows(c: &Connection, bundle: &str) -> rusqlite::Result<BTreeMap<
     Ok(out)
 }
 
-/// A file version `head_id` of `bundle` names that the blob store no longer has, if any.
+/// A file the version `row` runs needs that the blob store no longer has, if any.
 pub fn missing_file(
     c: &Connection,
     data_dir: &std::path::Path,
     bundle: &str,
-    head_id: &str,
+    row: &BuildRow,
 ) -> anyhow::Result<Option<String>> {
+    let Some(head) = &row.head_id else {
+        return Ok(None);
+    };
     let mut st =
         c.prepare_cached("SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2")?;
-    for b3 in st.query_map([bundle, head_id], |r| r.get::<_, String>(0))? {
-        let b3 = b3?;
+    let mut files = st
+        .query_map([bundle, head.as_str()], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    files.extend(row.state.override_index.clone());
+    for b3 in files {
         if !crate::blobs::path(data_dir, &b3)?.try_exists()? {
             return Ok(Some(b3));
         }
     }
     Ok(None)
+}
+
+/// The head `head_id` a build of `bundle` starts from. With a file of the version lost, which may
+/// be the head's, it is the copy the version's row keeps.
+pub fn previous_head(
+    c: &Connection,
+    data_dir: &std::path::Path,
+    bundle: &str,
+    head_id: &str,
+    lost_file: bool,
+) -> anyhow::Result<Option<Head>> {
+    if !lost_file {
+        return Ok(read_head(c, data_dir, head_id)?.map(|(head, _)| head));
+    }
+    let bytes: Option<String> = c
+        .query_row(
+            "SELECT heads_json FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2",
+            [bundle, head_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    bytes
+        .map(|b| Head::from_bytes(b.as_bytes()).map_err(|e| anyhow::anyhow!("head {head_id}: {e}")))
+        .transpose()
 }
 
 /// The head a bundle's build row names, read from the blob store and checked.
