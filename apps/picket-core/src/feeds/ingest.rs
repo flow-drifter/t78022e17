@@ -2676,7 +2676,9 @@ impl IngestJob {
                     }
                     RunStatus::EntriesExpired => {}
                     // The feed's own updates have not been refused, and a waiting one still waits.
-                    RunStatus::Held | RunStatus::Rejected if replayed.is_some() => {
+                    RunStatus::Held | RunStatus::Rejected
+                        if replayed.is_some() || matches!(gate, Some("source_missing" | "source_unreadable")) =>
+                    {
                         let details = json!({
                             "run": run_id, "status": status.as_str(), "gate": gate, "reason": error,
                             "added": added, "removed": removed, "changes": replay_changes,
@@ -3029,7 +3031,9 @@ impl IngestJob {
         {
             return;
         }
-        let again = kind == RunKind::Reingest && state.feeds.reingest_failed(state, &self.feed);
+        if kind == RunKind::Reingest {
+            state.feeds.reingest_failed(state, &self.feed);
+        }
         let (Some(run), Some(want)) = (self.guard.run(), self.replays_with.take()) else {
             return;
         };
@@ -3045,7 +3049,6 @@ impl IngestJob {
                 let failed = replay::Failed {
                     kind,
                     run,
-                    again,
                     error: &error,
                     now: &now,
                 };

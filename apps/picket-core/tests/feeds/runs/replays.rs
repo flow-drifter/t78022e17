@@ -1358,11 +1358,21 @@ async fn a_failed_settings_edit_is_tried_again() {
     }
     assert_eq!(open(&c, "applied"), before);
 
-    update_feed(&c, "back", def("back", "exact")).await;
-    wait_until("the alert of the edit taken back", || async {
-        alert_state(&c, &alert("back")).await.as_deref() == Some("resolved")
-    })
-    .await;
+    let taken_back = async || {
+        update_feed(&c, "back", def("back", "exact")).await;
+        wait_until("the alert of the edit taken back", || async {
+            alert_state(&c, &alert("back")).await.as_deref() == Some("resolved")
+        })
+        .await;
+    };
+    taken_back().await;
+    // The same edit made again is another one, with its own run and alert.
+    let earlier = newest_run(&c, "back").await["id"].clone();
+    fails("failure of the new edit").await;
+    update_feed(&c, "back", def("back", "subdomains")).await;
+    assert_ne!(failed("back", "failure of the new edit").await["id"], earlier);
+    assert_eq!(alert_state(&c, &alert("back")).await.as_deref(), Some("open"));
+    taken_back().await;
 
     let first = newest_run(&c, "applied").await["id"].clone();
     for (wait, why) in [(60, "second failure"), (120, "third failure")] {
@@ -1387,12 +1397,12 @@ async fn a_failed_settings_edit_is_tried_again() {
             runs(&c, "back").await,
             open(&c, "back")["name:com.example.one"].flags
         ),
-        (2, 1)
+        (3, 1)
     );
 }
 
 /// A stored file that cannot be read fails every time, so an edit that needs it is rejected, as a
-/// parser replay is, and not tried again by itself.
+/// parser replay is. Its alert ends when the edit is taken back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_settings_edit_whose_file_cannot_be_read_is_rejected() {
     let (srv, body) = list_server().await;
@@ -1422,6 +1432,14 @@ async fn a_settings_edit_whose_file_cannot_be_read_is_rejected() {
         "{run}"
     );
     assert_eq!(open(&c, "f")["name:com.example.one"].flags, 1);
+    let alert = "feed_parser_replay:f";
+    assert_eq!(alert_state(&c, alert).await.as_deref(), Some("open"));
+    assert_eq!(alert_state(&c, "feed_held:f").await, None);
+    update_feed(&c, "f", feed_def("f", "exact")).await;
+    wait_until("the alert to end", || async {
+        alert_state(&c, alert).await.as_deref() == Some("resolved")
+    })
+    .await;
 }
 
 /// While an edit of how a feed is read waits, an import is refused and told why: the edit's own run,

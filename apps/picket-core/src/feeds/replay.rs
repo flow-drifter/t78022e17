@@ -289,8 +289,6 @@ pub(super) async fn held_feeds(state: &SharedState) -> Vec<String> {
 pub(super) struct Failed<'a> {
     pub kind: RunKind,
     pub run: i64,
-    /// It has failed before for this edit: the run stored then stands for this one too.
-    pub again: bool,
     pub error: &'a str,
     pub now: &'a str,
 }
@@ -322,14 +320,22 @@ pub(super) fn record_failure(
         if store::blob_to_reingest(&tx, feed, want)?.is_none() {
             return Ok(None);
         }
-        if failed.again
-            && tx.execute(
-                "UPDATE feed_runs SET error = ?2, downloaded_at = ?3
-                 WHERE id = (SELECT max(id) FROM feed_runs WHERE feed_id = ?1 AND kind = 'reingest')
-                   AND gate = 'replay_failed'",
-                params![feed, failed.error, failed.now],
-            )? > 0
-        {
+        // Failed before for this edit: that run and its alert stand for this one too.
+        let last = store::newest_reread(&tx, feed)?.filter(|r| {
+            r.kind == Some(RunKind::Reingest)
+                && r.gate.as_deref() == Some("replay_failed")
+                && r.params.as_ref().is_some_and(|p| !p.reads_differently(want))
+        });
+        let raised: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM alerts WHERE dedupe_key = ?1 AND state = 'open')",
+            [alert_key(feed)],
+            |r| r.get(0),
+        )?;
+        if let Some(last) = last.filter(|_| raised) {
+            tx.execute(
+                "UPDATE feed_runs SET error = ?2, downloaded_at = ?3 WHERE id = ?1",
+                params![last.id, failed.error, failed.now],
+            )?;
             tx.commit()?;
             return Ok(None);
         }
