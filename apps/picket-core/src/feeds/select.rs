@@ -528,6 +528,9 @@ pub(super) fn record_listing(
         })
     });
     let Some(listing) = listing else { return Ok(None) };
+    if listing.whole {
+        super::store::forget_unlisted_probes(tx, provider, &listing.files)?;
+    }
     let mut model = crate::config::store::load_selected(tx, Some(EntityKind::Feed), modules)?;
     apply_in(tx, now, &mut model, provider, Some(&listing)).map(Some)
 }
@@ -1229,6 +1232,84 @@ mod tests {
         let long = "x".repeat(200);
         let id = feed_id("p", &long, &none);
         assert!(id.len() <= 64 && crate::config::validate::is_slug(&id), "{id}");
+    }
+
+    /// A whole listing drops the probe records of files that are gone; one limited to what the
+    /// selection reaches, or none, drops nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_whole_listing_forgets_the_probes_of_files_that_are_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::instance::init(&crate::instance::InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let headless = crate::run::open_headless(
+            dir.path(),
+            tokio_util::sync::CancellationToken::new(),
+            crate::run::StartOptions::default(),
+        )
+        .await
+        .unwrap();
+        let state = headless.state().clone();
+        for id in ["gh", "other"] {
+            let provider = json!({"id": id, "name": id, "module": "github",
+                                  "config": {"owner": "o", "repo": id},
+                                  "files": [{"match": "read.txt", "feed": {"format": "plain"}}]});
+            let create = crate::config::Op::Create(provider);
+            let actor = crate::config::Actor::cli();
+            state
+                .config
+                .apply(EntityKind::FeedProvider, create, actor, None)
+                .await
+                .unwrap();
+        }
+        let list = |files: &[&str], whole| Listing {
+            files: files.iter().map(|f| (*f).to_owned()).collect(),
+            whole,
+        };
+        let modules = state.config.modules.clone();
+        let now = state.clock.now();
+        state
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                let record = |listing| record_listing(&tx, now, &modules, "gh", listing, true, None);
+                // Adds the feed of `read.txt`.
+                record(Some(list(&["read.txt"], true)))?;
+                for provider in ["gh", "other"] {
+                    for file in ["read.txt", "listed.txt", "gone.txt", "confirmed.txt"] {
+                        let probe = crate::feeds::check::FileFormatProbe {
+                            file: file.into(),
+                            outcome: "ambiguous".into(),
+                            detected_format: None,
+                            candidates: vec!["hosts".into(), "plain".into()],
+                            addresses_only: false,
+                            previews: vec![],
+                            error: None,
+                        };
+                        crate::feeds::store::upsert_provider_file_probe(&tx, provider, &probe, "")?;
+                    }
+                }
+                crate::feeds::store::set_provider_file_confirmed(&tx, "gh", "confirmed.txt", "hosts")?;
+                let probed = |provider: &str| -> Result<Vec<String>> {
+                    let formats = crate::feeds::store::load_provider_file_formats(&tx, provider)?;
+                    Ok(formats.into_keys().collect::<BTreeSet<_>>().into_iter().collect())
+                };
+                let all = ["confirmed.txt", "gone.txt", "listed.txt", "read.txt"];
+
+                record(Some(list(&["listed.txt"], false)))?;
+                assert_eq!(probed("gh")?, all, "a limited listing");
+                assert_eq!(record(None)?, None);
+                assert_eq!(probed("gh")?, all, "no listing");
+
+                record(Some(list(&["listed.txt"], true)))?;
+                assert_eq!(probed("gh")?, ["confirmed.txt", "listed.txt", "read.txt"]);
+                assert_eq!(probed("other")?, all, "another provider");
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
     }
 
     #[test]
