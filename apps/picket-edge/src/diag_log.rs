@@ -275,9 +275,11 @@ fn start() -> Option<Global> {
 }
 
 /// `line` as it may be written anywhere (#418): redacted ([`picket_lookup::secrets::redact_line`]),
-/// so the file, the journal and every reader get the same text.
+/// so the file, the journal and every reader get the same text, and at most
+/// [`picket_api::diag::MAX_LINE`] bytes of it.
 fn redacted(line: &[u8]) -> Vec<u8> {
-    picket_lookup::secrets::redact_line(&String::from_utf8_lossy(line)).into_bytes()
+    let text = picket_lookup::secrets::redact_line(&String::from_utf8_lossy(line));
+    picket_api::diag::capped(text).into_bytes()
 }
 
 /// Every line, the service's own, relayed or a panic, is redacted here, then queued for the
@@ -869,6 +871,14 @@ mod tests {
 
     fn ts(s: &str) -> Timestamp {
         picket_api::time::parse(s).unwrap()
+    }
+
+    #[test]
+    fn a_line_redaction_makes_longer_is_still_capped() {
+        let line = format!("{}{}\n", "x".repeat(60_000), "&sig=".repeat(1_000));
+        let out = String::from_utf8(redacted(line.as_bytes())).unwrap();
+        assert!(out.contains("&sig=[redacted]") && out.ends_with("…\n"));
+        assert!(out.len() <= picket_api::diag::MAX_LINE, "{}", out.len());
     }
 
     #[test]

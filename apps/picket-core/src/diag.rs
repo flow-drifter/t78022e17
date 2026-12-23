@@ -83,7 +83,7 @@ impl<W: Write> Drop for Line<W> {
         if self.buf.is_empty() {
             return;
         }
-        let text = picket_provider_sdk::secrets::redact_line(&String::from_utf8_lossy(&self.buf));
+        let text = redacted(&String::from_utf8_lossy(&self.buf));
         #[expect(
             clippy::let_underscore_must_use,
             reason = "a lost diagnostic line has nowhere to go"
@@ -93,6 +93,12 @@ impl<W: Write> Drop for Line<W> {
             .write_all(text.as_bytes())
             .and_then(|()| self.out.flush());
     }
+}
+
+/// `text` as it may be written anywhere: redacted, and at most [`picket_api::diag::MAX_LINE`]
+/// bytes of it.
+fn redacted(text: &str) -> String {
+    picket_api::diag::capped(picket_provider_sdk::secrets::redact_line(text))
 }
 
 /// How severe a line is, least first.
@@ -306,7 +312,7 @@ impl Buffer {
 
     /// Keeps `text`, written by `target` at `severity` now: redacted, as plain text.
     pub fn push(&self, severity: Severity, target: &str, text: &str) {
-        let text = plain(&picket_provider_sdk::secrets::redact_line(text));
+        let text = plain(&redacted(text));
         let mut ring = self.ring.lock().unwrap_or_else(PoisonError::into_inner);
         ring.push(crate::clock::host_now(), severity, target, text, self.cap);
     }
@@ -659,10 +665,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_line_a_client_makes_long_is_capped() {
-        let name = [&b"not_valid%loud"[..], &[1; 16_000]].concat();
-        let out = logged_for_sni("info", &name).await;
+        // Under the cap as formatted, over it once each `sig` is redacted.
+        let name = format!("not_valid%loud{}{}", "\u{1}".repeat(9_500), "&sig=".repeat(1_300));
+        let out = logged_for_sni("info", name.as_bytes()).await;
         assert!(out.contains("Illegal SNI hostname received"), "{out}");
-        assert!(out.ends_with("…\n"));
+        assert!(out.contains("&sig=[redacted]") && out.ends_with("…\n"));
         assert!(out.len() <= picket_api::diag::MAX_LINE, "{}", out.len());
         let page = BUFFER.page(
             &Filter {
@@ -791,18 +798,16 @@ mod tests {
     }
 
     #[test]
-    fn a_page_holds_at_most_page_bytes_but_always_one_line() {
+    fn a_page_holds_at_most_page_bytes() {
         let b = Buffer::new(BUFFER_BYTES);
-        let big = "x".repeat(PAGE_BYTES / 2);
-        for _ in 0..3 {
-            b.push(Severity::Info, "t", &big);
+        // The longest line the buffer keeps: four and their overhead are over a page.
+        let longest = "x".repeat(picket_api::diag::MAX_LINE);
+        for _ in 0..4 {
+            b.push(Severity::Info, "t", &longest);
         }
         let p = b.page(&Filter::default(), None, PAGE_RECORDS);
-        assert_eq!(p.items.len(), 1);
+        assert_eq!(p.items.len(), 3);
         assert!(p.next_cursor.is_some());
-        let huge = "y".repeat(PAGE_BYTES * 2);
-        b.push(Severity::Info, "t", &huge);
-        assert_eq!(b.page(&Filter::default(), None, PAGE_RECORDS).items.len(), 1);
     }
 
     #[test]
