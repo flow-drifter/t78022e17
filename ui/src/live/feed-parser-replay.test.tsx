@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from "@testing-library/rea
 import { describe, expect, it } from "vitest";
 import type { FeedDef, FeedStatus, RunRow } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi } from "@/test/mock-api";
+import { mockApi, reply } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
 type ParserStatus = NonNullable<FeedStatus["parser"]>;
@@ -31,7 +31,7 @@ const HELD: RunRow = {
   removed: { dns: 0, ip: 0, browser: 0 },
   total: { dns: 3, ip: 0, browser: 0 },
   policy_dropped: {},
-  parse: { replay: { added: [RULE], removed: [], widened: 1, widened_samples: [RULE], scope: { allows: ["dns"], blocks: [], excludes: false, bundles: ["passes"] } } },
+  parse: { replay: { added: [RULE], removed: [], widened: 1, widened_samples: [RULE], scope: { allows: ["dns"], blocks: [], excludes: [], bundles: ["passes"] } } },
 };
 
 function status(parser: ParserStatus | null): FeedStatus {
@@ -70,7 +70,7 @@ function status(parser: ParserStatus | null): FeedStatus {
   };
 }
 
-function open(first: ParserStatus) {
+function open(first: ParserStatus, path = "/feeds/allowed") {
   let parser: ParserStatus | null = first;
   const api = mockApi([
     { method: "GET", path: "/feeds", body: { items: [FEED], next_cursor: null } },
@@ -86,8 +86,14 @@ function open(first: ParserStatus) {
         return { state: "running", settings: false, replay: null, unreprocessed: null };
       },
     },
+    {
+      method: "POST",
+      path: "/feeds/allowed/import",
+      refuses: true,
+      body: () => reply(409, { error: { code: "edit_waits", message: "approve the change on the feed's page or take it back, then import again" } }),
+    },
   ]);
-  window.history.replaceState(null, "", "/feeds/allowed");
+  window.history.replaceState(null, "", path);
   render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
   return api;
 }
@@ -118,6 +124,16 @@ describe("a feed a Picket update reads differently", () => {
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Try again" }));
     await waitFor(() => expect(sent(api)).toEqual({}));
+  });
+
+  it("says why an import is refused while an edit waits, and what to do", async () => {
+    open({ state: "held", settings: true, replay: HELD, unreprocessed: null }, "/feeds/allowed/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "imported.example" } });
+    const dialog = screen.getByRole("dialog");
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Import" })).toBeEnabled());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Import" }));
+    expect(await within(dialog).findByText(/approve the change on the feed's page or take it back, then import again/)).toBeInTheDocument();
   });
 
   it("says how long entries no line explains stay", async () => {

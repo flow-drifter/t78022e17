@@ -410,8 +410,9 @@ pub struct ReplayScope {
     pub allows: Vec<String>,
     /// The rule types a block bundle takes: an exception does.
     pub blocks: Vec<String>,
-    /// A lookup exclusion holds the feed: a name its rules match is not looked up.
-    pub excludes: bool,
+    /// The rule types a lookup exclusion takes: a name such a rule matches is not looked up. `ip`
+    /// counts for the address rules that match names too (`||192.0.2.1^`).
+    pub excludes: Vec<String>,
     /// The allow bundles and lookup exclusions, then the block bundles.
     pub bundles: Vec<String>,
 }

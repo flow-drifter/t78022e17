@@ -56,7 +56,8 @@ counts imports too. The publishing transaction checks again that the accepted ru
 generation and the settings are the ones it was set up for.
 
 **Approval.** A changed parser can let more through: a rule more in an allow bundle allows, one more
-in a lookup exclusion (a scope or block bundle) skips a check, and one more exception (`@@`) in a
+in a lookup exclusion (a scope or block bundle) skips a check, also an address rule of a block bundle
+that matches names too (`||192.0.2.1^`), and one more exception (`@@`) in a
 block bundle unblocks. So does one cancellation (`$badfilter`) less of such a rule, one more of a
 block rule and, in an exclusion, one exception less. Browser rules count too, since the exported lists carry them. A run that reads the
 feed with another parser than its entries is reviewed for that (`feeds/review.rs`), given the
