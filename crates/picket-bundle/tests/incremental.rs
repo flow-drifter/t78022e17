@@ -7,16 +7,20 @@
 //! diff each key's (part, value) per shard into deltas, diff IP runs per IP shard, keep `rich.json`
 //! indices stable ([`RichBuilder::from_previous`]) and write new segments.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::common::*;
+use picket_api::logs::{BundleVersion, ColdShardVersion};
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, Compiled, build, compile_rules};
+use picket_bundle::hash::KeyHash;
 use picket_bundle::head::RICH;
 use picket_bundle::ips::IpShardId;
 use picket_bundle::matcher::{Bundle, Cold, ColdPart};
 use picket_bundle::page::MemPages;
 use picket_bundle::rich::RichBuilder;
 use picket_bundle::runs::{IpRuleInput, fold_runs};
+use picket_bundle::shard_dir::ShardDir;
 use picket_bundle::writer::Blob;
 use picket_rules::Flags;
 use picket_rules::compile::Part;
@@ -301,6 +305,80 @@ fn moving_union_with_a_new_cold_base() {
         assert_eq!(decide(&b, &pages, &Query::name(n)), "block", "{n}");
     }
     assert!(matches!(b.versions(), picket_api::logs::BundleVersion::Parts(_)));
+}
+
+/// The cold shards of `b`'s `versions` entry.
+fn cold_versions(b: &Bundle) -> BTreeMap<String, ColdShardVersion> {
+    match b.versions() {
+        BundleVersion::Parts(p) => p.cold_shards,
+        other => panic!("a union must list its parts: {other:?}"),
+    }
+}
+
+#[test]
+fn versions_name_each_moving_cold_shards_own_previous_head() {
+    let names: Vec<String> = (0..16).map(|i| format!("n{i}.example")).collect();
+    let lines: Vec<String> = names.iter().map(|n| format!("||{n}^")).collect();
+    let rules: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let cold = |_: &str, _: Flags| Part::Cold;
+    let v1 = full(&compiled(&rules), Some(&cold), 8);
+    let (start, _) = load(&v1.head, &v1.blobs);
+    let dir = v1.head.cold_shard_dir.clone();
+    assert!(dir.len() >= 2, "{dir:?}");
+    // The next head drops a name of the last shard and leaves the first one unchanged.
+    let last = dir.last().unwrap().shard;
+    let layout = ShardDir::new(dir.clone()).unwrap();
+    let dropped = names
+        .iter()
+        .position(|n| {
+            let key = picket_rules::name::reverse_dotted(n);
+            layout.shard_of(KeyHash::of(v1.head.hash_seed, key.as_bytes())) == last
+        })
+        .unwrap();
+    let mut kept = rules.clone();
+    kept.remove(dropped);
+    let (h2, store2, _, _) = incremental(&v1, &compiled(&kept), Some(&cold), 1);
+    let (next, pages) = load(&h2, &store2);
+    assert_eq!(h2.cold_shard_dir, dir);
+    let (Cold::Loaded(old), Cold::Loaded(new)) = (start.cold(), next.cold()) else {
+        panic!("both heads have a cold part")
+    };
+
+    // The head step moves the unchanged shards; the part it leaves is the union's older half.
+    let h2_id: Arc<str> = next.head().into();
+    let stepped: Vec<_> = old
+        .shards()
+        .iter()
+        .map(|s| {
+            if s.number == last {
+                s.clone()
+            } else {
+                Arc::new(s.in_head(h2_id.clone()))
+            }
+        })
+        .collect();
+    let base = Arc::new(ColdPart::new(&dir, stepped, None).unwrap());
+    let b = start.with_head(&h2, h2_id.clone()).unwrap();
+    let union = ColdPart::new(&dir, new.shards().to_vec(), Some(base)).unwrap();
+    let union = b.with_cold(Cold::Loaded(Arc::new(union)));
+    // The dropped name is still blocked, from the previous half.
+    let q = Query::name(&names[dropped]);
+    assert_eq!(decide(&union, &pages, &q), "block");
+    assert_eq!(decide(&next, &pages, &q), "none");
+    let short = |id: &str| picket_api::ids::short_id(id).to_string();
+    let moving = ColdShardVersion::Moving([short(start.head()), short(&h2_id)]);
+    let want: BTreeMap<_, _> = dir
+        .iter()
+        .map(|e| {
+            let v = if e.shard == last {
+                moving.clone()
+            } else {
+                ColdShardVersion::One(short(&h2_id))
+            };
+            (e.shard.to_string(), v)
+        })
+        .collect();
+    assert_eq!(cold_versions(&union), want);
 }
 
 #[test]
