@@ -46,12 +46,12 @@ impl KeyHash {
         (self.0 >> 120) as u8
     }
 
-    /// The 16 little-endian bytes (as in page files and checksums).
+    /// The 16 little-endian bytes.
     pub fn to_le_bytes(self) -> [u8; 16] {
         self.0.to_le_bytes()
     }
 
-    /// 32 hex characters (verdict-set delta keys): the hash as a big-endian number.
+    /// 32 hex characters: the hash as a big-endian number.
     pub fn to_hex(self) -> String {
         format!("{:032x}", self.0)
     }
@@ -240,6 +240,8 @@ mod tests {
             ("uk.co.example", "uk.co.exa"),
             ("com.abc.www.cdn", "com.abc.www"),
             ("uk.co.bb.www", "uk.co.bb"),
+            // A label is bytes, never decoded: an invalid punycode one is no exception.
+            ("com.xn--0.www", "com.xn-"),
             // Empty labels and a trailing dot end inside the key.
             (".", "."),
             ("com.", "com."),
