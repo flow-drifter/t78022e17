@@ -580,10 +580,108 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
     runs_done(&c, "names-copy", 1).await;
-    for (feed, all) in [("names", vec!["dns"]), ("names-copy", vec!["browser", "dns"])] {
+    for feed in ["names", "names-copy"] {
         let e = entries(&c, feed);
         assert_eq!(types(&e, "@@||both.example/"), ["dns"], "{feed}");
-        assert_eq!(types(&e, "||all.example^$all"), all, "{feed}");
+        assert_eq!(types(&e, "||all.example^$all"), ["dns"], "{feed}");
+    }
+}
+
+/// A new feed made from either export drops the rule types the exported feed drops, so a line that
+/// gives a rule of such a type besides the one kept doesn't bring it back: a DNS exception would
+/// let its name through for every device. An existing feed keeps its own modes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_drops_the_rule_types_the_exported_feed_drops() {
+    let c = core_with(None).await;
+    let feed = |id: &str, dns: &str| {
+        json!({"id": id, "name": id, "format": "adblock", "format_options": {"all_as_dns": true},
+               "modes": {"dns": {"mode": dns}, "ip": {"mode": "aggregate"}, "browser": {"mode": "replace"}}})
+    };
+    create_feed(&c, feed("src", "drop")).await;
+    save(
+        &c,
+        "src",
+        "@@||both.example/\n_728x60.\n||all.example^$all\n||name.example^\n",
+    )
+    .await;
+    runs_done(&c, "src", 1).await;
+    let src = entries(&c, "src");
+    let rules = |v: &[(String, String, String)]| -> Vec<String> {
+        v.iter().map(|e| format!("{} {}", e.0, e.1)).collect()
+    };
+    assert_eq!(
+        rules(&src),
+        [
+            "browser @@||both.example/",
+            "browser _728x60.",
+            "browser ||all.example^$all"
+        ]
+    );
+    let modes = async |id: &str| {
+        let f = get_json(&c, &format!("/feeds/{id}")).await;
+        ["dns", "ip", "browser"].map(|t| f["modes"][t]["mode"].as_str().unwrap().to_string())
+    };
+
+    for (form, query) in [("json", ""), ("file", "?as=file")] {
+        let r = get(&c, &format!("/feeds/src/export{query}")).await;
+        let export = r.bytes().await.unwrap().to_vec();
+        let copy = format!("copy-{form}");
+        let (st, v) = import(&c, &format!("/feeds/import?id={copy}"), export.clone()).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        runs_done(&c, &copy, 1).await;
+        assert_eq!(entries(&c, &copy), src, "{form}");
+        // A manual feed's file is the whole list: `aggregate` isn't taken over.
+        assert_eq!(modes(&copy).await, ["drop", "replace", "replace"], "{form}");
+
+        let into = format!("into-{form}");
+        create_feed(&c, feed(&into, "replace")).await;
+        let (st, v) = import(&c, &format!("/feeds/{into}/import?mode=merge"), export).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        runs_done(&c, &into, 1).await;
+        assert_eq!(modes(&into).await, ["replace", "aggregate", "replace"], "{form}");
+        assert_eq!(entries(&c, &into).len(), 6, "{form}: both rules of each line");
+    }
+}
+
+/// An export says that a rule type is dropped only when the feed has no entry of it. Here nothing
+/// reads the feed again after the edit that drops DNS rules, since it never had a download, so the
+/// name imported before it stays; the later import's run says that DNS rules are dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_keeps_a_rule_type_it_still_has_entries_of() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::status(404)).await;
+    let c = core_with(Some(&srv)).await;
+    let def = |dns: &str| {
+        json!({"id": "got", "name": "got", "provider": "http", "format": "adblock",
+               "provider_config": {"url": format!("https://{HOST}/got.txt")},
+               "modes": {"dns": {"mode": dns}, "browser": {"mode": "aggregate"}}})
+    };
+    let accepted = async |n: i64| {
+        let sql = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'";
+        wait_until("the import", || async {
+            count(&c, sql, "got").await >= n && !c.state.feeds.is_busy("got")
+        })
+        .await;
+    };
+    let merge = "/feeds/got/import?mode=merge";
+    create_feed(&c, def("aggregate")).await;
+    let (st, v) = import(&c, merge, b"name.example\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    accepted(1).await;
+    update_feed(&c, "got", def("drop")).await;
+    let (st, v) = import(&c, merge, b"example.org##.ad\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    accepted(2).await;
+    let got = entries(&c, "got");
+    assert_eq!(got.len(), 2, "{got:?}");
+
+    for (form, query) in [("json", ""), ("file", "?as=file")] {
+        let r = get(&c, &format!("/feeds/got/export{query}")).await;
+        let copy = format!("copy-{form}");
+        let path = format!("/feeds/import?id={copy}");
+        let (st, v) = import(&c, &path, r.bytes().await.unwrap().to_vec()).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        runs_done(&c, &copy, 1).await;
+        assert_eq!(entries(&c, &copy), got, "{form}");
     }
 }
 

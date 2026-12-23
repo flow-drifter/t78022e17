@@ -36,6 +36,7 @@ import type {
   EntryView,
   FeedDef,
   FeedStatus,
+  FormatInfo,
   MatchKindCounts,
   PendingUpdate,
   ProfileDef,
@@ -89,8 +90,9 @@ import {
   FeedParserNote,
   FeedPendingUpdateBanner,
 } from "./feed-history";
-import { FeedSettingsTab } from "./feed-settings";
+import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
+import { asRecord } from "./helpers";
 import type { TrackedManualSave } from "./manual-file";
 import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
@@ -412,6 +414,40 @@ function importPanelVisibility(feed: FeedDef | undefined, info: ImportSourceValu
   };
 }
 
+/**
+ * The rule types the exported feed doesn't store: a new feed made from the export doesn't either, and
+ * an existing feed keeps its own modes, so a line that gives two rules can add one of them there.
+ */
+function ImportModesNote({
+  info,
+  feed,
+  formats,
+}: Readonly<{ info: ImportSourceValue["info"]; feed?: FeedDef; formats?: readonly FormatInfo[] }>) {
+  const modes = asRecord(info?.declared?.modes);
+  const format = (feed?.format ?? info?.declared?.format) as FeedFormat | undefined;
+  const formatInfo = formats?.find((f) => f.format === format);
+  const dropped = applicableModesForFeed(format, undefined, formatInfo).filter((k) => asRecord(modes[k]).mode === "drop");
+  // An import into a provider feed adds only the types that feed keeps adding to.
+  const adds = (k: FeedModeKey) => {
+    const mode = feed?.modes?.[k]?.mode ?? (k === "browser" ? "drop" : "replace");
+    return feed?.provider ? mode === "aggregate" : mode !== "drop";
+  };
+  const listed = feed ? dropped.filter(adds) : dropped;
+  if (!listed.length) return null;
+  const types = listed.map((k) => MODE_LABELS[k]).join(", ");
+  return feed ? (
+    <Note severity="warning">
+      <p>
+        Stored in this feed, but not in the exported one: {types}. Lines that also give such a rule may add it here.
+      </p>
+    </Note>
+  ) : (
+    <Note>
+      <p>Not stored in the new feed, as in the exported one: {types}. You can change this in its settings.</p>
+    </Note>
+  );
+}
+
 function ImportFeedPanel({
   feed,
   go,
@@ -713,6 +749,7 @@ function ImportFeedPanel({
           placeholder="||example.org^"
         />
       </label>
+      <ImportModesNote info={source.info} feed={feed} formats={formatsQuery.data} />
       {(fileError || previewMismatch) && (
         <Note severity="warning">
           <p>{fileError || previewMismatch}</p>

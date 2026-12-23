@@ -28,6 +28,7 @@ export interface DeclaredSettings {
   format?: string;
   format_options?: unknown;
   rule_policy?: unknown;
+  modes?: unknown;
   category?: string;
   misp_type?: string;
   mixed_format_settings?: boolean;
@@ -370,6 +371,7 @@ function settingsFrom(o: Record<string, unknown> | null): DeclaredSettings | nul
     format: str(o.format),
     format_options: o.format_options,
     rule_policy: o.rule_policy,
+    modes: o.modes,
     category: str(o.category),
     misp_type: str(o.misp_type),
     ...(o.mixed_format_settings === true ? { mixed_format_settings: true } : {}),
@@ -500,7 +502,7 @@ export class HeaderReader {
     else if (k === "name" || k === "provider" || k === "format" || k === "category") this.out[k] = v;
     else if (k === "mixed_format_settings") {
       if (v === "true") this.out.mixed_format_settings = true;
-    } else if (k === "format_options" || k === "rule_policy") {
+    } else if (k === "format_options" || k === "rule_policy" || k === "modes") {
       try {
         this.out[k] = JSON.parse(v);
       } catch {

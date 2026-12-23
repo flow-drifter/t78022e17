@@ -3994,6 +3994,12 @@ export type ExportSettings = {
      * `domains_as` setting from incremental imports before a full source update reconciled them.
      */
     mixed_format_settings?: boolean;
+    /**
+     * How the feed keeps each rule type; `drop` only for one it has no entry of. A new feed made
+     * from the export drops those types too, so that a line which gives two rules doesn't bring one
+     * back.
+     */
+    modes?: Modes;
     name?: string;
     provider?: string | null;
     rule_policy?: RulePolicy;

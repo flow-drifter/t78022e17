@@ -7783,6 +7783,24 @@
             "description": "True when the exported feed's active entries span more than one format or effective\n`domains_as` setting from incremental imports before a full source update reconciled them.",
             "type": "boolean"
           },
+          "modes": {
+            "$ref": "#/components/schemas/Modes",
+            "default": {
+              "browser": {
+                "mode": "drop"
+              },
+              "dns": {
+                "mode": "replace"
+              },
+              "ip": {
+                "mode": "replace"
+              },
+              "suricata": {
+                "mode": "replace"
+              }
+            },
+            "description": "How the feed keeps each rule type; `drop` only for one it has no entry of. A new feed made\nfrom the export drops those types too, so that a line which gives two rules doesn't bring one\nback."
+          },
           "name": {
             "default": "",
             "type": "string"
