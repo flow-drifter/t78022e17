@@ -53,6 +53,7 @@ import type {
   SkippedCounts,
   SqsQueueDef,
 } from "@/api/types";
+import { keysOf } from "@/features/lists/inherit";
 import { FEED_FORMATS, formatOptionKeys, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
@@ -3174,7 +3175,7 @@ function materializePresetLeaves(
 ) {
   for (const [path, prov] of Object.entries(provenance ?? {})) {
     if (!path.startsWith("config.")) continue;
-    const segments = path.slice("config.".length).split(".");
+    const segments = keysOf(path.slice("config.".length));
     const topKey = segments[0];
     if (!topKey) continue;
     const needsPresetLeaf = prov.source === "preset" || (resetSet.has(topKey) && prov.inherited_from === "preset");
