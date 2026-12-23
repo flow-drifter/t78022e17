@@ -48,8 +48,8 @@ export interface BlockRule {
   head?: string;
   lookup?: string;
   verdict?: string;
-  /** Browser queries after an allow that still get the blocked answer (a stale cached answer). */
-  staleAfterAllow?: number;
+  /** Keep returning the blocked answer to browser queries until the test clears this flag. */
+  staleAfterAllow?: boolean;
 }
 
 export interface AllowView {
@@ -91,8 +91,6 @@ interface RecentBlock {
 
 /** An allow as the fake keeps it. */
 type StoredAllow = AllowView & {
-  /** Blocked answers still to give after the allow (`staleAfterAllow`). */
-  stale: number;
   /** A DNS allow's block time (ms), for an edge-style `retry_after_s`. */
   blockAt?: number;
 };
@@ -250,7 +248,7 @@ export class FakeEdge {
 
   /** Adds an allow directly (an allow made elsewhere, e.g. in an earlier session). */
   addAllow(a: Omit<AllowView, 'allow_id'>): AllowView {
-    const allow = { ...a, allow_id: newId(), stale: 0 };
+    const allow = { ...a, allow_id: newId() };
     this.allows.push(allow);
     this.onAllowsChanged();
     return { ...a, allow_id: allow.allow_id };
@@ -339,17 +337,10 @@ export class FakeEdge {
       return { answer: { rcode: RCODE_NOERROR, negativeTtl: 0 }, blocked: false };
     }
     const rule = this.ruleFor(name);
-    if (rule !== undefined) {
-      const allow = this.allowFor(name);
-      if (allow === undefined || allow.stale > 0) {
-        // One stale answer per resolution: counted on its A query.
-        if (allow !== undefined && q.qtype === TYPE_A) {
-          allow.stale -= 1;
-        }
-        const b: RecentBlock = { blockId: this.recent.get(name)?.blockId ?? newId(), name, rule, at: Date.now() };
-        this.recent.set(name, b);
-        return { answer: this.blockedAnswer(b, q.qtype), blocked: true };
-      }
+    if (rule !== undefined && (this.allowFor(name) === undefined || rule.staleAfterAllow === true)) {
+      const b: RecentBlock = { blockId: this.recent.get(name)?.blockId ?? newId(), name, rule, at: Date.now() };
+      this.recent.set(name, b);
+      return { answer: this.blockedAnswer(b, q.qtype), blocked: true };
     }
     if (name.endsWith('.test')) {
       return { answer: { rcode: RCODE_NOERROR, a: ['127.0.0.1'], negativeTtl: 1, ttl: 1 }, blocked: false };
@@ -475,14 +466,14 @@ export class FakeEdge {
           return;
         }
         const subdomains = e.subdomains === true;
-        changes.push(() => this.upsert('dns', b.name, expires, now, subdomains ? true : undefined, b.rule.staleAfterAllow ?? 0, b.at));
+        changes.push(() => this.upsert('dns', b.name, expires, now, subdomains ? true : undefined, b.at));
       } else if (typeof e.ip === 'string') {
         const ip = e.ip;
         if (!this.firewall.has(ip)) {
           this.error(res, hit, { status: 409, code: 'not_blocked', message: 'Picket does not block this IP', index });
           return;
         }
-        changes.push(() => this.upsert('ip', ip, expires, now, undefined, 0));
+        changes.push(() => this.upsert('ip', ip, expires, now, undefined));
       } else if (typeof e.allow_id === 'string') {
         const a = this.allows.find((x) => x.allow_id === e.allow_id && x.expires_at > now);
         if (a === undefined) {
@@ -522,7 +513,7 @@ export class FakeEdge {
     return Math.max(0, Math.trunc((end - Date.now()) / 1000));
   }
 
-  private upsert(kind: 'dns' | 'ip', target: string, expires: number, now: number, subdomains: true | undefined, stale: number, blockAt?: number): AllowView | null {
+  private upsert(kind: 'dns' | 'ip', target: string, expires: number, now: number, subdomains: true | undefined, blockAt?: number): AllowView | null {
     let a = this.allows.find((x) => x.kind === kind && x.target === target && x.expires_at > now);
     if (expires <= now) {
       if (a !== undefined) {
@@ -531,7 +522,7 @@ export class FakeEdge {
       return null;
     }
     if (a === undefined) {
-      a = { allow_id: newId(), kind, target, expires_at: expires, stale };
+      a = { allow_id: newId(), kind, target, expires_at: expires };
       this.allows.push(a);
     } else {
       a.expires_at = expires;
