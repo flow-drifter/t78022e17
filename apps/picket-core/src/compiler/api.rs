@@ -14,7 +14,7 @@
 //!
 //! Text from feeds (rule text) is returned as data; the UI renders it as text only (core.md §12).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use axum::Json;
@@ -26,14 +26,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::rewrite_order::RewriteOrders;
-use super::source::{LocalByFeed, Row, View};
+use super::source::{LocalByFeed, OrderKey, Row, View};
 use super::spec::{self, Spec};
 use picket_rules::classify::{Item, Line};
 use picket_rules::formats::{Format, ReadOptions, parse_line_with};
 use picket_rules::matcher::{OverriddenBy, Role};
+use picket_rules::order::MatchOrder;
 
 use crate::entries::{Entries, EntrySource, HEAD};
-use crate::logs::replay::Value;
+use crate::logs::replay::{Value, VersionInfo};
 use crate::scheduler::Priority;
 use crate::state::SharedState;
 use crate::web::api::{Page, PageQuery, decode_cursor, encode_cursor};
@@ -1180,6 +1181,23 @@ fn cancelled_blocks(
         .collect()
 }
 
+/// The orders `version` stores for the rewrites among `rows`, by index; `None` when they aren't known.
+fn stored_orders(
+    c: &rusqlite::Connection,
+    entries: &Entries,
+    view: &View<'_>,
+    version: Option<&VersionInfo>,
+    cut: Option<&OrderKey>,
+    rows: &[Row],
+) -> anyhow::Result<Option<HashMap<usize, MatchOrder>>> {
+    let Some(version) = version else { return Ok(None) };
+    let stored = RewriteOrders::of(c, entries, view, version, cut)?;
+    Ok(stored.map(|stored| {
+        let rows = rows.iter().enumerate();
+        rows.filter_map(|(i, row)| Some((i, stored.get(row)?))).collect()
+    }))
+}
+
 async fn explain(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
@@ -1315,22 +1333,11 @@ async fn explain(
                 .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
             let mut rewrite_order_unknown = false;
             if matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
+                let load = |h| crate::logs::replay::load_version(c, &entries, &bundle, h, &model);
+                let version = version.as_deref().map(load).transpose()?.and_then(Result::ok);
                 let cut = local.as_ref().and_then(|l| l.rich_cut.as_ref());
-                let v = match &version {
-                    Some(h) => crate::logs::replay::load_version(c, &entries, &bundle, h, &model)?.ok(),
-                    None => None,
-                };
-                let stored = match &v {
-                    Some(v) => RewriteOrders::of(c, &entries, &view, v, cut)?,
-                    None => None,
-                };
-                match stored {
-                    Some(stored) => {
-                        let orders = rows
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, row)| Some((i, stored.get(row)?)))
-                            .collect();
+                match stored_orders(c, &entries, &view, version.as_ref(), cut, &rows)? {
+                    Some(orders) => {
                         matcher = matcher.with_rewrite_orders(&orders);
                         r = decide(&matcher);
                     }
