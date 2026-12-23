@@ -1136,8 +1136,11 @@ async fn a_build_stopped_part_way_is_rebuilt_at_start() {
         build_row(&c, "rb").await.is_none_or(|r| r.1.is_none()),
         "nothing was published"
     );
-    // Start-time recovery.
-    let n = picket_core::compiler::recover(&picket_core::compiler::BuildCx::of(&c.state))
+    // As a start does.
+    picket_core::compiler::clear_interrupted(&c.state.db)
+        .await
+        .unwrap();
+    let n = picket_core::compiler::derive_pending(&picket_core::compiler::BuildCx::of(&c.state), "start")
         .await
         .unwrap();
     assert!(n >= 1);

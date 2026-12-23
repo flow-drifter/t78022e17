@@ -516,6 +516,11 @@ async fn start_opened(
         .map_err(|e| failed(format!("cannot start the edge port: {e:#}")))?;
     crate::web::events::forward_jobs(&state);
     crate::web::events::forward_coalesced(&state);
+    // Before the worker runs any build: the edges' first render asks for compactions, long before the
+    // compiler starts.
+    crate::compiler::clear_interrupted(&state.db)
+        .await
+        .map_err(|e| failed(format!("cannot clear the work of interrupted builds: {e:#}")))?;
     state.scheduler.start(shutdown.clone());
     headless.worker_started();
     state.clock.clone().spawn(shutdown.clone());

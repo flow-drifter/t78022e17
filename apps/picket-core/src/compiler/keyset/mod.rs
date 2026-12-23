@@ -319,11 +319,6 @@ impl Keys {
         self.scratch.end(bundle);
     }
 
-    /// Every build's work file goes (start).
-    pub fn end_builds(&self) {
-        self.scratch.end_all();
-    }
-
     /// Builds with a work file now.
     pub fn work_files(&self) -> usize {
         self.scratch.len()
