@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
+use tokio_util::task::TaskTracker;
 
 use crate::logs::{LogProducer, fields};
 use crate::metrics::Metrics;
@@ -56,6 +57,7 @@ pub struct Supervisor {
     metrics: Arc<Metrics>,
     fatal: mpsc::UnboundedSender<Fatal>,
     shutdown: watch::Receiver<bool>,
+    tasks: TaskTracker,
     backoff: Backoff,
 }
 
@@ -76,6 +78,7 @@ impl Supervisor {
                 metrics,
                 fatal,
                 shutdown,
+                tasks: TaskTracker::new(),
                 backoff,
             }),
             rx,
@@ -94,6 +97,13 @@ impl Supervisor {
         });
     }
 
+    /// After signalling shutdown, wait for both the restart loops and the tasks they abort.
+    /// An abort only schedules cancellation, so the task can still be running when its loop exits.
+    pub(crate) async fn wait_for_shutdown(&self) {
+        self.tasks.close();
+        self.tasks.wait().await;
+    }
+
     /// Spawns `factory()` as task `name`, supervised per `kind`. The factory is called again
     /// for each restart. A task that returns `Ok` is done and isn't restarted.
     pub fn spawn<F, Fut>(
@@ -107,7 +117,7 @@ impl Supervisor {
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let me = Arc::clone(self);
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let mut shutdown = me.shutdown.clone();
             let mut backoff = me.backoff.min;
             loop {
@@ -115,7 +125,7 @@ impl Supervisor {
                     return;
                 }
                 let started = Instant::now();
-                let mut handle = tokio::spawn(factory());
+                let mut handle = me.tasks.spawn(factory());
                 let res = tokio::select! {
                     r = &mut handle => r,
                     _ = shutdown.changed() => {

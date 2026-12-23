@@ -2394,6 +2394,49 @@ async fn start_on_links(d: &Dirs, helper: &helperkit::Helper) -> Running {
     start_service(d, links_tuning(d, helper)).await
 }
 
+/// A supervised allow recheck must be gone before shutdown makes a valid lease refuse.
+#[tokio::test]
+async fn shutdown_cancels_rechecks_before_stopping_lease_judgements() {
+    use picket_edge::assignment::have;
+    use picket_edge::supervisor::Kind;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct OnCancel(Arc<Edge>, Arc<AtomicBool>);
+    impl Drop for OnCancel {
+        fn drop(&mut self) {
+            self.1.store(have(&self.0).is_some(), Ordering::Relaxed);
+        }
+    }
+
+    let env = start().await;
+    env.assign(&assignment(), 3600).await;
+    let edge = Arc::clone(env.edge());
+    let started = Arc::new(Notify::new());
+    let ready = Arc::clone(&started);
+    let e = Arc::clone(&edge);
+    let valid_at_cancel = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&valid_at_cancel);
+    edge.supervisor.spawn("lease-check", Kind::Background, move || {
+        let guard = OnCancel(Arc::clone(&e), Arc::clone(&observed));
+        let ready = Arc::clone(&ready);
+        async move {
+            let _guard = guard;
+            ready.notify_one();
+            std::future::pending().await
+        }
+    });
+    tokio::time::timeout(T, started.notified()).await.unwrap();
+    // Leave no listener for shutdown to await before it stores the lease clock floor.
+    edge.dns.listeners.stop_all().await;
+    env.r.shutdown().await;
+    assert!(
+        valid_at_cancel.load(Ordering::Relaxed),
+        "lease still valid at cancellation"
+    );
+    assert!(have(&edge).is_none(), "lease refused after shutdown");
+}
+
 /// A restarted edge asks its helper for the same rules at once (#746): the jumps of a network in
 /// Enforce are never taken out, its set is never emptied, and what a DNS answer and a temporary
 /// IP allow opened before the restart stays open.
