@@ -1004,8 +1004,8 @@ pub struct IngestJob {
     work: Work,
     phase: Phase,
     run: Option<Run>,
-    /// The settings a parser replay or a re-ingest was set up with, for the record of its failure.
-    replays_with: Option<IngestParams>,
+    /// The settings the run was set up with, for the record of a failed parser replay or re-ingest.
+    set_up_with: Option<IngestParams>,
     guard: super::JobGuard,
 }
 
@@ -1064,7 +1064,7 @@ impl IngestJob {
             work,
             phase: Phase::Setup,
             run: None,
-            replays_with: None,
+            set_up_with: None,
             guard,
         }
     }
@@ -1292,7 +1292,7 @@ impl IngestJob {
         };
         self.guard.set_run(run_id);
         let params = IngestParams::of(&def);
-        self.replays_with = (due.is_some() || matches!(self.work, Work::Reingest)).then(|| params.clone());
+        self.set_up_with = Some(params.clone());
         let has_source =
             matches!(self.work, Work::Reingest) || due.as_ref().is_some_and(|d| d.source.is_some());
         let confirmed = !def.is_manual() && confirmed_fmt.as_deref() == Some(def.format.as_str());
@@ -3035,7 +3035,7 @@ impl IngestJob {
         if kind == RunKind::Reingest {
             state.feeds.reingest_failed(state, &self.feed);
         }
-        let (Some(run), Some(want)) = (self.guard.run(), self.replays_with.take()) else {
+        let (Some(run), Some(want)) = (self.guard.run(), self.set_up_with.take()) else {
             return;
         };
         let Some(def) = state.feeds.def(&self.feed) else {
