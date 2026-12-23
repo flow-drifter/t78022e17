@@ -351,8 +351,76 @@ fn rich_nested_lists_are_bounded_and_counted() {
     assert!(used < 32 * 1024, "deep rule peaked at {used} B under 2 KiB limit");
 }
 
+/// Patterns like those of large lists: mostly short wildcards, some longer regexes, and one that
+/// runs as a lazy DFA in every 100.
+fn pattern_lines(n: usize) -> Vec<String> {
+    (0..n)
+        .map(|i| match i % 100 {
+            0 => format!("/(?:a|b)*a(?:a|b){{12}}{i}/"),
+            x if x % 5 == 0 => format!("/^(?:ad|trk|px){i}[a-z0-9]{{2,6}}\\.(?:com|net|org)$/"),
+            _ => format!("||ads{i}*.cdn{}.example^", i % 37),
+        })
+        .collect()
+}
+
+/// A new `patterns.bin` is streamed from disk beside the running one for little more than the
+/// memory it then holds: the file is never held whole. `PATTERNS` sets another count, and the figures are printed
+/// (`docs/benchmarks/pattern-swap-memory.md`).
+fn patterns_are_loaded_an_entry_at_a_time() {
+    use picket_bundle::alloc::Allowance;
+    use picket_bundle::patterns::{MAX_BUDGET, PatternAdmit, PatternInput, build};
+    use picket_bundle::reader::PatternsPart;
+    use picket_rules::classify::{Item, Line, classify_adblock_line};
+
+    let n = std::env::var("PATTERNS").map_or(400, |n| n.parse().unwrap());
+    let inputs: Vec<PatternInput> = pattern_lines(n)
+        .iter()
+        .map(|l| match classify_adblock_line(l, false) {
+            Line::Items(v) => match v.into_iter().next() {
+                Some(Item::Rule(r)) => PatternInput {
+                    spec: r.pattern_spec().unwrap(),
+                    rich_set: None,
+                    admit: PatternAdmit::Free,
+                },
+                o => panic!("{o:?}"),
+            },
+            o => panic!("{o:?}"),
+        })
+        .collect();
+    let bytes = build(&inputs, MAX_BUDGET).unwrap().bytes;
+    drop(inputs);
+    let id = picket_bundle::bytes::object_id(&bytes);
+    let len = bytes.len();
+    let file = std::env::temp_dir().join(format!("picket-patterns-{}", std::process::id()));
+    std::fs::write(&file, &bytes).unwrap();
+    drop(bytes);
+    let rich = Arc::new(RichSegment::empty());
+    let load = || {
+        let f = std::io::BufReader::with_capacity(64 << 10, std::fs::File::open(&file).unwrap());
+        let a = Allowance::unlimited();
+        PatternsPart::load_streamed("h".into(), &id, f, len, MAX_BUDGET, rich.clone(), &a).unwrap()
+    };
+    let (running, idle) = held(load);
+    assert_eq!(running.patterns.len(), n);
+    let started = std::time::Instant::now();
+    let (new, used) = peak(load);
+    let took = started.elapsed();
+    drop(new);
+    std::fs::remove_file(&file).unwrap();
+    let kib = |b: isize| b / 1024;
+    eprintln!(
+        "{n} patterns: file {} KiB, idle {} KiB, peak above the running one {} KiB; {took:?}",
+        len / 1024,
+        kib(*idle.start()),
+        kib(used),
+    );
+    let (len, idle) = (len as isize, *idle.end());
+    assert!(used < idle + len / 2, "peaked at {} KiB", kib(used));
+}
+
 #[test]
 fn peak_memory_is_bounded() {
+    patterns_are_loaded_an_entry_at_a_time();
     ip_chain_is_staged_one_delta_at_a_time();
     rich_nested_lists_are_bounded_and_counted();
 }

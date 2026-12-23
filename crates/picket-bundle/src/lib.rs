@@ -3,9 +3,9 @@
 //! (bundles.md §6).
 //!
 //! Core owns SQLite and the blob store; this crate owns the bytes. The writer builds each file
-//! deterministically from sorted inputs (bundles.md §2 "Determinism"); the reader loads files
-//! from `Vec<u8>` (no mmap, no `unsafe`), refuses anything malformed without panicking or
-//! allocating beyond the file's own size, and matches names and addresses exactly as
+//! deterministically from sorted inputs; the reader loads files from `Vec<u8>`, or streams
+//! `patterns.bin` an entry at a time (no mmap, no `unsafe`), refuses anything malformed without
+//! panicking or allocating beyond the file's own size, and matches names and addresses exactly as
 //! [`picket_rules::matcher::BundleMatcher`] (the reference semantics) does.
 //!
 //! Module map:

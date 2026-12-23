@@ -280,7 +280,9 @@ pub fn rich_cost(bytes: &[u8]) -> Result<Cost, crate::rich::RichError> {
 }
 
 /// The loaded segment's memory under the published budget, plus the file and
-/// another copy of that memory while the automata build.
+/// another copy of that memory while the automata build. An edge that keeps files reads one entry
+/// at a time and needs less; one that keeps none holds the whole file, and core doesn't know which
+/// it is.
 pub fn patterns_cost(bytes: &[u8], budget: usize) -> Result<Cost, crate::patterns::PatternsError> {
     let seg = crate::patterns::PatternSegment::from_bytes(bytes, budget)?;
     let ram = to_u64(seg.memory_usage());

@@ -51,6 +51,7 @@
 //! lock for one scan of a name of at most ~1 KB, and splitting a cache per thread would multiply
 //! its memory past the pattern's cost; so the lock stays (documented trade-off).
 
+use std::io::Read;
 use std::sync::Mutex;
 
 use aho_corasick::{AhoCorasick, MatchKind as AcMatchKind};
@@ -64,7 +65,9 @@ use regex_automata::nfa::thompson;
 use regex_automata::{Input, hybrid};
 
 const FORMAT: u32 = 1;
+use crate::alloc::{Allowance, AllowanceError};
 use crate::bytes::ByteReader;
+use crate::reader::{Growing, to_u64};
 
 /// The file magic.
 pub const MAGIC: [u8; 8] = *b"PKTPATS\0";
@@ -108,6 +111,11 @@ pub enum PatternsError {
     Limits,
     #[error("patterns entry {0}: DFA refused: {1}")]
     Dfa(usize, String),
+    /// The file couldn't be read (not a fault in its contents).
+    #[error("reading patterns: {0}")]
+    Read(String),
+    #[error(transparent)]
+    Allowance(#[from] AllowanceError),
 }
 
 /// What the writer did with one input pattern.
@@ -436,8 +444,12 @@ impl Pattern {
 
     /// Bytes held: the record, its strings and its automaton.
     fn memory_usage(&self) -> usize {
-        std::mem::size_of::<Pattern>()
-            .saturating_add(self.automaton_bytes)
+        std::mem::size_of::<Pattern>().saturating_add(self.heap_usage())
+    }
+
+    /// Bytes held outside the record: its strings and its automaton.
+    fn heap_usage(&self) -> usize {
+        self.automaton_bytes
             .saturating_add(self.source.capacity())
             .saturating_add(self.shortcut.as_ref().map_or(0, String::capacity))
     }
@@ -477,11 +489,109 @@ impl PatternSegment {
         }
     }
 
-    /// Parses `patterns.bin`, validating every DFA (`sparse::DFA::from_bytes`, the safe,
-    /// validating constructor), admitting entries by their written costs within `budget` (see the
-    /// module docs).
+    /// Parses a `patterns.bin` held in memory: [`Entries::read`], then [`Entries::index`].
     pub fn from_bytes(data: &[u8], budget: usize) -> Result<PatternSegment, PatternsError> {
-        let mut r = ByteReader::new(data);
+        let a = Allowance::unlimited();
+        Ok(Entries::read(&mut ByteReader::new(data), budget, &mut Growing::new(&a))?.index())
+    }
+}
+
+/// Where [`Entries::read`] takes a file's bytes from.
+pub(crate) trait Source {
+    /// Bytes not taken yet.
+    fn left(&self) -> usize;
+    /// The next `n` bytes, or `None` when fewer are left.
+    fn take(&mut self, n: usize) -> Result<Option<&[u8]>, PatternsError>;
+}
+
+impl Source for ByteReader<'_> {
+    fn left(&self) -> usize {
+        self.remaining()
+    }
+
+    fn take(&mut self, n: usize) -> Result<Option<&[u8]>, PatternsError> {
+        Ok(self.bytes(n).ok())
+    }
+}
+
+/// A file read as its bytes are taken, and hashed on the way. It holds only the bytes last taken,
+/// in a buffer charged to the allowance before it grows (never past the file's size).
+pub(crate) struct Stream<'a, R> {
+    input: R,
+    left: usize,
+    hash: blake3::Hasher,
+    buffer: Vec<u8>,
+    held: Growing<'a>,
+}
+
+impl<'a, R: Read> Stream<'a, R> {
+    /// The `len` bytes of `input`.
+    pub(crate) fn new(input: R, len: usize, allowance: &'a Allowance) -> Self {
+        Stream {
+            input,
+            left: len,
+            hash: blake3::Hasher::new(),
+            buffer: Vec::new(),
+            held: Growing::new(allowance),
+        }
+    }
+
+    /// Reads what is left and returns the BLAKE3 id of the whole file.
+    pub(crate) fn finish(mut self) -> Result<String, PatternsError> {
+        let mut chunk = [0u8; 4096];
+        while self.left > 0 {
+            let n = self.left.min(chunk.len());
+            let part = chunk.get_mut(..n).unwrap_or_default();
+            self.input.read_exact(part).map_err(read_error)?;
+            self.hash.update(part);
+            self.left = self.left.saturating_sub(n);
+        }
+        Ok(self.hash.finalize().to_hex().to_string())
+    }
+}
+
+impl<R: Read> Source for Stream<'_, R> {
+    fn left(&self) -> usize {
+        self.left
+    }
+
+    fn take(&mut self, n: usize) -> Result<Option<&[u8]>, PatternsError> {
+        let Some(left) = self.left.checked_sub(n) else {
+            return Ok(None);
+        };
+        self.held.grow_to(to_u64(n), "a patterns.bin entry")?;
+        self.buffer.clear();
+        self.buffer.reserve_exact(n);
+        self.buffer.resize(n, 0);
+        self.input.read_exact(&mut self.buffer).map_err(read_error)?;
+        self.hash.update(&self.buffer);
+        self.left = left;
+        Ok(Some(&self.buffer))
+    }
+}
+
+#[expect(clippy::needless_pass_by_value, reason = "a map_err argument")]
+fn read_error(e: std::io::Error) -> PatternsError {
+    PatternsError::Read(e.to_string())
+}
+
+/// The checked entries of a `patterns.bin`, before the shortcut index is built over them.
+pub(crate) struct Entries {
+    patterns: Vec<Pattern>,
+    over_budget: usize,
+}
+
+impl Entries {
+    /// Parses a `patterns.bin` one entry at a time, validating every DFA
+    /// (`sparse::DFA::from_bytes`, the safe, validating constructor) and admitting entries by
+    /// their written costs within `budget` (see the module docs). `held` is charged for each
+    /// pattern as it is built.
+    pub(crate) fn read(
+        file: &mut impl Source,
+        budget: usize,
+        held: &mut Growing<'_>,
+    ) -> Result<Entries, PatternsError> {
+        let mut r = ByteReader::new(file.take(16)?.ok_or(PatternsError::Magic)?);
         let magic: [u8; 8] = r.array().map_err(|_| PatternsError::Magic)?;
         if magic != MAGIC {
             return Err(PatternsError::Magic);
@@ -493,18 +603,22 @@ impl PatternSegment {
         let count =
             usize::try_from(r.u32().map_err(|_| PatternsError::Magic)?).map_err(|_| PatternsError::Limits)?;
         // Each entry takes at least its length field and fixed fields.
-        if count > MAX_ENTRIES || count > r.remaining() / 20 {
+        if count > MAX_ENTRIES || count > file.left() / 20 {
             return Err(PatternsError::Limits);
         }
         let limit = pattern_admission_limit(budget);
+        let mut memory = count.saturating_mul(std::mem::size_of::<Pattern>());
+        held.grow_to(to_u64(memory), "patterns.bin")?;
         let mut patterns = Vec::with_capacity(count);
         let mut used = 0usize;
         let mut real = 0usize;
         let mut over_budget = 0usize;
         for i in 0..count {
-            let len = usize::try_from(r.u32().map_err(|_| PatternsError::Entry(i, "length"))?)
-                .map_err(|_| PatternsError::Entry(i, "length"))?;
-            let body = r.bytes(len).map_err(|_| PatternsError::Entry(i, "length"))?;
+            let short = || PatternsError::Entry(i, "length");
+            let len = file.take(4)?.ok_or_else(short)?;
+            let len = ByteReader::new(len).u32().map_err(|_| short())?;
+            let len = usize::try_from(len).map_err(|_| short())?;
+            let body = file.take(len)?.ok_or_else(short)?;
             if over_budget > 0 {
                 over_budget = over_budget.saturating_add(1);
                 continue;
@@ -522,11 +636,30 @@ impl PatternSegment {
                 // Automata past the whole budget: costs that understate them (a crafted file).
                 return Err(PatternsError::Limits);
             }
+            memory = memory.saturating_add(p.heap_usage());
+            held.grow_to(to_u64(memory), "patterns.bin")?;
             patterns.push(p);
         }
-        if r.remaining() != 0 {
+        if file.left() != 0 {
             return Err(PatternsError::Entry(count, "trailing bytes"));
         }
+        Ok(Entries {
+            patterns,
+            over_budget,
+        })
+    }
+
+    /// Patterns left out for want of memory.
+    pub(crate) fn over_budget(&self) -> usize {
+        self.over_budget
+    }
+
+    /// Builds the shortcut index over the entries.
+    pub(crate) fn index(self) -> PatternSegment {
+        let Entries {
+            patterns,
+            over_budget,
+        } = self;
         let mut shortcuts: Vec<&str> = patterns.iter().filter_map(|p| p.shortcut.as_deref()).collect();
         shortcuts.sort_unstable();
         shortcuts.dedup();
@@ -586,16 +719,18 @@ impl PatternSegment {
                     .sum::<usize>(),
             )
             .saturating_add(unshortcut.capacity().saturating_mul(4));
-        Ok(PatternSegment {
+        PatternSegment {
             patterns,
             ac,
             ac_targets,
             unshortcut,
             over_budget,
             memory,
-        })
+        }
     }
+}
 
+impl PatternSegment {
     /// Patterns left out for want of memory (they match nothing; the edge counts them).
     pub fn over_budget(&self) -> usize {
         self.over_budget

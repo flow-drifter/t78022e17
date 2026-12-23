@@ -167,18 +167,30 @@ pub fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
 
 /// Reads a file by path without following a symlink in its last component, bounded.
 pub fn read_nofollow_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
-    let fd = rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
-        Mode::empty(),
-    )
-    .map_err(|e| annotate(e.into(), path))?;
-    read_fd_bounded(File::from(fd), max)
+    read_fd_bounded(open_nofollow(path)?, max)
         .map(|(b, _)| b)
         .map_err(|e| annotate(e, path))
 }
 
-fn read_fd_bounded(f: File, max: u64) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
+/// Opens a regular file of at most `max` bytes to stream it, refusing a symlink; with its size.
+pub fn open_nofollow_bounded(path: &Path, max: u64) -> io::Result<(File, u64)> {
+    let f = open_nofollow(path)?;
+    let meta = bounded_meta(&f, max).map_err(|e| annotate(e, path))?;
+    Ok((f, meta.len()))
+}
+
+fn open_nofollow(path: &Path) -> io::Result<File> {
+    rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )
+    .map(File::from)
+    .map_err(|e| annotate(e.into(), path))
+}
+
+/// The metadata of `f`, refused unless it is a regular file of at most `max` bytes.
+fn bounded_meta(f: &File, max: u64) -> io::Result<std::fs::Metadata> {
     let meta = f.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -189,6 +201,11 @@ fn read_fd_bounded(f: File, max: u64) -> io::Result<(Vec<u8>, std::fs::Metadata)
             format!("file is {} bytes, over the {max}-byte limit", meta.len()),
         ));
     }
+    Ok(meta)
+}
+
+fn read_fd_bounded(f: File, max: u64) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let meta = bounded_meta(&f, max)?;
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     // Bound the read itself too: the file may grow between fstat and read.
     f.take(max + 1).read_to_end(&mut buf)?;

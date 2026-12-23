@@ -2,9 +2,9 @@
 //! "Activation"; edge.md §13).
 //!
 //! The edge downloads and verifies each blob (BLAKE3: [`crate::head::verify_blob`]), reads it into
-//! a `Vec<u8>` and builds one part at a time off the hot path: a hot shard (filter, FST, overlay),
-//! a cold shard (cold filter, overlay; its page file stays on the SSD), an IP shard (base and range
-//! overlay), or a segment. A part is immutable; applying a delta returns a new part sharing the
+//! a `Vec<u8>` (or streams `patterns.bin`: [`PatternsPart::load_streamed`]) and builds one part at a
+//! time off the hot path: a hot shard (filter, FST, overlay), a cold shard (cold filter, overlay; its
+//! page file stays on the SSD), an IP shard (base and range overlay), or a segment. A part is immutable; applying a delta returns a new part sharing the
 //! base (`Arc`), so the edge swaps it in with `ArcSwap` and the old one is freed when the last
 //! in-flight query drops it. Every part records the head it came from and reads rich rules from
 //! its own head's `rich.json` (an `Arc<RichSegment>`).
@@ -27,9 +27,11 @@
 //! at a time, each checked before the next is read, so applying a run of deltas holds one parsed
 //! delta plus the staged changes, never the whole chain.
 
+use std::io::Read;
 use std::sync::Arc;
 
 use crate::alloc::{Allowance, AllowanceError};
+use crate::bytes::ByteReader;
 use crate::checksum::SetChecksum;
 use crate::delta::{DeltaError, DeltaInput, DeltaSource, KeyDelta, read_key_input, read_range_input};
 use crate::domains::{DomainsFst, FstError};
@@ -41,7 +43,7 @@ use crate::head::{
 use crate::ips::{IpBase, IpShardId, IpsError};
 use crate::overlay::{Addr, Entry, HashOverlay, KeyStage, OverlayError, Phase, RangeOverlay, RangeStage};
 use crate::page::{self, PageError, PageReader};
-use crate::patterns::{PatternSegment, PatternsError};
+use crate::patterns::{Entries, PatternSegment, PatternsError, Stream};
 use crate::rich::{EntityCache, RichError, RichSegment, check_rich_idx};
 use crate::value::Value;
 
@@ -57,7 +59,7 @@ pub enum LoadError {
     #[error(transparent)]
     Ips(#[from] IpsError),
     #[error(transparent)]
-    Patterns(#[from] PatternsError),
+    Patterns(PatternsError),
     #[error(transparent)]
     Rich(#[from] RichError),
     #[error(transparent)]
@@ -78,22 +80,31 @@ pub enum LoadError {
     Overrides(String),
 }
 
-fn to_u64(n: usize) -> u64 {
+impl From<PatternsError> for LoadError {
+    fn from(e: PatternsError) -> Self {
+        match e {
+            PatternsError::Allowance(e) => LoadError::Allowance(e),
+            e => LoadError::Patterns(e),
+        }
+    }
+}
+
+pub(crate) fn to_u64(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 /// A charge that grows with what it tracks and is refunded on drop.
-struct Growing<'a> {
+pub(crate) struct Growing<'a> {
     allowance: &'a Allowance,
     bytes: u64,
 }
 
 impl<'a> Growing<'a> {
-    fn new(allowance: &'a Allowance) -> Self {
+    pub(crate) fn new(allowance: &'a Allowance) -> Self {
         Growing { allowance, bytes: 0 }
     }
 
-    fn grow_to(&mut self, bytes: u64, what: &str) -> Result<(), AllowanceError> {
+    pub(crate) fn grow_to(&mut self, bytes: u64, what: &str) -> Result<(), AllowanceError> {
         if bytes > self.bytes {
             self.allowance.charge(bytes.saturating_sub(self.bytes), what)?;
             self.bytes = bytes;
@@ -108,6 +119,11 @@ impl<'a> Growing<'a> {
             self.bytes = bytes;
         }
         self.grow_to(bytes, what)
+    }
+
+    /// Keeps the charge (the bytes became part of what was built).
+    fn keep(mut self) {
+        self.bytes = 0;
     }
 }
 
@@ -1092,9 +1108,9 @@ impl PatternsPart {
         Self::load_within(head, id, bytes, budget, rich, &Allowance::unlimited())
     }
 
-    /// [`PatternsPart::load`] within a step's allowance (#153 §5.3). The automata are bounded by
-    /// `budget` while they build (a smaller budget would keep fewer patterns, changing answers);
-    /// the segment built is then charged, and refused past the allowance.
+    /// [`PatternsPart::load`] within a step's allowance. The automata are bounded by
+    /// `budget` while they build (a smaller budget would keep fewer patterns, changing answers)
+    /// and charged as they are built; a failed load gives back what it charged.
     pub fn load_within(
         head: Arc<str>,
         id: &str,
@@ -1104,14 +1120,55 @@ impl PatternsPart {
         allowance: &Allowance,
     ) -> Result<PatternsPart, LoadError> {
         verify_blob(bytes, id)?;
-        let patterns = PatternSegment::from_bytes(bytes, budget)?;
-        if patterns.over_budget() != 0 {
+        let mut held = Growing::new(allowance);
+        let entries = Entries::read(&mut ByteReader::new(bytes), budget, &mut held)?;
+        Self::index(head, entries, rich, held)
+    }
+
+    /// [`PatternsPart::load_within`] from a reader of the file's `len` bytes, held one entry at a
+    /// time, never whole. They are hashed as they are read, and nothing is returned unless they
+    /// are blob `id`: a file that isn't is refused as such, whatever else is wrong with it.
+    pub fn load_streamed(
+        head: Arc<str>,
+        id: &str,
+        input: impl Read,
+        len: usize,
+        budget: usize,
+        rich: Arc<RichSegment>,
+        allowance: &Allowance,
+    ) -> Result<PatternsPart, LoadError> {
+        let mut held = Growing::new(allowance);
+        let mut file = Stream::new(input, len, allowance);
+        let entries = match Entries::read(&mut file, budget, &mut held) {
+            Err(e @ PatternsError::Read(_)) => return Err(e.into()),
+            r => r,
+        };
+        let got = file.finish()?;
+        if got != id {
+            return Err(LoadError::Head(HeadError::Blake3 {
+                expected: id.to_owned(),
+                got,
+            }));
+        }
+        Self::index(head, entries?, rich, held)
+    }
+
+    /// The part `entries` make, keeping what they and their index are charged.
+    fn index(
+        head: Arc<str>,
+        entries: Entries,
+        rich: Arc<RichSegment>,
+        mut held: Growing<'_>,
+    ) -> Result<PatternsPart, LoadError> {
+        if entries.over_budget() != 0 {
             return Err(LoadError::Mismatch(
                 "published patterns exceed their budget".into(),
             ));
         }
-        allowance.charge(to_u64(patterns.memory_usage()), "patterns.bin")?;
+        let patterns = entries.index();
+        held.set_to(to_u64(patterns.memory_usage()), "patterns.bin")?;
         check_rich_idx(patterns.max_rich_idx(), &rich).map_err(LoadError::Mismatch)?;
+        held.keep();
         Ok(PatternsPart {
             head,
             patterns: Arc::new(patterns),
