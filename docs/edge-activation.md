@@ -60,7 +60,7 @@ first step leaves none. Set the budget below the device's memory limit with room
   memory: its growth over an activation exceeded the plan's by up to 1.4 MiB in #88's idle runs with
   glibc's default malloc settings (1.7 MiB with lower trim and mmap thresholds). A long run under
   query load may hold more. Those bundles were small. With full-size ones the edge kept up to 290 MiB
-  after a few large updates, so the unit now makes glibc return every freed block of 256 KiB or more
+  after repeated large updates, so the unit now makes glibc return freed bundle shards
   (`MALLOC_MMAP_THRESHOLD_`, [measurements](benchmarks/edge-allocator.md)). It also caps glibc at four
   arenas (`MALLOC_ARENA_MAX=4`). Decision record 0230 records the allocator choices.
 - **The rest of the process.** The DNS answer cache (8 MiB by default, up to 1 GiB), the lookup RAM

@@ -29,10 +29,10 @@ SystemCallFilter=@system-service
 LimitNOFILE=65536
 MemoryMax=810M
 Environment=MALLOC_ARENA_MAX=4
-# Gives every allocation of 256 KiB or more a mapping of its own, which goes back to the system
-# when freed. Without a fixed value glibc raises this threshold up to 32 MiB as large blocks are
-# freed. Replaced bundle shards then stay in the process, and after a few large updates it passes
-# MemoryHigh and stalls (docs/benchmarks/edge-allocator.md).
+# Gives an allocation of 256 KiB or more that finds no room in the heap a mapping of its own, which
+# goes back to the system when freed. Without a fixed value glibc raises this threshold up to 32 MiB
+# as large blocks are freed. Replaced bundle shards then stay in the process, and from the second
+# large update on it can pass MemoryHigh and stall (docs/benchmarks/edge-allocator.md).
 Environment=MALLOC_MMAP_THRESHOLD_=262144
 WatchdogSec=30
 Restart=always
