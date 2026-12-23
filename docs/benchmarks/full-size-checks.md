@@ -8,15 +8,17 @@ checks that need a gateway are in #1755.
 ## Findings
 
 - **A failed update puts the previous version back within the service limits.** No answer was wrong in 24 runs.
-- **With one full-size bundle there is nothing to undo.** At the default 512 MiB budget the edge replaces every
-  shard in one step, so the new version goes live only once all of it is ready.
+- **With one bundle of this size there is nothing to undo.** It takes 249 MiB, so at the default 512 MiB budget
+  the edge replaces every shard in one step, and the new version goes live only once all of it is ready. A
+  slightly larger bundle needs two steps, as the real lists did in the [earlier runs](edge-memory-limits.md).
 - **A file that Core had lost and got back did not bring the edge on** at the commits measured here. It needed a
   restart or another change. #1853 has fixed that since: the edge looks for the file every 5 minutes.
-- **Core stays far below its 2 GiB limit** in every check here: at most 439 MiB of its own memory, and 987 MiB
-  with page cache.
-- **Warning checks add about 10% to a full rebuild** with a reference bundle of a million names.
-- **A shared cache of compiled regexes is not worth building.** Since wildcards need no automata (#1829), an
-  explain request takes 35 ms, where it took about 340 before.
+- **Core stays far below its 2 GiB limit** with the warning checks, lookup scopes, attribution and explain: at
+  most 439 MiB of its own memory, and 987 MiB with page cache.
+- **Warning checks added 10% to a full rebuild,** and 14% with wildcards in the reference bundle. #1840 has since
+  rewritten them.
+- **A shared cache of compiled regexes is not worth building now.** An explain request takes 35 ms, and 160 with
+  eight at a time. Core stays at about 200 MiB.
 
 ## A replacement that fails part way
 
@@ -28,18 +30,20 @@ architecture.
 | --- | --- | ---: | ---: | --- |
 | One, 512 MiB | Missing | 14 to 18 s, never left it | 479 MiB | After a restart of the edge, in 14 to 17 s |
 | One, 512 MiB | Damaged | 14 to 17 s, never left it | 480 MiB | By itself, 3 to 62 s after the repair |
-| One, 512 MiB | Killed | 4 to 5 s after the kill | 314 MiB | By itself after 314 to 317 s |
+| One, 512 MiB | Killed | 5 to 6 s after the kill | 314 MiB | By itself after 315 to 318 s |
 | Two, 600 MiB | Missing | 43 to 50 s | 600 MiB | After a restart of the edge, in 35 to 40 s |
 | Two, 600 MiB | Damaged | 43 to 50 s | 602 MiB | By itself, 8 to 32 s after the repair |
-| Two, 600 MiB | Killed | 10 to 12 s after the kill | 579 MiB | By itself after 335 to 340 s |
+| Two, 600 MiB | Killed | 11 to 13 s after the kill | 579 MiB | By itself after 336 to 341 s |
 
 - **Two bundles are a real rollback.** Parts of both were live when the last shard failed. Undoing them took 9 to
   11 s and always succeeded. The times in the table include the edge's start and the steps before the failure.
-- **Limits.** No run reached `MemoryMax` or was killed for memory. The longest total stall in a run was 69 ms.
+- **Limits.** No run reached `MemoryMax` or was killed for memory. With two bundles the service filled up to
+  `MemoryHigh` in every run, because page cache counts too, and the kernel then reclaimed that cache. The longest
+  total stall in a run was 69 ms.
 - **Answers.** Nine listed names were asked for in turn, one from each list. All 443,906 answers after a name's
   first block were right. Without a restart none was lost, and p99 was 0.2 to 0.6 ms.
 - **A restart interrupts DNS** while the edge loads its bundles from disk: 4 to 5 s with one full-size bundle and
-  10 to 12 s with two.
+  10 to 12 s with two, by when the edge reported its bundles loaded.
 - **"After a restart of the edge"** is how these commits behaved, before #1853.
 - **A damaged file costs CPU time.** The edge tries again after 1 s, then doubles the wait up to 5 minutes, and
   each try builds everything again. In the first 90 s that took 29 to 39 s of CPU time with one bundle and
@@ -69,13 +73,19 @@ bundle.
 - **The undo took 15 to 23 ms,** because the previous patterns were still in memory or on disk. All seven undos in
   each damaged run succeeded.
 - **No answer was wrong:** all 218,198 after a name's first block were right.
-- **A kill part way was not tried with one bundle.** Its change is live within a second of the edge being up.
+- **After the kill** the edge was back on the old patterns of both bundles, although one bundle's new ones had
+  been live. With one bundle the kill came too late: the change is live within a second of the edge being up.
 - **Bundles with the same patterns share one stored file,** and Core writes it again when it builds the next of
   them. In four early runs the edge took the new version, most likely because Core had put the missing or damaged
-  file back that way first. A separate test showed Core doing so three times out of three. Those runs are left
-  out. The one-bundle runs above waited for both builds, and the edge refused every file at fault.
+  file back that way first. A separate test removed such a file, and Core wrote it again three times out of
+  three. It replaces a damaged one in the same way (`write_file` in `apps/picket-core/src/blobs.rs`), which was
+  not tested. Those runs are left out. The one-bundle runs above waited for both builds, and the edge refused every file at fault.
 
 ## Core's warning checks
+
+**#1840 has replaced this code since.** Core now looks the names up on disk instead of holding them in memory, and
+there is no longer a limit of 2 million. [Its own report](1840-overlap-check-names.md) has the new figures, with a
+smaller block bundle. These are from before it.
 
 A reference bundle of 1,002,000 names, 2,000 of them in the block bundle, and an allow bundle of 100,200 names
 with 200 of them. x86-64. Each full rebuild changes the layout, so that every name is written again.
@@ -110,7 +120,8 @@ each name with the bundle before it can skip the call. Two runs per architecture
 | No provider | 0.2 to 0.3 ms | 25 to 26 MiB |
 | Provider limited to the full bundle | 2.3 to 2.4 ms, arm64 3.7 to 3.9 | 121 to 128 MiB |
 
-All 1,000 names were found to be out of scope in every run. Core kept up with about 90 names a second: it was done
+All 1,000 names were found to be out of scope in every run. A lookup job took 4 to 5 ms on average, on arm64 6 to
+8. Core kept up with about 90 names a second: it was done
 about a second later than without a provider.
 
 ## Historical attribution
@@ -140,8 +151,12 @@ same within 10 ms at the median.
 | Preview, eight at a time | 128 ms | 30 ms | 201 MiB |
 
 - **The same name costs as much as a new one,** which confirms that nothing is kept.
-- **A cache could save at most about 27 ms per request.** #1716 measured about 340 ms and 640 to 670 MiB with the
-  114 lists, before wildcards stopped needing automata. What is left is mostly reading the rules.
+- **Patterns cost about 27 ms of an explain request, and 135 ms with eight at a time.** That includes reading the
+  rules, which a cache of compiled regexes would not save, so a cache can save less than that.
+- **Before,** #1716 measured about 340 ms, and 640 to 670 MiB with eight at a time. That was with the real 114
+  lists on another machine, and before wildcards stopped needing automata (#1829).
+- **Why no cache:** these are requests of a person in the UI, rarely eight at once, and memory is no longer a
+  concern. Reconsider it if explain or preview get called in bulk.
 - **Lookup scopes** keep one matcher per bundle version, so they don't compile again for each name.
 
 ## Method
@@ -156,5 +171,5 @@ same within 10 ms at the median.
 - Memory is anonymous memory, sampled every 20 ms. Page cache comes on top and can be reclaimed.
 - A bundle takes 249 MiB on the edge at `18f77e9e`, 33 of them patterns, and 196 MiB at `ba504735`. The
   generated names are in none of the lists.
-- Not measured: real lists, several faults at once, a full disk, and a reference bundle near the limit of
-  2 million names.
+- Not measured: real lists, several faults at once, a full disk, and the warning checks after #1840 at this
+  size.
