@@ -1974,7 +1974,10 @@ pub fn apply(
     for (key, spec) in &findings.conditions {
         match spec {
             Some(s) => {
-                if *key == aggregate_key(bundle, "patterns_over_budget") {
+                if ["patterns_over_budget", "cant_split"]
+                    .iter()
+                    .any(|what| *key == aggregate_key(bundle, what))
+                {
                     // Update the evidence on each build without repeating an
                     // unchanged alert. A severity transition belongs in history.
                     if open_severity(tx, key)? == Some(s.severity) {

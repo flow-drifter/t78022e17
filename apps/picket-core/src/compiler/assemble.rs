@@ -850,10 +850,17 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
             Part::Cold => a.cold = Some(pp),
         }
     }
-    let cant_split = super::guard::aggregate_key(&bundle, "cant_split");
-    if !ctx.findings.conditions.contains_key(&cant_split) {
-        ctx.findings.condition(cant_split, None);
-    }
+    // One warning for both parts, whose shards are numbered apart.
+    let over = |p: &Option<PartPlan>| p.as_ref().map(|p| p.cant_split.clone()).unwrap_or_default();
+    let (hot, cold) = (over(&a.hot), over(&a.cold));
+    let (k, s) = super::guard::aggregate(
+        &bundle,
+        "cant_split",
+        !(hot.is_empty() && cold.is_empty()),
+        format!("Bundle {bundle}: a shard holds more than max_shard_keys and can't split again"),
+        json!({"hot_shards": hot, "cold_shards": cold}),
+    );
+    ctx.findings.condition(k, s);
     let prev_ip_rows = {
         let b = bundle.clone();
         cx.db
@@ -957,16 +964,6 @@ async fn plan_part(
         };
         shard_actions(&mut pp, &p.dir, &seen);
         new_cold_bases(&mut pp, &p.dir, part, prev_head);
-    }
-    if !pp.cant_split.is_empty() {
-        let (k, s) = super::guard::aggregate(
-            &bundle,
-            "cant_split",
-            true,
-            format!("Bundle {bundle}: a shard holds more than max_shard_keys and can't split again"),
-            json!({"shards": pp.cant_split, "part": part_text(part)}),
-        );
-        ctx.findings.condition(k, s);
     }
     Ok(Some(pp))
 }

@@ -662,6 +662,15 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
         sample: ["/bad-regex-[0-9]+/"],
       },
     });
+    const guardrailShards = makeDetail({
+      id: 137,
+      kind: "bundle_guardrail",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      title: "Bundle b-main: a shard holds more than max_shard_keys and can't split again",
+      details: { warning: "cant_split", bundle: "b-main", hot_shards: [16, 21], cold_shards: [17] },
+    });
 
     mockApi([
       {
@@ -675,6 +684,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
             guardrailPsl.alert,
             guardrailCancel.alert,
             guardrailPatterns.alert,
+            guardrailShards.alert,
           ],
           next_cursor: null,
         },
@@ -685,6 +695,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       { method: "GET", path: "/alerts/134", body: guardrailPsl },
       { method: "GET", path: "/alerts/135", body: guardrailCancel },
       { method: "GET", path: "/alerts/136", body: guardrailPatterns },
+      { method: "GET", path: "/alerts/137", body: guardrailShards },
       {
         method: "GET",
         path: "/bundles/b-main/cancellations",
@@ -774,5 +785,12 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
     expect(screen.getByText("38 MiB")).toBeInTheDocument();
     expect(screen.getByText("48 MiB")).toBeInTheDocument();
     expect(screen.getByText("/bad-regex-[0-9]+/")).toBeInTheDocument();
+
+    cleanup();
+    renderLive("/alerts/137");
+    expect(await screen.findByText("Hot shards")).toBeInTheDocument();
+    expect(screen.getByText("16, 21")).toBeInTheDocument();
+    expect(screen.getByText("Cold shards")).toBeInTheDocument();
+    expect(screen.getByText("17")).toBeInTheDocument();
   });
 });

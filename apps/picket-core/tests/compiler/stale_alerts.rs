@@ -5,9 +5,13 @@
 
 use crate::common;
 
+use std::collections::BTreeMap;
+
 use common::bundles::*;
 use common::wait::next_build;
 use common::{Core, start_core};
+use picket_bundle::hash::{KeyHash, bundle_hash_seed};
+use picket_bundle::shard_dir::{ShardDir, ShardEntry};
 use picket_core::alerts::{Alert, AlertFilter, AlertState, RaiseSpec, Severity};
 use picket_core::compiler::BuildEvent;
 use picket_core::compiler::commit::{hot_over_budget_key, large_overrides_key};
@@ -235,6 +239,74 @@ async fn aggregates_resolve_when_a_bundle_stops_compiling_or_assembling() {
             assert_cleared(&c, key).await;
         }
     }
+}
+
+/// Two names `{prefix}{i}.example` that share a directory slot in `bundle`: at one key per shard,
+/// their shard can't split them.
+fn crowd(bundle: &str, prefix: &str) -> [String; 2] {
+    let seed = bundle_hash_seed(bundle);
+    let mut first = BTreeMap::new();
+    for i in 0.. {
+        let name = format!("{prefix}{i}.example");
+        let key = picket_rules::name::reverse_dotted(&name);
+        let slot = KeyHash::of(seed, key.as_bytes()).dir_index();
+        if let Some(other) = first.insert(slot, name.clone()) {
+            return [other, name];
+        }
+    }
+    unreachable!()
+}
+
+/// `cant_split` names the shards of both parts, and an open one follows the build: a part that
+/// fits again leaves its details, without a new occurrence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cant_split_names_the_crowded_shards_of_both_parts() {
+    let c = core().await;
+    manual_feed(&c, "sh", json!({})).await;
+    manual_feed(&c, "sc", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "cs1",
+        json!({"id": "cs1", "name": "cs1", "max_shard_keys": 1,
+               "feeds": [{"feed": "sh"}, {"feed": "sc", "tier": "cold"}]}),
+    )
+    .await;
+    let (hot, cold) = (crowd("cs1", "h"), crowd("cs1", "c"));
+    let lines = |names: &[String]| -> String { names.iter().map(|n| format!("||{n}^\n")).collect() };
+    let key = aggregate_key("cs1", "cant_split");
+    let shard = |dir: &[ShardEntry], name: &str| {
+        let key = picket_rules::name::reverse_dotted(name);
+        ShardDir::new(dir.to_vec())
+            .unwrap()
+            .shard_of(KeyHash::of(bundle_hash_seed("cs1"), key.as_bytes()))
+    };
+    let mut raised = None;
+    for (h, k) in [(2, 2), (1, 2), (2, 1), (2, 2)] {
+        save(&c, "sh", &lines(&hot[..h])).await;
+        save(&c, "sc", &lines(&cold[..k])).await;
+        let id = build(&c, "cs1").await.unwrap();
+        let head = load(&c, &id).2;
+        let over = |n: usize, dir: &[ShardEntry], name: &str| -> Vec<u32> {
+            (n > 1).then(|| shard(dir, name)).into_iter().collect()
+        };
+        let a = alert_of(&c, &key).await;
+        assert_eq!(a.state, AlertState::Open);
+        assert_eq!(
+            (&a.details["hot_shards"], &a.details["cold_shards"]),
+            (
+                &json!(over(h, &head.shard_dir, &hot[0])),
+                &json!(over(k, &head.cold_shard_dir, &cold[0]))
+            ),
+            "{h} hot, {k} cold: {:?}",
+            a.details
+        );
+        assert_eq!(*raised.get_or_insert((a.id, a.count)), (a.id, a.count));
+    }
+    save(&c, "sh", &lines(&hot[..1])).await;
+    save(&c, "sc", &lines(&cold[..1])).await;
+    build(&c, "cs1").await.unwrap();
+    assert_cleared(&c, &key).await;
 }
 
 /// A core whose download providers reach a test server serving `body`, with a downloaded
