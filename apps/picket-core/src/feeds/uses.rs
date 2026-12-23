@@ -11,6 +11,7 @@ use picket_rules::RuleType;
 use schemars::JsonSchema;
 use serde::Serialize;
 
+use super::types::TypeCounts;
 use crate::compiler::spec::{Spec, rule_type};
 use crate::config::applies::format_info;
 use crate::config::model::{BundlePurpose, FeedDef, Mode, Model, ProfileDef};
@@ -50,20 +51,21 @@ pub struct ProviderUse {
     pub bundles: Vec<String>,
 }
 
-/// The rule types whose entries the feed keeps.
-fn kept(def: &FeedDef) -> BTreeSet<RuleType> {
+/// The rule types whose entries the feed keeps, and those it still has some of (`open`): an edit that
+/// drops a type can wait or fail, and an import leaves the entries that are there.
+fn kept(def: &FeedDef, open: &TypeCounts) -> BTreeSet<RuleType> {
     let modes = &def.modes;
     let types = format_info(def.format).produces.into_iter().map(rule_type);
-    types
-        .filter(|t| {
-            let mode = match t {
-                RuleType::Dns => modes.dns.mode,
-                RuleType::Ip => modes.ip.mode,
-                RuleType::Browser => modes.browser.mode,
-            };
-            mode != Mode::Drop
-        })
-        .collect()
+    let produced = types.filter(|t| {
+        let mode = match t {
+            RuleType::Dns => modes.dns.mode,
+            RuleType::Ip => modes.ip.mode,
+            RuleType::Browser => modes.browser.mode,
+        };
+        mode != Mode::Drop
+    });
+    let left = RuleType::ALL.into_iter().filter(|t| open.get(*t) > 0);
+    produced.chain(left).collect()
 }
 
 fn add(uses: &mut Vec<ProviderUse>, provider: &str, profile: &str, bundles: Vec<String>) {
@@ -82,8 +84,9 @@ fn add(uses: &mut Vec<ProviderUse>, provider: &str, profile: &str, bundles: Vec<
     }
 }
 
-pub fn of(m: &Model, def: &FeedDef) -> FeedUses {
-    let kept = kept(def);
+/// `open`: the feed's open entries per type.
+pub fn of(m: &Model, def: &FeedDef, open: &TypeCounts) -> FeedUses {
+    let kept = kept(def, open);
     let mut held = Vec::new();
     // Bundles with a rule of the feed, those with one for DNS, which is what a trial counts, and
     // those with one for names, which is what is looked up.

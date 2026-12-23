@@ -1680,6 +1680,40 @@ async fn a_failed_settings_edit_shows_where_no_approval_applies() {
     assert_eq!(code, StatusCode::CONFLICT, "nothing failed any more: {answer}");
 }
 
+/// While an edit that drops a rule type has failed, the feed still has the entries its file left, so
+/// what uses them still counts, also after an import that was read with the new settings.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_type_whose_removal_failed_still_counts_as_used() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    *body.lock().unwrap() = "one.example.com\n".into();
+    create_feed(&c, aggregate("f")).await;
+    first_run(&c, "f").await;
+    let blocks = json!({"id": "names", "name": "names", "purpose": "block",
+        "feeds": [{"feed": "f", "rule_types": ["dns"]}]});
+    common::bundles::put_entity(&c, "bundles", "names", blocks).await;
+    let kids = json!({"id": "kids", "name": "Kids", "block": ["names"]});
+    common::bundles::put_entity(&c, "profiles", "kids", kids).await;
+    common::settled(&c).await;
+
+    let blob = newest_run(&c, "f").await["blob"].as_str().unwrap().to_string();
+    let path = picket_core::blobs::path(&c.state.data_dir, &blob).unwrap();
+    std::fs::remove_file(path.with_extension("gz")).unwrap();
+    let mut dropped = aggregate("f");
+    dropped["modes"]["dns"] = json!({"mode": "drop"});
+    update_feed(&c, "f", dropped).await;
+    wait_until("the failed edit", || async {
+        newest_run(&c, "f").await["gate"] == "source_missing" && !c.state.feeds.is_busy("f")
+    })
+    .await;
+    let uses = json!([{"profile": "kids", "bundles": ["names"]}]);
+    assert_eq!(get_json(&c, "/feeds/f/uses").await["blocks"], uses);
+    merge(&c, "f", "192.0.2.7\n").await;
+    assert_eq!(newest_run(&c, "f").await["kind"], "import");
+    assert!(open(&c, "f").contains_key("name:com.example.one"));
+    assert_eq!(get_json(&c, "/feeds/f/uses").await["blocks"], uses);
+}
+
 /// Every option that lets a list's lines match more waits for approval where that lets more
 /// through, in an allow bundle and in a lookup exclusion, and so do the globs a wider reading widens.
 /// Addresses are not looked up, so keeping them changes no exclusion.

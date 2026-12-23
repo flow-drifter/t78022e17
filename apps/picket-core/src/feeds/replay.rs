@@ -446,7 +446,7 @@ fn failed_edit(c: &Connection, feed: &str, want: &IngestParams, replay_due: bool
 
 async fn current(s: &SharedState, def: &FeedDef) -> Result<ParserStatus> {
     let (feed, want) = (def.id.clone(), IngestParams::of(def));
-    let (running, busy) = (s.feeds.is_replaying(&feed), s.feeds.is_busy(&feed));
+    let (running, rereading) = (s.feeds.is_replaying(&feed), s.feeds.is_rereading(&feed));
     let modules = s.config.modules.clone();
     s.db.read(move |c| {
         let waits = outstanding(c, &modules, &feed, &want)?;
@@ -464,7 +464,7 @@ async fn current(s: &SharedState, def: &FeedDef) -> Result<ParserStatus> {
         };
         let failed = !stopped && replay.is_some();
         settings |= failed;
-        let running = running || (failed && busy);
+        let running = running || (failed && rereading);
         let state = match replay.as_ref().and_then(|r| r.status) {
             _ if running => "running",
             Some(RunStatus::Held) => "held",

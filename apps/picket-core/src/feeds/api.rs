@@ -360,7 +360,8 @@ async fn feed_uses(
     let model = s.config.model().await?;
     let def = model.feeds.get(&id);
     let def = def.ok_or_else(|| ApiError::not_found(format!("no feed {id:?}")))?;
-    Ok(Json(super::uses::of(&model, def)))
+    let open = s.db.read(move |c| store::open_totals(c, &id)).await?;
+    Ok(Json(super::uses::of(&model, def, &open)))
 }
 
 async fn all_status(

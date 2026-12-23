@@ -267,6 +267,8 @@ struct FeedRt {
     /// The feed's busy with a parser replay ([`replay`]), queued or running, and its bundles wait
     /// for how it ends.
     replaying: bool,
+    /// The feed's busy reading its accepted file again for a settings edit, without a replay.
+    rereading: bool,
     pending_regate: bool,
     /// An admin's accept of a held run (#126): waiting for the feed to be free, then running.
     accept: Option<AcceptReq>,
@@ -1474,6 +1476,7 @@ impl Feeds {
             .with(|i| {
                 let f = i.feeds.get_mut(feed)?;
                 f.rebuilding = false;
+                f.rereading = false;
                 let run = f.pending_purge.take()?;
                 let guard = FollowUpGuard::track(&f.follow_up, &self.activity);
                 f.busy = false;
@@ -1935,6 +1938,7 @@ impl Feeds {
             f.busy = true;
             // This run takes the place of the retry that waits.
             f.reread_at = None;
+            f.rereading = true;
             Some(())
         });
         if start.flatten().is_some() {
@@ -1978,6 +1982,12 @@ impl Feeds {
     /// True while a parser replay of the feed is queued or running.
     pub fn is_replaying(&self, feed: &str) -> bool {
         self.with(|i| i.feeds.get(feed).is_some_and(|f| f.replaying))
+            .unwrap_or(false)
+    }
+
+    /// True while a settings edit's own run, no replay, is queued or running.
+    pub fn is_rereading(&self, feed: &str) -> bool {
+        self.with(|i| i.feeds.get(feed).is_some_and(|f| f.rereading))
             .unwrap_or(false)
     }
 

@@ -15,6 +15,7 @@ import { useEntities } from "@/api/queries/entities";
 import { useBundleSafetyFindings, useFeedStatus } from "@/api/queries/lists";
 import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef } from "@/api/types";
 import { ruleFor } from "@/features/bundles/rule";
+import { underZone } from "@/features/check/preview";
 import { stageText } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
 import { formatBytes } from "@/lib/format";
@@ -1726,8 +1727,10 @@ export function TrafficAlertPolicyActions({
     ? (alert.bundle ??
       inferBlockingBundle(strVal(d, "profile"), blockingFeedIds, profilesQuery.data ?? [], bundlesQuery.data ?? []))
     : undefined;
-  // What a rule has to block: the name a rule matched, which can be a CNAME target of the one asked for.
-  const log = buildTrafficLogContext(d, isBlocked, blockingBundleId, strVal(d, "value") ?? exactName);
+  // What a rule has to block: the name a rule matched, which can be a CNAME target of the one asked for, but no address.
+  const matched = strVal(d, "value");
+  const observed = matched && groupedDomain && underZone(matched, groupedDomain) ? matched : exactName;
+  const log = buildTrafficLogContext(d, isBlocked, blockingBundleId, observed);
   const contextNote = log
     ? undefined
     : "No specific profile was recorded on this alert. Review the affected bundles and profiles below before saving.";
