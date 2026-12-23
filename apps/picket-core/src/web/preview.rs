@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use picket_api::edge_config::{BlockResponseType, EdgeConfig, LookupTiming};
 use picket_api::logs::Refusal;
 use picket_api::unifi::{Assignment, AssignmentLease, Source};
-use picket_rules::matcher::{Outcome, OverriddenBy, Role, host_mapping_rewrites};
+use picket_rules::matcher::{BundleMatcher, MatchResult, Outcome, OverriddenBy, Role, host_mapping_rewrites};
 use picket_rules::rewrite::{RewriteAnswer, RewriteValue};
 use rusqlite::{Connection, OptionalExtension};
 
@@ -459,19 +459,8 @@ impl Evaluator<'_> {
             let r = self.ctx.eval_with(&matcher, value, qt);
             // Only a build knows the order. An answer's check and a provider's scope use only whether
             // a rewrite matches, which the order decides for a rewrite of a name to itself, or where
-            // one exception cancels another. Lists often share a rewrite: equal ones answer alike.
-            let mut distinct = HashSet::new();
-            let applied = r
-                .matches
-                .iter()
-                .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter))
-                .filter(|m| {
-                    let rule = rows.get(m.rule).map(|r| &r.rule);
-                    rule.is_some_and(|r| {
-                        distinct.insert((r.is_exception(), r.is_important(), r.spec.dnsrewrite.as_ref()))
-                    })
-                });
-            if stage == PreviewStage::Query && matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
+            // one exception cancels another.
+            if stage == PreviewStage::Query && rewrite_undecided(&matcher, &rows, &r) {
                 self.incomplete(format!(
                     "Several rewrite rules in the proposed bundle {bundle} match, and which one answers is only known once it is built"
                 ));
@@ -623,6 +612,32 @@ impl Evaluator<'_> {
         }
         Ok(false)
     }
+}
+
+/// True when the order of the rewrites in `r`, a match of `rows`, can change the answer. Equal rewrites,
+/// which lists often share, answer alike, and a single exception cancels the same ones in any order.
+fn rewrite_undecided(matcher: &BundleMatcher, rows: &[Row], r: &MatchResult) -> bool {
+    let rule = |i: usize| rows.get(i).map(|row| &row.rule);
+    let applied = r
+        .matches
+        .iter()
+        .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter))
+        .filter_map(|m| Some((m, rule(m.rule)?)));
+    let exceptions: HashSet<_> = applied
+        .clone()
+        .filter(|(_, r)| r.is_exception() && r.is_rewrite())
+        .map(|(_, r)| (r.is_important(), r.spec.dnsrewrite.as_ref()))
+        .collect();
+    let settled = exceptions.len() < 2;
+    let mut distinct = HashSet::new();
+    let left = applied
+        .filter(|(m, _)| !(settled && m.role == Role::Overridden(OverriddenBy::RewriteException)))
+        .filter(|(_, r)| {
+            let important = !settled && r.is_important();
+            distinct.insert((r.is_exception(), important, r.spec.dnsrewrite.as_ref()))
+        })
+        .map(|(m, _)| m.rule);
+    matcher.rewrite_order_matters(left)
 }
 
 pub async fn preview(
