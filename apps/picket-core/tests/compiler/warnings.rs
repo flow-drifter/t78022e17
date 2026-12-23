@@ -1902,3 +1902,91 @@ async fn a_build_held_across_a_reference_change_leaves_its_warnings_right() {
         assert_eq!(named(&c).await, listed(change.unwrap_or(1)), "{rule} {change:?}");
     }
 }
+
+/// A feed whose own rules keep its block of a name or address out of the bundle blocks nothing
+/// there: a `$badfilter` rule, an exception, or a `$denyallow` entity past the cap of eight. It gets
+/// no warning from the bundle's build nor from a re-check, whether the reference bundle lists names
+/// or a pattern, beside another feed that does block the name; its open warnings end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warnings_name_only_feeds_whose_rule_the_bundle_holds() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    manual_feed(&c, "rf", json!({})).await;
+    lists
+        .set_as(&c, "wa", "||other.test^\n", json!({"category": "security"}))
+        .await;
+    manual_feed(&c, "wb", json!({"category": "security"})).await;
+    let reference = json!({"id": "rb", "name": "rb", "purpose": "reference", "feeds": [{"feed": "rf"}]});
+    put_entity(&c, "bundles", "rb", reference).await;
+    let block = json!({"id": "bb", "name": "bb", "feeds": [{"feed": "wa"}, {"feed": "wb"}]});
+    put_entity(&c, "bundles", "bb", block).await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"safety_checks": {"security": ["rb"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let entities = |n: usize| -> String {
+        (1..=n)
+            .map(|i| format!("||e{i}.other.test^$denyallow=x{i}.*\n"))
+            .collect()
+    };
+    let blocks = "||both.example^\n||cap.example^$denyallow=ninth.*\n||exc.example^\n||one.example^\n\
+                  ||192.0.2.7^\n||192.0.2.8^\n192.0.2.9\n||192.0.2.10^\n://192.0.2.10^\n";
+    // `@@||2.8^` exempts only the address's text, and a `$badfilter` rule cancels one of the two
+    // rules for 192.0.2.10.
+    let lifts = "||both.example^$badfilter\n@@||exc.example^\n||one.example^$badfilter\n\
+                 ||192.0.2.7^$badfilter\n@@||2.8^\n@@||192.0.2.9^\n||192.0.2.10^$badfilter\n";
+    let held = format!("{}{blocks}", entities(7));
+    let lifted = format!("{}{blocks}{lifts}", entities(8));
+    save(&c, "wb", "||both.example^\n").await;
+    let open = async || -> Vec<(String, String)> {
+        let found = open_findings(&c).await;
+        found
+            .into_iter()
+            .map(|(_, value, feed, _)| (value, feed))
+            .collect()
+    };
+    let pair = |(v, f): (&str, &str)| (v.to_string(), f.to_string());
+    let all: Vec<_> = [
+        ("192.0.2.10", "wa"),
+        ("192.0.2.7", "wa"),
+        ("192.0.2.8", "wa"),
+        ("192.0.2.9", "wa"),
+        ("both.example", "wa"),
+        ("both.example", "wb"),
+        ("cap.example", "wa"),
+        ("exc.example", "wa"),
+        ("one.example", "wa"),
+    ]
+    .map(pair)
+    .into();
+    let other = [("192.0.2.10", "wa"), ("192.0.2.8", "wa"), ("both.example", "wb")].map(pair);
+    for reference in [
+        "||both.example^\n||cap.example^\n||exc.example^\n||one.example^\n192.0.2.0/24\n://192.0.2.10^\n",
+        "/^[a-z]+\\.example$/\n192.0.2.0/24\n://192.0.2.10^\n",
+    ] {
+        for (rules, want) in [(&lifted, &other[..]), (&held, &all[..]), (&lifted, &other[..])] {
+            lists.set(&c, "wa", rules).await;
+            build(&c, "bb").await.unwrap();
+            idle(&c).await;
+            // The reference bundle's own change checks the block bundle again.
+            save(&c, "rf", "||unrelated.test^\n").await;
+            build(&c, "rb").await;
+            idle(&c).await;
+            assert_eq!(open().await, [], "nothing listed");
+            save(&c, "rf", reference).await;
+            build(&c, "rb").await;
+            idle(&c).await;
+            assert_eq!(open().await, want, "re-check: {reference}");
+        }
+        lists.set(&c, "wa", &held).await;
+        build(&c, "bb").await.unwrap();
+        idle(&c).await;
+        assert_eq!(open().await, all, "build: {reference}");
+        lists.set(&c, "wa", &lifted).await;
+        build(&c, "bb").await.unwrap();
+        idle(&c).await;
+        assert_eq!(open().await, other, "build that ends them: {reference}");
+    }
+}
