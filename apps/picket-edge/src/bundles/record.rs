@@ -187,11 +187,16 @@ impl Record {
         self.configs.iter().find(|c| c.hash == hash)
     }
 
-    /// Records `maps` as the newest config's.
-    pub fn push_config(&mut self, maps: ConfigMaps) {
+    /// Records `maps` as the newest config's. `stored`, the config `state.json` names first, isn't
+    /// dropped however many went live since: a restart runs it.
+    pub fn push_config(&mut self, maps: ConfigMaps, stored: Option<&str>) {
         self.configs.retain(|c| c.hash != maps.hash);
         self.configs.insert(0, maps);
-        self.configs.truncate(KEEP_CONFIGS);
+        while self.configs.len() > KEEP_CONFIGS
+            && let Some(i) = self.configs.iter().rposition(|c| Some(c.hash.as_str()) != stored)
+        {
+            self.configs.remove(i);
+        }
     }
 
     /// Notes that `bundle` is activating `head` (the first step). `serving`: the heads whose
@@ -266,6 +271,24 @@ mod tests {
         assert_eq!(r.heads["b"].previous.as_deref(), Some(id('a').as_str()));
         assert!(!r.heads["b"].complete);
         assert!(r.heads["b"].held.is_empty(), "none of b's parts served");
+    }
+
+    #[test]
+    fn the_stored_config_outlives_newer_ones() {
+        let mut r = Record::default();
+        let hashes = |r: &Record| r.configs.iter().map(|c| c.hash.clone()).collect::<Vec<_>>();
+        for h in ["a", "b", "c", "d", "e"] {
+            let maps = ConfigMaps {
+                hash: h.into(),
+                ..ConfigMaps::default()
+            };
+            r.push_config(maps, Some("a"));
+        }
+        assert_eq!(hashes(&r), ["e", "d", "a"]);
+        r.push_config(r.configs[1].clone(), Some("e"));
+        assert_eq!(hashes(&r), ["d", "e", "a"]);
+        r.push_config(ConfigMaps::default(), Some("d"));
+        assert_eq!(hashes(&r), ["", "d", "e"]);
     }
 
     #[test]

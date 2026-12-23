@@ -781,6 +781,124 @@ async fn activation_ended(r: &Running) {
     );
 }
 
+/// While new configs can't be stored, a restart still runs the one `state.json` names: its bundle
+/// and verdict set stay on disk however many configs go live meanwhile, whose own files go with
+/// each. Once the write works, or after a restart on the old config, nothing unused is left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stored_configs_files_stay_until_another_is_stored() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let tuned = || {
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(scripted().1);
+        // How often a failed write is retried.
+        t.convergence.every = Duration::from_millis(300);
+        s.tune(&mut t);
+        t
+    };
+    let with_bundle = |mut cfg: Value, name: &str, rule: &str| {
+        let b = build_bundle(name, &[rule], None);
+        cfg["bundles"] = json!({name: publish(&core, &b.head, &b.blobs)});
+        cfg["profiles"]["default"]["block"] = json!([name]);
+        cfg
+    };
+    let (vh, vs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let sets = json!({"vp": publish_set(&core, &vh, &vs)});
+    let cfg = with_bundle(lookup_config(&up, sets), "old", "||old.example^");
+    let m = core.set_config(&cfg);
+    let old = core.config_id();
+    let stored = |r: &Running| r.edge.state.get().configs.first().map(|c| c.hash.clone());
+    let r = start(&d, tuned()).await;
+    wait_live(&r, &m).await;
+    assert!(wait_until(T, || stored(&r).as_ref() == Some(&old)).await);
+    // The files under the SSD's `bundles` or `verdicts` for one bundle or provider.
+    let held = |tree: &str, scope: &str| {
+        let mut n = 0;
+        for sub in ["heads", "blobs"] {
+            n += std::fs::read_dir(s.root.join(tree).join(scope).join(sub)).map_or(0, Iterator::count);
+        }
+        n
+    };
+    assert!(held("bundles", "old") > 1 && held("verdicts", "vp") > 1);
+
+    // Directories where the next configs' files go: storing them fails, now and at every retry.
+    let mut taken = Vec::new();
+    for i in 0..4 {
+        let name = format!("new{i}");
+        let cfg = with_bundle(config(&up, json!({})), &name, &format!("||{name}.example^"));
+        // Not served before its place is taken.
+        core.with(|s| s.config_unavailable = true);
+        let m = core.set_config(&cfg);
+        let at = d.data.join(format!("config/{}.json", core.config_id()));
+        std::fs::create_dir(&at).unwrap();
+        taken.push(at);
+        core.with(|s| s.config_unavailable = false);
+        core.changed(&m);
+        wait_live(&r, &m).await;
+        activation_ended(&r).await;
+        assert_eq!(stored(&r).as_ref(), Some(&old));
+        assert!(held("bundles", &name) > 1);
+        if i > 0 {
+            assert_eq!(held("bundles", &format!("new{}", i - 1)), 0, "the last one's go");
+        }
+    }
+    r.shutdown().await;
+
+    // Without core, the old config runs from disk with all its files; the last one's go.
+    let objects = core.with(|s| {
+        s.forbid_config = true;
+        std::mem::take(&mut s.objects)
+    });
+    let r = start(&d, tuned()).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(
+        wait_until(T, || {
+            let a = edge.active();
+            a.config_hash.as_ref() == Some(&old)
+                && a.versions
+                    .as_ref()
+                    .is_some_and(|v| v.not_loaded.is_empty() && v.bundles.contains_key("old"))
+        })
+        .await,
+        "the stored config runs whole: {:?}",
+        edge.convergence.load()
+    );
+    assert!(
+        wait_until(T, || held("bundles", "new3") == 0).await,
+        "a restart cleans up"
+    );
+
+    // Core is back and the write still fails; once a retry succeeds, the old config's files go.
+    core.with(|s| {
+        s.forbid_config = false;
+        s.objects = objects;
+    });
+    let last = core.config_id();
+    assert!(wait_until(T, || edge.active().config_version.as_ref() == Some(&last)).await);
+    activation_ended(&r).await;
+    assert!(held("bundles", "old") > 1 && held("verdicts", "vp") > 1);
+    for at in &taken {
+        std::fs::remove_dir(at).unwrap();
+    }
+    assert!(
+        wait_until(T, || stored(&r).as_ref() == Some(&last)).await,
+        "a retry stores it"
+    );
+    assert!(
+        wait_until(T, || held("bundles", "old") == 0 && held("verdicts", "vp") == 0).await,
+        "the old config's files go"
+    );
+    assert!(held("bundles", "new3") > 1);
+    r.shutdown().await;
+}
+
 fn lookup_config(up: &FakeUpstream, sets: Value) -> Value {
     let mut c = config(up, json!({}));
     c["profiles"]["default"]["block"] = json!([]);
