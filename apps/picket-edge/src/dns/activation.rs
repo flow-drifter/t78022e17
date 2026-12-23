@@ -97,6 +97,7 @@ impl Activator for DnsActivator {
             dns: Some(Arc::new(rt)),
             services: Arc::new(super::services::Services::capture(&edge.dns)),
             attempt_id: None,
+            undoable: false,
             publication_id: Some(edge.next_publication_id()),
             assignment: Some(assignment),
         }));

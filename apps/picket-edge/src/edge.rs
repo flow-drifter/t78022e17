@@ -57,6 +57,9 @@ pub struct ActiveState {
     /// The activation attempt that published this snapshot (#153 §4); `None` once the config
     /// swap completes (or before any attempt has published).
     pub attempt_id: Option<String>,
+    /// An attempt that hasn't completed published this snapshot, so it can still be undone.
+    /// `attempt_id` can't tell: a start from disk that fell back to another head carries one too.
+    pub undoable: bool,
     /// Monotonic publication sequence within this boot for this snapshot (#153 §4).
     pub publication_id: Option<u64>,
     /// Config-local UniFi assignment slot bound to this publication (`None` in synthetic

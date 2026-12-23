@@ -45,7 +45,7 @@ pub fn have_in(edge: &Edge, active: &ActiveState, state: &State) -> Have {
             a.not_loaded = hp.not_loaded();
             a
         }),
-        unfinished_attempt: active.attempt_id.is_some(),
+        unfinished_attempt: active.undoable,
         secrets: edge.secrets.have(),
         secrets_key: edge.secrets.report(),
         assignment: crate::assignment::have_in(edge, active),

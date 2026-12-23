@@ -676,6 +676,9 @@ async fn a_start_from_disk_serves_the_records_head_or_leaves_the_bundle_out() {
         "the record's head serves"
     );
     assert!(blocked(&r, "two.example").await);
+    // Its queries carry a window's id, but nothing will undo what it serves.
+    assert!(r.edge.active().attempt_id.is_some());
+    assert!(!picket_edge::report::have(&r.edge).unfinished_attempt);
     assert!(
         wait_until(T, || !unstaged("start_from_disk").is_empty()).await,
         "{:#?}",

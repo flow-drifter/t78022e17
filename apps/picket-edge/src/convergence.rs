@@ -682,6 +682,7 @@ impl Activator for ConfigActivator {
             dns: prev.dns.clone(),
             services: Arc::clone(&prev.services),
             attempt_id: None,
+            undoable: false,
             publication_id: Some(edge.next_publication_id()),
             assignment: Some(assignment),
         }));
