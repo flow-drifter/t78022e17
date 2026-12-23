@@ -662,7 +662,7 @@ pub fn host_anchor(pattern: &str) -> Option<String> {
     if host.is_empty() || host.contains(['*', '|']) {
         return None;
     }
-    RuleName::parse(host).ok().map(String::from)
+    RuleName::parse_kept(host).ok().map(String::from)
 }
 
 /// A browser rule of any kind.

@@ -499,6 +499,38 @@ async fn an_exception_lifts_the_block_of_its_form() {
     assert_eq!(blocked(&c, "fb", &ask).await, want);
 }
 
+/// A list's exceptions for names only `literal_punycode` takes work like others: at the block's own name
+/// and below a block, which then carries the name to the edge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_literal_punycode_name_is_exempt_from_its_lists_blocks() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let ace = "xn--2022kirazhesapavantajlari-1p5o";
+    let text = format!(
+        "||example.com^\n@@||{ace}.example.com^\n||{ace}.example.net^\n@@||{ace}.example.net^\n\
+         ||example.org^\n@@||{ace}.example.org^|\n"
+    );
+    let options = json!({"format_options": {"literal_punycode": true}});
+    lists.set_as(&c, "ace", &text, options).await;
+    bundle(&c, "of", &[("ace", "hot")]).await;
+    let of = |zone: &str| format!("{ace}.example.{zone}");
+    let (com, net, org) = (of("com"), of("net"), of("org"));
+    let below = format!("www.{com}");
+    let names = [
+        "example.com",
+        &com,
+        &below,
+        &net,
+        &org,
+        "example.org",
+        "www.example.org",
+    ];
+    assert_eq!(
+        blocked(&c, "of", &names).await,
+        [true, false, false, false, false, true, true]
+    );
+}
+
 /// An `@@||name^|` line over a name only `literal_punycode` takes doesn't stop the bundle: another
 /// feed's new block is published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

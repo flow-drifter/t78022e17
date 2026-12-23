@@ -91,7 +91,7 @@ impl Tracked {
     pub fn of<'a>(names: impl IntoIterator<Item = &'a String>) -> Tracked {
         let mut set = BTreeSet::new();
         for n in names {
-            let Ok(r) = RuleName::parse(n) else { continue };
+            let Ok(r) = RuleName::parse_kept(n) else { continue };
             if set.len() >= MAX_NAMES && !set.contains(&r.reversed()) {
                 return Tracked::All;
             }
@@ -1651,7 +1651,7 @@ impl<'a> DbDns<'a> {
         if is_ip_host(name) {
             return (None, None);
         }
-        let Ok(rn) = RuleName::parse(name) else {
+        let Ok(rn) = RuleName::parse_kept(name) else {
             return (None, None);
         };
         let key = rn.reversed();
@@ -1813,6 +1813,15 @@ mod tests {
         ] {
             assert!(!is_ip_host(h), "{h}");
         }
+    }
+
+    /// A name kept as written is tracked, so a rule left out for it comes back when its block goes.
+    #[test]
+    fn a_name_kept_as_written_is_tracked() {
+        let name = "xn--2022kirazhesapavantajlari-1p5o.example".to_string();
+        let t = Tracked::of([&name]);
+        assert!(t.touched_by(&picket_rules::name::reverse_dotted(&name)));
+        assert!(!t.touched_by("example.other"));
     }
 
     /// Past the cap, every DNS change counts (review round 2, CR4): a rule for a host past it

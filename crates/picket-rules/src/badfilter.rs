@@ -1134,7 +1134,7 @@ pub(crate) fn keyed_equivalent(r: &Rule) -> Option<(crate::name::RuleName, Flags
         None => (t.strip_prefix('|')?, false),
     };
     let body = body.strip_suffix("^|").or_else(|| body.strip_suffix('^'))?;
-    let name = crate::name::RuleName::parse(body).ok()?;
+    let name = crate::name::RuleName::parse_kept(body).ok()?;
     if name.as_str() != body
         || name
             .labels()
@@ -1187,7 +1187,7 @@ fn spelled_name(r: &Rule) -> Option<crate::name::RuleName> {
         return None;
     }
     let body = r.key.trim_start_matches('|').trim_end_matches(['|', '^']);
-    crate::name::RuleName::parse(body)
+    crate::name::RuleName::parse_kept(body)
         .ok()
         .filter(|n| n.as_str() == body)
 }
@@ -2237,6 +2237,7 @@ mod tests {
             ("*ad.durasite.net^", "@@||proto2ad.durasite.net^|", true),
             ("||a.example^", "@@||a.example", true),
             ("||example^", "@@||a.example", true),
+            ("||example.com^", "@@||xn--a.example.com|", true),
             ("||a.example^", "@@||a.example^$dnstype=A", true),
             ("||example.com^", "@@|a.example.com^$client=kid", true),
             ("||ads.example.com", "@@||example.com^", true),

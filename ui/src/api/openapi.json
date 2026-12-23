@@ -9083,7 +9083,7 @@
             ]
           },
           "literal_punycode": {
-            "description": "`plain`, `adblock` and `hosts` formats: block names with an `xn--` label that is no valid\ninternationalized name as they are written. Without it they are skipped, and each run counts\nthem as `InvalidPunycode`. Exceptions and redirects of such names are always refused, and\nso is every one with `strict_hostnames`.",
+            "description": "`plain`, `adblock` and `hosts` formats: block names with an `xn--` label that is no valid\ninternationalized name as they are written. Without it they are skipped, and each run counts\nthem as `InvalidPunycode`. An exception of the name (`@@||name^`) takes it either way, a redirect never\ndoes, and `strict_hostnames` refuses every one.",
             "type": [
               "boolean",
               "null"

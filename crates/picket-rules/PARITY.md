@@ -23,8 +23,10 @@ Picket deliberately validates literal A-labels with the same UTS 46 policy as Un
 Urlfilter’s eight-byte minimum misclassifies short valid labels such as `xn--9ca` (é). Picket
 classifies valid short literals as names. A block of an ASCII name with an invalid encoding is skipped
 and counted (`InvalidPunycode`), or blocks the name as written with
-`format_options.literal_punycode`, which new downloaded lists start with. In any other place an
-invalid literal is a line error.
+`format_options.literal_punycode`, which new downloaded lists start with. An exception of the
+whole name (`@@||name^`) takes it as written with either setting, one that longer names can match
+(`@@name^`, `@@||name`) never. In any other place, also with an option only
+browsers know, an invalid literal is a line error.
 The per-feed strict hostname option adds RFC 5891–5893 validation. Both choices apply at ingestion.
 
 urlfilter reads a line that is neither a rule nor a host name as text to find anywhere in a name or

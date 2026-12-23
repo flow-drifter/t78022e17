@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 8;
+pub const PARSER_VERSION: i64 = 9;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// The notices kept as samples per run ([`ParseStats::notice_samples`]).
@@ -78,7 +78,8 @@ pub struct ReadOptions {
     pub strict_hostnames: bool,
     /// Whether a block takes an ASCII name with an `xn--` label no IDN encodes to as written, in
     /// `adblock`, `hosts` and `plain` lists. Otherwise the name is skipped and counted
-    /// ([`classify::WarnReason::InvalidPunycode`]). `strict_hostnames` refuses it either way.
+    /// ([`classify::WarnReason::InvalidPunycode`]). An exception of the name (`@@||name^`) always
+    /// takes it. `strict_hostnames` refuses it either way.
     pub literal_punycode: bool,
     /// Whether `||name^$all`, with `$badfilter` or not, and an exception written so, with `$important`
     /// or not, is a DNS rule besides a browser rule. Otherwise it is counted
@@ -842,7 +843,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (8, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (9, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {
@@ -1035,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_punycode_blocks_only_as_written_and_on_request() {
+    fn invalid_punycode_names_only_what_is_written() {
         const NAME: &str = "xn--2022kirazhesapavantajlari-1p5o.ml";
         let literal = ReadOptions {
             literal_punycode: true,
@@ -1049,6 +1050,7 @@ mod tests {
             (Format::Adblock, format!("||{NAME}^")),
             (Format::Adblock, format!("||{}^$important", NAME.to_uppercase())),
             (Format::Adblock, format!("||{NAME}/")),
+            (Format::Adblock, format!("||{NAME}^ !-- note")),
             (Format::Adblock, format!("|https://{NAME}^")),
             (Format::Adblock, NAME.into()),
             (Format::Adblock, format!("0.0.0.0 {NAME}")),
@@ -1079,13 +1081,57 @@ mod tests {
             assert_eq!(stored.as_ref(), Ok(rule), "{line}");
             assert_eq!(read(format, strict, &line).1.errors, 1, "{line}");
         }
-        // Names DNS can't carry, Unicode ones, and rules that aren't blocks.
+        // An exception names it whatever the option says, and nothing else.
+        for line in [
+            format!("@@||{NAME}^"),
+            format!("@@||{}^$important", NAME.to_uppercase()),
+            format!("@@|{NAME}^"),
+            format!("@@||{NAME}^$badfilter"),
+            format!("@@||{NAME}^ !-- note"),
+            format!("@@||{NAME}/"),
+        ] {
+            for options in [ReadOptions::default(), literal] {
+                let (entries, stats) = read(Format::Adblock, options, &line);
+                assert_eq!(stats.warnings.total() + stats.errors, 0, "{line}");
+                let mut dns = entries.iter().filter(|e| e.rule.rule_type == RuleType::Dns);
+                let rule = &dns.next().unwrap().rule;
+                assert!(rule.is_exception() && dns.next().is_none(), "{line}");
+                assert_eq!(rule.name().unwrap().as_str(), NAME, "{line}");
+            }
+            assert_eq!(read(Format::Adblock, strict, &line).1.errors, 1, "{line}");
+        }
+        for line in [format!("@@||{NAME}^|"), format!("@@||{NAME}|")] {
+            let (entries, stats) = read(Format::Adblock, ReadOptions::default(), &line);
+            assert_eq!((entries.len(), stats.errors), (1, 0), "{line}");
+            let rules = vec![entries[0].rule.clone()];
+            let m = crate::BundleMatcher::new(crate::BundlePurpose::Allow, rules);
+            let allows = |name: &str| {
+                let r = m.match_dotted(name, &crate::QueryCtx::default());
+                r.outcome == crate::Outcome::Allow
+            };
+            assert!(allows(NAME) && allows(&format!("www.{NAME}")), "{line}");
+            for other in [format!("a{NAME}"), format!("{NAME}x"), format!("{NAME}.com")] {
+                assert!(!allows(&other), "{line} {other}");
+            }
+        }
+        // Names DNS can't carry, Unicode ones, and rules that are neither.
         let long = format!("xn--{}.com", "a".repeat(60));
         for line in [
             "||a\u{200d}b.com^".to_owned(),
             "||xn--.com^$dnsrewrite=192.0.2.1".to_owned(),
             format!("||{long}^"),
-            format!("@@||{NAME}^"),
+            format!("@@||{long}^"),
+            // Text that a longer label may hold or start with, up to every IDN there is.
+            "@@xn--".to_owned(),
+            "@@||xn--".to_owned(),
+            "@@|xn--".to_owned(),
+            format!("@@{NAME}^"),
+            format!("@@{NAME}"),
+            format!("@@||{NAME}"),
+            format!("@@|https://{NAME}"),
+            "@@||a\u{200d}b.com^".to_owned(),
+            format!("@@||{NAME}^$dnsrewrite=192.0.2.1"),
+            format!("@@||{NAME}^$third-party"),
             format!("||{NAME}^$dnsrewrite=192.0.2.1"),
             format!("||ok.example.com^$dnsrewrite=NOERROR;CNAME;{NAME}"),
             format!("||ok.example.com^$denyallow={NAME}"),

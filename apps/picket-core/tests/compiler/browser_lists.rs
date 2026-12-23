@@ -390,6 +390,29 @@ async fn ip_host_rules_stay_in_the_pruned_list() {
     assert!(!pruned.contains("||blocked.example/x.js"), "{pruned}");
 }
 
+/// A name that DNS blocks as written, for a label IDNA refuses, covers its browser rules as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_blocked_as_written_covers_its_browser_rules() {
+    const NAME: &str = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    let c = core().await;
+    let replace = json!({"mode": "replace"});
+    let def = json!({"format_options": {"literal_punycode": true},
+        "modes": {"dns": replace, "ip": replace, "browser": replace}});
+    manual_feed(&c, "bf", def).await;
+    let bundle = json!({"id": "bl", "name": "bl", "feeds": [{"feed": "bf"}]});
+    put_entity(&c, "bundles", "bl", bundle).await;
+    let rules = format!("||{NAME}^\n||{NAME}/ads.js\n||open.example/ads.js\n");
+    save(&c, "bf", &rules).await;
+    build(&c, "bl").await;
+    profile_list(&c, &["bl"]).await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let pruned = served(&c, "/lists/profiles/default.txt").await;
+    assert!(pruned.contains("||open.example/ads.js\n"), "{pruned}");
+    assert!(!pruned.contains(&format!("||{NAME}/ads.js")), "{pruned}");
+}
+
 /// A subdomain-only exception at the name lets subdomains resolve (review round 1, CP4; bundles.md
 /// §8 DNS-blocked names): the name's scope isn't DNS-blocked, so its rules stay.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

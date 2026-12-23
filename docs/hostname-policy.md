@@ -132,9 +132,13 @@ Some lists have names such as `xn--2022kirazhesapavantajlari-1p5o.ml`, whose `xn
 internationalized name encodes to, often for an invisible character in it. DNS carries them all the
 same. With `format_options.literal_punycode` a block of such a name matches it as written. Without it
 they are skipped, and each run counts them as `InvalidPunycode`. A new downloaded feed starts with the
-option on, a manual one with it off. This covers ASCII names that fit DNS lengths, in blocks only.
-Exceptions, redirects and their targets, and Unicode names, are checked as before, and
-`strict_hostnames` refuses every invalid name.
+option on, a manual one with it off. This covers ASCII names that fit DNS lengths.
+
+An exception of such a name (`@@||name^`) matches it as written whatever the option says: it lifts what
+is blocked under that very name and below it, and nothing else, so the console's Allow works in a manual
+feed as it is. One that longer names can match too (`@@name^`, `@@||name`) is refused, as text such as
+`xn--` would let every internationalized name through. Redirects and their targets, `$denyallow` and Unicode names are checked as before, and
+`strict_hostnames` refuses every invalid name, also in an exception.
 
 ## `$all` rules
 
