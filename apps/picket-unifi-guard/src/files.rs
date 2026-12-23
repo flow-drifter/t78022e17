@@ -421,7 +421,7 @@ fn path_is_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
-fn remove_empty_dir_best_effort(dir: &Path) -> Result<()> {
+pub(crate) fn remove_empty_dir_best_effort(dir: &Path) -> Result<()> {
     if let Err(err) = fs::remove_dir(dir)
         && !matches!(err.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty)
     {
