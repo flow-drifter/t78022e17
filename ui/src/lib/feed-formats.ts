@@ -2,7 +2,7 @@
 // module's feeds may take and what a file's feed starts with (`download-modules`: core refuses a
 // format the module does not write, config/validate.rs); and when two settings read a file alike
 // (config/model.rs `FormatOptions::effective`).
-import type { FeedDef, ModuleInfo } from "@/api/types";
+import type { FeedDef, ModuleInfo, ParseSummary } from "@/api/types";
 
 export type FeedFormat = NonNullable<FeedDef["format"]>;
 
@@ -91,6 +91,32 @@ export function effectiveOptions(feed: Reads): {
     ...(has.includes("literal_punycode") ? { literal_punycode: feed.format_options?.literal_punycode ?? false } : {}),
     ...(has.includes("all_as_dns") ? { all_as_dns: feed.format_options?.all_as_dns ?? false } : {}),
     ...(has.includes("important_all_as_dns") ? { important_all_as_dns: feed.format_options?.important_all_as_dns ?? false } : {}),
+  };
+}
+
+type AllRules = NonNullable<ParseSummary["all_rules"]>;
+type AllOption = "all_as_dns" | "important_all_as_dns";
+/** Whether each option is on. */
+export type AllOptions = { [K in AllOption]?: boolean | null };
+
+/**
+ * The `||name^$all` rules of a file that `option` turns on, given the options in force. An exception with
+ * `$important` acts with either option, and is counted once: with the one that is on, or, with both on,
+ * among the rules with `$important`.
+ */
+export function allRulesOf(
+  all: AllRules,
+  option: AllOption,
+  on: AllOptions,
+): { count: number; samples: string[] } {
+  const important = option === "important_all_as_dns";
+  const either = important ? on.important_all_as_dns || !on.all_as_dns : !on.important_all_as_dns;
+  return {
+    count: ((important ? all.important : all.names) ?? 0) + (either ? (all.important_exceptions ?? 0) : 0),
+    samples: [
+      ...((important ? all.important_samples : all.samples) ?? []),
+      ...(either ? (all.important_exception_samples ?? []) : []),
+    ],
   };
 }
 

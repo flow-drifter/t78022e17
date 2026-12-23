@@ -19,7 +19,7 @@ const review = {
       ],
       options: ["domains_as", "all_as_dns", "important_all_as_dns"],
       names: { names: 1200, suffixes: 0, samples: ["example.com"], suffix_samples: [] },
-      all_rules: { names: 2, important: 1, samples: ["ads.example"], important_samples: ["cdn.example"] },
+      all_rules: { names: 2, important: 1, samples: ["ads.example"], important_samples: ["cdn.example"], important_exceptions: 1, important_exception_samples: ["shared.example"] },
     },
   ],
 };
@@ -64,7 +64,7 @@ describe("the review of the subdomains a save lets through", () => {
     expect(await screen.findByText("Not looked up by Reputation for profile Kids (excludes bundle Passes)")).toBeVisible();
     expect(screen.getByText(/1,200 names, such as example\.com/)).toBeVisible();
     expect(screen.getByText("2 $all rules, such as ads.example with anything.ads.example")).toBeVisible();
-    expect(screen.getByText("1 $important,all rules, such as cdn.example with anything.cdn.example")).toBeVisible();
+    expect(screen.getByText("2 $important,all rules, such as cdn.example with anything.cdn.example")).toBeVisible();
     expect(screen.getByText(/leave \$all rules to browsers/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Accept and save" }));
     await expect(saved).resolves.toMatchObject({ revision: 2 });

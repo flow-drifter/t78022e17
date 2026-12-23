@@ -81,7 +81,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
-import { allRulesOf, bareNamesText } from "./feed-history";
+import { allRulesText, bareNamesText } from "./feed-history";
 import {
   composeProviderSettingsSave,
   fetchProviderResolved,
@@ -1702,7 +1702,7 @@ function bareNameExample(line: string, domainsAs: DomainsAs): string {
 function unblockedRows({ parse, format_options }: FormatPreview): { label: string; value: string }[] {
   const rows = [];
   for (const [option, rules] of [["all_as_dns", "$all rules"], ["important_all_as_dns", "$important,all rules"]] as const) {
-    const value = allRulesOf(parse.all_rules, option);
+    const value = allRulesText(parse.all_rules, option, format_options);
     if (value) rows.push({ label: `${rules} applied in ${format_options[option] ? "DNS too" : "browsers only"}`, value });
   }
   const invalid = parse.warnings?.InvalidPunycode;

@@ -1026,7 +1026,20 @@
         "properties": {
           "important": {
             "default": 0,
-            "description": "Rules with it (`important_all_as_dns`): only an exception that is important too undoes one.",
+            "description": "Blocks with it (`important_all_as_dns`): only an exception that is important too undoes one.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "important_exception_samples": {
+            "description": "The first few of `important_exceptions`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "important_exceptions": {
+            "description": "Exceptions with it, which either option turns on, once for both.",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
@@ -1041,7 +1054,7 @@
           },
           "names": {
             "default": 0,
-            "description": "Rules without `$important`, and exceptions (`all_as_dns`).",
+            "description": "Rules without `$important` (`all_as_dns`).",
             "format": "uint64",
             "minimum": 0,
             "type": "integer"

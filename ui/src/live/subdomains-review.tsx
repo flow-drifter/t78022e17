@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { onSubdomainsReview, type SubdomainsReview, type WidePlace } from "@/api/subdomains-review";
+import { allRulesOf } from "@/lib/feed-formats";
 import { escapeControl } from "@/lib/text";
 import { useEntities } from "@/api/queries/entities";
 import { fmt } from "../../console/routes";
@@ -27,9 +28,11 @@ function reachTexts({ options, names, all_rules: all }: WideFeed): string[] {
   if (!names && !all) return ["Its list has not been read yet."];
   const texts = [];
   if (options.includes("domains_as") && names) texts.push(sampleText(names.names, "names", names.samples[0]));
-  if (options.includes("all_as_dns") && all) texts.push(sampleText(all.names, "$all rules", all.samples[0]));
-  if (options.includes("important_all_as_dns") && all) {
-    texts.push(sampleText(all.important, "$important,all rules", all.important_samples[0]));
+  const on = { all_as_dns: options.includes("all_as_dns"), important_all_as_dns: options.includes("important_all_as_dns") };
+  for (const [option, what] of [["all_as_dns", "$all rules"], ["important_all_as_dns", "$important,all rules"]] as const) {
+    if (!on[option] || !all) continue;
+    const { count, samples } = allRulesOf(all, option, on);
+    texts.push(sampleText(count, what, samples[0]));
   }
   return texts;
 }

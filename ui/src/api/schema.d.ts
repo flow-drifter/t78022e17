@@ -577,15 +577,23 @@ export type AllEdges = 'all';
  */
 export type AllRules = {
     /**
-     * Rules with it (`important_all_as_dns`): only an exception that is important too undoes one.
+     * Blocks with it (`important_all_as_dns`): only an exception that is important too undoes one.
      */
     important?: number;
+    /**
+     * The first few of `important_exceptions`.
+     */
+    important_exception_samples?: Array<string>;
+    /**
+     * Exceptions with it, which either option turns on, once for both.
+     */
+    important_exceptions?: number;
     /**
      * The first few of `important`.
      */
     important_samples?: Array<string>;
     /**
-     * Rules without `$important`, and exceptions (`all_as_dns`).
+     * Rules without `$important` (`all_as_dns`).
      */
     names?: number;
     /**

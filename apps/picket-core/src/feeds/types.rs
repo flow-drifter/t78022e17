@@ -363,19 +363,25 @@ pub struct BareNames {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct AllRules {
-    /// Rules without `$important`, and exceptions (`all_as_dns`).
+    /// Rules without `$important` (`all_as_dns`).
     pub names: u64,
-    /// Rules with it (`important_all_as_dns`): only an exception that is important too undoes one.
+    /// Blocks with it (`important_all_as_dns`): only an exception that is important too undoes one.
     pub important: u64,
+    /// Exceptions with it, which either option turns on, once for both.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub important_exceptions: u64,
     /// The first few of `names`.
     pub samples: Vec<String>,
     /// The first few of `important`.
     pub important_samples: Vec<String>,
+    /// The first few of `important_exceptions`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub important_exception_samples: Vec<String>,
 }
 
 impl AllRules {
     pub fn is_empty(&self) -> bool {
-        self.names == 0 && self.important == 0
+        self.names == 0 && self.important == 0 && self.important_exceptions == 0
     }
 }
 
@@ -493,8 +499,10 @@ impl ParseSummary {
             all_rules: AllRules {
                 names: s.all_rules.names,
                 important: s.all_rules.important,
+                important_exceptions: s.all_rules.important_exceptions,
                 samples: s.all_rules.samples.clone(),
                 important_samples: s.all_rules.important_samples.clone(),
+                important_exception_samples: s.all_rules.important_exception_samples.clone(),
             },
             root_snapshot: s
                 .notices
