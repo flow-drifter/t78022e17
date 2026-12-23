@@ -1,0 +1,158 @@
+# How lines of an Adblock list are read, one case a line: row, line and reading, tab-separated.
+# The rows are those of `docs/hostname-policy.md`, "Which rules go where". A row with "keep" guards a
+# reading that a careless change would break. "dns" is a text, wildcard or regex pattern.
+1	&ag_custom_vlmspot=	browser
+1	||mob.hr^*-300x250.	browser
+1	^mgnl.js^	browser
+1	.php?*&v=direct&siteId=*	browser
+1	@@||bankofamerica.com^*?adx=	browser
+1	||cdn77.org^*.mp4$badfilter	browser
+1	stun:35.224.227.218^	browser
+1	&ad=$dnstype=A	unusable
+1	&ad=$badfilter	browser
+1 keep	||example.com^*	dns ||example.com^*
+1 keep	||example.com^^	dns ||example.com^^
+1 keep	||ads.livetv*.me^	dns ||ads.livetv*.me^
+1 keep	-upaas.ucweb.com^	dns -upaas.ucweb.com^
+1 keep	||2001:db8::1^	dns ||2001:db8::1^
+1 keep	@@||2001:db8::1^	dns ||2001:db8::1^
+1 keep	||2001:db8:*	dns ||2001:db8:*
+1 keep	2001:db8:	dns 2001:db8:
+1 keep	db8:*$important	dns db8:*
+3	/^https:\/\/x\.com\/loader\.js$/$script,3p,header=etag:/^W/	browser
+3 keep	/ads$/$important	dns /ads$/
+4	||www.*.icu^$doc,ipaddress=/^(13\.227\.254\.\d{2})$/	browser
+4	||x.com^$document,ipaddress=/a$/|/b$/	browser
+4	||x.com^$popup,reason=dnsrewrite$5,badfilter	browser
+4 keep	||example.com^$dnsrewrite=NOERROR;TXT;price$5	dropped
+5	/(https?:\/\/)104\.154\..{100,}/	browser
+5	/^88\.208\.22\.[1234]:/	browser
+5	/^https:\/\/x\.com\/ads/	browser
+5	/^https:\/\/foo\//	browser
+5 keep	/^88\.208\.22\.[1234]$/	dns /^88\.208\.22\.[1234]$/
+5 keep	/foo|https?:/	dns /foo|https?:/
+5 keep	/^(https?://)?hokaoneone[a-z0-9].*$/	dns /^(https?://)?hokaoneone[a-z0-9].*$/
+5 keep	/^2001:db8:/	dns /^2001:db8:/
+6	/^https://autopass\.\d{6}\.com(/.*)?$/	dns /^autopass\.\d{6}\.com(/.*)?$/
+6	/^https:\/\/anon1.gt\d{6}.com/	dns /^anon1.gt\d{6}.com/
+6	@@/^https:\/\/anon1.gt\d{6}.com/	dns /^anon1.gt\d{6}.com/
+6 keep	/^https?:\/\/ads\.com$|^foo\.com$/	dns /^https?:\/\/ads\.com$|^foo\.com$/
+6 keep	/^https:\/\/foo/$dnsrewrite=NXDOMAIN	dns /^https:\/\/foo/
+6 keep	/^https?:\/\//	browser
+6 keep	/^https?:\/\/.*$/	browser
+6 keep	/^https?:\/\/[^\/]+/	browser
+6 keep	/^https?:\/\/\d+\.\d+\.\d+\.\d+/	browser
+6 keep	/^https?:\/\/[[:alnum:](]foo|^bar$/	dns /^https?:\/\/[[:alnum:](]foo|^bar$/
+6 keep	/^https?:\/\/[^.]+\.com/	browser
+6 keep	/^https?:\/\/a/	browser
+6 keep	/^https?:\/\/z.*\.net$/	browser
+6 keep	/^https?:\/\/[^.]+\.[a-z]{3}$/	browser
+6	/^https://[ #a]ds\.com$/	dns /^[ #a]ds\.com$/
+6	/^https:\//[ #a]ds\.com$/	dns /^[ #a]ds\.com$/
+7	||ads.example.com^$script,_____	browser
+8	^abcd	dns ^abcd + browser
+8	_728x60.	dns _728x60. + browser
+8	.ads.	dns .ads. + browser
+8	/ad-server.$~script	dns /ad-server. + browser
+8	@@_728x60.	dns _728x60. + browser
+8	_728x60.$badfilter	dns _728x60. + browser
+8 keep	_728x60.$dnstype=A	dns _728x60.
+8 keep	_728x60.$dnsrewrite=NOERROR;A;1.2.3.4	dns _728x60.
+8 keep	foo.com	name foo.com, exact
+8 keep	||doubleclick.	dns ||doubleclick.
+8 keep	.ads.$~third-party	browser
+8 keep	://ads.$~bogus	dropped
+9	||x.com^$popup	name x.com and below + browser, with all_as_dns
+9	||x.com^$doc	name x.com and below + browser, with all_as_dns
+9	||x.com/$document	name x.com and below + browser, with all_as_dns
+9	||x.com^$popup,document,reason=x,__	name x.com and below + browser, with all_as_dns
+9	||x.com^$popup,important	name x.com and below + browser, with important_all_as_dns
+9	||x.com^$popup,badfilter	name x.com and below + browser, with all_as_dns
+9	||x.com^$POPUP	name x.com and below + browser, with all_as_dns
+9	||x.com^$popup,badfilter # note	name x.com and below + browser, with all_as_dns
+9	||com^$all	browser
+9	||co.uk^$all,important	browser
+9	@@||com^$all	browser
+9	||x.com^|$popup	name x.com and below + browser, with all_as_dns
+9 keep	||3utilities.com^$all	name 3utilities.com and below + browser, with all_as_dns
+9 keep	||x.com^$all	name x.com and below + browser, with all_as_dns
+9 keep	@@||x.com^$all	name x.com and below + browser, with all_as_dns
+9 keep	||x.com^$popup,third-party	browser
+9 keep	||x.com^$popup,domain=y.com	browser
+9 keep	||com^$doc,ipaddress=206.82.7.123	browser
+9 keep	||com^$document	browser
+9 keep	||co.uk^$popup	browser
+9 keep	||github.io^$popup,all	browser
+9 keep	||x.com^$~popup	browser
+9 keep	||188.42.84.160^$popup	browser
+9 keep	||x*.com^$popup	browser
+9 keep	@@||x.com^$document	browser
+9 keep	@@||x.com^$popup,all	browser
+9 keep	||x.com^$popup,BADFILTER	dropped
+9 keep	||x.com^$all,_	browser
+9 keep	||x.com^$all,reason=x	browser
+10	||rebill.me	name rebill.me and below
+10	||bücher.de	name xn--bcher-kva.de and below
+10	||clarity.ms^|	name clarity.ms and below
+10	@@||clarity.ms^|	name clarity.ms and below
+10	||rebill.me$badfilter	name rebill.me and below
+10	||rebill.me$dnstype=A	name rebill.me and below
+10	||rebill.me # comment	name rebill.me and below
+10	||rebill.me$denyallow=a.rebill.me	name rebill.me and below
+10 keep	||ad.net.	dns ||ad.net.
+10 keep	||co.uk	dns ||co.uk
+10 keep	||countly-	dns ||countly-
+10 keep	||pixel*.adswizz.com	dns ||pixel*.adswizz.com
+10 keep	||rebill.me$dnsrewrite=NXDOMAIN	dns ||rebill.me
+10 keep	||a.com$~third-party	browser
+10 keep	@@||192.168.$~third-party	browser
+11	://ads.	dns ||ads.
+11	@@://ads.	dns ||ads.
+11	://ads.$badfilter	dns ||ads.
+11	://r.reklam*.com	dns ||r.reklam*.com
+11	://ads.example.com	name ads.example.com and below
+11	://193.143.1.	dns ||193.143.1.
+11	://999.2.3.	dns ||999.2.3.
+11	://ads.$dnstype=A	dns ||ads.
+11	://ad-api-	dns ||ad-api-
+11 keep	://ads.$dnsrewrite=NXDOMAIN	dns ://ads.
+11 keep	://ads.example.com^	name ads.example.com, exact
+11 keep	://sportframe*.co^	dns ://sportframe*.co^
+11 keep	://icloud-*.cn/$document	browser
+11 keep	://	dns ://
+11 keep	://com	dns ://com
+11 keep	://co.uk	dns ://co.uk
+11 keep	://co.u	dns ://co.u
+11 keep	://a	dns ://a
+11 keep	://c*m	dns ://c*m
+11 keep	://com^*	dns ://com^*
+11 keep	://co.ck	dns ://co.ck
+13	139.45.197.151$network	ip 139.45.197.151
+13	104.155.51.226:443$network	ip 104.155.51.226
+13	139.45.197.151$network,badfilter	ip 139.45.197.151
+13 keep	/.*/$network,app=com.example	dropped
+13 keep	@@139.45.197.151$network	dropped
+14	[2001:db8::1]	bare address 2001:db8::1
+14	||[::ffff:b2a2:ecde]^	ip 178.162.236.222
+14	||[2001:db8::1]	ip 2001:db8::1
+14 keep	[Adblock Plus 2.0]	skipped
+15	|http://r.i.ua^	name r.i.ua, exact
+15	http://example.com/	name example.com, exact
+15	|http://1.2.3.4/	ip 1.2.3.4
+15	|http://example.com^$dnstype=A	name example.com, exact
+15 keep	http://example.com/ads	browser
+15 keep	@@http://example.com^	dns http://example.com^
+15 keep	http://1.2.3.4^	dns http://1.2.3.4^
+15 keep	http://ads.	dns http://ads.
+15 keep	|http://ads.^	browser
+15 keep	|http://example.com/*	browser
+16	amic.ru партнеров)	unusable
+16	hdfilmcehennemi.nl,pekcazip.com	unusable
+16	||liadm.com^ -- liveintent	unusable
+16 keep	||bücher.de^	name xn--bcher-kva.de and below
+16 keep	||a.com^$client='Kids tablet'	name a.com and below
+16 keep	=336x280,	browser
+17	## NordVPN(?)	comment
+17	### note	comment
+17 keep	##.ad	cosmetic
+17 keep	## .ad	cosmetic

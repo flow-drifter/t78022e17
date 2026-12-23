@@ -7,6 +7,7 @@
 //! [`Rule::pattern_spec`] and [`Rule::ip_spec`] give picket-bundle what it serialises (keys and
 //! flags, `patterns.bin` entries, IP runs and `rich.json` rules) without parsing internals.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use picket_api::time::Timestamp;
@@ -174,10 +175,10 @@ pub struct RuleSpec {
     /// the identity `$badfilter` compares (urlfilter `negatesBadfilter`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_types: Vec<String>,
-    /// The DNS block of a `$all` rule ([`crate::formats::ReadOptions::all_as_dns`] and
-    /// `important_all_as_dns`). Part of the identity `$badfilter` compares: `||d^$badfilter` is not about `||d^$all`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub from_all: bool,
+    /// The options of a line that isn't a DNS rule to AdGuard and that Picket reads as one: part of
+    /// the identity `$badfilter` compares, so `||d^$badfilter` is not about `||d^$all`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub from_options: BTreeSet<SourceOption>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dnstype: Option<DnsTypeCond>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,7 +202,25 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// An option that [`RuleSpec::from_options`] keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceOption {
+    /// `$all`, `$document` (or `$doc`) and `$popup` block whole pages in browsers, and in DNS with
+    /// [`crate::formats::ReadOptions::all_as_dns`] or `important_all_as_dns`.
+    All,
+    Document,
+    Popup,
+    /// `$network` blocks an address.
+    Network,
+}
+
 impl RuleSpec {
+    /// True for the DNS rule of a line that blocks whole pages in browsers.
+    pub fn is_page_rule(&self) -> bool {
+        self.from_options.iter().any(|o| *o != SourceOption::Network)
+    }
+
     /// True when the rule has a condition or answer the key flags can't express (bundles.md §4
     /// `rich.json`): `$dnstype`, `$client`, `$ctag`, `$denyallow`, `$dnsrewrite` or a mapping.
     pub fn is_rich(&self) -> bool {

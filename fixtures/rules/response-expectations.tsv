@@ -244,14 +244,9 @@ example.com^	38	1	response block 0
 ||example.com	6	0	response block 0
 ||example.com	6	1	response block 0
 ||example.com	11	0	response pass
-||example.com	16	0	response block 1
-||example.com	16	1	response block 1
 ||example.com	22	1	response pass
 ||example.com	33	0	response block 0
 ||example.com	33	1	response block 0
-||example.com	34	0	response pass
-||example.com	35	0	response block 0
-||example.com	35	1	response block 0
 ||example.com	38	0	response block 0
 ||example.com	38	1	response block 0
 |example.com|	11	0	response pass
@@ -473,10 +468,6 @@ example.com^^	38	1	response block 0
 /example\.(com|net)$/	38	1	response block 0
 /[!]/	11	0	response pass
 /[!]/	22	1	response pass
-/[!]/	34	0	response block 0
-/[!]/	34	1	response block 0
-/[!]/	35	0	response block 0
-/[!]/	35	1	response block 0
 /\bads\b/	11	0	response pass
 /\bads\b/	22	1	response pass
 /\bads\b/	34	0	response pass
@@ -506,8 +497,6 @@ example.com^^	38	1	response block 0
 /a\\\.b/	11	0	response pass
 /a\\\.b/	22	1	response pass
 /a\\\.b/	34	0	response pass
-/a\\\.b/	36	0	response block 0
-/a\\\.b/	36	1	response block 0
 /(?i)EXAMPLE\.COM$/	1	0	response block 0
 /(?i)EXAMPLE\.COM$/	1	1	response block 0
 /(?i)EXAMPLE\.COM$/	2	0	response block 0

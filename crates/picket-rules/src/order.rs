@@ -16,7 +16,7 @@
 //! reads as host-level (no `$domain`, no options other than `$important`/`$badfilter` and the DNS
 //! modifiers, and not both positive and negated request types), which never match a name but take
 //! slots. Host rules, hosts lines and `plain`/MISP names aren't network rules. Of a line Picket reads
-//! as a browser and a DNS rule, only the DNS rule of `@@||name/` is filed; neither of `||name^$all` is, as
+//! as a browser and a DNS rule, only the DNS rule is filed (`@@||name/`, `_728x60.`); neither of `||name^$all` is, as
 //! AdGuard's DNS engine doesn't index such a line. A rule that the bundle doesn't take has no place
 //! (`crates/picket-rules/PARITY.md`).
 //!
@@ -161,13 +161,13 @@ fn network_rule(r: &Rule) -> Option<(String, String)> {
         if !host_level(&t.options, t.has_options) {
             return None;
         }
-        if crate::classify::is_site_exception(&t) {
+        if crate::classify::is_read_twice(&t) {
             return None;
         }
         let pattern = adguard::normalize_pattern(&t.pattern);
         return Some((shortcut_text(&pattern), r.key.clone()));
     }
-    if r.spec.host_rule || r.spec.from_all {
+    if r.spec.host_rule || !r.spec.from_options.is_empty() {
         return None;
     }
     let pattern = r.adguard_pattern()?;

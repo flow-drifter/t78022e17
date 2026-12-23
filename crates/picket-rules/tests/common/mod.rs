@@ -1181,6 +1181,38 @@ pub fn keyed_as_pattern(r: &Rule) -> Rule {
     out
 }
 
+/// AdGuard's reading of a rule whose text Picket reads as another one (`||name` as `||name^`, `://ads.`
+/// as `||ads.`, `/^https?:\/\/ads/` as `/^ads/`), which is the owner's decision
+/// (`crates/picket-rules/PARITY.md`). `None` when both read the text alike.
+pub fn as_written(r: &Rule) -> Option<Rule> {
+    use picket_rules::Kind;
+    let pattern = r.spec.pattern.as_ref().filter(|_| !r.spec.extension)?;
+    let alike = match r.key_kind() {
+        Kind::Pattern | Kind::Regex => *pattern == r.key,
+        Kind::Name => pattern.ends_with(['^', '/']),
+        Kind::IpRange => false,
+        _ => true,
+    };
+    if alike {
+        return None;
+    }
+    let kind = if picket_rules::adguard::is_regex_pattern(pattern) {
+        Kind::Regex
+    } else {
+        Kind::Pattern
+    };
+    let mut out = r.clone();
+    out.key.clone_from(pattern);
+    out.flags = picket_rules::Flags(r.flags.exact().union(r.flags.subs_as_exact()).bits());
+    if out.kind == Kind::Badfilter {
+        out.spec.target = Some(kind);
+    } else {
+        out.kind = kind;
+        out.spec.pattern = None;
+    }
+    Some(out)
+}
+
 /// How a disagreement is explained (urlfilter_parity.rs, top_lists.rs): by rules.md §3's
 /// exceptions, by the R10 owner decision, or not at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1188,6 +1220,8 @@ pub enum Explained {
     Extension,
     UnusualBytes,
     PathNames,
+    /// Picket reads the text as another rule ([`as_written`]).
+    Reading,
     No,
 }
 
@@ -1197,6 +1231,7 @@ pub struct Alternatives {
     without_extension: BundleMatcher,
     keyed_as_text: BundleMatcher,
     paths_as_patterns: BundleMatcher,
+    as_written: Option<BundleMatcher>,
 }
 
 impl Alternatives {
@@ -1204,6 +1239,14 @@ impl Alternatives {
         let rules = parse_rules(rule_lines);
         let has_extension = rules.iter().any(|r| r.spec.extension);
         let without_extension = block_matcher(rules.iter().filter(|r| !r.spec.extension).cloned().collect());
+        let as_written = rules.iter().any(|r| as_written(r).is_some()).then(|| {
+            block_matcher(
+                rules
+                    .iter()
+                    .map(|r| as_written(r).unwrap_or_else(|| r.clone()))
+                    .collect(),
+            )
+        });
         let keyed_as_text = block_matcher(rules.iter().map(keyed_as_pattern).collect());
         let mut with_paths = rules;
         with_paths.extend(
@@ -1216,6 +1259,7 @@ impl Alternatives {
             without_extension,
             keyed_as_text,
             paths_as_patterns: block_matcher(with_paths),
+            as_written,
         }
     }
 
@@ -1226,8 +1270,10 @@ impl Alternatives {
             Explained::Extension
         } else if q.unusual() && agrees(&self.keyed_as_text) {
             Explained::UnusualBytes
-        } else if q.host_text().contains('/') && agrees(&self.paths_as_patterns) {
+        } else if q.unusual() && agrees(&self.paths_as_patterns) {
             Explained::PathNames
+        } else if self.as_written.as_ref().is_some_and(agrees) {
+            Explained::Reading
         } else {
             Explained::No
         }

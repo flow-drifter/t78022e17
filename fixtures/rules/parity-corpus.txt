@@ -42,10 +42,11 @@ e example.org block
 e sub.example.org none
 
 = ://d without a separator is a prefix on http://host
-r ://example.org
-e example.org block
-e example.org.au block
-e sub.example.org none
+r ://com
+e com.example.org block
+e com block
+e sub.com.example.org none
+e example.com none
 
 = *.d^ and .d^ match subdomains only
 r *.example.org^
@@ -463,7 +464,7 @@ m ://example.org^ ~~ example.org ~~ sub.example.org xexample.org
 m *.example.org^ ~~ sub.example.org a.b.example.org ~~ example.org badexample.org
 m .example.org^ ~~ sub.example.org ~~ example.org xexample.org
 m example.org ~~ example.org ~~ sub.example.org example.org.uk
-m ||example.org ~~ example.org sub.example.org example.org.uk example.organic.com ~~ badexample.org
+m ||example ~~ example.org sub.example.org example.org.uk example.organic.com ~~ badexample.org
 m |example.org ~~ example.org example.org.uk example.organic.com ~~ sub.example.org
 m example.org| ~~ example.org badexample.org sub.example.org ~~ example.org.uk
 m |example.org| ~~ example.org ~~ sub.example.org example.org.uk badexample.org
@@ -728,3 +729,23 @@ e zero.test block
 e other.test block
 e www.zero.test none
 e one.test none
+
+= ://d with an open end is found at every label (picket)
+r ://example.
+e example.org block
+e sub.example.org block
+e badexample.org none
+
+= a complete name without a separator is that name and what is below it (picket)
+r ||example.org
+r ||example.net^|
+r ://example.com
+e example.org block
+e sub.example.org block
+e example.org.uk none
+e example.organic.com none
+e example.net block
+e sub.example.net block
+e example.com block
+e sub.example.com block
+e example.com.evil.net none

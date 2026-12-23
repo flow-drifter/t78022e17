@@ -122,6 +122,13 @@ const EXPECTED_DEVIATIONS: &[(&str, &str, &str, u16)] = &[
     // `0` is an address in hosts rows; urlfilter reads the line as text to find.
     (NORMALISATION, "c127", "zero.test", 1),
     (NORMALISATION, "c127", "other.test", 1),
+    // Text with an open end is found at every label, not only where the name starts, and a complete
+    // name is that name and what is below it.
+    (NORMALISATION, "c128", "sub.example.org", 1),
+    (NORMALISATION, "c129", "example.com.evil.net", 1),
+    (NORMALISATION, "c129", "example.org.uk", 1),
+    (NORMALISATION, "c129", "example.organic.com", 1),
+    (NORMALISATION, "c129", "sub.example.com", 1),
     // urlfilter's filterNegatedRules keeps a rule unless every $badfilter matching the request
     // negates it; Picket resolves each $badfilter on its own (rules.md §4).
     (MULTI_BADFILTER, "b0", "www.example.com", 1),
@@ -142,6 +149,7 @@ struct Tally {
     agree: u64,
     excluded_extension: u64,
     excluded_unusual: u64,
+    excluded_reading: u64,
     unusual_total: u64,
     unusual_agree: u64,
     classes: BTreeMap<String, Vec<String>>,
@@ -201,6 +209,7 @@ fn urlfilter_differential() {
                     common::Explained::Extension => exclusion = Some("extension"),
                     common::Explained::UnusualBytes => exclusion = Some("unusual"),
                     common::Explained::PathNames => target = PATH_NAMES,
+                    common::Explained::Reading => exclusion = Some("reading"),
                     common::Explained::No => {}
                 }
             }
@@ -214,6 +223,11 @@ fn urlfilter_differential() {
             match exclusion {
                 Some("extension") => {
                     t.excluded_extension += 1;
+                    continue;
+                }
+                Some("reading") => {
+                    t.excluded_reading += 1;
+                    record(t, "excluded: text read as another rule", case, q, &ours, &theirs);
                     continue;
                 }
                 Some(_) => {
@@ -256,8 +270,8 @@ fn urlfilter_differential() {
         };
         writeln!(
             report,
-            "[{group}] {}/{} decisions agree ({pct:.4} %); excluded: {} extension-rule decisions, {} unusual-name decisions; unusual-name queries {} ({} agree)",
-            t.agree, t.total, t.excluded_extension, t.excluded_unusual, t.unusual_total, t.unusual_agree
+            "[{group}] {}/{} decisions agree ({pct:.4} %); excluded: {} extension-rule decisions, {} unusual-name decisions, {} of text read as another rule; unusual-name queries {} ({} agree)",
+            t.agree, t.total, t.excluded_extension, t.excluded_unusual, t.excluded_reading, t.unusual_total, t.unusual_agree
         ).unwrap();
         writeln!(report, "  decision mix (adguard): {:?}", t.mix).unwrap();
         for (class, examples) in &t.classes {
@@ -313,9 +327,9 @@ fn urlfilter_differential() {
     }
 }
 
-/// The R10 deviations: every decision on a name with a `/` byte that a browser path rule makes in
-/// AdGuard (rules.md §2 sends path rules to browser lists). Listed from the corpus definition, not
-/// from the run: a path rule (one [`path_rule_as_pattern`] reads) matching such a name's text.
+/// Every decision on a name with other bytes than hostnames have that a rule only browsers get makes
+/// in AdGuard. Listed from the corpus definition, not from the run: such a rule (one
+/// [`path_rule_as_pattern`] reads) matching the name's text.
 fn path_deviations(cases: &[Case]) -> BTreeSet<(&'static str, String, String, u16)> {
     let mut out = BTreeSet::new();
     for case in cases.iter().filter(|c| c.group == Group::Main) {
@@ -331,7 +345,7 @@ fn path_deviations(cases: &[Case]) -> BTreeSet<(&'static str, String, String, u1
         let mut with = parse_rules(&case.rules);
         with.extend(paths);
         let with = block_matcher(with);
-        for q in case.queries.iter().filter(|q| q.host_text().contains('/')) {
+        for q in case.queries.iter().filter(|q| q.unusual()) {
             let a = decision(&evaluate(&base, q).outcome);
             let b = decision(&evaluate(&with, q).outcome);
             if a != b {
@@ -377,6 +391,11 @@ fn rewrites_answer_in_adguards_order_beside_rules_read_twice() {
         "@@||abc.company^$important,all",
         "@@||abc.company/$all",
         "@@||abc.company^$all,badfilter",
+        "abc-.",
+        "abc-.$badfilter",
+        "&abc=",
+        "||abc.company",
+        "||abc.company^$popup",
         "||abc.company/",
         "||abc.company^$all",
         "||abc.company^$important,all",

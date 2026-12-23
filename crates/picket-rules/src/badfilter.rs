@@ -22,7 +22,7 @@
 //! `filterNegatedRules` keeps a rule unless *every* one of them negates it (a quirk that depends on
 //! unrelated rules). Picket resolves each `$badfilter` on its own, as the spec says.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -34,7 +34,7 @@ use crate::ip::{IpRange, go_ip_string};
 use crate::matcher::IpIndex;
 use crate::modifiers::{ClientCond, TagCond};
 use crate::rewrite::{RewriteCandidate, apply_rewrite_exceptions_by};
-use crate::rule::{Kind, PatternSpec, Rule, Suppressor};
+use crate::rule::{Kind, PatternSpec, Rule, SourceOption, Suppressor};
 
 /// What `$badfilter` does to one rule. The lists are shared by every target of one identity
 /// group, so resolving costs the rules' count, not targets × `$badfilter` rules.
@@ -60,7 +60,7 @@ struct Identity<'a> {
     important: bool,
     pattern: &'a str,
     not_types: &'a [String],
-    from_all: bool,
+    from_options: &'a BTreeSet<SourceOption>,
     client: Option<&'a ClientCond>,
     ctag: Option<&'a TagCond>,
 }
@@ -72,7 +72,7 @@ fn identity(r: &Rule) -> Option<Identity<'_>> {
         important: r.is_important(),
         pattern: r.adguard_pattern()?,
         not_types: &r.spec.not_types,
-        from_all: r.spec.from_all,
+        from_options: &r.spec.from_options,
         client: r.spec.client.as_ref(),
         ctag: r.spec.ctag.as_ref(),
     })
@@ -1482,7 +1482,10 @@ mod tests {
             .flat_map(|l| match classify_adblock_line(l, false) {
                 Line::Items(v) => v
                     .into_iter()
-                    .filter_map(|i| if let Item::Rule(r) = i { Some(r) } else { None })
+                    .filter_map(|i| match i {
+                        Item::Rule(r) if !r.kind.is_browser() => Some(r),
+                        _ => None,
+                    })
                     .collect::<Vec<_>>(),
                 Line::Skipped => vec![],
             })
@@ -2149,12 +2152,24 @@ mod tests {
         // exception), so AdGuard DNS filter's `@@/\.(gif|jpe?g|png|webp)#(\/?.+)?(\/(ad)s?\/|\/ad-)/`
         // isn't a canceller of every key.
         let mut lines: Vec<String> = (0..2_000).map(|i| format!("||a{i}.com^")).collect();
-        lines.push("@@/\\.(gif|jpe?g|png|webp)#(\\/?.+)?(\\/(ad)s?\\/|\\/ad-)/".to_string());
-        lines.push("/x[#!]z/".to_string());
-        lines.push("@@/x[#!]y/".to_string());
+        for i in 0..3 {
+            lines.push(format!("||b{i}.com^"));
+        }
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        let r = rules(&refs);
+        let mut r = rules(&refs);
         assert_eq!(r.len(), 2_003);
+        // An Adblock list gives such regexes to browsers; other formats have them still.
+        for (i, regex, flags) in [
+            (
+                2_000,
+                "/\\.(gif|jpe?g|png|webp)#(\\/?.+)?(\\/(ad)s?\\/|\\/ad-)/",
+                Flags::A_EXACT,
+            ),
+            (2_001, "/x[#!]z/", Flags::B_EXACT),
+            (2_002, "/x[#!]y/", Flags::A_EXACT),
+        ] {
+            r[i] = Rule::from_stored("dns", "regex", regex, flags.bits(), "{}").unwrap();
+        }
         let feeds: Vec<usize> = (0..r.len())
             .map(|i| usize::from(i == 2_000 || i == 2_002))
             .collect();
@@ -2240,8 +2255,8 @@ mod tests {
             ("||example.com^", "@@||xn--a.example.com|", true),
             ("||a.example^", "@@||a.example^$dnstype=A", true),
             ("||example.com^", "@@|a.example.com^$client=kid", true),
-            ("||ads.example.com", "@@||example.com^", true),
-            ("||ads.example.com", "@@|example.com^", false),
+            ("||ads.example.lan", "@@||example.lan^", true),
+            ("||ads.example.lan", "@@|example.lan^", false),
             ("/^ads\\./", "@@||ok.example^", false),
             ("/smartpixel.", "@@||smartpixel.tv$important", true),
             ("/smartpixel.$important", "@@||smartpixel.tv", false),

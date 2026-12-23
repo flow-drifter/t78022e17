@@ -190,12 +190,12 @@ const FORMAT_FLAGS = [
   },
   {
     key: "all_as_dns",
-    label: "Block $all rules in DNS too",
-    help: "A rule such as ||example.com^$all blocks a whole site, but only in browsers. With this it also blocks the name in DNS, everything below it, and any name whose CNAME leads there. Blocks with $important have their own switch; exceptions with it, such as @@||example.com^$important,all, count with either switch. Rules with a path or other options stay in browsers.",
+    label: "Block $all, $document and $popup rules in DNS too",
+    help: "A rule such as ||example.com^$all, ||example.com^$document or ||example.com^$popup blocks whole pages of a site, but only in browsers. With this it also blocks the name in DNS, everything below it, and any name whose CNAME leads there. Blocks with $important have their own switch; exceptions with it, such as @@||example.com^$important,all, count with either switch. Rules with a path or other options, rules for a public suffix such as com, and exceptions with $document or $popup stay in browsers.",
   },
   {
     key: "important_all_as_dns",
-    label: "Block $important,all rules in DNS too",
+    label: "Block $all, $document and $popup rules with $important in DNS too",
     help: "The same for a rule such as ||example.com^$important,all, which also overrides ordinary exceptions. Look at the names first: some lists have such rules for a CDN that much of the web needs.",
   },
 ] as const satisfies readonly { key: FormatOptionKey; label: string; help: string }[];

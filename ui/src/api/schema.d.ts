@@ -572,7 +572,7 @@ export type AlertsSettings = {
 export type AllEdges = 'all';
 
 /**
- * The names of a file's `||name^$all` rules, exceptions included: what `format_options.all_as_dns` and
+ * The names of a file's `||name^` rules with `$all`, `$document` or `$popup`, and of exceptions with `$all`: what `format_options.all_as_dns` and
  * `important_all_as_dns` block or exempt in DNS too, with everything below each name and what has it as
  * a CNAME target.
  */
@@ -4667,11 +4667,12 @@ export type FormatInfoList = Array<FormatInfo>;
 
 export type FormatOptions = {
     /**
-     * `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
-     * CNAME target in DNS too, not in browsers alone, and `@@||name^$all` exempts them there. Rules with
-     * `$important` have their own option, but either turns on an exception with it. Rules with a path or
-     * another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run counts the rules in
-     * `all_rules`.
+     * `adblock` format: `||name^` with `$all`, `$document` (or `$doc`) or `$popup`, or several of them, blocks
+     * the name, everything below it and what has it as a CNAME target in DNS too, not in browsers alone,
+     * and `@@||name^$all` exempts them there. Rules with `$important` have their own option, but either turns
+     * on an exception with it. Rules with a path or another option (`$all,domain=…`, `$third-party`), for a
+     * public suffix such as `com`, and exceptions with `$document` or `$popup` stay browser rules. Each run
+     * counts the rules in `all_rules`.
      */
     all_as_dns?: boolean | null;
     /**
@@ -4687,7 +4688,7 @@ export type FormatOptions = {
      */
     domains_as?: DomainsAs | null;
     /**
-     * `adblock` format: the same for `||name^$important,all`. Such a block keeps its priority: only
+     * `adblock` format: the same for those with `$important` (`||name^$important,all`). Such a block keeps its priority: only
      * an exception that is important too undoes it.
      */
     important_all_as_dns?: boolean | null;
@@ -7410,7 +7411,7 @@ export type Page = {
  */
 export type ParseSummary = {
     /**
-     * The names of `||name^$all` rules, which `format_options.all_as_dns` and
+     * The names of `||name^` rules with `$all`, `$document` or `$popup`, which `format_options.all_as_dns` and
      * `important_all_as_dns` apply to.
      */
     all_rules?: AllRules;
@@ -13096,7 +13097,7 @@ export type CreateBundlesData = {
     path?: never;
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -13112,7 +13113,7 @@ export type CreateBundlesErrors = {
      */
     401: Error;
     /**
-     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -13227,7 +13228,7 @@ export type PutBundlesData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -14806,7 +14807,7 @@ export type PutEdgeData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -15611,7 +15612,7 @@ export type PutFeedProvidersData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -16570,7 +16571,7 @@ export type PutFeedsData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -18248,7 +18249,7 @@ export type CreateLookupProvidersData = {
     path?: never;
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -18264,7 +18265,7 @@ export type CreateLookupProvidersErrors = {
      */
     401: Error;
     /**
-     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18379,7 +18380,7 @@ export type PutLookupProvidersData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -18817,7 +18818,7 @@ export type CreateProfilesData = {
     path?: never;
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -18833,7 +18834,7 @@ export type CreateProfilesErrors = {
      */
     401: Error;
     /**
-     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `conflict`: it exists already. `subdomains_review`: without `accept_subdomains`, the feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains and that the save puts in an allow bundle or a lookup exclusion. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -18948,7 +18949,7 @@ export type PutProfilesData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -19124,7 +19125,7 @@ export type StartProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -19193,7 +19194,7 @@ export type StopProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -19269,7 +19270,7 @@ export type KeepProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.
@@ -19345,7 +19346,7 @@ export type PromoteProfileTrialData = {
     };
     query?: {
         /**
-         * Feeds that read bare names, or `$all` rules in DNS, with their subdomains may let those through in the allow bundles
+         * Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
          * and lookup exclusions this save puts them in: `details.accept` of the `409
          * subdomains_review` that named the feeds, their new places and some of the names. Without it
          * such a save is refused with that, and again when it opens others than those named.

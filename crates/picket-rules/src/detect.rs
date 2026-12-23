@@ -99,10 +99,15 @@ fn is_name(text: &str) -> bool {
     RuleName::parse(text).is_ok() || literal_ace(text).is_some()
 }
 
+/// An address or a range, or an IPv6 address in brackets.
+fn address(token: &str) -> Option<IpRange> {
+    classify::bracketed_ip(token).or_else(|| IpRange::parse(token))
+}
+
 /// One Plain value: an address, a range, a name (maybe after `*.` or `.`), a hostname glob or a
 /// domain's regex.
 fn is_plain_token(token: &str) -> bool {
-    if IpRange::parse(token).is_some() || crate::bare::rule(token, ReadOptions::default()).is_some() {
+    if address(token).is_some() || crate::bare::rule(token, ReadOptions::default()).is_some() {
         return true;
     }
     let token = root_path_host(token).unwrap_or(token);
@@ -152,11 +157,11 @@ fn is_hash_banner(line: &str) -> bool {
     line.len() >= 2 && line.bytes().all(|b| b == b'#')
 }
 
-/// A `## heading` line: `#`s, a space and words, a comment in Hosts, Plain and Suricata lists.
+/// A `## heading` line: `#`s, a space and words, a comment in every format.
 /// After `##` it may be a cosmetic rule with a type selector, so it holds no selector syntax
 /// (`## div.ad` is a rule); after `###` it can't be one. `##.ad`, `###ad` and `## .ad` are never
 /// headings.
-fn is_hash_heading(line: &str) -> bool {
+pub(crate) fn is_hash_heading(line: &str) -> bool {
     let Some(rest) = line.strip_prefix("##") else {
         return false;
     };
@@ -205,8 +210,6 @@ struct LineStats {
     addresses: usize,
     /// The format a header names.
     declared: Option<Format>,
-    /// [`is_hash_heading`] lines seen.
-    headings: usize,
 }
 
 impl LineStats {
@@ -254,12 +257,8 @@ fn declared_format(line: &str) -> Option<Format> {
 }
 
 /// Counts the lines of `reader`, all of them or the first `max_rules` rule lines, skipping
-/// [`is_hash_banner`] lines; `headings_are_comments` skips [`is_hash_heading`] lines too.
-fn scan_line_stats<R: BufRead>(
-    mut reader: R,
-    headings_are_comments: bool,
-    max_rules: Option<usize>,
-) -> io::Result<LineStats> {
+/// [`is_hash_banner`] and [`is_hash_heading`] lines, comments in every format.
+fn scan_line_stats<R: BufRead>(mut reader: R, max_rules: Option<usize>) -> io::Result<LineStats> {
     let mut s = LineStats::default();
     let mut buf = Vec::new();
     while max_rules.is_none_or(|m| s.rule_lines < m) {
@@ -269,7 +268,7 @@ fn scan_line_stats<R: BufRead>(
             ReadLine::TooLong => None,
         };
         match line {
-            Some(line) => s.count(line.trim_start_matches('\u{feff}').trim(), headings_are_comments),
+            Some(line) => s.count(line.trim_start_matches('\u{feff}').trim()),
             // No format reads it.
             None => s.rule_lines = s.rule_lines.saturating_add(1),
         }
@@ -278,21 +277,15 @@ fn scan_line_stats<R: BufRead>(
 }
 
 impl LineStats {
-    fn count(&mut self, line: &str, headings_are_comments: bool) {
+    fn count(&mut self, line: &str) {
         if let Some(fmt) = declared_format(line) {
             self.declared = Some(fmt);
         }
         if has_adblock_header(line) {
             self.adblock_header = true;
         }
-        if is_comment_or_blank(line) || is_hash_banner(line) {
+        if is_comment_or_blank(line) || is_hash_banner(line) || is_hash_heading(line) {
             return;
-        }
-        if is_hash_heading(line) {
-            self.headings = self.headings.saturating_add(1);
-            if headings_are_comments {
-                return;
-            }
         }
         let add = |n: &mut usize| *n = n.saturating_add(1);
         add(&mut self.rule_lines);
@@ -304,7 +297,7 @@ impl LineStats {
         }
         if let Some(value) = plain_value(line) {
             add(&mut self.plain_ok);
-            if IpRange::parse(value).is_some() {
+            if address(value).is_some() {
                 add(&mut self.addresses);
             }
         }
@@ -433,23 +426,6 @@ fn sniff(sample: &[u8]) -> Sniffed {
     }
 }
 
-/// Counts the lines `open` gives and detects their format from them. `## heading` lines are
-/// comments unless the list says it is Adblock or the other lines are unrecognized; then they are
-/// cosmetic rules.
-fn detect_lines<R: BufRead>(
-    mut open: impl FnMut() -> io::Result<R>,
-    max_rules: Option<usize>,
-) -> io::Result<(Detection, LineStats)> {
-    let stats = scan_line_stats(open()?, true, max_rules)?;
-    let adblock = stats.adblock_header || stats.declared == Some(Format::Adblock);
-    let other_lines = stats.detection();
-    if stats.headings == 0 || (!adblock && other_lines.outcome != DetectOutcome::Unrecognized) {
-        return Ok((other_lines, stats));
-    }
-    let stats = scan_line_stats(open()?, false, max_rules)?;
-    Ok((stats.detection(), stats))
-}
-
 /// Detects the format of a whole file: Adblock, Hosts, Plain, Suricata, a MISP warninglist, or an
 /// empty, ambiguous or unrecognized one. A list of names and addresses alone is Plain; one Adblock
 /// rule anywhere makes it Adblock, which reads those too.
@@ -475,7 +451,10 @@ where
     let mut sample = Vec::new();
     open()?.take(MAX_DETECT_BYTES as u64).read_to_end(&mut sample)?;
     let whole = match sniff(&sample) {
-        Sniffed::Lines => return detect_lines(open, max_rules),
+        Sniffed::Lines => {
+            let stats = scan_line_stats(open()?, max_rules)?;
+            return Ok((stats.detection(), stats));
+        }
         Sniffed::Done(detection) => detection,
         Sniffed::Json if crate::misp::is_valid_warninglist(open()?, DEFAULT_MAX_LINE_LEN)? => {
             detected(Format::MispWarninglist)
@@ -880,12 +859,13 @@ mod tests {
             assert_eq!(discovered, detected(Format::Hosts), "{text}");
         }
 
-        let plain: [&[u8]; 5] = [
+        let plain: [&[u8]; 6] = [
             b"192.0.2.0/24 ; $tag\n198.51.100.0/24\n",
             b"192.0.2.0/24 # $actor\n",
             b"####################\n## Bad networks\n192.0.2.0/24\n198.51.100.7\n",
             b"### \"A quote,    ###\n### in two lines\" - someone ###\n192.0.2.0/24\n",
             b"! format: plain\n## Bad hosts\nbad.example ; $tag\n192.0.2.0/24 # $actor\n",
+            b"[2001:db8::1]\n[2001:db8::2] # $actor\n",
         ];
         for sample in plain {
             let text = String::from_utf8_lossy(sample);
@@ -906,6 +886,10 @@ mod tests {
         assert!(check_compatible(Format::Plain, domains).is_ok());
         assert!(check_compatible(Format::Adblock, domains).is_ok());
         assert_eq!(det.constrain(&[Format::Plain]), detected(Format::Plain));
+        assert!(detect_format(b"[2001:db8::1]\n").addresses_only);
+        // Headings count for nothing in an Adblock list either.
+        let adblock = b"! format: adblock\n## One\n## Two\n## Three\nbad.example\n";
+        assert_eq!(detect_format(adblock), detected(Format::Adblock));
     }
 
     #[test]
@@ -938,7 +922,7 @@ mod tests {
             b"! Title: Hybrid\n0.0.0.0 ads.example\n## .ad-banner\n## .sponsored\n## #popup\n",
             b"! Title: Custom\nads.example\ntracker.example\n## .ad-banner\n## .sponsored\n## #popup\n",
             b"! Title: Hybrid\n0.0.0.0 ads.example\n## div.ad-banner\n## iframe[src*=\"ads\"]\n",
-            b"[Adblock Plus 2.0]\n## div\n## span\n",
+            b"[Adblock Plus 2.0]\n## div.ad\n## span.ad\n",
             // A first token that isn't a Plain value doesn't make the rest of the line a comment.
             b"192.0.2.0/24#frag ; $tag\n",
             b"example.com#frag ; $third-party\n",

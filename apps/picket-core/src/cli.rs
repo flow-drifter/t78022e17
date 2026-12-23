@@ -154,10 +154,10 @@ pub enum Cmd {
         /// Block names with an invalid xn-- label as they are written.
         #[arg(long)]
         literal_punycode: bool,
-        /// Read ||name^$all as a DNS rule too.
+        /// Read ||name^ with $all, $document or $popup as a DNS rule too.
         #[arg(long)]
         all_as_dns: bool,
-        /// Read ||name^$important,all as a DNS rule too.
+        /// The same for those with $important.
         #[arg(long)]
         important_all_as_dns: bool,
         /// Read hosts rows as those of a provider's list, not of a manual feed.

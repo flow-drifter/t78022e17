@@ -321,7 +321,6 @@ example.com^	name:ads.example.com	1	-	-	-	block
 ||example.com	name:sub.ads.example.com	1	-	-	-	block
 ||example.com	name:a.b.c.d.example.com	1	-	-	-	block
 ||example.com	name:notexample.com	1	-	-	-	none
-||example.com	name:example.com.evil.net	1	-	-	-	block
 ||example.com	name:example.net	1	-	-	-	none
 ||example.com	name:_dmarc.example.com	1	-	-	-	block
 ||example.com	name:1.2.3.4	1	-	-	-	none

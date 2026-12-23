@@ -8,7 +8,7 @@
 //!   these three read bare names `exact` or with their subdomains (`format_options.domains_as`),
 //!   and take or skip names with an invalid `xn--` label (`format_options.literal_punycode`); all
 //!   but `hosts` take or ignore bare addresses (`format_options.bare_ips`); an `adblock` list's
-//!   `$all` rules may block in DNS too (`format_options.all_as_dns`, `important_all_as_dns`); a MISP
+//!   `$all`, `$document` and `$popup` rules may block in DNS too (`format_options.all_as_dns`, `important_all_as_dns`); a MISP
 //!   warninglist holds DNS and IP entries and is reference data only; `suricata` holds the DNS
 //!   and IP rules copied from Suricata rules (picket-rules `formats`, `misp`, `suricata`).
 //! - **A feed's settings:** a policy option applies where the format can hold what it governs
@@ -184,10 +184,13 @@ pub fn feed(f: &FeedDef) -> BTreeMap<String, Applies> {
             "literal_punycode",
             format!("A {name} list skips names that are not valid"),
         ),
-        ("all_as_dns", format!("A {name} list holds no $all rules")),
+        (
+            "all_as_dns",
+            format!("A {name} list holds no $all, $document or $popup rules"),
+        ),
         (
             "important_all_as_dns",
-            format!("A {name} list holds no $all rules"),
+            format!("A {name} list holds no $all, $document or $popup rules"),
         ),
     ] {
         let applies = if !info.options.iter().any(|o| o == option) {

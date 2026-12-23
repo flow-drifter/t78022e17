@@ -2,17 +2,19 @@
 //! each line (urlfilter `NewRule`: cosmetic first, then host rule, then network rule).
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::adguard::{self, MatchTarget};
 use crate::browser::{self, CosmeticParse};
 use crate::flags::Flags;
 use crate::formats::{BareIps, DomainsAs, Format, ReadOptions, comment_body, ip_indicator};
-use crate::ip::{IpRange, go_ip_string, parse_go_ip};
+use crate::ip::{IpRange, canonical_ip, go_ip_string, parse_go_ip};
 use crate::modifiers::{ClientCond, DenyallowError, DnsTypeCond, TagCond, parse_denyallow_with};
 use crate::name::{MAX_NAME_LEN, NameError, RuleName, is_adguard_host_name};
+use crate::reading;
 use crate::rewrite::parse_dnsrewrite_with;
-use crate::rule::{Kind, Rule, RuleSpec, RuleType};
+use crate::rule::{Kind, Rule, RuleSpec, RuleType, SourceOption};
 
 /// Why a rule was dropped on purpose (a parse warning, feeds.md §5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -45,6 +47,9 @@ pub enum WarnReason {
     InvalidPunycode,
     /// A name of the computer a hosts file is on (`127.0.0.1 localhost`), in a downloaded list.
     LocalName,
+    /// Text that is no rule for DNS nor for browsers: a sentence, several names on a line, other
+    /// scripts, or text only a browser could meet with an option only DNS has (`&ad=$dnstype=A`).
+    Unusable,
 }
 
 /// Something worth knowing about a rule that is kept (it doesn't drop the rule).
@@ -91,7 +96,7 @@ pub enum Item {
     /// About the rule before it on the same line, which is kept.
     Notice(NoticeReason),
     /// The DNS rule [`ReadOptions::all_as_dns`] or [`ReadOptions::important_all_as_dns`] would add to
-    /// the `$all` rule before it.
+    /// the `$all`, `$document` or `$popup` rule before it.
     BrowserOnly(Rule),
 }
 
@@ -219,10 +224,12 @@ pub(crate) fn classify_adblock_with(line: &str, in_conditional: bool, read: Read
     if comment_body(Format::Adblock, line).is_some() {
         return Line::Skipped;
     }
-    if line.starts_with('[') && line.ends_with(']') && !line.contains('$') {
+    let header = line.starts_with('[') && line.ends_with(']') && !line.contains('$');
+    if header && bracketed_ip(line).is_none() {
         return Line::Skipped;
     }
-    if is_adguard_comment(line) {
+    // `## heading` too, which may be a cosmetic rule with a type selector by its form.
+    if is_adguard_comment(line) || crate::detect::is_hash_heading(line) {
         return Line::Skipped;
     }
     // Before all else, since the note may hold cosmetic syntax.
@@ -312,74 +319,18 @@ fn strip_end_comment(line: &str) -> &str {
 }
 
 /// Byte index in `rule` of the closing `/` of a `/…/` regex pattern, or `None` when `rule` is
-/// not a regex rule.
-///
-/// Tracks `\` escapes and `[…]` character classes (including a leading `]` or `^]` and POSIX
-/// `[:…:]` groups). The first unescaped `/` outside `[…]` closes a regex only when it is
-/// followed by end of line, `$` (options), or whitespace and `#` (an end-of-line comment).
+/// not a regex rule: its first unescaped `/` outside `[…]`, if the line ends there or `$` (options), or
+/// whitespace and `#` (an end-of-line comment) follow. A regex for URLs (`/^https://…/`) may hold more
+/// slashes: the first that such an end follows closes it.
 fn regex_close(rule: &str) -> Option<usize> {
-    let body = rule.strip_prefix('/')?;
-    let mut chars = body.char_indices().peekable();
-    let mut in_class = false;
-    let mut first_in_class = false;
-    while let Some((offset, ch)) = chars.next() {
-        if ch == '\\' {
-            chars.next();
-            first_in_class = false;
-            continue;
-        }
-        if in_class {
-            if ch == ']' && !first_in_class {
-                in_class = false;
-                continue;
-            }
-            first_in_class = false;
-            if ch == '['
-                && let Some(skip) = posix_class_len(body.get(offset..).unwrap_or(""))
-            {
-                let end = offset.saturating_add(skip);
-                while chars.peek().is_some_and(|&(next, _)| next < end) {
-                    chars.next();
-                }
-            }
-            continue;
-        }
-        match ch {
-            '[' => {
-                in_class = true;
-                if chars.peek().is_some_and(|&(_, next)| next == '^') {
-                    chars.next();
-                }
-                first_in_class = true;
-            }
-            '/' => {
-                let close = offset.saturating_add(1);
-                let tail = rule.get(close.saturating_add(1)..).unwrap_or("");
-                let is_closing = tail.is_empty()
-                    || tail.starts_with('$')
-                    || (tail.starts_with([' ', '\t'])
-                        && tail.trim_start_matches([' ', '\t']).starts_with('#'));
-                return is_closing.then_some(close);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Byte length of a leading POSIX character class (`[:alpha:]`, `[:^space:]`, …) inside `[…]`.
-fn posix_class_len(s: &str) -> Option<usize> {
-    let after_open = s.strip_prefix("[:")?;
-    let name = after_open.strip_prefix('^').unwrap_or(after_open);
-    let alpha_len = name.bytes().take_while(u8::is_ascii_alphabetic).count();
-    if alpha_len == 0 {
-        return None;
-    }
-    let after_name = name.get(alpha_len..)?;
-    after_name.starts_with(":]").then(|| {
-        let prefix_len = s.len().saturating_sub(name.len());
-        prefix_len.saturating_add(alpha_len).saturating_add(2)
-    })
+    let is_closing = |close: &usize| {
+        let tail = rule.get(close.saturating_add(1)..).unwrap_or("");
+        tail.is_empty()
+            || tail.starts_with('$')
+            || (tail.starts_with([' ', '\t']) && tail.trim_start_matches([' ', '\t']).starts_with('#'))
+    };
+    let slashes = if rule.starts_with("/^http") { usize::MAX } else { 1 };
+    adguard::regex_slashes(rule).take(slashes).find(is_closing)
 }
 
 /// urlfilter `isComment`: `!…`, or `#…` that isn't a cosmetic rule without domains.
@@ -491,14 +442,20 @@ pub(crate) fn hosts_line_names(line: &str) -> Option<(&str, impl Iterator<Item =
     Some((address, tokens))
 }
 
-/// The addresses of a line that is only an address or a CIDR block. `1.2.3.4^`, `10.10.34.*` and
+/// The addresses of a line that is only an address, in brackets or not, or a CIDR block. `1.2.3.4^`, `10.10.34.*` and
 /// an address with a zone are patterns.
 pub(crate) fn bare_ip(line: &str) -> Option<IpRange> {
     // Not as a hosts line is cut (one byte before its `#`): that takes a digit off the address.
     let text = strip_end_comment(line);
     (!text.contains([' ', '\t', '%']))
-        .then(|| IpRange::parse(text))
+        .then(|| bracketed_ip(text).or_else(|| IpRange::parse(text)))
         .flatten()
+}
+
+/// The address of `[2001:db8::1]`, without a port or a zone.
+pub(crate) fn bracketed_ip(text: &str) -> Option<IpRange> {
+    let ip: std::net::Ipv6Addr = text.strip_prefix('[')?.strip_suffix(']')?.parse().ok()?;
+    Some(IpRange::single(canonical_ip(IpAddr::V6(ip))))
 }
 
 /// The rule of a bare address, unless the feed ignores those.
@@ -730,9 +687,11 @@ enum OptionsOutcome {
     /// `$domain`, and the DNS ones; uBlock Origin's `from` and `to` are `$domain` forms).
     Browser {
         restricted: bool,
-        /// Its options are `$all`, and maybe `$important` and `$badfilter`: these.
-        all: Option<DnsOptions>,
+        /// Its options say that it blocks whole pages ([`page_options`]): these.
+        page: Option<DnsOptions>,
     },
+    /// `$network`, and maybe `$important` and `$badfilter`: an address by itself.
+    Network(DnsOptions),
     Warn(WarnReason),
 }
 
@@ -747,6 +706,67 @@ enum OtherModifier<'a> {
     BadName,
 }
 
+/// Options that DNS rules take, in lower case only.
+const DNS_OPTIONS: &[&str] = &[
+    "important",
+    "badfilter",
+    "dnstype",
+    "dnsrewrite",
+    "client",
+    "ctag",
+    "denyallow",
+];
+
+/// True for uBlock Origin's filler, an option of underscores only, which says nothing.
+fn is_filler(option: &str) -> bool {
+    !option.is_empty() && option.bytes().all(|b| b == b'_')
+}
+
+/// True when `options` has options and AdGuard or uBlock Origin know each, whatever their values.
+pub(crate) fn are_known_options(options: &str) -> bool {
+    let options = adguard::split_escaped(options, ',', '\\');
+    !options.is_empty()
+        && options.iter().all(|o| {
+            let name = o
+                .split_once('=')
+                .filter(|(n, _)| !n.is_empty())
+                .map_or(o.as_str(), |(n, _)| n);
+            let bare = name.strip_prefix('~').unwrap_or(name);
+            let lower = bare.to_ascii_lowercase();
+            DNS_OPTIONS.contains(&name)
+                || is_filler(bare)
+                || BROWSER_MODIFIERS.contains(&lower.as_str())
+                || ADGUARD_ONLY_MODIFIERS.contains(&lower.as_str())
+        })
+}
+
+/// The options of a browser rule that blocks whole pages, when nothing else narrows it: `$all`,
+/// `$document` and `$popup`, with `$important` and `$badfilter`. Beside the last two pages options,
+/// uBlock Origin's `reason=` and filler say nothing about the rule.
+fn page_options(options: &[String]) -> Option<BTreeSet<SourceOption>> {
+    let mut from = BTreeSet::new();
+    let mut remarks = false;
+    for option in options {
+        match option.to_ascii_lowercase().as_str() {
+            "all" => from.insert(SourceOption::All),
+            "document" | "doc" => from.insert(SourceOption::Document),
+            "popup" => from.insert(SourceOption::Popup),
+            _ if option == "important" || option == "badfilter" => true,
+            _ if option.starts_with("reason=") || is_filler(option) => {
+                remarks = true;
+                true
+            }
+            _ => return None,
+        };
+    }
+    (!from.is_empty() && !(remarks && is_all_alone(&from))).then_some(from)
+}
+
+/// True for the DNS rule of a rule with `$all` and neither `$document` nor `$popup`.
+fn is_all_alone(from: &BTreeSet<SourceOption>) -> bool {
+    from.iter().eq([&SourceOption::All])
+}
+
 /// Classify a modifier outside the DNS set, including urlfilter's negated resource types.
 fn other_modifier<'a>(name: &'a str, value: &str, strict: bool) -> OtherModifier<'a> {
     let bare = name.strip_prefix('~').unwrap_or(name);
@@ -757,7 +777,7 @@ fn other_modifier<'a>(name: &'a str, value: &str, strict: bool) -> OtherModifier
     if name.starts_with('~') && URLFILTER_TYPES.contains(&bare) {
         return OtherModifier::NegatedType(bare);
     }
-    if !BROWSER_MODIFIERS.contains(&lower.as_str()) {
+    if !BROWSER_MODIFIERS.contains(&lower.as_str()) && !is_filler(bare) {
         return OtherModifier::Unknown;
     }
     let restricted = !name.starts_with('~') && BROWSER_RESTRICTIONS.contains(&lower.as_str());
@@ -779,11 +799,12 @@ fn read_options(options: &str, strict: bool) -> OptionsOutcome {
     let mut unknown = false;
     let mut adguard_only = false;
     let mut invalid = None;
-    for opt in adguard::split_escaped(options, ',', '\\') {
+    let options = adguard::split_escaped(options, ',', '\\');
+    for opt in &options {
         let (name, value) = opt
             .split_once('=')
             .filter(|(n, _)| !n.is_empty())
-            .unwrap_or((&opt, ""));
+            .unwrap_or((opt, ""));
         match name {
             "important" => d.important = true,
             "badfilter" => d.badfilter = true,
@@ -834,6 +855,15 @@ fn read_options(options: &str, strict: bool) -> OptionsOutcome {
             },
         }
     }
+    let only_network = || {
+        options
+            .iter()
+            .all(|o| matches!(o.as_str(), "network" | "important" | "badfilter"))
+    };
+    if adguard_only && !unknown && only_network() {
+        d.spec.from_options.insert(SourceOption::Network);
+        return OptionsOutcome::Network(d);
+    }
     if adguard_only {
         return OptionsOutcome::Warn(WarnReason::AdguardOnly);
     }
@@ -841,13 +871,12 @@ fn read_options(options: &str, strict: bool) -> OptionsOutcome {
         return OptionsOutcome::Warn(WarnReason::UnknownModifier);
     }
     if browser {
-        let only_all = adguard::split_escaped(options, ',', '\\')
-            .iter()
-            .all(|o| o.eq_ignore_ascii_case("all") || o == "important" || o == "badfilter");
-        return OptionsOutcome::Browser {
-            restricted: browser_restricted || d.restricted,
-            all: only_all.then_some(d),
-        };
+        let restricted = browser_restricted || d.restricted;
+        let page = page_options(&options).map(|from| {
+            d.spec.from_options = from;
+            d
+        });
+        return OptionsOutcome::Browser { restricted, page };
     }
     if let Some(w) = invalid {
         return OptionsOutcome::Warn(w);
@@ -862,19 +891,34 @@ pub fn classify_network(line: &str, in_conditional: bool) -> Item {
     classify_network_as(line, in_conditional, false)
 }
 
-/// AdGuard's DNS reading of a network rule that rules.md §2 sends to browser lists for its URL
-/// path (`/ads/banner`, `||example.com/ads/*`): the same rule as a pattern over the name's text
-/// form, which matches only names holding a `/` byte. Never used to build bundles; the parity
-/// test uses it to measure that deviation (PARITY.md, review round 1 R10). `None` when the line
-/// isn't such a path rule.
+/// AdGuard's DNS reading of a network rule that Picket gives to browsers alone or to nobody, for its
+/// URL path (`/ads/banner`, `||example.com/ads/*`) or since it matches no hostname and no address
+/// (`&ad=`, `/^ads:/`, `a.example,b.example`): the same rule as a pattern over the name's text form,
+/// which matches only names with other bytes. Never used to build bundles; the parity tests use it to
+/// measure that deviation (`crates/picket-rules/PARITY.md`). `None` when the line isn't such a rule.
 pub fn path_rule_as_pattern(line: &str) -> Option<Rule> {
     match classify_network(line, false) {
-        Item::Rule(r) if r.kind == Kind::Network => match classify_network_as(line, false, true) {
+        Item::Rule(r) if r.kind != Kind::Network => None,
+        Item::Rule(_)
+        | Item::Warning {
+            reason: WarnReason::Unusable,
+            ..
+        } => match classify_network_as(line, false, true) {
             Item::Rule(p) if p.rule_type != RuleType::Browser => Some(p),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// The rule of a `/regex/` from a format other than `adblock`, whose regexes are meant for names: read
+/// as it is, whatever it can match.
+pub(crate) fn name_regex(text: &str, strict_hostnames: bool) -> Item {
+    let read = ReadOptions {
+        strict_hostnames,
+        ..ReadOptions::default()
+    };
+    classify_network_inner(text, false, true, read, &mut None)
 }
 
 fn classify_network_as(line: &str, in_conditional: bool, allow_paths: bool) -> Item {
@@ -933,19 +977,19 @@ fn refused_host(pattern: &str, blocks: bool, read: ReadOptions) -> Option<Item> 
     })
 }
 
-/// What goes with a browser rule: the DNS rule of a `$all` rule with the options `all`, or a notice
-/// that it applies to most requests.
+/// What goes with a browser rule: the DNS rule of one that blocks whole pages, with the options `page`,
+/// or a notice that it applies to most requests.
 fn beside_browser_rule(
     pattern: &str,
     exception: bool,
     restricted: bool,
-    all: Option<DnsOptions>,
+    page: Option<DnsOptions>,
     read: ReadOptions,
 ) -> Option<Item> {
     if !restricted && adguard::is_pattern_too_wide(pattern) {
         return Some(Item::Notice(NoticeReason::BroadBrowser));
     }
-    let rule = all_rule(pattern, exception, &all?, read)?;
+    let rule = page_rule(pattern, exception, page?, read)?;
     // An important exception undoes blocks of both kinds.
     let in_dns = match rule.is_important() {
         true => read.important_all_as_dns || exception && read.all_as_dns,
@@ -958,8 +1002,53 @@ fn beside_browser_rule(
     })
 }
 
-/// The item of a network rule, and in `more` what goes with it: a notice, or the DNS rule of a
-/// `$all` rule or of an exception `@@||host/`.
+/// The type of a pattern, `ip` when it is written as an address.
+fn pattern_type(ip: bool) -> RuleType {
+    if ip { RuleType::Ip } else { RuleType::Dns }
+}
+
+/// The options of a DNS rule, or the item of a rule that has others, with what goes with it in `more`.
+fn dns_options(
+    options: OptionsOutcome,
+    text: &adguard::NetworkText,
+    browser_item: impl Fn() -> Item,
+    read: ReadOptions,
+    more: &mut Option<Item>,
+) -> Result<DnsOptions, Box<Item>> {
+    Err(Box::new(match options {
+        OptionsOutcome::Dns(d) => return Ok(d),
+        OptionsOutcome::BadName => Item::Error(ErrorReason::BadName),
+        // A browser rule is the browser blocker's to apply, however wide its pattern: kept, with
+        // a notice when it applies to most requests (the too-wide drop is for DNS rules only).
+        OptionsOutcome::Browser { restricted, page } => {
+            let item = browser_item();
+            if matches!(item, Item::Rule(_)) {
+                *more = beside_browser_rule(&text.pattern, text.exception, restricted, page, read);
+            }
+            item
+        }
+        OptionsOutcome::Network(d) => {
+            let address = (!text.exception)
+                .then(|| network_address(&text.pattern, d))
+                .flatten();
+            address.map_or(
+                Item::Warning {
+                    rule_type: Some(RuleType::Browser),
+                    reason: WarnReason::AdguardOnly,
+                },
+                Item::Rule,
+            )
+        }
+        OptionsOutcome::Warn(reason) => Item::Warning {
+            rule_type: (reason == WarnReason::AdguardOnly).then_some(RuleType::Browser),
+            reason,
+        },
+    }))
+}
+
+/// The item of a network rule, and in `more` what goes with it: a notice, the DNS rule of a rule that
+/// blocks whole pages or of an exception `@@||host/`, or the browser rule of text that names and URLs
+/// can both hold. `allow_paths`: AdGuard's DNS reading of the text ([`path_rule_as_pattern`]).
 fn classify_network_inner(
     line: &str,
     in_conditional: bool,
@@ -981,13 +1070,19 @@ fn classify_network_inner(
     let Some(text) = adguard::split_network(line) else {
         return Item::Error(ErrorReason::Syntax);
     };
-    let options = read_options(&text.options, strict);
+    let mut options = read_options(&text.options, strict);
+    // An exception with `$document` or `$popup` turns blocking off on the page, not for the name.
+    if let OptionsOutcome::Browser { page, .. } = &mut options
+        && text.exception
+    {
+        page.take_if(|d| !is_all_alone(&d.spec.from_options));
+    }
     // A block of a whole site, or an exception to one: no redirect, nor what else a browser rule may
     // do. Only these may take the name as written: a block where the feed says so, and an exception of
     // the whole name always, since it lifts only what is blocked under that very name.
     let whole = match &options {
         OptionsOutcome::Dns(d) => d.spec.dnsrewrite.is_none(),
-        OptionsOutcome::Browser { all, .. } => all.is_some(),
+        OptionsOutcome::Browser { page, .. } => page.is_some(),
         _ => false,
     };
     let blocks = whole && !text.exception;
@@ -1000,29 +1095,9 @@ fn classify_network_inner(
     if let Some(item) = refused_host(&text.pattern, blocks, read) {
         return item;
     }
-    let opts = match options {
-        OptionsOutcome::BadName => return Item::Error(ErrorReason::BadName),
-        OptionsOutcome::Dns(d) => d,
-        // A browser rule is the browser blocker's to apply, however wide its pattern: kept, with
-        // a notice when it applies to most requests (the too-wide drop is for DNS rules only).
-        OptionsOutcome::Browser { restricted, all } => {
-            let item = browser_item();
-            if matches!(item, Item::Rule(_)) {
-                *more = beside_browser_rule(&text.pattern, text.exception, restricted, all, read);
-            }
-            return item;
-        }
-        OptionsOutcome::Warn(w) => {
-            let rt = if w == WarnReason::AdguardOnly {
-                Some(RuleType::Browser)
-            } else {
-                None
-            };
-            return Item::Warning {
-                rule_type: rt,
-                reason: w,
-            };
-        }
+    let opts = match dns_options(options, &text, browser_item, read, more) {
+        Ok(opts) => opts,
+        Err(item) => return *item,
     };
     if adguard::is_pattern_too_wide(&text.pattern) && !opts.restricted {
         return Item::Warning {
@@ -1038,9 +1113,31 @@ fn classify_network_inner(
         allow_paths,
         read,
     );
+    // A rewrite keeps to the text as written, since an answer must not reach more names.
+    let rewrites = opts.spec.dnsrewrite.is_some();
+    let Reading {
+        form,
+        text: read_text,
+    } = if rewrites || allow_paths {
+        Reading { form, text: None }
+    } else {
+        read_by_match(form, &pattern, &text.pattern, text.exception, read)
+    };
+    let unusable = Item::Warning {
+        rule_type: Some(RuleType::Dns),
+        reason: WarnReason::Unusable,
+    };
+    let key_text = read_text.as_deref().unwrap_or(&pattern);
+    let written = read_text.is_some().then(|| pattern_key(&pattern));
+    let in_browsers = !rewrites && !allow_paths && !in_conditional && !opts.restricted;
+    let in_browsers = in_browsers && matches!(form, Form::Pattern { ip: false }) && is_open_text(key_text);
     let (rule_type, kind, key, flags, spec_pattern, extension) = match form {
         Form::BadName => return Item::Error(ErrorReason::BadName),
         Form::Browser => return browser_item(),
+        // A browser reads no rule with the options of DNS rules.
+        Form::NotInDns if opts.restricted => return unusable,
+        Form::NotInDns => return browser_item(),
+        Form::NoRule => return unusable,
         Form::Keyed {
             name,
             flags,
@@ -1065,31 +1162,28 @@ fn classify_network_inner(
             Some(pattern_key(&pattern)),
             extension,
         ),
-        Form::IpAddress { range } => (
+        Form::IpAddress { range, extension } => (
             RuleType::Ip,
             Kind::IpRange,
             range.to_text(),
             Flags::B_EXACT,
             Some(pattern_key(&pattern)),
-            true,
+            extension,
         ),
-        Form::Pattern { ip } => {
-            let rt = if ip { RuleType::Ip } else { RuleType::Dns };
-            (
-                rt,
-                Kind::Pattern,
-                pattern_key(&pattern),
-                Flags::B_EXACT,
-                None,
-                false,
-            )
-        }
+        Form::Pattern { ip } => (
+            pattern_type(ip),
+            Kind::Pattern,
+            pattern_key(key_text),
+            Flags::B_EXACT,
+            written,
+            false,
+        ),
         Form::Regex => (
             RuleType::Dns,
             Kind::Regex,
-            pattern.clone(),
+            pattern_key(key_text),
             Flags::B_EXACT,
-            None,
+            written,
             false,
         ),
     };
@@ -1113,10 +1207,7 @@ fn classify_network_inner(
     spec.matches_nothing = text.pattern == "^";
     let rule = if opts.badfilter {
         spec.target = Some(kind);
-        spec.pattern = Some(match kind {
-            Kind::Pattern | Kind::Regex => key.clone(),
-            _ => spec_pattern.unwrap_or_default(),
-        });
+        spec.pattern = Some(spec_pattern.unwrap_or_else(|| key.clone()));
         Rule {
             rule_type,
             kind: Kind::Badfilter,
@@ -1140,7 +1231,126 @@ fn classify_network_inner(
         *more = Some(Item::Rule(rule));
         return browser_item();
     }
+    if in_browsers {
+        *more = Some(browser_item());
+    }
     Item::Rule(rule)
+}
+
+/// How a DNS pattern is read by what it can match.
+struct Reading {
+    form: Form,
+    /// The text it is read as, when that isn't the one written.
+    text: Option<String>,
+}
+
+/// The reading of a rule that `form` says of `pattern` alone. Forms with a key keep it; other text is
+/// a name, an address or a pattern by what it can match, or no DNS rule
+/// (`docs/hostname-policy.md`, "Which rules go where"). `written`: the pattern before it was normalised.
+fn read_by_match(form: Form, pattern: &str, written: &str, exception: bool, read: ReadOptions) -> Reading {
+    let as_written = |form| Reading { form, text: None };
+    let ip = match form {
+        Form::Browser if !exception => return as_written(http_host(written, read).unwrap_or(form)),
+        Form::Regex => {
+            let text = reading::without_scheme(pattern);
+            let form = if text.is_some() || reading::can_match_dns(pattern) {
+                Form::Regex
+            } else {
+                Form::NotInDns
+            };
+            return Reading { form, text };
+        }
+        Form::Pattern { ip } => ip,
+        form => return as_written(form),
+    };
+    let host = pattern
+        .strip_prefix("||")
+        .map(|h| h.strip_suffix('^').unwrap_or(h));
+    if let Some(range) = host.and_then(bracketed_ip) {
+        return as_written(Form::IpAddress {
+            range,
+            extension: false,
+        });
+    }
+    let text = reading::host_start_as_label_start(pattern);
+    let moved = text.as_deref().unwrap_or(pattern);
+    let whole_name = reading::open_ended_host(moved)
+        .and_then(|host| keyable_name(host, read).ok())
+        .filter(|name| reading::is_complete_name(name.as_str()));
+    let form = if let Some(name) = whole_name {
+        Form::Keyed {
+            name,
+            flags: Flags::B_EXACT | Flags::B_SUBS,
+            extension: false,
+        }
+    } else if reading::is_no_rule(moved) {
+        Form::NoRule
+    } else if !reading::can_match_dns(moved) {
+        Form::NotInDns
+    } else {
+        Form::Pattern {
+            ip: ip || (text.is_some() && ip_literal_form(moved).is_some()),
+        }
+    };
+    Reading { form, text }
+}
+
+/// `|http://host^`, `|http://host/` and `http://host/`: the host exactly, as with `https`. The host is a
+/// complete name or an IPv4 address.
+fn http_host(pattern: &str, read: ReadOptions) -> Option<Form> {
+    let host = match pattern.strip_prefix("|http://") {
+        Some(host) => host.strip_suffix(['^', '/'])?,
+        None => pattern.strip_prefix("http://")?.strip_suffix('/')?,
+    };
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Some(Form::IpLiteral {
+            range: IpRange::single(IpAddr::V4(ip)),
+            flags: Flags::B_EXACT,
+            extension: true,
+        });
+    }
+    let name = keyable_name(host, read).ok()?;
+    (!host.ends_with('.') && reading::is_complete_name(name.as_str())).then_some(Form::Keyed {
+        name,
+        flags: Flags::B_EXACT,
+        extension: true,
+    })
+}
+
+/// True for text without an anchor or an end, which a URL can hold as well as a name.
+fn is_open_text(pattern: &str) -> bool {
+    !pattern.starts_with('|') && !pattern.ends_with(['^', '|']) && !pattern.contains(':')
+}
+
+/// The rule of `address$network`, with or without anchors and a port: AdGuard blocks connections to
+/// it. An IPv4 address only.
+fn network_address(pattern: &str, opts: DnsOptions) -> Option<Rule> {
+    let host = pattern.trim_start_matches('|');
+    let host = host.strip_suffix('^').unwrap_or(host);
+    let host = match host.split_once(':') {
+        Some((host, port)) => port.parse::<u16>().ok().map(|_| host)?,
+        None => host,
+    };
+    let ip: Ipv4Addr = host.parse().ok()?;
+    let flags = Flags::B_EXACT;
+    let mut spec = opts.spec;
+    spec.pattern = Some(pattern_key(pattern));
+    spec.target = opts.badfilter.then_some(Kind::IpLiteral);
+    Some(Rule {
+        rule_type: RuleType::Ip,
+        kind: if opts.badfilter {
+            Kind::Badfilter
+        } else {
+            Kind::IpLiteral
+        },
+        key: ip.to_string(),
+        flags: if opts.important {
+            flags.with_important()
+        } else {
+            flags
+        },
+        spec,
+    })
 }
 
 /// `||host/` as `||host^`: every URL of a site starts with that slash. Its text stays the rule's
@@ -1150,17 +1360,36 @@ fn root_path_block(pattern: &str) -> Option<String> {
     Some(format!("||{host}^"))
 }
 
-/// True for `@@||host/` with DNS options or none, which is read as a DNS rule besides the browser rule.
-pub(crate) fn is_site_exception(text: &adguard::NetworkText) -> bool {
-    text.exception
-        && root_path_block(&adguard::normalize_pattern(&text.pattern)).is_some()
-        && matches!(read_options(&text.options, false), OptionsOutcome::Dns(d) if d.spec.dnsrewrite.is_none())
+/// True for a line with DNS options or none that is read as a DNS rule and a browser rule: `@@||host/`,
+/// and text that names and URLs can both hold.
+pub(crate) fn is_read_twice(text: &adguard::NetworkText) -> bool {
+    let OptionsOutcome::Dns(opts) = read_options(&text.options, false) else {
+        return false;
+    };
+    let pattern = adguard::normalize_pattern(&text.pattern);
+    let read = ReadOptions::default();
+    let both = || {
+        let form = analyse_pattern(&pattern, text.exception, false, read);
+        let reading = read_by_match(form, &pattern, &text.pattern, text.exception, read);
+        matches!(reading.form, Form::Pattern { ip: false })
+            && is_open_text(reading.text.as_deref().unwrap_or(&pattern))
+    };
+    opts.spec.dnsrewrite.is_none()
+        && (text.exception && root_path_block(&pattern).is_some()
+            || !opts.restricted && is_open_text(&pattern) && both())
 }
 
-/// The DNS rule of a `$all` rule with `opts` whose pattern is a name and nothing more: `||name^`,
-/// or `||name/`.
-fn all_rule(pattern: &str, exception: bool, opts: &DnsOptions, read: ReadOptions) -> Option<Rule> {
-    let site = root_path_block(pattern);
+/// The DNS rule of a rule that blocks whole pages, when its pattern is a name and nothing more:
+/// `||name^` or `||name/`, and with `$document` or `$popup` also `||name` and `||name^|`. Never an ICANN
+/// public suffix (`||com^$all`), and with those two no private one either.
+fn page_rule(pattern: &str, exception: bool, opts: DnsOptions, read: ReadOptions) -> Option<Rule> {
+    let all_alone = is_all_alone(&opts.spec.from_options);
+    let open = || {
+        let host = reading::open_ended_host(pattern).filter(|_| !all_alone)?;
+        let name = keyable_name(host, read).ok()?;
+        reading::is_complete_name(name.as_str()).then_some(host)
+    };
+    let site = root_path_block(pattern).or_else(|| open().map(|host| format!("||{host}^")));
     let name = site.as_deref().unwrap_or(pattern);
     let Form::Keyed {
         name,
@@ -1170,6 +1399,10 @@ fn all_rule(pattern: &str, exception: bool, opts: &DnsOptions, read: ReadOptions
     else {
         return None;
     };
+    match crate::psl::bundled().public_suffix_section(name.as_str()) {
+        Some(icann) if icann || !all_alone => return None,
+        _ => {}
+    }
     let flags = if opts.important {
         flags.with_important()
     } else {
@@ -1187,7 +1420,7 @@ fn all_rule(pattern: &str, exception: bool, opts: &DnsOptions, read: ReadOptions
         spec: RuleSpec {
             pattern: Some(pattern_key(pattern)),
             target: opts.badfilter.then_some(Kind::Name),
-            from_all: true,
+            from_options: opts.spec.from_options,
             ..RuleSpec::default()
         },
     })
@@ -1216,10 +1449,11 @@ enum Form {
         flags: Flags,
         extension: bool,
     },
-    /// An extension form on a bracketed IPv6 host (`|https://[2001:db8::1]^`): an IP rule for that
-    /// address, as an IPv4 host's form is.
+    /// A bracketed IPv6 host (`||[2001:db8::1]^`), or an extension form on one
+    /// (`|https://[2001:db8::1]^`): an IP rule for that address, as an IPv4 host's form is.
     IpAddress {
         range: IpRange,
+        extension: bool,
     },
     /// A wildcard pattern; `ip` when it is an IP literal kept as a pattern (IPv6, other forms).
     Pattern {
@@ -1229,11 +1463,15 @@ enum Form {
     Regex,
     /// Not applicable to DNS: a URL path, or an exception with another scheme or a port.
     Browser,
+    /// Text or a regex that matches no name and no address, but may match a URL.
+    NotInDns,
+    /// Text that is no rule.
+    NoRule,
 }
 
 fn analyse_pattern(p: &str, exception: bool, allow_paths: bool, read: ReadOptions) -> Form {
-    // `/regex/` rules run on the name's text form (rules.md §2); one that can't match any text is
-    // dropped by the compiler (`analysis::pattern_can_match`), as AdGuard never matches it.
+    // `/regex/` rules run on the name's text form; one that can't match any is a browser rule
+    // ([`read_by_match`]).
     if adguard::is_regex_pattern(p) {
         return Form::Regex;
     }
@@ -1418,6 +1656,7 @@ fn extension_form(u: &UrlForm, read: ReadOptions) -> Option<Form> {
         return match inner.parse::<std::net::Ipv6Addr>() {
             Ok(v6) => Some(Form::IpAddress {
                 range: IpRange::single(IpAddr::V6(v6)),
+                extension: true,
             }),
             Err(_) => None,
         };
@@ -1494,9 +1733,15 @@ mod tests {
 
     fn one(line: &str) -> Item {
         match classify_adblock_line(line, false) {
-            Line::Items(mut v) if v.len() == 1 => v.remove(0),
+            Line::Items(mut v) if v.len() == 1 || is_dns_and_browser(&v) => v.remove(0),
             other => panic!("{line}: {other:?}"),
         }
+    }
+
+    /// The items of text that DNS and browsers both take: the DNS rule, then the line as it is.
+    fn is_dns_and_browser(items: &[Item]) -> bool {
+        matches!(items, [Item::Rule(dns), Item::Rule(browser)]
+            if !dns.kind.is_browser() && browser.kind == Kind::Network)
     }
 
     fn rule(line: &str) -> Rule {
@@ -1690,14 +1935,14 @@ mod tests {
         for (line, expected_key) in [
             ("/^[ #a-z]+\\.example$/", "/^[ #a-z]+\\.example$/"),
             ("@@/^[ #a-z]+\\.example$/", "/^[ #a-z]+\\.example$/"),
-            ("@@/a #/", "/a #/"),
+            ("@@/a( #)?/", "/a( #)?/"),
             ("/^[ #a-z]+\\.example$/$important", "/^[ #a-z]+\\.example$/"),
-            ("/^foo\\/ #bar/", "/^foo\\/ #bar/"),
-            ("/^[a/b] #bar/", "/^[a/b] #bar/"),
-            ("/^[[:space:]/] #bar/", "/^[[:space:]/] #bar/"),
+            ("/^foo\\/ #bar|x/", "/^foo\\/ #bar|x/"),
+            ("/^[a/b] #bar|x/", "/^[a/b] #bar|x/"),
+            ("/^[[:space:]/] #bar|x/", "/^[[:space:]/] #bar|x/"),
             // Ambiguous case: a comment whose first `/` ends the line is indistinguishable from a
             // `/…/` regex holding ` #`, and urlfilter itself reads it as a regex.
-            ("/ads$script # see a/", "/ads$script # see a/"),
+            ("/ads$script # see a|b/", "/ads$script # see a|b/"),
         ] {
             let r = rule(line);
             assert_eq!((r.kind, r.key.as_str()), (Kind::Regex, expected_key), "{line}");
@@ -1825,7 +2070,7 @@ mod tests {
         assert_eq!(kind("@@https://example.org^"), (RuleType::Browser, Kind::Network));
         assert_eq!(kind("@@||example.org:443^"), (RuleType::Browser, Kind::Network));
         assert_eq!(kind("https://*.example.org^"), (RuleType::Browser, Kind::Network));
-        assert_eq!(kind("|http://example.org^"), (RuleType::Browser, Kind::Network));
+        assert_eq!(kind("|http://example.org^"), (RuleType::Dns, Kind::Name));
         // A rewrite scoped to a scheme or port stays a browser rule, as AdGuard Home does (#151).
         assert_eq!(
             kind("https://example.org^$dnsrewrite=NOERROR;A;192.0.2.1"),
@@ -1871,7 +2116,7 @@ mod tests {
             kind("@@|https://[2001:db8::1]^"),
             (RuleType::Browser, Kind::Network)
         );
-        assert_eq!(kind("||[2001:db8::1]^"), (RuleType::Dns, Kind::Pattern));
+        assert_eq!(kind("||[2001:db8::1]^"), (RuleType::Ip, Kind::IpRange));
         let b = rule("|https://[2001:db8::1]^$badfilter");
         assert_eq!((b.kind, b.spec.target), (Kind::Badfilter, Some(Kind::IpRange)));
     }
@@ -1904,20 +2149,23 @@ mod tests {
         );
         assert_eq!(kind("||example.org/ads/*"), (RuleType::Browser, Kind::Network));
         assert_eq!(kind("/ads/banner.gif"), (RuleType::Browser, Kind::Network));
-        assert_eq!(kind("&ad_type="), (RuleType::Dns, Kind::Pattern));
-        assert_eq!(kind("/[!]/"), (RuleType::Dns, Kind::Regex));
-        assert_eq!(kind("||example.org^$popup"), (RuleType::Browser, Kind::Network));
-        assert_eq!(
-            kind("||example.org^$document"),
-            (RuleType::Browser, Kind::Network)
-        );
+        assert_eq!(kind("&ad_type="), (RuleType::Browser, Kind::Network));
+        assert_eq!(kind("/[!]/"), (RuleType::Browser, Kind::Network));
+        for page in ["||example.org^$popup", "||example.org^$document"] {
+            // DNS too where the feed asks for it.
+            assert!(
+                matches!(classify_adblock_line(page, false), Line::Items(v)
+                    if matches!(&v[..], [Item::Rule(r), Item::BrowserOnly(_)] if r.kind == Kind::Network)),
+                "{page}"
+            );
+        }
         assert_eq!(
             kind("||example.org^$csp=script-src 'none'"),
             (RuleType::Browser, Kind::Network)
         );
         assert_eq!(
             kind("/^https?:\\/\\/[a-z]+\\.example\\.com\\/ads/"),
-            (RuleType::Dns, Kind::Regex)
+            (RuleType::Browser, Kind::Network)
         );
         let w = |l: &str| match one(l) {
             Item::Warning { reason, .. } => reason,

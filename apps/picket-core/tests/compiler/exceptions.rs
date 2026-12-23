@@ -531,16 +531,16 @@ async fn a_literal_punycode_name_is_exempt_from_its_lists_blocks() {
     );
 }
 
-/// An `@@||name^|` line over a name only `literal_punycode` takes doesn't stop the bundle: another
+/// An `@@||name^|` line that stays one (no known suffix) over a name only `literal_punycode` takes doesn't stop the bundle: another
 /// feed's new block is published.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_ordinary_exception_leaves_the_bundle_building() {
     let lists = Lists::start().await;
     let c = lists.core().await;
-    let ace = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    let ace = "xn--2022kirazhesapavantajlari-1p5o.example.lan";
     let options = json!({"format_options": {"literal_punycode": true}});
     lists
-        .set_as(&c, "ace", &format!("||{ace}^\n@@||example.com^|\n"), options)
+        .set_as(&c, "ace", &format!("||{ace}^\n@@||example.lan^|\n"), options)
         .await;
     lists.set(&c, "other", "||first.example^\n").await;
     bundle(&c, "of", &[("ace", "hot"), ("other", "hot")]).await;

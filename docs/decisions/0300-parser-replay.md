@@ -44,7 +44,7 @@ replays carry on (`feed_runs.observed_run`).
 - A corrected rule that the file or the store has already is one entry with it, last seen when the
   later of them was.
 - An entry outside the file is checked by the line it keeps. It is replaced, with its history,
-  only if the line is whole, is one rule by itself, names the entry's key, was the entry's line
+  only if the line is whole, is one rule by itself (not a DNS and a browser rule), names the entry's key, was the entry's line
   when it was last listed, and the feed has no entries of other format settings. Otherwise it
   stays and is counted in `feed_state.unreprocessed_*`. While there are such entries, every run
   checks the lines of what it leaves again, so the count and its examples follow the entries.
@@ -164,7 +164,7 @@ an edit back that was never applied would then lose entries.
   when the edit was taken back.
 
 **An attachment.** A feed that reads bare names with their subdomains (`domains_as: subdomains`), or
-`||name^$all` in DNS too (`all_as_dns`, `important_all_as_dns`), covers names its list never gave DNS. A
+`||name^` with `$all`, `$document` or `$popup` in DNS too (`all_as_dns`, `important_all_as_dns`), covers names its list never gave DNS. A
 save that puts one with DNS rules in an allow bundle, or in a bundle that a lookup provider leaves out
 (in its own scope or in a profile's attachment), is refused
 with `409 subdomains_review`. The answer names the feeds, their new places and some of the names.

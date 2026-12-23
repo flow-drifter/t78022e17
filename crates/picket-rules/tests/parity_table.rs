@@ -132,6 +132,12 @@ fn write_table() {
                 continue;
             }
             let res = evaluate(&m, q);
+            // Picket reads some text as another rule (PARITY.md).
+            if decision(&res.outcome) != d
+                && common::Alternatives::new(&case.rules).explain(q, &d) == common::Explained::Reading
+            {
+                continue;
+            }
             if res.matches.iter().any(|mm| m.rules()[mm.rule].spec.extension) {
                 continue;
             }

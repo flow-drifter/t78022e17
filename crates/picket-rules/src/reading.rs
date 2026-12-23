@@ -1,0 +1,284 @@
+//! What the text of a network rule can match, which decides what the rule is for: DNS, browsers,
+//! both or neither (`docs/hostname-policy.md`, "Which rules go where").
+
+use std::sync::OnceLock;
+
+use crate::adguard::{self, MatchTarget};
+use crate::analysis::{self, Budget, Overlap};
+use crate::flags::Flags;
+use crate::psl;
+use crate::rule::{Kind, Rule, RuleSpec, RuleType};
+
+/// The longest text a rule is decided by, and the work that may take ([`Budget`]). A list is read whole
+/// before any limit on its rules applies, so one line can't take long; past them a rule keeps the
+/// reading of its form.
+const LONGEST_DECIDED: usize = 4096;
+const DECIDING_WORK: u64 = 100_000;
+
+/// The bytes of ordinary hostnames, of IPv4 texts and of IPv6 texts.
+const TEXTS: [&[u8]; 3] = [
+    b"abcdefghijklmnopqrstuvwxyz0123456789-_.",
+    b"0123456789.",
+    b"0123456789abcdef:",
+];
+
+/// True unless `pattern` (normalised, or a `/regex/`) can match no ordinary hostname, no IPv4 text
+/// and no IPv6 text, such as `&ad=` and `||example.com^*?ad`. One that can't be decided can match, and
+/// so can a regex that Go refuses, which is left as it is.
+pub(crate) fn can_match_dns(pattern: &str) -> bool {
+    if adguard::matches_all(pattern) || pattern.len() > LONGEST_DECIDED || !may_need_proof(pattern) {
+        return true;
+    }
+    let mut texts: Vec<&[u8]> = TEXTS.to_vec();
+    texts.retain(|bytes| !holds_other_bytes(pattern, bytes));
+    if texts.is_empty() {
+        return false;
+    }
+    let rule = Rule {
+        rule_type: RuleType::Dns,
+        kind: Kind::Pattern,
+        key: pattern.to_string(),
+        flags: Flags::B_EXACT,
+        spec: RuleSpec::default(),
+    };
+    let Some(spec) = rule.pattern_spec() else {
+        return true;
+    };
+    let mut budget = Budget::new(DECIDING_WORK);
+    match Overlap::of(&spec, &mut budget) {
+        // A regex that Go refuses.
+        Ok(Overlap::Never) | Err(_) => true,
+        Ok(mut automaton) => texts
+            .iter()
+            .any(|text| automaton.can_match_over(text, &mut budget).unwrap_or(true)),
+    }
+}
+
+/// True for text that needs a byte outside `bytes` in the name or address itself, not in the `http://` a
+/// few rules are matched with: a quick answer for most rules that need a proof.
+fn holds_other_bytes(pattern: &str, bytes: &[u8]) -> bool {
+    let in_text = pattern.starts_with("||") || adguard::match_target(pattern) == MatchTarget::Host;
+    let text = pattern.trim_start_matches('|');
+    let text = text.strip_suffix('|').unwrap_or(text);
+    in_text
+        && !adguard::is_regex_pattern(pattern)
+        && text
+            .bytes()
+            .any(|b| !matches!(b, b'*' | b'^') && !bytes.contains(&b.to_ascii_lowercase()))
+}
+
+/// False for text made of hostname bytes, stars and anchors, with a `^` at most at its end.
+fn may_need_proof(pattern: &str) -> bool {
+    let text = pattern.strip_suffix('^').unwrap_or(pattern);
+    adguard::is_regex_pattern(pattern)
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*' | b'|'))
+}
+
+/// True for text that is no rule: whitespace, quotes, markup, other scripts, or a comma in text
+/// that is no part of a URL (`a.example,b.example`).
+pub(crate) fn is_no_rule(pattern: &str) -> bool {
+    !pattern.is_ascii()
+        || pattern.contains(|c: char| c.is_ascii_whitespace() || matches!(c, '<' | '>' | '"'))
+        || (pattern.contains(',') && !pattern.contains(['?', '&', '=', '/', '%']))
+}
+
+/// `/^https?:\/\/host/` as `/^host/`, when what is left names particular hosts. Names have no scheme,
+/// so the regex as written matches none.
+pub(crate) fn without_scheme(pattern: &str) -> Option<String> {
+    let body = pattern.strip_prefix("/^http")?.strip_suffix('/')?;
+    let body = body
+        .strip_prefix("s?")
+        .or_else(|| body.strip_prefix('s'))
+        .unwrap_or(body)
+        .strip_prefix(':')?;
+    let slash = |s| str::strip_prefix(s, "\\/").or_else(|| str::strip_prefix(s, "/"));
+    let rest = slash(slash(body)?)?;
+    // The `^` belongs to the first of several alternatives only. A rest that isn't a regex by itself
+    // starts with a repetition of the last slash.
+    let ast = regex_syntax::ast::parse::Parser::new().parse(rest).ok()?;
+    if matches!(ast, regex_syntax::ast::Ast::Alternation(_)) {
+        return None;
+    }
+    let host = format!("/^{rest}/");
+    names_hosts(&host).then_some(host)
+}
+
+/// True for a regex that matches something and none of the names and addresses that a rule for
+/// particular hosts would not match: well-known ones, made-up ones for every first character, and
+/// documentation addresses.
+fn names_hosts(pattern: &str) -> bool {
+    let Ok(regex) = adguard::pattern_rust_regex(pattern) else {
+        return false;
+    };
+    let Ok(built) = analysis::build_regex(&regex) else {
+        return false;
+    };
+    let shortcut = adguard::shortcut(pattern);
+    let hit = |text: &str| adguard::shortcut_present(shortcut.as_deref(), text) && built.is_match(text);
+    let made_up = || {
+        (b'a'..=b'z').chain(b'0'..=b'9').any(|c| {
+            ["com", "net", "org", "invalid"]
+                .iter()
+                .any(|tld| hit(&format!("{}picket-probe.{tld}", char::from(c))))
+        })
+    };
+    can_match_dns(pattern)
+        && !crate::compile::PROBE_NAMES.iter().any(|name| hit(name))
+        && !["192.0.2.1", "203.0.113.77"].iter().any(|ip| hit(ip))
+        && !made_up()
+}
+
+/// `://text` as `||text`, for text with an open end. Not when an ICANN public suffix begins with the
+/// text's hostname bytes: `://com` finds names that start with `com`, and `||com` blocks all of `.com`.
+pub(crate) fn host_start_as_label_start(pattern: &str) -> Option<String> {
+    let text = pattern.strip_prefix("://")?;
+    let is_host_byte = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let fixed = text.split(|c| !is_host_byte(c)).next().unwrap_or("");
+    (!text.ends_with(['^', '|']) && !begins_public_suffix(fixed)).then(|| format!("||{text}"))
+}
+
+/// True when an ICANN public suffix starts with `text`. `*.ck` makes every `label.ck` one.
+fn begins_public_suffix(text: &str) -> bool {
+    /// The suffixes, and what follows the star of those with one.
+    static SUFFIXES: OnceLock<[Vec<&str>; 2]> = OnceLock::new();
+    let [suffixes, below] = SUFFIXES.get_or_init(|| {
+        let icann = || psl::bundled().rules().iter().filter(|r| r.icann);
+        let mut all: Vec<&str> = icann()
+            .map(|r| r.rule.trim_start_matches(['*', '.', '!']))
+            .collect();
+        let mut below: Vec<&str> = icann().filter_map(|r| r.rule.strip_prefix("*.")).collect();
+        all.sort_unstable();
+        below.sort_unstable();
+        [all, below]
+    });
+    // The first that doesn't sort before the text starts with it if any does.
+    let begins = |sorted: &[&str], text: &str| {
+        let first = sorted.partition_point(|s| *s < text);
+        sorted.get(first).is_some_and(|s| s.starts_with(text))
+    };
+    let text = text.to_ascii_lowercase();
+    let rest = text.split_once('.').map_or("", |(_, rest)| rest);
+    begins(suffixes, &text) || (!rest.is_empty() && begins(below, rest))
+}
+
+/// The host of `||name` or `||name^|` when it may be a whole name rather than its beginning: no star,
+/// separator, port or trailing dot.
+pub(crate) fn open_ended_host(pattern: &str) -> Option<&str> {
+    let host = pattern.strip_prefix("||")?;
+    let host = host.strip_suffix("^|").unwrap_or(host);
+    (!host.ends_with('.') && !host.contains(['*', '^', '|', '/', ':'])).then_some(host)
+}
+
+/// True for a normalised name of two labels or more under a known public suffix.
+pub(crate) fn is_complete_name(name: &str) -> bool {
+    let list = psl::bundled();
+    name.contains('.') && list.trie().public_suffix_match(name).known && !list.is_public_suffix(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_dns_can_match() {
+        for text in [
+            "||a.com^*",
+            "||a.com^^",
+            "db8:*",
+            "^abcd",
+            "ads",
+            "/^2001:db8:/",
+            "/foo|https?:/",
+            "*",
+            "/(?=x)/",
+        ] {
+            assert!(can_match_dns(text), "{text}");
+        }
+        for text in [
+            "&ad=",
+            "||a.com^*?x",
+            "^mgnl.js^",
+            "stun:1.2.3.4^",
+            "/^88\\.208:/",
+            "/^https:\\/\\/foo\\//",
+        ] {
+            assert!(!can_match_dns(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn schemes_leave_a_regex_for_particular_hosts() {
+        assert_eq!(
+            without_scheme("/^https://ads\\d+\\.com/").as_deref(),
+            Some("/^ads\\d+\\.com/")
+        );
+        assert_eq!(
+            without_scheme("/^http:\\/\\/ads\\d+\\.com$/").as_deref(),
+            Some("/^ads\\d+\\.com$/")
+        );
+        assert_eq!(
+            without_scheme("/^https?:\\//ads\\d+\\.com$/").as_deref(),
+            Some("/^ads\\d+\\.com$/")
+        );
+        for regex in [
+            "/^https?:\\/\\//",
+            "/^https?:\\/\\/a/",
+            "/^https?:\\/\\/z.*\\.net$/",
+            "/^https?:\\/\\/ads\\.com$|^foo\\.com$/",
+            "/^https?:\\/\\/[[:alnum:](]foo|^bar$/",
+            "/^https?:\\/\\/?ads1\\.com/",
+            "/^https?:\\/\\/\\d+\\.\\d+\\.\\d+\\.\\d+/",
+            "/^https?:\\/\\/ads\\.com\\/x/",
+            "/^ads\\.com/",
+        ] {
+            assert_eq!(without_scheme(regex), None, "{regex}");
+        }
+    }
+
+    #[test]
+    fn suffixes_that_begin_with_a_text() {
+        for text in [
+            "",
+            "c",
+            "com",
+            "COM",
+            "co.u",
+            "co.uk",
+            "kawasaki.jp",
+            "co.ck",
+            "x.kawasaki.j",
+        ] {
+            assert!(begins_public_suffix(text), "{text}");
+        }
+        for text in ["ads.", "ad-api-", "com.x", "193.143.1.", "github.io"] {
+            assert!(!begins_public_suffix(text), "{text}");
+        }
+        assert_eq!(
+            host_start_as_label_start("://r.rek*.com").as_deref(),
+            Some("||r.rek*.com")
+        );
+        for text in ["://c*m", "://com^*", "://co.ck", "://com/*x"] {
+            assert_eq!(host_start_as_label_start(text), None, "{text}");
+        }
+        assert_eq!(host_start_as_label_start("://ads*.co^"), None);
+    }
+
+    #[test]
+    fn complete_names() {
+        for (text, host) in [
+            ("||a.com", Some("a.com")),
+            ("||a.com^|", Some("a.com")),
+            ("||a.com|", None),
+            ("||a.", None),
+            ("||a*.com", None),
+        ] {
+            assert_eq!(open_ended_host(text), host, "{text}");
+        }
+        assert!(is_complete_name("a.com") && is_complete_name("a.github.io"));
+        for name in ["com", "co.uk", "github.io", "printer.lan", "countly-"] {
+            assert!(!is_complete_name(name), "{name}");
+        }
+    }
+}

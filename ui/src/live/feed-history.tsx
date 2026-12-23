@@ -183,7 +183,7 @@ export function bareNamesText(bare: NonNullable<ParseSummary["bare_names"]>): st
 
 type AllRules = NonNullable<ParseSummary["all_rules"]>;
 
-/** How many `||name^$all` rules of a file an option turns on, by example ({@link allRulesOf}). Null for none. */
+/** How many `||name^` rules with `$all`, `$document` or `$popup` of a file an option turns on, by example ({@link allRulesOf}). Null for none. */
 export function allRulesText(all: AllRules | undefined, option: "all_as_dns" | "important_all_as_dns", on: AllOptions): string | null {
   const { count, samples } = allRulesOf(all ?? {}, option, on);
   if (!count) return null;
@@ -191,14 +191,14 @@ export function allRulesText(all: AllRules | undefined, option: "all_as_dns" | "
   return `${fmt(count)}${examples}`;
 }
 
-/** Both kinds of `||name^$all` rules, those that outrank ordinary exceptions apart. */
+/** Both kinds of `||name^` rules with `$all`, `$document` or `$popup`, those that outrank ordinary exceptions apart. */
 function bothKindsText(all: AllRules): string {
   const both = { all_as_dns: true, important_all_as_dns: true };
   const important = allRulesText(all, "important_all_as_dns", both);
   return [allRulesText(all, "all_as_dns", both), important && `${important} with $important`].filter(Boolean).join(" · ");
 }
 
-/** The lines whose reading the feed's settings decide: names and addresses by themselves, `$all` rules. */
+/** The lines whose reading the feed's settings decide: names and addresses by themselves, rules for whole pages. */
 function bareLineRows(parse: ParseSummary): FactRow[] {
   const rows: FactRow[] = [];
   const bare = parse.bare_names;
@@ -211,7 +211,7 @@ function bareLineRows(parse: ParseSummary): FactRow[] {
     rows.push({ label: "Lines that are only an address", value: counts.join(" · ") });
   }
   const all = parse.all_rules && bothKindsText(parse.all_rules);
-  if (all) rows.push({ label: "$all rules for a whole name", value: all });
+  if (all) rows.push({ label: "$all, $document and $popup rules for a whole name", value: all });
   return rows;
 }
 

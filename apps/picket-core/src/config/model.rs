@@ -680,14 +680,15 @@ pub struct FormatOptions {
     /// does, and `strict_hostnames` refuses every one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub literal_punycode: Option<bool>,
-    /// `adblock` format: `||name^$all` blocks the name, everything below it and what has it as a
-    /// CNAME target in DNS too, not in browsers alone, and `@@||name^$all` exempts them there. Rules with
-    /// `$important` have their own option, but either turns on an exception with it. Rules with a path or
-    /// another option (`$all,domain=…`, `$third-party`) stay browser rules. Each run counts the rules in
-    /// `all_rules`.
+    /// `adblock` format: `||name^` with `$all`, `$document` (or `$doc`) or `$popup`, or several of them, blocks
+    /// the name, everything below it and what has it as a CNAME target in DNS too, not in browsers alone,
+    /// and `@@||name^$all` exempts them there. Rules with `$important` have their own option, but either turns
+    /// on an exception with it. Rules with a path or another option (`$all,domain=…`, `$third-party`), for a
+    /// public suffix such as `com`, and exceptions with `$document` or `$popup` stay browser rules. Each run
+    /// counts the rules in `all_rules`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_as_dns: Option<bool>,
-    /// `adblock` format: the same for `||name^$important,all`. Such a block keeps its priority: only
+    /// `adblock` format: the same for those with `$important` (`||name^$important,all`). Such a block keeps its priority: only
     /// an exception that is important too undoes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub important_all_as_dns: Option<bool>,
@@ -699,7 +700,8 @@ pub struct FormatOptions {
 pub enum ReachOption {
     /// `domains_as: subdomains`: a bare name covers what is below it.
     DomainsAs,
-    /// `all_as_dns`: `||name^$all`, else a browser rule, covers the name and what is below it.
+    /// `all_as_dns`: `||name^` with `$all`, `$document` or `$popup`, else a browser rule, covers the name and
+    /// what is below it.
     AllAsDns,
     /// `important_all_as_dns`: the same for `||name^$important,all`.
     ImportantAllAsDns,
@@ -733,7 +735,7 @@ impl FormatOptions {
 
     /// What a new downloaded feed starts with where nothing says otherwise. A list of domains is
     /// published to block what is below them, also where some of its lines are Adblock rules; a hosts
-    /// row means its one name. `$all` rules and names with an invalid `xn--` label block in DNS, as
+    /// row means its one name. `$all`, `$document` and `$popup` rules and names with an invalid `xn--` label block in DNS, as
     /// the list says, but not `$important,all`: a public list has it for names that much of the web
     /// has as a CNAME target (`||cloudflare.net^$important,all`). Addresses among names are often
     /// noise, but not in a list of nothing else (`addresses_only`): left out while that is not known.

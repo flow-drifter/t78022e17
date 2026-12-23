@@ -698,25 +698,15 @@ fn exact(name: &str, domains_as: DomainsAs, strict: bool) -> Line {
     }
 }
 
-/// A `/regex/` DNS rule, read as an `adblock` line reads it; a regex Go's syntax refuses (it
+/// A `/regex/` DNS rule, read as AdGuard reads an `adblock` line; a regex Go's syntax refuses (it
 /// would match nothing), or one that isn't a DNS rule, isn't converted.
 fn regex_items(re: &str, strict: bool) -> Line {
     let text = regex_pattern(re);
-    match classify::classify_adblock_with(
-        &text,
-        false,
-        ReadOptions {
-            strict_hostnames: strict,
-            ..ReadOptions::default()
-        },
-    ) {
-        Line::Items(items)
-            if items.iter().any(|i| {
-                matches!(i, Item::Rule(r) if r.rule_type == crate::RuleType::Dns
-                    && crate::adguard::pattern_rust_regex(&r.key).is_ok())
-            }) =>
+    match classify::name_regex(&text, strict) {
+        Item::Rule(r)
+            if r.rule_type == crate::RuleType::Dns && crate::adguard::pattern_rust_regex(&r.key).is_ok() =>
         {
-            Line::Items(items)
+            Line::Items(vec![Item::Rule(r)])
         }
         _ => unconverted(),
     }

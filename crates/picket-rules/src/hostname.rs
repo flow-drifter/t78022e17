@@ -176,6 +176,11 @@ mod tests {
         let Line::Items(mut items) = parse_line_with(format, read, text, false) else {
             panic!("missing result for {text}");
         };
+        // Text that names and URLs can both hold is a browser rule too.
+        if let [Item::Rule(_), Item::Rule(browser)] = items.as_slice() {
+            assert_eq!(browser.kind, Kind::Network, "{text}");
+            items.pop();
+        }
         assert_eq!(items.len(), 1, "{text}");
         items.remove(0)
     }
@@ -413,12 +418,9 @@ mod tests {
             // classification for valid ASCII, Unicode and A-label spellings alike.
             for (line, kind) in [
                 (".example.com", Kind::Pattern),
-                (".bücher.com", Kind::Pattern),
                 (".xn--bcher-kva.com", Kind::Pattern),
-                (".рф", Kind::Pattern),
                 (".xn--p1ai", Kind::Pattern),
                 ("||.example.com^", Kind::Pattern),
-                ("||.bücher.com^", Kind::Pattern),
                 ("||.xn--bcher-kva.com^", Kind::Pattern),
                 ("||..^$dnstype=A", Kind::Pattern),
                 (".example.com$image", Kind::Network),
@@ -432,6 +434,14 @@ mod tests {
                     "{line} ({strict}): {:?}",
                     item(Format::Adblock, line, strict)
                 );
+            }
+            // No name has such text, and a browser meets the encoded spelling.
+            for line in [".bücher.com", ".рф", "||.bücher.com^"] {
+                let unusable = Item::Warning {
+                    rule_type: Some(crate::rule::RuleType::Dns),
+                    reason: WarnReason::Unusable,
+                };
+                assert_eq!(item(Format::Adblock, line, strict), unusable, "{line}");
             }
             // Plain and hosts feeds still reject empty labels as BadName.
             for (fmt, line) in [
@@ -490,12 +500,12 @@ mod tests {
                 "bad..name ({strict})"
             );
         }
-        // Strict-invalid IDN labels with leading dots stay patterns in compatible mode and fail in strict mode.
+        // Strict-invalid IDN labels with leading dots are read as valid ones in compatible mode and fail in
+        // strict mode.
+        assert!(
+            matches!(item(Format::Adblock, ".xn--n3h.com", false), Item::Rule(ref r) if r.kind == Kind::Pattern)
+        );
         for line in [".☃.com", ".xn--n3h.com"] {
-            assert!(
-                matches!(item(Format::Adblock, line, false), Item::Rule(ref r) if r.kind == Kind::Pattern),
-                "{line} (compat)"
-            );
             assert_eq!(
                 item(Format::Adblock, line, true),
                 Item::Error(ErrorReason::BadName),

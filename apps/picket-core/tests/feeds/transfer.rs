@@ -496,7 +496,8 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
     save(
         &c,
         "src",
-        "@@||both.example/\n!#if adguard\n@@||example.com/\n||block.example^\n@@||twice.example/\n!#endif\n\
+        "@@||both.example/\n!#if adguard\n@@||example.com/\n||block.example^\n@@||twice.example/\n\
+         _300x250.\n||gone.example^$all\n!#endif\n_728x60.\n||page.example^$all\n\
          ! picket-first-seen: 2021-06-01\n@@||twice.example/\n@@||old.example/\n",
     )
     .await;
@@ -508,7 +509,12 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
     assert_eq!(types(&src, "@@||example.com/"), ["dns"]);
     assert_eq!(types(&src, "@@||both.example/"), ["browser", "dns"], "{src:?}");
     assert_eq!(types(&src, "@@||twice.example/"), ["browser", "dns"]);
-    assert_eq!(src.len(), 8, "{src:?}");
+    // So with text that names and URLs can both hold. A `$all` line gives nothing under a condition.
+    assert_eq!(types(&src, "_300x250."), ["dns"]);
+    assert_eq!(types(&src, "_728x60."), ["browser", "dns"]);
+    assert_eq!(types(&src, "||page.example^$all"), ["browser"]);
+    assert_eq!(types(&src, "||gone.example^$all"), [""; 0]);
+    assert_eq!(src.len(), 12, "{src:?}");
 
     for (form, query) in [("file", "?as=file"), ("json", "")] {
         let r = get(&c, &format!("/feeds/src/export{query}")).await;

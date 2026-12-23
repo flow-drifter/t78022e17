@@ -36,6 +36,10 @@ A rule in `rich.json` has a typed field, `except`, with five lists. It came with
 | `ordinary` | `@@\|\|name^\|` | the name, and names below it whose further labels hold only letters, digits, `-` and `_` |
 | `globs` | `@@\|\|api-v*.example.com^\|` | the names the wildcard matches |
 
+- An Adblock list's `@@||name^|` and `@@||name` are `@@||name^` when the name is complete: two labels or more
+  under a known public suffix, and no suffix itself (`docs/hostname-policy.md`, "Which rules go where").
+  They are then in `subtree`, and exempt every name below. `ordinary` holds those left: a suffix
+  (`@@||co.uk^|`) and names without a known suffix (`@@||printer.lan^|`).
 - Names compare by whole labels. They are never read as address text, as `$denyallow` reads
   `::1%x.other.example.com`, so exclusions are not `$denyallow` entries.
 - **Priority is not in the format.** Core compares levels per block: `@@` exempts from ordinary

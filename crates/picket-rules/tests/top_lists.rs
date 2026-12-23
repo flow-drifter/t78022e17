@@ -204,6 +204,7 @@ fn adguard_line(line: &str) -> Option<String> {
         && matches!(rule.kind, Kind::Name | Kind::Regex)
         && !rule.spec.extension
         && rule.spec.pattern.as_ref().is_some_and(|p| !p.ends_with('^'))
+        && !bare.contains(['|', ':'])
     {
         return None;
     }
@@ -309,7 +310,8 @@ fn top_lists_differential() {
                 match alt.explain(q, &theirs) {
                     Explained::Extension => "excluded: protocol/port extension",
                     Explained::UnusualBytes => "excluded: unusual bytes",
-                    Explained::PathNames => "owner decision: path rules × `/` names (R10)",
+                    Explained::PathNames => "owner decision: rules no ordinary name matches",
+                    Explained::Reading => "owner decision: text read as another rule",
                     Explained::No => {
                         examples.push(format!(
                             "{} qtype={}: picket={ours} adguard={theirs}",
