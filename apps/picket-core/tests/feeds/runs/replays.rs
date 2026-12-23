@@ -1355,6 +1355,11 @@ async fn a_failed_settings_edit_is_tried_again() {
             "{run}"
         );
         assert_eq!(alert_state(&c, &alert(f)).await.as_deref(), Some("open"));
+        let status = parser_status(&c, f).await;
+        assert_eq!(
+            (&status["state"], &status["settings"], &status["replay"]["id"]),
+            (&json!("rejected"), &json!(true), &run["id"])
+        );
     }
     assert_eq!(open(&c, "applied"), before);
 
