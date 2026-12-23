@@ -17,7 +17,9 @@
 //!    file, starts or continues the provider's failing streak (`feed_provider_down` after its
 //!    threshold, 1 h); any file that succeeds ends it. A walk the module couldn't finish raises
 //!    `feed_provider_listing_incomplete` for a provider whose `files` holds globs, until a
-//!    listing succeeds. A listing adds feeds for newly selected files ([`super::select`]).
+//!    listing succeeds. A listing adds feeds for newly selected files ([`super::select`]). The
+//!    first check of a provider of one file whose format is to be detected asks for that file:
+//!    the feed it adds takes the same download (step 4).
 //! 4. **Each feed:** `Unchanged` → recorded, `confirmed_at` set on the run that read what the
 //!    check observed (a held run only when it is that run, it has waited `confirm_after`, and
 //!    this wasn't the `http` Range rung); `Changed` → the staged file becomes a blob (identical
@@ -587,6 +589,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     seen_nudge_seq,
                     duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
                     outcome,
+                    unread: None,
                     incomplete: None,
                     cooldown: None,
                 },
@@ -594,13 +597,22 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .await;
         }
     };
-    let checks: Vec<FileCheck> = feeds
+    let mut checks: Vec<FileCheck> = feeds
         .iter()
         .map(|f| FileCheck {
             file: f.file.clone().unwrap_or_default(),
             last: befores.get(&f.id).and_then(|b| b.st.last.clone()),
         })
         .collect();
+    // A new provider's one file, when its format is still to be detected: this check asks for it
+    // before any feed reads it, so the feed it adds takes the same download.
+    let unread = (pstate.state.is_none() && state.feeds.provider_feeds(provider).is_empty())
+        .then(|| super::select::undetected_fixed_file(&pdef, module.as_ref()))
+        .flatten();
+    checks.extend(unread.iter().map(|file| FileCheck {
+        file: file.clone(),
+        last: None,
+    }));
     // Warm starts to read (feed-scheduling.md §6): feeds without one in their epoch.
     let warm: Vec<(String, String)> = feeds
         .iter()
@@ -790,11 +802,29 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             seen_nudge_seq,
             duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
             outcome,
+            unread,
             incomplete,
             cooldown,
         },
     )
     .await
+}
+
+/// Takes the outcome of `file`, which no feed reads yet, out of a check that asked for no other.
+/// Without the file or a listing the check found nothing: it failed as a whole.
+fn take_unread(mut pc: ProviderCheck, file: &str) -> Result<(ProviderCheck, Option<Fetched>), CheckError> {
+    let found = pc.files.iter().position(|(f, _)| f == file);
+    match found.map(|i| pc.files.swap_remove(i)) {
+        Some((_, Err(e))) if pc.listing.is_none() => Err(e),
+        Some((file, Ok(outcome))) => Ok((pc, Some(Fetched { file, outcome }))),
+        _ => Ok((pc, None)),
+    }
+}
+
+/// A file a check downloaded before any feed read it.
+struct Fetched {
+    file: String,
+    outcome: CheckOutcome,
 }
 
 /// What [`finish`] stores.
@@ -810,6 +840,8 @@ struct Finish {
     seen_nudge_seq: i64,
     duration_ms: u64,
     outcome: Result<ProviderCheck, CheckError>,
+    /// The file the check asked for that no feed reads yet.
+    unread: Option<String>,
     incomplete: Option<String>,
     /// A server cooldown the module noted ([`Ctx::note_cooldown`]).
     cooldown: Option<Timestamp>,
@@ -833,9 +865,27 @@ async fn finish(
         seen_nudge_seq,
         duration_ms,
         outcome,
+        unread,
         incomplete,
         cooldown,
     } = fin;
+    let (outcome, fetched) = match unread {
+        Some(file) => match outcome.and_then(|pc| take_unread(pc, &file)) {
+            Ok((pc, fetched)) => (Ok(pc), fetched),
+            Err(e) => {
+                // Stored as a failed probe, so the source isn't asked again at once for the format.
+                if !matches!(
+                    e,
+                    CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_)
+                ) {
+                    let probe = FileFormatProbe::failed(&file, e.to_string());
+                    store_probe(state, pdef, probe, provider_gen).await?;
+                }
+                (Err(e), None)
+            }
+        },
+        None => (outcome, None),
+    };
     let gens = Gens {
         provider_gen,
         list_gen,
@@ -893,6 +943,7 @@ async fn finish(
                 None,
                 None,
                 results,
+                None,
                 Some(whole),
                 incomplete,
             )
@@ -965,6 +1016,7 @@ async fn finish(
         pstate_new,
         listing,
         results,
+        fetched,
         None,
         incomplete,
     )
@@ -1005,6 +1057,7 @@ async fn finish_feeds(
     pstate_new: Option<Value>,
     listing: Option<Listing>,
     results: Vec<Result<CheckOutcome, CheckError>>,
+    fetched: Option<Fetched>,
     whole: Option<WholeFailure>,
     incomplete: Option<String>,
 ) -> Result<()> {
@@ -1074,6 +1127,10 @@ async fn finish_feeds(
     // that omit `format`, using either the fresh listing or the cached stored listing so
     // unchanged repositories and >50-file batches never stall discovery.
     let mut probed_detected = false;
+    if let (Some(m), Some(f)) = (&module, &fetched) {
+        let probe = classify_outcome(&f.file, &f.outcome, m, now_done).await?;
+        store_probe(state, pdef, probe, provider_gen).await?;
+    }
     if let Some(m) = &module
         && super::select::entries(pdef, m.as_ref())
             .iter()
@@ -1281,17 +1338,33 @@ async fn finish_feeds(
         return Ok(());
     };
     state.alerts.announce(ch);
+    let mut added = None;
+    // Any other feed the check added still needs the check queued for it.
+    let mut only_added = false;
     if let Some(applied) = applied.filter(|a| !a.created.is_empty()) {
         tracing::info!(provider = %provider, feeds = ?applied.created, bundled = ?applied.bundled, "the provider's listing added feeds");
         // Queue the first download while this check owns the provider, before any per-file write can fail.
         state.feeds.reload(state).await;
         state.feeds.want_now(&provider, Cause::First);
+        only_added = applied.created.len() == 1;
+        if let Some(f) = fetched {
+            added = added_feed(state, &provider, provider_gen, &applied.created, &f.file, held)
+                .await?
+                .map(|a| (a, f.outcome));
+        }
     }
-    // 2. Each feed.
-    for (def, r) in feeds.iter().zip(results) {
-        let Some(before) = befores.get(&def.id) else {
-            continue;
-        };
+    // 2. Each feed, then the one added for the file this check downloaded.
+    let added_id = added.as_ref().map(|(a, _)| a.def.id.clone());
+    let checked = feeds
+        .iter()
+        .zip(results)
+        .filter_map(|(def, r)| Some((def, befores.get(&def.id)?, now_done, r)));
+    let (added, outcome) = added.unzip();
+    let added = added
+        .as_ref()
+        .zip(outcome)
+        .map(|(a, outcome)| (&a.def, &a.before, a.at, Ok(outcome)));
+    for (def, before, at, r) in checked.chain(added) {
         let source_gen = before.source.as_ref().and_then(|s| s.source_gen);
         let fc = FeedCtx {
             state,
@@ -1300,7 +1373,7 @@ async fn finish_feeds(
             before,
             source_gen,
             provider_check_id: Some(check_id),
-            now: now_done,
+            now: at,
             duration_ms,
         };
         let submitted = match r {
@@ -1323,7 +1396,7 @@ async fn finish_feeds(
                 bytes,
                 method,
             }) => {
-                let times = checked_times(&observed, before.st.last_ok_at, now_done);
+                let times = checked_times(&observed, before.st.last_ok_at, at);
                 let new_last = match (&before.st.last, new_state) {
                     (Some(l), Some(s)) => Some(LastRun {
                         state: s,
@@ -1362,6 +1435,9 @@ async fn finish_feeds(
         };
         if submitted {
             held.keep(&def.id);
+            if only_added && added_id.as_ref() == Some(&def.id) {
+                state.feeds.first_check_done(&provider);
+            }
         }
     }
     // 3. Acknowledge SQS nudges/payloads only after per-file writes have committed.
@@ -1578,6 +1654,57 @@ async fn finish_feeds(
     Ok(())
 }
 
+/// A feed a check added, held busy, and what is stored of it.
+struct AddedFeed {
+    def: FeedDef,
+    before: FeedBefore,
+    /// When the feed takes the download: a time in its epoch, which began after the check did.
+    at: Timestamp,
+}
+
+/// The feed among `created` that reads `file`, taken for this check. `None` leaves it to its first
+/// check: its id waits for a purge, or it or its provider changed since.
+async fn added_feed(
+    state: &SharedState,
+    provider: &str,
+    provider_gen: Option<i64>,
+    created: &[String],
+    file: &str,
+    held: &mut Held,
+) -> Result<Option<AddedFeed>> {
+    let reads =
+        |d: &FeedDef| d.enabled && d.provider.as_deref() == Some(provider) && d.file.as_deref() == Some(file);
+    let Some(def) = created
+        .iter()
+        .filter_map(|id| state.feeds.def(id))
+        .find(|d| reads(d))
+    else {
+        return Ok(None);
+    };
+    if state.feeds.acquire_many(std::slice::from_ref(&def.id)).is_empty() {
+        return Ok(None);
+    }
+    held.feeds.insert(def.id.clone());
+    let at = state.clock.now();
+    let (p, id) = (provider.to_owned(), def.id.clone());
+    let before = state
+        .db
+        .read(move |c| {
+            // The generation last: a feed read before an edit has the edited source's no longer.
+            let before = load_feed_before(c, &id, at)?;
+            let current = store::provider_source_current(c, &p, provider_gen)?;
+            Ok::<_, anyhow::Error>(current.then_some(before))
+        })
+        .await?;
+    Ok(before
+        .filter(|b| {
+            b.source
+                .as_ref()
+                .is_some_and(|s| s.provider.as_deref() == Some(provider) && s.file.as_deref() == Some(file))
+        })
+        .map(|before| AddedFeed { def, before, at }))
+}
+
 /// Result of probing one file of a feed provider to detect its format from content.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, schemars::JsonSchema)]
 pub struct FileFormatProbe {
@@ -1792,6 +1919,27 @@ pub async fn probe_files(
     Ok(results)
 }
 
+/// Stores what a check showed of a file's format, like [`probe_files`].
+async fn store_probe(
+    state: &SharedState,
+    pdef: &FeedProviderDef,
+    probe: FileFormatProbe,
+    source_gen: Option<i64>,
+) -> Result<()> {
+    persist_probe_results(
+        state,
+        ProbePersist {
+            pid: pdef.id.clone(),
+            scope: state.feeds.registry().pause_scope(&pdef.module, &pdef.config),
+            source_gen,
+            pause_until: None,
+            to_save: vec![probe],
+            now_ts: state.clock.now_ts(),
+        },
+    )
+    .await
+}
+
 async fn persist_probe_pause(state: &SharedState, scope: &str, until: Timestamp) {
     state.feeds.set_pause(scope, until);
     let scope = scope.to_string();
@@ -1844,10 +1992,31 @@ async fn classify_probed_file(
     redact_text: impl Fn(&str) -> String,
 ) -> Result<(FileFormatProbe, bool)> {
     match outcome {
-        Some(Ok(CheckOutcome::Changed { file: staged, .. })) => {
+        Some(Ok(outcome)) => Ok((classify_outcome(file, &outcome, module, now).await?, true)),
+        Some(Err(CheckError::RouteUnavailable(why))) => {
+            Ok((FileFormatProbe::failed(file, redact_text(&why)), false))
+        }
+        Some(Err(e)) => Ok((FileFormatProbe::failed(file, redact_text(&e.to_string())), true)),
+        None => {
+            let why = "file not returned by provider".into();
+            Ok((FileFormatProbe::failed(file, why), true))
+        }
+    }
+}
+
+/// What the content of a downloaded file shows of its format.
+async fn classify_outcome(
+    file: &str,
+    outcome: &CheckOutcome,
+    module: &std::sync::Arc<dyn crate::modules::download::DownloadModule>,
+    now: Timestamp,
+) -> Result<FileFormatProbe> {
+    match outcome {
+        CheckOutcome::Changed { file: staged, .. } => {
             let module = module.clone();
+            let path = staged.path().to_path_buf();
             let (det, previews) = tokio::task::spawn_blocking(move || -> Result<_> {
-                let open = || std::fs::File::open(staged.path()).map(std::io::BufReader::new);
+                let open = || std::fs::File::open(&path).map(std::io::BufReader::new);
                 let allowed: Vec<_> = module
                     .formats()
                     .iter()
@@ -1872,7 +2041,7 @@ async fn classify_probed_file(
                 picket_rules::detect::DetectOutcome::Ambiguous => ("ambiguous", None),
                 picket_rules::detect::DetectOutcome::Unrecognized => ("unrecognized", None),
             };
-            let probe = FileFormatProbe {
+            Ok(FileFormatProbe {
                 file: file.to_owned(),
                 outcome: outcome.into(),
                 detected_format,
@@ -1884,20 +2053,11 @@ async fn classify_probed_file(
                 addresses_only: det.addresses_only,
                 previews,
                 error: None,
-            };
-            Ok((probe, true))
+            })
         }
-        Some(Ok(CheckOutcome::Unchanged { .. })) => {
+        CheckOutcome::Unchanged { .. } => {
             let why = "provider returned unchanged without file content".into();
-            Ok((FileFormatProbe::failed(file, why), true))
-        }
-        Some(Err(CheckError::RouteUnavailable(why))) => {
-            Ok((FileFormatProbe::failed(file, redact_text(&why)), false))
-        }
-        Some(Err(e)) => Ok((FileFormatProbe::failed(file, redact_text(&e.to_string())), true)),
-        None => {
-            let why = "file not returned by provider".into();
-            Ok((FileFormatProbe::failed(file, why), true))
+            Ok(FileFormatProbe::failed(file, why))
         }
     }
 }

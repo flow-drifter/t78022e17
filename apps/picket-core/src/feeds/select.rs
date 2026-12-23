@@ -115,6 +115,18 @@ pub fn selects(p: &FeedProviderDef, m: &dyn DownloadModule, file: &str) -> Optio
     first_match(p, m.can_list(&p.config), &entries, file).map(|i| entries[i].1.clone())
 }
 
+/// The one file `p` has ([`DownloadModule::fixed_file_for`]) when it is selected without a format.
+pub(super) fn undetected_fixed_file(p: &FeedProviderDef, m: &dyn DownloadModule) -> Option<String> {
+    let file = m.fixed_file_for(&p.config)?;
+    let template = selects(p, m, file)?;
+    template
+        .as_ref()
+        .and_then(|t| t.get("format"))
+        .and_then(Value::as_str)
+        .is_none()
+        .then(|| file.to_owned())
+}
+
 /// When the first explicit selection replaces the defaults, preserve the defaults that
 /// currently select a feed, in the same order and with their original templates.
 pub(super) fn defaults_in_use(model: &Model, p: &FeedProviderDef, m: &dyn DownloadModule) -> Vec<FileSelect> {
