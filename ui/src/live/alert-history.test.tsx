@@ -183,7 +183,7 @@ describe("Alert history parity (#1213)", () => {
 
     // Overview explains gateway deletion cleared the alert instead of falsely claiming activation succeeded.
     expect(await screen.findByText("Deleting the gateway cleared this alert automatically.")).toBeInTheDocument();
-    expect(screen.queryByText(/gateway confirmed activation/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/runs this version or its replacement/i)).not.toBeInTheDocument();
     expect(screen.getByText(/This gateway has been removed from Picket/i)).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /e-gone/i })).not.toBeInTheDocument();
 

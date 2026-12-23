@@ -55,7 +55,8 @@ use jiff::Timestamp;
 use picket_api::edge_config::{DNS_LISTENER, DOH_LISTENER, DOT_LISTENER};
 use picket_api::logs::{BundleVersion, Versions, event_kind};
 use picket_api::session::{
-    ApGuardResult, Condition, ExternalHealthEntry, Heartbeat, Hello, UpdateOutcome, condition_kind,
+    ActivationState, ApGuardResult, Condition, ExternalHealthEntry, Heartbeat, Hello, UpdateOutcome,
+    condition_kind,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
@@ -2144,10 +2145,10 @@ async fn fw_drift_gauges(state: &AppState, edge: &str, conditions: &[Condition])
 ///   object form);
 /// - core names another version of that config, bundle or verdict set now, and the edge fully runs
 ///   that one;
-/// - core names none for the edge any more, and the edge runs the config core names, which is without
-///   it.
+/// - core names none for the edge any more, and the edge runs the config core names.
 ///
-/// A heartbeat the edge made before the failure, in the boot that reported it, resolves nothing.
+/// The last two wait while an attempt or a revert is under way: what it has published so far can still
+/// be undone. A heartbeat the edge made before the failure, in the boot that reported it, resolves nothing.
 /// Ids are compared for equality only: core can go back to an older version.
 fn resolve_activations_in(
     alerts: &Alerts,
@@ -2172,6 +2173,11 @@ fn resolve_activations_in(
             .optional()
     };
     let runs = |kind: &str, target: &str, id: &str| runs(kind, target, id, Some(v), &hb.have);
+    let under_way = hb
+        .have
+        .activation
+        .as_ref()
+        .is_some_and(|a| a.steps.is_some() || a.state == ActivationState::Reverting);
     for (key, details) in open {
         let details: Value = serde_json::from_str(&details).unwrap_or(Value::Null);
         let before = details["boot"] == hb.boot.as_str()
@@ -2194,6 +2200,8 @@ fn resolve_activations_in(
         let Some(failed) = failed.as_str() else { continue };
         let by = if runs(kind, target, failed) {
             json!({"by": "heartbeat versions"})
+        } else if under_way {
+            continue;
         } else {
             let not_loaded = match kind {
                 "bundle" => v.not_loaded.cold.iter().any(|b| b == target),
@@ -3736,6 +3744,7 @@ mod tests {
             not_loaded: bool,
             at: Timestamp,
             boot: &'static str,
+            activation: Option<(ActivationState, Option<picket_api::session::ActivationSteps>)>,
         }
         let open_after = |t: Case| {
             let mut conn = rusqlite::Connection::open_in_memory().unwrap();
@@ -3772,6 +3781,13 @@ mod tests {
                 boot: t.boot.into(),
                 ..Default::default()
             };
+            hb.have.activation = t
+                .activation
+                .map(|(state, steps)| picket_api::session::ActivationStatus {
+                    state,
+                    steps,
+                    ..Default::default()
+                });
             let mut v = Versions {
                 config: short(t.cfg),
                 ..Default::default()
@@ -3802,6 +3818,7 @@ mod tests {
                 not_loaded: false,
                 at: later,
                 boot: "b1",
+                activation: None,
             };
             assert!(
                 !open_after(case(Some("f"), Some("f"))),
@@ -3834,6 +3851,20 @@ mod tests {
             let mut t = case(Some("n"), Some("n"));
             (t.at, t.boot) = (failed_at - jiff::SignedDuration::from_secs(1), "b2");
             assert!(!open_after(t), "{kind}: a later boot with its clock behind");
+            for (state, steps) in [
+                (ActivationState::Reverting, None),
+                (
+                    ActivationState::Retrying,
+                    Some(picket_api::session::ActivationSteps { done: 1, total: 2 }),
+                ),
+            ] {
+                let mut t = case(Some("n"), Some("n"));
+                t.activation = Some((state, steps));
+                assert!(open_after(t), "{kind}: {state:?} can still undo it");
+            }
+            let mut t = case(Some("n"), Some("n"));
+            t.activation = Some((ActivationState::Blocked, None));
+            assert!(!open_after(t), "{kind}: another part is blocked");
         }
         let config = |names, cfg| Case {
             kind: "config",
@@ -3844,6 +3875,7 @@ mod tests {
             not_loaded: false,
             at: later,
             boot: "b1",
+            activation: None,
         };
         assert!(!open_after(config(Some("f"), "f")), "it runs after all");
         assert!(!open_after(config(Some("n"), "n")), "replaced");

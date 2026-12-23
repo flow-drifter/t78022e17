@@ -309,11 +309,11 @@ function activationResourceLabel(
 
 function activationSummaryText(open: boolean, resolvedByHand: boolean, clearedByEdgeDeleted: boolean): string {
   if (open) {
-    return "Check the gateway diagnostics for the failed activation. This alert resolves automatically once the gateway confirms activation.";
+    return "Check the gateway diagnostics for the failed activation. This alert resolves automatically once the gateway runs this version or its replacement, or no longer needs it.";
   }
   if (resolvedByHand) return "Resolved manually.";
   if (clearedByEdgeDeleted) return "Deleting the gateway cleared this alert automatically.";
-  return "The gateway confirmed activation and Core resolved this alert automatically.";
+  return "The gateway runs this version or its replacement, or no longer needs it. Core resolved this alert automatically.";
 }
 
 function alertStateLabel(open: boolean, resolvedByHand: boolean, short = false): string {

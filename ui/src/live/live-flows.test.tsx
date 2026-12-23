@@ -296,7 +296,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
 
     expect(await screen.findByText("Cleared automatically")).toBeInTheDocument();
     expect(
-      screen.getByText(/confirmed activation and Core resolved this alert automatically/i),
+      screen.getByText(/runs this version or its replacement.*Core resolved this alert automatically/i),
     ).toBeInTheDocument();
 
     // Navigating to the linked gateway shows live activation failure, guard health, and AP rollout details.
