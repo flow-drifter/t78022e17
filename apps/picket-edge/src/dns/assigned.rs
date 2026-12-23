@@ -839,23 +839,89 @@ pub fn authorised_in(
     ok(None) || dns_name.is_some_and(|n| ok(Some(n)))
 }
 
-/// `ifs` as it will be once the networks a device is on have their gateway address, or `None`
-/// when none is awaited. `owned` is the device's addresses with their links; `was` those its allow
-/// was made at, which name the network while only link-local ones are known.
-///
-/// A network is awaited on a link that has no address yet (a link-local one names no network), and
-/// only while its gateway was in no table read so far: one that was is gone, not late. Where the
-/// addresses fit several networks (overlapping subnets), nothing tells which one is awaited. One
-/// link that has no network's gateway and awaits none gives `None` for all: the others alone can't
-/// say what the device may use.
-pub(crate) fn with_awaited_networks(
-    ifs: &Snapshot,
+/// A subnet the assignment lists.
+struct Listed {
+    /// Its network's index.
+    network: usize,
+    gateway: IpAddr,
+    net: IpNet,
+    /// The link that has its gateway, unless several do.
+    link: Option<u32>,
+}
+
+/// The subnets that would place `ip`, an address on a link whose networks don't, each with its
+/// gateway if it is listed: another listed subnet of a network the device `has` an address on, or
+/// the /64 of a delegated prefix. `None` when neither can still come.
+fn late_nets(
+    ip: IpAddr,
+    listed: &[Listed],
     seen: &SeenAddrs,
+    table: &Table,
+    has: impl Fn(usize) -> bool,
+) -> Option<Vec<LateNet>> {
+    let fits: Vec<&Listed> = listed.iter().filter(|l| l.net.contains(&ip)).collect();
+    if let Some(first) = fits.first() {
+        let late = |l: &&Listed| l.network == first.network && l.link.is_none() && !seen.contains(&l.gateway);
+        return (has(first.network) && fits.iter().all(late))
+            .then(|| fits.iter().map(|l| (Some(l.gateway), l.net)).collect());
+    }
+    // Global unicast (2000::/3), as a delegated prefix is, and no part of its /64 connected anywhere.
+    let global = matches!(ip, IpAddr::V6(v6) if (0x2000..=0x3fff).contains(&v6.segments()[0]));
+    let prefix = IpNet::new(ip, 64).ok().filter(|_| global)?.trunc();
+    let connected = |n: &IpNet| n.contains(&ip) || prefix.contains(&n.addr());
+    (!table.nets.iter().any(|(n, _)| connected(n))).then(|| vec![(None, prefix)])
+}
+
+/// A subnet to judge as if it were there, with its gateway if it is listed.
+type LateNet = (Option<IpAddr>, IpNet);
+
+/// On `link`, which has a network's gateway: the device's addresses `here` that no network there
+/// holds, each with the subnets that would place it ([`late_nets`]). `None` when one can't be placed,
+/// or none is placed now.
+fn late_on_link(
+    compiled: &Compiled,
+    listed: &[Listed],
+    seen: &SeenAddrs,
+    table: &Table,
+    link: u32,
+    here: &[IpAddr],
+) -> Option<Vec<(IpAddr, Vec<LateNet>)>> {
+    let on = |ip: IpAddr| {
+        let source = Source {
+            ip,
+            link: Some(link),
+            mac: None,
+            routed_back: false,
+            ambiguous: false,
+            local: false,
+            origin: Verdict::Unproven,
+        };
+        network(compiled, &source).ok().map(usize::from)
+    };
+    let (placed, rest): (Vec<IpAddr>, Vec<IpAddr>) = here.iter().partition(|ip| on(**ip).is_some());
+    if placed.is_empty() {
+        return None;
+    }
+    let has = |n| placed.iter().any(|ip| on(*ip) == Some(n));
+    rest.into_iter()
+        .map(|ip| Some((ip, late_nets(ip, listed, seen, table, has)?)))
+        .collect()
+}
+
+/// On `link`, which has no network's gateway: the subnets of the one network awaited there, or `None`
+/// when nothing tells which, or it is gone. `here` and `was` as for [`with_awaited_networks`].
+fn first_on_link(
     a: &Assignment,
-    owned: &[(IpAddr, Option<u32>)],
+    seen: &SeenAddrs,
+    table: &Table,
+    link: u32,
+    here: &[IpAddr],
     was: &[IpAddr],
-) -> Option<Snapshot> {
-    let table = ifs.last_table();
+) -> Option<Vec<LateNet>> {
+    let addressed = |&(n, on): &(IpNet, u32)| on == link && !is_link_local(n.addr());
+    if table.nets.iter().any(addressed) {
+        return None;
+    }
     // Each network holding one of `ips`, as its subnets that do.
     let homes = |ips: &[IpAddr]| -> Vec<Vec<(IpAddr, IpNet)>> {
         a.networks
@@ -871,50 +937,97 @@ pub(crate) fn with_awaited_networks(
             .filter(|nets| !nets.is_empty())
             .collect()
     };
+    let mut home = homes(here);
+    if home.is_empty() && here.iter().all(|&ip| is_link_local(ip)) {
+        home = homes(was);
+    }
+    let [nets] = &home[..] else { return None };
+    if nets.iter().any(|(gw, _)| seen.contains(gw)) {
+        return None;
+    }
+    // A delegated prefix comes with the network, one /64 a link.
+    let prefixes = here
+        .iter()
+        .filter(|ip| ip.is_ipv6())
+        .filter_map(|&ip| Some((None, IpNet::new(ip, 64).ok()?.trunc())));
+    Some(
+        nets.iter()
+            .map(|&(gw, net)| (Some(gw), net))
+            .chain(prefixes)
+            .collect(),
+    )
+}
+
+/// `ifs` as it will be once the networks a device is on have their gateway address, or `None`
+/// when none is awaited. `owned` is the device's addresses with their links; `was` those its allow
+/// was made at, which name the network while only link-local ones are known.
+///
+/// A network is awaited on a link that has no address yet (a link-local one names no network), and
+/// only while its gateway was in no table read so far: one that was is gone, not late. Where the
+/// addresses fit several networks (overlapping subnets), nothing tells which one is awaited. One
+/// link that has no network's gateway and awaits none gives `None` for all: the others alone can't
+/// say what the device may use.
+///
+/// On a link that has a network's gateway, while another address of the device is on a network there,
+/// a subnet can be awaited (#1935): a listed one of a network on the link, its gateway in no table
+/// yet, or the delegated prefix of an address in no connected or listed subnet. The addresses that
+/// await theirs come second.
+pub(crate) fn with_awaited_networks(
+    edge: &Edge,
+    ifs: &Snapshot,
+    seen: &SeenAddrs,
+    a: &Arc<Assignment>,
+    owned: &[(IpAddr, Option<u32>)],
+    was: &[IpAddr],
+) -> Option<(Snapshot, Vec<IpAddr>)> {
+    let table = ifs.last_table();
     let mut links: Vec<u32> = owned.iter().filter_map(|&(_, l)| l).collect();
     links.sort_unstable();
     links.dedup();
-    // A link with a network's gateway is judged as it is. A gateway on several links names none.
-    links.retain(|l| {
-        !a.networks
-            .iter()
-            .flat_map(|n| n.subnets.iter().filter_map(|s| subnet(s)))
-            .any(|(gw, _)| table.addrs.get(&gw) == Some(l) && !table.shared.contains(&gw))
-    });
-    let mut next: Option<Table> = None;
+    let listed: Vec<Listed> = (0..)
+        .zip(a.networks.iter())
+        .flat_map(|(i, n)| n.subnets.iter().filter_map(|s| subnet(s)).map(move |s| (i, s)))
+        .map(|(network, (gateway, net))| Listed {
+            network,
+            gateway,
+            net,
+            link: table
+                .addrs
+                .get(&gateway)
+                .filter(|_| !table.shared.contains(&gateway))
+                .copied(),
+        })
+        .collect();
+    let mut awaited: Vec<(LateNet, u32)> = Vec::new();
+    let mut late: Vec<IpAddr> = Vec::new();
     for link in links {
-        if table
-            .nets
-            .iter()
-            .any(|&(n, on)| on == link && !is_link_local(n.addr()))
-        {
-            return None;
-        }
         let here: Vec<IpAddr> = owned
             .iter()
             .filter(|&&(_, l)| l == Some(link))
             .map(|&(ip, _)| ip)
             .collect();
-        let mut home = homes(&here);
-        if home.is_empty() && here.iter().all(|&ip| is_link_local(ip)) {
-            home = homes(was);
+        if listed.iter().any(|l| l.link == Some(link)) {
+            let compiled = edge.dns.assigned.get(a, table);
+            for (ip, nets) in late_on_link(&compiled, &listed, seen, table, link, &here)? {
+                late.push(ip);
+                awaited.extend(nets.into_iter().map(|n| (n, link)));
+            }
+        } else {
+            let nets = first_on_link(a, seen, table, link, &here, was)?;
+            awaited.extend(nets.into_iter().map(|n| (n, link)));
         }
-        let [nets] = &home[..] else { return None };
-        if nets.iter().any(|(gw, _)| seen.contains(gw)) {
-            return None;
-        }
-        let t = next.get_or_insert_with(|| Table::clone(table));
-        for &(gw, net) in nets {
-            t.addrs.insert(gw, link);
-            t.nets.push((net, link));
-        }
-        // A delegated prefix comes with the network, one /64 a link.
-        t.nets.extend(here.iter().filter_map(|ip| match ip {
-            IpAddr::V6(v6) => Some((IpNet::V6(ipnet::Ipv6Net::new(*v6, 64).ok()?.trunc()), link)),
-            IpAddr::V4(_) => None,
-        }));
     }
-    next.map(|t| ifs.with_table(t))
+    // An address is stored without its link, so one held on another too can't wait.
+    let on_two_links = |ip: &IpAddr| owned.iter().filter(|(x, _)| x == ip).count() > 1;
+    if awaited.is_empty() || late.iter().any(on_two_links) {
+        return None;
+    }
+    let mut next = Table::clone(table);
+    for ((gw, net), link) in awaited {
+        next.addrs.extend(gw.map(|gw| (gw, link)));
+        next.nets.push((net, link));
+    }
+    Some((ifs.with_table(next), late))
 }
 
 /// `aa:bb:cc:dd:ee:ff` on the stack, for `$client` (nothing allocated on the query path).

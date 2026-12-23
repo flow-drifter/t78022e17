@@ -224,10 +224,11 @@ struct ProvisionalExpansion {
 }
 
 /// Cached governing-policy evaluation for one allow expansion pass, reused across per-source
-/// checks as long as neither the active DNS runtime, the neighbour table snapshot nor
-/// the UniFi assignment (#729) changed.
+/// checks as long as neither the active DNS runtime, the interface table, the neighbour table
+/// snapshot nor the UniFi assignment (#729) changed.
 struct CachedPolicy<'a> {
     rt: &'a Arc<DnsRuntime>,
+    table: &'a Arc<Table>,
     snap: &'a Arc<crate::neighbours::NeighbourMap>,
     held: Option<Arc<crate::assignment::Held>>,
     lim: Limits,
@@ -675,8 +676,38 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
     u64::try_from((end - now).as_secs()).ok().filter(|&s| s >= 1)
 }
 
-/// Evaluates the current governing profiles and limits for `a` against a live runtime and
-/// neighbour snapshot, returning `(current_device_addrs, governing_limits)`.
+/// What the policy says now of an allow ([`evaluate_allow_policy`]).
+struct Judged {
+    /// The device's addresses the allow may be open for.
+    current: Vec<IpAddr>,
+    /// The limits it holds under, or `None` when it isn't permitted.
+    lim: Option<Limits>,
+    /// The device's addresses whose subnet its network lacks ([`with_awaited_networks`]).
+    late: Vec<IpAddr>,
+    /// The next interface table can say more.
+    waits: bool,
+    /// The interface table it was judged by.
+    table: Arc<Table>,
+}
+
+impl Judged {
+    /// Closes what is open under `n` for an address whose subnet is missing, and takes it off `n`,
+    /// so no replay opens it: it is granted again, as one the device gains, once that is read.
+    fn close_late(&self, edge: &Edge, n: &mut StoredAllow) {
+        let is_late = |x: &String| x.parse().is_ok_and(|ip| self.late.contains(&ip));
+        if n.kind != AllowKind::Ip || !n.addresses.iter().any(is_late) {
+            return;
+        }
+        let mut closed = n.clone();
+        closed.addresses.retain(is_late);
+        edge.fw.revoke_allow(&n.device, &allow_keys(&closed));
+        n.addresses.retain(|x| !is_late(x));
+    }
+}
+
+/// Judges `a` by a live runtime, neighbour snapshot and the last interface table. Networks and
+/// subnets of the device that table lacks, but may still get, are judged as if they were there; an
+/// address on one isn't in `current`.
 #[expect(
     clippy::too_many_arguments,
     reason = "evaluates temporary allow policy against one captured ActiveState snapshot"
@@ -684,20 +715,27 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
 fn evaluate_allow_policy(
     edge: &Edge,
     active: &crate::edge::ActiveState,
-    ifs: &Snapshot,
     rt: &DnsRuntime,
     a: &StoredAllow,
     key: &DeviceKey,
     mac: Option<crate::neighbours::Mac>,
     src: Option<IpAddr>,
     snap: &crate::neighbours::NeighbourMap,
-) -> (Vec<IpAddr>, Option<Limits>) {
+) -> Judged {
+    let (ifs, seen) = edge.dns.interfaces.snapshot_and_seen();
+    let mut out = Judged {
+        current: src.into_iter().collect(),
+        lim: None,
+        late: Vec::new(),
+        waits: false,
+        table: Arc::clone(ifs.last_table()),
+    };
     // An address alone never carries an allow.
     let Some(mac) = mac else {
-        return (src.into_iter().collect(), None);
+        return out;
     };
     let owned = policy_addrs(snap, key, None);
-    let current: Vec<IpAddr> = snap
+    out.current = snap
         .by_mac
         .get(&mac)
         .map(|s| {
@@ -707,35 +745,62 @@ fn evaluate_allow_policy(
                 .collect()
         })
         .unwrap_or_default();
-    let listed: Vec<Scoped> = a
-        .addresses
-        .iter()
-        .filter_map(|x| Some((x.parse().ok()?, None)))
-        .collect();
+    let listed: Vec<IpAddr> = a.addresses.iter().filter_map(|x| x.parse().ok()).collect();
+    let was: Vec<IpAddr> = listed.iter().copied().chain(src).collect();
+    let awaited = edge
+        .assignment
+        .held_in(active)
+        .and_then(|h| with_awaited_networks(edge, &ifs, &seen, &h.assignment, &owned, &was));
+    if let Some((_, late)) = &awaited {
+        out.waits = true;
+        let placed = |ip: IpAddr| {
+            owned.iter().any(|&(x, l)| {
+                x == ip
+                    && crate::dns::assigned::ordinary_profile_in(edge, active, &ifs, rt, ip, l, mac).is_some()
+            })
+        };
+        out.current.retain(|ip| placed(*ip));
+        out.late = late.iter().copied().filter(|ip| !placed(*ip)).collect();
+    }
+    let judged = awaited.as_ref().map_or(&ifs, |(next, _)| next);
     let gov_addrs: Vec<Scoped> = if !owned.is_empty() {
         owned
     } else if !listed.is_empty() {
-        listed
+        listed.into_iter().map(|ip| (ip, None)).collect()
     } else {
         src.map(|ip| (ip, None)).into_iter().collect()
     };
-    let gov = governing(edge, active, ifs, rt, key, &gov_addrs);
-    // A DNS allow holds only while its device may still use the profile
-    // it was made under, at one of its addresses (#729).
-    let lim = allow_profiles(
-        edge,
-        active,
-        ifs,
-        rt,
-        key,
-        &gov_addrs,
-        &gov,
-        a.kind,
-        a.profile.as_deref(),
-    )
-    .ok()
-    .and_then(|profs| limits(&profs.iter().map(|p| &**p).collect::<Vec<_>>(), a.kind));
-    (current, lim)
+    let limits_at = |addrs: &[Scoped]| {
+        let gov = governing(edge, active, judged, rt, key, addrs);
+        // A DNS allow holds only while its device may still use the profile
+        // it was made under, at one of its addresses (#729).
+        allow_profiles(
+            edge,
+            active,
+            judged,
+            rt,
+            key,
+            addrs,
+            &gov,
+            a.kind,
+            a.profile.as_deref(),
+        )
+        .ok()
+        .and_then(|profs| limits(&profs.iter().map(|p| &**p).collect::<Vec<_>>(), a.kind))
+    };
+    // An address without its subnet permits nothing by itself: the others must.
+    let others = awaited
+        .as_ref()
+        .filter(|(_, late)| !late.is_empty())
+        .map(|(_, late)| {
+            let mut v = gov_addrs.clone();
+            v.retain(|(ip, _)| !late.contains(ip));
+            v
+        });
+    if others.is_none_or(|o| limits_at(&o).is_some()) {
+        out.lim = limits_at(&gov_addrs);
+    }
+    out
 }
 
 /// Re-times `device`'s IP allow on `keys` to end at `end`, reckoned on `now` rather than when the
@@ -2467,6 +2532,29 @@ impl Bypass {
         }
     }
 
+    /// [`evaluate_allow_policy`], judged again at the next interface table if that can say more.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "evaluates temporary allow policy against one captured ActiveState snapshot"
+    )]
+    fn judge(
+        &self,
+        edge: &Edge,
+        active: &crate::edge::ActiveState,
+        rt: &DnsRuntime,
+        a: &StoredAllow,
+        key: &DeviceKey,
+        mac: Option<crate::neighbours::Mac>,
+        src: Option<IpAddr>,
+        snap: &crate::neighbours::NeighbourMap,
+    ) -> Judged {
+        let judged = evaluate_allow_policy(edge, active, rt, a, key, mac, src, snap);
+        if judged.waits && judged.lim.is_some() {
+            self.defer_to_next_table(edge, &judged.table);
+        }
+        judged
+    }
+
     /// Has the next complete interface table run a catch-up, for an allow `judged` couldn't decide.
     /// Judging that table again tells nothing new, so only one read meanwhile wakes the re-checks
     /// now.
@@ -2608,6 +2696,7 @@ impl Bypass {
             return SourceGrantOutcome::Refused("the device's address changed owner".to_owned());
         }
         let live_lim = if Arc::ptr_eq(&live_rt, cached.rt)
+            && Arc::ptr_eq(edge.dns.interfaces.snapshot().last_table(), cached.table)
             && Arc::ptr_eq(&live_snap, cached.snap)
             && same_held(
                 edge.assignment.held_in(&live_active).as_ref(),
@@ -2615,19 +2704,22 @@ impl Bypass {
             ) {
             cached.lim
         } else {
-            let (_, Some(lim)) = evaluate_allow_policy(
+            let live = self.judge(
                 edge,
                 &live_active,
-                &edge.dns.interfaces.snapshot(),
                 &live_rt,
                 allow,
                 key,
                 Some(mac),
                 src,
                 &live_snap,
-            ) else {
+            );
+            let Some(lim) = live.lim else {
                 return SourceGrantOutcome::PolicyDisabled;
             };
+            if live.waits && !live.current.contains(&x) {
+                return SourceGrantOutcome::Refused("the address is on no network the edge has".to_owned());
+            }
             lim
         };
         drop(live_active);
@@ -2806,34 +2898,21 @@ impl Bypass {
             return SettlementAction::Break;
         };
         let post_snap = edge.neighbours.snapshot();
-        let revoked = outcomes.policy_disabled
-            || match evaluate_allow_policy(
-                edge,
-                &post_active,
-                &edge.dns.interfaces.snapshot(),
-                &post_rt,
-                n,
-                key,
-                Some(mac),
-                src,
-                &post_snap,
-            )
-            .1
-            {
-                None => true,
-                Some(post_lim) => {
-                    let post_max_end = ends_by(self.now(), post_lim.max_duration);
-                    if n.expires_at > post_max_end {
-                        n.expires_at = post_max_end;
-                        *shortened = true;
-                    }
-                    false
-                }
-            };
+        let post = self.judge(edge, &post_active, &post_rt, n, key, Some(mac), src, &post_snap);
+        let post_lim = post.lim.filter(|_| !outcomes.policy_disabled);
+        let revoked = post_lim.is_none();
+        if let Some(post_lim) = post_lim {
+            let post_max_end = ends_by(self.now(), post_lim.max_duration);
+            if n.expires_at > post_max_end {
+                n.expires_at = post_max_end;
+                *shortened = true;
+            }
+        }
         if revoked {
             revoke_each(edge, &Self::device_keys_of(&n.device, &outcomes.newly_granted));
             return SettlementAction::Revoke;
         }
+        post.close_late(edge, n);
         if secs_left(n.expires_at, self.now()).is_none() {
             revoke_each(edge, &Self::device_keys_of(&n.device, &outcomes.newly_granted));
             return SettlementAction::Continue(None);
@@ -2859,6 +2938,7 @@ impl Bypass {
                     expanded,
                     granted,
                 );
+                post.close_late(edge, n);
                 if outcomes.deferred_inv {
                     self.record_deferred_expansion(edge);
                 }
@@ -3008,20 +3088,9 @@ impl Bypass {
             return;
         };
         let src = changes[pos].0.source_addr.parse::<IpAddr>().ok();
-        let lim = Self::device_key_and_mac(&changes[pos].0.device).and_then(|(key, mac)| {
-            evaluate_allow_policy(
-                edge,
-                live_active,
-                &edge.dns.interfaces.snapshot(),
-                live_rt,
-                &changes[pos].0,
-                &key,
-                mac,
-                src,
-                snap,
-            )
-            .1
-        });
+        let judged = Self::device_key_and_mac(&changes[pos].0.device)
+            .map(|(key, mac)| self.judge(edge, live_active, live_rt, &changes[pos].0, &key, mac, src, snap));
+        let lim = judged.as_ref().and_then(|j| j.lim);
         let Some(lim) = lim else {
             Self::drop_invalidated_provisional(edge, p, changes, granted);
             if let Some(cur_pos) = changes.iter().position(|(n, _)| n.allow_id == p.allow_id) {
@@ -3040,6 +3109,9 @@ impl Bypass {
         if secs_left(changes[pos].0.expires_at, now).is_none() {
             Self::drop_invalidated_provisional(edge, p, changes, granted);
             return;
+        }
+        if let Some(j) = &judged {
+            j.close_late(edge, &mut changes[pos].0);
         }
         match expand_ip_allow_eligibility(&changes[pos].0.target, &edge.dns.interfaces) {
             ExpandEligibility::Allowed(_) => {}
@@ -3199,42 +3271,27 @@ impl Bypass {
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held_in(&active);
-        let (ifs, seen) = edge.dns.interfaces.snapshot_and_seen();
-        // Networks of the device whose address was in no table yet are judged as if it were there:
-        // the allow waits only if they permit it too.
-        let was: Vec<IpAddr> = a
-            .addresses
-            .iter()
-            .filter_map(|x| x.parse().ok())
-            .chain(src)
-            .collect();
-        let awaited = held.as_ref().and_then(|h| {
-            with_awaited_networks(&ifs, &seen, &h.assignment, &policy_addrs(&snap, &key, None), &was)
-        });
-        let judged = awaited.as_ref().unwrap_or(&ifs);
-        let (current, lim) = evaluate_allow_policy(edge, &active, judged, &rt, &a, &key, mac, src, &snap);
+        let judged = self.judge(edge, &active, &rt, &a, &key, mac, src, &snap);
         drop(active);
-        let Some(l) = lim else {
+        let Some(l) = judged.lim else {
             // A device is judged by its MAC on its link. With no neighbour entry of its own (it is
             // asleep or away, or the table isn't read yet) or no interface known at all (a restart)
             // it can't: the allow waits for the device's own neighbour event, or its end. Its
             // queries are refused meanwhile. Without an assignment that grants, every allow ends.
-            let no_links = ifs.last_table().addrs.is_empty();
+            let no_links = judged.table.addrs.is_empty();
             let unseen =
                 |m| !snap.by_mac.contains_key(&m) || !edge.neighbours.snapshot().by_mac.contains_key(&m);
             if mac.is_some_and(|m| no_links || unseen(m)) && crate::assignment::in_use(edge).is_some() {
                 if no_links {
-                    self.defer_to_next_table(edge, ifs.last_table());
+                    self.defer_to_next_table(edge, &judged.table);
                 }
                 return true;
             }
             acc.revoke.push(a);
             return true;
         };
-        if awaited.is_some() {
-            self.defer_to_next_table(edge, ifs.last_table());
-        }
         let mut n = a.clone();
+        judged.close_late(edge, &mut n);
         let mut expanded = false;
         let max_end = ends_by(now, l.max_duration);
         let mut shortened = a.expires_at > max_end;
@@ -3242,14 +3299,13 @@ impl Bypass {
             n.expires_at = max_end;
         }
         let mut retained = None;
-        // While a network is awaited, an IP allow gets no new address.
         if a.kind == AllowKind::Ip
             && scope != Scope::All
-            && awaited.is_none()
             && let Some(m) = mac
         {
             let cached = CachedPolicy {
                 rt: &rt,
+                table: &judged.table,
                 snap: &snap,
                 held,
                 lim: l,
@@ -3261,7 +3317,7 @@ impl Bypass {
                     &key,
                     m,
                     src,
-                    &current,
+                    &judged.current,
                     &cached,
                     &mut shortened,
                     &mut expanded,
@@ -3365,19 +3421,11 @@ impl Bypass {
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held_in(&active);
         // An allow the policy no longer permits is left to the re-check that follows the change.
-        let (current, Some(lim)) = evaluate_allow_policy(
-            edge,
-            &active,
-            &edge.dns.interfaces.snapshot(),
-            &rt,
-            &a,
-            &key,
-            Some(mac),
-            src,
-            &snap,
-        ) else {
+        let judged = self.judge(edge, &active, &rt, &a, &key, Some(mac), src, &snap);
+        let Some(lim) = judged.lim else {
             return true;
         };
+        let current = judged.current;
         drop(active);
         let ip = match expand_ip_allow_eligibility(&a.target, &edge.dns.interfaces) {
             ExpandEligibility::Allowed(ip) => ip,
@@ -3389,6 +3437,7 @@ impl Bypass {
         };
         let cached = CachedPolicy {
             rt: &rt,
+            table: &judged.table,
             snap: &snap,
             held,
             lim,
@@ -10096,6 +10145,448 @@ pub(crate) mod tests {
             edge.allows.upsert(waiting_allow(AllowKind::Dns)).unwrap();
             bypass.recheck_all(&edge).await;
             assert_eq!(!edge.allows.list().is_empty(), kept, "{why}");
+        }
+    }
+
+    /// br0 with its gateway and delegated `prefixes`.
+    fn br0_with(prefixes: &[&str]) -> Table {
+        let mut t = br0_table();
+        t.nets.extend(prefixes.iter().map(|p| (p.parse().unwrap(), 2)));
+        t
+    }
+
+    /// Runs a catch-up and acknowledges what it grants: the source addresses.
+    async fn catch_up_granting(
+        edge: &Arc<Edge>,
+        bypass: &Arc<Bypass>,
+        backend: &mut crate::firewall::ManualFastBackend,
+        before_ack: impl Fn(),
+    ) -> Vec<IpAddr> {
+        let mut granted = vec![];
+        let run = bypass.recheck(edge, Scope::CatchUp);
+        tokio::pin!(run);
+        loop {
+            tokio::select! {
+                biased;
+                op = backend.recv() => {
+                    let op = op.unwrap();
+                    if op.is_ensure() {
+                        granted.extend(op.key().src);
+                        before_ack();
+                    }
+                    op.ack_ok();
+                }
+                () = &mut run => return granted,
+            }
+        }
+    }
+
+    /// An IP allow stays while its device has an address of a delegated prefix the table lacks
+    /// (#1935), if another address of it on that link permits it. Nothing is open for the address
+    /// meanwhile, new addresses still get their entry, and it gets its own again once the prefix is
+    /// read.
+    #[tokio::test]
+    async fn an_ip_allow_stays_while_a_delegated_prefix_is_missing() {
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mut a = lan_and_iot(Some("lan"), None);
+        a.networks[0].ipv6_pd = true;
+        crate::testkit::hold(&edge, a, CONFIG);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (v4, old, new) = (ip("192.168.1.10"), ip("2001:db8:1::10"), ip("2001:db8:2::10"));
+        edge.allows
+            .upsert(StoredAllow {
+                target: "2606:4700::41".into(),
+                addresses: vec![],
+                ..waiting_allow(AllowKind::Ip)
+            })
+            .unwrap();
+        let listed = || {
+            let a = edge.allows.list().pop().expect("the allow stays");
+            a.addresses.iter().map(|x| ip(x)).collect::<Vec<_>>()
+        };
+        let open = |src: IpAddr| {
+            let key = FwKey {
+                set: SetId::P6,
+                ingress: picket_api::helper::IfName::new("br0"),
+                src: Some(src),
+                dst: ip("2606:4700::41"),
+            };
+            edge.fw.holds_allow("aa:bb:cc:dd:ee:41", &key)
+        };
+
+        edge.neighbours.replace_on(&on_br0(&[(v4, mac), (old, mac)]));
+        edge.dns.interfaces.set(br0_with(&["2001:db8:1::/64"]));
+        assert_eq!(
+            catch_up_granting(&edge, &bypass, &mut backend, || {}).await,
+            [old]
+        );
+        assert!(open(old));
+
+        // The prefix goes: so does the address's entry, not the allow.
+        edge.dns.interfaces.set(br0_with(&[]));
+        assert!(
+            catch_up_granting(&edge, &bypass, &mut backend, || {})
+                .await
+                .is_empty()
+        );
+        assert!(listed().is_empty() && !open(old));
+        assert!(bypass.deferred_expansion.load(Ordering::SeqCst), "judged again");
+
+        // Another prefix comes. The device has an address there, and still its old one.
+        edge.neighbours
+            .replace_on(&on_br0(&[(v4, mac), (old, mac), (new, mac)]));
+        edge.dns.interfaces.set(br0_with(&["2001:db8:2::/64"]));
+        assert_eq!(
+            catch_up_granting(&edge, &bypass, &mut backend, || {}).await,
+            [new]
+        );
+        assert_eq!(listed(), [new]);
+
+        // That prefix goes too, while the grant of a third address awaits its ack.
+        let third = ip("2001:db8:3::10");
+        edge.neighbours
+            .replace_on(&on_br0(&[(v4, mac), (old, mac), (new, mac), (third, mac)]));
+        edge.dns
+            .interfaces
+            .set(br0_with(&["2001:db8:2::/64", "2001:db8:3::/64"]));
+        let gone = || edge.dns.interfaces.set(br0_with(&["2001:db8:3::/64"]));
+        assert_eq!(
+            catch_up_granting(&edge, &bypass, &mut backend, gone).await,
+            [third]
+        );
+        assert_eq!(listed(), [third]);
+        assert!(!open(new) && open(third));
+
+        // A table that may lack local addresses holds up new grants, not closing what is late.
+        let fourth = ip("2001:db8:1::11");
+        edge.dns
+            .interfaces
+            .set(br0_with(&["2001:db8:1::/64", "2001:db8:3::/64"]));
+        edge.neighbours
+            .replace_on(&on_br0(&[(v4, mac), (fourth, mac), (third, mac)]));
+        let partial = || {
+            let t = br0_with(&["2001:db8:1::/64"]);
+            edge.dns.interfaces.set_with_local_uncertainty(t, true);
+        };
+        assert_eq!(
+            catch_up_granting(&edge, &bypass, &mut backend, partial).await,
+            [fourth]
+        );
+        assert!(!open(third) && !open(fourth) && listed().is_empty());
+        edge.neighbours
+            .replace_on(&on_br0(&[(v4, mac), (old, mac), (new, mac), (third, mac)]));
+
+        // The old ones are back.
+        edge.dns
+            .interfaces
+            .set(br0_with(&["2001:db8:1::/64", "2001:db8:2::/64"]));
+        let mut again = catch_up_granting(&edge, &bypass, &mut backend, || {}).await;
+        again.sort_unstable();
+        assert_eq!(again, [old, new]);
+        assert!(open(old) && open(new));
+    }
+
+    /// An address without its prefix that shows up while another one's grant awaits the helper
+    /// doesn't end the allow either.
+    #[tokio::test]
+    async fn an_address_without_its_prefix_during_a_grant_ends_no_allow() {
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mut a = lan_and_iot(Some("lan"), None);
+        a.networks[0].ipv6_pd = true;
+        crate::testkit::hold(&edge, a, CONFIG);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let v4: IpAddr = "192.168.1.10".parse().unwrap();
+        edge.neighbours.replace_on(&on_br0(&[(v4, mac)]));
+        edge.dns.interfaces.set(br0_with(&[]));
+        edge.allows
+            .upsert(StoredAllow {
+                addresses: vec![],
+                ..waiting_allow(AllowKind::Ip)
+            })
+            .unwrap();
+        let late = || {
+            let v6 = "2001:db8:1::10".parse().unwrap();
+            edge.neighbours.replace_on(&on_br0(&[(v4, mac), (v6, mac)]));
+        };
+        assert_eq!(catch_up_granting(&edge, &bypass, &mut backend, late).await, [v4]);
+        let a = edge.allows.list().pop().expect("the allow stays");
+        assert_eq!(a.addresses, [v4.to_string()]);
+    }
+
+    /// A grant whose address loses its prefix while the helper is asked doesn't stay open.
+    #[tokio::test]
+    async fn a_grant_ends_when_its_prefix_goes_before_the_ack() {
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mut a = lan_and_iot(Some("lan"), None);
+        a.networks[0].ipv6_pd = true;
+        crate::testkit::hold(&edge, a, CONFIG);
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let v6: IpAddr = "2001:db8:1::10".parse().unwrap();
+        edge.neighbours
+            .replace_on(&on_br0(&[("192.168.1.10".parse().unwrap(), mac), (v6, mac)]));
+        edge.dns.interfaces.set(br0_with(&["2001:db8:1::/64"]));
+        // Listed, but its entry is gone: granted again.
+        edge.allows
+            .upsert(StoredAllow {
+                target: "2606:4700::41".into(),
+                addresses: vec![v6.to_string()],
+                ..waiting_allow(AllowKind::Ip)
+            })
+            .unwrap();
+        let gone = || edge.dns.interfaces.set(br0_with(&[]));
+        assert_eq!(catch_up_granting(&edge, &bypass, &mut backend, gone).await, [v6]);
+        let a = edge.allows.list().pop().expect("the allow stays");
+        assert!(a.addresses.is_empty());
+        let key = FwKey {
+            set: SetId::P6,
+            ingress: picket_api::helper::IfName::new("br0"),
+            src: Some(v6),
+            dst: "2606:4700::41".parse().unwrap(),
+        };
+        assert!(!edge.fw.holds_allow("aa:bb:cc:dd:ee:41", &key));
+        assert!(bypass.deferred_expansion.load(Ordering::SeqCst), "judged again");
+        edge.dns.interfaces.set(br0_with(&["2001:db8:1::/64"]));
+        assert_eq!(catch_up_granting(&edge, &bypass, &mut backend, || {}).await, [v6]);
+    }
+
+    /// An address without its subnet can't be what permits a DNS allow, and a connected prefix that
+    /// isn't a /64 places none.
+    #[tokio::test]
+    async fn only_a_placed_address_permits_an_allow() {
+        // br0 has both networks. Only IoT gives `lan`, and only at its subnet not read yet.
+        let mut a = lan_and_iot(None, Some("lan"));
+        a.networks[1].subnets.push("fd00:20::1/64".into());
+        let mut both = br0_table();
+        both.addrs.insert("192.168.20.1".parse().unwrap(), 2);
+        both.nets.push(("192.168.20.0/24".parse().unwrap(), 2));
+        let at = ["192.168.1.10", "fd00:20::10"];
+        assert!(
+            after_recheck(AllowKind::Dns, a.clone(), &at, vec![both.clone()])
+                .await
+                .is_none()
+        );
+        // Nor does it wait where both permit it: the device has no address on IoT.
+        a.networks[0].profile = Some("lan".into());
+        assert!(after_recheck(AllowKind::Ip, a, &at, vec![both]).await.is_none());
+
+        // One missing address fits another network too, though its /24 would be LAN's.
+        let mut a = lan_and_iot(Some("lan"), None);
+        a.networks[0].subnets.push("192.168.30.1/24".into());
+        a.networks[1].subnets = vec!["192.168.30.129/25".into()];
+        let at = ["192.168.1.10", "192.168.30.10", "192.168.30.200"];
+        let after = after_recheck(AllowKind::Ip, a, &at, vec![br0_table()]).await;
+        assert!(after.is_none());
+
+        // A connected /64 places no address on a network without prefix delegation.
+        let mut a = lan_and_iot(Some("lan"), None);
+        a.networks[0].subnets.push("2001:db8:1::1/63".into());
+        let at = ["2001:db8:1:1::10", "2001:db8:1::10"];
+        let table = br0_with(&["2001:db8:1:1::/64"]);
+        assert!(after_recheck(AllowKind::Ip, a, &at, vec![table]).await.is_none());
+
+        let mut a = lan_and_iot(Some("lan"), None);
+        a.networks[0].ipv6_pd = true;
+        for at in [
+            &["2001:db8:1::10", "2001:db8:1:0:1::10"][..],
+            &["fe80::10", "2001:db8:1::10", "2001:db8:1:0:1::10"],
+        ] {
+            let table = br0_with(&["2001:db8:1::/80"]);
+            let after = after_recheck(AllowKind::Ip, a.clone(), at, vec![table]).await;
+            assert!(after.is_none(), "{at:?}");
+        }
+    }
+
+    /// An address without its subnet on one link takes nothing from the same address on another.
+    #[tokio::test]
+    async fn an_address_missing_its_subnet_on_one_link_still_counts_on_another() {
+        let cfg = {
+            let mut c = test_bypass_cfg(true, false);
+            c.profiles.insert("other".into(), c.profiles["lan"].clone());
+            c
+        };
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&cfg);
+        let mut a = lan_and_iot(Some("lan"), Some("other"));
+        a.networks[0].ipv6_pd = true;
+        a.networks[1].subnets.push("2001:db8:1::1/64".into());
+        crate::testkit::hold(&edge, a, CONFIG);
+        let mut t = br0_with(&["2001:db8:1::/64"]);
+        t.addrs.insert("192.168.20.1".parse().unwrap(), 3);
+        t.nets.push(("192.168.20.0/24".parse().unwrap(), 3));
+        edge.dns.interfaces.set(t);
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let v6: IpAddr = "2001:db8:1::10".parse().unwrap();
+        edge.neighbours.replace_on(&[
+            (v6, mac, 2),
+            (v6, mac, 3),
+            ("192.168.20.10".parse().unwrap(), mac, 3),
+        ]);
+        edge.allows.upsert(waiting_allow(AllowKind::Dns)).unwrap();
+        bypass.recheck_all(&edge).await;
+        assert_eq!(edge.allows.list().len(), 1);
+        // An IP allow is stored without links: the address can't wait on one and count on another.
+        edge.allows
+            .upsert(StoredAllow {
+                allow_id: "a-000000000042".into(),
+                addresses: vec![v6.to_string()],
+                ..waiting_allow(AllowKind::Ip)
+            })
+            .unwrap();
+        bypass.recheck_all(&edge).await;
+        assert!(edge.allows.list().iter().all(|a| a.kind == AllowKind::Dns));
+    }
+
+    /// A UniFi device is judged by its tag on any network, so its address needs no prefix.
+    #[tokio::test]
+    async fn a_tagged_devices_address_needs_no_prefix() {
+        let mut a = lan_and_iot(None, None);
+        a.networks[0].ipv6_pd = true;
+        a.devices.push(picket_api::unifi::DeviceAssignment {
+            mac: "aa:bb:cc:dd:ee:41".into(),
+            adoption: picket_api::unifi::Adoption::Adopted,
+            is_gateway: false,
+            profiles: vec!["lan".into()],
+            allowed: vec![],
+        });
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+        crate::testkit::hold(&edge, a, CONFIG);
+        edge.dns.interfaces.set(br0_with(&[]));
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let gua = "2001:db8:1::10";
+        edge.neighbours.replace_on(&on_br0(&[
+            ("192.168.1.10".parse().unwrap(), mac),
+            (gua.parse().unwrap(), mac),
+        ]));
+        edge.allows
+            .upsert(StoredAllow {
+                addresses: vec![gua.into()],
+                ..waiting_allow(AllowKind::Ip)
+            })
+            .unwrap();
+        bypass.recheck_all(&edge).await;
+        let a = edge.allows.list().pop().expect("the allow stays");
+        assert_eq!(a.addresses, [gua]);
+    }
+
+    /// An IP allow waits for a second listed subnet of the link's network too, unless its gateway
+    /// address was there and went away.
+    #[tokio::test]
+    async fn an_ip_allow_waits_for_its_networks_second_subnet() {
+        let mut a = lan_and_iot(Some("lan"), None);
+        a.networks[0].subnets.push("fd00:1::1/64".into());
+        let at = ["192.168.1.10", "fd00:1::10"];
+        let after = after_recheck(AllowKind::Ip, a.clone(), &at, vec![br0_table()]).await;
+        assert!(after.is_some(), "not read yet");
+        let mut both = br0_table();
+        both.addrs.insert("fd00:1::1".parse().unwrap(), 2);
+        both.nets.push(("fd00:1::/64".parse().unwrap(), 2));
+        let after = after_recheck(AllowKind::Ip, a, &at, vec![both, br0_table()]).await;
+        assert!(after.is_none(), "gone");
+    }
+
+    /// An address of a missing prefix keeps no allow that its device's other addresses, or the
+    /// network of its link, don't permit.
+    #[tokio::test]
+    async fn a_missing_prefix_keeps_no_allow_the_device_may_not_have() {
+        let gua = "2001:db8:1::10";
+        let (v4_gua, ll_gua) = (["192.168.1.10", gua], ["fe80::10", gua]);
+        let pd = |lan: Option<&str>, iot: Option<&str>| {
+            let mut a = lan_and_iot(lan, iot);
+            a.networks[0].ipv6_pd = true;
+            a
+        };
+        // br0 also holds the IoT network, so nothing tells whose prefix is missing.
+        let two_networks = || {
+            let mut t = br0_table();
+            t.addrs.insert("192.168.20.1".parse().unwrap(), 2);
+            t.nets.push(("192.168.20.0/24".parse().unwrap(), 2));
+            t
+        };
+        // The prefix is another link's.
+        let elsewhere = || {
+            let mut t = br0_table();
+            t.nets.push(("2001:db8:1::/64".parse().unwrap(), 3));
+            t
+        };
+        // A DNS allow needs only one address that permits it: here none does.
+        let unlisted = ["192.168.30.10", gua];
+        let after = after_recheck(
+            AllowKind::Dns,
+            pd(Some("lan"), None),
+            &unlisted,
+            vec![br0_table()],
+        )
+        .await;
+        assert!(after.is_none(), "no address on the network");
+        let ip = AllowKind::Ip;
+        for (why, kept, a, at, table) in [
+            (
+                "its IPv4 address permits it",
+                true,
+                pd(Some("lan"), None),
+                &v4_gua[..],
+                br0_table(),
+            ),
+            (
+                "its link-local one does",
+                true,
+                pd(Some("lan"), None),
+                &ll_gua[..],
+                br0_table(),
+            ),
+            (
+                "no address of its own permits it",
+                false,
+                pd(Some("lan"), None),
+                &[gua][..],
+                br0_table(),
+            ),
+            (
+                "its network has no profile",
+                false,
+                pd(None, None),
+                &v4_gua[..],
+                br0_table(),
+            ),
+            (
+                "no delegated prefix here",
+                false,
+                lan_and_iot(Some("lan"), None),
+                &v4_gua[..],
+                br0_table(),
+            ),
+            (
+                "two networks on the link",
+                false,
+                pd(Some("lan"), None),
+                &v4_gua[..],
+                two_networks(),
+            ),
+            (
+                "another link's prefix",
+                false,
+                pd(Some("lan"), None),
+                &v4_gua[..],
+                elsewhere(),
+            ),
+        ] {
+            let after = after_recheck(ip, a, at, vec![table]).await;
+            assert_eq!(after.is_some(), kept, "{why}");
         }
     }
 
