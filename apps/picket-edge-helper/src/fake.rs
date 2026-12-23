@@ -269,6 +269,9 @@ pub struct FakeState {
     pub save_fail: Vec<(Family, TableName)>,
     /// Tables whose reads start failing after their next restore (a failed read-back).
     pub fail_reads_after_restore: Vec<(Family, TableName)>,
+    /// Filter restore texts applied right after a family's next filter restore: something else
+    /// changes the table before it is read back.
+    pub change_after_restore: Vec<(Family, String)>,
     pub restores: Vec<(Family, String)>,
     /// Every table read, in order.
     pub saves: Vec<(Family, TableName)>,
@@ -344,6 +347,7 @@ impl FakeBackend {
                 save_errors: VecDeque::new(),
                 save_fail: Vec::new(),
                 fail_reads_after_restore: Vec::new(),
+                change_after_restore: Vec::new(),
                 restores: Vec::new(),
                 saves: Vec::new(),
                 created: Vec::new(),
@@ -787,13 +791,22 @@ impl Backend for FakeBackend {
         }
         let sets = st.sets.clone();
         let list_sets = st.list_sets.clone();
+        let change = match name {
+            TableName::Filter => st.change_after_restore.iter().position(|(x, _)| *x == f),
+            TableName::Nat => None,
+        }
+        .map(|i| st.change_after_restore.remove(i).1);
         let table = st.tables.entry((f, name)).or_default();
         table
             .apply(text, &sets, &list_sets)
             .map_err(|stderr| ExecError::Failed {
                 code: Some(1),
                 stderr,
-            })
+            })?;
+        if let Some(change) = change {
+            table.apply(&change, &sets, &list_sets).unwrap();
+        }
+        Ok(())
     }
 
     fn addresses(&self) -> Result<Vec<IfAddr>, ExecError> {

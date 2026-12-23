@@ -198,6 +198,10 @@ pub struct Engine<B: Backend> {
     /// The desired rule body of each Picket chain when it was last verified in place, so an
     /// intentional policy or guard rewrite is distinguished from external chain tampering.
     last_chain_rules: HashMap<(Family, &'static str), Vec<String>>,
+    /// Whether each IPv6 DNS reject interface's jumps included the DoT one when they were last
+    /// written or verified in place, so adding it on request is distinguished from external
+    /// tampering.
+    last_dns6_dot: HashMap<String, bool>,
     counter_last: HashMap<(Family, &'static str), u64>,
     /// Per family checked: each redirect interface and whether its redirect is proven, or why
     /// nothing can be proven (its nat table or the gateway's addresses can't be read). A failed
@@ -286,6 +290,7 @@ impl<B: Backend> Engine<B> {
             dns_bypass: false,
             last_ok: HashMap::new(),
             last_chain_rules: HashMap::new(),
+            last_dns6_dot: HashMap::new(),
             counter_last: HashMap::new(),
             redirect_cov: BTreeMap::new(),
             redirect_seen: BTreeMap::new(),
@@ -696,6 +701,8 @@ impl<B: Backend> Engine<B> {
         self.failed_sets.retain(|k| keep.contains(k));
         self.last_chain_rules
             .retain(|(f, c), _| keep.contains(&internal_key(*f, &Obj::Chain(c), None)));
+        self.last_dns6_dot
+            .retain(|i, _| keep.contains(&format!("dns6:{i}")));
     }
 
     /// Checks (and creates or replaces) `d`'s kernel set for `ingress`.
@@ -1878,7 +1885,8 @@ impl<B: Backend> Engine<B> {
             self.pair_sets.insert(name.clone());
         }
         let mut last = first.clone();
-        let (plan_restored, unverified) = self.apply_filter_restores(f, &want, &mut last, &mut rep.pending);
+        let (plan_restored, unverified, dns6_drifted) =
+            self.apply_filter_restores(f, &want, &mut last, &mut rep.pending);
         if self.disabled && !first.stale_pair_sets.is_empty() && plan_restored {
             for c in [FWD, MON] {
                 self.last_chain_rules.remove(&(f, c));
@@ -1890,7 +1898,7 @@ impl<B: Backend> Engine<B> {
             *tables_ok = false;
         }
         rep.pending.extend(last.problems.iter().cloned());
-        self.record_filter_repairs(f, now, &first, &last, rep);
+        self.record_filter_repairs(f, now, &first, &last, &dns6_drifted, rep);
         if let Some(why) = unverified {
             // Nothing read in this pass describes the table any more: none of it is reported,
             // only that the family is unverified, until a read succeeds.
@@ -1918,20 +1926,29 @@ impl<B: Backend> Engine<B> {
     }
 
     /// Writes planned filter restores and reads back to verify (at most twice), returning
-    /// `(restored, unverified_reason)`.
+    /// `(restored, unverified_reason, dns6_drifted)`: the last are the IPv6 DNS reject interfaces
+    /// a write was needed for beyond adding a DoT jump that wasn't wanted before.
     fn apply_filter_restores(
         &mut self,
         f: Family,
         want: &Want<'_>,
         last: &mut plan::Plan,
         pending: &mut Vec<String>,
-    ) -> (bool, Option<String>) {
+    ) -> (bool, Option<String>, BTreeSet<String>) {
         let mut restored = false;
         let mut unverified = None;
+        let mut dns6_drifted = BTreeSet::new();
         // Write, then read back to verify: UniFi may have changed the chain in between.
         for _ in 0..2 {
             let Some(text) = last.restore.clone() else { break };
             restored = true;
+            for (o, st) in &last.states {
+                if let (Obj::Dns6(i), ObjState::Missing | ObjState::Misplaced) = (o, st)
+                    && !(self.last_dns6_dot.get(i) == Some(&false) && last.dns6_dns_ok.contains(i))
+                {
+                    dns6_drifted.insert(i.clone());
+                }
+            }
             if let Err(e) = self.b.restore(f, &text) {
                 pending.push(format!("restore{}:{}", f.digit(), e.code()));
                 // A failed restore (a timeout, say) may still have committed: the layout is
@@ -1949,6 +1966,13 @@ impl<B: Backend> Engine<B> {
                     // Our chain was (re)written: its counters restart from zero.
                     self.counter_last.insert((f, c), 0);
                 }
+                if let Obj::Dns6(i) = o {
+                    self.last_dns6_dot.insert(i.clone(), want.dns6_block_dot);
+                }
+            }
+            if f == Family::V6 && want.dns6.is_empty() && !want.disabled {
+                // The write removed PICKET-DNS6 (the bypass is on): adding it again is no repair.
+                self.last_ok.remove(&internal_key(f, &Obj::Chain(DNS6), None));
             }
             match self.read(f, TableName::Filter) {
                 Ok(t) => *last = plan::plan(&t, want),
@@ -1962,7 +1986,7 @@ impl<B: Backend> Engine<B> {
                 }
             }
         }
-        (restored, unverified)
+        (restored, unverified, dns6_drifted)
     }
 
     fn record_filter_repairs(
@@ -1971,6 +1995,7 @@ impl<B: Backend> Engine<B> {
         now: Duration,
         first: &plan::Plan,
         last: &plan::Plan,
+        dns6_drifted: &BTreeSet<String>,
         rep: &mut PassReport,
     ) {
         let final_state: HashMap<&Obj, ObjState> = last.states.iter().map(|(o, s)| (o, *s)).collect();
@@ -1989,7 +2014,11 @@ impl<B: Backend> Engine<B> {
                 o,
                 Obj::Chain(c) if self.last_chain_rules.get(&(f, *c)) != last.chain_rules.get(c)
             );
-            if !chain_body_changed && let Some(t) = self.last_ok.get(&internal_key(f, o, target)) {
+            let dot_requested = matches!(o, Obj::Dns6(i) if !dns6_drifted.contains(i));
+            if !chain_body_changed
+                && !dot_requested
+                && let Some(t) = self.last_ok.get(&internal_key(f, o, target))
+            {
                 rep.repaired.push(label(f, o, *st));
                 rep.gap = rep.gap.max(now.saturating_sub(*t));
             }
@@ -2005,6 +2034,11 @@ impl<B: Backend> Engine<B> {
                     && let Some(rules) = last.chain_rules.get(c)
                 {
                     self.last_chain_rules.insert((f, *c), rules.clone());
+                }
+                // With a write still due, a DoT jump no longer wanted may still be there.
+                if let (Obj::Dns6(i), None) = (o, &last.restore) {
+                    self.last_dns6_dot
+                        .insert(i.clone(), !self.desired.unifi_dot_managed);
                 }
             }
         }
