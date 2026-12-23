@@ -396,6 +396,25 @@ impl Evaluator<'_> {
         Ok(Some(cut.left_out(view.spec.purpose, rows)))
     }
 
+    /// Marks the preview incomplete when `r`, a match in a changed bundle, turns on the order of its
+    /// rewrites, which only a build knows. An answer's check and a provider's scope use only whether a
+    /// rewrite matches, which the order decides for a rewrite of a name to itself, or where one
+    /// exception cancels another: they aren't marked.
+    fn check_rewrite_order(
+        &mut self,
+        bundle: &str,
+        stage: PreviewStage,
+        matcher: &BundleMatcher,
+        rows: &[Row],
+        r: &MatchResult,
+    ) {
+        if stage == PreviewStage::Query && rewrite_undecided(matcher, rows, r) {
+            self.incomplete(format!(
+                "Several rewrite rules in the proposed bundle {bundle} match, and which one answers is only known once it is built"
+            ));
+        }
+    }
+
     fn decide(
         &mut self,
         bundle: &str,
@@ -457,14 +476,7 @@ impl Evaluator<'_> {
             };
             let matcher = self.proposed_matcher(bundle, &spec, &rows, cut, left_out);
             let r = self.ctx.eval_with(&matcher, value, qt);
-            // Only a build knows the order. An answer's check and a provider's scope use only whether
-            // a rewrite matches, which the order decides for a rewrite of a name to itself, or where
-            // one exception cancels another.
-            if stage == PreviewStage::Query && rewrite_undecided(&matcher, &rows, &r) {
-                self.incomplete(format!(
-                    "Several rewrite rules in the proposed bundle {bundle} match, and which one answers is only known once it is built"
-                ));
-            }
+            self.check_rewrite_order(bundle, stage, &matcher, &rows, &r);
             if let Some(row) = self
                 .ctx
                 .address_dependent(&matcher, value, qt)
