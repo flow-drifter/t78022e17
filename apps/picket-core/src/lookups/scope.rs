@@ -19,7 +19,7 @@
 //! Scope, as on the edge: the provider's and the attachment's `exclude_bundles` first (exclude
 //! wins), then their `include_bundles` (each list, when set, must hold the name).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use picket_api::edge_config::LookupAttachment;
@@ -105,6 +105,8 @@ struct Patterns {
     /// Its feeds' own exceptions.
     local: Option<LocalByFeed>,
     left_out: HashSet<usize>,
+    /// The patterns none of their feed's exceptions applies to ([`cuts`]).
+    cuts: HashMap<usize, String>,
     matcher: Option<Arc<BundleMatcher>>,
 }
 
@@ -178,6 +180,7 @@ pub fn in_bundle(
                     let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
                     let past = LeftOutRules::of(&view, c, local.as_ref())?;
                     let left_out = past.left_out(spec.purpose, &rows);
+                    let cuts = local.as_ref().map(|l| cuts(l, &rows)).unwrap_or_default();
                     let (feeds, p): (Vec<u32>, Vec<Rule>) =
                         rows.into_iter().map(|r| (r.order.position, r.rule)).unzip();
                     let matcher = (!p.is_empty()).then(|| {
@@ -185,6 +188,7 @@ pub fn in_bundle(
                             matcher_by_feed(spec.purpose, p.clone(), &feeds)
                                 .with_regex_budget(spec.pattern_budget)
                                 .with_rules_left_out(left_out.iter().copied())
+                                .with_cuts(cuts.clone())
                                 .with_public_suffix_list(crate::psl::rules_list()),
                         )
                     });
@@ -194,6 +198,7 @@ pub fn in_bundle(
                         past,
                         local,
                         left_out,
+                        cuts,
                         matcher,
                     })
                 }
@@ -235,12 +240,15 @@ pub fn in_bundle(
         m.match_dotted(name, &ctx)
     } else {
         let mut left_out = patterns.past.left_out(spec.purpose, &keyed);
-        left_out.extend(patterns.left_out.iter().map(|i| keyed.len().saturating_add(*i)));
-        let cut = patterns
+        let mut cut = patterns
             .local
             .as_ref()
             .map(|l| cuts(l, &keyed))
             .unwrap_or_default();
+        // The patterns follow the keyed rules.
+        let at = |i: &usize| keyed.len().saturating_add(*i);
+        left_out.extend(patterns.left_out.iter().map(at));
+        cut.extend(patterns.cuts.iter().map(|(i, text)| (at(i), text.clone())));
         let (mut feeds, mut rules): (Vec<u32>, Vec<Rule>) =
             keyed.into_iter().map(|r| (r.order.position, r.rule)).unzip();
         rules.extend(patterns.rules.iter().cloned());

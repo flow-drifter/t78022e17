@@ -423,6 +423,40 @@ async fn a_bundle_that_leaves_exceptions_out_is_no_lookup_exclusion() {
     assert_eq!(in_scope_bundle(&c, "nb", &names, true).await, [false; 2]);
 }
 
+/// None of the exceptions of a feed with more than 100,000 applies, those on its wildcards and
+/// regular expressions neither: a lookup scope holds the names the published bundle blocks, whether
+/// the patterns alone decide or a rule at the name's keys is there too. Another feed's still apply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_scope_leaves_out_pattern_exceptions_as_the_bundle_does() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let few = "|mixed.example^\n/^few\\.example$/\n@@/^few\\.example$/\n\
+               /^few\\.mixed\\.example$/\n@@/^few\\.mixed\\.example$/\n";
+    let mut many = String::from(
+        "/^wide\\.example$/\n@@/^wide\\.example$/\n\
+         /^wide\\.mixed\\.example$/\n@@/^wide\\.mixed\\.example$/\n",
+    );
+    for i in 0..100_000 {
+        many.push_str(&format!("@@||n{i}.test^\n"));
+    }
+    lists.set(&c, "few", few).await;
+    lists.set(&c, "many", &many).await;
+    bundle(&c, "sb", &[("few", "hot"), ("many", "hot")]).await;
+    let head = build(&c, "sb").await.unwrap();
+    let (b, pages, _) = load(&c, &head);
+    let names = [
+        "wide.example",
+        "wide.mixed.example",
+        "few.example",
+        "few.mixed.example",
+        "mixed.example",
+    ];
+    let published = [true, true, false, false, true];
+    let edge = names.map(|n| decide(&b, &pages, &Q::name(n)) == "block");
+    assert_eq!(edge, published);
+    assert_eq!(in_scope_bundle(&c, "sb", &names, false).await, published);
+}
+
 /// Two Adblock lists with an exception, a cancellation and an `$all` rule between them: one shared
 /// bundle in either feed order blocks what the two lists block in bundles of their own. A's
 /// exception and cancellation leave B's blocks alone and work once B's go, the target an exempt
