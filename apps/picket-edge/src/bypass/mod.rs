@@ -74,7 +74,8 @@ use picket_wire::{EdeOption, NameRef, Query, Transport, WireName};
 
 use crate::allows::{AllowsStore, StoredAllow};
 use crate::clock::Clock;
-use crate::dns::interfaces::{Interfaces, LocalMembership};
+use crate::dns::assigned::with_awaited_networks;
+use crate::dns::interfaces::{Interfaces, LocalMembership, Snapshot, Table};
 use crate::dns::profiles::DeviceKey;
 use crate::dns::runtime::{DnsRuntime, ProfileRt, bounds};
 use crate::dns::{BlockNote, RecentBlocks};
@@ -139,7 +140,8 @@ pub struct Bypass {
     /// At least one IP allow source expansion was skipped while policy was inactive or
     /// local-address membership was uncertain (truncated, stale, or never loaded): bounded O(1)
     /// marker so `run_rechecks` runs a `Scope::CatchUp` once clock, policy, and a fresh complete
-    /// interface table are ready.
+    /// interface table are ready. Also set while an allow waits for its device's network to get
+    /// its address.
     deferred_expansion: AtomicBool,
     /// At least one IP allow source expansion failed due to temporary firewall helper
     /// unavailability/capacity while the helper was needed: bounded O(1) marker storing the
@@ -551,6 +553,7 @@ struct Governing {
 fn governing(
     edge: &Edge,
     active: &crate::edge::ActiveState,
+    ifs: &Snapshot,
     rt: &DnsRuntime,
     key: &DeviceKey,
     addrs: &[Scoped],
@@ -571,7 +574,7 @@ fn governing(
     }
     let mut out = Governing::default();
     for &(a, link) in addrs {
-        match crate::dns::assigned::ordinary_profile_in(edge, active, rt, a, link, *mac)
+        match crate::dns::assigned::ordinary_profile_in(edge, active, ifs, rt, a, link, *mac)
             .and_then(|p| rt.profile(&p))
         {
             Some(pr) => {
@@ -595,6 +598,7 @@ fn governing(
 fn allow_profiles(
     edge: &Edge,
     active: &crate::edge::ActiveState,
+    ifs: &Snapshot,
     rt: &DnsRuntime,
     key: &DeviceKey,
     addrs: &[Scoped],
@@ -612,7 +616,7 @@ fn allow_profiles(
     };
     if let Some(p) = profile {
         let ok = matches!(key, DeviceKey::Mac(m)
-            if addrs.iter().any(|&(ip, l)| crate::dns::assigned::authorised_in(edge, active, rt, ip, l, *m, p)));
+            if addrs.iter().any(|&(ip, l)| crate::dns::assigned::authorised_in(edge, active, ifs, rt, ip, l, *m, p)));
         if !ok {
             return Err("this device may not use the block's profile");
         }
@@ -680,6 +684,7 @@ fn secs_left(end: Timestamp, now: Timestamp) -> Option<u64> {
 fn evaluate_allow_policy(
     edge: &Edge,
     active: &crate::edge::ActiveState,
+    ifs: &Snapshot,
     rt: &DnsRuntime,
     a: &StoredAllow,
     key: &DeviceKey,
@@ -714,12 +719,13 @@ fn evaluate_allow_policy(
     } else {
         src.map(|ip| (ip, None)).into_iter().collect()
     };
-    let gov = governing(edge, active, rt, key, &gov_addrs);
+    let gov = governing(edge, active, ifs, rt, key, &gov_addrs);
     // A DNS allow holds only while its device may still use the profile
     // it was made under, at one of its addresses (#729).
     let lim = allow_profiles(
         edge,
         active,
+        ifs,
         rt,
         key,
         &gov_addrs,
@@ -1366,6 +1372,7 @@ impl Bypass {
         let profs = allow_profiles(
             edge,
             live_active,
+            &edge.dns.interfaces.snapshot(),
             live_rt,
             key,
             live_addrs,
@@ -1519,7 +1526,14 @@ impl Bypass {
         };
         let check_now = self.now();
         let live_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some(src));
-        let live_gov = governing(edge, &live_active, &live_rt, key, &live_addrs);
+        let live_gov = governing(
+            edge,
+            &live_active,
+            &edge.dns.interfaces.snapshot(),
+            &live_rt,
+            key,
+            &live_addrs,
+        );
         for (p, &entry) in plans.iter_mut().zip(plan_entries) {
             let (a, prev): (&mut StoredAllow, Option<&StoredAllow>) = match p {
                 Plan::Create(a) => (a, None),
@@ -1639,6 +1653,7 @@ impl Bypass {
         let profs = allow_profiles(
             ctx.edge,
             ctx.active_state,
+            &ctx.edge.dns.interfaces.snapshot(),
             ctx.rt,
             ctx.key,
             ctx.gov_addrs,
@@ -2004,7 +2019,14 @@ impl Bypass {
             .filter(|a| a.device == text && a.expires_at > now)
             .collect();
         let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
-        let gov = governing(edge, &active_state, rt, key, &gov_addrs);
+        let gov = governing(
+            edge,
+            &active_state,
+            &edge.dns.interfaces.snapshot(),
+            rt,
+            key,
+            &gov_addrs,
+        );
         let device_name = device.log_name();
         let plan_ctx = EntryPlanCtx {
             edge,
@@ -2147,10 +2169,12 @@ impl Bypass {
         }
         let text = key.text();
         let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, link)));
-        let gov = governing(edge, active_state, rt, &key, &addrs);
+        let ifs = edge.dns.interfaces.snapshot();
+        let gov = governing(edge, active_state, &ifs, rt, &key, &addrs);
         let Ok(profs) = allow_profiles(
             edge,
             active_state,
+            &ifs,
             rt,
             &key,
             &addrs,
@@ -2443,6 +2467,16 @@ impl Bypass {
         }
     }
 
+    /// Has the next complete interface table run a catch-up, for an allow `judged` couldn't decide.
+    /// Judging that table again tells nothing new, so only one read meanwhile wakes the re-checks
+    /// now.
+    fn defer_to_next_table(&self, edge: &Edge, judged: &Arc<Table>) {
+        self.deferred_expansion.store(true, Ordering::SeqCst);
+        if !Arc::ptr_eq(edge.dns.interfaces.snapshot().last_table(), judged) {
+            self.deferred_retry.notify_one();
+        }
+    }
+
     fn record_deferred_helper_expansion(&self, edge: &Edge, seen_epoch: u64) {
         let earliest = {
             let mut g = self.deferred_helper_epoch();
@@ -2584,6 +2618,7 @@ impl Bypass {
             let (_, Some(lim)) = evaluate_allow_policy(
                 edge,
                 &live_active,
+                &edge.dns.interfaces.snapshot(),
                 &live_rt,
                 allow,
                 key,
@@ -2772,7 +2807,18 @@ impl Bypass {
         };
         let post_snap = edge.neighbours.snapshot();
         let revoked = outcomes.policy_disabled
-            || match evaluate_allow_policy(edge, &post_active, &post_rt, n, key, Some(mac), src, &post_snap).1
+            || match evaluate_allow_policy(
+                edge,
+                &post_active,
+                &edge.dns.interfaces.snapshot(),
+                &post_rt,
+                n,
+                key,
+                Some(mac),
+                src,
+                &post_snap,
+            )
+            .1
             {
                 None => true,
                 Some(post_lim) => {
@@ -2963,7 +3009,18 @@ impl Bypass {
         };
         let src = changes[pos].0.source_addr.parse::<IpAddr>().ok();
         let lim = Self::device_key_and_mac(&changes[pos].0.device).and_then(|(key, mac)| {
-            evaluate_allow_policy(edge, live_active, live_rt, &changes[pos].0, &key, mac, src, snap).1
+            evaluate_allow_policy(
+                edge,
+                live_active,
+                &edge.dns.interfaces.snapshot(),
+                live_rt,
+                &changes[pos].0,
+                &key,
+                mac,
+                src,
+                snap,
+            )
+            .1
         });
         let Some(lim) = lim else {
             Self::drop_invalidated_provisional(edge, p, changes, granted);
@@ -3142,26 +3199,47 @@ impl Bypass {
         let src = a.source_addr.parse::<IpAddr>().ok();
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held_in(&active);
-        // Looked up before the allow is judged: the first interface read can land meanwhile.
-        let no_links = edge.dns.interfaces.snapshot().last_table().addrs.is_empty();
-        let (current, lim) = evaluate_allow_policy(edge, &active, &rt, &a, &key, mac, src, &snap);
-        drop(active);
+        let (ifs, seen) = edge.dns.interfaces.snapshot_and_seen();
+        let judge =
+            |ifs: &Snapshot| evaluate_allow_policy(edge, &active, ifs, &rt, &a, &key, mac, src, &snap);
+        let (current, lim) = judge(&ifs);
         let Some(l) = lim else {
             // A device is judged by its MAC on its link. With no neighbour entry of its own (it is
             // asleep or away, or the table isn't read yet) or no interface known at all (a restart)
-            // it can't: the allow waits for the device's own neighbour event, or its end. Its
-            // queries are refused meanwhile. Without an assignment that grants, every allow ends.
+            // it can't: the allow waits for the device's own neighbour event, or its end. So does
+            // one the assignment permits, once its device's network has the address it lacked in
+            // every table so far. Its queries are refused meanwhile. Without an assignment that
+            // grants, every allow ends.
+            let no_links = ifs.last_table().addrs.is_empty();
+            let awaited = || {
+                let was: Vec<IpAddr> = a
+                    .addresses
+                    .iter()
+                    .filter_map(|x| x.parse().ok())
+                    .chain(src)
+                    .collect();
+                let owned = policy_addrs(&snap, &key, None);
+                held.as_ref()
+                    .and_then(|h| with_awaited_networks(&ifs, &seen, &h.assignment, &owned, &was))
+                    .is_some_and(|next| judge(&next).1.is_some())
+            };
             let unseen =
                 |m| !snap.by_mac.contains_key(&m) || !edge.neighbours.snapshot().by_mac.contains_key(&m);
-            if mac.is_some_and(|m| no_links || unseen(m)) && crate::assignment::in_use(edge).is_some() {
-                if no_links {
-                    self.record_deferred_expansion(edge);
+            if let Some(m) = mac
+                && crate::assignment::in_use(edge).is_some()
+            {
+                if no_links || awaited() {
+                    self.defer_to_next_table(edge, ifs.last_table());
+                    return true;
                 }
-                return true;
+                if unseen(m) {
+                    return true;
+                }
             }
             acc.revoke.push(a);
             return true;
         };
+        drop(active);
         let mut n = a.clone();
         let mut expanded = false;
         let max_end = ends_by(now, l.max_duration);
@@ -3291,8 +3369,17 @@ impl Bypass {
         let snap = edge.neighbours.snapshot();
         let held = edge.assignment.held_in(&active);
         // An allow the policy no longer permits is left to the re-check that follows the change.
-        let (current, Some(lim)) = evaluate_allow_policy(edge, &active, &rt, &a, &key, Some(mac), src, &snap)
-        else {
+        let (current, Some(lim)) = evaluate_allow_policy(
+            edge,
+            &active,
+            &edge.dns.interfaces.snapshot(),
+            &rt,
+            &a,
+            &key,
+            Some(mac),
+            src,
+            &snap,
+        ) else {
             return true;
         };
         drop(active);
@@ -9777,6 +9864,202 @@ pub(crate) mod tests {
         );
     }
 
+    /// The LAN of `br0_table`, and an IoT network no table here has.
+    fn lan_and_iot(lan: Option<&str>, iot: Option<&str>) -> picket_api::unifi::Assignment {
+        let net = |id: &str, subnet: &str, profile: Option<&str>| picket_api::unifi::NetworkAssignment {
+            id: id.into(),
+            subnets: vec![subnet.into()],
+            profile: profile.map(Into::into),
+            ..Default::default()
+        };
+        picket_api::unifi::Assignment {
+            site: "default".into(),
+            generation: crate::testkit::GENERATION.into(),
+            adoption_known: true,
+            networks: vec![
+                net("lan", "192.168.1.1/24", lan),
+                net("iot", "192.168.20.1/24", iot),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Loopback, and what `on_br0` adds.
+    fn table_without_br0(on_br0: &[&str]) -> crate::dns::interfaces::Table {
+        let mut t = crate::testkit::link_table("lo");
+        t.names.insert(2, Arc::from("br0"));
+        for n in on_br0 {
+            let n: ipnet::IpNet = n.parse().unwrap();
+            t.addrs.insert(n.addr(), 2);
+            t.nets.push((n.trunc(), 2));
+        }
+        t
+    }
+
+    /// An allow of `aa:bb:cc:dd:ee:41`, made at 192.168.1.10 under `lan`.
+    fn waiting_allow(kind: AllowKind) -> StoredAllow {
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        let ip = kind == AllowKind::Ip;
+        StoredAllow {
+            allow_id: "a-000000000041".into(),
+            kind,
+            device: "aa:bb:cc:dd:ee:41".into(),
+            device_name: None,
+            source_addr: "192.168.1.10".into(),
+            target: if ip { "93.184.216.41" } else { "keep.example" }.into(),
+            subdomains: None,
+            block_id: None,
+            profile: (!ip).then(|| "lan".into()),
+            block_time: None,
+            block_ttl: None,
+            addresses: if ip { vec!["192.168.1.10".into()] } else { vec![] },
+            created_at: now,
+            expires_at: now + SignedDuration::from_secs(1800),
+            extra: Default::default(),
+        }
+    }
+
+    /// Whether an allow of `kind` outlives a re-check of its device, seen at `at` on br0, under
+    /// `a`, once `tables` were read.
+    async fn outlives_recheck(
+        kind: AllowKind,
+        a: picket_api::unifi::Assignment,
+        at: &[&str],
+        tables: Vec<crate::dns::interfaces::Table>,
+    ) -> bool {
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+        crate::testkit::hold(&edge, a, CONFIG);
+        for t in tables {
+            edge.dns.interfaces.set(t);
+        }
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let seen: Vec<_> = at.iter().map(|ip| (ip.parse().unwrap(), mac, 2)).collect();
+        edge.neighbours.replace_on(&seen);
+        edge.allows.upsert(waiting_allow(kind)).unwrap();
+        bypass.recheck_all(&edge).await;
+        !edge.allows.list().is_empty()
+    }
+
+    /// An allow its assignment permits waits while its device's network has no address yet, whatever
+    /// else the table holds: also when only a link-local address or one of a delegated prefix is
+    /// known (#1920).
+    #[tokio::test]
+    async fn an_allow_waits_for_its_networks_first_address() {
+        for kind in [AllowKind::Dns, AllowKind::Ip] {
+            for at in [
+                &["192.168.1.10"][..],
+                &["fe80::10"],
+                &["192.168.1.10", "fe80::10"],
+                &["192.168.1.10", "fe80::10", "2001:db8:1::10"],
+            ] {
+                for on_br0 in [&[][..], &["fe80::1/64"]] {
+                    let mut a = lan_and_iot(Some("lan"), None);
+                    a.networks[0].ipv6_pd = true;
+                    let kept = outlives_recheck(kind, a, at, vec![table_without_br0(on_br0)]).await;
+                    assert!(kept, "{kind:?} at {at:?}, br0 with {on_br0:?}");
+                }
+            }
+        }
+    }
+
+    /// Only an allow the assignment permits waits, and only for a network whose address was in no
+    /// table yet.
+    #[tokio::test]
+    async fn an_allow_that_is_not_waiting_for_its_network_ends() {
+        let lan = || lan_and_iot(Some("lan"), None);
+        let early = || table_without_br0(&[]);
+        for kind in [AllowKind::Dns, AllowKind::Ip] {
+            for (why, a, at, tables) in [
+                (
+                    "the network's address went away",
+                    lan(),
+                    "192.168.1.10",
+                    vec![br0_table(), early()],
+                ),
+                (
+                    "the network has no profile now",
+                    lan_and_iot(None, None),
+                    "192.168.1.10",
+                    vec![early()],
+                ),
+                (
+                    "the device is on a network that gives it nothing",
+                    lan(),
+                    "192.168.20.10",
+                    vec![early()],
+                ),
+                (
+                    "no network has the address",
+                    lan(),
+                    "192.168.30.10",
+                    vec![early()],
+                ),
+                (
+                    "the link has another network's address",
+                    lan(),
+                    "192.168.1.10",
+                    vec![table_without_br0(&["192.168.30.1/24"])],
+                ),
+            ] {
+                assert!(!outlives_recheck(kind, a, &[at], tables).await, "{kind:?}: {why}");
+            }
+        }
+    }
+
+    /// The re-check task judges a waiting allow once for each table read, not in a loop, and ends
+    /// it when the network's address shows the device may no longer use the profile.
+    #[tokio::test]
+    async fn a_waiting_allow_is_judged_by_each_new_table_without_a_busy_loop() {
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
+        crate::testkit::hold(&edge, lan_and_iot(Some("lan"), None), CONFIG);
+        edge.dns.interfaces.set(table_without_br0(&[]));
+        edge.allows.upsert(waiting_allow(AllowKind::Dns)).unwrap();
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:41").unwrap();
+        let catch_ups = |n: u64| {
+            let bypass = Arc::clone(&bypass);
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while bypass.catchups_completed.load(Ordering::SeqCst) < n {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("the catch-up runs");
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(bypass.catchups_completed.load(Ordering::SeqCst), n);
+            }
+        };
+        let task = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        catch_ups(1).await;
+
+        // The device is seen, by its own neighbour event.
+        edge.neighbours
+            .replace_on(&on_br0(&[("192.168.1.10".parse().unwrap(), mac)]));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !bypass.deferred_expansion.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the allow waits");
+        catch_ups(1).await;
+        edge.dns.interfaces.set(table_without_br0(&[]));
+        catch_ups(2).await;
+        assert_eq!(edge.allows.list().len(), 1);
+
+        // The network's address comes: the allow is judged for good.
+        edge.dns.interfaces.set(br0_table());
+        catch_ups(3).await;
+        assert_eq!(edge.allows.list().len(), 1);
+        assert!(!bypass.deferred_expansion.load(Ordering::SeqCst));
+        crate::testkit::hold(&edge, lan_and_iot(None, None), CONFIG);
+        bypass.recheck_all(&edge).await;
+        assert!(edge.allows.list().is_empty());
+        task.abort();
+    }
+
     #[tokio::test]
     async fn other_profiles_cached_block_does_not_cause_too_short() {
         use crate::dns::BlockSource;
@@ -10135,7 +10418,7 @@ pub(crate) mod tests {
         let active = edge.active();
         let addrs: Vec<Scoped> = vec![(ip_restrictive, Some(2)), (ip_none_net, Some(3))];
         let key = DeviceKey::Mac(mac1);
-        let gov = governing(&edge, &active, &rt, &key, &addrs);
+        let gov = governing(&edge, &active, &edge.dns.interfaces.snapshot(), &rt, &key, &addrs);
         assert!(!gov.missing_identity);
         assert!(gov.any_missing_ordinary, "net-none lacks an ordinary profile");
         assert!(
@@ -10145,6 +10428,7 @@ pub(crate) mod tests {
         let profs = allow_profiles(
             &edge,
             &active,
+            &edge.dns.interfaces.snapshot(),
             &rt,
             &key,
             &addrs,

@@ -77,6 +77,9 @@ const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MAPPING_AGE: Duration = Duration::from_secs(35);
 const MAX_ENTRIES: usize = 4096;
 
+/// Local addresses remembered across table reads ([`SeenAddrs`]).
+const MAX_SEEN: usize = 4 * MAX_ENTRIES;
+
 enum Monotonic {
     Std(Instant),
     #[cfg(test)]
@@ -270,7 +273,34 @@ pub struct Snapshot {
     simulated: bool,
 }
 
+/// The local addresses any table read so far had, for telling a network whose address isn't
+/// configured yet from one that is gone.
+#[derive(Clone, Debug, Default)]
+pub struct SeenAddrs(HashSet<IpAddr>);
+
+impl SeenAddrs {
+    /// Whether `ip` was local at some read. Once [`MAX_SEEN`] are remembered, any may have been.
+    pub fn contains(&self, ip: &IpAddr) -> bool {
+        self.0.len() >= MAX_SEEN || self.0.contains(ip)
+    }
+
+    /// Remembers the addresses of `table`.
+    fn note(this: &mut Arc<Self>, table: &Table) {
+        if table.addrs.keys().any(|ip| !this.contains(ip)) {
+            Arc::make_mut(this).0.extend(table.addrs.keys());
+        }
+    }
+}
+
 impl Snapshot {
+    /// This snapshot with `table` in place of its own: what holds once `table` is read.
+    pub(crate) fn with_table(&self, table: Table) -> Self {
+        Self {
+            table: Arc::new(table),
+            ..*self
+        }
+    }
+
     /// True when this snapshot reflects a current, unexpired successful refresh.
     pub fn available(&self) -> bool {
         self.fresh
@@ -339,7 +369,7 @@ impl Snapshot {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Table {
     pub names: HashMap<u32, Arc<str>>,
     /// Each local address and the interface it is configured on: the last one read where it is
@@ -491,6 +521,8 @@ struct State {
     local_addrs_truncated: bool,
     /// The table last read, kept when a later read fails.
     table: Arc<Table>,
+    /// The local addresses of every table read.
+    seen: Arc<SeenAddrs>,
     /// The inventory last read (`None` until the first read, successful or not). Its `available`
     /// says whether the last read succeeded.
     report: Option<InterfaceReport>,
@@ -569,6 +601,7 @@ impl State {
             Some(now_ms.saturating_add(picket_api::duration::as_millis_u64(MAX_MAPPING_AGE)));
         self.last_attempt_ms = Some(now_ms);
         self.local_addrs_truncated = local_addrs_truncated;
+        SeenAddrs::note(&mut self.seen, &table);
         (std::mem::replace(&mut self.table, table), changed)
     }
 }
@@ -780,7 +813,16 @@ impl Interfaces {
     /// One consistent view of the table and whether it holds, for a decision that looks twice
     /// (the UDP source check, then the arrival interface).
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_of(&self.read())
+    }
+
+    /// [`Self::snapshot`] with every local address read up to it.
+    pub fn snapshot_and_seen(&self) -> (Snapshot, Arc<SeenAddrs>) {
         let st = self.read();
+        (self.snapshot_of(&st), Arc::clone(&st.seen))
+    }
+
+    fn snapshot_of(&self, st: &State) -> Snapshot {
         Snapshot {
             fresh: st.is_fresh(self.clock.elapsed_ms()),
             local_addrs_truncated: st.local_addrs_truncated,
