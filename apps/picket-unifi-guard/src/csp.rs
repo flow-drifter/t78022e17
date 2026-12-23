@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
@@ -63,21 +63,28 @@ impl Default for SystemNginx {
     }
 }
 
+/// Runs `nginx` with `args`; a failed exit is an error carrying its stderr.
+fn run_nginx(args: &[&str]) -> Result<Output> {
+    let cmd = format!("nginx {}", args.join(" "));
+    let out = system_command("nginx")
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed executing `{cmd}`"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("`{cmd}` failed ({}): {}", out.status, stderr.trim());
+    }
+    Ok(out)
+}
+
 impl NginxControl for SystemNginx {
     fn is_running(&self) -> bool {
         nginx_pid_is_alive(&self.pid_path)
     }
 
     fn version(&self) -> Result<(u32, u32, u32)> {
-        let out = system_command("nginx")
-            .arg("-v")
-            .stdin(Stdio::null())
-            .output()
-            .context("failed executing `nginx -v`")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("`nginx -v` failed ({}): {}", out.status, stderr.trim());
-        }
+        let out = run_nginx(&["-v"])?;
         let combined = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stderr),
@@ -88,15 +95,7 @@ impl NginxControl for SystemNginx {
     }
 
     fn supports_sub_filter(&self) -> Result<bool> {
-        let out = system_command("nginx")
-            .arg("-V")
-            .stdin(Stdio::null())
-            .output()
-            .context("failed executing `nginx -V`")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("`nginx -V` failed ({}): {}", out.status, stderr.trim());
-        }
+        let out = run_nginx(&["-V"])?;
         let combined = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stderr),
@@ -106,29 +105,11 @@ impl NginxControl for SystemNginx {
     }
 
     fn test_config(&self) -> Result<()> {
-        let out = system_command("nginx")
-            .arg("-t")
-            .stdin(Stdio::null())
-            .output()
-            .context("failed executing `nginx -t`")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("`nginx -t` failed ({}): {}", out.status, stderr.trim());
-        }
-        Ok(())
+        run_nginx(&["-t"]).map(drop)
     }
 
     fn reload(&self) -> Result<()> {
-        let out = system_command("nginx")
-            .args(["-s", "reload"])
-            .stdin(Stdio::null())
-            .output()
-            .context("failed executing `nginx -s reload`")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            bail!("`nginx -s reload` failed ({}): {}", out.status, stderr.trim());
-        }
-        Ok(())
+        run_nginx(&["-s", "reload"]).map(drop)
     }
 }
 
