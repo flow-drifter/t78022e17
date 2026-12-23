@@ -11,9 +11,10 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use picket_rules::mem::{alloc_bytes, vec_bytes};
+use picket_rules::order::MatchOrder;
 use picket_rules::rule::RichRule;
 
-use super::{MAX_RICH_MEMORY, MAX_RULES, MAX_SET_ELEMENTS, MAX_SETS, rich_rule_heap_bytes};
+use super::{MAX_RICH_MEMORY, MAX_RULES, MAX_SET_ELEMENTS, MAX_SETS, RichBuilder, rich_rule_heap_bytes};
 use smallvec::SmallVec;
 
 /// What is kept free for the entity table: more than eight entities of the whole public suffix list
@@ -156,9 +157,9 @@ impl<K: Ord + Clone> RichAdmission<K> {
         }
     }
 
-    /// Notes `rule` as one with conditions of its own at `name`, for the set it is in. A block that is
-    /// a rule only for its exclusions isn't noted: finding those at a name means reading every block,
-    /// and it takes several feeds made for it to have many sets with them.
+    /// Notes `rule` as one at `name`, for the set it is in. A block that is a rule only for its
+    /// exclusions is noted only at a name with a rule that has conditions of its own
+    /// ([`crate::compile::exclusions_at`]): finding every other means reading every block.
     pub fn note(&mut self, name: &str, by_address: bool, rule: &RichRule) {
         let (name, rule) = (hash_of((name, by_address)), hash_of(rule));
         let rules = self.names.entry(name).or_default();
@@ -182,7 +183,7 @@ impl<K: Ord + Clone> RichAdmission<K> {
     /// True when the sets of the rules noted may not all fit, or some rule doesn't. Each rule noted is
     /// then to be offered again with [`Self::offer_shared`].
     pub fn needs_shared(&self) -> bool {
-        self.cut.is_some() || !self.has_room_for(std::iter::empty())
+        self.cut.is_some() || !self.has_room_for(std::iter::empty(), 0, 0)
     }
 
     /// Takes in that the rule at `at` is one of those noted at `name`. One of a set of several takes
@@ -194,6 +195,47 @@ impl<K: Ord + Clone> RichAdmission<K> {
             self.shared.insert((at.clone(), by_address));
             self.make_fit();
         }
+    }
+
+    /// True when `rich.json` can't be written with the rules and sets noted, though none of the rest is in
+    /// it: [`Self::needs_shared`] leaves room to spare, so a bundle past that may still build. An entity's
+    /// names aren't known here, so rules that name one don't count. Nor does a name with as many rules as are
+    /// noted: which ones those are depends on the order they came in.
+    pub fn is_refused(&self) -> bool {
+        let noted: HashSet<u64> = self.names.values().flatten().copied().collect();
+        let mut out = RichBuilder::new();
+        let mut ids: HashMap<u64, u32> = HashMap::new();
+        let held = self.held.values().map(|r| (hash_of(r), r));
+        for (hash, r) in held.filter(|(hash, r)| noted.contains(hash) && !names_entity(r)) {
+            let id = u32::try_from(out.rules.len()).unwrap_or(u32::MAX);
+            // An order that whoever asks gives a rewrite alike, whatever its own.
+            let order = r.order.map(|_| MatchOrder { gram: None, seq: id });
+            out.rules.push(RichRule {
+                order,
+                ..RichRule::clone(r)
+            });
+            ids.insert(hash, id);
+        }
+        let mut sets: BTreeSet<Vec<u32>> = BTreeSet::new();
+        let mut elements = 0usize;
+        for rules in self.names.values().filter(|rules| rules.len() < MAX_NOTED) {
+            let mut set: Vec<u32> = rules.iter().filter_map(|r| ids.get(r).copied()).collect();
+            set.sort_unstable();
+            let len = set.len();
+            if len > 0 && sets.insert(set) {
+                elements = elements.saturating_add(len);
+            }
+            if sets.len() > MAX_SETS || elements > MAX_SET_ELEMENTS {
+                return true;
+            }
+        }
+        out.sets = sets.into_iter().collect();
+        out.to_bytes().is_err()
+    }
+
+    /// True when some rule is left out.
+    pub fn is_cut(&self) -> bool {
+        self.cut.is_some()
     }
 
     fn is_past(&self, at: &K) -> bool {
@@ -227,12 +269,24 @@ impl<K: Ord + Clone> RichAdmission<K> {
     }
 
     /// True when everything fits as it is with the sets of the rules noted, and `rules` would too,
-    /// wherever they are.
-    pub fn has_room_for(&self, rules: impl Iterator<Item = RichRule>) -> bool {
+    /// wherever they are, with `names` more sets that each hold up to `each` more rules.
+    pub fn has_room_for(&self, rules: impl Iterator<Item = RichRule>, names: usize, each: usize) -> bool {
         let (sets, elements) = self.sets();
+        // Such a set also holds the rules noted at its name, which may be too many to compare then.
+        let (noted, most) = if names == 0 {
+            (elements, 0)
+        } else {
+            let noted = self.names.values().map(SmallVec::len);
+            noted.fold((0usize, 0usize), |(all, most), n| {
+                (all.saturating_add(n), most.max(n.saturating_add(each)))
+            })
+        };
+        let sets = sets.saturating_add(names);
+        let elements = noted.saturating_add(names.saturating_mul(each));
         let (mut n, mut heap) = (self.held.len(), self.heap);
         self.cut.is_none()
             && !self.crowded
+            && most <= MAX_NOTED
             && elements <= MAX_SET_ELEMENTS / 2
             && fits(n, heap, sets)
             && rules.into_iter().all(|r| {
@@ -251,12 +305,11 @@ impl<K: Ord + Clone> RichAdmission<K> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{RichBuilder, RichError};
+    use super::super::RichError;
     use super::*;
     use picket_rules::Flags;
     use picket_rules::entity::EntityExpander;
     use picket_rules::name::RuleName;
-    use picket_rules::order::MatchOrder;
     use picket_rules::psl::PublicSuffixList;
 
     /// Rule `i` of a list of rewrites (`names` 0), or of blocks with `names` exclusions each.
@@ -390,6 +443,42 @@ mod tests {
         }
         assert!(!a.needs_shared());
         assert_eq!(a.cut(), None);
+    }
+
+    /// A bundle filled to its last set is written, whatever the order of the rules at two names with the
+    /// same ones, more than are noted. One set more is refused.
+    #[test]
+    fn a_crowded_name_refuses_nothing() {
+        let rules: Vec<RichRule> = (0..1_025).map(|i| rule(i, 0)).collect();
+        let mut a = RichAdmission::<u32>::default();
+        for (at, r) in (0..).zip(&rules) {
+            a.offer(&at, false, r);
+        }
+        let pairs = (0..512).flat_map(|i| (512..1_024).map(move |j| [i, j]));
+        for (n, pair) in pairs.take(MAX_SETS - 1).enumerate() {
+            pair.iter()
+                .for_each(|&i| a.note(&n.to_string(), false, &rules[i]));
+        }
+        rules.iter().for_each(|r| a.note("one", false, r));
+        rules.iter().rev().for_each(|r| a.note("other", false, r));
+        assert!(!a.is_refused());
+        for i in 0..2 {
+            rules[i..i + 3]
+                .iter()
+                .for_each(|r| a.note(&format!("more{i}"), false, r));
+        }
+        assert!(a.is_refused());
+    }
+
+    /// A name that more rules may make crowded has no room for them.
+    #[test]
+    fn a_name_nearly_crowded_has_no_room() {
+        let mut a = RichAdmission::<u32>::default();
+        for i in 0..1_024 {
+            a.note("crowd", false, &rule(i, 0));
+        }
+        assert!(!a.needs_shared());
+        assert!(!a.has_room_for(std::iter::empty(), 1, 1));
     }
 
     #[test]
