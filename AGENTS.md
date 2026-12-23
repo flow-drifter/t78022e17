@@ -86,8 +86,9 @@ finding yourself; don't wait for a human. Verify it against the code first, then
   - Don't write to a file or table that a running core or edge also writes.
   - Let the server under test bind port 0, or hold the port until it is needed.
   - Use a fixed or manual time, not the real clock.
-- `scripts/check-flaky-patterns.py` fails CI on a new sleep, real-clock read or released port in a
-  test. Fix the test. Only where the use is right, give the reason: `// flaky-ok: <reason>`.
+- `scripts/check-flaky-patterns.py` fails CI on a new sleep, real-clock read, released port or
+  blocking `TestServer` handler in a test. Fix the test. Only where the use is right, give the
+  reason: `// flaky-ok: <reason>`.
 - When a test fails now and then, find the cause before changing it. It may be a race in the
   product: fix that there. Don't add retries or a longer timeout to hide it.
 - Name the cause in the pull request, search the other tests for the same pattern and fix those too,

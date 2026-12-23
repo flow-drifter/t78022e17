@@ -7,6 +7,8 @@
   `check-core-test-sleeps.py` allows them none.
 - `rust-clock`: a read of the real clock in a Core integration test, which can cross an hour or a
   day between two steps.
+- `rust-blocking-handler`: a blocking wait in a `TestServer` handler. It runs on a worker of the
+  test's runtime; with that worker blocked, there may be nobody left to poll the runtime's I/O.
 - `ui-sleep`: a fixed wait in a UI or browser extension test.
 - `ui-clock`: a read of the clock in a UI or browser extension unit test.
 
@@ -71,6 +73,13 @@ PATTERNS = {
         ("apps/picket-core/tests/**/*.rs",),
         re.compile(r"\b(?:Timestamp|SystemTime)::now\s*\("),
         "start core on a ManualTime (start_core_at) and use its time, or a fixed time",
+    ),
+    "rust-blocking-handler": Pattern(
+        ("apps/**/*.rs", "crates/**/*.rs"),
+        # A handler is a plain closure, so the call's own `.await` is the first one after it.
+        re.compile(r"\bTestServer::start\s*\((?:(?!\.await\b).)*?"
+                   r"(?:\brecv\s*\(\s*\)|\brecv_timeout\s*\(|\bsleep\s*\()", re.DOTALL),
+        "hold the reply with Reply::held, or with a ReplyBody that waits",
     ),
     "ui-sleep": Pattern(
         (*UI_UNIT, "browser-extension/test/**/*.spec.ts", "ui/**/*.test.mjs", "ui/console/verify*.mjs"),

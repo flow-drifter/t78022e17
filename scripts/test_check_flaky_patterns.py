@@ -33,6 +33,15 @@ class Patterns(unittest.TestCase):
         self.assertEqual(lines("rust-clock", "let t = jiff::Timestamp::now();"), [1])
         self.assertEqual(lines("rust-clock", "let t = c.state.clock.now();"), [])
 
+    def test_a_blocking_handler(self):
+        def server(handler: str) -> str:
+            return f"let s = TestServer::start(&[HOST], move |_| {{\n  {handler}\n}})\n.await;\n"
+
+        for wait in ("rx.lock().unwrap().recv().unwrap();", "rx.recv_timeout(d).ok();", "thread::sleep(d);"):
+            self.assertEqual(lines("rust-blocking-handler", server(wait)), [1], wait)
+        held = server('Reply::ok("a").held(&release)') + "rx.recv_timeout(d).unwrap();"
+        self.assertEqual(lines("rust-blocking-handler", held), [])
+
     def test_ui_sleeps_are_not_deadlines(self):
         for src in (
             "await page.waitForTimeout(100);",
