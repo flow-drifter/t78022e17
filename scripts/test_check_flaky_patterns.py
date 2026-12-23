@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Tests for check-flaky-patterns.py."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("check", HERE / "check-flaky-patterns.py")
+check = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check)
+
+
+def lines(name: str, src: str) -> list[int]:
+    return check.hits(check.PATTERNS[name], src, name.startswith("r"))
+
+
+class Patterns(unittest.TestCase):
+    def test_a_released_port(self):
+        dropped = 'let p = TcpListener::bind("127.0.0.1:0")\n  .unwrap().local_addr().unwrap().port();'
+        self.assertEqual(lines("released-port", dropped), [1])
+        soon = "let p = l.local_addr().unwrap().port();\ndrop(l);"
+        self.assertEqual(lines("released-port", soon), [1])
+        held = 'let l = TcpListener::bind("127.0.0.1:0").unwrap(); let p = l.local_addr().unwrap().port();'
+        self.assertEqual(lines("released-port", held), [])
+
+    def test_rust_sleeps_and_clocks(self):
+        self.assertEqual(lines("rust-sleep", "// sleep(d)\ntokio::time::sleep(d).await;"), [2])
+        self.assertEqual(lines("rust-clock", "let t = jiff::Timestamp::now();"), [1])
+        self.assertEqual(lines("rust-clock", "let t = c.state.clock.now();"), [])
+
+    def test_ui_sleeps_are_not_deadlines(self):
+        for src in (
+            "await page.waitForTimeout(100);",
+            "await new Promise((r) => setTimeout(r, 100));",
+            "await new Promise<void>((resolve) => { setTimeout(resolve, 5); });",
+        ):
+            self.assertEqual(lines("ui-sleep", src), [1], src)
+        self.assertEqual(lines("ui-sleep", "const timer = setTimeout(() => fail(), 5_000);"), [])
+
+    def test_ui_clock(self):
+        self.assertEqual(lines("ui-clock", "const t = Date.now();"), [1])
+        self.assertEqual(lines("ui-clock", "// not Date.now()\nconst t = new Date(0);"), [])
+
+    def test_a_reason_allows_a_use(self):
+        self.assertEqual(lines("rust-sleep", "// flaky-ok: paces the load\nsleep(d);"), [])
+        self.assertEqual(lines("rust-sleep", "sleep(d); // flaky-ok: paces the load"), [])
+        self.assertEqual(lines("rust-sleep", "sleep(d); // flaky-ok:"), [1])
+        self.assertEqual(lines("rust-sleep", "sleep(d); // flaky-ok: paces\nsleep(d);"), [2])
+
+
+class Baseline(unittest.TestCase):
+    def test_a_count_may_fall_but_not_rise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests = root / "apps/picket-edge/tests"
+            tests.mkdir(parents=True)
+            baseline = root / check.BASELINE
+            baseline.parent.mkdir()
+            key = "apps/picket-edge/tests/a.rs"
+            baseline.write_text(json.dumps({"rust-sleep": {key: 2}}))
+
+            def run(uses: int, *args: str) -> int:
+                (tests / "a.rs").write_text("sleep(d);\n" * uses)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return check.main([*args, str(root)])
+
+            self.assertEqual(run(3), 1)
+            self.assertEqual(run(3, "--update"), 1)
+            self.assertEqual(json.loads(baseline.read_text())["rust-sleep"], {key: 2})
+            self.assertEqual(run(1, "--update"), 0)
+            self.assertEqual(json.loads(baseline.read_text())["rust-sleep"], {key: 1})
+            self.assertEqual(run(2), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

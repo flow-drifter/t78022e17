@@ -81,6 +81,86 @@ class CiTestReportTests(unittest.TestCase):
             self.assertEqual(item.classification, "flaky")
             self.assertEqual(item.flaky_retries, 1)
 
+    def test_reads_node_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = pathlib.Path(tmp) / "junit-ui-layout-1" / "console-1.xml"
+            xml.parent.mkdir(parents=True)
+            xml.write_text(
+                """<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testcase name="fits" classname="test" file="/w/ui/scripts/layout.test.mjs">
+    <failure message="1 == 2"/>
+  </testcase>
+  <testcase name="scrolls" classname="test" file="/w/ui/scripts/layout.test.mjs"/>
+  <testsuite name="group">
+    <testcase name="inner" classname="group" file="/w/ui/scripts/layout.test.mjs">
+      <failure message="no"/>
+    </testcase>
+  </testsuite>
+  <testcase name="/w/ui/console/verify.mjs" classname="test" file="/w/ui/console/verify.mjs">
+    <failure message="test failed"/>
+  </testcase>
+</testsuites>
+""",
+                encoding="utf-8",
+            )
+            report = MOD.collect_reports([xml])
+            self.assertEqual(report.total_cases, 4)
+            self.assertEqual(
+                [i.key for i in report.issues],
+                [
+                    "console/verify.mjs::exits cleanly",
+                    "scripts/layout.test.mjs::fits",
+                    "scripts/layout.test.mjs::group > inner",
+                ],
+            )
+            self.assertEqual({i.arch for i in report.issues}, {"ui"})
+
+    def test_repeated_ui_runs_tell_flaky_from_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "junit-ui-test-1-1"
+            root.mkdir()
+            case = '<testcase classname="src/a.test.tsx" name="a &gt; {}">{}</testcase>'
+            for run, first in ((1, '<failure message="x"/>'), (2, "")):
+                body = case.format("sometimes", first) + case.format("always", '<failure message="y"/>')
+                (root / f"unit-1-{run}.xml").write_text(
+                    f'<testsuites><testsuite name="src/a.test.tsx">{body}</testsuite></testsuites>',
+                    encoding="utf-8",
+                )
+            report = MOD.collect_reports(root.glob("*.xml"))
+            self.assertEqual(
+                {i.name: i.classification for i in report.issues},
+                {"a > sometimes": "flaky", "a > always": "failed"},
+            )
+
+    def test_a_skipped_run_is_not_a_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = pathlib.Path(tmp) / "a.xml"
+            case = '<testcase classname="c" name="n">{}</testcase>'
+            xml.write_text(
+                f'<testsuite name="c">{case.format("<failure/>")}{case.format("<skipped/>")}</testsuite>',
+                encoding="utf-8",
+            )
+            self.assertEqual(MOD.collect_reports([xml]).issues[0].classification, "failed")
+
+    def test_excerpts_drop_the_checkout_path(self) -> None:
+        for root in ("/home/runner/work/r/r", "/__w/r/r"):
+            self.assertEqual(MOD.sanitize_excerpt(f"at f ({root}/ui/a.ts:1:2)"), "at f (ui/a.ts:1:2)")
+
+    def test_a_failure_in_one_browser_is_not_flaky(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = pathlib.Path(tmp) / "junit-browser-extension-1" / "junit-browser-extension-real-1.xml"
+            xml.parent.mkdir(parents=True)
+            case = '<testcase classname="blocks.spec.ts" name="blocks">{}</testcase>'
+            xml.write_text(
+                f'<testsuites><testsuite name="blocks.spec.ts" hostname="chromium">{case.format("")}</testsuite>'
+                f'<testsuite name="blocks.spec.ts" hostname="firefox">{case.format("<failure/>")}</testsuite>'
+                "</testsuites>",
+                encoding="utf-8",
+            )
+            report = MOD.collect_reports([xml])
+            self.assertEqual([(i.arch, i.classification) for i in report.issues], [("firefox", "failed")])
+
     def test_groups_bursts_over_threshold_into_single_incident(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

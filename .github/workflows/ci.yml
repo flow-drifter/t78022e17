@@ -6,8 +6,9 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   schedule:
-    # Weekly: every job, including the fuzz workspaces and arm64.
-    - cron: 23 4 * * 1
+    # Weekly, when few pull requests run: every job, including the fuzz workspaces, arm64 and the
+    # stress runs.
+    - cron: 23 17 * * 0
   # By hand (Actions → ci → Run workflow): every job, or one group of them.
   workflow_dispatch:
     inputs:
@@ -40,6 +41,8 @@ env:
   # nextest's ci profile stops at the first failure. Every run but a PR's sets this, and the test
   # steps pass `--no-fail-fast`, so main reports every failing test.
   NEXTEST_NO_FAIL_FAST: ${{ github.event_name != 'pull_request' && 'true' || '' }}
+  # The weekly and stress runs repeat the UI and browser tests under CPU load (scripts/ci-repeat.sh).
+  CI_REPEATS: ${{ (github.event_name == 'schedule' || inputs.jobs == 'stress') && 3 || 1 }}
 jobs:
   changes:
     name: Changes and lint
@@ -329,7 +332,7 @@ jobs:
               all) value=true ;;
               stress)
                 case "$name" in
-                  rust|edge) value=true ;;
+                  rust|edge|ui|ui_live_core|browser_extension) value=true ;;
                   *) value=false ;;
                 esac
                 ;;
@@ -353,6 +356,11 @@ jobs:
         run: |
           python3 -m unittest scripts/test_check_core_test_sleeps.py
           python3 scripts/check-core-test-sleeps.py
+
+      - name: No new flaky patterns in tests
+        run: |
+          python3 -m unittest scripts/test_check_flaky_patterns.py
+          python3 scripts/check-flaky-patterns.py
 
       # A package named only in a command or an unlocked manifest is invisible to OSV-Scanner.
       - name: Python dependencies are in lockfiles OSV-Scanner reads
@@ -1334,7 +1342,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ui == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.jobs == 'stress') && 90 || 30 }}
     permissions: *cancel-run-permissions
     strategy:
       # On a PR, a failing entry cancels its siblings (the job still reports failure to the CI
@@ -1376,12 +1384,16 @@ jobs:
       - name: UI unit tests (shard 1/2)
         if: matrix.check == 'test-1'
         working-directory: ui
-        run: npm test -- --shard=1/2
+        run: >-
+          ../scripts/ci-repeat.sh unit-1 npm test -- --shard=1/2
+          --reporter=default --reporter=junit '--outputFile.junit={junit}'
 
       - name: UI unit tests (shard 2/2)
         if: matrix.check == 'test-2'
         working-directory: ui
-        run: npm test -- --shard=2/2
+        run: >-
+          ../scripts/ci-repeat.sh unit-2 npm test -- --shard=2/2
+          --reporter=default --reporter=junit '--outputFile.junit={junit}'
 
       - name: UI layout tests
         if: matrix.check == 'layout'
@@ -1389,12 +1401,21 @@ jobs:
         run: |
           ./node_modules/.bin/playwright-core install --only-shell chromium
           npm run build
-          npm run test:layout
+          junit=(--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit '--test-reporter-destination={junit}')
+          ../scripts/ci-repeat.sh layout node --test "${junit[@]}" scripts/layout.test.mjs
           npm run build:console
           for check in console/verify*.mjs; do
-            echo "Running $check"
-            node "$check"
+            ../scripts/ci-repeat.sh "console-$(basename "$check" .mjs)" node --test "${junit[@]}" "$check"
           done
+
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-ui-${{ matrix.check }}-${{ github.run_attempt }}
+          path: junit-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
       - *cancel-run
 
@@ -1403,7 +1424,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ui_live_core == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.jobs == 'stress') && 90 || 45 }}
     permissions: *cancel-run-permissions
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1452,7 +1473,19 @@ jobs:
         env:
           PICKET_CORE_BIN: ${{ github.workspace }}/target/ci/picket-core
           TMPDIR: ${{ runner.temp }}
-        run: npm run test:live-core
+        run: >-
+          ../scripts/ci-repeat.sh live-core node --test --test-timeout=180000
+          --test-reporter=spec --test-reporter-destination=stdout
+          --test-reporter=junit '--test-reporter-destination={junit}' scripts/live-core.test.mjs
+
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-ui-live-core-${{ github.run_attempt }}
+          path: junit-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
       - *cancel-run
 
@@ -1461,7 +1494,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.browser_extension == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: ${{ (github.event_name == 'schedule' || inputs.jobs == 'stress') && 90 || 30 }}
     permissions: *cancel-run-permissions
     container:
       # Pinned by digest in scripts/ci-versions.env.
@@ -1489,7 +1522,8 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm run build
           npm run lint
-          npm test
+          ../scripts/ci-repeat.sh junit-browser-extension-unit npm test -- \
+            --reporter=default --reporter=junit '--outputFile.junit={junit}'
           npm run package
           first="$(mktemp -d)"
           cp dist/*.sha256 "$first/"
@@ -1507,7 +1541,10 @@ jobs:
           node -e "const { chromium, firefox } = require('@playwright/test'); const fs = require('node:fs'); for (const b of [chromium, firefox]) { if (!fs.existsSync(b.executablePath())) { console.error('the image has no ' + b.executablePath() + ': its tag does not match @playwright/test'); process.exit(1); } }"
           # GitHub Actions container jobs run as root with HOME=/github/home (owned by pwuser),
           # which Firefox refuses unless HOME is owned by the current user.
-          HOME=/root npm run test:browser -- --project=chromium --project=firefox
+          HOME=/root ../scripts/ci-repeat.sh junit-browser-extension-real \
+            env 'PLAYWRIGHT_JUNIT_OUTPUT_FILE={junit}' \
+            npm run test:browser -- --project=chromium --project=firefox --reporter=list,junit \
+            --output 'test-results/run-{run}'
 
       - name: Keep the test results of a failed run
         if: failure()
@@ -1516,6 +1553,15 @@ jobs:
           name: browser-extension-test-results
           path: browser-extension/test-results/
           retention-days: 7
+
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: junit-browser-extension-${{ github.run_attempt }}
+          path: junit-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 14
 
       - *cancel-run
 
@@ -1622,10 +1668,10 @@ jobs:
           echo "$NEEDS" | jq -e '.changes.result == "success"
             and ([.[].result] | all(. == "success" or . == "skipped"))' >/dev/null
 
-  # Bounded weekly flake-hunt pilot: stresses a rotating 1/8 slice of the already-compiled test
-  # archives under controlled CPU contention without blocking PRs or normal main pushes.
+  # Weekly flake hunt: repeats every slice of the already-compiled test archives under CPU load,
+  # 10 minutes each, without blocking PRs or normal main pushes.
   rust-stress:
-    name: Rust stress pilot (x86_64)
+    name: Rust stress (x86_64, slice ${{ matrix.slice }})
     needs: [changes, rust-test-build]
     if: >-
       !cancelled() &&
@@ -1635,6 +1681,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1649,28 +1699,12 @@ jobs:
           artifact-ids: ${{ needs.rust-test-build.outputs.archive }}
           path: ${{ runner.temp }}/rust-tests
 
-      - name: Stress rotating Rust slice under CPU load
-        shell: bash
+      - name: Repeat the slice under CPU load
+        env:
+          PARTITION: hash:${{ matrix.slice }}/${{ strategy.job-total }}
         run: |
-          set -euo pipefail
-          week="$(date -u +%V)"
-          bucket="$(( (10#$week % 8) + 1 ))"
-          cores="$(nproc)"
-          load="$(( cores > 1 ? cores / 2 : 1 ))"
-          echo "Stressing hash:${bucket}/8 for 10m with ${load} background CPU spinner(s)"
-          spinners=()
-          cleanup() {
-            if [ "${#spinners[@]}" -gt 0 ]; then
-              kill "${spinners[@]}" 2>/dev/null || true
-            fi
-          }
-          trap cleanup EXIT
-          for _ in $(seq 1 "$load"); do
-            python3 -c 'while True: pass' &
-            spinners+=("$!")
-          done
-          cargo-nextest nextest run --profile ci --no-fail-fast --stress-duration 10m \
-            --partition "hash:${bucket}/8" \
+          scripts/with-cpu-load.sh cargo-nextest nextest run --profile ci --no-fail-fast --stress-duration 10m \
+            --partition "$PARTITION" \
             --archive-file "$RUNNER_TEMP/rust-tests/rust-tests.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE" \
             -E 'not (test(=compiler::bundles::parity_corpus_end_to_end) | test(/^storage::store_crash::.*_interrupted_anywhere_/) | test(=compiler::bundles::allow_keys_past_the_overlay_cap_publish_with_the_large_overrides_warning))'
@@ -1679,13 +1713,13 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: junit-stress-rust-x86_64-${{ github.run_attempt }}
+          name: junit-stress-rust-x86_64-slice-${{ matrix.slice }}-${{ github.run_attempt }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 14
 
   edge-stress:
-    name: Edge stress pilot (arm64)
+    name: Edge stress (arm64, slice ${{ matrix.slice }})
     needs: [changes, edge-arm64]
     if: >-
       !cancelled() &&
@@ -1695,6 +1729,10 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1709,28 +1747,12 @@ jobs:
           artifact-ids: ${{ needs.edge-arm64.outputs.archive }}
           path: ${{ runner.temp }}/arm-suite
 
-      - name: Stress rotating Edge slice under CPU load
-        shell: bash
+      - name: Repeat the slice under CPU load
+        env:
+          PARTITION: hash:${{ matrix.slice }}/${{ strategy.job-total }}
         run: |
-          set -euo pipefail
-          week="$(date -u +%V)"
-          bucket="$(( (10#$week % 8) + 1 ))"
-          cores="$(nproc)"
-          load="$(( cores > 1 ? cores / 2 : 1 ))"
-          echo "Stressing hash:${bucket}/8 for 10m with ${load} background CPU spinner(s)"
-          spinners=()
-          cleanup() {
-            if [ "${#spinners[@]}" -gt 0 ]; then
-              kill "${spinners[@]}" 2>/dev/null || true
-            fi
-          }
-          trap cleanup EXIT
-          for _ in $(seq 1 "$load"); do
-            python3 -c 'while True: pass' &
-            spinners+=("$!")
-          done
-          cargo-nextest nextest run --profile ci --no-fail-fast --stress-duration 10m \
-            --partition "hash:${bucket}/8" \
+          scripts/with-cpu-load.sh cargo-nextest nextest run --profile ci --no-fail-fast --stress-duration 10m \
+            --partition "$PARTITION" \
             --archive-file "$RUNNER_TEMP/arm-suite/edge-tests.tar.zst" \
             --extract-to "$GITHUB_WORKSPACE"
 
@@ -1738,16 +1760,16 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: junit-stress-edge-arm64-${{ github.run_attempt }}
+          name: junit-stress-edge-arm64-slice-${{ matrix.slice }}-${{ github.run_attempt }}
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 14
 
-  # Aggregates JUnit reports on main pushes, schedules and manual dispatches. Automatic issue
-  # creation stays gated behind vars.CI_TRACK_FLAKES so report classification can be verified first.
+  # Aggregates the JUnit reports on main. With the repository variable CI_TRACK_FLAKES set to
+  # `true`, it opens an issue for each failing test, or comments on the open one.
   test-report:
     name: CI test report
-    needs: [changes, rust-tests, edge-arm64-tests, rust-stress, edge-stress]
+    needs: [changes, rust-tests, edge-arm64-tests, ui, ui-live-core, browser-extension, rust-stress, edge-stress]
     if: >-
       always() && !cancelled() && github.ref == 'refs/heads/main' &&
       (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
@@ -1777,32 +1799,47 @@ jobs:
           TRACK_ISSUES: ${{ vars.CI_TRACK_FLAKES == 'true' && 'true' || '' }}
           RUST_RESULT: ${{ needs.rust-tests.result }}
           EDGE_RESULT: ${{ needs.edge-arm64-tests.result }}
+          UI_RESULT: ${{ needs.ui.result }}
+          UI_LIVE_CORE_RESULT: ${{ needs.ui-live-core.result }}
+          BROWSER_EXTENSION_RESULT: ${{ needs.browser-extension.result }}
           RUST_STRESS_RESULT: ${{ needs.rust-stress.result }}
           EDGE_STRESS_RESULT: ${{ needs.edge-stress.result }}
         run: |
           set -euo pipefail
+          skipped="skipped"
           args=(
             --junit-dir "$RUNNER_TEMP/junit"
             --summary-file "$GITHUB_STEP_SUMMARY"
             --run-url "$RUN_URL"
           )
-          if [ "$RUST_RESULT" != "skipped" ]; then
+          if [[ "$RUST_RESULT" != "$skipped" ]]; then
             for s in 1 2 3 4 5 6 7 8; do
               args+=(--expected "junit-rust-x86_64-shard-${s}-")
             done
           fi
-          if [ "$EDGE_RESULT" != "skipped" ]; then
+          if [[ "$EDGE_RESULT" != "$skipped" ]]; then
             for s in 1 2 3 4 5 6 7 8; do
               args+=(--expected "edge-arm64-shard-${s}.xml")
             done
             args+=(--expected "edge-arm64-alloc-shard-1.xml")
           fi
-          if [ "$RUST_STRESS_RESULT" != "skipped" ]; then
-            args+=(--expected "junit-stress-rust-x86_64-")
+          if [[ "$UI_RESULT" != "$skipped" ]]; then
+            args+=(--expected "junit-ui-test-1-" --expected "junit-ui-test-2-" --expected "junit-ui-layout-")
           fi
-          if [ "$EDGE_STRESS_RESULT" != "skipped" ]; then
-            args+=(--expected "junit-stress-edge-arm64-")
+          if [[ "$UI_LIVE_CORE_RESULT" != "$skipped" ]]; then
+            args+=(--expected "junit-ui-live-core-")
           fi
+          if [[ "$BROWSER_EXTENSION_RESULT" != "$skipped" ]]; then
+            args+=(--expected "junit-browser-extension-real-")
+          fi
+          for s in 1 2 3 4 5 6 7 8; do
+            if [[ "$RUST_STRESS_RESULT" != "$skipped" ]]; then
+              args+=(--expected "junit-stress-rust-x86_64-slice-${s}-")
+            fi
+            if [[ "$EDGE_STRESS_RESULT" != "$skipped" ]]; then
+              args+=(--expected "junit-stress-edge-arm64-slice-${s}-")
+            fi
+          done
           if [ -n "$TRACK_ISSUES" ]; then
             args+=(--track-issues)
           fi
