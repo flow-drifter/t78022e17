@@ -309,7 +309,7 @@ jobs:
       - name: minisign (signs the test releases with a key made for this run)
         run: |
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum ipset
 
       - name: D. Install on a host set up as a UniFi gateway
         env:
@@ -321,6 +321,9 @@ jobs:
           # Manual and scheduled lifecycle runs exercise the production readiness deadline.
           PICKET_PACKAGES_FAST_E1: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: scripts/check-packages.sh edge-update
+
+      - name: D. Uninstall, compared with the host before the install
+        run: scripts/check-packages.sh edge-uninstall
 
       - name: Keep the evidence
         if: failure()
@@ -423,7 +426,7 @@ jobs:
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
         run: |
           sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq
-          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y --no-install-recommends minisign b3sum ipset systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross
 
       - name: Rust target for the bundled x86_64 edge
         run: rustup target add x86_64-unknown-linux-gnu
@@ -446,6 +449,9 @@ jobs:
           # Manual and scheduled lifecycle runs exercise the production readiness deadline.
           PICKET_PACKAGES_FAST_E1: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: scripts/check-packages.sh edge-update
+
+      - name: D (arm64). Uninstall, compared with the host before the install
+        run: scripts/check-packages.sh edge-uninstall
 
       - name: C reboot (arm64). Real reboot in a Debian 13 (trixie) container
         run: scripts/check-packages.sh core-reboot
