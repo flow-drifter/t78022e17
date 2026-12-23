@@ -1119,7 +1119,7 @@ async fn a_replay_that_allows_more_waits_for_approval() {
     assert_eq!(changes["widened"], 1, "{changes}");
     assert_eq!(
         changes["scope"],
-        json!({"allows": ["browser", "dns", "ip"], "blocks": [], "excludes": false, "bundles": ["passes"]})
+        json!({"allows": ["browser", "dns", "ip"], "blocks": [], "excludes": [], "bundles": ["passes"]})
     );
     assert_eq!(
         changes["widened_samples"],
