@@ -99,6 +99,10 @@ const BLOCKS: usize = 4_000;
 /// More rules than fit, and one of each other kind past the limit.
 fn long_list() -> String {
     let mut s = rewrites(1_000);
+    // A rewrite of an address counts once, though it compiles for its name and for its range.
+    for i in 0..300 {
+        writeln!(s, "|10.200.{}.{}^$dnsrewrite=10.0.0.1", i >> 8, i & 255).unwrap();
+    }
     // An address blocked by its text carries the exception for the name of its last octets.
     for i in 0..300 {
         let last = format!("{}.{}.7", i >> 8, i & 255);
@@ -123,7 +127,7 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
         &lists,
         &c,
         "other",
-        "||second.example^\n||cond.example^$dnstype=A\n",
+        "||second.example^\n||cond.example^$dnstype=A\n||late.example^\n@@|late.example^\n",
     )
     .await;
     bundle(&c, &["big", "other"]).await;
@@ -170,6 +174,8 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
         ("mapped.example".into(), "none"),
         ("gone.example".into(), "none"),
         ("second.example".into(), "block"),
+        ("late.example".into(), "none"),
+        ("x.late.example".into(), "block"),
         ("cond.example".into(), "none"),
     ];
     let names: Vec<String> = expected.iter().map(|e| e.0.clone()).collect();
@@ -209,12 +215,31 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
     let past = BLOCKS - n + 4;
     assert_eq!(alert.details["feeds"], json!({"big": past, "other": 1}));
 
+    // So do the lookup scopes that include the bundle.
+    let (entries, model) = (c.state.entries.clone(), c.state.config.model().await.unwrap());
+    let held = [
+        (format!("ok.n{}.test", n - 1), false),
+        (format!("ok.n{n}.test"), true),
+        ("cond.example".to_string(), false),
+    ];
+    c.state
+        .db
+        .read(move |db| {
+            for (name, within) in &held {
+                let got = picket_core::lookups::scope::in_bundle(db, &entries, &model, "rb", name, !within)?;
+                assert_eq!(got, *within, "{name}");
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
     // Another feed's new block goes out, as a change to the version before.
     lists
         .set(
             &c,
             "other",
-            "||second.example^\n||cond.example^$dnstype=A\n||new.example^\n",
+            "||second.example^\n||cond.example^$dnstype=A\n||late.example^\n@@|late.example^\n||new.example^\n@@||ok.late.example^\n",
         )
         .await;
     let head = build(&c, "rb").await.unwrap();
@@ -222,6 +247,8 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
     let (b, pages, _) = load(&c, &head);
     assert_eq!(decide(&b, &pages, &Q::name("new.example")), "block");
     assert_eq!(decide(&b, &pages, &Q::name("ok.n0.test")), "none");
+    // Its block of `late.example` would now carry an exclusion, and so keeps whole.
+    assert_eq!(decide(&b, &pages, &Q::name("late.example")), "block");
 
     // Once the list is short again, nothing is left out.
     lists
@@ -251,28 +278,27 @@ async fn a_list_past_the_limit_leaves_the_bundle_building() {
     );
 }
 
-/// A rewrite added before the others gives each a new place, so none of the previous version's rules
-/// is used again, and `rich.json` can't hold both.
+/// A rewrite added before the others gives each a new place in their order, so none of the previous
+/// version's rules is used again. `rich.json` has no room for as many places twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_edit_that_changes_most_rules_builds_afresh() {
     let lists = Lists::start().await;
     let c = lists.core().await;
+    let mut big = String::new();
+    for i in 0..52_000 {
+        writeln!(big, "||r{i}.example^$dnsrewrite=10.0.{}.{}", i >> 8, i & 255).unwrap();
+    }
     // Its feed comes first, so the list's own lines keep theirs.
     set(&lists, &c, "top", "||plain.example^\n").await;
-    set(&lists, &c, "big", &rewrites(900)).await;
+    set(&lists, &c, "big", &big).await;
     bundle(&c, &["top", "big"]).await;
     build(&c, "rb").await.unwrap();
-    lists
-        .set(
-            &c,
-            "top",
-            "||plain.example^\n||new.example^$dnsrewrite=10.9.9.9\n",
-        )
-        .await;
+    let top = "||plain.example^\n||new.example^$dnsrewrite=10.9.9.9\n";
+    set(&lists, &c, "top", top).await;
     let head = build(&c, "rb").await.unwrap();
     assert_eq!(mode(&c, &head).await, "fresh");
     let (b, pages, _) = load(&c, &head);
-    for name in ["new.example", "r0.example", "r899.example"] {
+    for name in ["new.example", "r0.example", "r51999.example"] {
         let got = decide(&b, &pages, &Q::name(name));
         assert!(got.starts_with("rewrite"), "{name}: {got}");
     }

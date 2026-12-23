@@ -568,10 +568,15 @@ impl LocalExceptions {
         let carries = |n: &Named| matches!(n.reach, Reach::Ordinary(_) | Reach::Glob { .. });
         let names = self.by_name.iter().filter(move |(_, v)| v.iter().any(carries));
         names.flat_map(move |(k, _)| {
-            let below = format!("{k}.x");
+            // No name has this label, so no exception is at it or below it.
+            let below = format!("{k}.\0");
             [
                 (Level::Block, Flags::B_SUBS, Flags::B_EXACT),
-                (Level::ImportantBlock, Flags::IMP_B_SUBS, Flags::IMP_B_EXACT),
+                (
+                    Level::ImportantBlock,
+                    Flags::B_SUBS.union(Flags::IMP_B_SUBS),
+                    Flags::B_EXACT.union(Flags::IMP_B_EXACT),
+                ),
             ]
             .into_iter()
             .flat_map(move |(level, subs, exact)| {
@@ -780,6 +785,30 @@ mod tests {
                 o => panic!("{line}: {o:?}"),
             },
             o => panic!("{line}: {o:?}"),
+        }
+    }
+
+    /// What a block below an exception carries, also where another exception cancels some of them.
+    #[test]
+    fn blocks_below_an_exception_carry_what_is_foreseen() {
+        for lines in [
+            &["@@||a.test^|", "@@||x.a.test^"][..],
+            &["@@||a.test^|", "@@||v*.a.test^|", "@@||b.a.test^|"],
+            &["@@||v*.a.test^|", "@@||a.test^|$important"],
+        ] {
+            let rules: Vec<Rule> = lines.iter().map(|l| rule(l)).collect();
+            let kept = BadfilterEffect::Kept;
+            let e = LocalExceptions::of(rules.iter().map(|r| (r, &kept)));
+            let foreseen: Vec<RichRule> = e.carried_below().collect();
+            for block in ["||c.a.test^", "||d.c.a.test^$important"] {
+                let r = rule(block);
+                let key = r.name().unwrap().reversed();
+                let (_, rich, _) = e.apply(&r, &key, None).unwrap();
+                if let Some(rich) = rich {
+                    assert!(foreseen.contains(&rich), "{lines:?} {block}: {rich:?}");
+                }
+            }
+            assert!(!foreseen.is_empty(), "{lines:?}");
         }
     }
 

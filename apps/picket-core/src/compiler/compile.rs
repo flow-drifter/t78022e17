@@ -67,7 +67,7 @@ pub struct BundleWide {
     /// Where rules with conditions start being left out: `rich.json` holds no more
     /// ([`super::rich_cut::find`]).
     pub rich_cut: Option<OrderKey>,
-    /// How many each feed loses so ([`super::rich_cut::left_out`]).
+    /// How many each feed loses so ([`super::rich_cut::lost`]).
     pub past_rich: BTreeMap<String, u64>,
     /// The domain keys of the entity rules (recomputed by every build).
     pub entity_keys: Vec<String>,

@@ -37,13 +37,17 @@ pub fn find(
     }
     let mut admission = RichAdmission::default();
     let mut rewrites = 0u32;
+    let mut last: Option<OrderKey> = None;
     let mut offer =
         |admission: &mut RichAdmission<OrderKey>, row: &Row, by_address: bool, rule: &RichRule| {
             if rule.dnsrewrite.is_none() {
                 return admission.offer(&row.order, by_address, rule);
             }
-            // The build gives each rewrite an order of its own.
-            rewrites = rewrites.saturating_add(1);
+            // The build gives each rewrite an order of its own. One on an address comes twice in a row.
+            if last.as_ref() != Some(&row.order) {
+                rewrites = rewrites.saturating_add(1);
+                last = Some(row.order.clone());
+            }
             let order = Some(MatchOrder {
                 gram: None,
                 seq: rewrites,
@@ -177,7 +181,9 @@ impl<'s, 'v> Scan<'s, 'v> {
             })?;
         }
         for key in &self.cancelled {
-            let rows = self.view.stored_at(self.c, key, None, bad)?;
+            let mut rows = self.view.stored_at(self.c, key, None, bad)?;
+            // A rule keeps the conditions of several `$badfilter` rules in bundle order.
+            rows.sort_by(|a, b| a.order.cmp(&b.order));
             let effects = badfilter_effects(self.view.spec.isolates_feeds(), &rows);
             for (row, effect) in rows.iter().zip(&effects) {
                 self.found(row, effect, f);

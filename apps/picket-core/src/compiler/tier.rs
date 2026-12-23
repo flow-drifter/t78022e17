@@ -1277,7 +1277,7 @@ async fn replay_chunk(
             let seed = picket_bundle::hash::bundle_hash_seed(&spec2.id);
             let view = super::source::View::new(&entries, &spec2, &runs);
             let local = view.local_exceptions(c, &mut 0)?.map(|(l, _)| l);
-            let entities = super::compile::EntityCut::of(&view, c)?;
+            let left_out = super::compile::LeftOutRules::of(&view, c, local.as_ref())?;
             let mut out = Vec::with_capacity(keys.len());
             for (name, n) in keys {
                 let mut labels: Vec<&str> = name.trim_end_matches('.').split('.').collect();
@@ -1288,7 +1288,7 @@ async fn replay_chunk(
                 let standing = super::compile::standing(local.as_ref(), &rows);
                 // What the build compiles of them: not the rules past the cap on entities, though
                 // their feeds' tiers count.
-                let past = entities.left_out(spec2.purpose, &rows);
+                let past = left_out.left_out(spec2.purpose, &rows);
                 let kept: Vec<Row> = rows
                     .iter()
                     .enumerate()

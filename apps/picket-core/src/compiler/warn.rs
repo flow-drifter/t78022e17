@@ -730,21 +730,21 @@ pub fn concerned(model: &Model, bundle: &str) -> (BTreeMap<String, BTreeSet<Stri
 }
 
 /// Which of a block bundle's rules its build compiles: not a rule that a `$badfilter` rule or an
-/// exception of its feed cancels whole, nor one whose `$denyallow` entity doesn't fit.
+/// exception of its feed cancels whole, nor one past a limit ([`LeftOutRules`]).
 struct Compiled {
     local: Option<Arc<LocalByFeed>>,
-    entities: EntityCut,
+    left_out: LeftOutRules,
 }
 
 impl Compiled {
     fn of(view: &View<'_>, c: &Connection) -> Result<Compiled> {
         let mut compiled = Compiled {
             local: view.local_exceptions(c, &mut 0)?.map(|(l, _)| Arc::new(l)),
-            entities: EntityCut::default(),
+            left_out: LeftOutRules::default(),
         };
         // Feeds in no bundle share no cap.
         if view.spec.id != UNASSIGNED_TARGET {
-            compiled.entities = EntityCut::of(view, c)?;
+            compiled.left_out = LeftOutRules::of(view, c, compiled.local.as_deref())?;
         }
         Ok(compiled)
     }
@@ -753,7 +753,7 @@ impl Compiled {
     /// `rows`: every rule of the feeds it is asked about at one key. A rule for one address is both,
     /// and an exception can lift one and leave the other.
     fn blocks(&self, spec: &Spec, by: By, rows: Vec<Row>) -> Vec<Row> {
-        let past = self.entities.left_out(spec.purpose, &rows);
+        let past = self.left_out.left_out(spec.purpose, &rows);
         let effects = badfilter_effects(spec.isolates_feeds(), &rows);
         rows.into_iter()
             .zip(effects)
@@ -923,14 +923,12 @@ impl WarnCheck {
             return Ok(None);
         }
         let (entries, spec, runs) = (cx.entries.clone(), ctx.spec.clone(), ctx.runs.clone());
-        let entities = cx
+        let (local, own) = (ctx.wide.local.clone(), ctx.wide.local.clone());
+        let left_out = cx
             .db
-            .read(move |c| EntityCut::of(&View::new(&entries, &spec, &runs), c))
+            .read(move |c| LeftOutRules::of(&View::new(&entries, &spec, &runs), c, own.as_deref()))
             .await?;
-        let compiled = Compiled {
-            local: ctx.wide.local.clone(),
-            entities,
-        };
+        let compiled = Compiled { local, left_out };
         let mut ids: Vec<String> = warn.keys().cloned().collect();
         ids.extend(allow.into_iter().filter(|a| !warn.contains_key(a)));
         Ok(Some(WarnCheck {
