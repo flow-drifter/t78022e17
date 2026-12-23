@@ -5,19 +5,14 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() {
-    let (release, blocked) = std::sync::mpsc::channel();
-    let blocked = Mutex::new(blocked);
+    let release = CancellationToken::new();
+    let held = release.clone();
     let entered = CancellationToken::new();
     let started = entered.clone();
     let server = TestServer::start(&[LISTS], move |req| {
         if req.path == "/a.txt" {
             started.cancel();
-            blocked
-                .lock()
-                .unwrap()
-                .recv_timeout(Duration::from_secs(15))
-                .unwrap();
-            Reply::status(302).header("location", "/next")
+            Reply::status(302).header("location", "/next").held(&held)
         } else {
             Reply::ok("unexpected")
         }
@@ -54,7 +49,7 @@ async fn a_direct_download_stops_before_a_redirect_after_its_resolver_changes() 
     )
     .await;
     save_config(&c, Method::PUT, "/settings", &json!({"resolver":{"group":"tmp"}})).await;
-    release.send(()).unwrap();
+    release.cancel();
     wait_until("redirect refused after the resolver edit", || async {
         q_i64(
             &c,

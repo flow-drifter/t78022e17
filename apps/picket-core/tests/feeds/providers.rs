@@ -741,15 +741,16 @@ async fn stale_github_discovery_routes_return_conflicts_before_following_a_redir
     use std::time::Duration;
 
     let deadline = Duration::from_secs(15);
-    let (redirect, gate) = std::sync::mpsc::channel();
-    let gate = std::sync::Mutex::new(gate);
+    let redirect = tokio_util::sync::CancellationToken::new();
+    let release = redirect.clone();
     let entered = tokio_util::sync::CancellationToken::new();
     let received = entered.clone();
     let srv = TestServer::start(&["github.com"], move |req| {
         if req.path.ends_with("/git-upload-pack") {
             received.cancel();
-            gate.lock().unwrap().recv_timeout(deadline).unwrap();
-            Reply::status(307).header("location", "/redirected")
+            Reply::status(307)
+                .header("location", "/redirected")
+                .held(&release)
         } else {
             Reply::status(503)
         }
@@ -779,7 +780,7 @@ async fn stale_github_discovery_routes_return_conflicts_before_following_a_redir
         tokio::time::timeout(deadline, entered.cancelled()).await.unwrap();
         provider["proxy"] = json!("relay");
         assert_eq!(put(&c, "/feed-providers/repo", provider).await.0, StatusCode::OK);
-        redirect.send(()).unwrap();
+        redirect.cancel();
     };
     let ((status, result), ()) = tokio::join!(add(), change_before_redirect);
     assert_eq!(status, StatusCode::CONFLICT, "{result}");
