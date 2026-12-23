@@ -1712,6 +1712,7 @@ pub async fn import(
                 .await
                 .map_err(|e| match e {
                     crate::error::CoreError::Conflict(m) => SaveError::Conflict { current: m },
+                    crate::error::CoreError::Invalid(m) => SaveError::Invalid(m),
                     // As an entity save's: each problem with its field (F2: the query's
                     // rule_policy and safety_check_against are validated as the feed's own fields).
                     crate::error::CoreError::Validation(v) => SaveError::Issues(v),

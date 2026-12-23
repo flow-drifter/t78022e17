@@ -4257,7 +4257,8 @@ async fn import_new(
     let r = super::transfer::import(
         &s,
         super::transfer::Target::NewManual {
-            id: q.id,
+            // An empty one (`?id=`) is one left out.
+            id: q.id.filter(|id| !id.is_empty()),
             name: q.name,
             settings: q.settings.settings(),
         },

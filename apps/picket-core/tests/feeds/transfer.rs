@@ -883,6 +883,27 @@ async fn an_export_never_brings_back_a_dns_rule_the_feed_lost() {
     assert_eq!(copied(&c, "client").await, (kid[1..].to_vec(), json!(1)));
 }
 
+/// An empty `id` of a new feed's import is one left out: an export's own id is used, and a plain list,
+/// which has none, is refused as such.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_id_of_an_import_is_one_left_out() {
+    let c = core_with(None).await;
+    let list = b"ads.example\n".to_vec();
+    for query in ["?id=&name=x&format=plain", "?name=x&format=plain"] {
+        let (st, v) = import(&c, &format!("/feeds/import{query}"), list.clone()).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("a new manual feed needs an id"), "{query}: {v}");
+    }
+    // One that is only a space isn't left out, and no valid id.
+    let (st, v) = import(&c, "/feeds/import?id=%20&name=x&format=plain", list).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    let export = br#"{"picket_feed_export": 1, "feed": {"id": "own", "format": "plain"}, "entries": [{"raw": "ads.example"}]}"#;
+    let (st, v) = import(&c, "/feeds/import?id=", export.to_vec()).await;
+    assert_eq!((st, &v["feed"]), (StatusCode::CREATED, &json!("own")), "{v}");
+}
+
 /// A hosts line with several names is one line per name in both exports: each holds its own rule
 /// and no other, so importing one doesn't bring back a name the feed's line has since lost.
 #[tokio::test(flavor = "multi_thread")]
