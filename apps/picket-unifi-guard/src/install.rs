@@ -17,12 +17,13 @@ use picket_unifi::ledger::{
 use crate::check::{is_reserved_state_or_lock_path, remove_public_status_file};
 use crate::command::system_command;
 use crate::config::{
-    DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_UBNTHAL_SYSTEM_INFO, Role, verify_ap_model_supported,
+    DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, DEFAULT_UBNTHAL_SYSTEM_INFO, Role,
+    verify_ap_model_supported,
 };
 use crate::csp::atomic_write_0644;
 use crate::files::{
     LedgerAccess, ManagedFilePaths, TrackedRemoveAction, ap_role_gateway_blocker, check_remove_tracked_file,
-    remove_managed_files, scan_untracked_host_files,
+    remove_empty_dir_best_effort, remove_managed_files, scan_untracked_host_files,
 };
 use crate::iptables::{GuardChainScan, ensure_safe_to_remove_nat, loaded_guard_chains, remove_guard_chains};
 use crate::state::{
@@ -1077,6 +1078,18 @@ fn uninstall_units(
     (errors, kept)
 }
 
+/// Removes the directory the guard creates for `default_status_path`, unless other health reports
+/// are in it. The directory of a configured status file may be someone else's, so it stays. An empty
+/// directory left behind does no harm, so a failure only warns.
+fn remove_default_status_dir_if_empty(status_path: &Path, default_status_path: &Path) {
+    if status_path == default_status_path
+        && let Some(dir) = default_status_path.parent()
+        && let Err(err) = remove_empty_dir_best_effort(dir)
+    {
+        eprintln!("WARNING: {err:#}");
+    }
+}
+
 pub fn run_uninstall(
     systemd_dir: &Path,
     status_file: Option<&Path>,
@@ -1111,6 +1124,7 @@ pub fn run_uninstall(
                     status_path.display()
                 )),
             }
+            remove_default_status_dir_if_empty(status_path, Path::new(DEFAULT_STATUS_FILE));
         }
     }
 
@@ -1359,6 +1373,33 @@ mod tests {
             fs::read_to_string(root.join(UNIFI_CORE_DROPIN_DIR).join(UNIFI_CORE_FILES_DROPIN)).unwrap(),
             render_unifi_core_files_dropin(default_dir, default_cfg).unwrap()
         );
+    }
+
+    #[test]
+    fn uninstall_removes_only_an_empty_default_status_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("picket-health");
+        let default_path = dir.join("picket-unifi-guard.json");
+        fs::create_dir(&dir).unwrap();
+
+        remove_default_status_dir_if_empty(&dir.join("custom.json"), &default_path);
+        assert!(
+            dir.try_exists().unwrap(),
+            "a configured status file's directory stays"
+        );
+
+        let other_report = dir.join("other.json");
+        fs::write(&other_report, "{}").unwrap();
+        remove_default_status_dir_if_empty(&default_path, &default_path);
+        assert!(other_report.try_exists().unwrap());
+
+        fs::remove_file(&other_report).unwrap();
+        remove_default_status_dir_if_empty(&default_path, &default_path);
+        assert!(!dir.try_exists().unwrap());
+
+        // A second uninstall finds nothing to remove.
+        remove_default_status_dir_if_empty(&default_path, &default_path);
+        assert!(!dir.try_exists().unwrap());
     }
 
     #[test]

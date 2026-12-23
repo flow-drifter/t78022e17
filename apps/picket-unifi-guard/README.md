@@ -354,6 +354,10 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
    `picket-unifi-guard-check.timer` and `picket-unifi-guard-watch.service`), because Layer 2 SNAT
    operates independently of Layer 1 `mode`.
 
+   On a gateway with more than one WAN, even with only one plugged in, also list each WAN's kernel
+   interface in the top-level `wan_interfaces`, such as `["eth4", "eth6"]`. Without it `provision-unifi`
+   and `check` fail, because they cannot tell which interfaces are the WANs.
+
    Example tightened `picket.allow_v4` and kernel WireGuard / IPsec `unifi.extra_allow`:
 
    ```json
@@ -459,3 +463,13 @@ it retries the units it kept and removes whatever was put back. On a gateway, if
 check service was kept, repeat all three commands above instead: a check may have run in the meantime
 and changed the UniFi SNAT, WAN SLA and NTP settings again. `systemctl stop` may report units that are
 already gone; that is harmless.
+
+`uninstall` does not turn Bluetooth back on: the block also stops services, `rfkill` switches,
+remoteprocs and modules, and its udev rules turn USB devices off without a record of which. With
+`bluetooth_block` enabled (the default), reboot the device after `uninstall` to get Bluetooth back.
+
+`uninstall` keeps `/data/picket-unifi-guard`, including the configuration and `unifi-api-key`. For a
+full removal, finish with these steps once `uninstall` has succeeded:
+
+1. Delete the directory: `rm -rf /data/picket-unifi-guard`.
+2. Revoke the API key in UniFi, unless something else uses it.
