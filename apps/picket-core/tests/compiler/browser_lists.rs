@@ -2340,6 +2340,163 @@ async fn suricata_coverage_lists_badfilter_rules_that_rewrite() {
     );
 }
 
+/// Builds bundle `id` of `feeds` with its Suricata ruleset and returns what its coverage lists for
+/// `reasons`, as (reason, feed, rule, the pattern named as the cause).
+async fn covered(c: &Core, id: &str, purpose: &str, feeds: &[&str], reasons: &[&str]) -> Vec<[String; 4]> {
+    let feeds: Vec<Value> = feeds.iter().map(|f| json!({"feed": f})).collect();
+    put_entity(
+        c,
+        "bundles",
+        id,
+        json!({"id": id, "name": id, "purpose": purpose, "suricata_rules": true, "feeds": feeds}),
+    )
+    .await;
+    build(c, id).await.unwrap();
+    picket_core::lists::build_suricata_rules(&c.state, id)
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    for reason in reasons {
+        let (code, cov) = get(
+            c,
+            &format!("/bundles/{id}/suricata-coverage?reason={reason}&limit=50"),
+        )
+        .await;
+        assert_eq!(code, 200, "{cov}");
+        out.extend(cov["items"].as_array().unwrap().iter().map(|i| {
+            ["reason", "feed_id", "rule", "narrowing_exception"]
+                .map(|k| i[k].as_str().unwrap_or_default().to_string())
+        }));
+    }
+    out.sort_unstable();
+    out
+}
+
+const ADDRESS_REASONS: [&str; 2] = ["ip_pattern_override", "rich_ip"];
+
+/// An address rule that `$badfilter` cancels isn't in the bundle, so the Suricata coverage doesn't list
+/// it. In a block bundle only the rule's own feed cancels it, in an allow bundle any feed. One cancelled
+/// for some queries only is in the bundle as a rule with a condition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_coverage_leaves_out_cancelled_address_rules() {
+    let c = core().await;
+    for f in ["ca-a", "ca-b"] {
+        manual_feed(&c, f, json!({})).await;
+    }
+    save(
+        &c,
+        "ca-a",
+        "||*192.0*^$client=10.0.0.1\n||*192.0*^$dnsrewrite=198.51.100.1\n||rw*.example^$dnsrewrite=198.51.100.1\n\
+         ||192.0.2.1^\n\
+         ||192.0.2.2^\n||192.0.2.2^$badfilter\n\
+         ||192.0.2.3^\n\
+         ||192.0.2.4^\n||192.0.2.4^$dnstype=A,badfilter\n\
+         ||192.0.2.11^$client=10.0.0.1\n\
+         ||192.0.2.12^$client=10.0.0.1\n||192.0.2.12^$client=10.0.0.1,badfilter\n\
+         ||192.0.2.13^$client=10.0.0.1\n",
+    )
+    .await;
+    save(
+        &c,
+        "ca-b",
+        "||192.0.2.3^$badfilter\n||192.0.2.13^$client=10.0.0.1,badfilter\n",
+    )
+    .await;
+    let rich = |rule: &str| ["rich_ip", "ca-a", rule, ""].map(String::from);
+    let cause = "||*192.0*^$dnsrewrite=198.51.100.1";
+    let pattern = |rule: &str| ["ip_pattern_override", "ca-a", rule, cause].map(String::from);
+    assert_eq!(
+        covered(&c, "ca-block", "block", &["ca-a", "ca-b"], &ADDRESS_REASONS).await,
+        [
+            pattern("||192.0.2.1^"),
+            pattern("||192.0.2.3^"),
+            rich("||192.0.2.11^$client=10.0.0.1"),
+            rich("||192.0.2.13^$client=10.0.0.1"),
+            rich("||192.0.2.4^"),
+        ]
+    );
+    assert_eq!(
+        covered(&c, "ca-allow", "allow", &["ca-a", "ca-b"], &ADDRESS_REASONS).await,
+        [rich("||192.0.2.11^$client=10.0.0.1"), rich("||192.0.2.4^"),]
+    );
+}
+
+/// The coverage reads a feed's address rules in pages of 10,000, by address. 9,999 rules before it put
+/// a page's end between a rule and the `$badfilter` rule that cancels it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_coverage_leaves_out_an_address_rule_cancelled_on_another_page() {
+    let c = core().await;
+    manual_feed(&c, "pg", json!({})).await;
+    let mut list: String = (0..9_999)
+        .map(|i| format!("||10.0.{}.{}^\n", i / 250, i % 250))
+        .collect();
+    list.push_str(
+        "||192.0.2.1^$client=10.0.0.1\n||192.0.2.1^$client=10.0.0.1,badfilter\n\
+         ||192.0.2.2^$client=10.0.0.1\n",
+    );
+    save(&c, "pg", &list).await;
+    assert_eq!(
+        covered(&c, "pg-b", "block", &["pg"], &ADDRESS_REASONS).await,
+        [["rich_ip", "pg", "||192.0.2.2^$client=10.0.0.1", ""].map(String::from)]
+    );
+}
+
+/// A rule that names more `$denyallow` entities than a bundle holds isn't in it, so the Suricata
+/// coverage doesn't list it, whether on a name, a pattern or an address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_coverage_leaves_out_rules_the_build_refuses() {
+    let c = core().await;
+    manual_feed(&c, "rf", json!({})).await;
+    let entities = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(|e| format!("{e}.*"));
+    let refused = format!("$dnsrewrite=198.51.100.1,denyallow={}", entities.join("|"));
+    let kept = "$dnsrewrite=198.51.100.1";
+    save(
+        &c,
+        "rf",
+        &format!(
+            "||kept.example^{kept}\n||refused.example^{refused}\n\
+             ||kept*.example^{kept}\n||refused*.example^{refused}\n\
+             ||192.0.2.7^{kept}\n||192.0.2.8^{refused}\n"
+        ),
+    )
+    .await;
+    let listed = |reason: &str, name: &str| [reason, "rf", &format!("{name}{kept}"), ""].map(String::from);
+    assert_eq!(
+        covered(
+            &c,
+            "rf-b",
+            "block",
+            &["rf"],
+            &["rewrite_pattern", "rich_domain", "rich_ip"]
+        )
+        .await,
+        [
+            listed("rewrite_pattern", "||kept*.example^"),
+            listed("rich_domain", "||192.0.2.7^"),
+            listed("rich_domain", "||kept.example^"),
+            listed("rich_ip", "||192.0.2.7^"),
+        ]
+    );
+}
+
+/// An address that the ruleset omits for a rewrite on a numeric name names no pattern: not a rewrite that
+/// doesn't match it, nor a block that does, which omits no address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_coverage_names_only_a_pattern_that_matches_the_address() {
+    let c = core().await;
+    manual_feed(&c, "nm", json!({})).await;
+    save(
+        &c,
+        "nm",
+        "||192.10.0.0^\n||10.0.0^$dnsrewrite=198.51.100.1\n||*192.10*^$client=10.0.0.1\n||rw*.example^$dnsrewrite=198.51.100.1\n",
+    )
+    .await;
+    assert_eq!(
+        covered(&c, "nm-b", "block", &["nm"], &ADDRESS_REASONS).await,
+        [["ip_pattern_override", "nm", "||192.10.0.0^", ""].map(String::from)]
+    );
+}
+
 /// `compiled_totals.browser_rules` drops immediately to 0 when a bundle no longer takes browser
 /// rules, even before the debounced `browser_lists` cleanup removes its old row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -3,17 +3,24 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use anyhow::Result;
 use picket_bundle::compile::takes_part;
-use picket_rules::ip::IpRange;
+use picket_bundle::patterns::PatternSegment;
+use picket_rules::badfilter::BadfilterEffect;
+use picket_rules::exclusion::is_local_exception;
+use picket_rules::ip::{IpRange, go_ip_string};
 use picket_rules::{Flags, Kind, Rule, RuleName};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::compiler::compile::LeftOutRules;
 use crate::compiler::source::{Row, View, badfilter_effects};
 use crate::config::model::{BundlePurpose, Model};
+use crate::entries::{EntrySource, Special};
 
 /// Maximum coverage detail rows stored per bundle revision so pathological bundles (e.g. 500k
 /// domains narrowed by one overriding pattern) stay bounded in memory and SQLite write time.
@@ -72,6 +79,8 @@ pub enum NarrowCause {
 /// every item past the cap so totals are never silently undercounted.
 #[derive(Default)]
 pub struct CoverageCandidates {
+    /// The bundle's patterns.
+    pub patterns: Option<Arc<PatternSegment>>,
     pub omitted_rich_keys: Vec<String>,
     pub omitted_rich_dropped: u64,
     pub omitted_by_pattern_keys: Vec<(String, Option<String>)>,
@@ -260,24 +269,36 @@ pub fn empty_resolved_coverage(archive_blake3: &str) -> ResolvedCoverage {
     }
 }
 
-/// Loads `rev_key`'s live rules after resolving `$badfilter` suppressors, so cancelled rules and the
-/// `$badfilter` rules that don't rewrite never appear in coverage details. A feed's own exceptions
-/// stay: they are the reason a block above them is narrowed.
-fn active_key_rows(view: &View<'_>, c: &Connection, rev_key: &str, bad: &mut u64) -> Vec<Row> {
-    let Ok(rows) = view.key_rules(c, rev_key, bad) else {
+/// Those of `rows` that the bundle holds, each with whether `$badfilter` cancels it for some queries
+/// only, and the exceptions its feeds keep to themselves: they are the reason a block is narrowed.
+/// `rows` and `badfilters` hold, with a rule, the `$badfilter` rules on it. A block that its own feed
+/// exempts whole is among them, though the bundle doesn't hold it.
+fn held(
+    view: &View<'_>,
+    left_out: &LeftOutRules,
+    mut rows: Vec<Row>,
+    badfilters: Vec<Row>,
+) -> impl Iterator<Item = (Row, bool)> {
+    let (action, isolates, len) = (view.spec.rules_action(), view.spec.isolates_feeds(), rows.len());
+    rows.extend(badfilters);
+    let effects = badfilter_effects(isolates, &rows);
+    let refused = left_out.left_out(view.spec.purpose, &rows);
+    let rules = rows.into_iter().zip(effects).take(len).enumerate();
+    rules.filter_map(move |(i, (row, effect))| {
+        let held = (takes_part(action, isolates, &row.rule) || is_local_exception(&row.rule))
+            && !matches!(effect, BadfilterEffect::Removed { .. })
+            && !refused.contains(&i);
+        held.then_some((row, matches!(effect, BadfilterEffect::Suppressed { .. })))
+    })
+}
+
+/// The rules at `rev_key` that the bundle holds ([`held`]).
+fn active_key_rows(ctx: &mut CoverageCtx<'_, '_>, view: &View<'_>, rev_key: &str) -> Vec<Row> {
+    let Ok(rows) = view.key_rules(ctx.c, rev_key, &mut ctx.bad) else {
         return Vec::new();
     };
-    let effects = badfilter_effects(view.spec.isolates_feeds(), &rows);
-    rows.into_iter()
-        .enumerate()
-        .filter(|(idx, row)| {
-            (!row.rule.is_badfilter() || row.rule.is_rewrite())
-                && !matches!(
-                    effects.get(*idx),
-                    Some(picket_rules::badfilter::BadfilterEffect::Removed { .. })
-                )
-        })
-        .map(|(_, row)| row)
+    held(view, &ctx.left_out, rows, Vec::new())
+        .map(|(row, _)| row)
         .collect()
 }
 
@@ -356,6 +377,10 @@ struct CoverageCtx<'a, 'v> {
     view: Option<&'a View<'v>>,
     feed_names: &'a HashMap<String, String>,
     purpose: BundlePurpose,
+    /// The rules that the build left out.
+    left_out: LeftOutRules,
+    /// The rewrites on patterns, as [`OverridePatterns`].
+    rewrites: OverridePatterns,
     bad: u64,
 }
 
@@ -374,6 +399,28 @@ fn resolve_override(overrides: &OverridePatterns, pattern_key: Option<&str>) -> 
         return (Some(r.clone()), Some(f.clone()), Some(n.clone()));
     }
     (None, None, None)
+}
+
+/// The pattern to name as the cause that the addresses of `range` are omitted: a rewrite, as no other
+/// pattern of a block bundle omits them, that matches, and so of a single address only. The cause may
+/// also be a rewrite on a numeric name, which is not named.
+fn address_override(
+    rewrites: &OverridePatterns,
+    patterns: Option<&PatternSegment>,
+    range: Option<IpRange>,
+) -> OverrideInfo {
+    let mut found = None;
+    if let (Some(pats), Some(r)) = (patterns, range.filter(|r| r.first == r.last)) {
+        let text = go_ip_string(r.first_ip());
+        let url = format!("http://{text}");
+        pats.for_each_match(text.as_bytes(), url.as_bytes(), |_, p| {
+            found = found.or_else(|| rewrites.get(p.source()));
+        });
+    }
+    let Some((rule, feed, name)) = found.cloned() else {
+        return (None, None, None);
+    };
+    (Some(rule), Some(feed), Some(name))
 }
 
 fn plain_omitted_row(reason: &str, feed_id: String, feed_name: String, rule: String) -> CoverageRow {
@@ -408,20 +455,16 @@ fn collect_pattern_rows(
         acc.add_extra("wildcard_pattern", false, omitted_patterns);
         return;
     };
-    let effects = badfilter_effects(v.spec.isolates_feeds(), &pat_rows);
-    for (idx, row) in pat_rows.iter().enumerate() {
-        if !takes_part(v.spec.rules_action(), v.spec.isolates_feeds(), &row.rule)
-            || matches!(
-                effects.get(idx),
-                Some(picket_rules::badfilter::BadfilterEffect::Removed { .. })
-            )
-        {
-            continue;
-        }
+    for (row, _) in &held(v, &ctx.left_out, pat_rows, Vec::new()).collect::<Vec<_>>() {
         let raw = raw_text(v, ctx.c, row);
         let fname = feed_display_name(ctx.feed_names, &row.feed);
         if is_override_pattern_rule(&row.rule) {
             overrides
+                .entry(row.rule.key.clone())
+                .or_insert_with(|| (raw.clone(), row.feed.clone(), fname.clone()));
+        }
+        if row.rule.is_rewrite() {
+            ctx.rewrites
                 .entry(row.rule.key.clone())
                 .or_insert_with(|| (raw.clone(), row.feed.clone(), fname.clone()));
         }
@@ -444,7 +487,7 @@ fn collect_rich_domain_rows(
             .map(|r| r.as_str().to_string())
             .unwrap_or_else(|_| rev_key.clone());
         let matching: Vec<Row> = ctx.view.map_or_else(Vec::new, |v| {
-            active_key_rows(v, ctx.c, rev_key, &mut ctx.bad)
+            active_key_rows(ctx, v, rev_key)
                 .into_iter()
                 .filter(|r| {
                     r.rule.rich().is_some()
@@ -490,7 +533,7 @@ fn collect_pattern_override_rows(
             .map(|r| r.as_str().to_string())
             .unwrap_or_else(|_| rev_key.clone());
         let matching: Vec<Row> = ctx.view.map_or_else(Vec::new, |v| {
-            active_key_rows(v, ctx.c, rev_key, &mut ctx.bad)
+            active_key_rows(ctx, v, rev_key)
                 .into_iter()
                 .filter(|r| !r.rule.flags.intersects(Flags::ALL_ALLOW))
                 .collect()
@@ -569,7 +612,7 @@ fn resolve_narrow_cause(
                 if exc_rule.is_none()
                     && let Some(v) = ctx.view
                 {
-                    let drows = active_key_rows(v, ctx.c, dk, &mut ctx.bad);
+                    let drows = active_key_rows(ctx, v, dk);
                     if let Some(r) = drows
                         .iter()
                         .find(|r| r.rule.flags.intersects(Flags::ALL_ALLOW) || r.rule.rich().is_some())
@@ -611,7 +654,7 @@ fn collect_narrowed_rows(
             .map(|r| r.as_str().to_string())
             .unwrap_or_else(|_| rev_key.clone());
         let matching: Vec<Row> = ctx.view.map_or_else(Vec::new, |v| {
-            active_key_rows(v, ctx.c, rev_key, &mut ctx.bad)
+            active_key_rows(ctx, v, rev_key)
                 .into_iter()
                 .filter(|r| match ctx.purpose {
                     BundlePurpose::Block => {
@@ -784,16 +827,18 @@ struct IpScanFlags {
 fn process_ip_row(
     ctx: &CoverageCtx<'_, '_>,
     v: &View<'_>,
-    row: &Row,
+    (row, cancelled_for_some): &(Row, bool),
     flags: &mut IpScanFlags,
-    pat_override: &OverrideInfo,
+    pat_override: &dyn Fn(Option<IpRange>) -> OverrideInfo,
     sid_index: &mut SidTargetIndex,
     acc: &mut CoverageAccumulator,
 ) {
-    if !takes_part(v.spec.rules_action(), v.spec.isolates_feeds(), &row.rule) {
+    if v.spec.isolates_feeds() && is_local_exception(&row.rule) {
         return;
     }
-    let is_rich = row.rule.rich().is_some() || row.rule.flags.contains(Flags::HAS_RICH);
+    // A rule cancelled for some queries only is in the bundle with that condition.
+    let is_rich =
+        row.rule.rich().is_some() || row.rule.flags.contains(Flags::HAS_RICH) || *cancelled_for_some;
     if flags.need_rich_ip && is_rich {
         flags.rich_ip_found = true;
         if acc.rows.len() < MAX_COVERAGE_ROWS {
@@ -811,7 +856,7 @@ fn process_ip_row(
     if flags.need_pattern_ip && !is_rich {
         flags.pattern_ip_found = true;
         if acc.rows.len() < MAX_COVERAGE_ROWS {
-            let (exc, exc_fid, exc_fname) = pat_override;
+            let (exc, exc_fid, exc_fname) = pat_override(row.rule.ip_range());
             acc.push_row(
                 CoverageRow {
                     kind: "omitted".into(),
@@ -820,9 +865,9 @@ fn process_ip_row(
                     feed_name: feed_display_name(ctx.feed_names, &row.feed),
                     rule: raw_text(v, ctx.c, row),
                     remaining_scope: None,
-                    narrowing_exception: exc.clone(),
-                    narrowing_feed_id: exc_fid.clone(),
-                    narrowing_feed_name: exc_fname.clone(),
+                    narrowing_exception: exc,
+                    narrowing_feed_id: exc_fid,
+                    narrowing_feed_name: exc_fname,
                     affected_subdomains: None,
                 },
                 "ip_pattern_override",
@@ -835,10 +880,30 @@ fn process_ip_row(
     sid_index.match_row(ctx, v, row);
 }
 
+/// The `$badfilter` rules on addresses, by stored key.
+fn address_badfilters(ctx: &mut CoverageCtx<'_, '_>, v: &View<'_>) -> HashMap<String, Vec<Row>> {
+    let mut out: HashMap<String, Vec<Row>> = HashMap::new();
+    let src = v.entries().open(ctx.c);
+    for feed in v.feeds() {
+        let read = src.special(feed, Special::Badfilters, &mut |e| {
+            if let Some(row) = v.row_of(e, &mut ctx.bad)
+                && row.rule.ip_range().is_some()
+            {
+                out.entry(row.order.key.clone()).or_default().push(row);
+            }
+            ControlFlow::Continue(())
+        });
+        if read.is_err() {
+            break;
+        }
+    }
+    out
+}
+
 fn scan_ip_pages(
     ctx: &mut CoverageCtx<'_, '_>,
     flags: &mut IpScanFlags,
-    pat_override: &OverrideInfo,
+    pat_override: &dyn Fn(Option<IpRange>) -> OverrideInfo,
     sid_index: &mut SidTargetIndex,
     acc: &mut CoverageAccumulator,
 ) {
@@ -846,6 +911,7 @@ fn scan_ip_pages(
     let Some(v) = ctx.view.filter(|_| !skip_ip_scan) else {
         return;
     };
+    let badfilters = address_badfilters(ctx, v);
     let ip_mask = v.ip_mask();
     for ((feed_id, _), takes_ip) in v.feeds().zip(ip_mask) {
         if !takes_ip {
@@ -858,8 +924,16 @@ fn scan_ip_pages(
             else {
                 break;
             };
-            for row in &page_rows {
-                process_ip_row(ctx, v, row, flags, pat_override, sid_index, acc);
+            // The `$badfilter` rules on a page's rules may be on another page or in another feed.
+            let keys: BTreeSet<&String> = page_rows.iter().map(|r| &r.order.key).collect();
+            let on_page = keys
+                .into_iter()
+                .filter_map(|k| badfilters.get(k))
+                .flatten()
+                .cloned()
+                .collect();
+            for rule in &held(v, &ctx.left_out, page_rows, on_page).collect::<Vec<_>>() {
+                process_ip_row(ctx, v, rule, flags, pat_override, sid_index, acc);
             }
             if !flags.need_rich_ip && !flags.need_pattern_ip && sid_index.unmatched == 0 {
                 return;
@@ -874,7 +948,6 @@ fn collect_ip_rows(
     ctx: &mut CoverageCtx<'_, '_>,
     acc: &mut CoverageAccumulator,
     candidates: &CoverageCandidates,
-    overrides: &OverridePatterns,
 ) {
     let need_rich_ip =
         !candidates.omitted_rich_ip_ranges.is_empty() || candidates.omitted_rich_ip_dropped > 0;
@@ -885,7 +958,8 @@ fn collect_ip_rows(
         return;
     }
 
-    let pat_override = resolve_override(overrides, None);
+    let rewrites = std::mem::take(&mut ctx.rewrites);
+    let pat_override = |range| address_override(&rewrites, candidates.patterns.as_deref(), range);
     let mut sid_index = SidTargetIndex::build(&candidates.omitted_sid_cap_cidrs);
     let mut flags = IpScanFlags {
         need_rich_ip,
@@ -906,8 +980,8 @@ fn collect_ip_rows(
         acc.add_extra("rich_ip", false, candidates.omitted_rich_ip_dropped);
     }
     if flags.need_pattern_ip && !flags.pattern_ip_found {
-        let (pat_exc, pat_exc_fid, pat_exc_fname) = &pat_override;
         for range in &candidates.omitted_pattern_ip_ranges {
+            let (pat_exc, pat_exc_fid, pat_exc_fname) = pat_override(IpRange::parse(range));
             acc.push_row(
                 CoverageRow {
                     kind: "omitted".into(),
@@ -916,9 +990,9 @@ fn collect_ip_rows(
                     feed_name: "Unknown feed".into(),
                     rule: range.clone(),
                     remaining_scope: None,
-                    narrowing_exception: pat_exc.clone(),
-                    narrowing_feed_id: pat_exc_fid.clone(),
-                    narrowing_feed_name: pat_exc_fname.clone(),
+                    narrowing_exception: pat_exc,
+                    narrowing_feed_id: pat_exc_fid,
+                    narrowing_feed_name: pat_exc_fname,
                     affected_subdomains: None,
                 },
                 "ip_pattern_override",
@@ -968,6 +1042,10 @@ pub fn resolve_coverage(
         view,
         feed_names,
         purpose,
+        left_out: view
+            .and_then(|v| LeftOutRules::of(v, c, None).ok())
+            .unwrap_or_default(),
+        rewrites: HashMap::new(),
         bad: 0,
     };
     let mut acc = CoverageAccumulator::new();
@@ -979,7 +1057,7 @@ pub fn resolve_coverage(
     collect_rich_domain_rows(&mut ctx, &mut acc, candidates);
     collect_pattern_override_rows(&mut ctx, &mut acc, candidates, &overrides);
     collect_narrowed_rows(&mut ctx, &mut acc, candidates, &overrides);
-    collect_ip_rows(&mut ctx, &mut acc, candidates, &overrides);
+    collect_ip_rows(&mut ctx, &mut acc, candidates);
 
     acc.finish(archive_blake3)
 }

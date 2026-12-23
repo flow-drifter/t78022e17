@@ -487,10 +487,13 @@ impl DomainEmitter {
             purpose,
             stack: Vec::new(),
             has_override_patterns,
-            patterns,
             rich,
             stats,
-            coverage: CoverageCandidates::default(),
+            coverage: CoverageCandidates {
+                patterns: patterns.clone(),
+                ..CoverageCandidates::default()
+            },
+            patterns,
         }
     }
 
