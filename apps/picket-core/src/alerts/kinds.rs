@@ -453,7 +453,7 @@ pub const KINDS: &[KindDef] = &[
         "An edge couldn't put a new configuration, bundle or verdict set version into service; the alert names that version, the step that failed and the edge's reason. What the edge serves now is in its rollout status: if part of the version was already live, the edge undoes it, which ends in an activation_reverted event or, when the undo can't finish, a recovery_unavailable warning.",
         EVENT,
         Event(
-            "Resolved when the edge reports the version it failed to activate as active (an activation, or its heartbeat's versions).",
+            "Resolved when the edge runs that version after all or fully runs the one core named instead, or when it no longer needs the bundle or verdict set.",
         ),
         NotRaised,
     ),
