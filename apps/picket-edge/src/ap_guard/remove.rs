@@ -6,14 +6,13 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use picket_unifi::api::WDevice;
 
 use super::{
     ApDeployStateFile, ApGuardConfig, DIR_NAME, SshAuth, TokenStore, host_key_alias, known_hosts_has_alias,
     read_devices, read_mgmt, run_ssh_command, ssh_auth,
 };
-use crate::fsutil;
 use crate::paths::DataLayout;
 
 /// One access point this edge deployed to.
@@ -60,12 +59,7 @@ struct Recorded {
 /// empty list.
 fn recorded(layout: &DataLayout) -> Result<BTreeMap<String, Recorded>> {
     let base = layout.root.join(DIR_NAME);
-    let state_path = base.join("state.json");
-    let state: ApDeployStateFile = match fsutil::read_bounded(&state_path, 256 << 10) {
-        Ok(b) => serde_json::from_slice(&b).with_context(|| format!("invalid {}", state_path.display()))?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ApDeployStateFile::default(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", state_path.display())),
-    };
+    let state = ApDeployStateFile::load(&base.join("state.json"))?;
     let mut aps: BTreeMap<String, Recorded> = state
         .by_mac
         .into_iter()
@@ -103,7 +97,7 @@ fn forget(layout: &DataLayout, mac: &str) -> Result<()> {
     let keep: Vec<String> = tokens.by_mac.keys().filter(|m| *m != mac).cloned().collect();
     tokens.retain_macs(&keep.iter().map(String::as_str).collect())?;
     let state_path = base.join("state.json");
-    let mut state = ApDeployStateFile::load(&state_path);
+    let mut state = ApDeployStateFile::load(&state_path)?;
     if state.by_mac.remove(mac).is_some() {
         state.save(&state_path)?;
     }

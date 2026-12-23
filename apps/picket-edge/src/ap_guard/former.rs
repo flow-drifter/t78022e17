@@ -15,19 +15,21 @@
 //! outlives that: `remove-ap-guards` still names the access point. One that is a target again gets
 //! its token back.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use picket_api::edge_config::ApGuardTarget;
 use picket_api::session::condition_kind::AP_GUARD_LEFT_BEHIND;
 use picket_api::unifi::TESTED_AP_GUARD_MODELS;
 use picket_unifi::api::WDevice;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::{ApDeployRecord, ReconcileCtx, SshAuth, TokenRecord};
+use super::{ApDeployRecord, ApDeployStateFile, ReconcileCtx, SshAuth, TokenRecord};
 use crate::conditions::Source;
+use crate::edge::Edge;
 
 /// How long between two checks. Only a check made after that time counts, not an earlier one for
 /// a restart or another access point; and checks are counted, not time, since clocks jump.
@@ -52,15 +54,23 @@ pub(super) struct Former {
     error: String,
 }
 
-/// Marks every recorded access point outside `active` as a former target, with its token, and takes
-/// the mark off those inside.
-pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, active: &BTreeSet<&str>) -> Result<()> {
+/// Marks every recorded access point Core doesn't name as a former target, with its token, and takes
+/// the mark off those it names. One adopted again under another device ID gets no token back.
+pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) -> Result<()> {
+    let active: BTreeMap<&str, Option<&str>> = targets
+        .iter()
+        .map(|t| (t.mac.as_str(), t.device_id.as_deref()))
+        .collect();
     let mut tokens = ctx
         .tokens
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut next = ctx.deploy_state.clone();
-    for (mac, token) in tokens.by_mac.iter().filter(|(m, _)| !active.contains(m.as_str())) {
+    for (mac, token) in tokens
+        .by_mac
+        .iter()
+        .filter(|(m, _)| !active.contains_key(m.as_str()))
+    {
         let rec = next.by_mac.entry(mac.clone()).or_default();
         if rec.device_id != token.device_id {
             // Adopted again, and the deploy to it cut short: nothing is known of what it runs.
@@ -74,10 +84,12 @@ pub(super) fn mark(ctx: &mut ReconcileCtx<'_>, active: &BTreeSet<&str>) -> Resul
     }
     let mut back = Vec::new();
     for (mac, rec) in &mut next.by_mac {
-        if !active.contains(mac.as_str()) {
+        let Some(device_id) = active.get(mac.as_str()) else {
             rec.former.get_or_insert_default();
-        } else if let Some(former) = rec.former.take()
-            && let Some(token) = former.token
+            continue;
+        };
+        if let Some(token) = rec.former.take().and_then(|f| f.token)
+            && token.device_id.as_deref() == *device_id
             && !tokens.by_mac.contains_key(mac)
         {
             back.push((mac.clone(), token));
@@ -113,7 +125,8 @@ fn verdict(device: Option<&WDevice>, device_id: Option<&str>) -> Verdict {
         Some(false) => return Verdict::Gone("it is no longer adopted in UniFi"),
         Some(true) => {}
     }
-    let arch_fits = d.architecture.as_deref().is_none_or(|a| a == "aarch64");
+    let arch = d.architecture.as_deref().map(str::trim);
+    let arch_fits = arch.is_none_or(|a| a.is_empty() || a == "aarch64");
     let fits = d.kind == "udm" && TESTED_AP_GUARD_MODELS.contains(&d.model.as_str()) && arch_fits;
     if d.kind.is_empty() || d.model.is_empty() || d.id.is_none() {
         Verdict::Wait("UniFi doesn't list its type")
@@ -141,8 +154,13 @@ pub(super) async fn retire(ctx: &mut ReconcileCtx<'_>) {
             }
         }
     }
-    let left: Vec<_> = ctx
-        .deploy_state
+    report(ctx.edge, ctx.deploy_state);
+}
+
+/// Holds the condition for every access point the guard may be left on. Also called at start, so
+/// that a restart doesn't end it until Core's list arrives.
+pub(super) fn report(edge: &Edge, state: &ApDeployStateFile) {
+    let left: Vec<_> = state
         .by_mac
         .iter()
         .filter_map(|(mac, rec)| {
@@ -157,8 +175,7 @@ pub(super) async fn retire(ctx: &mut ReconcileCtx<'_>) {
             ))
         })
         .collect();
-    ctx.edge
-        .conditions
+    edge.conditions
         .sync_kinds(Source::ApGuard, &[AP_GUARD_LEFT_BEHIND], &left);
 }
 
@@ -188,12 +205,14 @@ async fn check_each(ctx: &mut ReconcileCtx<'_>, counts: bool) -> Result<()> {
     for mac in due(ctx) {
         let found = match decide(ctx, &mac, &devices) {
             Step::Settled(found) => found,
-            // A removal can take minutes, and Core may have changed its mind meanwhile.
-            Step::Uninstall { .. } if !still_former(ctx, &mac) => continue,
             Step::Uninstall { ip, alias, token } => {
                 if auth.is_none() {
                     let login = super::ssh_auth(ctx.cfg, super::read_mgmt(&client, &site)).await;
                     auth = Some(login.map_err(|e| crate::diag::cap_chain(&e)));
+                }
+                // The removals before it and the login took time, and Core may name it again by now.
+                if !still_former(ctx, &mac) {
+                    continue;
                 }
                 let done = match &auth {
                     Some(Ok(auth)) => {
@@ -298,8 +317,6 @@ fn record(ctx: &mut ReconcileCtx<'_>, mac: &str, found: Found, counts: bool) {
 
 #[cfg(test)]
 mod tests {
-    use picket_api::edge_config::ApGuardTarget;
-
     use super::super::tests::{Harness, sample_target};
     use super::super::{host_key_alias, upsert_known_host_alias};
     use super::*;
@@ -326,11 +343,12 @@ mod tests {
         assert_eq!(v(&device(|d| d.model = "U6-Pro".into())), Verdict::Remove);
         assert_eq!(v(&device(|d| d.kind = "uap".into())), Verdict::Remove);
         // Still what the guard is for, whatever Core's list lacks it for.
-        let waits: [fn(&mut WDevice); 7] = [
+        let waits: [fn(&mut WDevice); 8] = [
             |_| {},
             |d| d.ip = None,
             |d| d.state = Some(0),
             |d| d.architecture = None,
+            |d| d.architecture = Some(" ".into()),
             |d| d.adopted = None,
             |d| d.kind = String::new(),
             |d| d.model = String::new(),
@@ -410,7 +428,7 @@ mod tests {
         }
 
         fn saved(&self) -> super::super::ApDeployStateFile {
-            super::super::ApDeployStateFile::load(&self.state_path)
+            super::super::ApDeployStateFile::load(&self.state_path).unwrap()
         }
     }
 
@@ -509,6 +527,32 @@ mod tests {
         assert!(h.left_behind().is_none() && !h.saved().by_mac.contains_key(&target.mac));
     }
 
+    /// A restart names what was named before, and a record that can't be read is never replaced.
+    #[tokio::test]
+    async fn a_restart_keeps_the_condition_and_an_unreadable_record() {
+        let (mut h, _) = left_out().await;
+        h.try_with(&[device(|d| d.model = "U6-Pro".into())], false).await;
+        let saved = std::fs::read(&h.state_path).unwrap();
+        for (state, kind) in [
+            (saved.as_slice(), AP_GUARD_LEFT_BEHIND),
+            (b"{".as_slice(), super::super::AP_GUARD_DEPLOY_FAILED),
+        ] {
+            let h = Harness::start().await;
+            let dir = h.edge().layout.root.join(super::super::DIR_NAME);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("state.json"), state).unwrap();
+            // As far as it gets without waiting for anything.
+            tokio::select! {
+                biased;
+                r = super::super::run(h.edge_arc(), h.cfg.clone()) => panic!("{r:?}"),
+                () = std::future::ready(()) => {}
+            }
+            let held = h.edge().conditions.snapshot();
+            assert!(held.iter().any(|c| c.kind == kind), "{kind}: {held:?}");
+            assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state);
+        }
+    }
+
     #[tokio::test]
     async fn a_target_again_gets_its_token_back_and_no_removal() {
         let (mut h, target) = left_out().await;
@@ -525,5 +569,11 @@ mod tests {
         assert_eq!(h.saved().by_mac[&target.mac].former, None);
         assert_eq!(h.tokens.lock().unwrap().by_mac[&target.mac], token);
         assert_eq!(h.saved().by_mac[&target.mac].version, "0.1.0");
+
+        // Adopted again since: the token of the earlier adoption stays revoked.
+        h.targets(&[]).await;
+        h.targets(&[sample_target(Some("dev-2"))]).await;
+        assert!(h.tokens.lock().unwrap().by_mac.is_empty());
+        assert_eq!(h.saved().by_mac[&target.mac].former, None);
     }
 }
