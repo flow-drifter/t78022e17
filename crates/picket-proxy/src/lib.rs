@@ -305,7 +305,9 @@ mod tests {
         let direct = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         direct.set_nonblocking(true).unwrap();
         let upstream = direct.local_addr().unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // Its port stays taken, refusing connections, once the proxy is gone.
+        let any = "127.0.0.1:0".parse().unwrap();
+        let listener = crate::testkit::ports::listen_keeping_port(any).await;
         let route = Socks5::new(listener.local_addr().unwrap(), None).unwrap();
         let server = tokio::spawn(async move {
             for reply in [0, 5] {

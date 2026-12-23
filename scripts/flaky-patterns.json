@@ -1,8 +1,6 @@
 {
   "released-port": {
     "apps/picket-core/tests/common/mod.rs": 1,
-    "apps/picket-edge/src/gateway/origin.rs": 1,
-    "apps/picket-edge/tests/dns.rs": 1,
     "apps/picket-edge/tests/unifi_dns.rs": 1
   },
   "rust-sleep": {

@@ -28,7 +28,7 @@ impl Proxy {
         identity: Option<&str>,
         authenticated: bool,
     ) -> Self {
-        let listener = TcpListener::bind(bind).await.unwrap();
+        let listener = picket_proxy::testkit::ports::listen_keeping_port(bind.parse().unwrap()).await;
         let addr = listener.local_addr().unwrap();
         let (root, acceptor) = identity.map(|name| tls_server(&[name])).unzip();
         let tunnels = Arc::new(Mutex::new(Vec::new()));

@@ -499,11 +499,9 @@ async fn a_timeout_counts_against_the_proxy_only_before_its_tls_finished() {
 
 #[tokio::test]
 async fn an_unreachable_proxy_is_reported_as_the_proxy() {
-    let gone = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Bound but not listening: connections are refused, and no other test gets the port.
+    let socket = crate::testkit::ports::closed_port();
+    let gone = socket.local_addr().unwrap();
     for route in [
         StreamRoute::Connect(plain(gone, None)),
         StreamRoute::Socks5(Socks5::new(gone, None).unwrap()),

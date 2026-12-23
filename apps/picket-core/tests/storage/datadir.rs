@@ -353,8 +353,10 @@ fn identity_probe_and_two_instances_side_by_side() {
     assert_eq!(probe(edge_b, &out_a.fingerprint), Some(3), "another core");
     kill(ca);
     kill(cb);
-    // Nothing listening.
-    assert_eq!(probe(free_port(), &out_a.fingerprint), Some(4));
+    // Nothing listening: the port is bound, so no other test gets it.
+    let closed = picket_proxy::testkit::ports::closed_port();
+    let port = closed.local_addr().unwrap().port();
+    assert_eq!(probe(port, &out_a.fingerprint), Some(4));
 }
 
 /// `reset-listeners` recovers an instance whose edge port holds a default HTTP port: the edge

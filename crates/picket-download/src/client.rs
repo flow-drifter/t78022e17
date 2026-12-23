@@ -1930,12 +1930,15 @@ mod tests {
         .await;
         assert!(given_up.is_err());
         assert_eq!(reached(), relay(false), "given up: checked as a failure");
-        // Nothing listens: a connect failure.
-        let closed = silent.local_addr().unwrap();
-        drop(silent);
+        // Bound but not listening: a connect failure.
+        let closed = picket_proxy::testkit::ports::closed_port();
         assert!(
             watch
-                .send(client(closed).get("http://lists.example/").send())
+                .send(
+                    client(closed.local_addr().unwrap())
+                        .get("http://lists.example/")
+                        .send()
+                )
                 .await
                 .is_err()
         );

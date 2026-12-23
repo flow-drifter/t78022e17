@@ -89,6 +89,8 @@ fn config(up: &FakeUpstream, lease: Option<Value>) -> Value {
         "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
         "unifi": {"controller": {"generation": "g1"}},
         "logging": {"spool_after_s": 1},
+        // More than any test here asks: a refusal is never the rate limit's.
+        "limits": {"client_qps": 100_000},
     });
     if let Some(l) = lease {
         v["assignment"] = l;
@@ -511,7 +513,7 @@ fn spawn_lan_asker(
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             let h = ask_lan(&env, name).await;
             *heard.entry(h).or_default() += 1;
-            // About 500 a second: under the device's rate limit.
+            // Up to about 500 a second, which `config` permits a client.
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         heard
@@ -1303,9 +1305,10 @@ async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outli
         wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await,
         "then the new config activates"
     );
+    // Read from the state that runs: `held` follows it a moment later.
     assert!(
         edge.assignment
-            .held()
+            .held_in(&edge.active())
             .is_some_and(|h| h.lease.id == id && h.paired == Paired::with(&c2)),
         "the new assignment published atomically with the new config"
     );
@@ -2260,19 +2263,6 @@ impl Sender {
     }
 }
 
-/// A port free on loopback now, below the kernel's ephemeral port range.
-fn port_below_ephemeral() -> u16 {
-    let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap();
-    let low: u16 = range.split_whitespace().next().unwrap().parse().unwrap();
-    (1024..low)
-        .rev()
-        .find(|&p| {
-            std::net::UdpSocket::bind(("127.0.0.1", p)).is_ok()
-                && std::net::TcpListener::bind(("127.0.0.1", p)).is_ok()
-        })
-        .expect("a free port below the ephemeral range")
-}
-
 /// The gateway's own queries get its sole tag profile only when the kernel names their socket's
 /// owner, that owner is trusted and serves no DNS: over UDP and TCP (DoT, DoH), from IPv4 and
 /// IPv6 loopback. A loopback address alone, a sender whose socket is gone and a trusted owner
@@ -2280,10 +2270,10 @@ fn port_below_ephemeral() -> u16 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_a_proven_local_origin_gets_the_gateways_profile() {
     use Heard::*;
+    use picket_proxy::testkit::ports::hold_idle_port;
     let me = rustix::process::geteuid().as_raw();
-    // A port no resolver holds yet, bound below as a "resolver": below the ephemeral range, so
-    // no socket bound to port 0 (this test's senders, or another test's) takes it meanwhile.
-    let resolver_port = port_below_ephemeral();
+    // A port no resolver holds yet, bound below as a "resolver".
+    let (_hold, resolver_port) = hold_idle_port("127.0.0.1");
     let env = start_with(json!({"gateway_origin": {
         "trusted": [{"uid": me}],
         "resolver_ports": [resolver_port],
@@ -2335,8 +2325,11 @@ async fn only_a_proven_local_origin_gets_the_gateways_profile() {
         env.record("q", "nolookup.example").await["refusal"],
         "gateway_unverified"
     );
-    let (s, peer, ours) = Sender::open("127.0.0.1", Proto::Udp);
-    drop(s);
+    let (_s, _, ours) = Sender::open("127.0.0.1", Proto::Udp);
+    // On a held port, so no other socket gets the address it leaves.
+    let (_gone_hold, port) = hold_idle_port("127.0.0.1");
+    let peer = SocketAddr::from(([127, 0, 0, 1], port));
+    drop(std::net::UdpSocket::bind(peer).unwrap());
     assert_eq!(
         env.ask_at(peer, Some(ours), None, Proto::Udp, None, "gone.example")
             .await,

@@ -29,11 +29,13 @@ url = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["socks"], optional = true }
 rcgen = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
 
 [dev-dependencies]
+rand.workspace = true
 rcgen.workspace = true
 
 [features]
 http-client = ["dep:percent-encoding", "dep:reqwest", "dep:url"]
-# Test fixtures for dependants' tests: an mTLS relay on loopback.
-testkit = ["dep:rcgen"]
+# Test fixtures for dependants' tests: an mTLS relay on loopback, and ports.
+testkit = ["dep:rand", "dep:rcgen"]

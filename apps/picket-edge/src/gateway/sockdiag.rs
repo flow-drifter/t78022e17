@@ -427,7 +427,9 @@ mod tests {
             let o = owner_of(Transport::Udp, peer, ours).unwrap().expect("the sender");
             assert_eq!(o.uid, uid(), "{host}");
             assert_ne!(o.inode, 0);
-            let connected = UdpSocket::bind((host, 0)).unwrap();
+            // On a held port, so no other socket gets the address once it closes.
+            let (_hold, port) = picket_proxy::testkit::ports::hold_idle_port(host);
+            let connected = UdpSocket::bind((host, port)).unwrap();
             connected.connect(ours).unwrap();
             let peer2 = connected.local_addr().unwrap();
             let o2 = owner_of(Transport::Udp, peer2, ours)
