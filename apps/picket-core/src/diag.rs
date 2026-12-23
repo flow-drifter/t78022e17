@@ -4,6 +4,8 @@
 //!   stderr (journald, Docker's log), the buffer and every reader get the same text: resolved
 //!   secret values become their references and credentials of known shapes are scrubbed
 //!   ([`picket_provider_sdk::secrets::redact_line`]).
+//! - **Capped while formatted.** A line, a dependency's included, is cut at
+//!   [`picket_api::diag::MAX_LINE`], whatever the filter.
 //! - **The buffer.** Beside stderr, unchanged, each line is kept in memory, newest
 //!   [`BUFFER_BYTES`], as plain text (no ANSI sequences or control characters) for the UI's
 //!   diagnostics viewer ([`Buffer::page`]). Core reads neither the host's journal nor Docker's
@@ -16,8 +18,12 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::format::{Format, Full, Writer, format};
+use tracing_subscriber::fmt::time::FormatTime;
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields, MakeWriter};
 use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 /// The bytes of lines the buffer keeps (text, target and [`RECORD_OVERHEAD`] each): the oldest
@@ -484,30 +490,65 @@ impl Drop for Captured {
 }
 
 /// Default tracing filter when `PICKET_CORE_LOG` is unset: keeps info logs while silencing
-/// per-query `hickory_net::dnssec` WARN noise for unsigned responses lacking NSEC/NSEC3 records.
-const DEFAULT_LOG_FILTER: &str = "info,hickory_net::dnssec=error";
+/// per-query `hickory_net::dnssec` WARN noise for unsigned responses lacking NSEC/NSEC3 records,
+/// and rustls's and h2's warnings of what a client of core's listeners sends (an invalid SNI with
+/// its text, each unsolicited PING ack), which let an unauthenticated client fill the log.
+const DEFAULT_LOG_FILTER: &str = "info,hickory_net::dnssec=error,rustls=error,h2=error";
 
 /// Installs core's `tracing` subscriber: the `PICKET_CORE_LOG` filter (default
-/// `info,hickory_net::dnssec=error`), lines redacted on their way to stderr and to [`BUFFER`].
+/// [`DEFAULT_LOG_FILTER`]), lines redacted on their way to stderr and to [`BUFFER`].
 pub fn init() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("PICKET_CORE_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
+    let filter =
+        EnvFilter::try_from_env("PICKET_CORE_LOG").unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     #[expect(
         clippy::let_underscore_must_use,
         reason = "global tracing subscriber may already be initialized"
     )]
-    let _ = tracing_subscriber::registry()
+    let _ = subscriber(filter, Redacting).try_init();
+}
+
+/// Core's subscriber: the events `filter` lets through, one capped line each to `writer` and to
+/// [`BUFFER`].
+fn subscriber<W>(filter: EnvFilter, writer: W) -> impl tracing::Subscriber + Send + Sync
+where
+    W: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_writer(Redacting))
+        .with(
+            tracing_subscriber::fmt::layer()
+                .event_format(Capped(format()))
+                .with_writer(writer),
+        )
         .with(
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
-                .without_time()
-                .with_level(false)
-                .with_target(false)
+                .event_format(Capped(
+                    format().without_time().with_level(false).with_target(false),
+                ))
                 .with_writer(Buffered),
         )
-        .try_init();
+}
+
+/// `tracing`'s own format, each line cut at [`picket_api::diag::MAX_LINE`] as it is formatted.
+struct Capped<T>(Format<Full, T>);
+
+impl<S, N, T> FormatEvent<S, N> for Capped<T>
+where
+    S: tracing::Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+    T: FormatTime + Clone,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &tracing::Event<'_>,
+    ) -> std::fmt::Result {
+        // A new `Writer` has no colours of its own.
+        let format = self.0.clone().with_ansi(writer.has_ansi_escapes());
+        picket_api::diag::capped_line(&mut writer, |w| format.format_event(ctx, Writer::new(w), event))
+    }
 }
 
 #[cfg(test)]
@@ -560,6 +601,79 @@ mod tests {
         );
         assert!(out.contains("refused: authorization: [redacted]\n"), "{out}");
         assert!(out.ends_with('\n'), "{out}");
+    }
+
+    /// What core's subscriber writes under `filter` when a TLS client sends `name`, not a valid
+    /// host name, as its server name.
+    async fn logged_for_sni(filter: &str, name: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        fn sized(len_bytes: usize, body: &[u8]) -> Vec<u8> {
+            let mut v = (body.len() as u32).to_be_bytes()[4 - len_bytes..].to_vec();
+            v.extend_from_slice(body);
+            v
+        }
+        let entry = [&[0][..], &sized(2, name)].concat();
+        let sni = [&[0, 0][..], &sized(2, &sized(2, &entry))].concat();
+        let body = [
+            &[3, 3][..],
+            &[7; 32],
+            &[0],
+            &sized(2, &[0x13, 0x01]),
+            &sized(1, &[0]),
+            &sized(2, &sni),
+        ]
+        .concat();
+        let hello = [&[22, 3, 1][..], &sized(2, &[&[1][..], &sized(3, &body)].concat())].concat();
+
+        let sink = Sink::default();
+        let make = {
+            let sink = sink.clone();
+            move || Line::new(sink.clone())
+        };
+        let _log = subscriber(filter.parse().unwrap(), make).set_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["core.test".into()]).unwrap();
+        let key = rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let cfg = rustls::ServerConfig::builder_with_provider(crate::identity::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key.into())
+            .unwrap();
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        client.write_all(&hello).await.unwrap();
+        let refused = tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+            .accept(server)
+            .await;
+        assert!(refused.is_err());
+        client.read_to_end(&mut Vec::new()).await.unwrap();
+        let out = sink.0.lock().unwrap().clone();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_client_cant_write_its_server_name_to_the_log_by_default() {
+        let out = logged_for_sni(DEFAULT_LOG_FILTER, b"not_valid%quiet").await;
+        assert_eq!(out, "");
+    }
+
+    #[tokio::test]
+    async fn a_line_a_client_makes_long_is_capped() {
+        let name = [&b"not_valid%loud"[..], &[1; 16_000]].concat();
+        let out = logged_for_sni("info", &name).await;
+        assert!(out.contains("Illegal SNI hostname received"), "{out}");
+        assert!(out.ends_with("…\n"));
+        assert!(out.len() <= picket_api::diag::MAX_LINE, "{}", out.len());
+        let page = BUFFER.page(
+            &Filter {
+                text: Some("not_valid%loud".into()),
+                ..Filter::default()
+            },
+            None,
+            10,
+        );
+        let kept = &page.items[0].text;
+        assert!(kept.ends_with('…') && kept.len() <= picket_api::diag::MAX_LINE);
     }
 
     fn texts(p: &DiagPage) -> Vec<&str> {
