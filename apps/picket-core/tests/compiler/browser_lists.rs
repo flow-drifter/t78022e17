@@ -2294,6 +2294,8 @@ async fn suricata_coverage_lists_badfilter_rules_that_rewrite() {
         "||name.example^$badfilter,dnsrewrite=192.0.2.1\n\
          ||rw*.example^$badfilter,dnsrewrite=192.0.2.1\n\
          ||192.0.2.7^$badfilter,dnsrewrite=192.0.2.1\n\
+         @@||192.0.2.8^$badfilter,dnsrewrite=192.0.2.1\n\
+         @@||192.0.2.9^\n\
          ||name.example^$badfilter\n\
          ||rw*.example^$badfilter\n\
          ||192.0.2.7^$badfilter\n",
@@ -2320,12 +2322,18 @@ async fn suricata_coverage_lists_badfilter_rules_that_rewrite() {
                 "bf",
                 "||rw*.example^$badfilter,dnsrewrite=192.0.2.1"
             ],
+            [
+                "rich_domain",
+                "bf",
+                "@@||192.0.2.8^$badfilter,dnsrewrite=192.0.2.1"
+            ],
             ["rich_domain", "bf", "||192.0.2.7^$badfilter,dnsrewrite=192.0.2.1"],
             [
                 "rich_domain",
                 "bf",
                 "||name.example^$badfilter,dnsrewrite=192.0.2.1"
             ],
+            ["rich_ip", "bf", "@@||192.0.2.8^$badfilter,dnsrewrite=192.0.2.1"],
             ["rich_ip", "bf", "||192.0.2.7^$badfilter,dnsrewrite=192.0.2.1"],
         ],
         "{cov}"
