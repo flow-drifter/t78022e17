@@ -68,10 +68,25 @@ One import and one fresh build a side.
 | Names per shard, thousands | 609 to 613 | 511 to 751 |
 | Core, fresh build | 311 s CPU, 322 MiB | 333 s CPU, 288 MiB |
 
-- **Core's build time is not settled.** The one build before took 311 s of CPU. Three after took 279 s with the
-  shard change alone, and 333 and 431 s with both, at different loads.
+- **Core's build time did not go up.** The builds above ran at different loads: 311 s of CPU before, and 279,
+  333 and 431 s after. The next section compares versions at the same load.
 - **Shards are less even.** Under another bundle id the fullest one had 809,000 names. The cap is 1 million,
   and a fuller shard splits.
+
+### Core's build time at the same load
+
+The same 114 lists, imported by three versions side by side. Each then built the bundle three times from
+nothing, with no reference or allow list to compare it with. CPU seconds of the fresh builds, in order:
+
+| Version | Fresh builds | Import |
+| --- | ---: | ---: |
+| `18f77e9e`, before the shard change | 271, 252, 250 | 199 |
+| `1f3a7c0c`, with it, before #1829 | 269, 250, 249 | 198 |
+| `7c828f81`, with #1829 and #1840 | 263, 244, 242 | 194 |
+
+- **None of these changes slows a build.** The versions stay within about 3% of each other. Each version's first
+  build was its slowest, most likely since Core still did the work that follows an import.
+- These were release builds without LTO. The load was 3 to 7 on 16 CPUs.
 
 ## Lookups
 

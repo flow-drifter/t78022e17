@@ -85,8 +85,8 @@ bundle.
 ## Core's warning checks
 
 **#1840 has replaced this code since.** Core now looks the names up on disk instead of holding them in memory, and
-there is no longer a limit of 2 million. [Its own report](1840-overlap-check-names.md) has the new figures, with a
-smaller block bundle. These are from before it.
+there is no longer a limit of 2 million. [Its own report](1840-overlap-check-names.md) has the new figures, also
+against a full-size block bundle. These are from before it.
 
 A reference bundle of 1,002,000 names, 2,000 of them in the block bundle, and an allow bundle of 100,200 names
 with 200 of them. x86-64. Each full rebuild changes the layout, so that every name is written again.

@@ -7,7 +7,8 @@ up in the stored feeds (#1840) rather than hold up to 2,000,000 of them in memor
 names the checks take less CPU time than on `main`, or in a re-check about the same, and Core's peak in a
 fresh build is 520 MiB and not 794. With 3 million, which `main` doesn't check, it is 547 MiB.
 
-A run with 10 million names against a full-size block bundle is still to come.
+Against a full-size block bundle, 10 million names take no more memory than that: 529 MiB, where 1.9 million
+took 896 MiB before.
 
 ## Results
 
@@ -33,11 +34,34 @@ CPU seconds of the check, and in brackets those of the whole build. Memory is th
   bundle changes.
 - A re-check looks each name of the bundle up in the block bundle, so it grows with the names, as before.
 
+## Ten million names, full-size block bundle
+
+A block bundle of 20.05 million generated names, and reference names in 4 feeds. The two ran side by side.
+**After** is the merged commit `7c828f81`, **before** is `18f77e9e`, which checks at most 2 million names.
+CPU seconds, and in brackets those of the whole build.
+
+| | Before, 1.9 million | After, 10 million |
+|---|---:|---:|
+| Fresh build | 15.7 (185.8) | 16.6 (177.4) |
+| Build, 50,000 names changed | 1.6 (6.2) | 0.14 (4.9) |
+| Build, 2 names changed | 1.6 (1.7) | 0.01 (0.1) |
+| Re-check, two runs | 26.6, 28.7 | 86.7, 94.3 |
+| Reading the bundle, names counted | 1.9 | 7.0 |
+| Peak memory, fresh build's check | 896 MiB | 529 MiB |
+| Longest step of a fresh build's check | 0.28 s | 0.50 s |
+
+- Both found the same 2,000 warnings.
+- A re-check takes about 9 s for each million names, where it took 14 to 15.
+- The merged commit also has the changes that came to `main` in between, so not every difference outside the
+  check is this change's.
+
 ## Method
 
 - **Workload:** generated names. The block bundle has 10 feeds of 500,000 `||name^` lines and one of
   50,000, 5.05 million in all. 2,000 names of the reference
   bundle are in the block bundle.
+- **Full size:** the same with 40 feeds of 500,000 lines.
 - **Runs:** one process runs core and steps the build itself, and resets the peak before each step. Two or
   three runs went side by side on a shared x86-64 machine, so compare the CPU time, not the clock.
-- **Build:** release profile without LTO, 16 codegen units. `main` at `18f77e9e6`.
+- **Build:** release profile without LTO, 16 codegen units. `main` at `18f77e9e6`, the change
+  before it was rebased and merged; the full-size run used the merged commit.
