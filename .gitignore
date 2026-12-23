@@ -9,6 +9,7 @@
 /ui/dist-demo/
 /browser-extension/dist/
 /ui/coverage/
+/junit-results/
 /browser-extension/coverage/
 *.swp
 .DS_Store

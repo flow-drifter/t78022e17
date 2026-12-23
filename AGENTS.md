@@ -78,6 +78,23 @@ finding yourself; don't wait for a human. Verify it against the code first, then
 - Record what you declined and why in the pull request description, so a reviewer can
   check the calls later.
 
+## Flaky tests
+
+- Write tests that can't be flaky in the usual ways:
+  - Wait for the state the next step needs, with a deadline: a completion signal, the element, the
+    request in the manifest. A reply to one request doesn't mean that background work is done.
+  - Don't write to a file or table that a running core or edge also writes.
+  - Let the server under test bind port 0, or hold the port until it is needed.
+  - Use a fixed or manual time, not the real clock.
+- `scripts/check-flaky-patterns.py` fails CI on a new sleep, real-clock read or released port in a
+  test. Fix the test. Only where the use is right, give the reason: `// flaky-ok: <reason>`.
+- When a test fails now and then, find the cause before changing it. It may be a race in the
+  product: fix that there. Don't add retries or a longer timeout to hide it.
+- Name the cause in the pull request, search the other tests for the same pattern and fix those too,
+  in a shared helper where there is one.
+- On `main`, CI opens an issue for each failing test, or comments on the open one. Close it with the
+  pull request that fixes the cause.
+
 ## Before a pull request leaves draft
 
 - Run the checks for every area you touched:
@@ -85,9 +102,14 @@ finding yourself; don't wait for a human. Verify it against the code first, then
     `cargo clippy --workspace --all-targets --locked -- -D warnings`, and
     `cargo nextest run --locked -p <package>` for each affected package. CI runs the whole
     workspace (`scripts/ci-rust-tests.sh`); you don't need to locally.
-  - New Rust integration tests: run each one 30 times, to catch flaky tests before they reach
-    `main`: `cargo nextest run --locked -p <package> <test name> --stress-count 30`. Skip tests
-    that take over 10 s.
+  - New Rust integration tests: run each one 30 times under CPU load, to catch flaky tests before
+    they reach `main`; an idle machine hides timing problems. `taskset` keeps the load to four
+    CPUs, about a CI runner's worth. Skip tests that take over 10 s.
+
+    ```sh
+    taskset -c 0-3 scripts/with-cpu-load.sh \
+      cargo nextest run --locked -p <package> <test name> --stress-count 30
+    ```
   - Fuzz workspaces (`fuzz/<ws>`) are separate cargo workspaces: after changing a public
     struct, function signature or return value, list the changed paths in a file and pass that
     file to `scripts/fuzz.sh affected` (a missing file selects every workspace):

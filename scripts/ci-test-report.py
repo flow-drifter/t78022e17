@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Aggregates nextest JUnit XML reports from CI shards and stress runs.
+"""Aggregates the JUnit XML reports of CI's Rust, UI and browser tests.
 
-Normalizes nextest's `@stress-N` suite suffix, classifies hard failures vs
+Normalizes nextest's `@stress-N` suite suffix and Node's file paths, classifies hard failures vs
 retry-recovered/intermittent flakes vs missing reports, writes a concise
 Markdown summary, and optionally opens or updates deduplicated GitHub issues
 (grouping bursts of more than three failing tests into a single incident).
@@ -23,6 +23,8 @@ from typing import Iterable
 
 STRESS_SUFFIX = re.compile(r"@stress-\d+$")
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# The checkout on a hosted runner, and in a container job.
+CHECKOUT_PATH = re.compile(r"(?:/home/runner/work|/__w)/[^/\s]+/[^/\s]+/")
 HOME_PATH = re.compile(r"(?:/home/[^/\s]+|/Users/[^/\s]+)")
 REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 GITHUB_API_BASE = "https://api.github.com"
@@ -82,15 +84,34 @@ def infer_source(path: pathlib.Path) -> tuple[str, bool]:
         arch = "arm64"
     elif "x86_64" in joined or "x86" in joined:
         arch = "x86_64"
+    elif "junit-ui" in joined or "junit-browser-extension" in joined:
+        arch = "ui"
     else:
         arch = "unknown"
     return arch, "stress" in joined
 
 
+def case_identity(case: ET.Element, suite_binary: str) -> tuple[str, str]:
+    """The (binary, name) of a test case, before `@stress-N` is stripped.
+
+    Node's test runner names the file in `file` (an absolute path) and the enclosing `describe` in
+    `classname` (`test` at the top level). A script without tests is one case named by its path.
+    """
+    name = case.attrib.get("name", "<unnamed>")
+    group = case.attrib.get("classname") or suite_binary
+    file = case.attrib.get("file")
+    if not file:
+        return group, name
+    binary = "/".join(pathlib.PurePath(file).parts[-2:])
+    if name == file:
+        return binary, "exits cleanly"
+    return binary, name if group == "test" else f"{group} > {name}"
+
+
 def sanitize_excerpt(raw: str) -> str:
     """Strips ANSI escapes and runner home paths and bounds output size."""
     text = ANSI_ESCAPE.sub("", raw or "").replace("\r\n", "\n").strip()
-    text = HOME_PATH.sub("<home>", text)
+    text = HOME_PATH.sub("<home>", CHECKOUT_PATH.sub("", text))
     lines = [line.rstrip() for line in text.splitlines() if line.strip()]
     if len(lines) > MAX_EXCERPT_LINES:
         lines = lines[:MAX_EXCERPT_LINES] + ["... (truncated)"]
@@ -129,10 +150,11 @@ def _record_testcase(
     is_stress: bool,
     arch: str,
 ) -> None:
-    raw_class = case.attrib.get("classname") or suite_binary
+    if case.find("skipped") is not None:
+        return
+    raw_class, name = case_identity(case, suite_binary)
     binary, class_stress = normalize_suite_name(raw_class)
     is_stress_case = is_stress or class_stress
-    name = case.attrib.get("name", "<unnamed>")
     key = (binary or suite_binary or "<unknown>", name, arch)
     agg = by_key.get(key)
     if agg is None:
@@ -167,11 +189,16 @@ def _parse_junit_file(
         return False, 0
 
     root = tree.getroot()
-    suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+    # Node puts top-level tests directly under `testsuites`.
+    suites = [root, *root.findall(".//testsuite")]
     cases = 0
     for suite in suites:
         suite_binary, suite_stress = normalize_suite_name(suite.attrib.get("name", ""))
         is_stress = path_stress or suite_stress
+        # Playwright names the browser project in `hostname`: a test that fails in one browser only
+        # is not flaky.
+        project = suite.attrib.get("hostname")
+        case_arch = project if project and "junit-browser-extension-real" in path.as_posix() else arch
         for case in suite.findall("testcase"):
             cases += 1
             _record_testcase(
@@ -179,7 +206,7 @@ def _parse_junit_file(
                 case,
                 suite_binary=suite_binary,
                 is_stress=is_stress,
-                arch=arch,
+                arch=case_arch,
             )
     return True, cases
 
