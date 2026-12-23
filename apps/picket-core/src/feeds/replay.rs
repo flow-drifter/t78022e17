@@ -365,10 +365,8 @@ pub(super) fn record_failure(
     )?;
     tx.execute("DELETE FROM feed_runs_open WHERE run_id = ?1", [failed.run])?;
     tx.execute("DELETE FROM feed_run_ids WHERE id = ?1", [failed.run])?;
-    if replay {
-        let end = store::Resolution::new("superseded", "replay", failed.run, None, failed.now.to_string());
-        end_wait(&tx, feed, &end)?;
-    }
+    let end = store::Resolution::new("superseded", "replay", failed.run, None, failed.now.to_string());
+    end_wait(&tx, feed, &end)?;
     let mut ch = Changes::default();
     let details =
         json!({"run": failed.run, "status": "rejected", "gate": "replay_failed", "reason": failed.error});
