@@ -151,9 +151,14 @@ async fn backfill_pages_every_matching_record() {
     let s = Setup::new(Some(json!({"alerts": {"evidence_per_alert": 10}}))).await;
     let t0 = previous_hour(&s);
     let mut lines = Vec::new();
-    for i in 0..60u64 {
-        // Alternate devices: only the tablet's 30 records are the alert's.
-        let dev = if i % 2 == 0 { "tablet" } else { "phone" };
+    for i in 0..1040u64 {
+        // Only the tablet's 30 records are the alert's: 22 in the first page of 1,024 name matches
+        // and 8 in the second.
+        let dev = if i % 2 == 0 && !(30..1010).contains(&i) {
+            "tablet"
+        } else {
+            "phone"
+        };
         lines.push(allowed(
             &s,
             i + 1,
@@ -162,8 +167,11 @@ async fn backfill_pages_every_matching_record() {
             dev,
         ));
     }
-    lines.push(allowed(&s, 100, t0, "other.example", "tablet"));
-    s.post(lines).await;
+    lines.push(allowed(&s, 2000, t0, "other.example", "tablet"));
+    // One request takes at most 1,000 records.
+    for batch in lines.chunks(1000) {
+        s.post(batch.to_vec()).await;
+    }
     let recs = records(&s, t0);
     analysed(&s, t0, recs.last().unwrap().rowid).await;
     let id = raise(
@@ -177,17 +185,23 @@ async fn backfill_pages_every_matching_record() {
     )
     .await
     .expect("the rule is made with the alert");
+    let step = evidence::backfill_step(&s.c.state, id).await.unwrap();
+    assert_eq!(step, evidence::Step::More, "a second page is left");
+    let ev = evidence_of(&s, id).await;
+    assert_eq!(ev["counts"]["client"]["tablet"], 22, "{ev}");
     backfill(&s, id).await;
     let ev = evidence_of(&s, id).await;
     assert_eq!(ev["counts"]["client"]["tablet"], 30, "{ev}");
     assert!(ev["counts"]["client"].get("phone").is_none());
-    assert_eq!(ev["counts"]["name"].as_object().unwrap().len(), 30);
+    let counts = ev["counts"]["name"].as_object().unwrap();
+    assert_eq!(counts.len(), 30);
+    assert!(counts.values().all(|n| *n == 1), "{ev}");
     let names = qnames(&ev);
     assert_eq!(names.len(), 10, "{names:?}");
     assert_eq!(names[0], "h0.ads.example");
     assert_eq!(names[4], "h8.ads.example");
-    assert_eq!(names[5], "h50.ads.example", "the latest half: {names:?}");
-    assert_eq!(names[9], "h58.ads.example");
+    assert_eq!(names[5], "h1030.ads.example", "the latest half: {names:?}");
+    assert_eq!(names[9], "h1038.ads.example");
     let left: Option<String> = s
         .scalar_core(&format!(
             "SELECT backfill_json FROM alert_evidence_rules WHERE alert_id = {id}"
