@@ -355,8 +355,9 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
    operates independently of Layer 1 `mode`.
 
    On a gateway with more than one WAN, even with only one plugged in, also list each WAN's kernel
-   interface in the top-level `wan_interfaces`, such as `["eth4", "eth6"]`. Without it `provision-unifi`
-   and `check` fail, because they cannot tell which interfaces are the WANs.
+   interface in the top-level `wan_interfaces`, such as `["eth4", "eth6"]`. With Layer 2 enabled,
+   `provision-unifi` and `check` can otherwise fail, because they cannot tell which interfaces are
+   the WANs.
 
    Example tightened `picket.allow_v4` and kernel WireGuard / IPsec `unifi.extra_allow`:
 
