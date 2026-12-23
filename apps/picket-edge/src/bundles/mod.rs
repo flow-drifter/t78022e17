@@ -2876,7 +2876,7 @@ impl BundleManager {
     /// Makes `t` live (the [`Activator`]): bundles, verdict sets, then the config. One that fails
     /// leaves the running config's bundles as they were: none was unloaded for it
     /// ([`Self::fit_bytes`]). One refused for good ([`Activation::Failed`], not retried until core
-    /// sends another object) also gives back what it loaded ([`Self::drop_refused`]).
+    /// sends another object or has a file it lost again) also gives back what it loaded ([`Self::drop_refused`]).
     pub async fn activate(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
         let edge = &self.lock_edge(edge).await;
         self.set_failed_at(None);

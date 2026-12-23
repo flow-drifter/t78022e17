@@ -161,10 +161,12 @@ pub struct MockState {
     pub objects: std::collections::HashMap<String, Vec<u8>>,
     /// How many times each object other than configs was asked for.
     pub object_gets: std::collections::HashMap<String, u32>,
+    /// How many of those only asked whether it is there (`HEAD`).
+    pub object_heads: std::collections::HashMap<String, u32>,
     /// Objects answered only after a delay (a slow download).
     pub object_delays: std::collections::HashMap<String, std::time::Duration>,
-    /// Objects answered 503 (a fault core recovers from), unlike one it lacks (404, a lost blob
-    /// the edge doesn't ask for again under the same object).
+    /// Objects answered 503 (a fault core recovers from), unlike one it lacks (404, a lost blob:
+    /// the edge makes no attempt under the same object until it is there).
     pub unavailable: std::collections::HashSet<String>,
     /// CSR bodies received.
     pub csrs: Vec<serde_json::Value>,
@@ -672,6 +674,9 @@ async fn handle(
         let (body, delay) = {
             let mut s = st.lock().unwrap();
             *s.object_gets.entry(key.to_owned()).or_default() += 1;
+            if req.method() == http::Method::HEAD {
+                *s.object_heads.entry(key.to_owned()).or_default() += 1;
+            }
             if s.unavailable.contains(key) {
                 return Ok(resp(503, ""));
             }

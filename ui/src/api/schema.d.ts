@@ -117,7 +117,7 @@ export type ActivationFailure = {
     reason?: string;
     /**
      * When the next attempt starts or, with `blocked`, core is next asked for the file it lost.
-     *     `None` when neither is due.
+     * `None` when neither is due.
      */
     retry_at?: string | null;
     /**
