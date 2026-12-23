@@ -34,7 +34,7 @@ All bundles have a 224 MiB pattern budget. Values are MiB.
 | --- | ---: | ---: | ---: | --- |
 | The 114-feed mix | 258 to 270 | 512 | 524 | Yes |
 | The mix and 5 million more names | 332 | 512 | 515 | Yes |
-| Two full-size bundles | 516 to 532 | 600 | 735, in a run that stalled | Not reliably then. **Yes, by estimate,** with the [allocator setting](edge-allocator.md), which was measured on generated bundles |
+| Two full-size bundles | 516 to 532 | 600 | 735, in a run that stalled | Not reliably then. **Yes** with the [allocator setting](edge-allocator.md) and the new shard choice: at most 590 with this mix ([measured together](edge-memory-together.md)) |
 | Twice the workload, generated | 616 to 631 | 1,024 | 774 | **No** |
 
 - **The mix** also worked with a 384 MiB budget, with the process at up to 429 MiB.
