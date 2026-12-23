@@ -267,13 +267,38 @@ impl ColdPart {
         self.previous.as_ref()
     }
 
-    /// The head of the previous half's shard that held shard `n`'s range (for a merged shard, the
-    /// start of it).
+    /// The head of the previous half's shard that held shard `n`'s range. A merged shard's range had
+    /// several, all at one head ([`ColdPart::in_head`]).
     fn previous_head(&self, n: u32) -> Option<&Arc<str>> {
         let previous = self.previous.as_ref()?;
         let (start, _) = self.dir.entry(n)?.index_range()?;
         let i = previous.dir.position_for_index(u8::try_from(start).ok()?);
         previous.shards.get(i).map(|s| &s.head)
+    }
+
+    /// The part with its shards that head `head` leaves `unchanged` moved to it.
+    ///
+    /// Without a previous half, and with other shards that do change, their labels stay until the
+    /// settle: the part becomes the previous half, which must name one head. A later head can merge
+    /// a changed shard with an unchanged one, and `versions` names one previous head for both. A
+    /// part with shards to move is copied even then, so the settle, which waits for the previous
+    /// half to be freed, doesn't wait for queries on the version before the head.
+    pub fn in_head(
+        self: &Arc<Self>,
+        head: &Arc<str>,
+        unchanged: impl Fn(&ColdShard) -> bool,
+    ) -> Arc<ColdPart> {
+        let moves = |s: &ColdShard| s.head != *head && unchanged(s);
+        if !self.shards.iter().any(|s| moves(s)) {
+            return Arc::clone(self);
+        }
+        let mut part = ColdPart::clone(self);
+        if part.previous.is_some() || part.shards.iter().all(|s| unchanged(s)) {
+            for s in part.shards.iter_mut().filter(|s| moves(s)) {
+                *s = Arc::new(s.in_head(Arc::clone(head)));
+            }
+        }
+        Arc::new(part)
     }
 
     /// The part without its previous half (the move is complete).

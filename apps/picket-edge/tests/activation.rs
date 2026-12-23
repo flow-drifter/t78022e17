@@ -3453,22 +3453,35 @@ async fn renumbered_head_activates(added: bool) {
 /// `b` with cold shard `n` split in two new shards (numbered after every shard it has) and every
 /// other cold shard unchanged, as an incremental build that splits one full shard writes it.
 fn split_cold(b: &picket_bundle::compile::BuiltBundle, n: u32) -> (picket_bundle::head::Head, Store) {
-    use picket_bundle::hash::KeyHash;
-    use picket_bundle::shard_dir::ShardDir;
-    use picket_bundle::writer::ColdBaseWriter;
-    let seed = b.head.hash_seed;
-    let d1 = ShardDir::new(b.head.cold_shard_dir.clone()).unwrap();
+    let d1 = picket_bundle::shard_dir::ShardDir::new(b.head.cold_shard_dir.clone()).unwrap();
     let mut next = b.head.next_cold_shard;
-    let (d2, pair) = d1.split(n, &mut next).unwrap();
-    let mut head = b.head.clone();
-    let mut store = b.blobs.clone();
-    head.cold_shard_dir = d2.entries().to_vec();
+    let (d2, _) = d1.split(n, &mut next).unwrap();
+    resharded_cold(&b.head, &b.blobs, &b.cold_keys, &d2, next)
+}
+
+/// `head` with its cold part under directory `dir`: each shard it adds written as a base of
+/// `cold_keys`, every other one as it is.
+fn resharded_cold(
+    head: &picket_bundle::head::Head,
+    store: &Store,
+    cold_keys: &std::collections::BTreeMap<String, picket_bundle::value::Value>,
+    dir: &picket_bundle::shard_dir::ShardDir,
+    next: u32,
+) -> (picket_bundle::head::Head, Store) {
+    use picket_bundle::hash::KeyHash;
+    use picket_bundle::writer::ColdBaseWriter;
+    let (mut head, mut store) = (head.clone(), store.clone());
+    let seed = head.hash_seed;
+    head.cold_shard_dir = dir.entries().to_vec();
     head.next_cold_shard = next;
-    head.cold_shards.retain(|r| r.shard != n);
-    for e in pair {
+    head.cold_shards.retain(|r| dir.entry(r.shard).is_some());
+    for e in dir.entries() {
+        if head.cold_shard(e.shard).is_some() {
+            continue;
+        }
         let mut w = ColdBaseWriter::new(&head.bundle, e.shard, seed);
-        for (k, v) in &b.cold_keys {
-            if d2.shard_of(KeyHash::of(seed, k.as_bytes())) == e.shard {
+        for (k, v) in cold_keys {
+            if dir.shard_of(KeyHash::of(seed, k.as_bytes())) == e.shard {
                 w.insert(k.as_bytes(), *v).unwrap();
             }
         }
@@ -3511,8 +3524,8 @@ fn cold_depth(r: &Running, b: &str) -> usize {
 }
 
 /// #153 §5.4 (review of step 4a, B1): a cold split while the other cold shards stay unchanged
-/// completes. The unchanged shards move to the new head at the head step, as hot ones do; left
-/// under the old head, the head never counted as complete and every retry planned nothing.
+/// completes. The unchanged shards move to the new head at the settle; left under the old head, the
+/// head never counted as complete and every retry planned nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cold_split_beside_unchanged_cold_shards_completes() {
     use picket_bundle::matcher::Cold;
@@ -3681,6 +3694,124 @@ async fn interrupted_cold_phases_keep_one_previous_half() {
     for i in [0, 30, 50, 63, 79] {
         assert!(blocked(&r, &format!("c{i}.cold.demo")).await, "c{i}.cold.demo");
     }
+    r.shutdown().await;
+}
+
+/// A merge after an activation that stopped part-way: a record names the version whose half still
+/// blocks a dropped name, not the one the interrupted activation moved the other shard to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_merge_after_an_interrupted_activation_names_the_version_still_serving() {
+    use picket_api::logs::ColdShardVersion;
+    use picket_bundle::hash::KeyHash;
+    use picket_bundle::shard_dir::ShardDir;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let p = cold_if(&["cold"]);
+    let lines = cold_lines(0..48);
+    let b1 = build_sharded("b", &str_refs(&lines), Some(&p), 8);
+    let dir = ShardDir::new(b1.head.cold_shard_dir.clone()).unwrap();
+    let (lo, hi) = dir
+        .entries()
+        .windows(2)
+        .map(|w| (w[0], w[1]))
+        .find(|(a, b)| a.prefix_bits == b.prefix_bits && a.sibling_prefix() == Some(b.prefix))
+        .expect("two siblings");
+    // The second version drops a name of the upper sibling; that shard's delta stays withheld.
+    let gone = (0..48)
+        .find(|i| {
+            let key = picket_rules::name::reverse_dotted(&format!("c{i}.cold.demo"));
+            dir.shard_of(KeyHash::of(b1.head.hash_seed, key.as_bytes())) == hi.shard
+        })
+        .expect("a name in the shard");
+    let mut kept = lines.clone();
+    kept.remove(gone);
+    let (h2, s2, hot2, cold2) = incremental(
+        &b1.head,
+        &b1.blobs,
+        &b1.hot_keys,
+        &b1.cold_keys,
+        &str_refs(&kept),
+        Some(&p),
+        1,
+    );
+    let changed: Vec<u32> = h2
+        .cold_shards
+        .iter()
+        .filter(|r| r.seq == 1)
+        .map(|r| r.shard)
+        .collect();
+    assert_eq!(changed, [hi.shard]);
+    // The third merges the siblings and adds a hot name, whose delta stays withheld.
+    kept.push("||added.example^".into());
+    let (h3, s3, _, cold3) = incremental(&h2, &s2, &hot2, &cold2, &str_refs(&kept), Some(&p), 2);
+    let mut next = h3.next_cold_shard;
+    let (merged, into) = dir.merge(lo.shard, hi.shard, &mut next).unwrap();
+    let (h3, s3) = resharded_cold(&h3, &s3, &cold3, &merged, next);
+    let cold_delta = &h2.cold_shard(hi.shard).unwrap().deltas.last().unwrap().blake3;
+    let hot = h3
+        .shards
+        .iter()
+        .find(|r| r.seq == 2)
+        .expect("a changed hot shard");
+    let held2 = format!("blobs/{cold_delta}");
+    let held3 = format!("blobs/{}", hot.deltas.last().unwrap().blake3);
+
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+    let mut t = tuning(&d, true);
+    // The revert off holds the step state a failed attempt leaves, to check it.
+    t.bundles.revert = false;
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let stuck_at = |id: &str, part: String| {
+        let (id, core) = (picket_api::ids::short_id(id).to_owned(), &core);
+        move || {
+            events(core, "activation_failed")
+                .iter()
+                .any(|e| e["bundle"] == "b" && e["head"] == id.as_str() && e["part"] == part.as_str())
+        }
+    };
+    let id2 = publish(&core, &h2, &s2);
+    core.with(|s| s.unavailable.insert(held2.clone()));
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    assert!(
+        wait_until(T, stuck_at(&id2, format!("cold_shards/{}", hi.shard))).await,
+        "the second version stops part-way: {:#?}",
+        events(&core, "activation_failed")
+    );
+    let id3 = publish(&core, &h3, &s3);
+    core.with(|s| s.unavailable.insert(held3.clone()));
+    let cfg3 = core.set_config(&config(&up, json!({"b": id3})));
+    core.changed(&cfg3);
+    assert!(
+        wait_until(T, stuck_at(&id3, format!("shards/{}", hot.shard))).await,
+        "the third stops after its cold merge: {:#?}",
+        events(&core, "activation_failed")
+    );
+    let name = format!("c{gone}.cold.demo");
+    assert!(
+        blocked(&r, &name).await,
+        "the first version's half still blocks it"
+    );
+    let short = |id: &str| picket_api::ids::short_id(id).to_owned();
+    match r.edge.active().bundles.get("b").unwrap().versions() {
+        BundleVersion::Parts(p) => assert_eq!(
+            p.cold_shards[&into.shard.to_string()],
+            ColdShardVersion::Moving([short(&id1), short(&id3)])
+        ),
+        v => panic!("a union lists its parts: {v:?}"),
+    }
+
+    core.with(|s| s.unavailable.remove(&held3));
+    wait_live(&r, &cfg3).await;
+    wait_head(&r, "b", &id3).await;
+    let served = r.edge.active().bundles.get("b").unwrap().versions();
+    assert_eq!(served, BundleVersion::Plain(short(&id3)), "settled");
+    assert!(!blocked(&r, &name).await);
     r.shutdown().await;
 }
 
@@ -8262,8 +8393,8 @@ async fn a_cold_part_the_settle_waited_for_is_not_waited_for_again() {
 
 /// A query holding the version a head's first step replaces keeps reading a cold shard a later
 /// step of the same attempt splits: the config swap waits for every version its publications
-/// replaced whose page files go, not only the last. (The head step moves the other cold shards to
-/// the new head, in a cold part of its own, which is all the settle waited for.)
+/// replaced whose page files go, not only the last. (The head step gives the bundle a cold part of
+/// its own, which is all the settle waited for.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_split_cold_shard_stays_readable_while_a_query_holds_the_version_before_its_head() {
     use picket_bundle::hash::KeyHash;

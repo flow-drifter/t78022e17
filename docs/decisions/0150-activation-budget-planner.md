@@ -108,8 +108,11 @@ replacement, a 16 MiB budget). The refusal came after the bundles had already be
   memory-only window) holds a chain's deltas in memory and applies them in runs, each closing once
   its deltas list `CHAIN_RUN` decompressed bytes: their bytes are charged from the fetch on, and each run's new overlay replaces the charge of the overlay the run
   before built, so the allowance holds one overlay of the chain.
-- The head step moves every hot and cold shard whose directory entry is unchanged to the new head,
-  whatever else the directory changes. A split or merge group swaps only the shards it replaces.
+- The head step moves every hot shard whose directory entry is unchanged to the new head, whatever
+  else the directory changes. A split or merge group swaps only the shards it replaces. Unchanged
+  cold shards move with it too, unless other cold shards change and there is no previous half yet:
+  they then move at the cold settle, so that the previous half names one head for every shard
+  (#1795).
 - A cold phase keeps at most one previous half (§5.4). One that starts while an earlier phase
   stopped part-way keeps that phase's older half, the last complete version, as its base instead
   of nesting another.
