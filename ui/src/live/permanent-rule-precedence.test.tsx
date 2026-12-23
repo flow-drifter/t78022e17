@@ -362,15 +362,16 @@ describe("permanent block in a feed that an allow bundle holds too", () => {
     expect(offered("kids", "ip")).toEqual([plain, ["both", ["deny"], ["home", "kids"]]]);
   });
 
-  it("shows whom the line allows the name for, and refuses once the profile itself uses the allow bundle", async () => {
-    let homeAllow: string[] = [];
+  it("shows whom the line allows the name for, and refuses once another profile uses the allow bundle", async () => {
+    const guests: ProfileDef = { id: "guests", name: "Guests", allow: [], block: ["deny"] };
+    let guestAllow: string[] = [];
     const api = mockApi([
       { method: "GET", path: "/feeds", body: { items: feeds.slice(0, 1), next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
       {
         method: "GET",
         path: "/profiles",
-        body: () => ({ items: [{ ...profiles[0], allow: homeAllow }, profiles[1]], next_cursor: null }),
+        body: () => ({ items: [...profiles, { ...guests, allow: guestAllow }], next_cursor: null }),
       },
       { method: "GET", path: "/bundles/deny/explain", body: makeExplanation("deny", "target.example", "none") },
     ]);
@@ -384,10 +385,14 @@ describe("permanent block in a feed that an allow bundle holds too", () => {
     const label = await screen.findByText("Allows the name instead in");
     expect(label.closest("dl")).toHaveTextContent(/Names.*Kids/);
 
-    homeAllow = ["names"];
+    const blocked = screen.getByText("Blocks the name for").closest("dl");
+    expect(blocked).toHaveTextContent(/Deny.*Home, Guests/);
+    expect(blocked).not.toHaveTextContent("Kids");
+
+    guestAllow = ["names"];
     await waitFor(() => expect(screen.getByRole("button", { name: "Add block rule" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(/uses the allow bundle Names.*allows the name/);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/use the allow bundle Names changed.*allows the name/);
     expect(api.calls.some((c) => c.method === "POST")).toBe(false);
   });
 });

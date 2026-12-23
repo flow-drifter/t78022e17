@@ -403,11 +403,10 @@ export function RuleReachDetails({
     <>
       {reach.bundles.map((bundle) => {
         const users = reach.profiles.filter(({ profile }) => (profile[action] ?? []).includes(bundle.id ?? ""));
-        if (!users.length) return null;
         return (
           <FactList key={bundle.id} rows={[
             { label: block ? "Block bundle" : "Allow bundle", value: bundle.name },
-            { label: "Used by", value: <ProfileList data={data} ids={users.flatMap(({ profile }) => profile.id ?? [])} label={"Profiles using " + (bundle.name ?? "this bundle")} empty="No profiles" /> },
+            { label: block ? "Blocks the name for" : "Used by", value: <ProfileList data={data} ids={users.flatMap(({ profile }) => profile.id ?? [])} label={"Profiles using " + (bundle.name ?? "this bundle")} empty="No profiles" /> },
           ]} />
         );
       })}
