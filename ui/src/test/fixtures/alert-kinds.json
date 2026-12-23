@@ -1366,6 +1366,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "edge_ap_guard_left_behind",
+  "title": "AP guard left on an access point",
+  "description": "An access point that no longer needs picket-unifi-guard still has it, and the edge couldn't remove it.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": true,
+   "default_s": 0,
+   "effective_s": 0,
+   "overridden": false,
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised.",
+   "reason": null
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": "ap_guard_left_behind",
+   "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "guard_missing",
   "title": "Picket Guard not installed",
   "description": "An edge confirmed locally that Picket Guard is not installed on the gateway.",

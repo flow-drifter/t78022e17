@@ -138,6 +138,7 @@ delayed_kinds! {
     EDGE_EXTERNAL_HEALTH_FAILED = "edge_external_health_failed", 0, EDGE_CONDITION;
     EDGE_EXTERNAL_HEALTH_REPAIRED = "edge_external_health_repaired", 0, EDGE_CONDITION;
     EDGE_AP_GUARD_DEPLOY_FAILED = "edge_ap_guard_deploy_failed", 0, EDGE_CONDITION;
+    EDGE_AP_GUARD_LEFT_BEHIND = "edge_ap_guard_left_behind", 0, EDGE_CONDITION;
     UPSTREAM_INVALID_SPIKE = "upstream_invalid_spike", 300,
         "How long an edge's heartbeats must keep showing more than 1 % of its upstream answers invalid, counted from the first \
          such heartbeat, before the alert is raised.";
@@ -895,6 +896,16 @@ pub const KINDS: &[KindDef] = &[
         "An edge could not deploy or update picket-unifi-guard on a supported UniFi access point.",
         Waits(delayed::EDGE_AP_GUARD_DEPLOY_FAILED),
         edge("ap_guard_deploy_failed"),
+        NotRaised,
+    ),
+    k(
+        "edge_ap_guard_left_behind",
+        O,
+        H,
+        "AP guard left on an access point",
+        "An access point that no longer needs picket-unifi-guard still has it, and the edge couldn't remove it.",
+        Waits(delayed::EDGE_AP_GUARD_LEFT_BEHIND),
+        edge("ap_guard_left_behind"),
         NotRaised,
     ),
     k(
@@ -1662,11 +1673,11 @@ mod tests {
         // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` and
         // `edge_unifi_nat` (1 min), #1410's `edge_unifi_assignment` (1 min), #729's
         // `edge_unifi_assignment_conflict` (at once), #735's `edge_external_health_failed` and
-        // `edge_external_health_repaired` (at once), and #991's `edge_ap_guard_deploy_failed`
-        // (at once).
+        // `edge_external_health_repaired` (at once), #991's `edge_ap_guard_deploy_failed`
+        // and #1895's `edge_ap_guard_left_behind` (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (21, 16));
+        assert_eq!((stated.len(), immediate.len()), (21, 17));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

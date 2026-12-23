@@ -120,6 +120,7 @@ pub fn condition_alert(kind: &str) -> Option<(crate::alerts::Delayed, Severity)>
         c::EXTERNAL_HEALTH_FAILED => (delayed::EDGE_EXTERNAL_HEALTH_FAILED, Severity::Warning),
         c::EXTERNAL_HEALTH_REPAIRED => (delayed::EDGE_EXTERNAL_HEALTH_REPAIRED, Severity::Warning),
         c::AP_GUARD_DEPLOY_FAILED => (delayed::EDGE_AP_GUARD_DEPLOY_FAILED, Severity::Warning),
+        c::AP_GUARD_LEFT_BEHIND => (delayed::EDGE_AP_GUARD_LEFT_BEHIND, Severity::Warning),
         _ => return None,
     })
 }
@@ -320,17 +321,19 @@ fn condition_title(c: &Condition, name: &str) -> String {
             "external health check {} repaired drift",
             crate::util::sanitize_for_message(key, 64)
         ),
-        "ap_guard_deploy_failed" => {
+        "ap_guard_deploy_failed" | "ap_guard_left_behind" => {
             let ap = c
                 .detail
                 .as_ref()
                 .and_then(|d| d["name"].as_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or(key);
-            format!(
-                "AP guard deployment failed for {}",
-                crate::util::sanitize_for_message(ap, 64)
-            )
+            let ap = crate::util::sanitize_for_message(ap, 64);
+            if c.kind == "ap_guard_left_behind" {
+                format!("AP guard is still on {ap}, which no longer needs it")
+            } else {
+                format!("AP guard deployment failed for {ap}")
+            }
         }
         other => other.to_string(),
     };
@@ -443,6 +446,13 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              ap_guard.ssh_key_path in edge.json) and that the access point is reachable from the gateway."
                 .into(),
         ),
+        "ap_guard_left_behind" => Some(
+            "The edge tries to remove it every hour for about a week, then stops and this message goes. \
+             If the access point was reset, nothing is left to do. Otherwise connect it, or remove the guard \
+             by hand, over SSH as root: /data/picket-unifi-guard/picket-unifi-guard uninstall && \
+             rm -rf /data/picket-unifi-guard"
+                .into(),
+        ),
         "unifi_nat" => Some(format!(
             "Check the gateway's UniFi controller write permissions and Policy Table NAT rules for port 53 \
              (target port {dns_port}). Remove any conflicting administrator rule or dismiss released entries once checked."
@@ -480,6 +490,7 @@ pub const CONDITION_ALERT_KINDS: &[&str] = &[
     "edge_external_health_failed",
     "edge_external_health_repaired",
     "edge_ap_guard_deploy_failed",
+    "edge_ap_guard_left_behind",
 ];
 
 /// A held condition's alert: what to raise once it has held for `threshold` since `since`.
@@ -3502,6 +3513,7 @@ mod tests {
             "external_health_failed",
             "external_health_repaired",
             "ap_guard_deploy_failed",
+            "ap_guard_left_behind",
         ] {
             let alert = condition_alert(k).unwrap().0.kind();
             assert!(crate::alerts::is_known_kind(alert), "{alert}");
@@ -3509,7 +3521,7 @@ mod tests {
             assert!(CONDITION_ALERT_KINDS.contains(&alert), "{alert}");
         }
         assert!(condition_alert("future_kind").is_none());
-        assert_eq!(CONDITION_ALERT_KINDS.len(), 27);
+        assert_eq!(CONDITION_ALERT_KINDS.len(), 28);
 
         let title = condition_title(
             &Condition {

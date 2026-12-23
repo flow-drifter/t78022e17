@@ -55,6 +55,7 @@ use crate::controller::client::ControllerClient;
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
 
+mod former;
 pub mod remove;
 
 /// Subdirectory under `<data_dir>` holding AP guard TLS cert, tokens, cached binaries, and reports.
@@ -273,7 +274,7 @@ pub fn reports_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(DIR_NAME).join(REPORTS_SUBDIR)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct TokenRecord {
     token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +354,15 @@ impl TokenStore {
         Ok(token)
     }
 
+    /// Puts back a token revoked while its AP was no target.
+    fn restore(&mut self, mac: &str, rec: TokenRecord) -> Result<()> {
+        let mut next_by_mac = self.by_mac.clone();
+        next_by_mac.insert(mac.to_owned(), rec);
+        Self::save_map(&self.path, &next_by_mac)?;
+        self.replace_maps(next_by_mac);
+        Ok(())
+    }
+
     /// Revokes bearer tokens for any MAC no longer in `active_macs`.
     fn retain_macs(&mut self, active_macs: &BTreeSet<&str>) -> Result<bool> {
         if self.by_mac.keys().all(|m| active_macs.contains(m.as_str())) {
@@ -392,6 +402,11 @@ struct ApDeployRecord {
     pin_sha256: String,
     /// When the deploy started: a report made since then comes from the binary it installed.
     deployed_at_unix: i64,
+    /// Its name in UniFi, for messages once it is no target.
+    name: String,
+    /// Set while Core doesn't name the AP as a target ([`former`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    former: Option<former::Former>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1736,6 +1751,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
     let known_hosts = base_dir.join("known_hosts");
     let mut deploy_state = ApDeployStateFile::load(&state_path);
     let mut backoff: BTreeMap<String, BackoffEntry> = BTreeMap::new();
+    let mut former_next = None;
     let mut receiver: Option<ActiveReceiver> = None;
 
     loop {
@@ -1807,6 +1823,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
                 tokens: &recv.tokens,
                 deploy_state: &mut deploy_state,
                 backoff: &mut backoff,
+                former_next: &mut former_next,
             };
             reconcile_once(&mut ctx, &desired, &eligible).await;
         }
@@ -1872,6 +1889,8 @@ struct ReconcileCtx<'a> {
     tokens: &'a Arc<Mutex<TokenStore>>,
     deploy_state: &'a mut ApDeployStateFile,
     backoff: &'a mut BTreeMap<String, BackoffEntry>,
+    /// When the former targets are tried next; `None`: now.
+    former_next: &'a mut Option<Instant>,
 }
 
 type FailedCondition = (String, Option<String>, Option<serde_json::Value>);
@@ -1895,14 +1914,28 @@ fn compute_retry_backoff(prev_failures: u32) -> (u32, Instant) {
     (failures, Instant::now() + wait)
 }
 
-async fn prune_unadopted_aps(ctx: &mut ReconcileCtx<'_>, eligible: &[&ApGuardTarget]) {
-    let active_macs: BTreeSet<&str> = eligible.iter().map(|t| t.mac.as_str()).collect();
+/// Drops what the edge holds for APs Core no longer names, but for the record that they had the
+/// guard ([`former`]).
+async fn prune_former_targets(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) {
+    let active_macs: BTreeSet<&str> = targets.iter().map(|t| t.mac.as_str()).collect();
+    // Written before anything is dropped, so no failure or restart in between loses an AP.
+    if let Err(e) = former::mark(ctx, &active_macs) {
+        tracing::warn!(error = %crate::diag::cap_chain(&e), "recording former AP guard targets failed");
+        return;
+    }
     ctx.backoff
         .retain(|k, _| k == "release" || active_macs.contains(k.as_str()));
 
-    let active_reports: BTreeSet<String> = eligible.iter().map(|t| ap_guard_report_name(&t.mac)).collect();
+    let active_reports: BTreeSet<String> = targets.iter().map(|t| ap_guard_report_name(&t.mac)).collect();
     prune_removed_reports(ctx.rep_dir, &active_reports);
-    prune_known_hosts(ctx.known_hosts, &active_macs);
+    let known: BTreeSet<&str> = ctx
+        .deploy_state
+        .by_mac
+        .keys()
+        .map(String::as_str)
+        .chain(active_macs.iter().copied())
+        .collect();
+    prune_known_hosts(ctx.known_hosts, &known);
     if let Err(e) = ctx
         .tokens
         .lock()
@@ -1910,15 +1943,6 @@ async fn prune_unadopted_aps(ctx: &mut ReconcileCtx<'_>, eligible: &[&ApGuardTar
         .retain_macs(&active_macs)
     {
         tracing::warn!(error = %crate::diag::cap_chain(&e), "revoking removed AP guard tokens failed");
-    }
-    let before_state_len = ctx.deploy_state.by_mac.len();
-    ctx.deploy_state
-        .by_mac
-        .retain(|m, _| active_macs.contains(m.as_str()));
-    if ctx.deploy_state.by_mac.len() != before_state_len
-        && let Err(e) = ctx.deploy_state.save(ctx.state_path)
-    {
-        tracing::warn!(error = %crate::diag::cap_chain(&e), "saving pruned AP guard deploy state failed");
     }
     let had_stale = ctx
         .edge
@@ -2139,6 +2163,8 @@ async fn record_ap_deploy_outcome(
                     report_url: ctx.report_url.to_owned(),
                     pin_sha256: ctx.pin_sha256.to_owned(),
                     deployed_at_unix: started.as_second(),
+                    name: target.name.clone(),
+                    former: None,
                 },
             );
             if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
@@ -2242,11 +2268,12 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
     // When Core has not supplied an authoritative AP target list (controller refused, snapshot
     // expired, or release-only withdrawal), pause SSH deploys WITHOUT pruning existing host-key
     // pins, bearer tokens, deploy records, or health reports.
-    if desired.targets.is_none() {
+    let Some(targets) = desired.targets.as_deref() else {
         return;
-    }
+    };
 
-    prune_unadopted_aps(ctx, eligible).await;
+    prune_former_targets(ctx, targets).await;
+    former::retire(ctx).await;
 
     let Some(offer) = desired.guard_release.as_ref().filter(|_| !eligible.is_empty()) else {
         ctx.edge
@@ -2366,7 +2393,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
 mod tests {
     use super::*;
 
-    fn sample_target(device_id: Option<&str>) -> ApGuardTarget {
+    pub(super) fn sample_target(device_id: Option<&str>) -> ApGuardTarget {
         ApGuardTarget {
             mac: "02:00:00:00:00:01".to_owned(),
             device_id: device_id.map(str::to_owned),
@@ -2396,6 +2423,7 @@ mod tests {
             report_url: url.to_owned(),
             pin_sha256: pin.clone(),
             deployed_at_unix: 1000,
+            ..Default::default()
         };
         let ok_health = ExternalHealthEntry {
             name: ap_guard_report_name(&target.mac),
@@ -2519,6 +2547,7 @@ mod tests {
             report_url: url.to_owned(),
             pin_sha256: pin.clone(),
             deployed_at_unix: 1000,
+            ..Default::default()
         };
         let after_cooldown = 1000 + HEALTH_REDEPLOY_COOLDOWN_SECS;
         let decide = |health: &ExternalHealthEntry| {
@@ -2922,23 +2951,24 @@ mod tests {
         );
     }
 
-    struct Harness {
+    pub(super) struct Harness {
         _dir: tempfile::TempDir,
         running: crate::service::Running,
         base_dir: PathBuf,
         rep_dir: PathBuf,
-        state_path: PathBuf,
-        known_hosts: PathBuf,
-        tokens: Arc<Mutex<TokenStore>>,
-        deploy_state: ApDeployStateFile,
+        pub(super) state_path: PathBuf,
+        pub(super) known_hosts: PathBuf,
+        pub(super) tokens: Arc<Mutex<TokenStore>>,
+        pub(super) deploy_state: ApDeployStateFile,
         backoff: BTreeMap<String, BackoffEntry>,
+        former_next: Option<Instant>,
         cfg: ApGuardConfig,
     }
 
     impl Harness {
         /// An edge without a core or an active config, its own AP guard worker off so the test
         /// drives [`reconcile_once`].
-        async fn start() -> Self {
+        pub(super) async fn start() -> Self {
             let dir = tempfile::tempdir().unwrap();
             let cfg_path = dir.path().join("edge.json");
             let data_dir = dir.path().join("data");
@@ -2973,17 +3003,18 @@ mod tests {
                 tokens,
                 deploy_state: ApDeployStateFile::default(),
                 backoff: BTreeMap::new(),
+                former_next: None,
                 cfg: ApGuardConfig::default(),
                 running,
                 _dir: dir,
             }
         }
 
-        fn edge(&self) -> &Edge {
+        pub(super) fn edge(&self) -> &Edge {
             &self.running.edge
         }
 
-        fn ctx(&mut self) -> ReconcileCtx<'_> {
+        pub(super) fn ctx(&mut self) -> ReconcileCtx<'_> {
             ReconcileCtx {
                 edge: &self.running.edge,
                 cfg: &self.cfg,
@@ -2996,10 +3027,11 @@ mod tests {
                 tokens: &self.tokens,
                 deploy_state: &mut self.deploy_state,
                 backoff: &mut self.backoff,
+                former_next: &mut self.former_next,
             }
         }
 
-        async fn reconcile(&mut self, desired: &ApGuardDesired) {
+        pub(super) async fn reconcile(&mut self, desired: &ApGuardDesired) {
             let eligible: Vec<&ApGuardTarget> = desired.targets.as_deref().unwrap_or(&[]).iter().collect();
             reconcile_once(&mut self.ctx(), desired, &eligible).await;
         }
@@ -3179,6 +3211,7 @@ mod tests {
             report_url: "https://192.0.2.1:8449/ap-guard/report".into(),
             pin_sha256: "pin".into(),
             deployed_at_unix,
+            ..Default::default()
         };
         let failed = ApGuardResult {
             state: ApGuardDeployState::Failed,
