@@ -373,6 +373,122 @@ fn corrupted_blobs_are_refused() {
     let _ = Arc::new(());
 }
 
+/// `patterns.bin` is read an entry at a time and hashed on the way: whatever is wrong with the
+/// file, nothing is returned and the allowance gets back all it was charged.
+#[test]
+fn patterns_are_streamed_and_checked_before_they_are_used() {
+    use picket_bundle::alloc::{Allowance, patterns_cost};
+    use picket_bundle::head::HeadError;
+    use picket_bundle::patterns::PatternsError;
+    use picket_bundle::reader::PatternsPart;
+
+    /// Gives one byte at a time, then fails with `error` or ends.
+    struct Trickle<'a>(&'a [u8], bool);
+    impl std::io::Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match (self.0.split_first(), buf.first_mut()) {
+                (Some((b, rest)), Some(out)) => {
+                    *out = *b;
+                    self.0 = rest;
+                    Ok(1)
+                }
+                _ if self.1 => Err(std::io::Error::other("the drive went away")),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    let l = compile_and_load(
+        BundlePurpose::Block,
+        // A sparse DFA, a lazy one, and a rule with a condition.
+        &rules(&[
+            "||ads*.example^",
+            "/(?:a|b)*a(?:a|b){12}/",
+            "||trk*.example^$dnstype=A",
+        ]),
+        0,
+        Tiering::AllHot,
+    );
+    let id = l.built.head.segment("patterns.bin").unwrap();
+    let good = &l.built.blobs[id];
+    let rich = l.bundle.patterns().rich.clone();
+    let load = |input: Trickle<'_>, len: usize, a: &Allowance| {
+        PatternsPart::load_streamed("h".into(), id, input, len, DEFAULT_BUDGET, rich.clone(), a)
+    };
+
+    // Within what the head's hint allows, and charged for what it holds.
+    let cost = patterns_cost(good, DEFAULT_BUDGET).unwrap();
+    let a = Allowance::new(cost.ram + cost.scratch);
+    let part = load(Trickle(good, false), good.len(), &a).unwrap();
+    assert_eq!(part.patterns.len(), 3);
+    assert_eq!(a.used(), cost.ram);
+    assert!(
+        a.peak() < cost.ram + good.len() as u64,
+        "the whole file is never charged: {} of {} + {}",
+        a.peak(),
+        cost.ram,
+        good.len()
+    );
+
+    let refused = |input: Trickle<'_>, len: usize, limit: u64| {
+        let a = Allowance::new(limit);
+        let e = load(input, len, &a).unwrap_err();
+        assert_eq!(a.used(), 0, "{e}");
+        e
+    };
+    // Whatever is wrong with its contents, it isn't the file the head names: cut short, longer than
+    // its entries, an entry claiming more than the file holds (nothing is allocated for it), or
+    // one that still parses (the first byte of a source).
+    let wrong = |bytes: &[u8], limit: u64| {
+        let e = refused(Trickle(bytes, false), bytes.len(), limit);
+        assert!(matches!(e, LoadError::Head(HeadError::Blake3 { .. })), "{e}");
+    };
+    for cut in 0..good.len() {
+        wrong(&good[..cut], u64::MAX);
+    }
+    let edited = |edit: fn(&mut Vec<u8>)| {
+        let mut b = good.clone();
+        edit(&mut b);
+        b
+    };
+    wrong(&edited(|b| b.push(0)), u64::MAX);
+    let room = cost.ram + cost.scratch;
+    wrong(
+        &edited(|b| b[16..20].copy_from_slice(&u32::MAX.to_le_bytes())),
+        room,
+    );
+    wrong(&edited(|b| b[34] = b'!'), room);
+    // It can't be read: not said to be the wrong file, which would delete a good copy.
+    for error in [false, true] {
+        let e = refused(Trickle(&good[..good.len() / 2], error), good.len(), u64::MAX);
+        assert!(matches!(e, LoadError::Patterns(PatternsError::Read(_))), "{e}");
+    }
+    // The file the head names, but not a valid one.
+    let long = edited(|b| b.push(0));
+    let long_id = picket_bundle::bytes::object_id(&long);
+    let a = Allowance::unlimited();
+    let e = PatternsPart::load_streamed(
+        "h".into(),
+        &long_id,
+        &long[..],
+        long.len(),
+        DEFAULT_BUDGET,
+        rich.clone(),
+        &a,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(e, LoadError::Patterns(PatternsError::Entry(3, _))),
+        "{e}"
+    );
+    assert_eq!(a.used(), 0);
+    // Past the allowance: refused while it is built.
+    for limit in [0, 1000, cost.ram - 1] {
+        let e = refused(Trickle(good, false), good.len(), limit);
+        assert!(matches!(e, LoadError::Allowance(_)), "{limit}: {e}");
+    }
+}
+
 #[test]
 fn verdict_set_page_failing_its_checks_is_a_refetch() {
     use picket_bundle::hash::verdict_hash_seed;

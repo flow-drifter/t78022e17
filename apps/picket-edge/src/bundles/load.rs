@@ -35,6 +35,7 @@ use picket_bundle::head::{
 use picket_bundle::matcher::{Bundle, Cold, ColdPart, LoadedParts};
 use picket_bundle::overrides::{OVERRIDES, OverridesPart, OverridesRef};
 use picket_bundle::page::{PAGE_SIZE, PageReader};
+use picket_bundle::patterns::PatternsError;
 use picket_bundle::reader::{
     ColdBaseBlobs, ColdShard, HotBaseBlobs, HotShard, IpShard, LoadError, PatternsPart,
     load_rich_within_cached,
@@ -52,6 +53,9 @@ use crate::edge::Edge;
 /// figure ([`picket_bundle::alloc::CHAIN_RUN`], [`picket_bundle::alloc::run_files_bytes`]).
 pub const CHAIN_RUN: usize = 4 << 20;
 const _: () = assert!(CHAIN_RUN as u64 == picket_bundle::alloc::CHAIN_RUN);
+
+/// The buffer `patterns.bin` is streamed from disk through.
+const READ_BUFFER: usize = 64 << 10;
 
 /// A parsed head and its id.
 #[derive(Debug)]
@@ -541,22 +545,106 @@ impl Loader<'_> {
         {
             return Ok(moved);
         }
-        let bytes = self.hot_blob(&id, self.cap(self.caps.file)).await?;
-        let held = self.hold(u64::try_from(bytes.len()).unwrap_or(u64::MAX), "patterns.bin")?;
-        let head = Arc::clone(&self.head.id);
-        let rich = Arc::clone(rich);
-        let a = self.allowance.clone();
-        let budget = self.head.head.pattern_budget;
-        let p = blocking(move || PatternsPart::load_within(head, &id, &bytes, budget, rich, &a))
+        let p = self
+            .load_patterns(&id, rich)
             .await?
             .map_err(|e| load_err("load", "patterns.bin", e))?;
-        drop(held);
         check_ram(
             "patterns.bin",
             p.patterns.memory_usage(),
             self.head.head.segment_hint(PATTERNS).ram,
         )?;
         Ok(p)
+    }
+
+    /// Builds the patterns part from `patterns.bin` blob `id`: streamed from the first local copy
+    /// that reads and verifies, else from core to disk and then streamed, else (nowhere to keep it,
+    /// or a disk that doesn't give it back) from memory.
+    async fn load_patterns(
+        &self,
+        id: &str,
+        rich: &Arc<RichSegment>,
+    ) -> Result<Result<PatternsPart, LoadError>, StepError> {
+        let max = self.cap(self.caps.file);
+        let write = hot_write_root(self.edge).await?;
+        let key = store::blob_key(id);
+        let at = |root: &std::path::Path| store::blob_path(root, Tree::Hot, self.bundle, id);
+        for root in store::hot_read_roots(self.edge) {
+            let path = at(&root);
+            match self
+                .read_patterns(id, store::Local::Path(path.clone()), max, rich)
+                .await?
+            {
+                // Not there, or it can't be read: another copy may be.
+                Err(LoadError::Patterns(PatternsError::Read(_))) => {}
+                Err(LoadError::Head(e)) => {
+                    tracing::warn!("{}: {e}; fetching it again", path.display());
+                    store::remove(self.edge, &path, None).await;
+                }
+                r => {
+                    // Keep a copy where hot files are kept now.
+                    if let Some(dest) = write.as_deref().map(at)
+                        && tokio::fs::metadata(&dest).await.is_err()
+                        && let Err(e) =
+                            store::place_from(self.edge, &[path], &dest, id, &key, max, false).await
+                    {
+                        tracing::warn!("keeping patterns.bin: {e}");
+                        self.edge.storage.recheck();
+                    }
+                    return Ok(r);
+                }
+            }
+        }
+        let fetched = store::fetch_local(
+            self.edge,
+            &[],
+            write.as_deref(),
+            Tree::Hot,
+            self.bundle,
+            id,
+            &key,
+            max,
+        )
+        .await?;
+        let on_disk = matches!(fetched, store::Local::Path(_));
+        match self.read_patterns(id, fetched, max, rich).await? {
+            Err(LoadError::Patterns(PatternsError::Read(e))) if on_disk => {
+                tracing::warn!("reading back patterns.bin: {}", crate::diag::cap(e));
+                self.edge.storage.recheck();
+                let bytes =
+                    store::fetch_bytes(self.edge, &[], None, Tree::Hot, self.bundle, id, &key, max).await?;
+                self.read_patterns(id, store::Local::Bytes(bytes), max, rich)
+                    .await
+            }
+            r => Ok(r),
+        }
+    }
+
+    /// Builds the patterns part from `local`: streamed from disk, or from bytes in memory, charged
+    /// while they are held.
+    async fn read_patterns(
+        &self,
+        id: &str,
+        local: store::Local,
+        max: u64,
+        rich: &Arc<RichSegment>,
+    ) -> Result<Result<PatternsPart, LoadError>, StepError> {
+        let (id, head, rich) = (id.to_owned(), Arc::clone(&self.head.id), Arc::clone(rich));
+        let (budget, a) = (self.head.head.pattern_budget, self.allowance.clone());
+        blocking(move || match local {
+            store::Local::Path(p) => {
+                let (f, len) = crate::fsutil::open_nofollow_bounded(&p, max)
+                    .map_err(|e| PatternsError::Read(e.to_string()))?;
+                let len = usize::try_from(len).map_err(|_| PatternsError::Limits)?;
+                let input = std::io::BufReader::with_capacity(READ_BUFFER, f);
+                PatternsPart::load_streamed(head, &id, input, len, budget, rich, &a)
+            }
+            store::Local::Bytes(b) => {
+                let _held = a.hold(to_u64(b.len()), "patterns.bin in memory")?;
+                PatternsPart::load_within(head, &id, &b, budget, rich, &a)
+            }
+        })
+        .await
     }
 
     /// True when `seq` starts a part of `r`'s chain (the base, or one of its deltas).

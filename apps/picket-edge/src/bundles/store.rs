@@ -17,11 +17,12 @@
 //! between uses. A write that fails on the SSD asks for an SSD re-check (the bytes stay usable
 //! in memory for the activation at hand); a move to the SSD ([`place`]) reports it instead.
 //!
-//! **RAM** (README §2, edge.md §17): every object is capped before it is read ([`Caps`]: no
+//! **RAM:** every object is capped before it is read ([`Caps`]: no
 //! file the edge loads can be larger than its bundle budget, nor a delta larger than its
 //! overlays could hold); a blob downloaded where files are kept is streamed to disk (verified as
-//! it arrives) and read back once, so it is never held twice; only in the memory-only window is a
-//! download buffered in RAM.
+//! it arrives) and read back once, so it is never held twice (`patterns.bin` is read back an entry
+//! at a time, so it is never held whole); only in the memory-only window is a download buffered
+//! in RAM.
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};

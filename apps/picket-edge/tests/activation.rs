@@ -3784,6 +3784,147 @@ async fn a_long_chain_on_a_memory_only_edge_holds_one_overlay() {
     r.shutdown().await;
 }
 
+/// A running edge with bundle `b` (one name), and a second head of it with a wildcard: published,
+/// and not yet configured. With that head's id and its `patterns.bin` id.
+async fn before_a_pattern_change(core: &MockCore, up: &FakeUpstream, d: &Dirs, t: Tuning) -> PatternChange {
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let id1 = publish(core, &b1.head, &b1.blobs);
+    let cfg1 = core.set_config(&config(up, json!({"b": id1})));
+    let r = start(d, t).await;
+    wait_live(&r, &cfg1).await;
+    wait_head(&r, "b", &id1).await;
+    let next = build_bundle("b", &["||one.example^", "||ads*.example^"], None);
+    let head = publish(core, &next.head, &next.blobs);
+    let patterns = next
+        .head
+        .segment(picket_bundle::head::PATTERNS)
+        .unwrap()
+        .to_owned();
+    assert!(!blocked(&r, "ads7.example").await);
+    PatternChange {
+        r,
+        bytes: next.blobs[&patterns].clone(),
+        head,
+        patterns,
+    }
+}
+
+struct PatternChange {
+    r: Running,
+    head: String,
+    patterns: String,
+    bytes: Vec<u8>,
+}
+
+impl PatternChange {
+    /// Moves the edge to the second head, whose wildcard then blocks.
+    async fn activate(&self, core: &MockCore, up: &FakeUpstream) {
+        let cfg = core.set_config(&config(up, json!({"b": self.head})));
+        core.changed(&cfg);
+        wait_live(&self.r, &cfg).await;
+        wait_head(&self.r, "b", &self.head).await;
+        assert!(blocked(&self.r, "ads7.example").await);
+        assert!(blocked(&self.r, "one.example").await);
+    }
+
+    fn downloads(&self, core: &MockCore) -> u32 {
+        let key = format!("blobs/{}", self.patterns);
+        core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0))
+    }
+}
+
+/// A local `patterns.bin` that can't be read (here a symlink, which is refused) or isn't the right
+/// file is fetched from core again and replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_local_patterns_file_is_fetched_again_and_replaced() {
+    for corrupt in [false, true] {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let c = before_a_pattern_change(&core, &up, &d, tuning(&d, true)).await;
+        let blob = d.data.join(format!("bundles/b/blobs/{}", c.patterns));
+        if corrupt {
+            // Cut short: it fails to parse before its hash is known.
+            std::fs::write(&blob, &c.bytes[..c.bytes.len() / 2]).unwrap();
+        } else {
+            let elsewhere = d.data.join("elsewhere");
+            std::fs::write(&elsewhere, &c.bytes).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &blob).unwrap();
+        }
+        c.activate(&core, &up).await;
+        assert_eq!(c.downloads(&core), 1);
+        assert!(std::fs::symlink_metadata(&blob).unwrap().is_file());
+        assert_eq!(std::fs::read(&blob).unwrap(), c.bytes);
+        c.r.shutdown().await;
+    }
+}
+
+/// With core unable to give it, a `patterns.bin` that can't be read on the eMMC is loaded from the
+/// SSD's copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_patterns_file_on_the_emmc_leaves_the_ssd_copy() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let c = before_a_pattern_change(&core, &up, &d, t).await;
+    core.with(|s| s.objects.remove(&format!("blobs/{}", c.patterns)));
+    let blob = format!("bundles/b/blobs/{}", c.patterns);
+    let emmc = d.data.join(&blob);
+    std::fs::create_dir_all(emmc.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink("/dev/zero", &emmc).unwrap();
+    std::fs::write(s.root.join(&blob), &c.bytes).unwrap();
+    c.activate(&core, &up).await;
+    c.r.shutdown().await;
+}
+
+/// A `patterns.bin` found only on the eMMC is loaded from there and also kept on the SSD, where
+/// the bundle's other files are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patterns_found_on_the_emmc_are_kept_on_the_ssd() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let c = before_a_pattern_change(&core, &up, &d, t).await;
+    let blob = format!("bundles/b/blobs/{}", c.patterns);
+    let emmc = d.data.join(&blob);
+    std::fs::create_dir_all(emmc.parent().unwrap()).unwrap();
+    std::fs::write(&emmc, &c.bytes).unwrap();
+    c.activate(&core, &up).await;
+    assert_eq!(c.downloads(&core), 0);
+    assert_eq!(std::fs::read(s.root.join(&blob)).unwrap(), c.bytes);
+    c.r.shutdown().await;
+}
+
+/// An edge that keeps no files (the start window, with the SSD not passing) loads patterns from
+/// memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patterns_load_on_a_memory_only_edge() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    s.set(false);
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let c = before_a_pattern_change(&core, &up, &d, t).await;
+    c.activate(&core, &up).await;
+    assert_eq!(
+        c.r.edge.storage.bundles_location(),
+        picket_edge::storage::BundlesLocation::MemoryOnly
+    );
+    c.r.shutdown().await;
+}
+
 /// #153 step 0 with bundles.md §6 "Activation" and edge.md §17: the shards a step swaps at once
 /// (here nearly the whole hot part: the same rules split finer and numbered from 1 again) are
 /// resident beside the shards they replace until those are freed. The budget check counts both:
