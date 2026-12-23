@@ -226,6 +226,24 @@ pub fn upsert_provider_file_probe(
     Ok(())
 }
 
+/// Deletes the probe records of files that are not in `listed`, a whole listing of the provider,
+/// but for those with a confirmed format and those a feed reads.
+pub(super) fn forget_unlisted_probes(
+    c: &Connection,
+    provider_id: &str,
+    listed: &[String],
+) -> anyhow::Result<()> {
+    c.execute(
+        "DELETE FROM feed_provider_file_formats
+         WHERE provider_id = ?1 AND confirmed_format IS NULL
+           AND file NOT IN (SELECT value FROM json_each(?2))
+           AND NOT EXISTS (SELECT 1 FROM feeds f
+                           WHERE f.provider_id = ?1 AND f.file = feed_provider_file_formats.file)",
+        params![provider_id, serde_json::to_string(listed)?],
+    )?;
+    Ok(())
+}
+
 pub fn set_provider_file_confirmed(
     c: &Connection,
     provider_id: &str,
