@@ -585,6 +585,24 @@ async fn conditional_browser_rules_stay_out_of_both_exports_imports() {
         assert_eq!(types(&e, "@@||both.example/"), ["dns"], "{feed}");
         assert_eq!(types(&e, "||all.example^$all"), ["dns"], "{feed}");
     }
+
+    // Merged into a feed that takes browser rules, the `$all` line adds one: leaving it out would lose
+    // its DNS rule.
+    let mut takes = feed("takes");
+    takes["format_options"] = json!({"all_as_dns": true});
+    create_feed(&c, takes).await;
+    let r = get(&c, "/feeds/names/export").await;
+    let (st, v) = import(
+        &c,
+        "/feeds/takes/import?mode=merge",
+        r.bytes().await.unwrap().to_vec(),
+    )
+    .await;
+    assert_eq!((st, &v["left_out"]), (StatusCode::OK, &json!(0)), "{v}");
+    runs_done(&c, "takes", 1).await;
+    let e = entries(&c, "takes");
+    assert_eq!(types(&e, "@@||both.example/"), ["dns"]);
+    assert_eq!(types(&e, "||all.example^$all"), ["browser", "dns"]);
 }
 
 /// A new feed made from either export drops the rule types the exported feed drops, so a line that
@@ -606,15 +624,13 @@ async fn an_import_drops_the_rule_types_the_exported_feed_drops() {
     .await;
     runs_done(&c, "src", 1).await;
     let src = entries(&c, "src");
-    let rules = |v: &[(String, String, String)]| -> Vec<String> {
-        v.iter().map(|e| format!("{} {}", e.0, e.1)).collect()
-    };
+    let browser = |raw: &str| ("browser".to_string(), raw.to_string());
     assert_eq!(
         rules(&src),
         [
-            "browser @@||both.example/",
-            "browser _728x60.",
-            "browser ||all.example^$all"
+            browser("@@||both.example/"),
+            browser("_728x60."),
+            browser("||all.example^$all")
         ]
     );
     let modes = async |id: &str| {
@@ -639,7 +655,10 @@ async fn an_import_drops_the_rule_types_the_exported_feed_drops() {
         assert_eq!(st, StatusCode::OK, "{v}");
         runs_done(&c, &into, 1).await;
         assert_eq!(modes(&into).await, ["replace", "aggregate", "replace"], "{form}");
-        assert_eq!(entries(&c, &into).len(), 6, "{form}: both rules of each line");
+        // This feed takes DNS rules, so a line that would add one the exported feed doesn't have
+        // stays out whole.
+        assert_eq!(v["left_out"], 3, "{form}: {v}");
+        assert_eq!(rules(&entries(&c, &into)), [], "{form}");
     }
 }
 
@@ -683,6 +702,136 @@ async fn an_export_keeps_a_rule_type_it_still_has_entries_of() {
         runs_done(&c, &copy, 1).await;
         assert_eq!(entries(&c, &copy), got, "{form}");
     }
+}
+
+/// Imports both export forms of `feed` as new feeds; their entries, the same for both, and how many
+/// lines the export says it left out.
+async fn copied(c: &Core, feed: &str) -> (Vec<(String, String)>, Value) {
+    let json = get_json(c, &format!("/feeds/{feed}/export")).await;
+    let mut both = Vec::new();
+    for (form, query) in [("json", ""), ("file", "?as=file")] {
+        let r = get(c, &format!("/feeds/{feed}/export{query}")).await;
+        let copy = format!("{feed}-{form}");
+        let path = format!("/feeds/import?id={copy}");
+        let (st, v) = import(c, &path, r.bytes().await.unwrap().to_vec()).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        runs_done(c, &copy, 1).await;
+        both.push(rules(&entries(c, &copy)));
+    }
+    let file = both.pop().unwrap();
+    assert_eq!(both.first(), Some(&file), "both forms give the same feed");
+    (file, json["feed"]["left_out"].clone())
+}
+
+/// (rule type, line) of each entry.
+fn rules(v: &[(String, String, String)]) -> Vec<(String, String)> {
+    v.iter().map(|e| (e.0.clone(), e.1.clone())).collect()
+}
+
+/// A line whose DNS rule the feed doesn't have any more, while it still has its browser rule: an
+/// export leaves it out, since an import would bring back the DNS exception, which lets the name
+/// through for every device. The browser rule is lost, and the export says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_never_brings_back_a_dns_rule_the_feed_lost() {
+    let body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let b = body.clone();
+    let srv = TestServer::start(&[HOST], move |_s: &Seen| match b.lock().unwrap().clone() {
+        t if t.is_empty() => Reply::status(404),
+        t => Reply::ok(t),
+    })
+    .await;
+    let c = core_with(Some(&srv)).await;
+    let def = |id: &str, dns: &str| {
+        json!({"id": id, "name": id, "provider": "http", "format": "adblock",
+               "provider_config": {"url": format!("https://{HOST}/{id}.txt")},
+               "modes": {"dns": {"mode": dns}, "browser": {"mode": "aggregate"}},
+               "update_gates": {"max_change_ratio": 100.0, "reject_drop_ratio": null}})
+    };
+    let accepted = async |feed: &str, n: i64| {
+        let sql = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'";
+        wait_until("the run", || async {
+            count(&c, sql, feed).await >= n && !c.state.feeds.is_busy(feed)
+        })
+        .await;
+    };
+    let rule = |t: &str, raw: &str| (t.to_string(), raw.to_string());
+
+    // The browser half outlives the DNS half: DNS rules are replaced, browser rules added to.
+    // A byte-order mark after a space stays in a line, which then gives a browser rule only. An
+    // exported line doesn't start with it: the parser would drop it, and the DNS rule come.
+    let marked = "\u{feff}@@||marked.example/";
+    *body.lock().unwrap() =
+        format!("@@||gone.example/\n {marked}\n@@||both.example/\n_160x600.\n_728x60.\n||name.example^\n");
+    create_feed(&c, def("half", "replace")).await;
+    accepted("half", 1).await;
+    *body.lock().unwrap() = "@@||both.example/\n_728x60.\n||name.example^\n".into();
+    common::feeds::check_now(&c, "half").await;
+    accepted("half", 2).await;
+    let kept = [
+        rule("browser", "@@||both.example/"),
+        rule("browser", "_728x60."),
+        rule("browser", marked),
+        rule("dns", "@@||both.example/"),
+        rule("dns", "_728x60."),
+        rule("dns", "||name.example^"),
+    ];
+    let half = rules(&entries(&c, "half"));
+    assert_eq!(half.len(), 8, "{half:?}");
+    for lost in ["@@||gone.example/", "_160x600."] {
+        assert!(half.contains(&rule("browser", lost)), "{half:?}");
+    }
+    assert_eq!(copied(&c, "half").await, (kept.to_vec(), json!(2)));
+
+    // The feed takes DNS rules again, and nothing has read it again since: it has no download.
+    body.lock().unwrap().clear();
+    create_feed(&c, def("again", "drop")).await;
+    let merge = "/feeds/again/import?mode=merge";
+    let (st, v) = import(&c, merge, b"@@||gone.example/\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    accepted("again", 1).await;
+    update_feed(&c, "again", def("again", "aggregate")).await;
+    let (st, v) = import(&c, merge, b"||name.example^\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    accepted("again", 2).await;
+    let again = [
+        rule("browser", "@@||gone.example/"),
+        rule("dns", "||name.example^"),
+    ];
+    assert_eq!(rules(&entries(&c, "again")), again);
+    assert_eq!(copied(&c, "again").await, (again[1..].to_vec(), json!(1)));
+
+    // It drops DNS rules, but still has one from before: the export can't say it drops them.
+    create_feed(&c, def("still", "aggregate")).await;
+    let merge = "/feeds/still/import?mode=merge";
+    let (st, v) = import(&c, merge, b"||name.example^\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    accepted("still", 1).await;
+    update_feed(&c, "still", def("still", "drop")).await;
+    let (st, v) = import(&c, merge, b"@@||gone.example/\n".to_vec()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    accepted("still", 2).await;
+    assert_eq!(rules(&entries(&c, "still")), again);
+    assert_eq!(copied(&c, "still").await, (again[1..].to_vec(), json!(1)));
+
+    // Its rule policy would drop the rule now, but the feed it goes to may keep such rules.
+    let policy = |client: &str| {
+        let mut f = def("client", "replace");
+        f["rule_policy"] = json!({"client_rules": client});
+        f
+    };
+    create_feed(&c, policy("keep")).await;
+    let merge = "/feeds/client/import?mode=merge";
+    let lines = b"@@||gone.example/$client=kid\nexample.org##.ad\n".to_vec();
+    let (st, v) = import(&c, merge, lines).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    accepted("client", 1).await;
+    update_feed(&c, "client", policy("drop")).await;
+    let kid = [
+        rule("browser", "@@||gone.example/$client=kid"),
+        rule("browser", "example.org##.ad"),
+    ];
+    assert_eq!(rules(&entries(&c, "client")), kid);
+    assert_eq!(copied(&c, "client").await, (kid[1..].to_vec(), json!(1)));
 }
 
 /// A hosts line with several names is one line per name in both exports: each holds its own rule

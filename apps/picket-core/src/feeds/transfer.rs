@@ -54,6 +54,7 @@ use crate::config::model::{
 use crate::config::{Actor, EntityKind, Op};
 use crate::modules::download::ctx::{SyncStageWriter, stage_sync_in};
 use crate::state::SharedState;
+use picket_rules::{Rule, RuleType};
 
 /// A JSON export may be this many times the download size cap after decompression (api.md §7):
 /// each entry carries its rule type, match kind and dates beside its line, and lines are JSON
@@ -95,6 +96,10 @@ pub struct ExportSettings {
     /// `domains_as` setting from incremental imports before a full source update reconciled them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mixed_format_settings: bool,
+    /// How many browser rules the export leaves out, because an import of their lines would also
+    /// bring back a DNS or IP rule that the feed doesn't have any more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<u64>,
 }
 
 impl ExportSettings {
@@ -112,7 +117,6 @@ impl ExportSettings {
         signatures: bool,
     ) -> Self {
         use crate::store::feed::type_index;
-        use picket_rules::RuleType;
         let has_open = open.iter().any(|&n| n > 0);
         let params = run.and_then(|r| r.params.as_ref());
         let (format, mut format_options) = match params {
@@ -153,7 +157,18 @@ impl ExportSettings {
             category: def.category,
             misp_type,
             mixed_format_settings,
+            left_out: None,
         }
+    }
+
+    /// The rule types stated as dropped that a line may bring back beside its browser rule. Never
+    /// `browser`: a line left out for its browser rule would take a DNS block with it.
+    fn dropped(&self) -> Vec<RuleType> {
+        [(RuleType::Dns, &self.modes.dns), (RuleType::Ip, &self.modes.ip)]
+            .into_iter()
+            .filter(|(_, spec)| spec.mode == Mode::Drop)
+            .map(|(t, _)| t)
+            .collect()
     }
 }
 
@@ -183,21 +198,65 @@ fn condition(open: &mut bool, conditional: bool) -> &'static str {
     }
 }
 
+/// The rules `line` of an `adblock` file gives, between `!#if` and `!#endif` when `conditional`.
+fn rules_of(line: &str, read: picket_rules::formats::ReadOptions, conditional: bool) -> Vec<Rule> {
+    use picket_rules::classify::{Item, Line};
+    let format = picket_rules::formats::Format::Adblock;
+    match picket_rules::formats::parse_line_with(format, read, line, conditional) {
+        Line::Items(items) => items
+            .into_iter()
+            .filter_map(|i| match i {
+                Item::Rule(r) => Some(r),
+                _ => None,
+            })
+            .collect(),
+        Line::Skipped => Vec::new(),
+    }
+}
+
 /// True when `line` of an `adblock` file gives a browser rule and another one, of which only the
 /// browser rule goes between `!#if` and `!#endif`. A `$all` line loses both there.
 fn condition_drops_browser_rule(line: &str, read: picket_rules::formats::ReadOptions) -> bool {
-    use picket_rules::classify::{Item, Line};
-    let gives = |conditional: bool, browser: bool| {
-        let format = picket_rules::formats::Format::Adblock;
-        let Line::Items(items) = picket_rules::formats::parse_line_with(format, read, line, conditional)
-        else {
-            return false;
-        };
-        items.iter().any(
-            |i| matches!(i, Item::Rule(r) if (r.rule_type == picket_rules::RuleType::Browser) == browser),
-        )
-    };
-    gives(false, true) && gives(true, false)
+    let browser = |r: &Rule| r.rule_type == RuleType::Browser;
+    rules_of(line, read, false).iter().any(browser) && !rules_of(line, read, true).iter().all(browser)
+}
+
+/// `file`, an `adblock` file, without the lines that give a rule `unwanted` names, and how many
+/// those are. A line's browser rule goes with it: Adblock syntax can't keep that one alone.
+fn without_rules(
+    file: &std::path::Path,
+    read: picket_rules::formats::ReadOptions,
+    unwanted: &dyn Fn(&Rule) -> bool,
+    mut out: SyncStageWriter,
+    max: u64,
+) -> Result<(crate::modules::download::StagedFile, u64), SaveError> {
+    let mut r = std::io::BufReader::new(std::fs::File::open(file).map_err(anyhow::Error::from)?);
+    let (mut line, mut left_out, mut if_depth) = (Vec::new(), 0u64, 0u32);
+    loop {
+        line.clear();
+        if r.read_until(b'\n', &mut line).map_err(anyhow::Error::from)? == 0 {
+            break;
+        }
+        // As the parser trims a line.
+        let text = std::str::from_utf8(&line)
+            .unwrap_or("")
+            .trim_start_matches('\u{feff}')
+            .trim();
+        if let Some(d) = text.strip_prefix('!').map(str::trim_start) {
+            if d.starts_with("#if") {
+                if_depth = if_depth.saturating_add(1);
+            } else if d.starts_with("#endif") {
+                if_depth = if_depth.saturating_sub(1);
+            }
+        }
+        if rules_of(text, read, if_depth > 0).iter().any(unwanted) {
+            left_out = left_out.saturating_add(1);
+            continue;
+        }
+        out.write(&line)
+            .map_err(|e| manual::body_err(BodyError::from(e), max))?;
+    }
+    Ok((out.finish().map_err(anyhow::Error::from)?, left_out))
 }
 
 /// What an export sends: its content type, file name and body.
@@ -276,7 +335,7 @@ pub async fn export(
                     |r| r.get(0),
                 )
                 .map_err(|_| ())?;
-            let settings = ExportSettings::of(&def, run.as_ref(), &open, signatures);
+            let mut settings = ExportSettings::of(&def, run.as_ref(), &open, signatures);
             let format = settings.format;
             let head = match (as_file, format) {
                 (false, _) => ("application/json", format!("{feed}.json")),
@@ -285,13 +344,33 @@ pub async fn export(
             };
             head_tx.send(head).map_err(|_| ())?;
             // The accepted version's entries (#185) in (first seen, line, id) order.
+            // A browser rule's line may also give a DNS or IP rule that the feed lost, or never took
+            // (its half of the line is kept otherwise). An import would bring that one back, unless
+            // the new feed drops its type, and such an exception lets a name through for every device.
+            let read = settings.format_options.read(false);
+            let dropped = settings.dropped();
+            let brings_back = |v: &crate::store::feed::FeedView, r: &crate::store::record::Rec| {
+                if format != FeedFormat::Adblock || r.rule_type != RuleType::Browser {
+                    return Ok(false);
+                }
+                for rule in rules_of(&r.raw, read, false) {
+                    if rule.rule_type != RuleType::Browser
+                        && !dropped.contains(&rule.rule_type)
+                        && !super::browse::has_rule(v, &rule)?
+                    {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            };
             let listed = match &view {
-                Some(v) => Some(super::browse::Exported::read(&reg, v).map_err(|e| {
+                Some(v) => Some(super::browse::Exported::read(&reg, v, &|r| brings_back(v, r)).map_err(|e| {
                     let e = super::browse::failed(&reg, v, e);
                     tracing::warn!(feed = %feed, error = %format!("{e:#}"), "cannot read a feed for its export");
                 })?),
                 None => None,
             };
+            settings.left_out = listed.as_ref().map(|l| l.left_out).filter(|&n| n > 0);
             // `f` takes each entry, and whether its line is conditional: read by itself it would
             // also give a browser rule, which the feed doesn't have with it and a condition drops.
             let each = |f: &mut dyn FnMut(super::browse::Line, bool) -> Result<(), ()>| -> Result<(), ()> {
@@ -311,12 +390,10 @@ pub async fn export(
                         of_line.push(more.map_err(|_| ())?);
                     }
                     let conditional = format == FeedFormat::Adblock
+                        && of_line.iter().all(|l| l.rule_type != RuleType::Browser)
                         && of_line
-                            .iter()
-                            .all(|l| l.rule_type != picket_rules::RuleType::Browser)
-                        && of_line.first().is_some_and(|l| {
-                            condition_drops_browser_rule(&l.raw, settings.format_options.read(false))
-                        });
+                            .first()
+                            .is_some_and(|l| condition_drops_browser_rule(&l.raw, read));
                     for mut line in of_line {
                         // The file may become a manual feed, which reads some rows differently.
                         if !def.is_manual()
@@ -324,6 +401,11 @@ pub async fn export(
                             && let Cow::Owned(row) = picket_rules::classify::portable_line(&line.raw)
                         {
                             line.raw = row;
+                        }
+                        // The parser drops a byte-order mark at the start of a line, where this one
+                        // wasn't: kept away from there, the line reads as it did.
+                        if format != FeedFormat::MispWarninglist && line.raw.starts_with('\u{feff}') {
+                            line.raw.insert(0, ' ');
                         }
                         f(line, conditional)?;
                     }
@@ -512,6 +594,9 @@ fn header_lines(c: &str, s: &ExportSettings, now: &str) -> String {
     h.push_str(&format!("{c} rule_policy: {}\n", j(&s.rule_policy)));
     h.push_str(&format!("{c} modes: {}\n", j(&s.modes)));
     h.push_str(&format!("{c} category: {}\n", s.category.as_str()));
+    if let Some(n) = s.left_out {
+        h.push_str(&format!("{c} left_out: {n}\n"));
+    }
     h
 }
 
@@ -551,7 +636,7 @@ pub fn read_header<R: BufRead>(r: R) -> Option<Value> {
             "name" | "provider" | "format" | "category" | "exported_at" => {
                 m.insert(k.into(), Value::String(v.into()));
             }
-            "format_options" | "rule_policy" | "modes" | "mixed_format_settings" => {
+            "format_options" | "rule_policy" | "modes" | "mixed_format_settings" | "left_out" => {
                 if let Ok(x) = serde_json::from_str::<Value>(v) {
                     m.insert(k.into(), x);
                 }
@@ -620,6 +705,9 @@ pub struct Imported {
     pub run_queued: bool,
     /// Entries in a JSON export.
     pub entries: Option<u64>,
+    /// Lines of the export left out of an existing feed: each would have added a DNS or IP rule, a
+    /// type that this feed keeps and the exported one doesn't have.
+    pub left_out: u64,
 }
 
 fn invalid(m: impl Into<String>) -> SaveError {
@@ -1536,7 +1624,7 @@ pub async fn import(
         _ => None,
     };
     let (st2, tag2) = (staging.clone(), tag.clone());
-    let made = tokio::task::spawn_blocking(move || -> Result<Made, SaveError> {
+    let mut made = tokio::task::spawn_blocking(move || -> Result<Made, SaveError> {
         let reader = manual::spool_reader(spool.path(), gzip, body_max, dropped, shutdown)
             .map_err(anyhow::Error::from)?;
         make_file(reader, kind, format, &st2, &tag2, max)
@@ -1549,6 +1637,33 @@ pub async fn import(
              and cannot be imported as a single format; review the exported lines and import a reviewed, \
              export-header-free file or remove mixed_format_settings after confirming how they should be read",
         ));
+    }
+    let mut left_out = 0;
+    if let Some(def) = &existing
+        && def.format == FeedFormat::Adblock
+        && made.declared.as_ref().is_some_and(|d| d.contains_key("modes"))
+        && let Some(s) = &made.settings
+    {
+        // The exported feed has no rule of these types, and this one takes them.
+        let params = super::types::IngestParams::of(def);
+        let mut types = s.dropped();
+        types.retain(|&t| match params.mode(t) {
+            Mode::Aggregate => true,
+            Mode::Replace => def.is_manual(),
+            Mode::Drop => false,
+        });
+        if !types.is_empty() {
+            let out = stage_sync_in(&staging, &tag, max).map_err(anyhow::Error::from)?;
+            let path = made.file.path().to_path_buf();
+            let (file, n) = tokio::task::spawn_blocking(move || {
+                let unwanted = |r: &Rule| types.contains(&r.rule_type);
+                without_rules(&path, params.read(), &unwanted, out, max)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("the import failed: {e}"))??;
+            made.file = file;
+            left_out = n;
+        }
     }
     match (target, existing) {
         (
@@ -1620,6 +1735,7 @@ pub async fn import(
                 changed: r.changed,
                 run_queued: false,
                 entries: made.entries,
+                left_out,
             })
         }
         (
@@ -1638,7 +1754,7 @@ pub async fn import(
                     format_options: def.format_options,
                     misp_type: target_type,
                 };
-                return merge_provider(state, &def, source_gen, binding, made, upload).await;
+                return merge_provider(state, &def, source_gen, binding, made, left_out, upload).await;
             }
             // What a manual feed must still read alike when the import is stored: its format and
             // options, and the import's own MISP list type, held against the feed's applied one
@@ -1719,6 +1835,7 @@ pub async fn import(
                 changed: r.changed,
                 run_queued: false,
                 entries: made.entries,
+                left_out,
             })
         }
         (Target::Existing { feed, .. }, None) => Err(SaveError::NotFound(feed)),
@@ -1818,6 +1935,7 @@ async fn merge_provider(
     source_gen: Option<i64>,
     binding: super::store::ImportBinding,
     made: Made,
+    left_out: u64,
     upload: manual::Upload,
 ) -> Result<Imported, SaveError> {
     let deadline = tokio::time::Instant::now() + IMPORT_WAIT;
@@ -1903,6 +2021,7 @@ async fn merge_provider(
         changed: true,
         run_queued: true,
         entries: made.entries,
+        left_out,
     })
 }
 

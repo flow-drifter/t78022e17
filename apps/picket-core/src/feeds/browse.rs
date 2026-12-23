@@ -206,6 +206,18 @@ pub fn size(v: &FeedView) -> store::Result<(u64, u64)> {
     Ok((entries, chars))
 }
 
+/// True when the feed has the `dns` or `ip` rule `rule` as an open entry of `v`.
+pub fn has_rule(v: &FeedView, rule: &picket_rules::Rule) -> store::Result<bool> {
+    let mut at = Vec::new();
+    view::at_key(&v.segs, rule.key.as_bytes(), &mut at)?;
+    let value = rule.value_json();
+    Ok(at.iter().any(|r| {
+        r.is_open()
+            && (r.rule_type, r.kind, r.flags) == (rule.rule_type, rule.kind, rule.flags.0)
+            && r.value_json == value
+    }))
+}
+
 /// One entry as an export lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
@@ -226,18 +238,29 @@ fn bytes_cmp(a: &[u8], b: &[u8]) -> Ordering {
 /// them twice (a MISP list and its dates) reads them twice; the spool goes with this value.
 pub struct Exported {
     spool: Spool,
+    /// How many entries were left out.
+    pub left_out: u64,
 }
 
 impl Exported {
-    /// Reads and sorts the open entries of `v`.
-    pub fn read(reg: &Registry, v: &FeedView) -> store::Result<Exported> {
+    /// Reads and sorts the open entries of `v` but those `leave_out` names.
+    pub fn read(
+        reg: &Registry,
+        v: &FeedView,
+        leave_out: &dyn Fn(&Rec) -> store::Result<bool>,
+    ) -> store::Result<Exported> {
         let (fs, staging) = (reg.fs(), reg.staging());
         let mut sorter = Sorter::new(fs, &staging, "export", EXPORT_SORT_BYTES, bytes_cmp);
         let mut buf = Vec::new();
+        let mut left_out = 0u64;
         for sect in Sect::ALL {
             let mut m = Merge::new(&v.segs, sect);
             while let Some(r) = m.pull()? {
                 if !r.is_open() {
+                    continue;
+                }
+                if leave_out(&r)? {
+                    left_out = left_out.saturating_add(1);
                     continue;
                 }
                 buf.clear();
@@ -258,7 +281,10 @@ impl Exported {
         while let Some(rec) = sorted.pull()? {
             out.push(rec)?;
         }
-        Ok(Exported { spool: out.finish()? })
+        Ok(Exported {
+            spool: out.finish()?,
+            left_out,
+        })
     }
 
     /// A pass over the lines, in order.
