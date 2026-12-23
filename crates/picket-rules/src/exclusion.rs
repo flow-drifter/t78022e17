@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::Bound;
+use std::sync::Arc;
 
 use picket_api::names::is_ordinary_label;
 use serde::{Deserialize, Serialize};
@@ -464,7 +465,10 @@ struct Named {
 #[derive(Clone, Debug, Default)]
 pub struct LocalExceptions {
     by_name: BTreeMap<String, Vec<Named>>,
-    addresses: Vec<(IpRange, Level)>,
+    /// The addresses exempt from ordinary blocks, and those exempt from `$important` ones too: each in
+    /// address order, IPv4 first, with ranges that meet joined.
+    exempt: Arc<[IpRange]>,
+    exempt_important: Arc<[IpRange]>,
     /// The highest of each pattern's exceptions, by its kind and text.
     patterns: HashMap<(Kind, String), Level>,
 }
@@ -474,6 +478,7 @@ impl LocalExceptions {
     /// `$badfilter` rules do to it. Rules of other kinds are passed over.
     pub fn of<'a>(rules: impl IntoIterator<Item = (&'a Rule, &'a BadfilterEffect)>) -> LocalExceptions {
         let mut out = LocalExceptions::default();
+        let mut addresses: Vec<(IpRange, Level)> = Vec::new();
         for (r, effect) in rules {
             let Some(level) = r.level().filter(|_| *effect == BadfilterEffect::Kept) else {
                 continue;
@@ -485,7 +490,7 @@ impl LocalExceptions {
                     .push(Named { level, reach });
             }
             if let Some(range) = exempt_addresses(r) {
-                out.addresses.push((range, level));
+                addresses.push((range, level));
             }
             if is_pattern_exception(r) {
                 let at = out.patterns.entry((r.kind, r.key.clone())).or_insert(level);
@@ -502,13 +507,15 @@ impl LocalExceptions {
                 Reach::Glob { .. } => 4,
             });
         }
-        out.addresses
-            .sort_unstable_by_key(|(r, l)| (!r.v4, r.first, r.last, *l));
+        addresses.sort_unstable_by_key(|(r, _)| (!r.v4, r.first));
+        let of = |block: Level| joined(addresses.iter().filter(|(_, l)| *l < block).map(|(r, _)| *r));
+        out.exempt = of(Level::Block);
+        out.exempt_important = of(Level::ImportantBlock);
         out
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty() && self.addresses.is_empty() && self.patterns.is_empty()
+        self.by_name.is_empty() && self.exempt.is_empty() && self.patterns.is_empty()
     }
 
     /// True when an exception with the text of `rule`, a wildcard or regular expression, cancels it
@@ -634,40 +641,54 @@ impl LocalExceptions {
         Some((left.flags, rich, left.cut))
     }
 
+    /// The addresses exempt from a block at `level`, for [`next_left`].
+    pub fn exempt(&self, level: Level) -> &Arc<[IpRange]> {
+        if level == Level::ImportantBlock {
+            &self.exempt_important
+        } else {
+            &self.exempt
+        }
+    }
+
     /// The parts of `range`, blocked at `level`, that no exception exempts, by address.
     pub fn ranges_left(&self, range: IpRange, level: Level) -> Vec<IpRange> {
-        let mut left = Vec::new();
-        let mut from = Some(range.first);
-        for (e, _) in self
-            .addresses
-            .iter()
-            .filter(|(e, l)| *l < level && e.v4 == range.v4 && e.last >= range.first)
-        {
-            let Some(at) = from.filter(|_| e.first <= range.last) else {
-                break;
-            };
-            if e.first > at {
-                left.push(IpRange {
-                    v4: range.v4,
-                    first: at,
-                    last: e.first.saturating_sub(1),
-                });
-            }
-            from = e
-                .last
-                .max(at.saturating_sub(1))
-                .checked_add(1)
-                .filter(|&n| n <= range.last);
-        }
-        if let Some(at) = from {
-            left.push(IpRange {
-                v4: range.v4,
-                first: at,
-                last: range.last,
-            });
-        }
-        left
+        let exempt = self.exempt(level);
+        let after = |part: &IpRange| {
+            let first = part.last.checked_add(1).filter(|&f| f <= range.last)?;
+            next_left(exempt, IpRange { first, ..range })
+        };
+        std::iter::successors(next_left(exempt, range), after).collect()
     }
+}
+
+/// These ranges, sorted by family and first address, with those that meet joined.
+fn joined(ranges: impl Iterator<Item = IpRange>) -> Arc<[IpRange]> {
+    let mut out: Vec<IpRange> = Vec::new();
+    for r in ranges {
+        match out.last_mut() {
+            Some(l) if l.v4 == r.v4 && r.first <= l.last.saturating_add(1) => l.last = l.last.max(r.last),
+            _ => out.push(r),
+        }
+    }
+    out.into()
+}
+
+/// The first part of `range` outside `exempt` ([`LocalExceptions::exempt`]).
+pub fn next_left(exempt: &[IpRange], range: IpRange) -> Option<IpRange> {
+    let mut first = range.first;
+    let at = exempt.partition_point(|e| (!e.v4, e.last) < (!range.v4, first));
+    let mut ahead = exempt
+        .get(at..)?
+        .iter()
+        .take_while(|e| e.v4 == range.v4)
+        .peekable();
+    if let Some(e) = ahead.next_if(|e| e.first <= first) {
+        first = e.last.checked_add(1).filter(|&f| f <= range.last)?;
+    }
+    let last = ahead
+        .next()
+        .map_or(range.last, |e| e.first.saturating_sub(1).min(range.last));
+    Some(IpRange { first, last, ..range })
 }
 
 /// The names above `key` (a reversed name), shortest first, then `key`.
@@ -1077,6 +1098,24 @@ mod tests {
         assert_eq!(left("192.0.2.0/24", Level::ImportantBlock), [(0, 7), (9, 255)]);
         assert_eq!(left("192.0.2.128/25", Level::Block), [(0, 127)]);
         assert_eq!(left("::/0", Level::Block), [(0, u128::MAX)]);
+        // Exceptions that overlap and meet, and one at each end of a family.
+        let ranges = [
+            "0.0.0.0/8",
+            "9.0.0.0/8",
+            "9.1.0.0/16",
+            "10.0.0.0/8",
+            "255.255.255.255/32",
+        ];
+        let sorted = joined(ranges.into_iter().map(range));
+        assert_eq!(sorted.len(), 3);
+        let parts = |r: &str| {
+            next_left(&sorted, range(r))
+                .map(|p| go_ip_string(IpAddr::V4(Ipv4Addr::from(u32::try_from(p.first).unwrap()))))
+        };
+        assert_eq!(parts("0.0.0.0/0").as_deref(), Some("1.0.0.0"));
+        assert_eq!(parts("9.0.0.0/8"), None);
+        assert_eq!(parts("8.0.0.0/7").as_deref(), Some("8.0.0.0"));
+        assert_eq!(parts("255.255.255.255/32"), None);
     }
 
     #[test]

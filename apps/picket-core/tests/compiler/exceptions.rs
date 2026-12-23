@@ -641,3 +641,33 @@ async fn a_downloaded_broad_block_alerts_only_while_no_exception_cancels_it() {
     assert_eq!(details["total"], 1, "{v}");
     assert_eq!(details["rules"][0]["rule"], "||net^", "{v}");
 }
+
+/// More exceptions than a block carries are reported only where the feed has such a block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exceptions_past_the_cap_are_reported_where_a_block_has_them() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let globs = |name: &str| -> String {
+        (0..=picket_rules::exclusion::MAX_EXCLUSIONS)
+            .map(|i| format!("@@||api{i}*.{name}^|\n"))
+            .collect()
+    };
+    let (names, octets) = (globs("example.com"), globs("2.1"));
+    let bad = "||www.example.com^\n||www.example.com^$badfilter\n";
+    for (feed, globs, blocks, want) in [
+        ("names", &names, "||other.test^\n", 0),
+        ("names", &names, "||www.example.com^\n||other.test^\n", 1),
+        ("names", &names, "|www.example.com^\n||other.test^\n", 0),
+        ("names", &names, bad, 0),
+        ("octets", &octets, "||other.test^\n", 0),
+        ("octets", &octets, "||x.2.1^\n", 1),
+    ] {
+        lists.set(&c, feed, &format!("{blocks}{globs}")).await;
+        bundle(&c, "mb", &[(feed, "hot")]).await;
+        let head = build(&c, "mb").await.unwrap();
+        let sql = format!("SELECT left_out FROM bundle_versions WHERE head_id = '{head}'");
+        assert_eq!(count(&c, sql).await, want, "{blocks}");
+        let alerts = open_alerts(&c, "bundle_guardrail", "mb").await;
+        assert_eq!(alerts.len() as i64, want, "{blocks}: {alerts:?}");
+    }
+}

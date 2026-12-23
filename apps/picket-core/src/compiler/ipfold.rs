@@ -21,6 +21,7 @@
 //!   step holds every run.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use picket_bundle::Value;
@@ -29,6 +30,8 @@ use picket_bundle::ips::{IpShardId, Run};
 use picket_bundle::rich::RichBuilder;
 use picket_bundle::runs::{IpRuleInput, diff_runs};
 use picket_rules::Flags;
+use picket_rules::exclusion::next_left;
+use picket_rules::ip::IpRange;
 use rusqlite::{Connection, params};
 
 use super::BuildCx;
@@ -46,10 +49,38 @@ pub const SWEEP_WORK: usize = 500_000;
 /// Completed shards one fold step diffs and stores.
 pub const SHARDS_PER_STEP: usize = 16;
 
-/// One compiled IP rule awaiting the sweep, with its place in bundle order.
+/// One compiled IP rule awaiting the sweep, with its place in bundle order. Its range is the part the
+/// sweep is at or comes to next: a wide block can have a part between any two exempt addresses of its
+/// feed, so each is cut only once the one before it is swept.
 pub struct Input {
-    pub order: OrderKey,
-    pub rule: IpRuleInput,
+    order: OrderKey,
+    rule: IpRuleInput,
+    /// The last address of the whole rule.
+    last: u128,
+    /// The addresses the feed's own exceptions exempt from it.
+    exempt: Arc<[IpRange]>,
+}
+
+impl Input {
+    /// `rule` with its first part outside `exempt`; `None` when there is none.
+    pub fn new(order: OrderKey, mut rule: IpRuleInput, exempt: Arc<[IpRange]>) -> Option<Input> {
+        let last = rule.range.last;
+        rule.range = next_left(&exempt, rule.range)?;
+        Some(Input {
+            order,
+            rule,
+            last,
+            exempt,
+        })
+    }
+
+    /// The rule at the part after this one.
+    fn next(mut self) -> Option<Input> {
+        let first = self.rule.range.last.checked_add(1).filter(|&f| f <= self.last)?;
+        self.rule.range.first = first;
+        self.rule.range.last = self.last;
+        Input::new(self.order, self.rule, self.exempt)
+    }
 }
 
 /// The resumable sweep of one address family: the same runs, rich sets and set order as
@@ -83,8 +114,8 @@ impl Sweep {
         }
     }
 
-    /// Adds a rule. Rules are read by first address (equal ones in any order), so one goes at the
-    /// end, except after the parts an exception left of a wide range, which start inside it.
+    /// Adds a rule. Rules are read by first address (equal ones in any order), so one goes near the
+    /// end; the next part of a rule being swept goes near the front.
     pub fn push(&mut self, i: Input) {
         let first = i.rule.range.first;
         let at = self.buf.partition_point(|r| r.rule.range.first <= first);
@@ -147,7 +178,12 @@ impl Sweep {
                     self.active.insert(at, r);
                 }
             }
-            self.active.retain(|r| r.rule.range.last >= p);
+            // Every part's end is a point, so the next part of its rule starts after `p`.
+            let ended: Vec<Input> = self.active.extract_if(.., |r| r.rule.range.last < p).collect();
+            ended
+                .into_iter()
+                .filter_map(Input::next)
+                .for_each(|i| self.push(i));
             if self.active.is_empty() {
                 continue;
             }
@@ -521,9 +557,9 @@ pub async fn fold_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         f.cursor = cursor;
         f.next = next;
         for rows in groups {
-            for (order, rule) in super::compile::compile_ips_ordered(&ctx.wide, &rows, &mut f.counts)? {
+            for rule in super::compile::compile_ips_ordered(&ctx.wide, &rows, &mut f.counts)? {
                 f.out.rules += 1;
-                f.sweep.push(Input { order, rule });
+                f.sweep.push(rule);
             }
         }
         f.starved = false;
@@ -664,7 +700,50 @@ mod tests {
         }
     }
 
-    /// The sweep, fed in pages with small work budgets, gives fold_runs' runs and rich sets.
+    fn input(at: usize, rule: IpRuleInput) -> Input {
+        Input::new(order(at), rule, Arc::default()).unwrap()
+    }
+
+    /// `range` without `exempt`, one range taken out after the other.
+    fn cut(range: IpRange, exempt: &[IpRange]) -> Vec<IpRange> {
+        let mut left = vec![range];
+        for e in exempt.iter().filter(|e| e.v4 == range.v4) {
+            left = left
+                .into_iter()
+                .flat_map(|r| {
+                    let before = (r.first < e.first).then(|| IpRange {
+                        last: r.last.min(e.first - 1),
+                        ..r
+                    });
+                    let after = (r.last > e.last).then(|| IpRange {
+                        first: r.first.max(e.last + 1),
+                        ..r
+                    });
+                    before.into_iter().chain(after)
+                })
+                .collect();
+        }
+        left
+    }
+
+    /// Exempt ranges as a feed's index gives them, sorted with gaps between them: some addresses near
+    /// the bases of [`the_sweep_equals_fold_runs`]'s rules, and wide ones.
+    fn random_exempt(next: &mut impl FnMut() -> u64) -> Arc<[IpRange]> {
+        let mut out = Vec::new();
+        for v4 in [true, false] {
+            let mut at = 0u128;
+            for _ in 0..next() % 60 {
+                let first = at + 2 + u128::from(next() % 3) * u128::from(next() % (1 << 23));
+                let last = first + u128::from(next() % 3) * u128::from(next() % 500);
+                at = last;
+                out.push(IpRange { v4, first, last });
+            }
+        }
+        out.into()
+    }
+
+    /// The sweep, fed in pages with small work budgets, gives fold_runs' runs and rich sets, also of
+    /// rules with exempt addresses cut out.
     #[test]
     fn the_sweep_equals_fold_runs() {
         for seed in 1..40u64 {
@@ -701,8 +780,19 @@ mod tests {
                     rich,
                 });
             }
+            // Two feeds' exceptions, and a feed without any.
+            let feeds = [Arc::default(), random_exempt(&mut next), random_exempt(&mut next)];
+            let left: Vec<IpRuleInput> = rules
+                .iter()
+                .enumerate()
+                .flat_map(|(i, r)| {
+                    cut(r.range, &feeds[i % 3])
+                        .into_iter()
+                        .map(|range| IpRuleInput { range, ..r.clone() })
+                })
+                .collect();
             let mut want_rich = RichBuilder::new();
-            let want = fold_runs(&rules, &mut want_rich);
+            let want = fold_runs(&left, &mut want_rich);
             // The sweep: each family sorted by first (stable: input order among equals).
             let mut got_rich = RichBuilder::new();
             let mut got: BTreeMap<IpShardId, Vec<Run>> = BTreeMap::new();
@@ -724,10 +814,9 @@ mod tests {
                         end += 1;
                     }
                     for (k, r) in &fam[i..end] {
-                        s.push(Input {
-                            order: order(*k),
-                            rule: (*r).clone(),
-                        });
+                        if let Some(i) = Input::new(order(*k), (*r).clone(), feeds[k % 3].clone()) {
+                            s.push(i);
+                        }
                     }
                     i = end;
                     let horizon = fam.get(i).map(|(_, r)| r.range.first);
@@ -973,10 +1062,7 @@ mod tests {
                 let page = (next() % 7) as usize + 1;
                 let end = (i + page).min(stream.len());
                 for (k, r) in stream[i..end].iter().filter_map(|(_, item)| *item) {
-                    self.sweep.push(Input {
-                        order: order(k),
-                        rule: r.clone(),
-                    });
+                    self.sweep.push(input(k, r.clone()));
                 }
                 i = end;
                 let horizon = stream.get(i).map(|(first, _)| *first);
@@ -1009,10 +1095,7 @@ mod tests {
             let mut got_rich = RichBuilder::new();
             let mut got = BTreeMap::new();
             let mut s = Sweep::new();
-            s.push(Input {
-                order: order(0),
-                rule: r1,
-            });
+            s.push(input(0, r1));
             let h = range("10.1.0.1/32").first;
             drain_horizon(&mut s, Some(h), 1, true, &mut got_rich, &mut got);
             // Next page had a group at `h` that compiled empty; no more rows remain.
@@ -1042,10 +1125,7 @@ mod tests {
             let mut got_rich = RichBuilder::new();
             let mut got = BTreeMap::new();
             let mut s = Sweep::new();
-            s.push(Input {
-                order: order(0),
-                rule: rules[0].clone(),
-            });
+            s.push(input(0, rules[0].clone()));
             let h1 = range("10.128.0.1/32").first;
             let h2 = range("11.0.0.0/32").first;
             let h3 = range("11.1.0.0/16").first;
@@ -1064,10 +1144,7 @@ mod tests {
             // Third empty page advancing horizon to `h3`.
             drain_horizon(&mut s, Some(h3), 1, true, &mut got_rich, &mut got);
             // Surviving rule at `h3`.
-            s.push(Input {
-                order: order(1),
-                rule: rules[1].clone(),
-            });
+            s.push(input(1, rules[1].clone()));
             drain_horizon(&mut s, None, 1, true, &mut got_rich, &mut got);
             flush_into(&mut s, true, &mut got);
             assert_eq!(got, want, "IPv4 /7 across multiple empty pages");
@@ -1086,10 +1163,7 @@ mod tests {
             let mut got_rich = RichBuilder::new();
             let mut got = BTreeMap::new();
             let mut s = Sweep::new();
-            s.push(Input {
-                order: order(0),
-                rule: r1,
-            });
+            s.push(input(0, r1));
             let h1 = range("2001:db8::1/128").first;
             drain_horizon(&mut s, Some(h1), 1, false, &mut got_rich, &mut got);
             drain_horizon(&mut s, Some(u128::MAX), 1, false, &mut got_rich, &mut got);
@@ -1126,18 +1200,12 @@ mod tests {
             let mut got_rich = RichBuilder::new();
             let mut got = BTreeMap::new();
             let mut s = Sweep::new();
-            s.push(Input {
-                order: order(0),
-                rule: rules[0].clone(),
-            });
+            s.push(input(0, rules[0].clone()));
             let h_empty = range("10.1.0.1/32").first;
             let h_next = range("10.2.0.0/16").first;
             drain_horizon(&mut s, Some(h_empty), 1, true, &mut got_rich, &mut got);
             drain_horizon(&mut s, Some(h_next), 1, true, &mut got_rich, &mut got);
-            s.push(Input {
-                order: order(1),
-                rule: rules[1].clone(),
-            });
+            s.push(input(1, rules[1].clone()));
             drain_horizon(&mut s, None, 1, true, &mut got_rich, &mut got);
             flush_into(&mut s, true, &mut got);
             assert_eq!(got, want, "rich IP runs across empty page");
@@ -1153,14 +1221,14 @@ mod tests {
         {
             let mut rich = RichBuilder::new();
             let mut s = Sweep::new();
-            s.push(Input {
-                order: order(0),
-                rule: IpRuleInput {
+            s.push(input(
+                0,
+                IpRuleInput {
                     range: range("::/0"),
                     flags: Flags::NONE,
                     rich: None,
                 },
-            });
+            ));
             let h = range("2001:db8::1/128").first;
             let mut work = 1;
             let mut emitted = Vec::new();
