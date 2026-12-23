@@ -125,6 +125,8 @@ picket-wire.workspace = true
 [dev-dependencies]
 # Git blob hashes in the GitHub test fixture.
 sha1.workspace = true
+# The patterns the API document states, checked against the parsers.
+regex.workspace = true
 allocation-counter.workspace = true
 # Let integration tests force hash collisions across worker threads.
 picket-bundle = { workspace = true, features = ["testkit"] }

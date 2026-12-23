@@ -1185,11 +1185,15 @@ pub fn states_by_bundle(
     Ok(out)
 }
 
+/// The coverage kinds a query can ask for.
+const COVERAGE_KINDS: [&str; 2] = ["omitted", "narrowed"];
+
 /// Query string for `GET /api/ui/v1/bundles/{id}/suricata-coverage`.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SuricataCoverageQuery {
     /// Filter by coverage kind: `omitted` or `narrowed`.
+    #[schemars(extend("enum" = COVERAGE_KINDS))]
     pub kind: Option<String>,
     /// Filter by exact reason code (e.g. `regex`, `rich_domain`, `descendant_exception`).
     pub reason: Option<String>,
@@ -1314,7 +1318,7 @@ pub fn query_coverage(
     q: &SuricataCoverageQuery,
 ) -> Result<CoverageQueryResult> {
     if let Some(kind) = q.kind.as_deref()
-        && !matches!(kind, "omitted" | "narrowed")
+        && !COVERAGE_KINDS.contains(&kind)
     {
         return Ok(CoverageQueryResult::BadQuery(
             "kind must be 'omitted' or 'narrowed'".into(),

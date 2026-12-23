@@ -24,9 +24,11 @@ const MAX_SPAN_S: i64 = 366 * 24 * 3600;
 pub struct RangeQuery {
     /// The range's start, inclusive (RFC 3339 with an offset, e.g. `2026-11-29T06:36:52Z`). Not
     /// with `window`.
+    #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
     /// The range's end, exclusive (RFC 3339 with an offset); with `from` left out of it, now.
     /// Only with `from`.
+    #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
 }
 

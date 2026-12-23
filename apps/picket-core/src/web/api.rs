@@ -18,6 +18,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
+use picket_api::ids::FINGERPRINT_PATH_PATTERN;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,6 +28,7 @@ use super::openapi::{self, Op, Routes, SchemaFn};
 use super::protect::PeerAddr;
 use super::session;
 use crate::alerts::{Alert, AlertFilter, HistoryEntry};
+use crate::config::layers::REVISION_PATTERN;
 use crate::config::model::{self, EdgeDef, EntityKind, PendingEdge, SecretMeta};
 use crate::config::validate::Issue;
 use crate::config::{Actor, Op as Change, Outcome, store};
@@ -247,6 +249,7 @@ pub struct IntentSaveQuery {
     /// The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
     /// save is refused with `409 intent_changed` unless the entity still has it, so nothing
     /// written since that read is lost. Left out, the save is unconditional.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
     pub base_revision: Option<String>,
     #[serde(flatten)]
     pub accept: AcceptQuery,
@@ -268,6 +271,7 @@ pub struct BundleSaveQuery {
     /// The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is
     /// refused with `409 intent_changed` unless the bundle still has it, so nothing written since
     /// that read is lost. Left out, the save is unconditional.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
     pub base_revision: Option<String>,
     /// Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a
     /// block bundle would make blocks of a whole top-level domain, a public suffix or most names
@@ -2269,7 +2273,9 @@ pub fn routes() -> Routes {
             list_pending,
         )
         .route(
-            Op::delete("/edges/pending/{fp}", "deletePendingEdge", "Forget a pending key", "edges").no_content(),
+            Op::delete("/edges/pending/{fp}", "deletePendingEdge", "Forget a pending key", "edges")
+                .pattern_param("fp", FINGERPRINT_PATH_PATTERN)
+                .no_content(),
             delete_pending,
         )
         .route(
@@ -2279,6 +2285,7 @@ pub fn routes() -> Routes {
                 "Approve a pending key as a new edge",
                 "edges",
             )
+            .pattern_param("fp", FINGERPRINT_PATH_PATTERN)
             .body::<ApproveEdge>()
             .ok::<Outcome>()
             .status("201"),

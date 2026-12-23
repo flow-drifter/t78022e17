@@ -81,11 +81,13 @@ pub struct DiagQuery {
     /// Lines of this severity or a worse one.
     pub severity: Option<Severity>,
     /// Oldest line time (RFC 3339).
+    #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
     /// End of the range, exclusive (RFC 3339).
+    #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line or its module holds, ignoring case.
-    #[schemars(length(min = 1, max = 256))]
+    #[schemars(length(max = 256))]
     pub q: Option<String>,
     /// The `next_cursor` of the previous page: older lines.
     #[schemars(length(min = 1))]
@@ -168,11 +170,13 @@ pub struct EdgeDiagQuery {
     /// Lines of this severity or a worse one.
     pub severity: Option<Severity>,
     /// Oldest line time (RFC 3339).
+    #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
     /// End of the range, exclusive (RFC 3339).
+    #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line holds, ignoring case.
-    #[schemars(length(min = 1, max = 256))]
+    #[schemars(length(max = 256))]
     pub q: Option<String>,
     /// The `next_cursor` of the previous page: older lines.
     #[schemars(length(min = 1, max = 256))]
@@ -306,11 +310,13 @@ pub struct EdgeDiagExportQuery {
     /// Lines of this severity or a worse one.
     pub severity: Option<Severity>,
     /// Oldest line time (RFC 3339); at most 72 hours back, which is also the default.
+    #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
     /// End of the range, exclusive (RFC 3339).
+    #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line holds, ignoring case.
-    #[schemars(length(min = 1, max = 256))]
+    #[schemars(length(max = 256))]
     pub q: Option<String>,
 }
 
@@ -532,11 +538,13 @@ pub struct DiagExportQuery {
     /// Lines of this severity or a worse one.
     pub severity: Option<Severity>,
     /// Oldest line time (RFC 3339); at most 72 hours back, which is also the default.
+    #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
     /// End of the range, exclusive (RFC 3339).
+    #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// Text the line or its module holds, ignoring case.
-    #[schemars(length(min = 1, max = 256))]
+    #[schemars(length(max = 256))]
     pub q: Option<String>,
 }
 

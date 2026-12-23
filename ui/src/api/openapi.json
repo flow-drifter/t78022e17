@@ -191,6 +191,7 @@
             "default": 0,
             "description": "Attempts that failed on this component at this head, over every config object since\n`since` (an object's id changes with each flush request or release offer).",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -336,12 +337,14 @@
           "done": {
             "default": 0,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "total": {
             "default": 0,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -995,12 +998,14 @@
           "evidence_per_alert": {
             "default": 1000,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "evidence_total_mib": {
             "default": 128,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -1008,6 +1013,7 @@
             "default": 30,
             "description": "The days per false `feed_stale` alert its threshold allows.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -2130,6 +2136,7 @@
           "ttl": {
             "default": 10,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -2315,18 +2322,21 @@
           "failures": {
             "default": 5,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "half_open": {
             "default": 2,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "open_s": {
             "default": 30,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -2454,6 +2464,7 @@
             "default": null,
             "description": "Block bundles only: the hot part's cap for `auto` feeds; null = no cap.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": [
               "integer",
@@ -3112,24 +3123,28 @@
           "prefetch_min_hits": {
             "default": 3,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "size_mib": {
             "default": 8,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "stale_max_s": {
             "default": 86400,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "stale_ttl_s": {
             "default": 30,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -3911,7 +3926,8 @@
             "default": null,
             "description": "How long after its read an assignment may grant access, 900 to 604800 seconds (default\n86400), and at least twice `refresh_s`.",
             "format": "uint64",
-            "minimum": 0,
+            "maximum": 604800,
+            "minimum": 900,
             "type": [
               "integer",
               "null"
@@ -3929,7 +3945,8 @@
             "default": null,
             "description": "Seconds between periodic reads, 60 to 3600 (default 300).",
             "format": "uint32",
-            "minimum": 0,
+            "maximum": 3600,
+            "minimum": 60,
             "type": [
               "integer",
               "null"
@@ -4001,6 +4018,7 @@
           },
           "refresh_s": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -4080,6 +4098,7 @@
           "max_per_minute": {
             "default": 60,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -4264,6 +4283,7 @@
           },
           "ttl": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -5602,6 +5622,7 @@
             "default": 120,
             "description": "Network requests per minute (chain lookups and fallback queries).",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -5862,6 +5883,7 @@
             "default": 512,
             "description": "Per-edge total of in-memory bundle data in MiB.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -5926,6 +5948,7 @@
             "default": 16,
             "description": "Per-edge total of bundle and verdict-set overlays in MiB.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -5937,6 +5960,7 @@
             "default": 16,
             "description": "The UI warns when the edge's sync lookup providers' `max_mib` total passes this.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -6072,6 +6096,7 @@
             "default": 20,
             "description": "How long an answer waits for the firewall to let its addresses through, in ms (0–2000).",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -6648,6 +6673,7 @@
             "default": 512,
             "description": "Per-edge total of in-memory bundle data in MiB.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -6719,6 +6745,7 @@
             "default": 16,
             "description": "Per-edge total of bundle and verdict-set overlays in MiB.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -6740,6 +6767,7 @@
             "default": 16,
             "description": "The UI warns when the edge's sync lookup providers' `max_mib` total passes this.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -8557,6 +8585,7 @@
           "failures": {
             "description": "Consecutive failed checks.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -8848,6 +8877,7 @@
             "default": 256,
             "description": "The download size cap, counted decoded.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -8855,6 +8885,7 @@
             "default": 100,
             "description": "The most feeds one feed provider may have.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -8982,6 +9013,7 @@
             "default": 120,
             "description": "Seconds a destination-firewall entry stays open after the DNS answer's TTL expires\n(0–86,400, default 120).",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -9352,6 +9384,7 @@
           },
           "client_ttl": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -9360,6 +9393,7 @@
           },
           "timeout_s": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -9711,6 +9745,7 @@
           "starts": {
             "default": 0,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -10062,6 +10097,7 @@
           "index": {
             "description": "The kernel's interface index on the edge.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -10803,12 +10839,14 @@
           "client_inflight": {
             "default": 64,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "client_qps": {
             "default": 100,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -10816,6 +10854,7 @@
             "default": 256,
             "description": "The most records one RRset (name, type, class) the edge keeps from an upstream answer may\nhold; an answer over it is refused (`rrset_too_large`, SERVFAIL to the client). 0 = no\nlimit beyond picket-wire's 1,024 records per section. Default 256, above BIND's 100,\nwhich real domains pass.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -11835,6 +11874,7 @@
           "batch_max": {
             "default": 1000,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -11845,12 +11885,14 @@
           "retention_h": {
             "default": 72,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "spool_after_s": {
             "default": 5,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -12167,18 +12209,21 @@
           "burst": {
             "default": 300,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "max_inflight": {
             "default": 64,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "rps": {
             "default": 50,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -12270,18 +12315,21 @@
           "after_answer_max_attempts": {
             "default": 5,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "after_answer_timeout_ms": {
             "default": 10000,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "before_answer_timeout_ms": {
             "default": 150,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -13023,6 +13071,7 @@
             "default": 300,
             "description": "The verdict-set delta interval in seconds.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -17213,6 +17262,7 @@
               "ttl": {
                 "default": 10,
                 "format": "uint32",
+                "maximum": 4294967295,
                 "minimum": 0,
                 "type": "integer"
               },
@@ -17239,6 +17289,7 @@
                     },
                     {
                       "format": "uint32",
+                      "maximum": 4294967295,
                       "minimum": 0,
                       "type": "integer"
                     }
@@ -17253,6 +17304,7 @@
               },
               "ttl": {
                 "format": "uint32",
+                "maximum": 4294967295,
                 "minimum": 0,
                 "type": "integer"
               }
@@ -17642,6 +17694,7 @@
             "default": 150,
             "description": "Maximum time in milliseconds (1–10000) the edge waits for `before_answer` lookup providers before\nanswering; each provider also has its own `before_answer_timeout_ms`.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -19600,6 +19653,7 @@
           "max_per_day": {
             "default": null,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": [
               "integer",
@@ -21508,6 +21562,7 @@
           },
           "ttl": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -22141,6 +22196,7 @@
                   {
                     "default": 1000,
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -22154,6 +22210,7 @@
                   {
                     "default": 128,
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -22168,6 +22225,7 @@
                     "default": 30,
                     "description": "The days per false `feed_stale` alert its threshold allows.",
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -22230,6 +22288,7 @@
                       {
                         "default": 60,
                         "format": "uint32",
+                        "maximum": 4294967295,
                         "minimum": 0,
                         "type": "integer"
                       },
@@ -22319,6 +22378,7 @@
                     "default": 120,
                     "description": "Network requests per minute (chain lookups and fallback queries).",
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -22533,6 +22593,7 @@
                     "default": 256,
                     "description": "The download size cap, counted decoded.",
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -22548,6 +22609,7 @@
                     "default": 100,
                     "description": "The most feeds one feed provider may have.",
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -22569,6 +22631,7 @@
                     "default": 120,
                     "description": "Seconds a destination-firewall entry stays open after the DNS answer's TTL expires\n(0–86,400, default 120).",
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -22637,6 +22700,7 @@
                     "default": 300,
                     "description": "The verdict-set delta interval in seconds.",
                     "format": "uint32",
+                    "maximum": 4294967295,
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -23122,6 +23186,7 @@
           },
           "shard": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -23300,6 +23365,7 @@
           "cap": {
             "description": "`feeds.max_per_provider`.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -23965,11 +24031,13 @@
         "properties": {
           "base_sid": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "end_sid": {
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -24881,12 +24949,14 @@
           "max": {
             "default": 300,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "min": {
             "default": 0,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -25852,18 +25922,21 @@
           "block_ttl_s": {
             "default": 86400,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "clean_ttl_s": {
             "default": 21600,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "error_ttl_s": {
             "default": 30,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
@@ -25871,12 +25944,14 @@
             "default": 2,
             "description": "Edge only: the RAM tier's size.",
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           },
           "unknown_ttl_s": {
             "default": 60,
             "format": "uint32",
+            "maximum": 4294967295,
             "minimum": 0,
             "type": "integer"
           }
@@ -27214,6 +27289,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -27366,6 +27442,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -28438,6 +28515,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -29129,6 +29207,10 @@
             "name": "kind",
             "required": false,
             "schema": {
+              "enum": [
+                "omitted",
+                "narrowed"
+              ],
               "type": "string"
             }
           },
@@ -29315,6 +29397,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -29335,6 +29418,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -29475,6 +29559,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -29522,6 +29607,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -29637,6 +29723,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -29646,6 +29733,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -29716,6 +29804,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -29736,7 +29825,6 @@
             "name": "q",
             "required": false,
             "schema": {
-              "minLength": 1,
               "type": "string"
             }
           },
@@ -29762,6 +29850,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -29807,6 +29896,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -29816,7 +29906,6 @@
             "name": "q",
             "required": false,
             "schema": {
-              "minLength": 1,
               "type": "string"
             }
           },
@@ -29842,6 +29931,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -29906,6 +29996,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -29940,7 +30031,6 @@
             "name": "q",
             "required": false,
             "schema": {
-              "minLength": 1,
               "type": "string"
             }
           },
@@ -29966,6 +30056,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -30049,6 +30140,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -30072,7 +30164,6 @@
             "name": "q",
             "required": false,
             "schema": {
-              "minLength": 1,
               "type": "string"
             }
           },
@@ -30098,6 +30189,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -30278,6 +30370,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -30298,7 +30391,6 @@
             "name": "name",
             "required": false,
             "schema": {
-              "minLength": 1,
               "type": "string"
             }
           },
@@ -30323,7 +30415,6 @@
             "name": "qtype",
             "required": false,
             "schema": {
-              "minLength": 1,
               "type": "string"
             }
           },
@@ -30333,6 +30424,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -30781,6 +30873,7 @@
             "name": "fp",
             "required": true,
             "schema": {
+              "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
               "type": "string"
             }
           },
@@ -30840,6 +30933,7 @@
             "name": "fp",
             "required": true,
             "schema": {
+              "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$",
               "type": "string"
             }
           },
@@ -31041,6 +31135,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -32293,6 +32388,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -32385,6 +32481,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -32394,6 +32491,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -32589,6 +32687,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -32609,6 +32708,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -33889,6 +33989,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -35011,6 +35112,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -35031,6 +35133,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -36138,6 +36241,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -36222,6 +36326,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -36321,6 +36426,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -36403,6 +36509,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -37263,6 +37370,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -37281,6 +37389,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -37823,6 +37932,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -37968,6 +38078,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -37977,6 +38088,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -38108,6 +38220,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38237,6 +38350,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38246,6 +38360,7 @@
             "name": "bundle_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38365,6 +38480,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38374,6 +38490,7 @@
             "name": "bundle_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38493,6 +38610,7 @@
             "name": "base_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38502,6 +38620,7 @@
             "name": "bundle_revision",
             "required": false,
             "schema": {
+              "pattern": "^[0-9A-Fa-f]{32}$",
               "type": "string"
             }
           },
@@ -38995,6 +39114,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -39013,6 +39133,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -39073,6 +39194,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -39082,6 +39204,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -39153,6 +39276,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -39162,6 +39286,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -40356,6 +40481,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -40390,6 +40516,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           }
@@ -40444,6 +40571,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -40478,6 +40606,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -40565,6 +40694,7 @@
             "name": "from",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },
@@ -40583,6 +40713,7 @@
             "name": "to",
             "required": false,
             "schema": {
+              "format": "date-time",
               "type": "string"
             }
           },

@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::change::bundle_revision;
+use crate::config::layers::REVISION_PATTERN;
 use crate::config::model::{BundlePurpose, EntityKind, Model, ProfileDef};
 use crate::config::store::{self, Actor, Committed, Effects, Op, SaveOpts};
 use crate::config::{layers, profile_live};
@@ -45,11 +46,13 @@ pub struct TrialBundleQuery {
     /// The `revision` of the profile's resolved view (`GET /profiles/{id}/resolved`) the action
     /// was decided from. Refused with `409 intent_changed` unless the profile still has it. Left
     /// out, the profile check is unconditional.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
     pub base_revision: Option<String>,
     /// The `revision` of the trial bundle (`GET /bundles/{bundle}`) the action was decided from.
     /// Refused with `409 bundle_changed` unless the trial bundle still has it, so edits to the
     /// trial bundle made meanwhile aren't promoted, enforced or deleted unseen. Left out, the
     /// bundle check is unconditional.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
     pub bundle_revision: Option<String>,
     #[serde(flatten)]
     pub accept: AcceptQuery,

@@ -62,10 +62,12 @@ pub struct ControllerBody {
     pub pin_sha256: Option<String>,
     /// Seconds between periodic reads, 60 to 3600 (default 300).
     #[serde(default)]
+    #[schemars(range(min = MIN_REFRESH_S, max = MAX_REFRESH_S))]
     pub refresh_s: Option<u32>,
     /// How long after its read an assignment may grant access, 900 to 604800 seconds (default
     /// 86400), and at least twice `refresh_s`.
     #[serde(default)]
+    #[schemars(range(min = wire::MIN_MAX_AGE_S, max = wire::MAX_MAX_AGE_S))]
     pub max_age_s: Option<u64>,
 }
 

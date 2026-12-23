@@ -336,9 +336,11 @@ impl LogLookupTiming {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct LogQuery {
     /// Oldest event time (RFC 3339); default the retention window's start.
+    #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
     /// End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
     /// `range_not_retained` when at or before the retention window's start.
+    #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// An edge id (all or absent: every edge).
     pub edge: Option<String>,
@@ -742,9 +744,11 @@ pub struct LogTotals {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct LogTotalsQuery {
     /// Oldest event time (RFC 3339); default the retention window's start.
+    #[schemars(extend("format" = "date-time"))]
     pub from: Option<String>,
     /// End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
     /// `range_not_retained` when at or before the retention window's start.
+    #[schemars(extend("format" = "date-time"))]
     pub to: Option<String>,
     /// An edge id (all or absent: every edge).
     pub edge: Option<String>,

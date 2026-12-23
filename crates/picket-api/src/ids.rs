@@ -25,6 +25,10 @@ pub fn fingerprint_path(fp_hash: &[u8; 32]) -> String {
     URL_SAFE_NO_PAD.encode(fp_hash)
 }
 
+/// What [`parse_fingerprint_path`] takes, as the API's schema states it: 32 bytes are 43 digits,
+/// the last of which carries only 4 bits.
+pub const FINGERPRINT_PATH_PATTERN: &str = "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$";
+
 /// Parses the path form back into the hash.
 pub fn parse_fingerprint_path(path: &str) -> Option<[u8; 32]> {
     let bytes = URL_SAFE_NO_PAD.decode(path).ok()?;

@@ -149,10 +149,10 @@ pub struct ResultQuery {
     #[schemars(extend("enum" = ["secure", "insecure", "bogus", "indeterminate"]))]
     pub outcome: Option<String>,
     /// Filter to results for this exact DNS name (case-insensitive, trailing dot ignored).
-    #[schemars(length(min = 1, max = 255))]
+    #[schemars(length(max = 255))]
     pub name: Option<String>,
     /// Filter to results for this DNS query type (for example `A`, `AAAA`, `TXT`).
-    #[schemars(length(min = 1, max = 32))]
+    #[schemars(length(max = 32))]
     pub qtype: Option<String>,
     /// Match only validation results for this logged upstream `answer_id`.
     #[schemars(length(min = 1))]
