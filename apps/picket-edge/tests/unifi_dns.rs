@@ -2929,3 +2929,100 @@ async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
 
     env.r.shutdown().await;
 }
+
+/// What the edge logs on this thread.
+#[derive(Clone, Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Lines {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The edge's half of #1870: with its assignment expired it refuses DNS while core refuses its
+/// reads for core's unsynchronised clock, which it logs once however often it retries. Once core
+/// takes a read and issues the assignment again, DNS is answered.
+///
+/// On one thread, so the log lines of the edge's tasks reach this test's subscriber.
+#[tokio::test]
+async fn dns_returns_once_core_takes_a_read_it_refused_for_its_clock() {
+    use picket_unifi::testkit::{KEY, Server, Site};
+
+    let lines = Lines::default();
+    let l = lines.clone();
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || l.clone())
+            .finish(),
+    );
+    let warnings = || {
+        String::from_utf8_lossy(&lines.0.lock().unwrap())
+            .lines()
+            .filter(|l| l.contains("core's clock isn't synchronised"))
+            .count()
+    };
+    let controller = Server::start(
+        vec![Site {
+            id: "s1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            ..Default::default()
+        }],
+        Duration::ZERO,
+    )
+    .await;
+    let env = start().await;
+    let env = env
+        .restart_with(
+            |_| {},
+            |d| {
+                let mut t = tuning(d);
+                t.controller.tick = Duration::from_millis(50);
+                t.controller.min_gap = Duration::from_millis(50);
+                t.controller.retry = Duration::from_millis(50);
+                t
+            },
+        )
+        .await;
+    let edge = Arc::clone(env.edge());
+    edge.neighbours
+        .replace_on(&[("192.168.10.5".parse().unwrap(), mac(1), LAN)]);
+    assert!(wait_until(T, || env.core.edge_secrets_key().is_some()).await);
+    let sealed = env
+        .core
+        .seal_secrets(&env.core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+    let mut cfg = config(&env.up, None);
+    cfg["secrets"] = json!({"id": sealed});
+    cfg["unifi"]["controller"] = json!({
+        "generation": "g1", "url": controller.url(), "api_key": "${secret:unifi_key}",
+        "api_key_revision": "r1", "refresh_s": 300,
+        "pin_sha256": controller.leaf_sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    });
+
+    env.core.with(|s| s.clock_refusals = u32::MAX);
+    let a = assignment();
+    env.assign_with(&a, -1, cfg.clone()).await;
+    let ask = || env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "time.example");
+    let refusals = || u32::MAX - env.core.with(|s| s.clock_refusals);
+    assert!(
+        wait_until(T, || refusals() >= 3).await,
+        "reads are retried: {:?}",
+        edge.conditions.snapshot()
+    );
+    assert_eq!(ask().await, Heard::Refused);
+    assert_eq!(warnings(), 1, "said once in {} refusals", refusals());
+
+    env.core.with(|s| s.clock_refusals = 0);
+    assert!(wait_until(T, || env.core.with(|s| s.inventories.iter().any(|i| i.complete))).await);
+    assert_eq!(ask().await, Heard::Refused, "a read alone extends nothing");
+    env.assign_with(&a, 3600, cfg).await;
+    assert_eq!(ask().await, Heard::Answered);
+    env.r.shutdown().await;
+}

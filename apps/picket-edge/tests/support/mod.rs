@@ -181,6 +181,8 @@ pub struct MockState {
     pub inventories: Vec<picket_api::unifi::Inventory>,
     /// Answer the next complete reads as not stored (core kept the snapshot it had).
     pub keep_snapshot: u32,
+    /// Refuse the next reads as a core whose clock isn't synchronised does.
+    pub clock_refusals: u32,
     /// Topology batches it sent (`POST /v1/unifi/topology`, #729), acknowledged.
     pub topologies: Vec<picket_api::unifi::Topology>,
     /// Answer the next topology batches with 503.
@@ -744,6 +746,11 @@ async fn handle(
                 return Ok(resp(422, ""));
             }
             let mut s = st.lock().unwrap();
+            if s.clock_refusals > 0 {
+                s.clock_refusals -= 1;
+                let e = serde_json::json!({"error": {"code": picket_api::unifi::CLOCK_UNSYNCED}});
+                return Ok(resp(503, e.to_string()));
+            }
             let kept = inv.complete && s.keep_snapshot > 0;
             s.keep_snapshot -= u32::from(kept);
             let ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});

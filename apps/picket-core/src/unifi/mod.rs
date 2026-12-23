@@ -281,9 +281,26 @@ pub struct Runtime {
     kept: std::sync::Mutex<BTreeMap<String, (String, String)>>,
     /// The last [`known_devices`].
     known: std::sync::Mutex<Arc<KnownDevices>>,
+    /// The edges whose last read core refused because its own clock isn't synchronised.
+    clock_refused: std::sync::Mutex<BTreeSet<String>>,
 }
 
 impl Runtime {
+    fn note_clock_refusal(&self, edge: &str, refused: bool) {
+        if let Ok(mut s) = self.clock_refused.lock() {
+            if refused {
+                s.insert(edge.to_owned());
+            } else {
+                s.remove(edge);
+            }
+        }
+    }
+
+    /// Whether core refused `edge`'s last read because its own clock isn't synchronised.
+    pub fn clock_refused(&self, edge: &str) -> bool {
+        self.clock_refused.lock().is_ok_and(|s| s.contains(edge))
+    }
+
     /// The parsed body of `edge`'s snapshot `read_id`, parsing `body` only when it is a read not
     /// parsed before.
     fn parse(&self, edge: &str, read_id: &str, body: &str) -> Option<Arc<SiteInventory>> {

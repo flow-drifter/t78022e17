@@ -496,12 +496,19 @@ pub struct ConditionAlert {
     pub after_start: bool,
 }
 
+/// What to do about [`ConditionContext::core_clock`].
+const CORE_CLOCK_STEPS: &str = "Check time synchronisation on core's host (timedatectl). If it finds its time servers by name through this edge, \
+     it can't reach them while the edge refuses DNS: set at least one NTP server by IP address, or give the host a second DNS resolver. \
+     Setting the host's clock by hand to the correct time also lets core take the next controller read.";
+
 /// What an edge's condition alerts are built from besides the conditions: read before the
 /// writer transaction.
 struct ConditionContext {
     edge: String,
     name: String,
     settings: Arc<crate::settings::Snapshot>,
+    /// Core's unsynchronised clock keeps it from taking the edge's controller reads.
+    core_clock: bool,
 }
 
 fn condition_context(state: &AppState, edge: &str) -> ConditionContext {
@@ -509,6 +516,7 @@ fn condition_context(state: &AppState, edge: &str) -> ConditionContext {
         edge: edge.to_string(),
         name: state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_string()),
         settings: state.settings(),
+        core_clock: !state.clock.synced() && state.unifi.clock_refused(edge),
     }
 }
 
@@ -529,11 +537,18 @@ impl ConditionContext {
             if let Some(steps) = condition_steps(c, &self.settings.edge_dns) {
                 details["steps"] = Value::String(steps);
             }
+            let mut title = condition_title(c, &self.name);
+            if self.core_clock && c.kind == condition_kind::UNIFI_ASSIGNMENT {
+                title.push_str(
+                    ". Core can't take its controller reads because core's own clock isn't synchronised",
+                );
+                details["steps"] = Value::String(CORE_CLOCK_STEPS.into());
+            }
             let spec = RaiseSpec::new(
                 kind,
                 severity,
                 condition_key(kind, edge, c.key.as_deref()),
-                condition_title(c, &self.name),
+                title,
                 details,
             )
             .edge(edge);

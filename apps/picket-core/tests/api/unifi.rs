@@ -3445,38 +3445,175 @@ async fn fresh_controller_has_initial_grace_before_snapshot_expired() {
     );
 }
 
-/// Core refuses to date a read while its own clock is unsynchronised: `503 clock_unsynced` with a
-/// retry hint, nothing stored. The same read sent again once the clock is synchronised is stored.
+/// Core and the edge don't wait for each other after a long outage (#1870): core starts again on
+/// an unsynchronised clock, the assignment has expired, and the edge refuses the DNS core needs to
+/// find its time servers. A read whose synchronised clock agrees with core's renews the assignment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn inventory_waits_for_core_clock_sync_and_is_stored_when_sent_again() {
-    let (c, e1, _e2) = setup(json!({"refresh_s": 60, "max_age_s": 900})).await;
-    let mut body = read("r-clock", Timestamp::now(), true, "Emma");
-    body["generation"] = json!(generation(&c, &e1).await);
+async fn a_core_started_on_an_unsynced_clock_renews_an_expired_assignment() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, mut e1, _e2) = setup_at(json!({"refresh_s": 60, "max_age_s": 900}), &time).await;
+    post_read(&c, &e1, &read("r-before", time.now(), true, "Emma")).await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    let before = lease(&e1, None).await;
 
-    c.state.clock.pin(false);
-    let r = e1
-        .http
-        .post(e1.url(picket_api::edge_api::paths::UNIFI_INVENTORY))
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        r.headers().get("retry-after").and_then(|v| v.to_str().ok()),
-        Some("10")
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    time.advance(Duration::from_hours(46));
+    let opts = picket_core::run::StartOptions {
+        clock_synced: Some(false),
+        time: Some(time.clone()),
+        ..Default::default()
+    };
+    let c = common::start_core_in(dir, c.init.clone(), opts).await;
+    e1.port = c.info.edge.port();
+    let expired = lease(&e1, None).await;
+    assert_eq!(expired["expires_at"], before["expires_at"], "nothing renews it");
+    assert!(expired["expires_at"].as_i64().unwrap() < time.now().as_second());
+
+    let (_ws, _) = e1.session(hello("b1")).await;
+    let observed = time.now() - jiff::SignedDuration::from_secs(1);
+    let (st, v) = post_read(&c, &e1, &read("r-after", observed, true, "Emma")).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    until("the renewed lease", || async {
+        lease(&e1, None).await["read_id"] == "r-after"
+    })
+    .await;
+    let renewed = lease(&e1, None).await;
+    assert_eq!(renewed["observed_at"], observed.as_second());
+    assert_eq!(renewed["expires_at"], observed.as_second() + 900);
+    let a = assignment(&e1, renewed["id"].as_str().unwrap()).await;
+    assert!(
+        a["networks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "lan" && n["profile"] == "home"),
+        "{a}"
     );
-    let v: Value = r.json().await.unwrap();
-    assert_eq!(v["error"]["code"], "clock_unsynced", "{v}");
+    assert!(!c.state.clock.synced());
+}
+
+/// Core dates nothing on an unsynchronised clock that may be wrong: `503 clock_unsynced` with a
+/// retry hint, nothing stored. Within the skew it takes a read, dated no later than either clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsynced_core_refuses_reads_its_clock_disagrees_with() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({"refresh_s": 60, "max_age_s": 900}), &time).await;
+    c.state.clock.pin(false);
+    let at = |s: i64| time.now() + jiff::SignedDuration::from_secs(s);
+    let refused = async |path: &str, body: Value| {
+        let r = e1.http.post(e1.url(path)).json(&body).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()["retry-after"], "10");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["error"]["code"], picket_api::unifi::CLOCK_UNSYNCED, "{v}");
+    };
+    let g = generation(&c, &e1).await;
+    let of = |id: &str, at: Timestamp| {
+        let mut r = read(id, at, true, "Emma");
+        r["generation"] = json!(g);
+        r
+    };
+    let inventory = picket_api::edge_api::paths::UNIFI_INVENTORY;
+    refused(inventory, of("r-ahead", at(61))).await;
+    refused(inventory, of("r-behind", at(-61))).await;
+    // The edge doesn't vouch for its own clock either.
+    let mut both = of("r-both", at(0));
+    both["clock_synced"] = json!(false);
+    refused(inventory, both).await;
+    refused(picket_api::edge_api::paths::UNIFI_TOPOLOGY, json!({})).await;
     let status = edge_status(&c, &e1).await;
     assert_eq!(status["last_read"], Value::Null, "{status}");
+    assert!(e1.manifest(None).await.2["assignment"].is_null());
+
+    let observed = async |body: Value| {
+        let id = body["read_id"].clone();
+        let (st, v) = post_read_as(&e1, &body).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        until("the read's lease", || async {
+            lease(&e1, None).await["read_id"] == id
+        })
+        .await;
+        lease(&e1, None).await["observed_at"].as_i64().unwrap()
+    };
+    assert_eq!(
+        observed(of("r-60-behind", at(-60))).await,
+        at(-60).as_second(),
+        "by the edge's clock"
+    );
+    assert_eq!(
+        observed(of("r-60-ahead", at(60))).await,
+        at(0).as_second(),
+        "never after core's own time"
+    );
+
+    // Synchronised, core takes what it refused.
+    c.state.clock.pin(true);
+    time.step_wall(jiff::SignedDuration::from_secs(61));
+    assert_eq!(observed(of("r-ahead", at(0))).await, at(0).as_second());
+}
+
+/// A stored read dated ahead of an unsynchronised core may be the newer one, so it isn't replaced
+/// as it is once core knows its clock was set back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unsynced_core_never_replaces_a_read_dated_ahead_of_its_clock() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let (st, v) = post_read(&c, &e1, &read("r-newer", time.now(), true, "Emma")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    c.state.clock.pin(false);
+    time.step_wall(jiff::SignedDuration::from_secs(-61));
+    let late = read("r-older", time.now(), true, "Before");
+    let (st, v) = post_read(&c, &e1, &late).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(v["error"]["code"], picket_api::unifi::CLOCK_UNSYNCED, "{v}");
+    assert_eq!(edge_status(&c, &e1).await["site"]["read_id"], "r-newer");
 
     c.state.clock.pin(true);
-    let (st, v) = post_read_as(&e1, &body).await;
+    let (st, v) = post_read(&c, &e1, &late).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+}
+
+/// The alert that an edge refuses DNS names core's clock while that is why core takes no reads,
+/// and stops once core takes one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_assignment_alert_names_cores_unsynced_clock() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    c.state.clock.pin(false);
+    let mut h = hello("b1");
+    h["ts"] = json!(common::logs::ts(time.now()));
+    h["conditions"] = json!([{"kind": "unifi_assignment", "key": "expired",
+        "since": common::logs::ts(time.now() - jiff::SignedDuration::from_mins(5))}]);
+    let (_ws, _) = e1.session(h).await;
+    let key = format!("edge_unifi_assignment:{}:expired", e1.id);
+    let alert = async || c.state.alerts.get_by_key(&key).await.unwrap();
+    until("the alert", async || alert().await.is_some()).await;
+    let plain = alert().await.unwrap();
+    assert!(!plain.title.contains("core's own clock"), "{}", plain.title);
+
+    let far = time.now() + jiff::SignedDuration::from_hours(1);
+    let (st, _) = post_read(&c, &e1, &read("r-far", far, true, "Emma")).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let named = alert().await.unwrap();
+    assert!(
+        named.title.contains("core's own clock isn't synchronised"),
+        "{}",
+        named.title
+    );
+    assert!(
+        named.details["steps"].as_str().unwrap().contains("NTP server"),
+        "{}",
+        named.details
+    );
+
+    let (st, v) = post_read(&c, &e1, &read("r-near", time.now(), true, "Emma")).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let status = edge_status(&c, &e1).await;
-    assert_eq!(status["last_complete_read"]["read_id"], "r-clock", "{status}");
-    assert_eq!(status["site"]["read_id"], "r-clock", "{status}");
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert_eq!(alert().await.unwrap().title, plain.title);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

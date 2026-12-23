@@ -343,6 +343,8 @@ pub struct Worker {
     next_read: Option<Instant>,
     last_read: Option<Instant>,
     backoff: Duration,
+    /// Core refused the last read it answered because its own clock isn't synchronised.
+    clock_refused: bool,
     /// The last complete read.
     last: Option<Arc<Inventory>>,
     /// When `last` was read.
@@ -435,6 +437,7 @@ impl Worker {
             next_read: None,
             last_read: None,
             backoff: t.retry,
+            clock_refused: false,
             last: None,
             last_at: None,
             known_macs: HashSet::new(),
@@ -2031,9 +2034,20 @@ impl Worker {
         // Whether core took it, and whether it replaced the snapshot with it.
         let (sent, stored) = match body {
             Ok(body) => match core.post_unifi_inventory(body).await {
-                Ok(ack) => (true, ack.stored),
+                Ok(ack) => {
+                    self.clock_refused = false;
+                    (true, ack.stored)
+                }
                 Err(ClientError::Status(s @ (400 | 413))) => {
                     tracing::warn!("core refused the controller read ({s}); reading again later");
+                    (false, false)
+                }
+                // Said once, not on every retry: nothing else on the edge names the cause.
+                Err(e @ ClientError::CoreClock) if !self.clock_refused => {
+                    self.clock_refused = true;
+                    tracing::warn!(
+                        "core refused the controller read; it can't renew the UniFi assignment, and DNS is refused once that expires: {e}"
+                    );
                     (false, false)
                 }
                 Err(e) => {

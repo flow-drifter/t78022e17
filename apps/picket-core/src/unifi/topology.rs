@@ -80,6 +80,9 @@ pub async fn ingest(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    if !state.clock.synced() {
+        return super::ingest::clock_unsynced("topology");
+    }
     let t = match super::ingest::decode_upload(
         &state,
         &peer,
