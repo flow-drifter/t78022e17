@@ -533,7 +533,13 @@ impl Run<'_> {
             dir.remove(u).with_context(|| format!("can't delete {u}"))?;
         }
         dir.sync()?;
-        sd.daemon_reload()
+        sd.daemon_reload()?;
+        // systemd goes on listing a unit it had to kill as failed, though its file is gone. It
+        // fails for the units it has forgotten, which is what this is for.
+        let mut args = vec!["reset-failed"];
+        args.extend(self.found.units.iter().map(String::as_str));
+        self.sys.systemctl(&args)?;
+        Ok(())
     }
 
     fn delete_files(&self, say: &mut dyn FnMut(&str)) -> Result<()> {
