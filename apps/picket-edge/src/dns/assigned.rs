@@ -846,7 +846,8 @@ pub fn authorised_in(
 ///
 /// A network is awaited on a link that has no address yet (a link-local one names no network), and
 /// only while its gateway was in no table read so far: one that was is gone, not late. Where the
-/// addresses fit several networks (overlapping subnets), nothing tells which one is awaited.
+/// addresses fit several networks (overlapping subnets), nothing tells which one is awaited. One
+/// such link gives `None` for all: the others alone can't say what the device may use.
 pub(crate) fn with_awaited_networks(
     ifs: &Snapshot,
     seen: &SeenAddrs,
@@ -890,9 +891,9 @@ pub(crate) fn with_awaited_networks(
         if home.is_empty() {
             home = homes(was);
         }
-        let [nets] = &home[..] else { continue };
+        let [nets] = &home[..] else { return None };
         if nets.iter().any(|(gw, _)| seen.contains(gw)) {
-            continue;
+            return None;
         }
         let t = next.get_or_insert_with(|| Table::clone(table));
         for &(gw, net) in nets {
