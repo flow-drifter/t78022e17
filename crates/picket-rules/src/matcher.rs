@@ -1065,7 +1065,8 @@ impl BundleMatcher {
     }
 
     fn keyed_cands(&self, labels: &[&[u8]], text: &str, out: &mut Vec<Cand>) {
-        if self.keyed.is_empty() || labels.is_empty() {
+        let local = self.local.as_ref().map(|l| &l.patterns);
+        if labels.is_empty() || self.keyed.is_empty() && local.is_none_or(HashMap::is_empty) {
             return;
         }
         // Suffixes that include a label holding a `.` byte match no key (rules.md §3).
@@ -1086,8 +1087,7 @@ impl BundleMatcher {
                 }
             }
             // A feed-local exception pattern counts where a key can carry it.
-            let local = self.local.as_ref().and_then(|l| l.patterns.get(&key));
-            for (i, reach) in local.into_iter().flatten() {
+            for (i, reach) in local.and_then(|l| l.get(&key)).into_iter().flatten() {
                 if let Some(r) = self.rules.get(*i).filter(|_| reach.covers(labels, text)) {
                     out.push(Cand {
                         rule: *i,

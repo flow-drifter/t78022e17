@@ -597,6 +597,34 @@ fn an_ordinary_exception_covers_any_number_of_blocks() {
     }
 }
 
+/// An exception for an address counts in a bundle with no keyed rule.
+#[test]
+fn an_address_exception_with_no_keyed_rule() {
+    let purpose = BundlePurpose::Block;
+    let queries = ["192.0.2.7", "192.0.2.8"].map(|ip| Query::ip(ip.parse().unwrap()));
+    let mut failures = Vec::new();
+    for block in ["192.0.2.0/24", "192.0.2.6/31"] {
+        for exception in ["@@||192.0.2.7^|", "@@|192.0.2.7^|", "@@||192.0.2.7^"] {
+            let rules = [block.to_string(), exception.to_string()];
+            let parsed = parse_rules(&rules);
+            for (feeds, want) in [(["a", "a"], Outcome::Exception), (["a", "b"], Outcome::Block)] {
+                let m = BundleMatcher::by_feed(purpose, parsed.clone(), &feeds);
+                assert_eq!(reference_outcome(&m, &queries[0]), want, "{rules:?} {feeds:?}");
+                check_rules(
+                    "range",
+                    purpose,
+                    &rules,
+                    &parsed,
+                    Some(&feeds),
+                    &queries,
+                    &mut failures,
+                );
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Rules of two feeds with cancellations isolated: the compiled bundle decides as the reference,
 /// and some decisions differ from the same rules as one list.
 #[test]
