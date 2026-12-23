@@ -1990,3 +1990,43 @@ async fn warnings_name_only_feeds_whose_rule_the_bundle_holds() {
         assert_eq!(open().await, other, "build that ends them: {reference}");
     }
 }
+
+/// A warning about a name that only `literal_punycode` keeps, for an `xn--` label that IDNA rejects,
+/// stays open through builds and re-checks like any other, and ends when the feed drops the name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_warning_about_a_literal_punycode_name_stays_open() {
+    let c = core().await;
+    let name = "xn--2022kirazhesapavantajlari-1p5o.example.com";
+    manual_feed(&c, "rf", json!({})).await;
+    let literal = json!({"category": "security", "format_options": {"literal_punycode": true}});
+    manual_feed(&c, "bf", literal).await;
+    let reference = json!({"id": "rb", "name": "rb", "purpose": "reference", "feeds": [{"feed": "rf"}]});
+    put_entity(&c, "bundles", "rb", reference).await;
+    let block = |shard_keys: u64| json!({"id": "bb", "name": "bb", "max_shard_keys": shard_keys, "feeds": [{"feed": "bf"}]});
+    put_entity(&c, "bundles", "bb", block(1_000)).await;
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"safety_checks": {"security": ["rb"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    save(&c, "bf", &format!("||{name}^\n||kept.test^\n")).await;
+    build(&c, "bb").await.unwrap();
+    let open = async || -> Vec<String> {
+        idle(&c).await;
+        let found = open_findings(&c).await;
+        found.into_iter().map(|(_, value, ..)| value).collect()
+    };
+    assert!(open().await.is_empty());
+    // The reference bundle's own change checks the block bundle again.
+    save(&c, "rf", "||example.com^\n").await;
+    build(&c, "rb").await;
+    assert_eq!(open().await, [name], "a re-check");
+    // A full build, and the check of the open warnings after it.
+    put_entity(&c, "bundles", "bb", block(2_000)).await;
+    build(&c, "bb").await.unwrap();
+    assert_eq!(open().await, [name], "a full build");
+    save(&c, "bf", "||kept.test^\n").await;
+    build(&c, "bb").await.unwrap();
+    assert!(open().await.is_empty(), "the feed dropped it");
+}

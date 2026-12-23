@@ -3137,14 +3137,12 @@ impl ListedModes {
     }
 }
 
-/// The key a warning's value has as a name: a name's, or a single IPv4 address's text.
+/// The key a warning's value has as a name: a name's, or an IPv4 address's text. A name's value is its
+/// stored key turned round, so it isn't read as rule text, which refuses a name that `literal_punycode`
+/// keeps.
 fn value_key(value: &str) -> Option<String> {
-    let name = picket_rules::RuleName::parse(value).ok().map(|n| n.reversed());
-    name.or_else(|| {
-        IpRange::from_text(value)
-            .filter(|r| r.v4 && r.first == r.last)
-            .map(|_| reverse_dotted(value))
-    })
+    let key = reverse_dotted(value);
+    picket_rules::RuleName::from_reversed(&key).is_ok().then_some(key)
 }
 
 /// Which match modes `feed` supports for `value` with a block the build compiles: `keyed` (`Name` /
