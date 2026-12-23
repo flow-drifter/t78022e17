@@ -1277,6 +1277,7 @@ async fn replay_chunk(
             let seed = picket_bundle::hash::bundle_hash_seed(&spec2.id);
             let view = super::source::View::new(&entries, &spec2, &runs);
             let local = view.local_exceptions(c, &mut 0)?.map(|(l, _)| l);
+            let entities = super::compile::EntityCut::of(&view, c)?;
             let mut out = Vec::with_capacity(keys.len());
             for (name, n) in keys {
                 let mut labels: Vec<&str> = name.trim_end_matches('.').split('.').collect();
@@ -1285,7 +1286,17 @@ async fn replay_chunk(
                 let mut bad = 0u64;
                 let rows = view.key_rules(c, &rev, &mut bad)?;
                 let standing = super::compile::standing(local.as_ref(), &rows);
-                if standing.rows.is_empty() {
+                // What the build compiles of them: not the rules past the cap on entities, though
+                // their feeds' tiers count.
+                let past = entities.left_out(spec2.purpose, &rows);
+                let kept: Vec<Row> = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !past.contains(i))
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                let kept = super::compile::standing(local.as_ref(), &kept);
+                if kept.rows.is_empty() {
                     out.push((name, n, None, false));
                     continue;
                 }
@@ -1295,7 +1306,7 @@ async fn replay_chunk(
                     .filter_map(|r| tiers.get(r.feed.as_str()).copied())
                     .max_by_key(|t| tier_rank(*t))
                     .unwrap_or(Tier::Hot);
-                let tier = if standing.plain { hottest } else { Tier::Hot };
+                let tier = if kept.plain { hottest } else { Tier::Hot };
                 let is_cold = match tier {
                     Tier::Hot => false,
                     Tier::Cold => true,
