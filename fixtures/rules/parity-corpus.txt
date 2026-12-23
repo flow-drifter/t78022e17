@@ -624,11 +624,18 @@ r ||ads.comment.test^ # note
 r @@||ok.ads.comment.test^	# note
 r /^ad[0-9]+\.comment\.test$/ # see a/b
 r /banner.comment. # https://example.com/help
+r ||ads.note.test^	!-- see example.org##.ad
+r @@||ok.ads.note.test^ !-- note
+r ||glued.note.test^!-- note
 e comment.example none
 e ads.comment.test block
 e ok.ads.comment.test exception
 e ad1.comment.test block
 e banner.comment.test block
+e ads.note.test block
+e www.ads.note.test block
+e ok.ads.note.test exception
+e glued.note.test none
 
 = an address or a CIDR block by itself is exactly those addresses (picket)
 r 77.83.39.188
@@ -660,7 +667,7 @@ r -banner.
 e x_ad_1.example.com block
 e top-banner.example.com block
 
-= a hostname with stars by itself is that hostname, each star inside its label (picket)
+= a hostname with stars by itself is that hostname (picket)
 r ad*.bigmir.net
 r tags.*.greylabeldelivery.com
 e ad1.bigmir.net block
@@ -669,7 +676,9 @@ e www.ad1.bigmir.net none
 e ad.x.bigmir.net none
 e ad1.bigmir.net.evil.net none
 e tags.eu.greylabeldelivery.com block
-e tags.eu.x.greylabeldelivery.com none
+e tags.eu.x.greylabeldelivery.com block
+e tags.greylabeldelivery.com none
+e tags.eu.x.greylabeldelivery.com.evil.net none
 
 = *.name by itself is what is below that name (picket)
 r *.exaapi.com

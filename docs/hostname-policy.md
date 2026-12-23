@@ -79,10 +79,11 @@ and are no parse errors, however many there are.
 | Star | Stands for | Example |
 |---|---|---|
 | Inside a label | any text of that label, or none | `ad*.bigmir.net` matches `ad.bigmir.net` and `ad1.bigmir.net`, not `bad1.bigmir.net` or `ad.x.bigmir.net` |
-| A whole label | exactly one label | `ad.*.tbn.ru` matches `ad.x.tbn.ru`, not `ad.x.y.tbn.ru` |
+| A whole label | one label or more | `ad.*.tbn.ru` matches `ad.x.tbn.ru` and `ad.x.y.tbn.ru`, not `ad.tbn.ru` |
 
 - `domains_as` applies as to a bare name: `www.ad1.bigmir.net` matches only with `subdomains`. A glob
-  that may match a public suffix itself (`c*.uk` matches `co.uk`) never covers what is below.
+  that may match a public suffix itself (`c*.uk` matches `co.uk`, `pvt.*.us` matches `pvt.k12.ma.us`)
+  never covers what is below.
 - It must be a hostname from end to end, start with text, and have a fixed ending in a known public
   suffix. Other text with a star keeps its Adblock meaning in an Adblock list and is an unreadable
   line in a Plain one: `*-ad.sm.cn*`, `*-ad.sm.cn`, `*norgeskosalg.`, `.histats.*.js`, `lurkmore.*`,
@@ -164,6 +165,10 @@ Lines that start with `//` are comments in Plain and Hosts lists, a commented-ou
 network rule or a regex that starts so (`//t100.ru^$third-party`, `//cdn.example.com/ads.js`) is not: it
 counts as an unreadable line there, so the parse-error gate still refuses a list in the wrong
 format. In Adblock lists such lines are the rules they were.
+
+In an Adblock list a rule for a whole name may end with a note after `!--`:
+`||example.com^ !-- not sure about this one` is `||example.com^`. So may `@@||example.com^`, and either
+with `$important`. Other rules take only `#` comments, with a space before the `#`.
 
 Strict mode checks the original Unicode spelling for NFC and the RFC 5892 character and
 context rules, using the Unicode 17 IDNA2008 derived properties. It accepts ordinary ASCII

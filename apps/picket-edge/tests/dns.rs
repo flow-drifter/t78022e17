@@ -605,6 +605,43 @@ async fn response_checks_cname_ipv4_mapped_and_svcb_hints() {
     env.shutdown().await;
 }
 
+/// A star that is a whole label holds a customer's whole domain, so a site whose CNAME leads to
+/// such a name is stopped too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_label_star_blocks_cname_targets_of_several_labels() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+        let target = match m.qname.as_str() {
+            "tags.shop.example" => "tags.shop.example.delivery.com",
+            _ => "web.shop.example.delivery.com",
+        };
+        Act::Answer(Ans::records(vec![
+            cname(&m.qname, target, 60),
+            a(target, "198.51.100.7", 60),
+        ]))
+    })
+    .await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["site"]);
+    let env = start(cfg, |_| {}).await;
+    let b = bundle_read(
+        "site",
+        BundlePurpose::Block,
+        &["tags.*.delivery.com"],
+        picket_rules::formats::Format::Plain,
+        Default::default(),
+    );
+    set_bundles(env.edge(), vec![("site", b)]);
+    for (name, blocked) in [("tags.shop.example", true), ("www.shop.example", false)] {
+        let m = udp_q(env.dns(), &Q::new(name, 1)).await;
+        assert_eq!(m.ede_codes().contains(&15), blocked, "{name}");
+        if !blocked {
+            assert_eq!(m.rcode, 0, "{name}");
+            assert_eq!(m.ips(), ["198.51.100.7".parse::<std::net::IpAddr>().unwrap()]);
+        }
+    }
+    env.shutdown().await;
+}
+
 /// `||cloudflare.net^$important,all` in a feed that blocks `$all` rules in DNS also stops an
 /// unrelated site whose CNAME leads below that name, for A and CNAME questions alike. In a feed that
 /// leaves them to browsers it stops nothing.

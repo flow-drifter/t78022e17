@@ -44,7 +44,27 @@ Those names hardly meet globs, so the changed lines were also compared on every 
 
 **One line loses names it was meant for.** `tags.*.greylabeldelivery.com` accounts for 170 of the 214:
 its real names hold whole domains (`tags.seek.com.greylabeldelivery.com`), and a star that is a whole
-label is one label. Another feed of the mix lists them all by name.
+label was one label. Another feed of the mix lists them all by name.
+
+## A whole-label star as several labels
+
+Since #1757 a star that is a whole label stands for one label or more. Measured on 114 public lists
+of 2026-12-23 against 250.6 million Common Crawl hostnames, six top lists, the hostnames in the lists
+themselves and about 1.2 million passive DNS names (at most 50,000 for one domain), with `exact`:
+
+| | Names |
+| --- | ---: |
+| New matches | 356 |
+| Of those, `tags.*.greylabeldelivery.com` | 315 |
+| Of those, blocked by no other rule of the 114 lists | 24 |
+| More, if a star inside a label crossed dots too | 221 |
+
+- 45 lines have such a star, all in one list. Their pattern cost rises from 367,776 to 407,010 bytes.
+- Stars inside a label stay there: `mkt*3.com` would match `mkt.163.com`, and `a*.api.bbc.co.uk` 95 more
+  hosts.
+- With `subdomains`, `reklama.*.ru` and `top100.*.ru` no longer cover what is below their matches,
+  since a longer match may be a public suffix (`*.hosting.myjino.ru`). That loses 41 of the names
+  (`www.reklama.tomsk.ru`). With `exact`, as that list is read by default, none.
 
 ## Not measured
 

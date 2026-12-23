@@ -12,6 +12,13 @@ before a regex rule's closing `/` (the first unescaped `/` outside `[…]`:
 `/[ #a-z]+\.example/`). The corpus group "a network rule may end with a comment (picket)" checks
 it.
 
+A `!--` note after a hostname rule is no part of it either: `||x.example^ !-- note` is `||x.example^`.
+This holds for `||host^` and `@@||host^` only, with `$important` or not, where the host is a dotted
+ASCII name. The marker needs a space or tab before it, and a space, a tab or the end of the line after
+it. urlfilter reads the note as part of the pattern, which then matches no name, and so does Picket
+where the line is no such rule or the marker another (`||ads*.example^ !-- note`,
+`||x.example^!-- note`, `||x.example^ !--- note`).
+
 Picket deliberately validates literal A-labels with the same UTS 46 policy as Unicode feed text.
 Urlfilter’s eight-byte minimum misclassifies short valid labels such as `xn--9ca` (é). Picket
 classifies valid short literals as names. A block of an ASCII name with an invalid encoding is skipped
@@ -32,8 +39,8 @@ others (the corpus groups marked `(picket)` check them):
   public suffix below which its registrable domain is a host name, so parts of URLs (`_ad.png`,
   `-ads.js`, `-728x90-`) stay text.
 - A hostname with stars by itself (`ad*.bigmir.net`, `ad.*.tbn.ru`) is that hostname: both ends are
-  anchored, a star inside a label stays in it, and a label that is only a star is one label. It has to
-  start with text and have a fixed ending in a known public suffix, so `*-ad.sm.cn*`,
+  anchored, a star inside a label stays in it, and a label that is only a star is one label or more. It has
+  to start with text and have a fixed ending in a known public suffix, so `*-ad.sm.cn*`,
   `*norgeskosalg.`, `.histats.*.js`, `lurkmore.*` and `10.10.34.*` stay patterns, as do all lines with
   Adblock syntax (`ad*.bigmir.net^`, `||ad*.bigmir.net^`, options other than `$badfilter`).
   `*.exaapi.com` by itself is every name below `exaapi.com`, as `*.exaapi.com^` is.
@@ -306,6 +313,10 @@ On 2026-12-04, `live-parity.sh` with golibs v0.35.21 matched all 92,213 decision
 metric. The response comparison passed and the 40,000 Go regexes produced zero mismatches.
 All 55,852 queries across the five lists in snapshot `d4f2d526833303df` agreed. Regenerating
 all three expectation tables produced the same SHA-256 digests.
+
+Run of `urlfilter_parity` and `response_parity` with the oracle on 2026-12-23 (parser version 5): main
+92,220 / 92,220, normalisation 84 of 141 with exactly the listed deviations, and the response phase
+without a mismatch. The top lists were not compared.
 
 Live run on 2026-12-22 (parser version 4, top-lists snapshot `ce2b5ca20e5f705a`): main 92,220 /
 92,220, normalisation 81 of 135 with exactly the listed deviations, the response phase and the Go
