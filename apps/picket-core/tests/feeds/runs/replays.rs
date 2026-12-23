@@ -1529,6 +1529,46 @@ async fn every_option_that_widens_a_read_waits_in_both_roles() {
     }
 }
 
+/// Address rules that match names as well (`||192.0.2.1` also `192.0.2.1.example.org`) count in a
+/// lookup exclusion like names: keeping them waits for approval. A plain address matches no name.
+#[tokio::test(flavor = "multi_thread")]
+async fn address_rules_that_match_names_wait_in_a_lookup_exclusion() {
+    let (srv, body) = list_server().await;
+    let c = core_with(Some(&srv), None).await;
+    let def = |ip: &str| {
+        let mut f = aggregate("f");
+        f["format"] = json!("adblock");
+        f["modes"]["ip"] = json!({"mode": ip});
+        f
+    };
+    *body.lock().unwrap() = "||192.0.2.1\n||192.0.2.2^\n192.0.2.3\n||kept.example^\n".into();
+    create_feed(&c, def("drop")).await;
+    first_run(&c, "f").await;
+    put_bundle(&c, "skip", "block", &["f"]).await;
+    let lookup = json!({"id": "lp", "name": "lp", "module": "http_json",
+        "config": {"url": "https://x/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+        "scope": {"exclude_bundles": ["skip"]}});
+    common::bundles::put_entity(&c, "lookup-providers", "lp", lookup).await;
+    common::settled(&c).await;
+    let before = open(&c, "f");
+    update_feed(&c, "f", def("replace")).await;
+    let held = replayed(&c, "f").await;
+    let changes = &held["parse"]["replay"];
+    assert_eq!(
+        (&held["status"], &held["gate"], &changes["widened"]),
+        (&json!("held"), &json!("parser_scope"), &json!(2)),
+        "{held}"
+    );
+    assert_eq!(changes["scope"]["excludes"], json!(["dns", "ip"]));
+    assert_eq!(open(&c, "f"), before);
+    let (code, answer) = parser_replay(&c, "f", json!({"approve": held["id"]})).await;
+    assert_eq!(code, StatusCode::OK, "{answer}");
+    wait_until("the approved edit", || async {
+        open(&c, "f").len() == before.len() + 3 && !c.state.feeds.is_busy("f")
+    })
+    .await;
+}
+
 /// A feed whose `$all` rules block in DNS too is asked about where it joins what lets through,
 /// whether the option or the attachment comes last; without the option nothing is asked.
 #[tokio::test(flavor = "multi_thread")]

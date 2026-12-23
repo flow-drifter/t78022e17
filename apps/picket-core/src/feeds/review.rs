@@ -40,9 +40,15 @@ impl Scope {
             let spec = crate::compiler::spec::Spec::of(def, model);
             let Some(member) = spec.member(feed) else { continue };
             // A block bundle can be a lookup exclusion too; in an allow bundle every rule counts.
-            let excludes =
-                excluded(&def.id) && member.takes(RuleType::Dns) && def.purpose != BundlePurpose::Allow;
-            out.excludes |= excludes;
+            let named: Vec<String> = match excluded(&def.id) && def.purpose != BundlePurpose::Allow {
+                true => spec.compiled_types(member),
+                false => vec![],
+            }
+            .iter()
+            .map(|t| t.as_str().to_string())
+            .collect();
+            let excludes = !named.is_empty();
+            out.excludes.extend(named);
             let types = match def.purpose {
                 BundlePurpose::Allow => &mut out.allows,
                 BundlePurpose::Block if parser => &mut out.blocks,
@@ -59,7 +65,7 @@ impl Scope {
             }
         }
         out.bundles.extend(blocks);
-        for types in [&mut out.allows, &mut out.blocks] {
+        for types in [&mut out.allows, &mut out.blocks, &mut out.excludes] {
             types.sort();
             types.dedup();
         }
@@ -79,7 +85,7 @@ impl Scope {
 
     /// True when some change of the feed could let more through.
     pub fn any(&self) -> bool {
-        self.excludes || !self.allows.is_empty() || !self.blocks.is_empty()
+        !(self.allows.is_empty() && self.blocks.is_empty() && self.excludes.is_empty())
     }
 
     /// True when adding (`added`) or closing `rec` lets more through.
@@ -104,7 +110,8 @@ impl Scope {
                     true => opens == added,
                     false => cancels != added,
                 };
-            let excludes = self.excludes && rec.rule_type == RuleType::Dns && opens != added;
+            // Only names are looked up, and a plain address or range matches none.
+            let excludes = holds(&self.excludes) && rec.kind != Kind::IpRange && opens != added;
             let blocks = holds(&self.blocks) && (exception || cancels) && opens == added;
             allows || excludes || blocks
         };
@@ -228,7 +235,7 @@ mod tests {
         Scope {
             allows: dns(allows),
             blocks: dns(blocks),
-            excludes,
+            excludes: dns(excludes),
             bundles: vec![],
         }
     }
@@ -286,6 +293,24 @@ mod tests {
         assert!(lists.widened_by(&cancel("||a.example/x$script,badfilter"), true));
         assert!(lists.widened_by(&cancel("@@||a.example/x$badfilter"), false));
         assert_eq!(widened(&Scope::default()), [never; 4]);
+        let ips = Scope {
+            excludes: vec!["ip".into()],
+            ..Scope::default()
+        };
+        for (kind, key, names) in [
+            (Kind::IpLiteral, "192.0.2.1", true),
+            (Kind::Pattern, "||192.0.2.1", true),
+            (Kind::IpRange, "192.0.2.1", false),
+        ] {
+            let address = Rec {
+                rule_type: RuleType::Ip,
+                kind,
+                key: key.into(),
+                ..block.clone()
+            };
+            assert_eq!(ips.widened_by(&address, true), names, "{key}");
+            assert!(!scope(false, false, true).widened_by(&address, true));
+        }
     }
 
     #[test]
@@ -312,8 +337,8 @@ mod tests {
         let blocks = Scope::of(&model, "f", true);
         assert!(!Scope::of(&model, "f", false).any());
         assert_eq!(
-            (&blocks.blocks[..], blocks.excludes),
-            (&["dns".to_string()][..], false)
+            (&blocks.blocks[..], &blocks.excludes[..]),
+            (&["dns".to_string()][..], &[][..])
         );
         let mut profile = ProfileDef::default();
         profile
@@ -327,12 +352,12 @@ mod tests {
         assert_eq!(
             Scope::of(&model, "f", true),
             Scope {
-                excludes: true,
+                excludes: vec!["dns".into()],
                 ..blocks
             }
         );
         let edited = Scope::of(&model, "f", false);
-        assert!(edited.excludes && edited.blocks.is_empty() && edited.bundles == ["b"]);
+        assert!(edited.excludes == ["dns"] && edited.blocks.is_empty() && edited.bundles == ["b"]);
         assert_eq!(Scope::of(&model, "g", true), Scope::default());
     }
 

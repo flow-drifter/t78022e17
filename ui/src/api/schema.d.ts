@@ -9166,9 +9166,10 @@ export type ReplayScope = {
      */
     bundles?: Array<string>;
     /**
-     * A lookup exclusion holds the feed: a name its rules match is not looked up.
+     * The rule types a lookup exclusion takes: a name such a rule matches is not looked up. `ip`
+     * counts for the address rules that match names too (`||192.0.2.1^`).
      */
-    excludes?: boolean;
+    excludes?: Array<string>;
 };
 
 /**

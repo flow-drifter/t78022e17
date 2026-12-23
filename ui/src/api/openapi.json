@@ -19761,9 +19761,12 @@
             "type": "array"
           },
           "excludes": {
-            "default": false,
-            "description": "A lookup exclusion holds the feed: a name its rules match is not looked up.",
-            "type": "boolean"
+            "default": [],
+            "description": "The rule types a lookup exclusion takes: a name such a rule matches is not looked up. `ip`\ncounts for the address rules that match names too (`||192.0.2.1^`).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -19791,7 +19794,7 @@
               "allows": [],
               "blocks": [],
               "bundles": [],
-              "excludes": false
+              "excludes": []
             },
             "description": "What `widened` was judged by."
           },
