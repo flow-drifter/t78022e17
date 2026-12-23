@@ -6,7 +6,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{
@@ -15,6 +15,7 @@ use picket_unifi::ledger::{
 };
 
 use crate::check::{is_reserved_state_or_lock_path, remove_public_status_file};
+use crate::command::system_command;
 use crate::config::{
     DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_UBNTHAL_SYSTEM_INFO, Role, verify_ap_model_supported,
 };
@@ -311,7 +312,7 @@ fn enable_and_refresh_units_with(
 }
 
 fn run_systemctl_status(args: &[&str]) -> Result<()> {
-    let out = Command::new("systemctl")
+    let out = system_command("systemctl")
         .args(args)
         .stdout(Stdio::inherit())
         .output()

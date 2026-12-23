@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 
+use crate::command::system_command;
 use crate::csp::MANAGED_HEADER;
 
 pub const DEFAULT_MODPROBE_DIR: &str = "/etc/modprobe.d";
@@ -241,7 +242,7 @@ fn is_no_such_device_error(detail: &str) -> bool {
 
 impl BluetoothControl for SystemBluetooth {
     fn active_services(&self) -> Result<Vec<String>> {
-        let out = match Command::new("systemctl")
+        let out = match system_command("systemctl")
             .args([
                 "list-units",
                 "--type=service",
@@ -278,7 +279,7 @@ impl BluetoothControl for SystemBluetooth {
         if !is_managed_bluetooth_service(unit) {
             bail!("refusing to stop unexpected systemd unit {unit:?}");
         }
-        let out = Command::new("systemctl")
+        let out = system_command("systemctl")
             .args(["stop", unit])
             .stdin(Stdio::null())
             .output()
@@ -290,7 +291,7 @@ impl BluetoothControl for SystemBluetooth {
         // exit non-zero if the HCI device was already removed before the service was stopped.
         // If the unit is no longer active, clear the failed state so `systemctl --failed` stays clean.
         if unit.starts_with("bluetooth-controller@") {
-            let inactive = Command::new("systemctl")
+            let inactive = system_command("systemctl")
                 .args(["is-active", "--quiet", unit])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -299,7 +300,7 @@ impl BluetoothControl for SystemBluetooth {
                 .is_ok_and(|s| !s.success());
             if inactive {
                 drop(
-                    Command::new("systemctl")
+                    system_command("systemctl")
                         .args(["reset-failed", unit])
                         .stdin(Stdio::null())
                         .stdout(Stdio::null())
@@ -320,7 +321,7 @@ impl BluetoothControl for SystemBluetooth {
         if fs::symlink_metadata(DEFAULT_UDEV_CONTROL_SOCKET).is_err() {
             return Ok(());
         }
-        let out = match Command::new("udevadm")
+        let out = match system_command("udevadm")
             .args(["control", "--reload-rules"])
             .stdin(Stdio::null())
             .output()
@@ -343,7 +344,7 @@ impl BluetoothControl for SystemBluetooth {
         if !BLUETOOTH_KERNEL_MODULES.contains(&module) {
             bail!("refusing to unload non-Bluetooth kernel module {module:?}");
         }
-        let out = Command::new("rmmod")
+        let out = system_command("rmmod")
             .arg(module)
             .stdin(Stdio::null())
             .output()
@@ -362,7 +363,7 @@ impl BluetoothControl for SystemBluetooth {
         let Some(idx) = parse_hci_index(hci) else {
             bail!("invalid Bluetooth HCI adapter name: {hci:?}");
         };
-        match Command::new("hciconfig").arg(hci).stdin(Stdio::null()).output() {
+        match system_command("hciconfig").arg(hci).stdin(Stdio::null()).output() {
             Ok(out) if out.status.success() => {
                 Ok(parse_hciconfig_is_up(&String::from_utf8_lossy(&out.stdout)))
             }
@@ -375,7 +376,7 @@ impl BluetoothControl for SystemBluetooth {
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let idx_arg = idx.to_string();
-                let out = Command::new("btmgmt")
+                let out = system_command("btmgmt")
                     .args(["--index", &idx_arg, "info"])
                     .stdin(Stdio::null())
                     .output()
@@ -402,7 +403,7 @@ impl BluetoothControl for SystemBluetooth {
         let Some(idx) = parse_hci_index(hci) else {
             bail!("invalid Bluetooth HCI adapter name: {hci:?}");
         };
-        match Command::new("hciconfig")
+        match system_command("hciconfig")
             .args([hci, "down"])
             .stdin(Stdio::null())
             .output()
@@ -417,7 +418,7 @@ impl BluetoothControl for SystemBluetooth {
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 let idx_arg = idx.to_string();
-                let out = Command::new("btmgmt")
+                let out = system_command("btmgmt")
                     .args(["--index", &idx_arg, "power", "off"])
                     .stdin(Stdio::null())
                     .output()

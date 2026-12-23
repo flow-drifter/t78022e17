@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net};
 use picket_unifi::ledger::{ResourceKind, StateLedger};
 
+use crate::command::system_command;
 use crate::config::{GuardConfig, Mode, Proto, ResolvedUids, iface_pattern_matches};
 use crate::state::{
     ControllerLock, acquire_controller_lock, forget_snat_targets, load_ledger, try_acquire_controller_lock,
@@ -323,7 +324,7 @@ pub fn build_atomic_restore(
 }
 
 fn run_cmd(bin: &str, args: &[&str], stdin_data: Option<&str>) -> Result<std::process::Output> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = system_command(bin);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin_data.is_some() {
         cmd.stdin(Stdio::piped());

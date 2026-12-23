@@ -3,7 +3,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{
@@ -18,6 +18,7 @@ use crate::bluetooth::{
     render_bluetooth_systemd_dropin, render_modprobe_bluetooth_conf, render_udev_bluetooth_rules,
     udev_bluetooth_path, verify_bluetooth_runtime,
 };
+use crate::command::system_command;
 use crate::config::{
     ConsoleBadgeConfig, ConsoleCspConfig, DEFAULT_CONSOLE_BADGE_JS_PATH, DEFAULT_PUBLIC_STATUS_FILE,
     DEFAULT_SYSTEMD_DIR, DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig,
@@ -145,7 +146,7 @@ pub struct SystemSystemd;
 
 impl SystemdControl for SystemSystemd {
     fn version(&self) -> Result<u32> {
-        let out = Command::new("systemctl")
+        let out = system_command("systemctl")
             .arg("--version")
             .stdin(Stdio::null())
             .output()
@@ -160,7 +161,7 @@ impl SystemdControl for SystemSystemd {
     }
 
     fn daemon_reload(&self) -> Result<()> {
-        let out = Command::new("systemctl")
+        let out = system_command("systemctl")
             .arg("daemon-reload")
             .stdin(Stdio::null())
             .output()
@@ -182,7 +183,7 @@ pub struct SystemSyslogNg;
 
 impl SyslogNgControl for SystemSyslogNg {
     fn is_running(&self) -> bool {
-        Command::new("systemctl")
+        system_command("systemctl")
             .args(["is-active", "--quiet", "syslog-ng.service"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -192,7 +193,7 @@ impl SyslogNgControl for SystemSyslogNg {
     }
 
     fn test_config(&self) -> Result<()> {
-        let out = Command::new("syslog-ng")
+        let out = system_command("syslog-ng")
             .arg("--syntax-only")
             .stdin(Stdio::null())
             .output()
@@ -214,7 +215,7 @@ impl SyslogNgControl for SystemSyslogNg {
         // Reload directly via syslog-ng-ctl rather than `systemctl reload syslog-ng.service`:
         // `picket-unifi-guard-files.service` declares `Before=syslog-ng.service`, so queueing a
         // synchronous systemd reload job from inside `apply-files` deadlocks the systemd job queue.
-        let out = Command::new("syslog-ng-ctl")
+        let out = system_command("syslog-ng-ctl")
             .arg("reload")
             .stdin(Stdio::null())
             .output()
