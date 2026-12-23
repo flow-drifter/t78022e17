@@ -40,6 +40,7 @@ use picket_api::logs::{BundleVersion, ColdShardVersion, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
 use picket_rules::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
+use picket_rules::badfilter::cancels;
 use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
 use picket_rules::matcher::{PatternRegex, RegexProvider};
@@ -952,6 +953,15 @@ impl CandKey {
 /// A version's exceptions by feed; `None`: its feeds act as one list.
 type CachedLocal = Option<Arc<LocalByFeed>>;
 
+/// What of one feed can lift its own blocks of a value ([`ReplayCaches::lifting`]).
+pub struct Lifting {
+    /// The exceptions that match the value, less those with conditions, which no block carries
+    /// (`docs/decisions/0310-feed-local-exceptions.md`), with the `$badfilter` rules on them.
+    pub exceptions: Vec<Row>,
+    /// The other `$badfilter` rules, some of which may be on a block.
+    pub badfilters: Vec<Row>,
+}
+
 /// Replay's caches, shared by every analysis batch, with the entry store its rules come from.
 pub struct ReplayCaches {
     /// The feed entries replay and retro-match read.
@@ -1237,6 +1247,72 @@ impl ReplayCaches {
         badfilters.retain(|b| b.rule.adguard_pattern().is_some_and(|p| written.contains(p)));
         hit.append(&mut badfilters);
         Ok((hit, over_cap))
+    }
+
+    /// The [`Lifting`] rules of `feed` at `run` for `value`. Adds one to `work` per lookup, per rule
+    /// read and per pattern tested.
+    pub fn lifting(
+        &self,
+        c: &Connection,
+        feed: &str,
+        run: i64,
+        value: &Value,
+        work: &mut usize,
+    ) -> Result<Lifting> {
+        let member = Member {
+            feed: feed.to_string(),
+            position: 0,
+            types: vec![RuleType::Dns, RuleType::Ip],
+            tier: Tier::Hot,
+            downloaded: false,
+        };
+        let spec = Spec {
+            id: String::new(),
+            purpose: BundlePurpose::Block,
+            members: vec![member],
+            max_shard_keys: 0,
+            hot_max_mib: None,
+            pattern_budget: picket_bundle::patterns::DEFAULT_BUDGET,
+            def_hash: String::new(),
+        };
+        let runs = Runs::from([(feed.to_string(), run)]);
+        let view = View::new(&self.entries, &spec, &runs);
+        let (mut out, mut bad) = (Vec::new(), 0u64);
+        for key in value_keys(value) {
+            out.extend(view.key_rules(c, &key, &mut bad)?);
+            *work = work.saturating_add(1);
+        }
+        if let Value::Ip(ip) = value {
+            out.extend(ip_rules_covering(c, &self.entries, &spec, &runs, *ip, &mut bad)?);
+            *work = work.saturating_add(1);
+        }
+        *work = work.saturating_add(out.len());
+        let text = value_text(value);
+        for m in &spec.members {
+            let patterns = self.feed_patterns(c, &spec, m, run)?;
+            for (row, p) in patterns.rows.iter().filter(|(r, _)| r.rule.is_exception()) {
+                *work = work.saturating_add(1);
+                if self.pattern_hits(p, &text) {
+                    out.push(row.clone());
+                }
+            }
+            out.extend(patterns.badfilters.iter().cloned());
+            *work = work.saturating_add(patterns.badfilters.len());
+        }
+        let (badfilters, mut exceptions): (Vec<Row>, Vec<Row>) = out
+            .into_iter()
+            .filter(|r| {
+                r.rule.is_badfilter() || is_local_exception(&r.rule) && !r.rule.spec.has_restriction()
+            })
+            .partition(|r| r.rule.is_badfilter());
+        let (on, badfilters): (Vec<Row>, Vec<Row>) = badfilters
+            .into_iter()
+            .partition(|b| exceptions.iter().any(|e| cancels(&b.rule, &e.rule)));
+        exceptions.extend(on);
+        Ok(Lifting {
+            exceptions,
+            badfilters,
+        })
     }
 
     /// One member feed's patterns at `run`, as `spec` takes it.
@@ -1684,7 +1760,7 @@ impl<'a> Gathered<'a> {
             own.extend(view.key_rules(c, &key, bad)?);
         }
         if let Value::Ip(ip) = value {
-            own.extend(ip_rules_covering(c, &caches.entries, v, *ip, bad)?);
+            own.extend(ip_rules_covering(c, &caches.entries, &v.spec, &v.runs, *ip, bad)?);
         }
         for r in own {
             if is_local_exception(&r.rule) || (r.rule.is_badfilter() && r.rule.is_exception()) {
@@ -1773,7 +1849,7 @@ fn gather<'a>(
     if let Value::Ip(ip) = value
         && let Some(v) = at.ip_version(*ip)
     {
-        for r in ip_rules_covering(c, &caches.entries, v, *ip, &mut bad)? {
+        for r in ip_rules_covering(c, &caches.entries, &v.spec, &v.runs, *ip, &mut bad)? {
             g.push(r, v);
         }
     }
@@ -1856,12 +1932,13 @@ fn value_text(value: &Value) -> String {
     }
 }
 
-/// The IP rules of `v`'s member feeds (at their runs) whose range covers `ip`, plus the
+/// The IP rules of `spec`'s member feeds at `runs` whose range covers `ip`, plus the
 /// `$badfilter` rules targeting one.
 fn ip_rules_covering(
     c: &Connection,
     entries: &Entries,
-    v: &VersionInfo,
+    spec: &Spec,
+    runs: &Runs,
     ip: IpAddr,
     bad: &mut u64,
 ) -> Result<Vec<Row>> {
@@ -1872,16 +1949,15 @@ fn ip_rules_covering(
     };
     let ip_bytes = value.to_be_bytes();
     let src = entries.open(c);
-    // The member feeds whose `ip` rules the version compiles, each at its run.
-    let members: Vec<&Member> = v
-        .spec
+    // The member feeds whose `ip` rules the bundle compiles, each at its run.
+    let members: Vec<&Member> = spec
         .members
         .iter()
-        .filter(|m| v.spec.compiled_types(m).contains(&RuleType::Ip))
+        .filter(|m| spec.compiled_types(m).contains(&RuleType::Ip))
         .collect();
     let feeds: Vec<(&str, i64)> = members
         .iter()
-        .map(|m| (m.feed.as_str(), v.runs.get(&m.feed).copied().unwrap_or(0)))
+        .map(|m| (m.feed.as_str(), runs.get(&m.feed).copied().unwrap_or(0)))
         .collect();
     let mut out = Vec::new();
     for plen in 0..=bits {
