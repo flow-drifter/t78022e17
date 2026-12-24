@@ -263,7 +263,7 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
             return Err(err);
         }
     };
-    if let Err(err) = apply_rules(&cfg, &uids, &state_path_for(config_path), dry_run) {
+    if let Err(err) = apply_rules(&cfg, &uids, config_path, &state_path_for(config_path), dry_run) {
         if !dry_run {
             record_failure_if_enabled(
                 cfg.check.status_file.as_deref(),
@@ -294,10 +294,9 @@ fn cmd_apply_files(
             Path::new(DEFAULT_UBNTHAL_SYSTEM_INFO),
         )?;
     }
-    let state_path = state_path_for(config_path);
     let summary = apply_managed_files(
         &cfg,
-        &state_path,
+        config_path,
         ApplyFilesOptions {
             dry_run,
             reload: !no_reload,
@@ -456,10 +455,9 @@ fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) ->
     if !cfg.console_badge.enabled {
         remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     }
-    let state_path = state_path_for(config_path);
     let summary = apply_managed_files(
         &cfg,
-        &state_path,
+        config_path,
         ApplyFilesOptions {
             dry_run: false,
             reload: true,
@@ -523,7 +521,7 @@ fn cmd_check(config_path: &Path, repair: bool, allow_untested_model: bool) -> Re
             );
             return Err(err);
         }
-        return run_check_ap(&cfg, repair, &state_path);
+        return run_check_ap(&cfg, repair, config_path, &state_path);
     }
     let uids = match resolve_uids(&cfg) {
         Ok(u) => u,
