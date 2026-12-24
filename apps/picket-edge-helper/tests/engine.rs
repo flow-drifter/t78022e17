@@ -628,8 +628,8 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     }];
     let left = |b: &Arc<FakeBackend>| {
         Engine::new(b.clone(), Shared::new())
-            .redirect_left()
-            .map(|r| r.is_some())
+            .redirects_left()
+            .map(|r| r.len())
     };
     let nat = |to: &str| {
         format!(
@@ -638,20 +638,28 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     };
     g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.1:5335"));
     g.e.dns_bypass(true);
-    assert_eq!(left(&g.b), Ok(true));
+    assert_eq!(left(&g.b), Ok(1));
     // The port it is moving away from.
     g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.1:5336"));
-    assert_eq!(left(&g.b), Ok(true));
+    assert_eq!(left(&g.b), Ok(1));
+    // Another DNS server's doesn't hide it.
+    let two = nat("192.168.1.1:5337").replace(
+        "COMMIT",
+        "-A PREROUTING -i br2 -p udp -m udp --dport 53 -j DNAT --to-destination 192.168.1.1:5335\nCOMMIT",
+    );
+    g.b.set_table(Family::V4, TableName::Nat, &two);
+    assert_eq!(left(&g.b), Ok(2));
+    g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.1:5336"));
     // Also once the edge has given its redirects up.
     g.apply(&lan());
-    assert_eq!(left(&g.b), Ok(true));
+    assert_eq!(left(&g.b), Ok(1));
     g.b.st().save_fail = vec![(Family::V4, TableName::Nat)];
     left(&g.b).unwrap_err();
     g.b.st().save_fail.clear();
     // UniFi's web filter keeps its own redirect for good.
     let own = "*nat\n:PREROUTING ACCEPT [0:0]\n-A PREROUTING -p udp -m udp --dport 53 -j REDIRECT --to-ports 20201\nCOMMIT\n";
     g.b.set_table(Family::V4, TableName::Nat, own);
-    assert_eq!(left(&g.b), Ok(false));
+    assert_eq!(left(&g.b), Ok(0));
     // So does its content filter, to a listener on the gateway.
     g.b.st().addrs.push(IfAddr {
         ifname: "lo".into(),
@@ -662,10 +670,10 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     let filter = fx("ucgf-6.0.19/nat-dnsfilter-active.rules");
     assert!(filter.contains("--to-destination 127.0.0.1:1053"));
     g.b.set_table(Family::V4, TableName::Nat, &filter);
-    assert_eq!(left(&g.b), Ok(false));
+    assert_eq!(left(&g.b), Ok(0));
     // Somebody else's redirect is no reason to wait.
     g.b.set_table(Family::V4, TableName::Nat, &nat("192.168.1.9:5335"));
-    assert_eq!(left(&g.b), Ok(false));
+    assert_eq!(left(&g.b), Ok(0));
 }
 
 #[test]

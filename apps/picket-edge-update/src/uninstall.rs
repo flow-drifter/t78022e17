@@ -65,8 +65,9 @@ const LEFT_RULES: &str = "A PicketEdge: NAT rule left in UniFi stops DNS on its 
 const REDIRECTS_LEFT: &str = "UniFi may not have applied the deletion yet, which can take several minutes. \
      Picket's units and data were kept. The edge is stopped, and clients' DNS goes to the gateway's own \
      resolver, unfiltered. Wait a few minutes and run the same command again; it finishes the job. If the \
-     rule stays, look for it in UniFi: a PicketEdge: NAT rule must be deleted there first, or DNS stops on \
-     its network. Only if the rule belongs to another DNS server on this gateway, add --ignore-redirects";
+     rules stay, look for them in UniFi: a PicketEdge: NAT rule must be deleted there first, or DNS stops on \
+     its network. Only if every rule named belongs to another DNS server on this gateway, add \
+     --ignore-redirects";
 const KEEP_PICKET: &str = "To keep Picket instead, run `/data/picket/bin/current/picket-edge-update install`, \
      then `/data/picket/bin/current/picket-edge-helper dns-bypass off`";
 
