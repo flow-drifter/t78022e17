@@ -6,7 +6,7 @@
 //! `memory_usage` on the edge:
 //! - a filter holds its fingerprints: the file less its [`crate::filter::PREFIX_LEN`] header, plus
 //!   the struct ([`filter_bytes`]);
-//! - an FST holds its file ([`fst_bytes`]); a cold directory holds `cold.idx` ([`cold_dir_bytes`]);
+//! - a table of names holds its file and the struct ([`names_bytes`]); a cold directory holds `cold.idx` ([`cold_dir_bytes`]);
 //! - a key overlay holds [`crate::overlay::table_bytes`] of its live entries and their key bytes;
 //! - an IP overlay holds one native tuple per run ([`ip_overlay_bytes`]); an IP base what
 //!   [`crate::ips::IpBase::memory_usage`] reports;
@@ -50,9 +50,10 @@ pub fn filter_bytes(file_len: u64) -> u64 {
         .saturating_add(to_u64(std::mem::size_of::<crate::filter::KeyFilter>()))
 }
 
-/// The bytes a loaded `domains.fst` of `file_len` bytes holds (the file itself).
-pub fn fst_bytes(file_len: u64) -> u64 {
-    file_len
+/// The bytes a loaded `domains.names` of `file_len` bytes holds: the file itself, and the
+/// struct with its short tables.
+pub fn names_bytes(file_len: u64) -> u64 {
+    file_len.saturating_add(to_u64(std::mem::size_of::<crate::domains::DomainTable>()))
 }
 
 /// The bytes a cold shard's separator directory holds for a `cold.idx` of `file_len` bytes.
@@ -177,17 +178,17 @@ pub struct Cost {
 }
 
 /// The cost of a hot or cold shard base with no deltas, from its manifest's size and its files'
-/// sizes by name: the filter, FST and directory it holds; the manifest and filter file (copied
+/// sizes by name: the filter, names and directory it holds; the manifest and filter file (copied
 /// into the filter), plus a cold base's header page, while it loads.
 pub fn base_cost<'a>(manifest_len: u64, files: impl IntoIterator<Item = (&'a str, u64)>) -> Cost {
-    use crate::head::{COLD_BF8, COLD_IDX, DOMAINS_BF8, DOMAINS_FST};
+    use crate::head::{COLD_BF8, COLD_IDX, DOMAINS_BF8, DOMAINS_NAMES};
     let mut c = Cost {
         ram: 0,
         scratch: manifest_len,
     };
     for (name, len) in files {
         match name {
-            DOMAINS_FST => c.ram = c.ram.saturating_add(fst_bytes(len)),
+            DOMAINS_NAMES => c.ram = c.ram.saturating_add(names_bytes(len)),
             DOMAINS_BF8 => {
                 c.ram = c.ram.saturating_add(filter_bytes(len));
                 c.scratch = c.scratch.saturating_add(len);

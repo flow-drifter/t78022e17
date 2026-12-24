@@ -513,8 +513,8 @@ impl<'a> From<&'a WireName> for NameRef<'a> {
 }
 
 /// The reversed-label form of a name in a stack buffer: labels from the rightmost to the
-/// leftmost, joined by `.` (`ads.www.example.org` → `org.example.www.ads`), as bundle FST keys
-/// are written (bundles.md §4, §6). Each suffix of the name is a prefix of this buffer that ends
+/// leftmost, joined by `.` (`ads.www.example.org` → `org.example.www.ads`), as a bundle's
+/// keys are written. Each suffix of the name is a prefix of this buffer that ends
 /// at a label boundary; a suffix that includes a label holding a `.` byte matches no key
 /// (rules.md §3), so [`ReversedName::suffix`] doesn't offer it.
 #[derive(Clone)]

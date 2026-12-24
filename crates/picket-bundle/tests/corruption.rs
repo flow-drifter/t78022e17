@@ -357,7 +357,7 @@ fn corrupted_blobs_are_refused() {
     let m = Manifest::from_bytes(&l.built.blobs[&head.shards[0].base]).unwrap();
     for id in [
         head.shards[0].base.clone(),
-        m.file("domains.fst").unwrap().blake3.clone(),
+        m.file("domains.names").unwrap().blake3.clone(),
         m.file("domains.bf8").unwrap().blake3.clone(),
         head.ip_shards[0].base.clone(),
         head.segment("patterns.bin").unwrap().to_string(),

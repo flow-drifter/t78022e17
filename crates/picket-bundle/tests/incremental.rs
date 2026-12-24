@@ -12,11 +12,13 @@ use std::sync::Arc;
 
 use crate::common::*;
 use picket_api::logs::{BundleVersion, ColdShardVersion};
+use picket_bundle::alloc::Allowance;
 use picket_bundle::compile::{BuildOptions, BuiltBundle, CompileOptions, Compiled, build, compile_rules};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::RICH;
 use picket_bundle::ips::IpShardId;
 use picket_bundle::matcher::{Bundle, Cold, ColdPart};
+use picket_bundle::overrides::OverridesPart;
 use picket_bundle::page::MemPages;
 use picket_bundle::rich::RichBuilder;
 use picket_bundle::runs::{IpRuleInput, fold_runs};
@@ -580,7 +582,7 @@ fn rich_indices_stable_and_reclaimed_across_builds() {
 /// loads, takes a delta or moves to a head, never a silent "no rules".
 #[test]
 fn rich_index_out_of_range_is_an_error() {
-    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PartKind};
+    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_NAMES, Manifest, PartKind};
     use picket_bundle::reader::{HotBaseBlobs, HotShard, IpShard, LoadError};
     use picket_bundle::rich::RichSegment;
     use picket_bundle::value::Value;
@@ -598,7 +600,7 @@ fn rich_index_out_of_range_is_an_error() {
     let blobs = || HotBaseBlobs {
         base_id: base.id(),
         manifest: &base.manifest.bytes,
-        fst: base.file(DOMAINS_FST).unwrap().bytes.clone(),
+        names: base.file(DOMAINS_NAMES).unwrap().bytes.clone(),
         bf8: &base.file(DOMAINS_BF8).unwrap().bytes,
     };
     assert_eq!(m.keys, 1);
@@ -952,4 +954,138 @@ fn a_colliding_hot_base_exception_survives_live_updates_and_replay() {
             ..prev
         };
     }
+}
+
+/// Shards of many blocks of names decide as the reference does: built whole, after a delta, and with
+/// a layer of the bundle's own overrides on top, which adds nothing.
+#[test]
+fn shards_of_many_names_agree_with_the_reference() {
+    let name = |i: usize| format!("host{}.zone{}.example", i * 7919 % 10_007, i % 211);
+    let line = |i: usize| match i % 10 {
+        0 => format!("|{}^", name(i)),
+        1 => format!("@@||{}^", name(i)),
+        2 => format!("||{}^$important", name(i)),
+        3 if i < 1000 => format!("||{}^$dnstype=AAAA", name(i)),
+        _ => format!("||{}^", name(i)),
+    };
+    let lines = |at: &[usize]| at.iter().map(|i| line(*i)).collect::<Vec<_>>();
+    // The second version lacks some names of the first, has others, and changes what some do.
+    let first: Vec<usize> = (0..3000).collect();
+    let second: Vec<usize> = (0..3200).filter(|i| i % 17 != 0).collect();
+    let changed: Vec<String> = (0..3000)
+        .step_by(41)
+        .map(|i| format!("|{}^$important", name(i)))
+        .collect();
+    let (first, second) = (lines(&first), [lines(&second), changed].concat());
+    let queries: Vec<Query> = (0..3300)
+        .flat_map(|i| {
+            let n = name(i);
+            [format!("www.{n}"), format!("x{n}"), n[1..].to_owned(), n]
+        })
+        .map(|n| Query::name(&n))
+        .collect();
+    let agree = |bundle: &Bundle, pages: &MemPages, lines: &[String], what: &str| {
+        let reference = reference(BundlePurpose::Block, parse_rules(lines));
+        for q in &queries {
+            let got = bundle_decision(bundle, pages, q).outcome;
+            assert_eq!(got, reference_outcome(&reference, q), "{what}: {q:?}");
+        }
+    };
+    let compile = |lines: &[String]| compiled(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+    let b1 = full(&compile(&first), None, 1000);
+    assert!(b1.hot_keys.len() > 2000 && b1.head.shards.len() > 1);
+    let (whole, pages) = load(&b1.head, &b1.blobs);
+    agree(&whole, &pages, &first, "whole");
+    let o = b1.head.overrides.as_ref().unwrap();
+    let head: Arc<str> = b1.head_blob.id.as_str().into();
+    let any = Allowance::unlimited();
+    let layer = OverridesPart::load_within(head, o, &b1.blobs[&o.blob], b1.head.hash_seed, &any).unwrap();
+    let layered = whole.with_overrides(vec![layer]).unwrap();
+    assert_eq!(layered.layer().len(), 1);
+    agree(&layered, &pages, &first, "under a layer");
+    let (h2, store, ..) = incremental(&b1, &compile(&second), None, 1);
+    assert!(h2.shards.iter().filter(|s| !s.deltas.is_empty()).count() > 1);
+    let (moved, pages) = load(&h2, &store);
+    agree(&moved, &pages, &second, "after a delta");
+}
+
+/// A chain of random deltas over a table of names, against a plain map: each delta alone and all of
+/// them in one go.
+#[test]
+fn chains_over_a_table_of_names_agree_with_a_map() {
+    use picket_bundle::head::{DOMAINS_BF8, DOMAINS_NAMES, PartKind};
+    use picket_bundle::reader::{HotBaseBlobs, HotShard};
+    use picket_bundle::rich::RichSegment;
+    use picket_bundle::value::Value;
+    use picket_bundle::writer::{DeltaTarget, HotBaseWriter, KeyChange, key_delta};
+
+    const SEED: u64 = 7;
+    let mut r = Rng(2046);
+    let key = |r: &mut Rng| format!("com.n{}.w{}", r.below(1500), r.below(3)).into_bytes();
+    let mut names: BTreeMap<Vec<u8>, Value> = BTreeMap::new();
+    while names.len() < 2000 {
+        names.insert(key(&mut r), Value(1 + r.below(3) as u64));
+    }
+    let mut w = HotBaseWriter::new("b", 0, SEED);
+    names.iter().for_each(|(k, v)| w.insert(k, *v).unwrap());
+    let base = w.finish().unwrap();
+    let rich = Arc::new(RichSegment::from_bytes(br#"{"format":1,"rules":[],"sets":[]}"#).unwrap());
+    let blobs = HotBaseBlobs {
+        base_id: base.id(),
+        manifest: &base.manifest.bytes,
+        names: base.file(DOMAINS_NAMES).unwrap().bytes.clone(),
+        bf8: &base.file(DOMAINS_BF8).unwrap().bytes,
+    };
+    let start = HotShard::load("b", "h".into(), SEED, 0, blobs, rich.clone()).unwrap();
+    let agree = |shard: &HotShard, names: &BTreeMap<Vec<u8>, Value>| {
+        for k in (0..1500).flat_map(|n| (0..4).map(move |w| format!("com.n{n}.w{w}").into_bytes())) {
+            assert_eq!(
+                shard.get(&k, KeyHash::of(SEED, &k)),
+                names.get(&k).copied(),
+                "{k:?}"
+            );
+        }
+    };
+    agree(&start, &names);
+    let (mut shard, mut prev, mut chain) = (start.clone(), base.checksum, Vec::new());
+    for seq in 1..=6 {
+        // Names added, changed, taken out, and taken out and back later.
+        let mut changes: BTreeMap<Vec<u8>, Option<Value>> = BTreeMap::new();
+        for _ in 0..300 {
+            let new = (r.below(2) == 0).then(|| Value(1 + r.below(3) as u64));
+            changes.insert(key(&mut r), new);
+        }
+        let changes: Vec<KeyChange> = changes
+            .into_iter()
+            .map(|(key, new)| KeyChange {
+                old: names.get(&key).copied(),
+                key,
+                new,
+            })
+            .collect();
+        for c in &changes {
+            match c.new {
+                Some(v) => names.insert(c.key.clone(), v),
+                None => names.remove(&c.key),
+            };
+        }
+        let target = DeltaTarget {
+            bundle: "b",
+            base: base.id(),
+            seq,
+            prev,
+            created_at: CREATED,
+        };
+        let d = key_delta(&target, PartKind::Hot, 0, &changes).unwrap();
+        prev = d.header.new_checksum;
+        shard = shard
+            .apply_delta(&d.blob.bytes, "h".into(), rich.clone())
+            .unwrap();
+        agree(&shard, &names);
+        chain.push(d.blob.bytes);
+    }
+    let chain: Vec<&[u8]> = chain.iter().map(Vec::as_slice).collect();
+    let once = start.apply_deltas(&chain, "h".into(), rich).unwrap();
+    assert_eq!(once.checksum(), shard.checksum());
+    agree(&once, &names);
 }

@@ -17,7 +17,7 @@
 //! **Reader cap** (review round 2, CR3): no shard is planned past [`MAX_SHARD_KEYS`], the most the
 //! edge loads, whatever `max_shard_keys` says: the cap in effect is the smaller of the two, and
 //! `max_shard_keys` 0 means one shard only while the keys fit it (past it, shards split and merge
-//! by [`MAX_SHARD_KEYS`]). The writer refuses a larger shard ([`crate::domains::FstWriter`]).
+//! by [`MAX_SHARD_KEYS`]). The writer refuses a larger shard ([`crate::domains::DomainTableWriter`]).
 
 use serde::{Deserialize, Serialize};
 

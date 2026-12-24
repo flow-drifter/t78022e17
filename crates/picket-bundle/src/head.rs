@@ -422,15 +422,15 @@ pub struct Manifest {
     pub keys: u64,
     /// The set checksum at the base.
     pub checksum: SetChecksum,
-    /// `domains.fst` and `domains.bf8`, or `cold.bf8`, `cold.idx` and `cold.pages`.
+    /// `domains.names` and `domains.bf8`, or `cold.bf8`, `cold.idx` and `cold.pages`.
     pub files: BTreeMap<String, FileRef>,
     /// Cold: the page file's record page count (additive).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages: Option<u32>,
 }
 
-/// The hot base's FST.
-pub const DOMAINS_FST: &str = "domains.fst";
+/// The hot base's table of names ([`crate::domains`]).
+pub const DOMAINS_NAMES: &str = "domains.names";
 /// The hot base's filter.
 pub const DOMAINS_BF8: &str = "domains.bf8";
 /// The cold base's filter.
@@ -458,7 +458,7 @@ impl Manifest {
             return Err(HeadError::Format(m.format));
         }
         let names: &[&str] = match m.part {
-            PartKind::Hot => &[DOMAINS_FST, DOMAINS_BF8],
+            PartKind::Hot => &[DOMAINS_NAMES, DOMAINS_BF8],
             PartKind::Cold => &[COLD_BF8, COLD_IDX, COLD_PAGES],
         };
         for n in names {

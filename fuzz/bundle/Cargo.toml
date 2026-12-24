@@ -1,5 +1,5 @@
 # cargo-fuzz targets for picket-bundle (README §2 Untrusted input: every decoder of untrusted input
-# is fuzzed; build-and-test.md §4 "Fuzzing"): head, manifest and verdict-set head JSON, the FST,
+# is fuzzed; build-and-test.md §4 "Fuzzing"): head, manifest and verdict-set head JSON, the table of names,
 # the bf8 filter, page files and pages, patterns.bin, rich.json with its entity table, ips.bin,
 # overrides.bin (an activation layer's allow items),
 # deltas (domain, IP, verdict set), verdict records, whole bundles with one blob mutated, and the
@@ -34,8 +34,8 @@ doc = false
 bench = false
 
 [[bin]]
-name = "fst"
-path = "fuzz_targets/fst.rs"
+name = "names"
+path = "fuzz_targets/names.rs"
 test = false
 doc = false
 bench = false

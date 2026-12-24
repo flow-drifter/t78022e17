@@ -129,7 +129,8 @@ fn names(rng: &mut Rng, name: &str, n: u64) -> Vec<String> {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            format!("||p{i}.{:012x}.pad-{name}^", x >> 16)
+            let more = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            format!("||p{i}.{:012x}{more:016x}.pad-{name}^", x >> 16)
         })
         .collect()
 }

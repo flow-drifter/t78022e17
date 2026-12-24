@@ -3,7 +3,7 @@
 //!
 //! **Names are wire labels.** The labels are reversed once into a stack buffer
 //! (`org.example.www.ads`). For each label boundary, most specific first, skipping suffixes that
-//! include a label holding a `.` byte (rules.md §3): hash → shard → overlay → filter → FST. At the
+//! include a label holding a `.` byte (rules.md §3): hash → shard → overlay → filter → names. At the
 //! query name only `_EXACT` flags apply; at a parent only `_SUBS` flags. Then the key's rich rules
 //! (`HAS_RICH`), then the patterns on the name's AdGuard text form whose shortcut occurs, plus those
 //! without one.
@@ -1174,7 +1174,7 @@ impl Bundle {
     }
 
     /// Bytes held in RAM by the hot part and the cold filters, counting each allocation once at
-    /// the inner `Arc` level (#153 §5.2): a filter, FST, cold directory, IP base or overlay a
+    /// the inner `Arc` level (#153 §5.2): a filter, table of names, cold directory, IP base or overlay a
     /// delta or head move shares, the patterns segment, and each `rich.json` the active parts
     /// read: mid-activation, hot shards, IP shards and the patterns part can read different heads'
     /// segments, and each is held (review round 1, B8). The head's own `rich.json` counts from its

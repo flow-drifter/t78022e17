@@ -62,8 +62,8 @@ use super::spec::Spec;
 use super::store::{BuildState, Rank, TierCutoffs};
 use crate::config::model::Tier;
 
-/// Bytes one hot key costs on the edge (filter 1.13 B + FST 12–14 B, edge.md §17), for
-/// `hot_max_mib` accounting.
+/// Bytes counted for one hot key against `hot_max_mib`. A key takes about 6 on the edge (1.1 in the
+/// filter, 5 in the table of names) in a full-size bundle, more in a small one.
 pub const HOT_BYTES_PER_KEY: u64 = 15;
 
 /// The hex a rank compares hashes by.

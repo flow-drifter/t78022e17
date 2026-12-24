@@ -8093,7 +8093,7 @@ mod tests {
     ) -> Bundle {
         use picket_bundle::alloc::Allowance;
         use picket_bundle::compile::{BuildOptions, CompileOptions, build, compile_rules};
-        use picket_bundle::head::{DOMAINS_BF8, DOMAINS_FST, Manifest, PATTERNS, RICH};
+        use picket_bundle::head::{DOMAINS_BF8, DOMAINS_NAMES, Manifest, PATTERNS, RICH};
         use picket_bundle::matcher::{Cold, LoadedParts};
         use picket_bundle::reader::{HotBaseBlobs, HotShard, PatternsPart, load_rich_within_cached};
         use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
@@ -8126,7 +8126,7 @@ mod tests {
             let manifest = built.blobs[&s.base].as_slice();
             let m = Manifest::from_bytes(manifest).expect("manifest");
             let bf8 = built.blobs[&m.files[DOMAINS_BF8].blake3].as_slice();
-            let fst = built.blobs[&m.files[DOMAINS_FST].blake3].clone();
+            let names = built.blobs[&m.files[DOMAINS_NAMES].blake3].clone();
             let shard = HotShard::load_within(
                 name,
                 Arc::clone(&head_id),
@@ -8135,7 +8135,7 @@ mod tests {
                 HotBaseBlobs {
                     base_id: &s.base,
                     manifest,
-                    fst,
+                    names,
                     bf8,
                 },
                 Arc::clone(&rich),

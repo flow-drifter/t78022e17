@@ -31,8 +31,8 @@ use picket_api::edge_api::keys;
 use picket_bundle::alloc::{Allowance, Held, tolerance};
 use picket_bundle::delta::{DeltaInput, DeltaSource};
 use picket_bundle::head::{
-    COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_FST, DeltaRef, Head, IpShardRef, Manifest, PATTERNS,
-    RICH, ShardRef,
+    COLD_BF8, COLD_IDX, COLD_PAGES, DOMAINS_BF8, DOMAINS_NAMES, DeltaRef, Head, IpShardRef, Manifest,
+    PATTERNS, RICH, ShardRef,
 };
 use picket_bundle::matcher::{Bundle, Cold, ColdPart, LoadedParts};
 use picket_bundle::overrides::{OVERRIDES, OverridesPart, OverridesRef};
@@ -73,7 +73,7 @@ fn load_err(stage: &'static str, what: &str, e: LoadError) -> StepError {
         // Core sent a file that doesn't verify or parse: retried (core may serve a good copy).
         // A build past the step's allowance is a head understating its parts (#153 §5.3).
         LoadError::Head(_)
-        | LoadError::Fst(_)
+        | LoadError::Domains(_)
         | LoadError::Filter(_)
         | LoadError::Ips(_)
         | LoadError::Overrides(_)
@@ -758,27 +758,27 @@ impl Loader<'_> {
         let m = Manifest::from_bytes(&manifest)
             .map_err(|e| StepError::retry("verify", format!("{what}: {e}")))?;
         check_manifest(&m, picket_bundle::head::PartKind::Hot, r.shard, &what)?;
-        let fst_ref = m
-            .file(DOMAINS_FST)
-            .ok_or_else(|| StepError::retry("verify", format!("{what}: no domains.fst")))?
+        let names_ref = m
+            .file(DOMAINS_NAMES)
+            .ok_or_else(|| StepError::retry("verify", format!("{what}: no domains.names")))?
             .clone();
         let bf_ref = m
             .file(DOMAINS_BF8)
             .ok_or_else(|| StepError::retry("verify", format!("{what}: no domains.bf8")))?
             .clone();
-        if fst_ref.size.saturating_add(bf_ref.size) > self.caps.file {
+        if names_ref.size.saturating_add(bf_ref.size) > self.caps.file {
             return Err(StepError::retry(
                 "verify",
                 format!("{what}: its files are larger than the bundle budget"),
             ));
         }
-        // The FST file becomes the FST (it stays charged); the filter file is copied.
+        // The file of names becomes the table (it stays charged); the filter file is copied.
         self.hold(
-            self.bound(fst_ref.size, &format!("{what} domains.fst"))?,
-            "domains.fst",
+            self.bound(names_ref.size, &format!("{what} domains.names"))?,
+            "domains.names",
         )?
         .keep();
-        let fst = self.hot_blob(&fst_ref.blake3, fst_ref.size.max(1)).await?;
+        let names = self.hot_blob(&names_ref.blake3, names_ref.size.max(1)).await?;
         let bf8_held = self.hold(
             self.bound(bf_ref.size, &format!("{what} domains.bf8"))?,
             "domains.bf8",
@@ -802,7 +802,7 @@ impl Loader<'_> {
                 HotBaseBlobs {
                     base_id: &base,
                     manifest: &manifest,
-                    fst,
+                    names,
                     bf8: &bf8,
                 },
                 rich2,

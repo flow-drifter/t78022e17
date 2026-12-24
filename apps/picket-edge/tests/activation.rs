@@ -1286,7 +1286,7 @@ async fn degraded_replacement(held_reader: bool) {
     let budget: u64 = 1 << 20;
     let (lo, hi) = (budget - d1 - d2, budget - d1.max(d2));
     let target = lo + (hi - lo) / 2;
-    // Names that share little, so the bundle is mostly its FST, not the filter its load copies.
+    // Names that share little, so the bundle is mostly its names, not the filter its load copies.
     let lines = |n: usize| -> Vec<String> {
         let mut x: u64 = 99;
         (0..n)
@@ -2000,7 +2000,7 @@ async fn a_replacement_that_fits_only_alone_waits_for_a_budget_that_fits_both() 
     let core = MockCore::start().await;
     let d = dirs();
     write_edge_json(&d.config, Some(&core), json!({}));
-    // Names that don't share structure, so the FST can't fold them away.
+    // Names that don't share structure, so the table of names can't fold them away.
     let lines = |p: &str| {
         let mut x: u64 = if p == "x" { 7 } else { 11 };
         (0..45_000)
@@ -2008,7 +2008,7 @@ async fn a_replacement_that_fits_only_alone_waits_for_a_budget_that_fits_both() 
                 x = x
                     .wrapping_mul(6364136223846793005)
                     .wrapping_add(1442695040888963407);
-                format!("||{p}{}-{:012x}.example^", i, x >> 16)
+                block_rule(x, &format!("{p}{i}"))
             })
             .collect::<Vec<_>>()
     };
@@ -2097,7 +2097,7 @@ impl Refusal {
                     x = x
                         .wrapping_mul(6364136223846793005)
                         .wrapping_add(1442695040888963407);
-                    format!("||{p}{}-{:012x}.example^", i, x >> 16)
+                    block_rule(x, &format!("{p}{i}"))
                 })
                 .collect::<Vec<_>>()
         };
@@ -2274,7 +2274,7 @@ async fn understated_ram_hints_fail_verify_within_the_budget() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_activation_gives_back_the_bundles_it_loaded() {
     let (t, r) = Refusal::start(64).await;
-    let lost = t.by2.blobs.keys().next().cloned().unwrap();
+    let lost = t.by2.head.shards[0].base.clone();
     t.core.with(|s| s.objects.remove(&format!("blobs/{lost}")));
     t.offer(64);
     let refused = || {
@@ -2333,7 +2333,7 @@ async fn an_edge_takes_a_version_by_itself_once_the_file_core_lost_is_back() {
     let id2 = publish(&core, &b2.head, &b2.blobs);
     let last = &b2.head.shards.last().unwrap().base;
     let m = picket_bundle::head::Manifest::from_bytes(&b2.blobs[last]).unwrap();
-    let lost = format!("blobs/{}", m.files[picket_bundle::head::DOMAINS_FST].blake3);
+    let lost = format!("blobs/{}", m.files[picket_bundle::head::DOMAINS_NAMES].blake3);
     let bytes = core
         .with(|s| s.objects.remove(&lost))
         .expect("only the new head's");
@@ -3648,9 +3648,16 @@ fn spread(p: &str, seed: u64, n: usize) -> Vec<String> {
             x = x
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            format!("||{:012x}-{p}{i}.example^", x >> 16)
+            block_rule(x, &format!("{p}{i}"))
         })
         .collect()
+}
+
+/// A block of a name that ends in `end`, unique for a random `x`: 28 random digits, which take room in
+/// a table of names.
+fn block_rule(x: u64, end: &str) -> String {
+    let more = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    format!("||{:012x}{more:016x}-{end}.example^", x >> 16)
 }
 
 /// #70: the running config's block (x), allow (a) and scope (s) bundles, and a config dropping
@@ -3818,8 +3825,8 @@ async fn a_fetch_failure_mid_activation_leaves_the_running_bundles_loaded() {
     let c = Coverage::start(64).await;
     let last = c.by.head.shards.iter().max_by_key(|s| s.shard).unwrap();
     let m = picket_bundle::head::Manifest::from_bytes(&c.by.blobs[&last.base]).unwrap();
-    let fst = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
-    let key = format!("blobs/{fst}");
+    let names = m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone();
+    let key = format!("blobs/{names}");
     let mut blob = None;
     let cfg2 = c.target_then(64, |core| {
         blob = core.with(|st| {
@@ -3943,7 +3950,7 @@ async fn renumbered_head_activates(added: bool) {
     assert!(blocked(&r, "exc.demo").await);
     assert!(!blocked(&r, "safe.exc.demo").await);
 
-    // The new head, with the domains.fst of every shard whose number the running directory
+    // The new head, with the domains.names of every shard whose number the running directory
     // doesn't name withheld: those shards swap at once, after every shard that swaps alone.
     let d1 = h1.dir().unwrap();
     let held: Vec<String> = b2
@@ -3953,7 +3960,7 @@ async fn renumbered_head_activates(added: bool) {
         .filter(|s| d1.entry(s.shard).is_none())
         .map(|s| {
             let m = picket_bundle::head::Manifest::from_bytes(&b2.blobs[&s.base]).unwrap();
-            format!("blobs/{}", m.files[picket_bundle::head::DOMAINS_FST].blake3)
+            format!("blobs/{}", m.files[picket_bundle::head::DOMAINS_NAMES].blake3)
         })
         .collect();
     assert!(!held.is_empty());
@@ -6744,8 +6751,8 @@ async fn a_block_and_its_exception_in_two_hot_shards_stay_unblocked_both_ways() 
     let c = LayerCase::new(
         "hot-hot",
         &[
-            "||k9.demo^",
-            "@@||shop.k9.demo^",
+            "||k49.demo^",
+            "@@||shop.k49.demo^",
             "||a.fil.demo^",
             "||b.fil.demo^",
             "||anchor.demo^",
@@ -6761,7 +6768,7 @@ async fn a_block_and_its_exception_in_two_hot_shards_stay_unblocked_both_ways() 
         let dir = head.dir().unwrap();
         let shard =
             |key: &str| dir.shard_of(picket_bundle::hash::KeyHash::of(head.hash_seed, key.as_bytes()));
-        assert_ne!(shard("demo.k9"), shard("demo.k9.shop"), "{revision:?}");
+        assert_ne!(shard("demo.k49"), shard("demo.k49.shop"), "{revision:?}");
     }
     layered_both_ways(&c).await;
 }
@@ -8711,7 +8718,7 @@ impl ColdLeftover {
 
         let (b2_id, s2_id, z2_id) = (put(&b2), put(&s2), put(&z2));
         let m = picket_bundle::head::Manifest::from_bytes(&s1.blobs[&s1.head.shards[0].base]).unwrap();
-        let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+        let file = m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone();
         assert!(remove_named(&d.data, std::slice::from_ref(&file)) > 0);
         let gone = format!("blobs/{file}");
         let bytes = core.with(|c| {
@@ -10204,8 +10211,8 @@ async fn in_flight_query_across_shared_lookup_reconfig_is_judged_against_o() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reverted_attempt_emits_boundary_fields_and_clears_attempt_id() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 6, 1_000);
-    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let o = excepted("b", 1, 4_000, 6, 700);
+    let t = excepted("b", 2, 4_000, 3, 700);
     let case = PlanCase::start(&[("b", &o)], &cfg, |tu| {
         tu.bundles.step_by_step = true;
         tu.bundles.revert = true;
@@ -10324,9 +10331,9 @@ async fn reverted_attempt_emits_boundary_fields_and_clears_attempt_id() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_degraded_rollback_to_leftover_keeps_attempt_open_until_o_restored() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 6, 1_000);
-    let t1 = excepted("b", 2, 4_000, 3, 1_000);
-    let t2 = excepted("b", 3, 4_000, 3, 1_000);
+    let o = excepted("b", 1, 4_000, 6, 700);
+    let t1 = excepted("b", 2, 4_000, 3, 700);
+    let t2 = excepted("b", 3, 4_000, 3, 700);
     let case = PlanCase::start(&[("b", &o)], &cfg, |tu| {
         tu.bundles.step_by_step = true;
         tu.convergence.retry_min = Duration::from_millis(120);
@@ -10349,7 +10356,7 @@ async fn after_degraded_rollback_to_leftover_keeps_attempt_open_until_o_restored
         .filter_map(|s| o.head.shard(s.shard))
         .map(|s| {
             let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&s.base]).unwrap();
-            m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+            m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone()
         })
         .collect();
     assert!(remove_named(&case._d.data, &o_files) > 0);
@@ -12093,7 +12100,9 @@ fn plan_config(up: &FakeUpstream, ids: &[(&str, String)], unread: &[&str], budge
 }
 
 /// Block rules with exceptions: `n` blocked names and an exception under each of the first
-/// `exceptions`, as a bundle of `name` split into shards of `max_keys`.
+/// `exceptions`, as a bundle of `name` split into shards of `max_keys`. 4,000 names at 700 a shard
+/// are always eight shards of about 500: at 1,000 the hash seed would decide which ones split, and two
+/// versions could have different shards.
 fn excepted(
     name: &str,
     seed: u64,
@@ -12118,8 +12127,8 @@ fn excepted(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_fast_path_executes_what_the_preflight_approved() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 4, 1_000);
-    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let o = excepted("b", 1, 4_000, 4, 700);
+    let t = excepted("b", 2, 4_000, 4, 700);
     assert_eq!(o.head.overrides, t.head.overrides, "one overrides.bin");
     let case = PlanCase::start(&[("b", &o)], &cfg, |_| {}).await;
     let x = case.activate(&[("b", &t)], &cfg).await;
@@ -12149,8 +12158,8 @@ async fn the_fast_path_executes_what_the_preflight_approved() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_layered_head_step_executes_what_the_preflight_approved() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 6, 1_000);
-    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let o = excepted("b", 1, 4_000, 6, 700);
+    let t = excepted("b", 2, 4_000, 3, 700);
     assert_ne!(o.head.overrides, t.head.overrides, "the exceptions change");
     let (seen, observer) = LayerSeen::observer("b");
     let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
@@ -12692,8 +12701,8 @@ async fn an_excluded_bundle_split_by_a_degraded_transition_keeps_its_names_exclu
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_held_past_wait_freed_records_its_replan() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 4, 1_000);
-    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let o = excepted("b", 1, 4_000, 4, 700);
+    let t = excepted("b", 2, 4_000, 4, 700);
     let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
         t.bundles.step_by_step = true;
         t.bundles.wait_freed = Duration::from_millis(300);
@@ -12772,8 +12781,8 @@ async fn explain_asks_a_unions_retained_version() {
     let b = built("b", BundlePurpose::Block, &["||n.demo^".to_owned()], 1_000);
     let mut lines = spread("w", 1, 4_000);
     lines.push("||n.demo^".into());
-    let wo = built("w", BundlePurpose::Allow, &lines, 1_000);
-    let wt = built("w", BundlePurpose::Allow, &spread("w", 2, 4_000), 1_000);
+    let wo = built("w", BundlePurpose::Allow, &lines, 700);
+    let wt = built("w", BundlePurpose::Allow, &spread("w", 2, 4_000), 700);
     let watch = Arc::new(ExplainUnion::default());
     let observer = Arc::clone(&watch) as Arc<dyn picket_edge::bundles::PublicationObserver>;
     let case = PlanCase::start(&[("b", &b), ("w", &wo)], &cfg, move |t| {
@@ -12799,8 +12808,8 @@ async fn explain_asks_a_unions_retained_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failure_before_planning_emits_one_activation_failed() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 4, 1_000);
-    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let o = excepted("b", 1, 4_000, 4, 700);
+    let t = excepted("b", 2, 4_000, 4, 700);
     // One attempt in the test's time: the retry is due in a minute.
     let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
         t.convergence.retry_min = Duration::from_secs(60);
@@ -12852,8 +12861,8 @@ async fn phase_3_completes_a_head_the_cache_dropped_meanwhile() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
     let heads = |rev| {
         (
-            excepted("a", rev, 4_000, 4, 1_000),
-            excepted("b", rev, 4_000, 4, 1_000),
+            excepted("a", rev, 4_000, 4, 700),
+            excepted("b", rev, 4_000, 4, 700),
         )
     };
     let (ao, bo) = heads(1);
@@ -12893,8 +12902,8 @@ async fn phase_3_completes_a_head_the_cache_dropped_meanwhile() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn phase_3_completes_before_it_frees_what_the_swap_replaced() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 4, 1_000);
-    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let o = excepted("b", 1, 4_000, 4, 700);
+    let t = excepted("b", 2, 4_000, 4, 700);
     let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
         t.bundles.wait_freed = Duration::from_secs(600);
     })
@@ -12942,8 +12951,8 @@ async fn phase_3_completes_before_it_frees_what_the_swap_replaced() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_short_at_a_steps_allowance_runs_the_rest_as_single_steps() {
     let (so, st) = headroom_pair();
-    let ao = excepted("a", 1, 4_000, 4, 1_000);
-    let at = excepted("a", 2, 4_000, 4, 1_000);
+    let ao = excepted("a", 1, 4_000, 4, 700);
+    let at = excepted("a", 2, 4_000, 4, 700);
     let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
     let case = PlanCase::start(&[("a", &ao), ("s", &so)], &roomy, |t| {
         t.bundles.short_beside = true;
@@ -12990,8 +12999,8 @@ async fn a_batch_short_at_a_steps_allowance_runs_the_rest_as_single_steps() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_reader_replans_batches_of_several_steps_from_the_step_after() {
     let (so, st) = headroom_pair();
-    let ao = excepted("a", 1, 4_000, 4, 1_000);
-    let at = excepted("a", 2, 4_000, 4, 1_000);
+    let ao = excepted("a", 1, 4_000, 4, 700);
+    let at = excepted("a", 2, 4_000, 4, 700);
     let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
     let case = PlanCase::start(&[("a", &ao), ("s", &so)], &roomy, |t| {
         t.bundles.wait_freed = Duration::from_millis(300);
@@ -13040,8 +13049,8 @@ impl picket_edge::bundles::PublicationObserver for StateWatch {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_attempt_reverts_what_it_published() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 6, 1_000);
-    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let o = excepted("b", 1, 4_000, 6, 700);
+    let t = excepted("b", 2, 4_000, 3, 700);
     let watch = Arc::new(StateWatch::default());
     let observer = Arc::clone(&watch);
     let case = PlanCase::start(&[("b", &o)], &cfg, move |t| {
@@ -13175,7 +13184,7 @@ fn excepted_with_rich() -> picket_bundle::compile::BuiltBundle {
     lines.push("||b.demo^".into());
     lines.extend((0..3).map(|i| format!("@@||x{i}.b.demo^")));
     lines.push("||r.b.demo^$dnstype=AAAA".into());
-    built("b", picket_rules::matcher::BundlePurpose::Block, &lines, 1_000)
+    built("b", picket_rules::matcher::BundlePurpose::Block, &lines, 700)
 }
 
 /// Phase 1 attaching the layer (#153 §3.5) when it can't for now, and an attempt failing right
@@ -13188,7 +13197,7 @@ fn excepted_with_rich() -> picket_bundle::compile::BuiltBundle {
 async fn a_failure_after_phase_1_takes_its_layer_back_to_o_exactly() {
     use picket_bundle::head::RICH;
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 6, 1_000);
+    let o = excepted("b", 1, 4_000, 6, 700);
     let t = excepted_with_rich();
     assert_ne!(o.head.overrides, t.head.overrides, "the exceptions change");
     assert_ne!(
@@ -13298,8 +13307,8 @@ async fn a_failure_after_phase_1_takes_its_layer_back_to_o_exactly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_layer_file_core_no_longer_has_leaves_the_bundle_unlayered_and_says_why() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 6, 1_000);
-    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let o = excepted("b", 1, 4_000, 6, 700);
+    let t = excepted("b", 2, 4_000, 3, 700);
     let case = PlanCase::start(&[("b", &o)], &cfg, step_by_step).await;
     let t_id = publish(&case.core, &t.head, &t.blobs);
     let lost = format!("blobs/{}", t.head.overrides.as_ref().unwrap().blob);
@@ -13465,8 +13474,8 @@ async fn unrecoverable_revert(then: Then) {
         c["limits"] = json!({"client_qps": 1_000_000, "client_inflight": 10_000});
         c
     };
-    let o = excepted("b", 1, 4_000, 6, 1_000);
-    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let o = excepted("b", 1, 4_000, 6, 700);
+    let t = excepted("b", 2, 4_000, 3, 700);
     let (watch, observer) = LeftoverAnswers::observer();
     let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
         t.bundles.step_by_step = true;
@@ -13529,7 +13538,7 @@ async fn unrecoverable_revert(then: Then) {
         .filter_map(|&n| o.head.shard(n))
         .map(|s| {
             let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&s.base]).unwrap();
-            m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+            m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone()
         })
         .collect();
     assert!(
@@ -13573,7 +13582,7 @@ async fn unrecoverable_revert(then: Then) {
     // included, is held to O, T and T2 at once.
     let t2_from = watch.seen.lock().unwrap().len();
     if matches!(then, Then::NewerTooBig | Then::NewerLooping) {
-        let t2 = excepted("b", 3, 4_000, 3, 1_000);
+        let t2 = excepted("b", 3, 4_000, 3, 700);
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);
         let (c2, stage) = if then == Then::NewerTooBig {
             (plan_config(&case.up, &[("b", t2_id.clone())], &[], 0), "budget")
@@ -13634,7 +13643,7 @@ async fn unrecoverable_revert(then: Then) {
         return;
     }
     if then == Then::NewerFailing {
-        let t2 = excepted("b", 3, 4_000, 3, 1_000);
+        let t2 = excepted("b", 3, 4_000, 3, 700);
         let t2_last_shard = {
             let leftover_b = case.r.edge.active().bundles.get("b").unwrap().clone();
             let t2_plan = picket_edge::bundles::plan::plan(
@@ -13737,7 +13746,7 @@ async fn unrecoverable_revert(then: Then) {
             [t2_id.clone(), o_id.clone()]
         );
     } else if then == Then::Newer {
-        let t2 = excepted("b", 3, 4_000, 3, 1_000);
+        let t2 = excepted("b", 3, 4_000, 3, 700);
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);
         let c2 = case.core.set_config(&cfg(&case.up, &[("b", t2_id.clone())]));
         case.core.changed(&c2);
@@ -13893,7 +13902,7 @@ async fn the_follower_leaves_bundles_alone_while_a_revert_is_pending() {
         let mut lines = spread("b", seed, 4_000);
         lines.extend((0..20).map(|i| format!("||cold{i}-{seed}.example^")));
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-        build_sharded("b", &refs, Some(&cold), 1_000)
+        build_sharded("b", &refs, Some(&cold), 700)
     };
     let o = bundle(1);
     let t = bundle(2);
@@ -13935,7 +13944,7 @@ async fn the_follower_leaves_bundles_alone_while_a_revert_is_pending() {
         .filter_map(|x| o.head.shard(x.shard))
         .map(|x| {
             let m = picket_bundle::head::Manifest::from_bytes(&o.blobs[&x.base]).unwrap();
-            m.files[picket_bundle::head::DOMAINS_FST].blake3.clone()
+            m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone()
         })
         .collect();
     assert!(remove_named(&d.data, &o_files) > 0, "O's files were in the store");
@@ -13995,11 +14004,11 @@ async fn the_follower_leaves_bundles_alone_while_a_revert_is_pending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_step_whose_undo_cant_fit_is_taken_and_reported_once() {
     const MIB: u64 = 1 << 20;
-    let mut o = excepted("b", 1, 4_000, 6, 1_000);
+    let mut o = excepted("b", 1, 4_000, 6, 700);
     for s in &mut o.head.shards {
         s.scratch = 64 * MIB;
     }
-    let t = excepted("b", 2, 4_000, 3, 1_000);
+    let t = excepted("b", 2, 4_000, 3, 700);
     let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
     let case = PlanCase::start(&[("b", &o)], &roomy, step_by_step).await;
     let tight = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 32);
@@ -14248,7 +14257,7 @@ async fn a_revert_that_cant_undo_batches_together_undoes_them_one_at_a_time() {
     let first = h.changed()[0].shard;
     let base = &h.o.head.shard(first).unwrap().base;
     let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
-    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    let file = m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone();
     assert!(
         remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0,
         "O's file was in the store"
@@ -14304,7 +14313,7 @@ async fn release_only_finishes_the_revert_without_retrying_the_failed_policy() {
     let first = h.changed()[0].shard;
     let base = &h.o.head.shard(first).unwrap().base;
     let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
-    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    let file = m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone();
     assert!(remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0);
     core.with(|s| s.unavailable.insert(format!("blobs/{file}")));
     let (target, _) = h.offer();
@@ -14343,7 +14352,7 @@ async fn core_going_back_to_o_finishes_a_pending_revert() {
     let first = h.changed()[0].shard;
     let base = &h.o.head.shard(first).unwrap().base;
     let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
-    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    let file = m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone();
     assert!(remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0);
     let gone = format!("blobs/{file}");
     h.case.core.with(|st| st.unavailable.insert(gone.clone()));
@@ -14408,7 +14417,7 @@ async fn a_failure_for_good_whose_revert_stops_is_retried_until_the_revert_compl
     let first = changed[0].shard;
     let base = &h.o.head.shard(first).unwrap().base;
     let m = picket_bundle::head::Manifest::from_bytes(&h.o.blobs[base]).unwrap();
-    let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+    let file = m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone();
     assert!(remove_named(&h.case._d.data, std::slice::from_ref(&file)) > 0);
     let gone = format!("blobs/{file}");
     h.case.core.with(|st| st.unavailable.insert(gone.clone()));
@@ -14605,7 +14614,7 @@ impl StoppedDegraded {
             .collect();
         let first = so.head.shard(changed[0].shard).unwrap();
         let m = picket_bundle::head::Manifest::from_bytes(&so.blobs[&first.base]).unwrap();
-        let file = m.files[picket_bundle::head::DOMAINS_FST].blake3.clone();
+        let file = m.files[picket_bundle::head::DOMAINS_NAMES].blake3.clone();
         assert!(remove_named(&case._d.data, std::slice::from_ref(&file)) > 0);
         let gone = format!("blobs/{file}");
         case.core.with(|c| c.unavailable.insert(gone.clone()));
@@ -14975,8 +14984,8 @@ fn copy_tree(from: &Path, to: &Path) {
 async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_three() {
     use picket_api::session::ActivationState;
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 4, 1_000);
-    let t = excepted("b", 2, 4_000, 4, 1_000);
+    let o = excepted("b", 1, 4_000, 4, 700);
+    let t = excepted("b", 2, 4_000, 4, 700);
     let up = FakeUpstream::plain(ok_upstream()).await;
     let core = MockCore::start().await;
     let mut d = dirs();
@@ -15074,7 +15083,7 @@ async fn attempts_the_edge_dies_in_wait_run_step_by_step_and_are_refused_after_t
     settle_and_stop(r, &mut d).await;
 
     // A third death on v3's targets: refused, and v2's head keeps serving.
-    let t3 = excepted("b", 3, 4_000, 4, 1_000);
+    let t3 = excepted("b", 3, 4_000, 4, 700);
     let t3_id = publish(&core, &t3.head, &t3.blobs);
     let c3 = core.set_config(&cfg(&up, &[("b", t3_id.clone())]));
     seed_killed(&d, &core, 2, true, false);

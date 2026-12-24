@@ -6,7 +6,7 @@
 //! high half index the 256-entry shard directory, and the whole 128 bits place keys in the
 //! overlays.
 //!
-//! Names that start alike therefore share a shard, whose FST stores their common prefixes once.
+//! Names that start alike therefore share a shard, whose table of names stores little of their common prefixes.
 //! The three directory bits left to the whole key let a crowded start still split eight ways.
 //!
 //! A verdict set hashes the name itself with its own seed, by the same rule. It has no shards, so

@@ -11,7 +11,6 @@
 
 # No push in a year, by repository.
 [quiet]
-"BurntSushi/fst" = "Stable and widely used; on the latest release, no known advisories"
 "c2h5oh/datasize" = "Indirect dependency of the urlfilter oracle, a test tool"
 "fornwall/allocation-counter" = "Used only in tests"
 "neoeinstein/stats_alloc" = "Used only in tests"
