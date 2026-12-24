@@ -669,11 +669,14 @@ mod tests {
         let text = "x".repeat(20 * EXPORT_CHUNK);
         let mut chunks = export_body(text, slot.clone(), idle).into_data_stream();
         let mut taken = 0;
-        while let Some(Ok(_)) = chunks.next().await {
-            taken += 1;
+        let end = loop {
+            match chunks.next().await {
+                Some(Ok(_)) => taken += 1,
+                end => break end,
+            }
             tokio::time::sleep(idle * 9 / 10).await; // flaky-ok: paused clock
-        }
-        assert!(taken < 20, "cut off: {taken}");
+        };
+        assert!(matches!(end, Some(Err(_))) && taken < 20, "cut off: {taken}");
         assert_eq!(std::sync::Arc::strong_count(&slot), 1, "the slot is free");
     }
 
