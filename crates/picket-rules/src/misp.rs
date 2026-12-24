@@ -300,9 +300,10 @@ const UNSUPPORTED: Item = Item::Warning {
 };
 
 /// The regex of a `regex` value. MISP gives the value to PHP's `preg_match`, so lists write
-/// `/regex/flags`, where the first `/` without a backslash ends the regex. A value that doesn't start
-/// with `/` is the regex itself. Most flags change nothing for a name, which is matched in any case
-/// and holds no line break or Unicode text; `x` and `A` do, and are unsupported like an empty regex.
+/// `/regex/flags`, where the first `/` without a backslash ends the regex and spaces and line breaks
+/// between flags don't count. A value that doesn't start with `/` is the regex itself. Most flags
+/// change nothing for a name, which is matched in any case and holds no line break or Unicode text;
+/// `x`, `r` and `A` can, and are unsupported like an empty regex.
 fn regex_body(v: &str) -> Result<&str, Box<Item>> {
     let Some(rest) = v.strip_prefix('/') else {
         return Ok(v);
@@ -316,10 +317,10 @@ fn regex_body(v: &str) -> Result<&str, Box<Item>> {
     let (body, flags) = end
         .and_then(|end| Some((rest.get(..end)?, rest.get(end.saturating_add(1)..)?)))
         .ok_or_else(|| Box::new(Item::Error(ErrorReason::Syntax)))?;
-    if !flags.chars().all(|f| "imsuxnADJSUX".contains(f)) {
+    if !flags.chars().all(|f| "imsuxnrADJSUX \r\n".contains(f)) {
         return Err(Box::new(Item::Error(ErrorReason::Syntax)));
     }
-    if body.is_empty() || flags.contains(['x', 'A']) {
+    if body.is_empty() || flags.contains(['x', 'r', 'A']) {
         return Err(Box::new(UNSUPPORTED));
     }
     Ok(body)
@@ -768,6 +769,7 @@ mod tests {
             (r"/^ads\./i", r"/^ads\./"),
             (r"/^ads\./", r"/^ads\./"),
             (r"/^ads\./imsunDJSUX", r"/^ads\./"),
+            ("/^ads/i m\r\nu", "/^ads/"),
             // The regex ends at the first slash without a backslash.
             (r"/^ads\/x/i", r"/^ads\/x/"),
             (r"/^ads\\/i", r"/^ads\\/"),
@@ -802,6 +804,7 @@ mod tests {
             // PHP reads these, but the flags change what matches and the empty regex is every name.
             "/^ads # note/x",
             r"/^ads\./iA",
+            r"/^ads\./iur",
             "//",
             "//i",
             // Go's syntax has no lookahead, backreference or possessive repeat.
