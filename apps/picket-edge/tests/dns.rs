@@ -3404,7 +3404,7 @@ async fn listeners_rebind_and_keep_unchanged_sockets() {
     assert!(edge.watchdog.in_pipeline_mode());
     let passes = edge.watchdog.pings.load(Ordering::Relaxed);
     let _ = passes;
-    assert!(picket_edge::dns::pipeline::self_test(&edge).await);
+    assert_eq!(picket_edge::dns::pipeline::self_test(&edge).await, Ok(()));
     // A config change that drops "other" and keeps "lan-dns": lan-dns keeps its socket.
     let mut c = cfg.clone();
     c["listeners"] = json!([
@@ -5868,7 +5868,7 @@ async fn cname_rewrites_of_stale_targets_carry_ede_3() {
 async fn self_test_until(edge: &Arc<picket_edge::edge::Edge>, want: bool, within: Duration) -> bool {
     let end = std::time::Instant::now() + within;
     loop {
-        if picket_edge::dns::pipeline::self_test(edge).await == want {
+        if picket_edge::dns::pipeline::self_test(edge).await.is_ok() == want {
             return true;
         }
         if std::time::Instant::now() >= end {
@@ -5935,10 +5935,44 @@ async fn the_watchdog_test_query_goes_through_the_udp_listener() {
             .stale_listener(Duration::from_secs(60))
             .is_none()
     );
-    assert!(
-        !picket_edge::dns::pipeline::self_test(&edge).await,
+    assert_eq!(
+        picket_edge::dns::pipeline::self_test(&edge).await,
+        Err(format!(
+            "the query to listener lan-dns at {local} timed out after 5 s"
+        )),
         "a stalled receive loop fails the test query"
     );
+    env.shutdown().await;
+}
+
+/// A failing test query is logged as a warning that names the listener (#1976).
+///
+/// On one thread, so the log lines of the edge's tasks reach this test's subscriber.
+#[tokio::test]
+async fn a_failing_watchdog_test_is_logged_with_its_listener() {
+    let lines = crate::support::Lines::default();
+    let l = lines.clone();
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || l.clone())
+            .finish(),
+    );
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let env = start(one_upstream(&up, "udp"), |t| {
+        t.dns.listener_stale = Duration::from_secs(2);
+        t.dns.watchdog_every = Duration::from_millis(20);
+    })
+    .await;
+    let edge = env.edge();
+    assert!(self_test_until(edge, true, T).await);
+    let id = edge.dns.listeners.status()[0].id.clone();
+    assert!(edge.dns.listeners.end_tasks_for_test(&id).await > 0);
+    let warnings = || lines.containing("the edge's own test query failed");
+    assert!(wait_until(T, || !warnings().is_empty()).await);
+    let first = warnings().remove(0);
+    assert!(first.contains(&format!("listener {id} at ")), "{first}");
     env.shutdown().await;
 }
 
@@ -5998,7 +6032,7 @@ async fn the_watchdog_test_passes_while_client_queries_fill_every_udp_slot() {
     let before = rejected();
     for _ in 0..3 {
         assert!(
-            picket_edge::dns::pipeline::self_test(&edge).await,
+            picket_edge::dns::pipeline::self_test(&edge).await.is_ok(),
             "the test query found no slot"
         );
     }
@@ -7262,11 +7296,11 @@ async fn failed_replacement_bind_keeps_previous_listener_and_watchdog_working() 
     assert_dns_answers_udp_and_tcp(target(port_a), "fallback.example").await;
     assert!(env.edge().watchdog.in_pipeline_mode());
     assert_eq!(
-        env.edge().dns.listeners.self_test_target().map(|a| a.port()),
+        env.edge().dns.listeners.self_test_target().map(|(_, a)| a.port()),
         Some(port_a)
     );
     assert!(
-        picket_edge::dns::pipeline::self_test(env.edge()).await,
+        picket_edge::dns::pipeline::self_test(env.edge()).await.is_ok(),
         "watchdog self-test must pass against fallback listener"
     );
 
@@ -7309,6 +7343,82 @@ async fn failed_replacement_bind_keeps_previous_listener_and_watchdog_working() 
     );
     assert_dns_answers_udp_and_tcp(target(port_b), "bound-b.example").await;
     assert_port_closed(target(port_a)).await;
+    env.shutdown().await;
+}
+
+/// Issue #1976: another program holds the new DNS port over UDP with `SO_REUSEADDR`, as mDNS
+/// services hold 5353. The bind fails and says which port, the previous listener keeps serving
+/// and feeding the watchdog, and no redirect target on the new port is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_port_another_program_shares_fails_the_bind_and_keeps_the_previous_listener() {
+    use picket_api::session::condition_kind::LISTENER_FAILED;
+    use socket2::{Domain, Protocol, Socket, Type};
+
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let old = env.dns().port();
+    let listeners = &env.edge().dns.listeners;
+    let proven_ports = || {
+        listeners
+            .proven_targets()
+            .iter()
+            .map(|t| t.port())
+            .collect::<Vec<_>>()
+    };
+    assert!(wait_until(T, || proven_ports() == [old]).await);
+
+    let other = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    other.set_reuse_address(true).unwrap();
+    other
+        .bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into())
+        .unwrap();
+    let shared = other.local_addr().unwrap().as_socket().unwrap().port();
+    cfg["listeners"][0]["bind"] = json!(format!("[::]:{shared}"));
+    env.set_config(&cfg).await;
+    let failure = || {
+        env.edge()
+            .conditions
+            .snapshot()
+            .into_iter()
+            .find(|c| c.kind == LISTENER_FAILED && c.key.as_deref() == Some("lan-dns"))
+    };
+    assert!(wait_until(T, || failure().is_some()).await);
+    let detail = format!("{:?}", failure().unwrap().detail);
+    assert!(detail.contains(&format!("UDP [::]:{shared}")), "{detail}");
+
+    let target = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    assert_dns_answers_udp_and_tcp(target(old), "still-served.example").await;
+    assert_eq!(
+        listeners.self_test_target(),
+        Some((Arc::from("lan-dns"), target(old)))
+    );
+    assert_eq!(picket_edge::dns::pipeline::self_test(env.edge()).await, Ok(()));
+    // The heartbeat that carries the failure names no redirect target on the port either.
+    let told = || {
+        env.core.with(|s| {
+            s.heartbeats
+                .iter()
+                .rfind(|hb| hb.conditions.iter().any(|c| c.kind == LISTENER_FAILED))
+                .map(|hb| {
+                    hb.unifi_networks
+                        .iter()
+                        .flat_map(|n| &n.families)
+                        .filter_map(|f| f.target)
+                        .collect::<Vec<_>>()
+                })
+        })
+    };
+    assert!(wait_until(T, || told().is_some()).await);
+    assert_eq!(told(), Some(vec![]), "the redirect must not move");
+    drop(other);
     env.shutdown().await;
 }
 

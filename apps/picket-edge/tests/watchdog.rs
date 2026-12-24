@@ -32,7 +32,7 @@ const STALE: Duration = Duration::from_secs(2);
 async fn self_test_until(edge: &Arc<picket_edge::edge::Edge>, want: bool) -> bool {
     let end = std::time::Instant::now() + T;
     while std::time::Instant::now() < end {
-        if picket_edge::dns::pipeline::self_test(edge).await == want {
+        if picket_edge::dns::pipeline::self_test(edge).await.is_ok() == want {
             return true;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -101,7 +101,7 @@ async fn descriptor_exhaustion_fails_the_watchdog_test() {
         },
     )
     .unwrap();
-    let no_socket = !picket_edge::dns::pipeline::self_test(&edge).await;
+    let no_socket = picket_edge::dns::pipeline::self_test(&edge).await.is_err();
     // The listener's accept now fails with EMFILE (the connection waits in the backlog).
     let connected = client.connect(&at.into());
     let mut stale = false;

@@ -221,6 +221,9 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   already serving on another port, the edge keeps that listener and its watchdog coverage active
   until the replacement binds or the port is reverted; on a fresh start with no prior listener,
   redirected networks get no DNS until the port opens or is changed.
+  A UDP port counts as in use even when its other holder lets it be shared (`SO_REUSEADDR`), as
+  mDNS services on 5353 do. It works the other way too: such a program can't open a port the edge
+  got first.
 - **Port change.** The edge binds the new UDP and TCP port while keeping the previous plain DNS
   listener answering. Once the new port answers over both UDP and TCP at each network's gateway
   address, the edge holds and persists the target before reporting it so a second port change
