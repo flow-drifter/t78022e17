@@ -628,28 +628,6 @@ impl<'a> KeyStage<'a> {
     }
 }
 
-/// The state a key delta applies to: the overlay, the checksum, and how to read a key's base
-/// value (`None` when the base lacks it).
-pub struct KeyState<'a> {
-    pub overlay: &'a HashOverlay<u64>,
-    pub checksum: SetChecksum,
-    pub base: BaseLookup<'a>,
-}
-
-/// Applies one domain or cold delta's ops for `phase` ([`KeyStage`] for one delta).
-pub fn apply_key_ops(
-    st: KeyState<'_>,
-    ops: &KeyOps,
-    phase: Phase,
-    seq: u64,
-    prev: SetChecksum,
-    expect: SetChecksum,
-) -> Result<(HashOverlay<u64>, SetChecksum), OverlayError> {
-    let mut stage = KeyStage::new(st.overlay, st.checksum);
-    stage.apply(ops, phase, seq, prev, expect, st.base)?;
-    stage.finish()
-}
-
 /// An address type for range tables (`u32` for IPv4, `u128` for IPv6).
 pub trait Addr: Copy + Ord + std::fmt::Debug {
     fn from_u128(a: u128) -> Self;
@@ -950,29 +928,6 @@ impl<'a, A: Addr> RangeStage<'a, A> {
         self.walk(&mut |a, b, v| out.push((a, b, v)));
         Ok((RangeOverlay { entries: out }, self.checksum))
     }
-}
-
-/// The state an IP delta applies to.
-pub struct RangeState<'a, A> {
-    pub overlay: &'a RangeOverlay<A>,
-    pub checksum: SetChecksum,
-    pub v4: bool,
-    /// The base's value at an address.
-    pub base: RangeBase<'a, A>,
-}
-
-/// Applies one IP delta ([`RangeStage`] for one delta): deletes (each run's value read from the
-/// current state), then upserts.
-pub fn apply_range_ops<A: Addr>(
-    st: RangeState<'_, A>,
-    ops: &[RangeOp],
-    seq: u64,
-    prev: SetChecksum,
-    expect: SetChecksum,
-) -> Result<(RangeOverlay<A>, SetChecksum), OverlayError> {
-    let mut stage = RangeStage::new(st.overlay, st.v4, st.checksum);
-    stage.apply(ops, seq, prev, expect, st.base, |_| Ok::<(), OverlayError>(()))?;
-    stage.finish()
 }
 
 #[cfg(test)]
@@ -1302,19 +1257,13 @@ mod tests {
         let empty: RangeOverlay<u32> = RangeOverlay::new();
         let base = |_a: u32| None;
         let t = std::time::Instant::now();
-        let (o, _) = apply_range_ops(
-            RangeState {
-                overlay: &empty,
-                checksum: SetChecksum::ZERO,
-                v4: true,
-                base: &base,
-            },
-            &ops,
-            1,
-            SetChecksum::ZERO,
-            cs,
-        )
-        .unwrap();
+        let mut stage = RangeStage::new(&empty, true, SetChecksum::ZERO);
+        stage
+            .apply(&ops, 1, SetChecksum::ZERO, cs, &base, |_| {
+                Ok::<(), OverlayError>(())
+            })
+            .unwrap();
+        let (o, _) = stage.finish().unwrap();
         assert_eq!(o.len(), n as usize);
         // Quadratic work (the old per-op rebuild) takes minutes here; the merge takes well under a
         // second even unoptimised.
@@ -1463,31 +1412,24 @@ mod tests {
         let want = SetChecksum::ZERO.add_domain(b"com.b", 2).add_domain(b"com.c", 1);
         let empty = HashOverlay::new(9);
         let mut lookup = |k: &[u8], _h: KeyHash| Ok(base.get(k).map(|v| Value(*v)));
-        let st = KeyState {
-            overlay: &empty,
-            checksum: cs0,
-            base: &mut lookup,
-        };
-        let (o, cs) = apply_key_ops(st, &ops, Phase::All, 1, cs0, want).unwrap();
+        let mut stage = KeyStage::new(&empty, cs0);
+        stage.apply(&ops, Phase::All, 1, cs0, want, &mut lookup).unwrap();
+        let (o, cs) = stage.finish().unwrap();
         assert_eq!(cs, want);
         assert_eq!(o.get(b"com.a"), Some(Entry::Tombstone));
         // A wrong expectation is a checksum error; a wrong prev a chain error.
-        let st = KeyState {
-            overlay: &empty,
-            checksum: cs0,
-            base: &mut lookup,
-        };
+        let mut stage = KeyStage::new(&empty, cs0);
         assert_eq!(
-            apply_key_ops(st, &ops, Phase::All, 1, cs0, SetChecksum(5)).unwrap_err(),
+            stage
+                .apply(&ops, Phase::All, 1, cs0, SetChecksum(5), &mut lookup)
+                .unwrap_err(),
             OverlayError::Checksum { seq: 1 }
         );
-        let st = KeyState {
-            overlay: &empty,
-            checksum: cs0,
-            base: &mut lookup,
-        };
+        let mut stage = KeyStage::new(&empty, cs0);
         assert_eq!(
-            apply_key_ops(st, &ops, Phase::All, 1, SetChecksum(5), want).unwrap_err(),
+            stage
+                .apply(&ops, Phase::All, 1, SetChecksum(5), want, &mut lookup)
+                .unwrap_err(),
             OverlayError::Chain { seq: 1 }
         );
         // Two deltas staged: each checked in turn, one rebuild.
