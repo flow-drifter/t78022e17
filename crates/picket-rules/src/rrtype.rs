@@ -2,7 +2,7 @@
 //! `StringToRcode`, which urlfilter uses for `$dnstype` and `$dnsrewrite`).
 
 /// RR type mnemonics → numbers (miekg/dns v1.1.x `TypeToString`, reversed). `None` and
-/// `Reserved` are present in miekg's table but urlfilter refuses them.
+/// `Reserved` are in miekg's table too, but urlfilter refuses them, so they are left out here.
 const TYPES: &[(&str, u16)] = &[
     ("A", 1),
     ("NS", 2),
@@ -111,9 +111,6 @@ pub mod types {
 /// Parses an RR type mnemonic in any letter case, as urlfilter's `strToRRType` does: `NONE` and
 /// `RESERVED` are refused, as are unknown names (no `TYPEnnn` form).
 pub fn parse_rr_type(s: &str) -> Option<u16> {
-    if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("reserved") {
-        return None;
-    }
     TYPES
         .iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(s))

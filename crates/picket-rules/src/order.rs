@@ -87,11 +87,6 @@ impl OrderFiler {
             }
         }
     }
-
-    /// Rules pushed so far.
-    pub fn pushed(&self) -> u32 {
-        self.next
-    }
 }
 
 /// The stored orders of a bundle's answer rules (#153 §6.6, B1): `filed` holds each `$dnsrewrite`
@@ -407,8 +402,10 @@ mod tests {
         }
     }
 
+    /// A rule's place is its index in the bundle, also after rules that get no order: a name, and a
+    /// second unindexed rule of the same text.
     #[test]
-    fn streaming_filer_matches_the_slice_form() {
+    fn every_rule_takes_a_place() {
         let rs = rules(&[
             "||ex*^$dnsrewrite=NXDOMAIN;;",
             "||example.com^$dnsrewrite=target.example",
@@ -419,10 +416,11 @@ mod tests {
             "||http^",
             "|https://x^",
         ]);
-        let mut f = OrderFiler::default();
-        let streamed: Vec<Option<MatchOrder>> = rs.iter().map(|r| f.push(r)).collect();
-        assert_eq!(streamed, urlfilter_order(&rs));
-        assert_eq!(f.pushed() as usize, rs.len());
+        let places: Vec<Option<u32>> = urlfilter_order(&rs).iter().map(|o| o.map(|o| o.seq)).collect();
+        assert_eq!(
+            places,
+            [Some(0), Some(1), Some(2), None, Some(4), Some(5), None, Some(7)]
+        );
     }
 
     /// The target of the rewrite that answers `name`.

@@ -894,16 +894,13 @@ mod tests {
     fn globs_match_as_their_regex() {
         let mut r = Rng(0x1709);
         let parts = ["a", "b", "x", "*", "*", ".", "-v", "api", "1"];
-        let (mut hits, mut tried) = (0, 0);
-        while tried < 400 {
+        let mut hits = 0;
+        for _ in 0..400 {
             let body: String = (0..1 + r.below(5)).map(|_| r.pick(&parts)).collect();
             let pattern = format!("||{body}*{}.b.c^|", r.pick(&["", "a", "x"]));
-            let Some((_, glob)) = glob_of(&pattern) else {
-                continue;
-            };
+            let (_, glob) = glob_of(&pattern).unwrap();
             let re = regex_automata::meta::Regex::new(&crate::adguard::pattern_rust_regex(&pattern).unwrap())
                 .unwrap();
-            tried += 1;
             for _ in 0..200 {
                 let mut n = name(&mut r);
                 if r.below(2) == 0 {

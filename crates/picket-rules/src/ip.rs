@@ -1,6 +1,5 @@
 //! IP addresses and ranges (rules.md §1, §6; storage.md §3; bundles.md §2 broad IP rules).
 
-use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
@@ -9,73 +8,21 @@ use serde::{Deserialize, Serialize};
 /// IPv4 dotted; IPv4-mapped IPv6 (`::ffff:a.b.c.d`) as dotted IPv4; other IPv6 in lowercase hex
 /// with the longest run of two or more zero groups (the first, on a tie) written as `::`.
 pub fn go_ip_string(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V4(v4) => v4.to_string(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.to_string(),
-            None => go_ipv6_string(&v6),
-        },
-    }
-}
-
-fn go_ipv6_string(v6: &Ipv6Addr) -> String {
-    let seg = v6.segments();
-    // Longest run of zero groups, at least two long; the first one wins a tie.
-    let (mut best_start, mut best_len) = (usize::MAX, 0usize);
-    let mut i = 0usize;
-    while i < 8 {
-        if seg.get(i) == Some(&0) {
-            let start = i;
-            while seg.get(i) == Some(&0) {
-                i = i.saturating_add(1);
-            }
-            let len = i.saturating_sub(start);
-            if len >= 2 && len > best_len {
-                best_start = start;
-                best_len = len;
-            }
-        } else {
-            i = i.saturating_add(1);
-        }
-    }
-    let mut out = String::with_capacity(39);
-    let mut i = 0usize;
-    while i < 8 {
-        if i == best_start {
-            out.push_str("::");
-            i = i.saturating_add(best_len);
-            continue;
-        }
-        if i > 0 && !out.ends_with(':') {
-            out.push(':');
-        }
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "fmt::Write to String is infallible"
-        )]
-        let _ = write!(out, "{:x}", seg.get(i).copied().unwrap_or(0));
-        i = i.saturating_add(1);
-    }
-    out
+    canonical_ip(ip).to_string()
 }
 
 /// Formats an address like Go's `netip.Addr.String()`, which AdGuard uses when it prints
 /// `$dnsrewrite` values: as [`go_ip_string`], except that an IPv4-mapped IPv6 address keeps its
 /// `::ffff:a.b.c.d` form.
 pub fn netip_string(ip: IpAddr) -> String {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => format!("::ffff:{v4}"),
-            None => go_ipv6_string(&v6),
-        },
-        IpAddr::V4(_) => go_ip_string(ip),
-    }
+    ip.to_string()
 }
 
 /// Parses an address as Go's `netip.ParseAddr` does for AdGuard's purposes: IPv4 dotted quads
 /// without leading zeros, or IPv6 with an optional `%zone`, which is accepted and dropped.
 pub fn parse_go_ip(s: &str) -> Option<IpAddr> {
-    if s.is_empty() || s.len() > 64 {
+    // Picket's own bound: Go takes a zone of any length.
+    if s.len() > 64 {
         return None;
     }
     if s.contains(':') {
@@ -134,13 +81,7 @@ impl IpRange {
             return None;
         }
         let host_bits = bits.saturating_sub(u32::from(len));
-        let host_mask: u128 = if host_bits == 0 {
-            0
-        } else if host_bits >= 128 {
-            u128::MAX
-        } else {
-            (1u128 << host_bits).wrapping_sub(1)
-        };
+        let host_mask = 1u128.checked_shl(host_bits).unwrap_or(0).wrapping_sub(1);
         let first = n & !host_mask;
         let last = first | host_mask;
         Some(IpRange { v4, first, last })

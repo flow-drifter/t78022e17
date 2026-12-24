@@ -306,15 +306,7 @@ pub(crate) fn validate_rewrite_host_with(name: &str, strict: bool) -> Result<Opt
         if b.len() > MAX_LABEL_LEN && hostname_error(name, &NameError::LabelTooLong) {
             return Err(NameError::LabelTooLong);
         }
-        if b.is_empty() || b.len() > MAX_LABEL_LEN {
-            return Ok(None);
-        }
-        let end = b.len().saturating_sub(1);
-        let ok = b
-            .iter()
-            .enumerate()
-            .all(|(i, &c)| c.is_ascii_alphanumeric() || (c == b'-' && i != 0 && i != end));
-        if !ok {
+        if !adguard_label_ok(label) {
             return Ok(None);
         }
         last = label;
@@ -354,11 +346,6 @@ impl OwnedName {
     pub fn as_labels(&self) -> Vec<&[u8]> {
         self.labels.iter().map(Vec::as_slice).collect()
     }
-
-    /// AdGuard Home's text form (rules.md §3).
-    pub fn adguard_text(&self) -> String {
-        picket_api::names::adguard_text(self.labels.iter().map(Vec::as_slice))
-    }
 }
 
 /// True when `labels` (most specific first) are within `name` by whole labels: equal to it or a
@@ -383,17 +370,8 @@ pub fn labels_within_str(labels: &[&[u8]], name: &str) -> bool {
 /// AdGuard's text test "domain == d or a subdomain of d" (golibs `netutil.IsSubdomain`), used by
 /// patterns' `$denyallow` (rules.md §3: patterns keep the text form).
 pub fn text_within(text: &str, name: &str) -> bool {
-    if text == name {
-        return true;
-    }
-    text.len() > name.len()
-        && text.ends_with(name)
-        && text
-            .len()
-            .checked_sub(name.len())
-            .and_then(|i| i.checked_sub(1))
-            .and_then(|i| text.as_bytes().get(i))
-            == Some(&b'.')
+    text.strip_suffix(name)
+        .is_some_and(|above| above.is_empty() || above.ends_with('.'))
 }
 
 #[cfg(test)]
