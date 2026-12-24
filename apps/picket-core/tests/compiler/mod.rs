@@ -10,6 +10,7 @@ mod incremental_exceptions;
 mod lifecycle;
 mod major_sites;
 mod publication;
+mod rerank;
 mod rewrite_order;
 mod rich_limit;
 mod stale_alerts;

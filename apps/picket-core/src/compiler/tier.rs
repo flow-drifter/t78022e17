@@ -54,7 +54,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use picket_bundle::hash::KeyHash;
 use picket_rules::compile::{KeyValue, Part};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -65,6 +65,7 @@ use super::source::Row;
 use super::spec::Spec;
 use super::store::{Rank, TierCutoffs};
 use crate::config::model::Tier;
+use crate::store::sort::{Sorted, Sorter, SorterMerge};
 
 /// What the names of a bundle's hot shards take on an edge, by the shards its last build left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -251,28 +252,43 @@ pub async fn pending_promotions(cx: &BuildCx, bundle: &str, hits_read: u64) -> R
 /// Keys one re-rank step reads (core.md §3: bounded steps).
 pub const RANK_ROWS_PER_STEP: usize = 50_000;
 
-/// The re-rank (bundles.md §2 Tiering) in bounded steps: a pass over the bundle's keys counts the
-/// keys that are always hot and files each auto key in `bundle_build_rank` (the build's work file) by its
-/// rank (most recent first, ties by hash), a page per step; then a walk in rank order fills the
-/// hot part, a page per step. The cutoffs equal a sort of every key at once.
+/// The re-rank in bounded steps: a pass over the bundle's keys counts the keys that are always hot
+/// and gives each auto key's rank to an external sorter; its runs are merged until one merge can
+/// read them all; then a walk in rank order (most recent first, ties by hash) fills the hot part.
+/// The cutoffs equal a sort of every key at once. The sorter's files go with this value.
 pub struct Rerank {
     hot_max_mib: u32,
     tiers: BTreeMap<String, Tier>,
     cost: HotCost,
     budget: HotBudget,
     cursor: String,
+    ranks: Ranks,
     /// Hot keys that aren't auto (they count first).
     base: u64,
     /// The version's hot keys.
     hot: u64,
-    filled: bool,
-    after: Option<(Vec<u8>, Vec<u8>)>,
     /// The names that would be hot so far.
     names: u64,
-    /// The last key within the share a re-rank fills, and within the whole limit.
-    filled_to: Option<Rank>,
-    fits_to: Option<Rank>,
+    /// The last key within the share a re-rank fills, and within the whole limit (as [`rank_rec`]).
+    filled_to: Option<Vec<u8>>,
+    fits_to: Option<Vec<u8>>,
     ranked: u64,
+}
+
+/// The auto keys' ranks ([`rank_rec`]) on their way into order.
+enum Ranks {
+    /// Taking them; no sorter before the first step.
+    Filing(Option<Sorter>),
+    /// Merging the sorter's runs while there are too many to read at once.
+    Merging(Box<SorterMerge>),
+    /// Reading them in order.
+    Walking(Box<Sorted>),
+}
+
+impl Default for Ranks {
+    fn default() -> Self {
+        Ranks::Filing(None)
+    }
 }
 
 impl Rerank {
@@ -286,10 +302,9 @@ impl Rerank {
             cost,
             budget: cost.budget(mib),
             cursor: String::new(),
+            ranks: Ranks::default(),
             base: 0,
             hot: 0,
-            filled: false,
-            after: None,
             names: 0,
             filled_to: None,
             fits_to: None,
@@ -298,71 +313,83 @@ impl Rerank {
     }
 }
 
-/// A rank time as a key that sorts most recent first: every byte inverted, then 0xFF (so a
-/// shorter time that is a prefix of a longer one sorts after it).
-fn rank_key(r: &str) -> Vec<u8> {
-    let mut v: Vec<u8> = r.bytes().map(|b| !b).collect();
+/// A rank as bytes that sort most recent first, ties by hash: every byte of the time inverted, then
+/// 0xFF (so a shorter time that is a prefix of a longer one sorts after it), then the hash.
+fn rank_rec(at: &str, hash128: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(at.len() + 1 + hash128.len());
+    v.extend(at.bytes().map(|b| !b));
     v.push(0xFF);
+    v.extend_from_slice(hash128);
     v
 }
 
-/// The re-rank's first phase, one step: the head's `auto` keys go to the work file by rank, and
+/// The rank [`rank_rec`] wrote.
+fn rank_of_rec(rec: &[u8]) -> Result<Rank> {
+    let (rest, hash) = rec
+        .split_last_chunk::<16>()
+        .ok_or_else(|| anyhow!("a sorted rank is too short"))?;
+    let at = rest
+        .split_last()
+        .map(|(_, at)| at.iter().map(|b| !b).collect())
+        .unwrap_or_default();
+    Ok(Rank {
+        at: String::from_utf8(at)?,
+        hash: hash_hex(KeyHash(u128::from_be_bytes(*hash))),
+    })
+}
+
+/// Runs `f`, which reads or writes a re-rank's files, on a blocking thread.
+async fn on_files<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| anyhow!("a re-rank's step on its files stopped: {e}"))?
+}
+
+/// The re-rank's first phase, one step: the ranks of the head's `auto` keys go to `sorter`, and
 /// the hot keys that aren't `auto` count toward the budget. `Some(cutoffs)` when those alone
 /// fill it.
 async fn rerank_fill(
     cx: &BuildCx,
     bundle: &str,
     rr: &mut Rerank,
+    sorter: Option<Sorter>,
     per_step: usize,
 ) -> Result<Option<Option<TierCutoffs>>> {
     let b = bundle.to_string();
     let cursor = rr.cursor.clone();
     let keys = cx.keys.clone();
-    let (rows, base, hot, last) = cx
+    let (sorter, base, hot, last) = cx
         .db
         .read(move |c| {
             let scanned = keys.head(c, &b).scan(&cursor, per_step)?;
             let n = scanned.len();
-            let (mut out, mut base, mut hot, mut last) = (Vec::new(), 0u64, 0u64, None);
+            let mut sorter = match sorter {
+                Some(s) => s,
+                None => keys.rank_sorter()?,
+            };
+            let (mut base, mut hot, mut last) = (0u64, 0u64, None);
             for s in scanned {
                 hot += u64::from(s.part == Part::Hot);
                 let it = s.tier.as_deref() == Some(Tier::Auto.as_str());
                 if it {
-                    out.push((rank_key(&s.rank), s.hash128, s.rank));
+                    sorter.push(&rank_rec(&s.rank, &s.hash128))?;
                 } else if s.part == Part::Hot {
                     base += 1;
                 }
                 last = Some(s.key);
             }
             let last = if n >= per_step { last } else { None };
-            Ok::<_, anyhow::Error>((out, base, hot, last))
+            Ok::<_, anyhow::Error>((sorter, base, hot, last))
         })
         .await?;
     rr.base += base;
     rr.hot += hot;
-    if !rows.is_empty() {
-        let b = bundle.to_string();
-        cx
-            .keys
-            .with_work(bundle, move |c| {
-                let tx = c.unchecked_transaction()?;
-                {
-                    let mut st = tx.prepare_cached(
-                        "INSERT OR REPLACE INTO bundle_build_rank(bundle_id, rkey, hash128, r) VALUES (?1, ?2, ?3, ?4)",
-                    )?;
-                    for (k, h, r) in &rows {
-                        st.execute(params![b, k, h, r])?;
-                    }
-                }
-                tx.commit()?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .await?;
-    }
     match last {
-        Some(k) => rr.cursor = k,
+        Some(k) => {
+            rr.cursor = k;
+            rr.ranks = Ranks::Filing(Some(sorter));
+        }
         None => {
-            rr.filled = true;
             rr.names = rr.base;
             // What a name takes differs a little from build to build. A hot part that is already near
             // the share stays as large as it is, so a re-rank moves names by their rank alone.
@@ -381,6 +408,8 @@ async fn rerank_fill(
                     left: None,
                 })));
             }
+            let merge = on_files(move || Ok(sorter.into_merge()?)).await?;
+            rr.ranks = Ranks::Merging(Box::new(merge));
         }
     }
     Ok(None)
@@ -389,68 +418,60 @@ async fn rerank_fill(
 /// One re-rank step; `Some(cutoffs)` when done (`None` inside: nothing to rank yet, every key
 /// starts hot).
 pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<Option<Option<TierCutoffs>>> {
-    let b = bundle.to_string();
     let per_step = cx.compiler.step_rows(RANK_ROWS_PER_STEP);
-    if !rr.filled {
-        return rerank_fill(cx, bundle, rr, per_step).await;
-    }
-    let after = rr.after.clone();
-    let rows: Vec<(Vec<u8>, Vec<u8>, String)> = cx
-        .keys
-        .with_work(bundle, move |c| {
-            let (k, h) = after.unwrap_or_default();
-            let mut st = c.prepare_cached(
-                "SELECT rkey, hash128, r FROM bundle_build_rank WHERE bundle_id = ?1 AND (rkey, hash128) > (?2, ?3)
-                 ORDER BY rkey, hash128 LIMIT ?4",
-            )?;
-            let v = st
-                .query_map(params![b, k, h, per_step], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>(v)
-        })
-        .await?;
-    let n = rows.len();
+    // A step that fails or is cancelled drops what it took, and the files with it.
+    let mut sorted = match std::mem::take(&mut rr.ranks) {
+        Ranks::Filing(sorter) => return rerank_fill(cx, bundle, rr, sorter, per_step).await,
+        Ranks::Merging(mut merge) => {
+            rr.ranks = on_files(move || {
+                Ok(match merge.step(per_step)? {
+                    Some(sorted) => Ranks::Walking(Box::new(sorted)),
+                    None => Ranks::Merging(merge),
+                })
+            })
+            .await?;
+            return Ok(None);
+        }
+        Ranks::Walking(sorted) => sorted,
+    };
+    let (sorted, recs) = on_files(move || {
+        let mut recs = Vec::new();
+        while recs.len() < per_step {
+            let Some(rec) = sorted.pull()? else { break };
+            recs.push(rec.to_vec());
+        }
+        Ok((sorted, recs))
+    })
+    .await?;
+    let n = recs.len();
     let mut over = false;
-    for (k, h, at) in rows {
+    for rec in recs {
         rr.ranked += 1;
         rr.names = rr.names.saturating_add(1);
         if rr.names > rr.budget.all {
             over = true;
             break;
         }
-        let rank = Rank {
-            at,
-            hash: hash_hex(KeyHash(
-                <[u8; 16]>::try_from(h.as_slice())
-                    .map(u128::from_be_bytes)
-                    .unwrap_or(0),
-            )),
-        };
         if rr.names <= rr.budget.fill {
-            rr.filled_to = Some(rank.clone());
+            rr.filled_to = Some(rec.clone());
         }
-        rr.fits_to = Some(rank);
-        rr.after = Some((k, h));
+        rr.fits_to = Some(rec);
     }
     if !over && n >= per_step {
+        rr.ranks = Ranks::Walking(sorted);
         return Ok(None);
     }
     if rr.ranked == 0 {
         // Nothing to rank yet (a bundle's first build): every key starts hot.
         return Ok(Some(None));
     }
+    let last = if over { &rr.filled_to } else { &rr.fits_to };
     Ok(Some(Some(TierCutoffs {
         hot_max_mib: rr.hot_max_mib,
         tiers: std::mem::take(&mut rr.tiers),
         // Also when they all fit, the last one ranked: the version leaves out cold names below a
         // cold parent, so there can be more than were counted.
-        last_hot: if over {
-            rr.filled_to.take()
-        } else {
-            rr.fits_to.take()
-        },
+        last_hot: last.as_deref().map(rank_of_rec).transpose()?,
         all_fit: !over,
         cost: rr.cost,
         fill: rr.budget.fill,

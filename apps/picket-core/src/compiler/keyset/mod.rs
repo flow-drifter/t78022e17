@@ -11,7 +11,7 @@
 //! The head is in key-set files ([`crate::store::keys`], merge B): a base, the deltas after it
 //! and the address runs, named by the bundle's `bundle_store` row, read through the view the
 //! registry holds. A build's work lives in its per-build [`work::BuildWork`] ([`scratch`]), with
-//! bounded-RAM file-backed staging and a lazily opened SQLite work file for `ipfold` and `tier`;
+//! bounded-RAM file-backed staging and a lazily opened SQLite work file for `ipfold`;
 //! the reads that join the head with the work walk the head in key order beside an ordered read of
 //! the work, once for every shard they need ([`files`]).
 //!
@@ -289,8 +289,12 @@ impl Keys {
         files::KvBuild::new(c, bundle, fresh, self.clone())
     }
 
-    /// The work file of `bundle`'s build (the IP rules and the re-rank keep their own tables in
-    /// it).
+    /// A sorter for a re-rank's ranks, whose files go with it.
+    pub(crate) fn rank_sorter(&self) -> Result<crate::store::sort::Sorter> {
+        self.scratch.rank_sorter()
+    }
+
+    /// The work file of `bundle`'s build (the IP rules' table is in it).
     pub fn work(&self, bundle: &str) -> Result<Arc<WorkDb>> {
         self.scratch.get(bundle)
     }
