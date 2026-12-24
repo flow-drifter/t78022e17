@@ -335,6 +335,7 @@ async fn recv_loop(
     // when it is back here between batches, so inline work stuck for good reads as a stall.
     let mut tick = live.interval();
     loop {
+        #[cfg(feature = "testkit")]
         live.park_if_stalled().await;
         tokio::select! {
             _ = shutdown.changed() => return,

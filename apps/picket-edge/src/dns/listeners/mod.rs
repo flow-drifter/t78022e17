@@ -109,6 +109,7 @@ pub struct Live {
     /// How often an idle loop stamps.
     pub tick: Duration,
     /// Set by [`ListenerManager::stall_tasks_for_test`]: the loop parks at its next turn.
+    #[cfg(feature = "testkit")]
     stall: AtomicBool,
 }
 
@@ -119,13 +120,15 @@ impl Live {
             base: Instant::now(),
             last_ms: AtomicU64::new(0),
             tick: tick.max(Duration::from_millis(10)),
+            #[cfg(feature = "testkit")]
             stall: AtomicBool::new(false),
         })
     }
 
     /// Called by each loop at the top of every turn: parks for good once a test asked for a
     /// stall, so the loop stops reading and stamping while its socket stays open, as a stuck
-    /// loop does (edge.md §16; tests only).
+    /// loop does.
+    #[cfg(feature = "testkit")]
     pub async fn park_if_stalled(&self) {
         if self.stall.load(Relaxed) {
             std::future::pending::<()>().await;
@@ -620,7 +623,7 @@ impl ListenerManager {
     /// Ends a bound or retained listener's tasks, leaving it recorded as serving: what a crashed
     /// receive or accept loop looks like to the watchdog (its sockets close; tests). Returns how
     /// many.
-    #[doc(hidden)]
+    #[cfg(feature = "testkit")]
     pub async fn end_tasks_for_test(&self, id: &str) -> usize {
         let bound = self.bound.lock().await;
         if let Some(b) = bound.get(id) {
@@ -643,7 +646,7 @@ impl ListenerManager {
     /// Stalls a bound or retained listener's tasks: each parks at its next turn holding its socket
     /// open, so datagrams and connections queue unanswered and its mark stops, as a stuck loop
     /// does (tests). Returns how many.
-    #[doc(hidden)]
+    #[cfg(feature = "testkit")]
     pub async fn stall_tasks_for_test(&self, id: &str) -> usize {
         let bound = self.bound.lock().await;
         if let Some(b) = bound.get(id) {

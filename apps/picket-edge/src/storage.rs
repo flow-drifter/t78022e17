@@ -91,6 +91,7 @@ pub enum BundlesLocation {
 }
 
 /// The SSD checks' stand-in (tests: a drive that mounts late without a second filesystem).
+#[cfg(feature = "testkit")]
 pub type SsdCheckFn = Arc<dyn Fn() -> Result<(), SsdFailure> + Send + Sync>;
 
 /// Knobs tests set.
@@ -99,6 +100,7 @@ pub struct StorageTuning {
     /// How long after start the SSD may take to pass before hot files go to an eMMC copy.
     pub start_window: Duration,
     /// Replaces the four checks when set.
+    #[cfg(feature = "testkit")]
     pub ssd_check: Option<SsdCheckFn>,
     /// Without an SSD, keep cold page files and verdict sets in `data_dir` (a test host's, which
     /// isn't a gateway's eMMC).
@@ -109,6 +111,7 @@ impl Default for StorageTuning {
     fn default() -> Self {
         Self {
             start_window: START_WINDOW,
+            #[cfg(feature = "testkit")]
             ssd_check: None,
             cold_in_data_dir: false,
         }
@@ -570,6 +573,7 @@ pub struct Storage {
     /// The SSD has passed its checks at least once since start.
     ever_passed: std::sync::atomic::AtomicBool,
     start_window: std::sync::Mutex<Duration>,
+    #[cfg(feature = "testkit")]
     check_override: std::sync::Mutex<Option<SsdCheckFn>>,
     /// Why the diagnostic writer's lines go to stderr, as it last said ([`crate::diag_log::Target::off_ssd`]).
     diag_failure: std::sync::Mutex<Option<&'static str>>,
@@ -610,6 +614,7 @@ impl Storage {
             last_check: ArcSwap::from_pointee(None),
             ever_passed: std::sync::atomic::AtomicBool::new(false),
             start_window: std::sync::Mutex::new(START_WINDOW),
+            #[cfg(feature = "testkit")]
             check_override: std::sync::Mutex::new(None),
             diag_failure: std::sync::Mutex::new(None),
             diag_backlog: std::sync::atomic::AtomicBool::new(false),
@@ -619,7 +624,10 @@ impl Storage {
     /// Applies test knobs.
     pub fn tune(&self, t: &StorageTuning) {
         *self.start_window.lock().unwrap_or_else(PoisonError::into_inner) = t.start_window;
-        *self.check_override.lock().unwrap_or_else(PoisonError::into_inner) = t.ssd_check.clone();
+        #[cfg(feature = "testkit")]
+        {
+            *self.check_override.lock().unwrap_or_else(PoisonError::into_inner) = t.ssd_check.clone();
+        }
         self.cold_in_data_dir.store(t.cold_in_data_dir, Relaxed);
     }
 
@@ -699,23 +707,7 @@ impl Storage {
         let Some(c) = &self.checker else {
             return SsdState::NotConfigured;
         };
-        let stand_in = self
-            .check_override
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let mut result = match &stand_in {
-            Some(f) => f(),
-            None => c.check(self.disk.get(Loc::Ssd)),
-        };
-        if result == Err(SsdFailure::LowSpace) && stand_in.is_none() {
-            // Picket's own files count as free: make sure that count is current (the drive may
-            // have been mounted after start, or the spool grown since the last recount) before
-            // failing the drive for space.
-            self.recount_ssd();
-            result = c.check(self.disk.get(Loc::Ssd));
-        }
-        let st = match result {
+        let st = match self.run_checks(c) {
             Ok(()) => SsdState::Passing,
             Err(f) => SsdState::Failing(f),
         };
@@ -736,6 +728,29 @@ impl Storage {
         let failure = self.diag_failure.lock().unwrap_or_else(PoisonError::into_inner);
         self.publish_diag(*failure);
         st
+    }
+
+    fn run_checks(&self, c: &SsdChecker) -> Result<(), SsdFailure> {
+        #[cfg(feature = "testkit")]
+        {
+            let stand_in = self
+                .check_override
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(f) = stand_in {
+                return f();
+            }
+        }
+        let result = c.check(self.disk.get(Loc::Ssd));
+        if result != Err(SsdFailure::LowSpace) {
+            return result;
+        }
+        // Picket's own files count as free: make sure that count is current (the drive may
+        // have been mounted after start, or the spool grown since the last recount) before
+        // failing the drive for space.
+        self.recount_ssd();
+        c.check(self.disk.get(Loc::Ssd))
     }
 
     /// `diag_off_ssd` while the SSD passes but diagnostics go to stderr: a failed write's reason
