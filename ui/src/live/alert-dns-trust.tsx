@@ -63,12 +63,16 @@ function ServerList({ title, servers }: Readonly<{ title: string; servers: reado
 
 function BogusNamesList({
   names,
+  leftOut,
   flagged,
 }: Readonly<{
   names: readonly Record<string, unknown>[];
+  /** Times the alert had no room for a name. */
+  leftOut: number;
   flagged: ReadonlySet<string>;
 }>) {
   if (names.length === 0) return null;
+  const incomplete = names.filter((entry) => entry.incomplete === true).length;
   return (
     <div className="run-detail-block">
       <strong>Affected names ({fmt(names.length)})</strong>
@@ -88,6 +92,16 @@ function BogusNamesList({
           );
         })}
       </ul>
+      {leftOut > 0 && (
+        <p>
+          Not every name fits in the alert. Times one was left out: {fmt(leftOut)}.
+        </p>
+      )}
+      {incomplete > 0 && (
+        <p>
+          Names that may lack some of their clients: {fmt(incomplete)}.
+        </p>
+      )}
     </div>
   );
 }
@@ -129,7 +143,7 @@ export function DnssecBogusDetailsBlock({
   return (
     <Section title="DNSSEC validation details">
       <FactList rows={facts} />
-      <BogusNamesList names={names} flagged={flagged} />
+      <BogusNamesList names={names} leftOut={numVal(d, "names_left_out") ?? 0} flagged={flagged} />
       <ServerList title="Validator servers" servers={answeredBy} />
       {validatorGroup && (
         <VerifiedEntityRow

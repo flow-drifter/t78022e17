@@ -300,10 +300,17 @@ function alertMatchesDnssecBogus(
   const namesRaw = Object.hasOwn(details, "names") ? details.names : undefined;
   if (!Array.isArray(namesRaw)) return false;
   const tokens = detailClientTokens(detail);
-  return namesRaw.some((item) => {
-    const entry = asObject(item);
-    return entry ? dnssecNameEntryMatches(entry, detail, tokens, requireClientMatch) : false;
-  });
+  const entries = namesRaw.map(asObject).filter((entry) => entry !== null);
+  if (entries.some((entry) => dnssecNameEntryMatches(entry, detail, tokens, requireClientMatch))) return true;
+  // Not every name, or every edge and client of one, fits in a zone's alert, but its edges all do.
+  if (!stringList(details.edges).includes(detail.edge)) return false;
+  const listed = entries.find(
+    (entry) =>
+      normName(readStr(entry, "name") ?? "") === normName(detail.qname) &&
+      readStr(entry, "qtype")?.toUpperCase() === detail.qtype.trim().toUpperCase(),
+  );
+  if (listed) return listed.incomplete === true;
+  return typeof details.names_left_out === "number" && details.names_left_out > 0;
 }
 
 export interface VerifiedAlertLink {

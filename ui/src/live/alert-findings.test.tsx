@@ -327,7 +327,8 @@ describe("DNS validation, crosscheck, root zone, and proxy findings (#1332 check
         proof: "root DNSKEY signature invalid",
         validator_group: "g-dnssec",
         validator_answered_by: [{ upstream: "u-quad9", ip: "198.51.100.9", port: 853, tls_host: "dns.quad9.net", route: "direct" }],
-        names: [{ qname: ".", qtype: "DNSKEY" }],
+        names: [{ qname: ".", qtype: "DNSKEY", incomplete: true }],
+        names_left_out: 7,
       },
     });
     const disagrees = makeDetail({
@@ -413,6 +414,8 @@ describe("DNS validation, crosscheck, root zone, and proxy findings (#1332 check
     expect(await screen.findByText("DNSSEC validation details")).toBeInTheDocument();
     expect(screen.getAllByText(". (root zone)").length).toBeGreaterThan(0);
     expect(screen.getByText(/EDE 6 \(dnssec-bogus\)/)).toBeInTheDocument();
+    expect(screen.getByText(/Times one was left out: 7\./)).toBeInTheDocument();
+    expect(screen.getByText(/Names that may lack some of their clients: 1\./)).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /DNSSEC Group.*Validator group/i })).toHaveAttribute("href", "/groups/g-dnssec");
     expect(screen.getByRole("link", { name: /DNSSEC audit settings/i })).toHaveAttribute("href", "/settings/dnssec");
 

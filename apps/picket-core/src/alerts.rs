@@ -444,7 +444,7 @@ pub const MAX_HISTORY: usize = 1000;
 
 /// Bounds on what one raise may store.
 const MAX_TITLE: usize = 512;
-const MAX_DETAILS: usize = 64 * 1024;
+pub(crate) const MAX_DETAILS: usize = 64 * 1024;
 const MAX_KEY: usize = 1024;
 
 /// The alerts engine.
