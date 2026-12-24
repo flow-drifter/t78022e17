@@ -14,7 +14,8 @@
 //!   field);
 //! - day of month and day of week both restricted run on either (`0 0 1,15 * 1`), unless day of
 //!   week starts with `+`, which runs on both (`0 0 1 * +1`: the 1st when it is a Monday);
-//! - the nicknames `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily` and `@hourly`.
+//! - the nicknames `@yearly`, `@annually`, `@monthly`, `@weekly`, `@daily`, `@midnight` and
+//!   `@hourly`.
 //!
 //! Anything else is refused at save time with the reason, so a mistake is never read as some
 //! other valid schedule (#198): a name outside its own field (`mon * * * *`, `0 0 * * jan`) and a
