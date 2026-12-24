@@ -121,11 +121,23 @@ fn verify_bytes_and_signature_before_parsing_or_trusting_target() {
         reject(&modified, &sig, &trusted, VERSION, ARCH);
         reject(doc, "bad signature", &trusted, VERSION, ARCH);
         assert!((kind.verify)(doc, &[0xff], &trusted, VERSION, ARCH).is_err());
-        for version in ["1.2.4", "1.2", "../1.2.3", "1.2.99999999999999999999"] {
-            reject(doc, &sig, &trusted, version, ARCH);
-        }
-        for arch in ["x86_64", "arm64"] {
-            reject(doc, &sig, &trusted, VERSION, arch);
+        reject(doc, &sig, &trusted, "1.2.4", ARCH);
+        reject(doc, &sig, &trusted, VERSION, "x86_64");
+        // A malformed target is refused even where the signed document names the same one.
+        let long = format!("{}1.2.3", "0".repeat(64));
+        for (version, arch) in [
+            ("1.2", ARCH),
+            ("../1.2.3", ARCH),
+            ("1.2.99999999999999999999", ARCH),
+            (long.as_str(), ARCH),
+            (VERSION, "arm64"),
+        ] {
+            let mut target: Value = serde_json::from_slice(doc).unwrap();
+            target["version"] = json!(version);
+            target["arch"] = json!(arch);
+            let target = serde_json::to_vec(&target).unwrap();
+            let comment = kind.comment.replace(VERSION, version).replace(ARCH, arch);
+            reject(&target, &sign(&keys, &target, &comment), &trusted, version, arch);
         }
         // Each format has its own trusted comment, and the archive another.
         for comment in [
@@ -166,6 +178,25 @@ fn verify_bytes_and_signature_before_parsing_or_trusting_target() {
         long.push_str(&"\n".repeat(usize::try_from(MAX_SIGNATURE).unwrap()));
         let err = verify(doc, &long, &trusted, VERSION, ARCH).unwrap_err();
         assert!(err.to_string().contains("oversized"), "{err}");
+    }
+}
+
+/// Valid but not prehashed: minisign's published example, whose key signed `test`.
+#[test]
+fn a_legacy_signature_is_rejected() {
+    const KEY: &str = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+    const SIGNATURE: &str = "untrusted comment: signature from minisign secret key
+RWQf6LRCGA9i59SLOFxz6NxvASXDJeRtuZykwQepbDEGt87ig1BNpWaVWuNrm73YiIiJbq71Wi+dP9eKL8OC351vwIasSSbXxwA=
+trusted comment: timestamp:1555779966\tfile:test
+QtKMXWyYcwdpZAlPF7tE2ENJkRd1ujvKjlj1m9RtHTBnZPa5WKU5uWRs5GoP5M/VqE81QFuMKI5k/SfNQUaOAA==";
+    let sig = Signature::decode(SIGNATURE).unwrap();
+    PublicKey::from_base64(KEY)
+        .unwrap()
+        .verify(b"test", &sig, true)
+        .unwrap();
+    for kind in kinds() {
+        let err = (kind.verify)(b"test", SIGNATURE.as_bytes(), &[KEY.into()], VERSION, ARCH).unwrap_err();
+        assert!(err.to_string().contains("no trusted signature"), "{err}");
     }
 }
 
