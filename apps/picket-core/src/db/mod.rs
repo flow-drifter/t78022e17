@@ -29,6 +29,27 @@ pub const CHUNK_ROWS: usize = 50_000;
 /// Writer queue bound; senders wait when it is full.
 pub const WRITE_QUEUE: usize = 1024;
 
+/// The page size of a new `metrics.db`. Each small commit writes whole pages of several indexes to
+/// the WAL, so small pages write far less than SQLite's default of 4 KiB
+/// (`docs/benchmarks/log-and-metric-writes.md`).
+const METRICS_PAGE_BYTES: u32 = 1024;
+/// The WAL a commit leaves before it checkpoints, whatever page size a new file gets: SQLite's
+/// default (1,000 pages) at 4 KiB pages. Counted in pages alone, small pages would checkpoint more
+/// often, and each checkpoint writes the pages changed since the last one again.
+const CHECKPOINT_BYTES: u32 = 4_096_000;
+
+/// Sets the page size, which only an empty database takes and only before its journal mode is
+/// set, and the checkpoint interval that goes with it.
+fn set_page_size(conn: &Connection, bytes: u32) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!("PRAGMA page_size = {bytes};"))?;
+    // A pragma that sets a value answers with it.
+    conn.query_row(
+        &format!("PRAGMA wal_autocheckpoint = {}", CHECKPOINT_BYTES / bytes.max(1)),
+        [],
+        |_| Ok(()),
+    )
+}
+
 /// `PRAGMA synchronous` level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Synchronous {
@@ -51,6 +72,8 @@ pub struct DbOptions {
     /// its peak: a large transaction, or readers that keep a checkpoint from finishing, grow it
     /// past this; it shrinks back to it the next time the log restarts from its beginning.
     pub wal_keep_bytes: i64,
+    /// The page size of a new file ([`set_page_size`]).
+    pub page_bytes: u32,
 }
 
 impl DbOptions {
@@ -65,6 +88,7 @@ impl DbOptions {
             readers: 4,
             busy_timeout: Duration::from_secs(5),
             wal_keep_bytes: 64 * 1024 * 1024,
+            page_bytes: 4096,
         }
     }
 
@@ -78,16 +102,18 @@ impl DbOptions {
             readers: 2,
             busy_timeout: Duration::from_secs(5),
             wal_keep_bytes: 16 * 1024 * 1024,
+            page_bytes: METRICS_PAGE_BYTES,
         }
     }
 }
 
-/// Opens a connection with core's pragmas. A new file gets `auto_vacuum = INCREMENTAL` before
-/// anything else (it only takes effect on an empty database; core.md §3 never runs a full
-/// `VACUUM`), then WAL, with [`DbOptions::wal_keep_bytes`] as its `journal_size_limit`.
+/// Opens a connection with core's pragmas. A new file gets its page size and `auto_vacuum =
+/// INCREMENTAL` before anything else (they only take effect on an empty database; core never runs
+/// a full `VACUUM`), then WAL, with [`DbOptions::wal_keep_bytes`] as its `journal_size_limit`.
 pub fn open_connection(opts: &DbOptions, cache_kib: i64) -> Result<Connection> {
     let conn = Connection::open(&opts.path).with_context(|| format!("open {}", opts.path.display()))?;
     conn.busy_timeout(opts.busy_timeout)?;
+    set_page_size(&conn, opts.page_bytes)?;
     let pages: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     if pages == 0 {
         conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
@@ -582,6 +608,20 @@ mod tests {
         assert_eq!(av, 2, "auto_vacuum = INCREMENTAL");
         assert_eq!(sync, 2, "synchronous = FULL");
         assert_eq!(mode, "wal");
+    }
+
+    /// The checkpoint interval is counted in pages: small pages keep SQLite's 4 MB of WAL.
+    #[test]
+    fn a_new_file_gets_its_page_size_and_checkpoint_interval() {
+        let d = tempfile::tempdir().unwrap();
+        for (opts, want) in [
+            (DbOptions::core(d.path()), (4096, 1000)),
+            (DbOptions::metrics(d.path()), (1024, 4000)),
+        ] {
+            let c = open_connection(&opts, 1024).unwrap();
+            let get = |p: &str| c.query_row(p, [], |r| r.get::<_, i64>(0)).unwrap();
+            assert_eq!((get("PRAGMA page_size"), get("PRAGMA wal_autocheckpoint")), want);
+        }
     }
 
     /// #149: one call frees the batch it asks for, not the single page one step of the pragma

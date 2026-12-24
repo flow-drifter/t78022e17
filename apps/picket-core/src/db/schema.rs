@@ -3183,6 +3183,8 @@ mod tests {
             assert_eq!(user_version(&c).unwrap(), s.version, "{}", s.name);
             let av: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
             assert_eq!(av, 2, "{}", s.name);
+            let page: u32 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            assert_eq!(page, opts.page_bytes, "{}", s.name);
         }
         check_databases(d.path()).unwrap();
     }
@@ -3282,6 +3284,8 @@ mod tests {
         assert_eq!(tables(&c).len(), METRICS_TABLES.len());
         let av: i64 = c.query_row("PRAGMA auto_vacuum", [], |r| r.get(0)).unwrap();
         assert_eq!(av, 2);
+        let page: u32 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(page, metrics.page_bytes);
         let mode = std::fs::metadata(&metrics.path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         let left: Vec<_> = std::fs::read_dir(dir)
