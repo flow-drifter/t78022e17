@@ -110,7 +110,9 @@ updates:
           - version-update:semver-minor
           - version-update:semver-patch
   - package-ecosystem: uv
-    directory: /
+    directories:
+      - /
+      - /tools/schemathesis
     schedule:
       interval: weekly
       day: monday
