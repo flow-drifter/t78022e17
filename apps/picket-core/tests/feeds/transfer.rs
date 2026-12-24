@@ -1230,6 +1230,65 @@ async fn merged_and_appended_suricata_lines_give_what_they_gave() {
     }
 }
 
+/// An import that adds only a signature to entries read in another format is of the feed's format, with
+/// mixed settings, so an export has the signature. One that adds nothing leaves the format it found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_imported_after_a_format_change_is_exported() {
+    let srv = TestServer::start(&[HOST], |_s: &Seen| Reply::status(404)).await;
+    let c = core_with(Some(&srv)).await;
+    let def = |id: &str, format: &str| {
+        json!({"id": id, "name": id, "provider": "http", "format": format,
+               "provider_config": {"url": format!("https://{HOST}/{id}.txt")},
+               "modes": {"dns": {"mode": "aggregate"}, "suricata": {"mode": "aggregate"}}})
+    };
+    let accepted = "SELECT count(*) FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted'";
+    let merge = async |id: &str, n: i64, text: &str| {
+        let path = format!("/feeds/{id}/import?mode=merge");
+        let (st, v) = import(&c, &path, text.as_bytes().to_vec()).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        wait_until("the import", || async {
+            count(&c, accepted, id).await == n && !c.state.feeds.is_busy(id)
+        })
+        .await;
+        get_json(&c, &format!("/feeds/{id}/export")).await
+    };
+    create_feed(&c, def("src", "plain")).await;
+    merge("src", 1, "a.example\n").await;
+    update_feed(&c, "src", def("src", "suricata")).await;
+
+    let export = merge("src", 2, "# nothing\n").await;
+    assert_eq!(export["feed"]["format"], "plain");
+    assert!(export["feed"].get("mixed_format_settings").is_none(), "{export}");
+
+    let rule = |rev: u32| {
+        format!("alert http any any -> any any (msg:\"p\"; http.uri; content:\"/p\"; sid:1; rev:{rev};)")
+    };
+    for (n, rev) in [(3, 1), (4, 2)] {
+        let export = merge("src", n, &rule(rev)).await;
+        assert_eq!(export["feed"]["format"], "suricata");
+        assert_eq!(export["feed"]["mixed_format_settings"], true);
+        let last = export["entries"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            (&last["rule_type"], &last["raw"]),
+            (&json!("suricata"), &json!(rule(rev)))
+        );
+    }
+    // Nor does one that adds nothing take the signature out again.
+    let export = merge("src", 5, "# nothing\n").await;
+    assert_eq!(export["feed"]["format"], "suricata");
+    let last = export["entries"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["raw"], json!(rule(2)));
+
+    // So does one into a feed that has signatures and no entries.
+    create_feed(&c, def("only", "suricata")).await;
+    let before = merge("only", 1, &rule(1)).await;
+    update_feed(&c, "only", def("only", "plain")).await;
+    let export = merge("only", 2, "# nothing\n").await;
+    assert_eq!(export["feed"]["format"], "suricata");
+    assert_eq!(export["entries"], before["entries"]);
+    assert_eq!(export["entries"].as_array().unwrap().len(), 1);
+}
+
 /// A MISP warninglist: both exports imported with their `misp_type` and `picket_first_seen`
 /// dates; an empty feed's export too; a bad date is a parse error of its value, a key not in
 /// `list` ignored.
