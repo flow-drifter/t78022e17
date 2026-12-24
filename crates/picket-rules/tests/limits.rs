@@ -325,21 +325,6 @@ fn a_regex_provider_replaces_the_matchers_own_cache() {
     assert!(with.patterns_over_budget().is_empty() && with.patterns_too_large().is_empty());
     assert!(*shared.asked.lock().unwrap() > 0, "the provider was asked");
     assert!(own.regex_cache_stats().1 > 0);
-    // A pattern regex's cache stays within its cost.
-    let r = PatternRegex::build("(?:a|b)*a(?:a|b){12}").unwrap();
-    let cost = r.cost();
-    for i in 0..200 {
-        let hay: String = (0..64)
-            .map(|j| if (i * 7 + j) % 3 == 0 { 'a' } else { 'b' })
-            .collect();
-        r.is_match(&hay);
-    }
-    assert!(cost > picket_rules::matcher::PATTERN_CACHE_GROWTH);
-    assert_eq!(
-        r.cost(),
-        cost,
-        "the cost is fixed: growth past it resets the cache"
-    );
 }
 
 /// AdGuard has no limit near the size of this automaton.

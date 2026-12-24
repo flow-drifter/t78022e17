@@ -115,7 +115,7 @@ fn mutated_lines() {
                 )
                 .unwrap_or_else(|e| panic!("{text:?}: {e}"));
                 assert_eq!(back, rule, "{text:?}");
-                let _ = (rule.fold(), rule.pattern_spec(), rule.ip_spec());
+                let _ = (rule.fold(), rule.pattern_spec());
                 if all_rules.len() < 400 {
                     all_rules.push(rule);
                 }

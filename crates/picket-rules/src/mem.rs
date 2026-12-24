@@ -26,17 +26,15 @@ pub fn string_bytes(s: &str, capacity: usize) -> usize {
 /// number of buckets, at most 7/8 full past 8, each a `(K, V)` plus a control byte, and one
 /// 16-byte control group).
 pub fn hash_map_bytes<K, V>(map: &HashMap<K, V>) -> usize {
-    let cap = map.capacity();
+    hash_table_bytes::<K, V>(map.capacity())
+}
+
+/// [`hash_map_bytes`] of a map with this capacity.
+pub fn hash_table_bytes<K, V>(cap: usize) -> usize {
     if cap == 0 {
         return 0;
     }
-    let buckets = if cap < 4 {
-        4
-    } else if cap < 8 {
-        8
-    } else {
-        cap.saturating_mul(8).div_ceil(7).next_power_of_two()
-    };
+    let buckets = cap.saturating_mul(8).div_ceil(7).next_power_of_two().max(4);
     let entry = std::mem::size_of::<(K, V)>();
     alloc_bytes(buckets.saturating_mul(entry.saturating_add(1)).saturating_add(16))
 }
@@ -58,5 +56,21 @@ mod tests {
         assert_eq!(hash_map_bytes(&m), 0);
         m.insert("a".into(), 1);
         assert_eq!(hash_map_bytes(&m), alloc_bytes(4 * 33 + 16));
+        for (cap, buckets) in [
+            (1, 4),
+            (3, 4),
+            (4, 8),
+            (7, 8),
+            (8, 16),
+            (14, 16),
+            (15, 32),
+            (28, 32),
+        ] {
+            assert_eq!(
+                hash_table_bytes::<String, usize>(cap),
+                alloc_bytes(buckets * 33 + 16),
+                "{cap}"
+            );
+        }
     }
 }

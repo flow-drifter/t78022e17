@@ -31,7 +31,6 @@ fuzz_target!(|data: &[u8]| {
             assert_eq!(back, rule);
             let _ = rule.fold();
             let _ = rule.pattern_spec();
-            let _ = rule.ip_spec();
             let _ = policy::covering(&rule);
             let _ = compile::can_match_ip_text(&rule);
         }

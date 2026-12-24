@@ -146,9 +146,6 @@ pub struct RuleMatch {
     pub role: Role,
     /// The level its applying flags give (rules.md §4).
     pub level: Option<Level>,
-    /// Ranks rules within a level for attribution (rules.md §4 "the more specific rule wins"):
-    /// 1000 × urlfilter's specifier count + labels of the matched key (or prefix bits of a range).
-    pub specificity: u32,
     pub how: MatchHow,
     /// For [`Role::Overridden`]: the rule that cancelled it (the deciding exception, the
     /// `$badfilter` rule, or the `@@…$dnsrewrite` rule), so attribution can name it too.
@@ -197,12 +194,6 @@ pub fn pattern_admission_limit(budget: usize) -> usize {
     budget.saturating_sub(budget / CACHE_GROWTH_SHARE)
 }
 
-/// A pattern regex's resident cost: its compiled regex's heap plus a fresh search cache. The one
-/// cost model for pattern admission, here and in picket-bundle's compiler and edge reader.
-pub fn regex_cost(regex: &regex_automata::meta::Regex, cache: &regex_automata::meta::Cache) -> usize {
-    regex.memory_usage().saturating_add(cache.memory_usage())
-}
-
 /// What a pattern costs against a bundle's budget: a text rule from its text alone
 /// ([`crate::wildcard::TextPattern::cost`]), a regex by [`regex_source_cost`]. `None` when it is too large to hold.
 pub fn pattern_cost(spec: &PatternSpec) -> Option<usize> {
@@ -213,12 +204,10 @@ pub fn pattern_cost(spec: &PatternSpec) -> Option<usize> {
     }
 }
 
-/// [`regex_cost`] of the regex `source`, building it as the reference matcher does
+/// [`PatternRegex::resident_cost`] of the regex `source`, building it as the reference matcher does
 /// ([`crate::analysis::build_regex`]); `None` when it doesn't build (over the NFA limit).
 pub fn regex_source_cost(source: &str) -> Option<usize> {
-    let re = build_regex(source).ok()?;
-    let cache = re.create_cache();
-    Some(regex_cost(&re, &cache))
+    Some(PatternRegex::build(source)?.resident_cost())
 }
 
 /// Which of a bundle's patterns its reference matcher holds, under `budget` (the resident set of
@@ -346,24 +335,19 @@ pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
         .filter(|(i, r)| is_pattern(purpose, feeds.is_some(), r) && !copies.contains_key(i))
         .filter_map(|(i, r)| pattern_entry(i, r))
         .collect();
-    let mut failed = HashSet::new();
-    let (resident, over) = admit_in_order(
-        &patterns,
-        pattern_admission_limit(budget),
-        &mut failed,
-        |_, spec| pattern_cost(spec).map(|c| ((), c)),
-    );
+    let admitted = admit_in_order(&patterns, pattern_admission_limit(budget), |spec| {
+        pattern_cost(spec).map(|c| ((), c))
+    });
     let rule = |pi: usize| patterns.get(pi).map(|p| p.rule);
-    let mut too_large: Vec<usize> = failed.into_iter().filter_map(rule).collect();
-    too_large.sort_unstable();
     PatternAdmission {
-        resident: resident
+        resident: admitted
+            .resident
             .into_iter()
             .filter_map(|(pi, (), c)| rule(pi).map(|r| (r, c)))
             .collect(),
         copies: Vec::new(),
-        over_budget: over.into_iter().filter_map(rule).collect(),
-        too_large,
+        over_budget: admitted.over.into_iter().filter_map(rule).collect(),
+        too_large: admitted.failed.into_iter().filter_map(rule).collect(),
     }
     .with_copies(&copies)
 }
@@ -371,12 +355,17 @@ pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
 /// True for a rule that is a pattern of the reference matcher (the filter [`BundleMatcher::new`]
 /// applies). `by_feed` as for [`pattern_admission_of`]: a block carries a feed-local exception.
 pub fn is_pattern(purpose: BundlePurpose, by_feed: bool, r: &Rule) -> bool {
-    !r.kind.is_browser()
-        && r.rule_type != RuleType::Browser
+    takes_part(purpose, by_feed, r) && r.key_kind().is_pattern()
+}
+
+/// True for a rule of a `purpose` bundle that compiles to something of its own. A feed-local exception
+/// acts through the blocks of its feed, and a `$badfilter` rule takes part only as a rewrite (AdGuard
+/// computes rewrites without it).
+pub fn takes_part(purpose: BundlePurpose, by_feed: bool, r: &Rule) -> bool {
+    r.rule_type != RuleType::Browser
         && (purpose != BundlePurpose::LookupScope || r.rule_type == RuleType::Dns)
-        && (!r.is_badfilter() || r.is_rewrite())
-        && r.key_kind().is_pattern()
         && !(by_feed && is_local_exception(r))
+        && (!r.is_badfilter() || r.is_rewrite())
 }
 
 /// The entry of rule `i`, one that [`is_pattern`].
@@ -400,11 +389,11 @@ fn pattern_entry(i: usize, r: &Rule) -> Option<PatternEntry> {
 fn admit_in_order<T>(
     patterns: &[PatternEntry],
     limit: usize,
-    failed: &mut HashSet<usize>,
-    mut build: impl FnMut(usize, &PatternSpec) -> Option<(T, usize)>,
-) -> (Vec<(usize, T, usize)>, Vec<usize>) {
+    mut build: impl FnMut(&PatternSpec) -> Option<(T, usize)>,
+) -> Admitted<T> {
     let mut resident = Vec::new();
     let mut over = Vec::new();
+    let mut failed = Vec::new();
     let mut used = 0usize;
     let mut full = false;
     let order = patterns
@@ -413,15 +402,15 @@ fn admit_in_order<T>(
         .filter(|(_, p)| p.allow)
         .chain(patterns.iter().enumerate().filter(|(_, p)| !p.allow));
     for (pi, p) in order {
-        if !p.spec.is_charged() || p.copy_of.is_some() || failed.contains(&pi) {
+        if !p.spec.is_charged() || p.copy_of.is_some() {
             continue;
         }
         if full {
             over.push(pi);
             continue;
         }
-        let Some((t, cost)) = build(pi, &p.spec) else {
-            failed.insert(pi);
+        let Some((t, cost)) = build(&p.spec) else {
+            failed.push(pi);
             continue;
         };
         if used.saturating_add(cost) > limit {
@@ -434,32 +423,37 @@ fn admit_in_order<T>(
     }
     resident.sort_by_key(|r| r.0);
     over.sort_unstable();
-    (resident, over)
+    failed.sort_unstable();
+    Admitted {
+        resident,
+        over,
+        failed,
+    }
 }
 
-/// The growth a [`PatternRegex`]'s lazy-DFA cache may take past its fresh size before it is
-/// reset, so its memory stays within [`PatternRegex::cost`].
+/// What [`admit_in_order`] decides, by pattern index, each list in bundle order.
+struct Admitted<T> {
+    /// (index, built value, cost).
+    resident: Vec<(usize, T, usize)>,
+    /// Past the limit.
+    over: Vec<usize>,
+    /// Those that don't build.
+    failed: Vec<usize>,
+}
+
+/// The growth [`PatternRegex::is_match`] allows a lazy-DFA cache past its fresh size before it resets it.
 pub const PATTERN_CACHE_GROWTH: usize = 64 * 1024;
 
-/// One pattern regex, built as the reference matcher builds it, with its own lazy-DFA cache whose
-/// growth is capped ([`PATTERN_CACHE_GROWTH`]): its memory never passes [`PatternRegex::cost`].
-/// For a caller that keeps compiled patterns under one budget of its own ([`RegexProvider`]).
+/// One pattern regex, built as the reference matcher builds it, with its own lazy-DFA cache. For a
+/// caller that keeps compiled patterns under one budget: it charges [`PatternRegex::resident_cost`] for
+/// each and bounds their growth.
 pub struct PatternRegex {
     regex: regex_automata::meta::Regex,
     cache: Mutex<regex_automata::meta::Cache>,
     heap: usize,
     fresh: usize,
-    /// The cache's growth past `fresh` as last measured (at most [`PATTERN_CACHE_GROWTH`]).
+    /// The cache's growth past `fresh` as last measured.
     growth: std::sync::atomic::AtomicUsize,
-}
-
-impl std::fmt::Debug for PatternRegex {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PatternRegex")
-            .field("heap", &self.heap)
-            .field("fresh", &self.fresh)
-            .finish()
-    }
 }
 
 impl PatternRegex {
@@ -477,13 +471,6 @@ impl PatternRegex {
         })
     }
 
-    /// The most memory it takes: the regex's heap, a fresh cache and the growth allowed past it.
-    pub fn cost(&self) -> usize {
-        self.heap
-            .saturating_add(self.fresh)
-            .saturating_add(PATTERN_CACHE_GROWTH)
-    }
-
     /// Its resident cost: the regex's heap and a fresh cache, [`pattern_cost`]'s measure (the one
     /// pattern admission uses). A caller keeping many under one budget charges this per regex and
     /// bounds their caches' growth ([`PatternRegex::growth`]) in a pool of its own.
@@ -491,8 +478,7 @@ impl PatternRegex {
         self.heap.saturating_add(self.fresh)
     }
 
-    /// Its cache's growth past a fresh cache, as measured after the last search (at most
-    /// [`PATTERN_CACHE_GROWTH`]).
+    /// Its cache's growth past a fresh cache, as measured after the last search.
     pub fn growth(&self) -> usize {
         self.growth.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -507,8 +493,13 @@ impl PatternRegex {
     }
 
     /// True when the regex matches `haystack` (searching with the earliest match, as the matcher
-    /// does); a cache grown past its allowance is reset afterwards.
+    /// does); a cache grown past [`PATTERN_CACHE_GROWTH`] is reset afterwards.
     pub fn is_match(&self, haystack: &str) -> bool {
+        self.search(haystack, PATTERN_CACHE_GROWTH)
+    }
+
+    /// [`PatternRegex::is_match`] with another limit of the cache's growth.
+    fn search(&self, haystack: &str, growth: usize) -> bool {
         let Ok(mut c) = self.cache.lock() else {
             return self.regex.is_match(haystack);
         };
@@ -516,7 +507,7 @@ impl PatternRegex {
             .regex
             .search_with(&mut c, &regex_automata::Input::new(haystack).earliest(true))
             .is_some();
-        if c.memory_usage() > self.fresh.saturating_add(PATTERN_CACHE_GROWTH) {
+        if c.memory_usage() > self.fresh.saturating_add(growth) {
             *c = self.regex.create_cache();
         }
         self.growth.store(
@@ -537,23 +528,12 @@ pub trait RegexProvider: Send + Sync {
     fn is_match(&self, source: &str, haystack: &str) -> bool;
 }
 
-/// One compiled regex and the lazy-DFA cache it searches with.
-struct CompiledPattern {
-    regex: Arc<regex_automata::meta::Regex>,
-    cache: Arc<Mutex<regex_automata::meta::Cache>>,
-    /// The regex's heap.
-    heap: usize,
-    /// A fresh cache's size.
-    fresh: usize,
-    /// The cache's size as last measured.
-    cache_bytes: usize,
+/// A resident regex.
+struct Held {
+    regex: Arc<PatternRegex>,
+    /// Its cache's growth as last counted.
+    growth: usize,
     last_use: u64,
-}
-
-impl CompiledPattern {
-    fn growth(&self) -> usize {
-        self.cache_bytes.saturating_sub(self.fresh)
-    }
 }
 
 /// Compiled pattern regexes under a memory budget (README §2 "Bounded"; core.md §6; review
@@ -577,13 +557,12 @@ struct RegexCache {
     /// Cache growth past fresh sizes.
     growth: usize,
     tick: u64,
-    entries: HashMap<usize, CompiledPattern>,
+    entries: HashMap<usize, Held>,
     /// Patterns whose regex didn't build (over the NFA limit): they match nothing.
-    failed: HashSet<usize>,
+    failed: Vec<usize>,
     /// Patterns past the budget, in bundle order: they match nothing.
     over_budget: Vec<usize>,
     builds: u64,
-    resets: u64,
 }
 
 impl RegexCache {
@@ -598,43 +577,28 @@ impl RegexCache {
         }
         self.admitted = true;
         let limit = pattern_admission_limit(self.budget);
-        let mut old = std::mem::take(&mut self.entries);
         let mut builds = 0u64;
-        let (resident, over) = admit_in_order(patterns, limit, &mut self.failed, |pi, spec| {
+        let admitted = admit_in_order(patterns, limit, |spec| {
             let PatternForm::Regex(source) = &spec.form else {
                 return pattern_cost(spec).map(|cost| (None, cost));
             };
-            if let Some(e) = old.remove(&pi) {
-                let cost = e.heap.saturating_add(e.fresh);
-                return Some((Some(e), cost));
-            }
-            let regex = build_regex(source).ok()?;
+            let regex = Arc::new(PatternRegex::build(source)?);
             builds = builds.saturating_add(1);
-            let cache = regex.create_cache();
-            let cost = regex_cost(&regex, &cache);
-            let fresh = cache.memory_usage();
-            let compiled = CompiledPattern {
-                heap: regex.memory_usage(),
-                regex: Arc::new(regex),
-                cache: Arc::new(Mutex::new(cache)),
-                fresh,
-                cache_bytes: fresh,
+            let cost = regex.resident_cost();
+            let held = Held {
+                regex,
+                growth: 0,
                 last_use: 0,
             };
-            Some((Some(compiled), cost))
+            Some((Some(held), cost))
         });
         self.builds = self.builds.saturating_add(builds);
-        self.over_budget = over;
-        let mut used = 0usize;
-        for (pi, e, cost) in resident {
-            used = used.saturating_add(cost);
-            if let Some(e) = e {
-                self.entries.insert(pi, e);
-            }
-        }
-        self.resident = used;
-        self.growth = self.entries.values().map(CompiledPattern::growth).sum();
-        self.trim(usize::MAX);
+        self.over_budget = admitted.over;
+        self.failed = admitted.failed;
+        self.resident = admitted.resident.iter().map(|r| r.2).sum();
+        self.growth = 0;
+        let regexes = admitted.resident.into_iter();
+        self.entries = regexes.filter_map(|(pi, e, _)| Some((pi, e?))).collect();
     }
 
     /// True when text rule `pi` is resident.
@@ -643,29 +607,22 @@ impl RegexCache {
         self.over_budget.binary_search(&pi).is_err()
     }
 
-    /// The regex and cache for resident pattern `pi`; `None` when it isn't resident (over the
-    /// NFA limit or past the budget: it matches nothing).
-    fn get(
-        &mut self,
-        pi: usize,
-        patterns: &[PatternEntry],
-    ) -> Option<(
-        Arc<regex_automata::meta::Regex>,
-        Arc<Mutex<regex_automata::meta::Cache>>,
-    )> {
+    /// The regex of resident pattern `pi`; `None` when it isn't resident (over the NFA limit or past
+    /// the budget: it matches nothing).
+    fn get(&mut self, pi: usize, patterns: &[PatternEntry]) -> Option<Arc<PatternRegex>> {
         self.admit(patterns);
         self.tick = self.tick.saturating_add(1);
         let e = self.entries.get_mut(&pi)?;
         e.last_use = self.tick;
-        Some((e.regex.clone(), e.cache.clone()))
+        Some(e.regex.clone())
     }
 
-    /// Records a cache's size after a search and resets caches past the growth budget.
-    fn measured(&mut self, pi: usize, cache_bytes: usize) {
+    /// Counts a cache's growth after a search and resets caches past the growth budget.
+    fn measured(&mut self, pi: usize) {
         if let Some(e) = self.entries.get_mut(&pi) {
-            self.growth = self.growth.saturating_sub(e.growth());
-            e.cache_bytes = cache_bytes;
-            self.growth = self.growth.saturating_add(e.growth());
+            self.growth = self.growth.saturating_sub(e.growth);
+            e.growth = e.regex.growth();
+            self.growth = self.growth.saturating_add(e.growth);
         }
         self.trim(pi);
     }
@@ -673,21 +630,11 @@ impl RegexCache {
     /// Resets least recently used caches that grew (`keep`'s last) until the growth fits.
     fn trim(&mut self, keep: usize) {
         while self.growth > self.growth_budget() {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, e)| e.growth() > 0)
-                .min_by_key(|(k, e)| (**k == keep, e.last_use))
-                .map(|(k, _)| *k);
-            let Some(v) = victim else { break };
-            let Some(e) = self.entries.get_mut(&v) else { break };
-            if let Ok(mut c) = e.cache.lock() {
-                *c = e.regex.create_cache();
-                e.fresh = c.memory_usage();
-            }
-            self.growth = self.growth.saturating_sub(e.growth());
-            e.cache_bytes = e.fresh;
-            self.resets = self.resets.saturating_add(1);
+            let grown = self.entries.iter_mut().filter(|(_, e)| e.growth > 0);
+            let victim = grown.min_by_key(|(k, e)| (**k == keep, e.last_use));
+            let Some((_, e)) = victim else { break };
+            e.regex.reset_cache();
+            self.growth = self.growth.saturating_sub(std::mem::take(&mut e.growth));
         }
     }
 
@@ -847,14 +794,7 @@ impl BundleMatcher {
         let mut entry_of: HashMap<usize, usize> = HashMap::new();
         let mut ip_rules = Vec::new();
         for (i, r) in rules.iter().enumerate() {
-            if r.kind.is_browser() || r.rule_type == RuleType::Browser {
-                continue;
-            }
-            if purpose == BundlePurpose::LookupScope && r.rule_type != RuleType::Dns {
-                continue;
-            }
-            // A `$badfilter` rule takes part only as a rewrite (AdGuard).
-            if r.is_badfilter() && !r.is_rewrite() {
+            if !takes_part(purpose, false, r) {
                 continue;
             }
             match r.key_kind() {
@@ -1000,7 +940,7 @@ impl BundleMatcher {
     /// The rules whose regex is over the NFA limit ([`crate::analysis::NFA_SIZE_LIMIT`]) among
     /// those built (patterns past the budget aren't built): they match nothing either.
     pub fn patterns_too_large(&self) -> Vec<usize> {
-        self.dropped(|c| c.failed.iter().copied().collect())
+        self.dropped(|c| c.failed.clone())
     }
 
     fn dropped(&self, f: impl Fn(&RegexCache) -> Vec<usize>) -> Vec<usize> {
@@ -1246,7 +1186,8 @@ impl BundleMatcher {
 
     fn keyed_cands(&self, labels: &[&[u8]], text: &str, out: &mut Vec<Cand>) {
         let local = self.local.as_ref().map(|l| &l.patterns);
-        if labels.is_empty() || self.keyed.is_empty() && local.is_none_or(HashMap::is_empty) {
+        // Saves a matcher of patterns alone from building a key for each suffix.
+        if self.keyed.is_empty() && local.is_none_or(HashMap::is_empty) {
             return;
         }
         // Suffixes that include a label holding a `.` byte match no key (rules.md §3).
@@ -1334,7 +1275,7 @@ impl BundleMatcher {
             return Built::default();
         };
         c.admit(&self.patterns);
-        let bytes = c.entries.values().map(|e| e.heap.saturating_add(e.fresh));
+        let bytes = c.entries.values().map(|e| e.regex.resident_cost());
         let is_regex = |pi: &&usize| {
             let form = self.patterns.get(**pi).map(|p| &p.spec.form);
             matches!(form, Some(PatternForm::Regex(_)))
@@ -1380,28 +1321,19 @@ impl BundleMatcher {
             } else if let (Some(provider), Ok(source)) = (&self.provider, source) {
                 provider.is_match(source, hay)
             } else {
-                let compiled = match self.regexes.lock() {
-                    Ok(mut c) => c.get(held, &self.patterns),
-                    Err(_) => None,
-                };
-                match compiled {
-                    Some((re, cache)) => {
-                        let (hit, bytes) = match cache.lock() {
-                            Ok(mut c) => {
-                                let hit = re
-                                    .search_with(&mut c, &regex_automata::Input::new(hay).earliest(true))
-                                    .is_some();
-                                (hit, c.memory_usage())
-                            }
-                            Err(_) => (re.is_match(hay), 0),
-                        };
-                        if let Ok(mut c) = self.regexes.lock() {
-                            c.measured(held, bytes);
-                        }
-                        hit
+                let held_regex = self
+                    .regexes
+                    .lock()
+                    .ok()
+                    .and_then(|mut c| c.get(held, &self.patterns));
+                held_regex.is_some_and(|regex| {
+                    // The budget bounds the growth of all caches together.
+                    let hit = regex.search(hay, usize::MAX);
+                    if let Ok(mut c) = self.regexes.lock() {
+                        c.measured(held);
                     }
-                    None => false,
-                }
+                    hit
+                })
             };
             if hit {
                 let Some(r) = self.rules.get(p.rule) else { continue };
@@ -1486,7 +1418,7 @@ impl BundleMatcher {
         live.dedup_by_key(|c| c.rule);
         let rules = &self.rules;
         let spec_of = |c: &Cand| -> u32 {
-            let n = rules.get(c.rule).map_or(0, |r| r.spec.specifier_count(r.flags));
+            let n = rules.get(c.rule).map_or(0, |r| r.spec.specifier_count());
             n.saturating_mul(1000).saturating_add(c.depth)
         };
         let rank_of = |c: &Cand| -> (u8, u32) {
@@ -1499,7 +1431,6 @@ impl BundleMatcher {
             rule: c.rule,
             role,
             level: c.applying.top_level(),
-            specificity: spec_of(c),
             how: c.how,
             by,
         };
@@ -1522,14 +1453,12 @@ impl BundleMatcher {
             for b in others {
                 let by = exceptions
                     .iter()
-                    .filter(|e| self.exempts(local, e, &b, labels, text))
-                    .collect::<Vec<_>>();
-                match best_of_refs(&by, &rank_of) {
+                    .filter(|e| self.exempts(local, e, &b, labels, text));
+                match best_of(by, &rank_of) {
                     None => active.push(b),
                     Some(e) => {
                         matches.push(mk_by(&b, Role::Overridden(OverriddenBy::Exception), Some(e.rule)));
-                        let best = exempted.as_ref().into_iter().chain([e]).collect::<Vec<_>>();
-                        exempted = best_of_refs(&best, &rank_of).copied();
+                        exempted = best_of(exempted.as_ref().into_iter().chain([e]), &rank_of).copied();
                     }
                 }
             }
@@ -1539,19 +1468,18 @@ impl BundleMatcher {
         let is_mapping = |c: &Cand| rules.get(c.rule).is_some_and(Rule::is_mapping);
 
         if self.purpose == BundlePurpose::Allow {
-            if active.is_empty() {
+            let Some(best) = best_of(&active, &rank_of) else {
                 return MatchResult {
                     outcome: Outcome::None,
                     step: None,
                     level: None,
                     matches,
                 };
-            }
-            let best = best_of(&active, &rank_of);
+            };
             for c in &active {
                 matches.push(mk(
                     c,
-                    if Some(c.rule) == best.map(|b| b.rule) {
+                    if c.rule == best.rule {
                         Role::Decisive
                     } else {
                         Role::AlsoMatched
@@ -1561,7 +1489,7 @@ impl BundleMatcher {
             return MatchResult {
                 outcome: Outcome::Allow,
                 step: Some(Step::Network),
-                level: best.and_then(|b| b.applying.top_level()),
+                level: best.applying.top_level(),
                 matches,
             };
         }
@@ -1649,11 +1577,8 @@ impl BundleMatcher {
         }
 
         // 2. Network rules (host rules fold in as level-4 blocks; they rank last within it).
-        let basic: Vec<&Cand> = active
-            .iter()
-            .filter(|c| !is_rewrite(c) && !is_mapping(c))
-            .collect();
-        if let Some(best) = best_of_refs(&basic, &rank_of) {
+        let basic = active.iter().filter(|c| !is_rewrite(c) && !is_mapping(c));
+        if let Some(best) = best_of(basic, &rank_of) {
             let level = best.applying.top_level();
             let exception = level.is_some_and(Level::is_allow);
             for c in &active {
@@ -1662,19 +1587,9 @@ impl BundleMatcher {
                 }
                 let role = if c.rule == best.rule {
                     Role::Decisive
-                } else if exception
-                    && (is_mapping(c)
-                        || is_rewrite(c)
-                        || c.applying
-                            .top_level()
-                            .zip(level)
-                            .is_some_and(|(cl, bl)| cl > bl && !cl.is_allow()))
+                } else if exception && !is_rewrite(c) && c.applying.top_level().is_some_and(|l| !l.is_allow())
                 {
-                    if is_rewrite(c) {
-                        Role::AlsoMatched
-                    } else {
-                        Role::Overridden(OverriddenBy::Exception)
-                    }
+                    Role::Overridden(OverriddenBy::Exception)
                 } else {
                     Role::AlsoMatched
                 };
@@ -1884,14 +1799,12 @@ fn as_ip_text<T>(ip: IpAddr, f: impl FnOnce(IpAddr, &str, &[&[u8]]) -> T) -> T {
 /// The top candidate: highest level, then network rules before host rules (AdGuard Home consults
 /// host rules only when no network rule matched), then most specific, then first in bundle order.
 /// `spec` gives (host-rule rank, specificity).
-fn best_of<'a>(cands: &'a [Cand], spec: &dyn Fn(&Cand) -> (u8, u32)) -> Option<&'a Cand> {
-    let refs: Vec<&Cand> = cands.iter().collect();
-    best_of_refs(&refs, spec)
-}
-
-fn best_of_refs<'a>(cands: &[&'a Cand], spec: &dyn Fn(&Cand) -> (u8, u32)) -> Option<&'a Cand> {
+fn best_of<'a>(
+    cands: impl IntoIterator<Item = &'a Cand>,
+    spec: &dyn Fn(&Cand) -> (u8, u32),
+) -> Option<&'a Cand> {
     cands
-        .iter()
+        .into_iter()
         .filter(|c| c.applying.top_level().is_some())
         .min_by_key(|c| {
             let (host, sp) = spec(c);
@@ -1902,7 +1815,6 @@ fn best_of_refs<'a>(cands: &[&'a Cand], spec: &dyn Fn(&Cand) -> (u8, u32)) -> Op
                 c.rule,
             )
         })
-        .copied()
 }
 
 #[cfg(test)]

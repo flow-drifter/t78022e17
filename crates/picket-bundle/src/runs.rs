@@ -17,8 +17,7 @@ use crate::ips::{IpShardId, Run};
 use crate::rich::RichBuilder;
 use crate::value::Value;
 
-/// One IP rule as the compiler folds it ([`picket_rules::rule::Rule::ip_spec`], with its
-/// `$badfilter` resolution applied).
+/// One IP rule as the compiler folds it, with its `$badfilter` resolution applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IpRuleInput {
     pub range: IpRange,

@@ -4,7 +4,7 @@
 //! `kind`, `flags`, `value_json`); `raw`, `line_no` and the first-seen date are attributes of the
 //! line it came from ([`Entry`]). [`Rule::from_stored`] rebuilds a rule from those columns alone,
 //! so core can replay and compile without re-parsing. The views [`Rule::fold`],
-//! [`Rule::pattern_spec`] and [`Rule::ip_spec`] give picket-bundle what it serialises (keys and
+//! [`Rule::pattern_spec`] and [`Rule::ip_range`] give picket-bundle what it serialises (keys and
 //! flags, `patterns.bin` entries, IP runs and `rich.json` rules) without parsing internals.
 
 use std::borrow::Cow;
@@ -18,7 +18,7 @@ use crate::adguard::{self, MatchTarget};
 use crate::entity::EntityExpansion;
 use crate::exclusion::Exclusions;
 use crate::flags::{Flags, Level};
-use crate::ip::{IpRange, go_ip_string};
+use crate::ip::IpRange;
 use crate::modifiers::{ClientCond, DnsTypeCond, NameSemantics, QueryCtx, TagCond, denyallow_permits};
 use crate::name::{RuleName, reverse_dotted};
 use crate::rewrite::DnsRewrite;
@@ -255,12 +255,10 @@ impl RuleSpec {
     }
 
     /// Number of AdGuard "specifiers" (urlfilter `calcRuleSpecs`, restricted to what DNS rules can
-    /// carry): used only to rank rules within a level for attribution (rules.md §4).
-    pub fn specifier_count(&self, flags: Flags) -> u32 {
-        let important =
-            Flags(Flags::IMP_B_EXACT.0 | Flags::IMP_B_SUBS.0 | Flags::IMP_A_EXACT.0 | Flags::IMP_A_SUBS.0);
+    /// carry, and without `$important`, which all rules of a level have or none): used only to rank
+    /// rules within a level for attribution.
+    pub fn specifier_count(&self) -> u32 {
         let bools = [
-            flags.intersects(important),
             self.dnstype.is_some(),
             self.ctag.is_some(),
             self.client.is_some(),
@@ -580,33 +578,6 @@ impl Rule {
             source,
         })
     }
-
-    /// The IP-shard view of an IP rule (bundles.md §4): its range and the `_EXACT` flags or rich
-    /// rule its addresses get.
-    pub fn ip_spec(&self) -> Option<IpRuleSpec> {
-        if !matches!(self.key_kind(), Kind::IpLiteral | Kind::IpRange) {
-            return None;
-        }
-        if self.kind == Kind::Badfilter && self.spec.dnsrewrite.is_none() {
-            return None;
-        }
-        let range = self.ip_range()?;
-        let exact = self.flags.exact().union(self.flags.subs_as_exact());
-        let rich = self.rich().map(|mut r| {
-            r.flags = exact;
-            r
-        });
-        Some(IpRuleSpec {
-            range,
-            flags: if rich.is_some() { Flags::HAS_RICH } else { exact },
-            rich,
-        })
-    }
-
-    /// For an IP literal, the address text its key holds.
-    pub fn ip_text(&self) -> Option<String> {
-        self.ip_range().map(|r| go_ip_string(r.first_ip()))
-    }
 }
 
 /// A key and the flags a rule adds to it (see [`Rule::fold`]).
@@ -685,15 +656,6 @@ impl PatternSpec {
     pub fn is_charged(&self) -> bool {
         matches!(self.form, PatternForm::Text(_) | PatternForm::Regex(_))
     }
-}
-
-/// An IP rule as an IP shard holds it (bundles.md §4).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IpRuleSpec {
-    pub range: IpRange,
-    /// `_EXACT` level bits, or `HAS_RICH` alone when `rich` is set.
-    pub flags: Flags,
-    pub rich: Option<RichRule>,
 }
 
 /// A `rich.json` rule (bundles.md §4): the level bits it decides at, its conditions, and its

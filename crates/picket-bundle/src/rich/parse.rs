@@ -14,7 +14,7 @@ use picket_rules::Flags;
 use picket_rules::entity::{
     EntityExpansion, EntityTable, MAX_ENTITIES_PER_BUNDLE, MAX_EXPANSION_RULES, trie_memory_usage,
 };
-use picket_rules::mem::{alloc_bytes, hash_map_bytes, string_bytes, vec_bytes};
+use picket_rules::mem::{alloc_bytes, hash_map_bytes, hash_table_bytes, string_bytes, vec_bytes};
 use picket_rules::name::{MAX_NAME_LEN, NameError, RuleName};
 use picket_rules::order::MatchOrder;
 use picket_rules::psl::{PslTrieBuilder, PublicSuffixList, PublicSuffixTrie, SuffixRule, TrieBudget};
@@ -78,18 +78,7 @@ pub(super) fn projected_hash_map_bytes<K, V>(map: &HashMap<K, V>, adding: bool) 
     } else {
         map.capacity()
     };
-    if cap == 0 {
-        return 0;
-    }
-    let buckets = if cap < 4 {
-        4
-    } else if cap < 8 {
-        8
-    } else {
-        cap.saturating_mul(8).div_ceil(7).next_power_of_two()
-    };
-    let entry = std::mem::size_of::<(K, V)>();
-    alloc_bytes(buckets.saturating_mul(entry.saturating_add(1)).saturating_add(16))
+    hash_table_bytes::<K, V>(cap)
 }
 
 impl EntityCacheInner {
