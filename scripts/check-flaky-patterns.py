@@ -62,7 +62,7 @@ PATTERNS = {
         tuple(
             f"{d}/{files}"
             for d in ("apps/*", "crates/*")
-            for files in ("tests/**/*.rs", "src/**/tests.rs", "src/**/tests/**/*.rs")
+            for files in ("tests/**/*.rs", "src/**/tests.rs", "src/**/*_tests.rs", "src/**/tests/**/*.rs")
         ),
         re.compile(r"\b(?:sleep|sleep_until)\s*\("),
         "wait for the condition itself, with a deadline",

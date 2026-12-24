@@ -157,14 +157,17 @@ struct Fixture {
     tunnels: Tunnels,
     /// HTTP(S): the `Proxy-Authorization` it requires, when set.
     require: Arc<StdMutex<Option<String>>>,
+    stop: Arc<tokio::sync::Notify>,
     task: tokio::task::JoinHandle<()>,
     /// HTTPS: its certificate (PEM), for the proxy's trust store.
     pem: String,
 }
 
 impl Fixture {
-    fn offline(&self) {
-        self.task.abort();
+    /// Returns once the listener and every tunnel are closed.
+    async fn offline(&mut self) {
+        self.stop.notify_one();
+        (&mut self.task).await.unwrap();
     }
 }
 
@@ -233,10 +236,15 @@ async fn proxy(kind: Kind) -> Fixture {
     let tunnels = Arc::new(StdMutex::new(Vec::new()));
     let require = Arc::new(StdMutex::new(None));
     let (log, req) = (Arc::clone(&tunnels), Arc::clone(&require));
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let stopped = Arc::clone(&stop);
     let task = tokio::spawn(async move {
-        // Dropped with the task: every tunnel ends when the proxy goes offline.
         let mut held = JoinSet::new();
-        while let Ok((tcp, _)) = listener.accept().await {
+        loop {
+            let (tcp, _) = tokio::select! {
+                () = stopped.notified() => break,
+                accepted = listener.accept() => accepted.unwrap(),
+            };
             let (log, req, tls) = (Arc::clone(&log), Arc::clone(&req), tls.clone());
             held.spawn(async move {
                 async fn relay<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, to: SocketAddr) {
@@ -274,11 +282,14 @@ async fn proxy(kind: Kind) -> Fixture {
                 }
             });
         }
+        drop(listener);
+        held.shutdown().await;
     });
     Fixture {
         addr,
         tunnels,
         require,
+        stop,
         task,
         pem,
     }
@@ -403,20 +414,14 @@ async fn routed_groups_tunnel_their_members_and_a_failed_route_fails_only_its_co
     }
 
     // The HTTP proxy goes offline; the servers stay reachable directly.
-    fixtures[1].offline();
+    fixtures[1].offline().await;
     let accepts = (dot.accepts.load(SeqCst), doh.accepts.load(SeqCst));
     for m in ["dot", "doh"] {
         let g = format!("http-{m}");
-        // A connection the proxy dropped is noticed, and the reconnect fails at the proxy.
-        let mut failed = false;
-        for _ in 0..10 {
-            failed |= pool.resolve(&ask(&pool, &g)).await.is_err();
-            if failed {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        assert!(failed, "{g} fails with its proxy offline");
+        assert!(
+            pool.resolve(&ask(&pool, &g)).await.is_err(),
+            "{g} fails with its proxy offline"
+        );
     }
     assert_eq!(
         (dot.accepts.load(SeqCst), doh.accepts.load(SeqCst)),
@@ -721,7 +726,7 @@ fn names(
 async fn a_dns_providers_routed_server_fails_with_its_proxy_offline() {
     use picket_lookup::DnsServerClient as _;
     let dot = dot_server().await;
-    let f = proxy(Kind::Http).await;
+    let mut f = proxy(Kind::Http).await;
     let cfg = edge_config(
         serde_json::json!({}),
         serde_json::json!({}),
@@ -749,18 +754,12 @@ async fn a_dns_providers_routed_server_fails_with_its_proxy_offline() {
     let seen: Vec<String> = f.tunnels.lock().unwrap().iter().map(|t| t.0.clone()).collect();
     assert_eq!(seen, [dot.addr.to_string()], "to the server's address");
 
-    f.offline();
+    f.offline().await;
     let accepts = dot.accepts.load(SeqCst);
-    // A connection the proxy dropped is noticed, and the reconnect fails at the proxy.
-    let mut failed = false;
-    for i in 0..10 {
-        failed |= ask(&format!("offline{i}.example")).await.is_err();
-        if failed {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    assert!(failed, "the provider's query fails with its proxy offline");
+    assert!(
+        ask("offline.example").await.is_err(),
+        "the provider's query fails with its proxy offline"
+    );
     assert_eq!(
         dot.accepts.load(SeqCst),
         accepts,
@@ -775,7 +774,7 @@ async fn a_dns_providers_routed_server_fails_with_its_proxy_offline() {
 async fn an_http_providers_routed_dns_group_fails_with_its_proxy_offline() {
     use picket_lookup::HttpClient as _;
     let dot = dot_server().await;
-    let f = proxy(Kind::Socks5).await;
+    let mut f = proxy(Kind::Socks5).await;
     let cfg = edge_config(
         serde_json::json!({"dot": upstream_json("dot", &dot)}),
         serde_json::json!({"names": {"upstreams": ["dot"], "strategy": "failover", "proxy": "p"}}),
@@ -792,11 +791,7 @@ async fn an_http_providers_routed_dns_group_fails_with_its_proxy_offline() {
     let seen: Vec<String> = f.tunnels.lock().unwrap().iter().map(|t| t.0.clone()).collect();
     assert_eq!(seen, [dot.addr.to_string()], "to the member's address");
 
-    f.offline();
-    // Until it refuses connections: the proxy is gone.
-    while TcpStream::connect(f.addr).await.is_ok() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    f.offline().await;
     let accepts = dot.accepts.load(SeqCst);
     let client = crate::dns::http_client::EdgeHttpClient::with_trust_store(names, None, false, None)
         .routed(None, Some("names"));
