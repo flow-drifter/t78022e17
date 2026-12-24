@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{ErrorKind, Read as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
@@ -19,6 +19,7 @@ use crate::config::{
     Mode, ProbeTarget, ResolvedUids, Role, iface_pattern_matches, load_config, lookup_system_user,
     resolve_uids, validate_picket_ui_url,
 };
+use crate::csp::atomic_write_bytes_0644;
 use crate::files::{
     ApplyFilesOptions, DEFAULT_SYSTEMD_RUNTIME_DIR, ManagedFileControls, ManagedFilePaths,
     repair_managed_files_with, verify_managed_files_with, with_system_controls,
@@ -524,23 +525,6 @@ fn unix_now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "standalone CLI outside picket-core; fallback entropy for temp filename"
-)]
-fn random_temp_suffix() -> String {
-    let mut buf = [0_u8; 8];
-    if let Ok(mut f) = fs::File::open("/dev/urandom")
-        && std::io::Read::read_exact(&mut f, &mut buf).is_ok()
-    {
-        return format!("{:016x}", u64::from_ne_bytes(buf));
-    }
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    format!("{}.{nanos}", std::process::id())
-}
-
 fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else {
@@ -878,29 +862,9 @@ fn atomic_write_json_0644<T: Serialize>(path: &Path, value: &T) -> Result<()> {
             .with_context(|| format!("cannot chmod {}", parent.display()))?;
     }
 
-    let tmp = PathBuf::from(format!("{}.tmp.{}", path.display(), random_temp_suffix()));
-    let data = serde_json::to_vec_pretty(value).context("failed serializing status JSON")?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .with_context(|| format!("cannot create {}", tmp.display()))?;
-    if let Err(err) = file
-        .set_permissions(fs::Permissions::from_mode(0o644)) // NOSONAR: non-secret status JSON must be readable by unprivileged picket/nginx users
-        .and_then(|()| file.write_all(&data))
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        drop(fs::remove_file(&tmp));
-        return Err(err).with_context(|| format!("cannot write {}", tmp.display()));
-    }
-    drop(file);
-    if let Err(err) = fs::rename(&tmp, path) {
-        drop(fs::remove_file(&tmp));
-        return Err(err).with_context(|| format!("cannot rename {} to {}", tmp.display(), path.display()));
-    }
-    Ok(())
+    let mut data = serde_json::to_vec_pretty(value).context("failed serializing status JSON")?;
+    data.push(b'\n');
+    atomic_write_bytes_0644(path, &data)
 }
 
 pub fn remove_public_status_file(path: &Path) -> Result<()> {
@@ -936,36 +900,27 @@ pub fn write_status_files_with(
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
 ) -> Result<()> {
-    write_status_files_full(
+    let input = HealthStatusInput {
+        name: HEALTH_CHECK_NAME,
+        role: Role::Gateway,
         status_path,
-        public_status_path,
         mode,
         repaired,
         repaired_issues,
         failures,
-        &[],
+        warnings: &[],
         edge,
         picket_ui_url,
-        false,
-    )
+    };
+    write_status_files(input, public_status_path, false)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal testable writer separating full/public paths, warnings, startup flag, and metadata"
-)]
-fn write_status_files_full(
-    status_path: Option<&Path>,
+fn write_status_files(
+    input: HealthStatusInput<'_>,
     public_status_path: Option<&Path>,
-    mode: Mode,
-    repaired: bool,
-    repaired_issues: &[String],
-    failures: &[String],
-    warnings: &[String],
-    edge: Option<EdgeServiceStatus>,
-    picket_ui_url: Option<String>,
     startup: bool,
 ) -> Result<()> {
+    let status_path = input.status_path;
     if let Some(primary) = status_path
         && is_reserved_state_or_lock_path(primary, None)
     {
@@ -983,89 +938,22 @@ fn write_status_files_full(
         );
     }
 
-    let prev: Option<HealthStatusReport> = status_path
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|text| serde_json::from_str(&text).ok());
-
-    let now = unix_now();
-    let (last_repair_at_unix, repair_count) = if repaired {
-        (Some(now), prev.as_ref().map_or(0, |p| p.repair_count) + 1)
-    } else {
-        (
-            prev.as_ref().and_then(|p| p.last_repair_at_unix),
-            prev.as_ref().map_or(0, |p| p.repair_count),
-        )
-    };
-
-    // Outside tests this writer records only startup failures, whose summary is the failure itself
-    // on either role, so it never needs the AP wording.
-    let (status, summary) = health_status_summary(Role::Gateway, mode, repaired, repaired_issues, failures);
-
-    let verdict = evaluate_console_health(&status, mode, edge.as_ref());
+    let (mut report, public_report) = build_health_status_report(input);
+    report.startup = startup;
 
     // Write the primary health report first so a failed public badge write never
     // prevents picket-edge from receiving fresh health status. Still publish the
     // public verdict if the primary write fails so /login does not stay stale-green.
-    let primary_err = if let Some(path) = status_path {
-        let report = HealthStatusReport {
-            version: HEALTH_STATUS_VERSION,
-            name: HEALTH_CHECK_NAME.to_string(),
-            status: status.clone(),
-            checked_at_unix: now,
-            max_age_secs: HEALTH_MAX_AGE_SECS,
-            mode: mode.as_str().to_string(),
-            summary,
-            repaired,
-            last_repair_at_unix,
-            repair_count,
-            repaired_issues: repaired_issues.to_vec(),
-            failures: failures.to_vec(),
-            warnings: warnings.to_vec(),
-            healthy: verdict.healthy,
-            guard_ok: verdict.guard_ok,
-            guard_state: Some(verdict.guard_state.to_string()),
-            reason: verdict.reason.map(str::to_string),
-            guard_version: Some(crate::version::release_version().to_owned()),
-            edge: edge.clone(),
-            picket_ui_url,
-            startup,
-        };
-        atomic_write_json_0644(path, &report).err()
-    } else {
-        None
-    };
-
-    if let Some(pub_path) = public_status_path {
-        let public_edge = edge.map(|e| EdgeServiceStatus {
-            installed: e.installed,
-            active: e.active,
-            version: None,
-        });
-        let public_report = PublicHealthStatus {
-            version: HEALTH_STATUS_VERSION,
-            status,
-            mode: mode.as_str().to_string(),
-            checked_at_unix: now,
-            max_age_secs: HEALTH_MAX_AGE_SECS,
-            healthy: verdict.healthy,
-            guard_ok: verdict.guard_ok,
-            guard_state: verdict.guard_state.to_string(),
-            reason: verdict.reason.map(str::to_string),
-            edge: public_edge,
-        };
-        if let Err(err) = atomic_write_json_0644(pub_path, &public_report) {
-            eprintln!(
-                "WARNING: failed writing public console status to {}: {err:#}",
-                pub_path.display()
-            );
-        }
+    let primary = status_path.map_or(Ok(()), |path| atomic_write_json_0644(path, &report));
+    if let Some(pub_path) = public_status_path
+        && let Err(err) = atomic_write_json_0644(pub_path, &public_report)
+    {
+        eprintln!(
+            "WARNING: failed writing public console status to {}: {err:#}",
+            pub_path.display()
+        );
     }
-
-    if let Some(err) = primary_err {
-        return Err(err);
-    }
-
-    Ok(())
+    primary
 }
 
 /// Removes a fallback failure report written to `DEFAULT_STATUS_FILE` (e.g. during a prior
@@ -1091,18 +979,20 @@ pub fn write_startup_failure_status(path: Option<&Path>, write_public: bool, mod
     }
     let failures = [message.to_string()];
     let edge = detect_picket_edge_status();
-    if let Err(err) = write_status_files_full(
-        path,
-        public_path,
+    // Only startup failures come here, and their summary is the failure itself on either role.
+    let input = HealthStatusInput {
+        name: HEALTH_CHECK_NAME,
+        role: Role::Gateway,
+        status_path: path,
         mode,
-        false,
-        &[],
-        &failures,
-        &[],
-        Some(edge),
-        None,
-        true,
-    ) {
+        repaired: false,
+        repaired_issues: &[],
+        failures: &failures,
+        warnings: &[],
+        edge: Some(edge),
+        picket_ui_url: None,
+    };
+    if let Err(err) = write_status_files(input, public_path, true) {
         eprintln!("WARNING: failed writing failure status: {err:#}");
     }
 }
@@ -2585,7 +2475,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
                 proc_modules: &bt_proc_modules,
             },
             systemd_dir: None,
-            state_path: Some(&state_path),
+            state_path: &state_path,
         };
         let cfg = crate::config::parse_config_str(&format!(
             r#"{{"uidb_loopback":{{"source_path":"{}"}}}}"#,
@@ -3598,7 +3488,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
                 proc_modules: &proc_modules,
             },
             systemd_dir: Some(&etc_systemd_dir),
-            state_path: Some(&state_path),
+            state_path: &state_path,
         };
 
         let nginx = MockNginx;

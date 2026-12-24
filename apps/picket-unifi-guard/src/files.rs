@@ -254,11 +254,11 @@ pub struct ManagedFilePaths<'a> {
     pub syslog_ng_conf_d: &'a Path,
     pub bluetooth: BluetoothPaths<'a>,
     pub systemd_dir: Option<&'a Path>,
-    pub state_path: Option<&'a Path>,
+    pub state_path: &'a Path,
 }
 
-impl Default for ManagedFilePaths<'static> {
-    fn default() -> Self {
+impl<'a> ManagedFilePaths<'a> {
+    pub fn for_state(state_path: &'a Path) -> Self {
         Self {
             csp: CspPaths::default(),
             badge_js_path: Path::new(DEFAULT_CONSOLE_BADGE_JS_PATH),
@@ -268,18 +268,8 @@ impl Default for ManagedFilePaths<'static> {
             systemd_runtime_dir: Path::new(DEFAULT_SYSTEMD_RUNTIME_DIR),
             syslog_ng_conf_d: Path::new(DEFAULT_SYSLOG_NG_CONF_D),
             bluetooth: BluetoothPaths::default(),
-            systemd_dir: None,
-            state_path: None,
-        }
-    }
-}
-
-impl<'a> ManagedFilePaths<'a> {
-    pub fn for_state(state_path: &'a Path) -> Self {
-        Self {
             systemd_dir: Some(Path::new(DEFAULT_SYSTEMD_DIR)),
-            state_path: Some(state_path),
-            ..ManagedFilePaths::default()
+            state_path,
         }
     }
 }
@@ -513,26 +503,6 @@ fn rollback_all(backups: &[FileBackup]) {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum LedgerAccess<'a> {
-    /// No state ledger path was configured (unit tests exercising legacy behavior).
-    Unconfigured,
-    /// State ledger was loaded and verified.
-    Loaded(&'a StateLedger),
-    /// A state ledger path was configured, but loading failed (corrupt/unreadable/newer format).
-    /// Desired writes may still proceed under overwrite guards, but removals are never authorized.
-    LoadFailed,
-}
-
-impl<'a> LedgerAccess<'a> {
-    fn as_loaded(self) -> Option<&'a StateLedger> {
-        match self {
-            Self::Loaded(ledger) => Some(ledger),
-            Self::Unconfigured | Self::LoadFailed => None,
-        }
-    }
-}
-
 pub(crate) enum TrackedRemoveAction {
     Delete,
     DropMissing,
@@ -540,14 +510,14 @@ pub(crate) enum TrackedRemoveAction {
     Untracked,
 }
 
+/// Whether `path` may be deleted. `ledger` is `None` when it can't be read (corrupt, or a newer
+/// format): nothing proves ownership then, so nothing may be deleted.
 pub(crate) fn check_remove_tracked_file(
     path: &Path,
-    ledger: LedgerAccess<'_>,
+    ledger: Option<&StateLedger>,
 ) -> Result<TrackedRemoveAction> {
-    let ledger = match ledger {
-        LedgerAccess::Unconfigured => return Ok(TrackedRemoveAction::Delete),
-        LedgerAccess::LoadFailed => return Ok(TrackedRemoveAction::Untracked),
-        LedgerAccess::Loaded(ledger) => ledger,
+    let Some(ledger) = ledger else {
+        return Ok(TrackedRemoveAction::Untracked);
     };
     let path_str = path.to_string_lossy();
     let Some(entry) = ledger.host_files.iter().find(|f| f.path == path_str) else {
@@ -563,72 +533,37 @@ pub(crate) fn check_remove_tracked_file(
 }
 
 struct LockedLedger {
-    _lock: Option<StateFileLock>,
+    _lock: StateFileLock,
+    /// `None` when the ledger can't be read: files may still be written under the overwrite
+    /// guards, but none are deleted and the ledger is not saved.
     ledger: Option<StateLedger>,
-    writable: bool,
-    load_failed: bool,
 }
 
-impl LockedLedger {
-    fn access(&self) -> LedgerAccess<'_> {
-        if let Some(ref ledger) = self.ledger {
-            LedgerAccess::Loaded(ledger)
-        } else if self.load_failed {
-            LedgerAccess::LoadFailed
-        } else {
-            LedgerAccess::Unconfigured
-        }
-    }
-}
-
-/// Acquires [`StateFileLock`] (when `state_path` is configured) and loads the state ledger
-/// best-effort.
+/// Acquires [`StateFileLock`] and loads the state ledger best-effort.
 ///
 /// If the ledger is corrupt, unreadable, or a newer unsupported format, logs a warning and
-/// returns `load_failed: true` so desired host files (such as Console CSP after a `unifi-core`
+/// returns no ledger, so desired host files (such as Console CSP after a `unifi-core`
 /// pre-start wipe) are still written while removals never delete files and the unreadable ledger
 /// file is never clobbered.
-fn lock_and_load_ledger_best_effort(state_path: Option<&Path>) -> Result<LockedLedger> {
-    let Some(p) = state_path else {
-        return Ok(LockedLedger {
-            _lock: None,
-            ledger: None,
-            writable: false,
-            load_failed: false,
-        });
-    };
-    let lock = acquire_state_file_lock(p)?;
-    match load_ledger_unlocked(p) {
-        Ok(l) => Ok(LockedLedger {
-            _lock: Some(lock),
-            ledger: Some(l),
-            writable: true,
-            load_failed: false,
-        }),
-        Err(err) => {
+fn lock_and_load_ledger_best_effort(state_path: &Path) -> Result<LockedLedger> {
+    let lock = acquire_state_file_lock(state_path)?;
+    let ledger = load_ledger_unlocked(state_path)
+        .inspect_err(|err| {
             eprintln!(
                 "WARNING: {err:#}; continuing to apply desired host files without deleting untracked files or overwriting state ledger"
             );
-            Ok(LockedLedger {
-                _lock: Some(lock),
-                ledger: None,
-                writable: false,
-                load_failed: true,
-            })
-        }
-    }
+        })
+        .ok();
+    Ok(LockedLedger { _lock: lock, ledger })
 }
 
 fn commit_host_file_updates_locked(
-    state_path: Option<&Path>,
+    state_path: &Path,
     locked: &mut LockedLedger,
     upserts: &[TrackedHostFile],
     removals: &[String],
 ) -> Result<()> {
-    let Some(p) = state_path else {
-        return Ok(());
-    };
-    if !locked.writable || (upserts.is_empty() && removals.is_empty()) {
+    if upserts.is_empty() && removals.is_empty() {
         return Ok(());
     }
     let Some(ledger) = locked.ledger.as_mut() else {
@@ -640,7 +575,7 @@ fn commit_host_file_updates_locked(
     for path in removals {
         let _ = ledger.remove_host_file(path);
     }
-    save_ledger_unlocked(p, ledger)
+    save_ledger_unlocked(state_path, ledger)
 }
 
 fn make_tracked_host_file(
@@ -662,13 +597,13 @@ fn ensure_nginx_csp_version(
     nginx: &dyn NginxControl,
     csp_path: &Path,
     locked: &mut LockedLedger,
-    state_path: Option<&Path>,
+    state_path: &Path,
 ) -> Result<()> {
     let version = nginx.version()?;
     if supports_add_header_inherit(version) {
         return Ok(());
     }
-    match check_remove_tracked_file(csp_path, locked.access()) {
+    match check_remove_tracked_file(csp_path, locked.ledger.as_ref()) {
         Ok(TrackedRemoveAction::Delete) => {
             if let Err(err) = fs::remove_file(csp_path)
                 && err.kind() != ErrorKind::NotFound
@@ -758,7 +693,7 @@ fn apply_nginx_file(
     http_config_dir: &Path,
     spec: &NginxFileSpec<'_>,
     skip_writes_not_running: bool,
-    ledger: LedgerAccess<'_>,
+    ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
 ) -> Result<()> {
     let prev = read_existing_file(spec.target)?;
@@ -776,7 +711,7 @@ fn apply_nginx_file(
                 ));
                 return Ok(());
             }
-            ensure_safe_to_overwrite(spec.target, prev.as_deref(), spec.label, ledger.as_loaded())?;
+            ensure_safe_to_overwrite(spec.target, prev.as_deref(), spec.label, ledger)?;
             if !path_is_dir(http_config_dir) {
                 bail!(
                     "UniFi nginx HTTP config directory does not exist: {} \
@@ -921,7 +856,7 @@ fn reconcile_badge_script(
     paths: ManagedFilePaths<'_>,
     desired_badge_js: Option<&str>,
     skip_writes_not_running: bool,
-    ledger: LedgerAccess<'_>,
+    ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
 ) -> Result<bool> {
     let badge_js_spec = NginxFileSpec {
@@ -970,7 +905,7 @@ fn reconcile_nginx_files(
     if csp_cfg.is_some() && !skip_writes_not_running {
         ensure_nginx_csp_version(nginx, &csp_path, &mut locked, paths.state_path)?;
     }
-    let ledger_access = locked.access();
+    let ledger = locked.ledger.as_ref();
 
     let badge_active = resolve_badge_active(badge_cfg, nginx, skip_writes_not_running, summary);
 
@@ -984,7 +919,7 @@ fn reconcile_nginx_files(
         paths,
         desired_badge_js.as_deref(),
         skip_writes_not_running,
-        ledger_access,
+        ledger,
         &mut batch,
     )? {
         desired_ui_nginx = None;
@@ -1025,7 +960,7 @@ fn reconcile_nginx_files(
             paths.csp.http_config_dir,
             spec,
             skip_writes_not_running,
-            ledger_access,
+            ledger,
             &mut batch,
         ) {
             rollback_all(&batch.backups);
@@ -1042,12 +977,9 @@ fn reconcile_nginx_files(
     ]
     .into_iter()
     .collect();
-    if let Err(err) = retire_obsolete_nginx_files(
-        paths.csp.http_config_dir,
-        &known_http_paths,
-        ledger_access.as_loaded(),
-        &mut batch,
-    ) {
+    if let Err(err) =
+        retire_obsolete_nginx_files(paths.csp.http_config_dir, &known_http_paths, ledger, &mut batch)
+    {
         rollback_all(&batch.backups);
         return Err(err);
     }
@@ -1079,7 +1011,7 @@ fn reconcile_nginx_files(
 fn reconcile_uidb_override(
     uidb_cfg: Option<&UidbLoopbackConfig>,
     overrides_dir: &Path,
-    state_path: Option<&Path>,
+    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
@@ -1113,7 +1045,7 @@ fn reconcile_uidb_override(
             FileLifecycle::Persistent,
         ));
     } else {
-        match check_remove_tracked_file(&target, locked.access())? {
+        match check_remove_tracked_file(&target, locked.ledger.as_ref())? {
             TrackedRemoveAction::Delete => {
                 if let Some(existing) = prev.as_deref()
                     && is_managed_content(existing)
@@ -1184,57 +1116,60 @@ fn rollback_systemd_dropins(backups: &[FileBackup], created_dirs: &[PathBuf]) {
     }
 }
 
+/// A managed drop-in in a unit's own `<unit>.d` directory, which comes and goes with it.
+struct SystemdDropin<'a> {
+    logical_key: String,
+    target: &'a Path,
+    desired: Option<&'a str>,
+    label: &'static str,
+    lifecycle: FileLifecycle,
+}
+
 fn apply_systemd_dropin(
-    runtime_dir: &Path,
-    unit: &str,
-    template: &str,
-    should_install: bool,
-    ledger: LedgerAccess<'_>,
+    spec: SystemdDropin<'_>,
+    ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
     created_dirs: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let dropin_dir = runtime_dir.join(format!("{unit}.d"));
-    let target = dropin_dir.join(SYSTEMD_LOGFILTER_DROPIN);
-    let prev = read_existing_file(&target)?;
+    let SystemdDropin {
+        logical_key,
+        target,
+        desired,
+        label,
+        lifecycle,
+    } = spec;
+    let dropin_dir = target
+        .parent()
+        .with_context(|| format!("path has no parent directory: {}", target.display()))?;
+    let prev = read_existing_file(target)?;
 
-    if should_install {
-        if prev.as_deref() == Some(template) {
-            batch.upserts.push(make_tracked_host_file(
-                systemd_logfilter_key(unit),
-                &target,
-                template,
-                FileLifecycle::Runtime,
-            ));
+    if let Some(content) = desired {
+        if prev.as_deref() == Some(content) {
+            batch
+                .upserts
+                .push(make_tracked_host_file(logical_key, target, content, lifecycle));
             return Ok(());
         }
-        ensure_safe_to_overwrite(
-            &target,
-            prev.as_deref(),
-            "systemd log-filter drop-in",
-            ledger.as_loaded(),
-        )?;
+        ensure_safe_to_overwrite(target, prev.as_deref(), label, ledger)?;
         let dir_existed = dropin_dir
             .try_exists()
             .with_context(|| format!("cannot stat {}", dropin_dir.display()))?;
-        ensure_dir_0755(&dropin_dir)?;
+        ensure_dir_0755(dropin_dir)?;
         if !dir_existed {
-            created_dirs.push(dropin_dir);
+            created_dirs.push(dropin_dir.to_path_buf());
         }
-        atomic_write_0644(&target, template)?;
+        atomic_write_0644(target, content)?;
         batch.backups.push(FileBackup {
-            path: target.clone(),
+            path: target.to_path_buf(),
             prev,
-            label: "systemd log-filter drop-in",
+            label,
         });
-        batch.upserts.push(make_tracked_host_file(
-            systemd_logfilter_key(unit),
-            &target,
-            template,
-            FileLifecycle::Runtime,
-        ));
-        batch.written.push(target);
+        batch
+            .upserts
+            .push(make_tracked_host_file(logical_key, target, content, lifecycle));
+        batch.written.push(target.to_path_buf());
     } else {
-        match check_remove_tracked_file(&target, ledger)? {
+        match check_remove_tracked_file(target, ledger)? {
             TrackedRemoveAction::Delete => {
                 let Some(old) = prev else {
                     batch
@@ -1242,18 +1177,18 @@ fn apply_systemd_dropin(
                         .push(target.to_string_lossy().into_owned());
                     return Ok(());
                 };
-                fs::remove_file(&target)
-                    .with_context(|| format!("failed removing systemd log-filter {}", target.display()))?;
+                fs::remove_file(target)
+                    .with_context(|| format!("failed removing {label} {}", target.display()))?;
                 batch.backups.push(FileBackup {
-                    path: target.clone(),
+                    path: target.to_path_buf(),
                     prev: Some(old),
-                    label: "systemd log-filter drop-in",
+                    label,
                 });
-                remove_empty_dir_best_effort(&dropin_dir)?;
+                remove_empty_dir_best_effort(dropin_dir)?;
                 batch
                     .removed_ledger_paths
                     .push(target.to_string_lossy().into_owned());
-                batch.removed.push(target);
+                batch.removed.push(target.to_path_buf());
             }
             TrackedRemoveAction::DropMissing => {
                 batch
@@ -1262,7 +1197,7 @@ fn apply_systemd_dropin(
             }
             TrackedRemoveAction::RefuseModified => {
                 batch.refused_errors.push(format!(
-                    "refusing to delete externally modified tracked systemd log-filter {} \
+                    "refusing to delete externally modified tracked {label} {} \
                      (SHA-256 differs from state ledger)",
                     target.display()
                 ));
@@ -1327,7 +1262,7 @@ fn reconcile_systemd_log_filters(
     runtime_dir: &Path,
     systemd: &dyn SystemdControl,
     reload: bool,
-    state_path: Option<&Path>,
+    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     // When disabled, still forget tracked entries whose directory (and so file) is gone.
@@ -1353,20 +1288,16 @@ fn reconcile_systemd_log_filters(
     let mut known_paths = BTreeSet::new();
 
     for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
-        known_paths.insert(
-            systemd_logfilter_path(runtime_dir, unit)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        if let Err(err) = apply_systemd_dropin(
-            runtime_dir,
-            unit,
-            template,
-            should_install,
-            locked.access(),
-            &mut batch,
-            &mut created_dirs,
-        ) {
+        let target = systemd_logfilter_path(runtime_dir, unit);
+        known_paths.insert(target.to_string_lossy().into_owned());
+        let spec = SystemdDropin {
+            logical_key: systemd_logfilter_key(unit),
+            target: &target,
+            desired: should_install.then_some(template),
+            label: "systemd log-filter drop-in",
+            lifecycle: FileLifecycle::Runtime,
+        };
+        if let Err(err) = apply_systemd_dropin(spec, locked.ledger.as_ref(), &mut batch, &mut created_dirs) {
             rollback_systemd_dropins(&batch.backups, &created_dirs);
             return Err(err);
         }
@@ -1398,66 +1329,6 @@ fn reconcile_systemd_log_filters(
     summary.changed_paths.extend(batch.written);
     summary.removed_paths.extend(batch.removed);
     summary.refused_removals.extend(batch.refused_errors);
-    Ok(())
-}
-
-fn apply_syslog_ng_filter_file(
-    target: &Path,
-    desired: Option<&str>,
-    prev: Option<String>,
-    ledger: LedgerAccess<'_>,
-    batch: &mut ReconcileBatch,
-) -> Result<()> {
-    match desired {
-        Some(content) => {
-            if prev.as_deref() != Some(content) {
-                ensure_safe_to_overwrite(target, prev.as_deref(), "syslog-ng filter", ledger.as_loaded())?;
-                atomic_write_0644(target, content)?;
-                batch.backups.push(FileBackup {
-                    path: target.to_path_buf(),
-                    prev,
-                    label: "syslog-ng filter",
-                });
-                batch.written.push(target.to_path_buf());
-            }
-            batch.upserts.push(make_tracked_host_file(
-                KEY_SYSLOG_NG_FILTER,
-                target,
-                content,
-                FileLifecycle::Persistent,
-            ));
-        }
-        None => match check_remove_tracked_file(target, ledger)? {
-            TrackedRemoveAction::Delete => {
-                if let Some(old) = prev {
-                    fs::remove_file(target)
-                        .with_context(|| format!("failed removing syslog-ng filter {}", target.display()))?;
-                    batch.backups.push(FileBackup {
-                        path: target.to_path_buf(),
-                        prev: Some(old),
-                        label: "syslog-ng filter",
-                    });
-                    batch.removed.push(target.to_path_buf());
-                }
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-            }
-            TrackedRemoveAction::DropMissing => {
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-            }
-            TrackedRemoveAction::RefuseModified => {
-                batch.refused_errors.push(format!(
-                    "refusing to delete externally modified tracked syslog-ng filter {} \
-                     (SHA-256 differs from state ledger)",
-                    target.display()
-                ));
-            }
-            TrackedRemoveAction::Untracked => {}
-        },
-    }
     Ok(())
 }
 
@@ -1503,7 +1374,7 @@ fn reconcile_syslog_ng_filter(
     conf_d: &Path,
     syslog_ng: &dyn SyslogNgControl,
     reload: bool,
-    state_path: Option<&Path>,
+    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     // When disabled, still forget tracked entries whose directory (and so file) is gone.
@@ -1512,11 +1383,17 @@ fn reconcile_syslog_ng_filter(
     }
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
     let target = syslog_ng_filter_path(conf_d);
-    let prev = read_existing_file(&target)?;
     let desired = enabled.then(render_syslog_ng_filter_conf);
 
     let mut batch = ReconcileBatch::new();
-    apply_syslog_ng_filter_file(&target, desired, prev, locked.access(), &mut batch)?;
+    apply_persistent_host_file(
+        &target,
+        KEY_SYSLOG_NG_FILTER,
+        desired,
+        "syslog-ng filter",
+        locked.ledger.as_ref(),
+        &mut batch,
+    )?;
     if let Some(ledger) = locked.ledger.as_ref()
         && let Err(err) = retire_obsolete_syslog_ng_files(ledger, &target, &mut batch)
     {
@@ -1557,14 +1434,14 @@ fn apply_persistent_host_file(
     logical_key: &str,
     desired: Option<&str>,
     label: &'static str,
-    ledger: LedgerAccess<'_>,
+    ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
 ) -> Result<()> {
     let prev = read_existing_file(target)?;
     match desired {
         Some(content) => {
             if prev.as_deref() != Some(content) {
-                ensure_safe_to_overwrite(target, prev.as_deref(), label, ledger.as_loaded())?;
+                ensure_safe_to_overwrite(target, prev.as_deref(), label, ledger)?;
                 atomic_write_0644(target, content)?;
                 batch.backups.push(FileBackup {
                     path: target.to_path_buf(),
@@ -1617,7 +1494,7 @@ fn apply_persistent_host_file(
 fn reconcile_bluetooth_modprobe(
     enabled: bool,
     modprobe_dir: &Path,
-    state_path: Option<&Path>,
+    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     if enabled {
@@ -1636,7 +1513,7 @@ fn reconcile_bluetooth_modprobe(
         KEY_BLUETOOTH_MODPROBE,
         desired.as_deref(),
         "Bluetooth modprobe blacklist",
-        locked.access(),
+        locked.ledger.as_ref(),
         &mut batch,
     )?;
 
@@ -1657,7 +1534,7 @@ fn reconcile_bluetooth_udev(
     udev_rules_dir: &Path,
     bluetooth: &dyn BluetoothControl,
     reload: bool,
-    state_path: Option<&Path>,
+    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     if enabled {
@@ -1676,7 +1553,7 @@ fn reconcile_bluetooth_udev(
         KEY_BLUETOOTH_UDEV,
         desired,
         "Bluetooth udev rules",
-        locked.access(),
+        locked.ledger.as_ref(),
         &mut batch,
     )?;
 
@@ -1700,103 +1577,13 @@ fn reconcile_bluetooth_udev(
     Ok(())
 }
 
-fn apply_bluetooth_systemd_dropin(
-    systemd_dir: &Path,
-    unit: &str,
-    enabled: bool,
-    ledger: LedgerAccess<'_>,
-    batch: &mut ReconcileBatch,
-    created_dirs: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let dropin_dir = systemd_dir.join(format!("{unit}.d"));
-    let target = bluetooth_systemd_dropin_path(systemd_dir, unit);
-    let prev = read_existing_file(&target)?;
-
-    if enabled {
-        let template = render_bluetooth_systemd_dropin(&target);
-        if prev.as_deref() == Some(template.as_str()) {
-            batch.upserts.push(make_tracked_host_file(
-                bluetooth_systemd_key(unit),
-                &target,
-                &template,
-                FileLifecycle::Persistent,
-            ));
-            return Ok(());
-        }
-        ensure_safe_to_overwrite(
-            &target,
-            prev.as_deref(),
-            "Bluetooth systemd drop-in",
-            ledger.as_loaded(),
-        )?;
-        let dir_existed = dropin_dir
-            .try_exists()
-            .with_context(|| format!("cannot stat {}", dropin_dir.display()))?;
-        ensure_dir_0755(&dropin_dir)?;
-        if !dir_existed {
-            created_dirs.push(dropin_dir);
-        }
-        atomic_write_0644(&target, &template)?;
-        batch.backups.push(FileBackup {
-            path: target.clone(),
-            prev,
-            label: "Bluetooth systemd drop-in",
-        });
-        batch.upserts.push(make_tracked_host_file(
-            bluetooth_systemd_key(unit),
-            &target,
-            &template,
-            FileLifecycle::Persistent,
-        ));
-        batch.written.push(target);
-    } else {
-        match check_remove_tracked_file(&target, ledger)? {
-            TrackedRemoveAction::Delete => {
-                let Some(old) = prev else {
-                    batch
-                        .removed_ledger_paths
-                        .push(target.to_string_lossy().into_owned());
-                    return Ok(());
-                };
-                fs::remove_file(&target).with_context(|| {
-                    format!("failed removing Bluetooth systemd drop-in {}", target.display())
-                })?;
-                batch.backups.push(FileBackup {
-                    path: target.clone(),
-                    prev: Some(old),
-                    label: "Bluetooth systemd drop-in",
-                });
-                remove_empty_dir_best_effort(&dropin_dir)?;
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-                batch.removed.push(target);
-            }
-            TrackedRemoveAction::DropMissing => {
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-            }
-            TrackedRemoveAction::RefuseModified => {
-                batch.refused_errors.push(format!(
-                    "refusing to delete externally modified tracked Bluetooth systemd drop-in {} \
-                     (SHA-256 differs from state ledger)",
-                    target.display()
-                ));
-            }
-            TrackedRemoveAction::Untracked => {}
-        }
-    }
-    Ok(())
-}
-
 fn reconcile_bluetooth_systemd_dropins(
     enabled: bool,
     systemd_dir: Option<&Path>,
     systemd_runtime_dir: &Path,
     systemd: &dyn SystemdControl,
     reload: bool,
-    state_path: Option<&Path>,
+    state_path: &Path,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
     let Some(raw_systemd_dir) = systemd_dir else {
@@ -1812,14 +1599,16 @@ fn reconcile_bluetooth_systemd_dropins(
     let mut created_dirs: Vec<PathBuf> = Vec::new();
 
     for unit in BLUETOOTH_SYSTEMD_UNITS {
-        if let Err(err) = apply_bluetooth_systemd_dropin(
-            &abs_systemd,
-            unit,
-            enabled,
-            locked.access(),
-            &mut batch,
-            &mut created_dirs,
-        ) {
+        let target = bluetooth_systemd_dropin_path(&abs_systemd, unit);
+        let desired = enabled.then(|| render_bluetooth_systemd_dropin(&target));
+        let spec = SystemdDropin {
+            logical_key: bluetooth_systemd_key(unit),
+            target: &target,
+            desired: desired.as_deref(),
+            label: "Bluetooth systemd drop-in",
+            lifecycle: FileLifecycle::Persistent,
+        };
+        if let Err(err) = apply_systemd_dropin(spec, locked.ledger.as_ref(), &mut batch, &mut created_dirs) {
             rollback_systemd_dropins(&batch.backups, &created_dirs);
             return Err(err);
         }
@@ -1958,14 +1747,11 @@ fn ap_conversion(ledger: Option<&StateLedger>, controls: &ManagedFileControls<'_
 
 /// Loads the state ledger at `state_path` if one exists, without creating its directory. Only a
 /// missing ledger counts as absent: a path that cannot be inspected or read is an error.
-fn load_existing_ledger(state_path: Option<&Path>) -> Result<Option<StateLedger>> {
-    let Some(p) = state_path else {
-        return Ok(None);
-    };
-    match fs::symlink_metadata(p) {
+fn load_existing_ledger(state_path: &Path) -> Result<Option<StateLedger>> {
+    match fs::symlink_metadata(state_path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err).with_context(|| format!("cannot inspect {}", p.display())),
-        Ok(_) => load_ledger(p).map(Some),
+        Err(err) => Err(err).with_context(|| format!("cannot inspect {}", state_path.display())),
+        Ok(_) => load_ledger(state_path).map(Some),
     }
 }
 
@@ -2610,14 +2396,8 @@ pub fn cleanup_untracked_host_files_with(
     controls: &ManagedFileControls<'_>,
     dry_run: bool,
 ) -> Result<Vec<UntrackedHostFile>> {
-    let (_lock, ledger) = match paths.state_path {
-        Some(p) => {
-            let lock = acquire_state_file_lock(p)?;
-            let ledger = load_ledger_unlocked(p)?;
-            (Some(lock), ledger)
-        }
-        None => (None, StateLedger::new(picket_unifi::ledger::ManagedOwner::Guard)),
-    };
+    let lock = acquire_state_file_lock(paths.state_path)?;
+    let ledger = load_ledger_unlocked(paths.state_path)?;
     let untracked = scan_untracked_host_files(paths, &ledger)?;
     if untracked.is_empty() || dry_run {
         return Ok(untracked);
@@ -2656,7 +2436,7 @@ pub fn cleanup_untracked_host_files_with(
         record_removed_orphan_scope(p, paths, abs_systemd.as_deref(), &mut flags);
         removed.push(item);
     }
-    drop(_lock);
+    drop(lock);
 
     reload_services_after_orphan_cleanup(flags, controls, &mut errors);
 
@@ -2695,7 +2475,7 @@ fn verify_managed_file(
     expected: Option<&str>,
     label: &str,
     check_managed_header: bool,
-    ledger: LedgerAccess<'_>,
+    ledger: Option<&StateLedger>,
     out: &mut ManagedFilesVerification,
 ) {
     match (read_existing_file(target), expected) {
@@ -2721,7 +2501,7 @@ fn verify_managed_file(
         }
         (Ok(Some(actual)), None) if !check_managed_header || is_managed_content(&actual) => {
             match ledger {
-                LedgerAccess::Loaded(ledger) => {
+                Some(ledger) => {
                     let path_str = target.to_string_lossy();
                     if let Some(entry) = ledger.host_files.iter().find(|f| f.path == path_str) {
                         match check_tracked_host_file(entry) {
@@ -2749,15 +2529,9 @@ fn verify_managed_file(
                     }
                     // Untracked disabled files are surfaced once by Pass 2 scan below.
                 }
-                LedgerAccess::LoadFailed => {
+                None => {
                     out.warnings.push(format!(
                         "stale {label} present at {} (cannot verify ownership while state ledger is unreadable)",
-                        target.display()
-                    ));
-                }
-                LedgerAccess::Unconfigured => {
-                    out.failures.push(format!(
-                        "stale {label} present at {} (run 'apply-files' or 'check --repair')",
                         target.display()
                     ));
                 }
@@ -2772,7 +2546,7 @@ fn verify_managed_file(
 }
 
 struct VerifyTracker<'a> {
-    ledger: LedgerAccess<'a>,
+    ledger: Option<&'a StateLedger>,
     known_paths: BTreeSet<String>,
     active_expected_paths: BTreeSet<String>,
     out: ManagedFilesVerification,
@@ -2961,25 +2735,11 @@ pub fn verify_managed_files_with(
     controls: &ManagedFileControls<'_>,
 ) -> ManagedFilesVerification {
     let mut initial_warnings = Vec::new();
-    let (ledger, ledger_load_failed) = match paths.state_path {
-        Some(p) => match load_ledger(p) {
-            Ok(l) => (Some(l), false),
-            Err(err) => {
-                initial_warnings.push(format!("{err:#}"));
-                (None, true)
-            }
-        },
-        None => (None, false),
-    };
-    let ledger_access = if let Some(ref l) = ledger {
-        LedgerAccess::Loaded(l)
-    } else if ledger_load_failed {
-        LedgerAccess::LoadFailed
-    } else {
-        LedgerAccess::Unconfigured
-    };
+    let ledger = load_ledger(paths.state_path)
+        .inspect_err(|err| initial_warnings.push(format!("{err:#}")))
+        .ok();
     let mut tracker = VerifyTracker {
-        ledger: ledger_access,
+        ledger: ledger.as_ref(),
         known_paths: BTreeSet::new(),
         active_expected_paths: BTreeSet::new(),
         out: ManagedFilesVerification {
@@ -2990,7 +2750,7 @@ pub fn verify_managed_files_with(
     };
 
     if cfg.role == crate::config::Role::Ap {
-        if ledger_load_failed {
+        if ledger.is_none() {
             tracker.out.failures.push(AP_LEDGER_UNREADABLE.to_string());
         }
         let conversion = ap_conversion(ledger.as_ref(), controls);
@@ -3081,7 +2841,7 @@ pub fn verify_managed_files_with(
     }
     verify_bluetooth_block(cfg, paths, controls, &mut tracker);
 
-    // 6. Check retired tracked files and Pass 2 untracked host files when ledger is configured.
+    // 6. Check retired tracked files and Pass 2 untracked host files when the ledger can be read.
     if let Some(ledger) = ledger.as_ref() {
         verify_retired_and_untracked_files(paths, ledger, &mut tracker);
     }
@@ -3377,36 +3137,34 @@ fn print_managed_files_status_with(
     print_systemd_log_filters_status(cfg, paths, controls.systemd, out)?;
     print_syslog_ng_status(cfg, paths, controls.syslog_ng, out)?;
     print_bluetooth_block_status(cfg, paths, controls.bluetooth, out)?;
-    if let Some(state_path) = paths.state_path {
-        match load_ledger(state_path) {
-            Ok(ledger) => {
+    match load_ledger(paths.state_path) {
+        Ok(ledger) => {
+            writeln!(
+                out,
+                "state ledger ({}): {} UniFi resource(s), {} host file(s)",
+                paths.state_path.display(),
+                ledger.resources.len(),
+                ledger.host_files.len()
+            )?;
+            if let Ok(untracked) = scan_untracked_host_files(paths, &ledger)
+                && !untracked.is_empty()
+            {
                 writeln!(
                     out,
-                    "state ledger ({}): {} UniFi resource(s), {} host file(s)",
-                    state_path.display(),
-                    ledger.resources.len(),
-                    ledger.host_files.len()
+                    "WARNING: {} untracked host file(s) matching picket-unifi-guard prefix:",
+                    untracked.len()
                 )?;
-                if let Ok(untracked) = scan_untracked_host_files(paths, &ledger)
-                    && !untracked.is_empty()
-                {
-                    writeln!(
-                        out,
-                        "WARNING: {} untracked host file(s) matching picket-unifi-guard prefix:",
-                        untracked.len()
-                    )?;
-                    for item in untracked {
-                        writeln!(out, "  {}", item.path)?;
-                    }
+                for item in untracked {
+                    writeln!(out, "  {}", item.path)?;
                 }
             }
-            Err(err) => {
-                writeln!(
-                    out,
-                    "state ledger ({}): unreadable ({err:#})",
-                    state_path.display()
-                )?;
-            }
+        }
+        Err(err) => {
+            writeln!(
+                out,
+                "state ledger ({}): unreadable ({err:#})",
+                paths.state_path.display()
+            )?;
         }
     }
     Ok(())
@@ -3766,7 +3524,7 @@ mod tests {
                     proc_modules: &self.proc_modules,
                 },
                 systemd_dir: None,
-                state_path: Some(&self.state_path),
+                state_path: &self.state_path,
             }
         }
 

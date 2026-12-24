@@ -22,7 +22,7 @@ use crate::config::{
 };
 use crate::csp::atomic_write_0644;
 use crate::files::{
-    LedgerAccess, ManagedFilePaths, TrackedRemoveAction, ap_role_gateway_blocker, check_remove_tracked_file,
+    ManagedFilePaths, TrackedRemoveAction, ap_role_gateway_blocker, check_remove_tracked_file,
     remove_empty_dir_best_effort, remove_managed_files, scan_untracked_host_files,
 };
 use crate::iptables::{GuardChainScan, ensure_safe_to_remove_nat, loaded_guard_chains, remove_guard_chains};
@@ -941,7 +941,7 @@ fn remove_tracked_systemd_files(
 
     let mut removals = Vec::new();
     for path in candidate_paths {
-        match check_remove_tracked_file(&path, LedgerAccess::Loaded(&ledger)) {
+        match check_remove_tracked_file(&path, Some(&ledger)) {
             Ok(TrackedRemoveAction::Delete) => {
                 match fs::remove_file(&path) {
                     Ok(()) => {}
@@ -1159,8 +1159,7 @@ pub fn run_uninstall(
     };
     let scan_paths = ManagedFilePaths {
         systemd_dir: Some(systemd_dir),
-        state_path: Some(state_path),
-        ..ManagedFilePaths::default()
+        ..ManagedFilePaths::for_state(state_path)
     };
     if let Ok(untracked) = scan_untracked_host_files(scan_paths, &scan_ledger)
         && !untracked.is_empty()
