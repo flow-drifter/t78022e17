@@ -41,8 +41,8 @@ pub enum BodyError {
     /// Well-formed but unusable: a missing member, a line break in a line (422).
     #[error("{0}")]
     Invalid(String),
-    /// An export's entry whose `raw` line is over this many bytes (413).
-    #[error("an entry's raw line is longer than {0} bytes")]
+    /// A line over this many bytes (413).
+    #[error("a line is longer than {0} bytes")]
     LineTooLong(usize),
     /// Past a size cap (413).
     #[error("the body is too large")]
@@ -458,7 +458,7 @@ pub fn parse_lines<R: Read>(
                         return Err(BodyError::Invalid("a line holds a line break".into()));
                     }
                     if buf.len().saturating_add(b.len()) > max_line {
-                        return Err(BodyError::TooLarge);
+                        return Err(BodyError::LineTooLong(max_line));
                     }
                     buf.extend_from_slice(b);
                     Ok(())
@@ -956,7 +956,7 @@ mod tests {
         ));
         assert!(matches!(
             parse_lines(br#"{"lines": ["aaaa"]}"#.as_slice(), 2, &mut |_| Ok(())),
-            Err(BodyError::TooLarge)
+            Err(BodyError::LineTooLong(2))
         ));
         assert!(parse_lines(br#"{"lines": []}"#.as_slice(), 2, &mut |_| Ok(())).unwrap() == 0);
         assert!(parse_lines(br#"{}"#.as_slice(), 2, &mut |_| Ok(())).is_err());
@@ -1022,7 +1022,7 @@ mod tests {
     fn an_exports_long_line_is_not_a_large_body() {
         let body = &br#"{"picket_feed_export": 1, "feed": {}, "entries": [{"raw": "abcde"}]}"#[..];
         let e = parse_export(body, 4, &mut |_| Ok(()), &mut |_| Ok(())).unwrap_err();
-        assert_eq!(e.to_string(), "an entry's raw line is longer than 4 bytes");
+        assert_eq!(e.to_string(), "a line is longer than 4 bytes");
     }
 
     /// feeds.md §4: a directive's value is an RFC 3339 date or date-time, or `none`.

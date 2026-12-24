@@ -8668,6 +8668,13 @@
               "null"
             ]
           },
+          "last_error": {
+            "description": "Why the last check failed (null when it succeeded).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_ok": {
             "type": [
               "string",
@@ -18301,7 +18308,7 @@
             "type": "boolean"
           },
           "failing_since": {
-            "description": "The current streak of checks that failed as a whole or in every file. It starts again with\neach check whose files were all over the download limit: their feeds have alerts of their own.",
+            "description": "The current streak of checks that failed as a whole or in every file.",
             "type": [
               "string",
               "null"

@@ -1308,32 +1308,24 @@ async fn finish_feeds(
                 } else {
                     None
                 };
-                // The failing streak (feed_provider_down, core.md §9).
-                let since: Option<String> = tx.query_row(
-                    "SELECT failing_since FROM feed_provider_state WHERE provider_id = ?1",
+                // The failing streak, and the one the provider's alert waits on: without the checks
+                // the feeds' own alerts cover.
+                let (failing, down): (Option<String>, Option<String>) = tx.query_row(
+                    "SELECT failing_since, down_since FROM feed_provider_state WHERE provider_id = ?1",
                     [&p],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                let since = if all_failed {
-                    // A check the feeds' own alerts cover restarts the streak, so another failure
-                    // after it waits for the whole threshold.
-                    let s = since
-                        .as_deref()
-                        .and_then(crate::util::parse_ts)
-                        .filter(|_| !feeds_over_limit)
-                        .unwrap_or(now);
-                    tx.execute(
-                        "UPDATE feed_provider_state SET failing_since = ?2 WHERE provider_id = ?1",
-                        rusqlite::params![p, crate::util::ts(&s)],
-                    )?;
-                    Some(s)
-                } else {
-                    tx.execute(
-                        "UPDATE feed_provider_state SET failing_since = NULL WHERE provider_id = ?1",
-                        [&p],
-                    )?;
-                    None
-                };
+                let start = |t: Option<String>| t.as_deref().and_then(crate::util::parse_ts).unwrap_or(now);
+                let failing = all_failed.then(|| start(failing));
+                let since = (all_failed && !feeds_over_limit).then(|| start(down));
+                tx.execute(
+                    "UPDATE feed_provider_state SET failing_since = ?2, down_since = ?3 WHERE provider_id = ?1",
+                    rusqlite::params![
+                        p,
+                        failing.map(|t| crate::util::ts(&t)),
+                        since.map(|t| crate::util::ts(&t))
+                    ],
+                )?;
                 let mut ch = AlertChanges::default();
                 let spec = RaiseSpec::new(
                     "feed_provider_down",
@@ -1347,8 +1339,7 @@ async fn finish_feeds(
                     json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text}),
                 )
                 .feed_provider(p.clone());
-                let down_since = since.filter(|_| !feeds_over_limit);
-                let provider_down = alerts.condition_in(tx, &spec, down_since, threshold, now, &mut ch)?;
+                let provider_down = alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
                 if provider_down {
                     alerts.refresh_open_in(tx, &spec, &mut ch)?;
                 }

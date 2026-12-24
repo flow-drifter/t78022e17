@@ -844,6 +844,17 @@ pub fn oldest_import(c: &Connection, feed: &str) -> rusqlite::Result<Option<Pend
     .optional()
 }
 
+/// The error of the feed's newest check; none when that succeeded.
+pub fn last_check_error(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
+    c.query_row(
+        "SELECT error FROM feed_checks WHERE feed_id = ?1 AND method <> 'bootstrap' ORDER BY t DESC, id DESC LIMIT 1",
+        [feed],
+        |r| r.get(0),
+    )
+    .optional()
+    .map(Option::flatten)
+}
+
 /// The providers whose last check failed as a whole or for one of their feeds.
 pub fn failing_providers(c: &Connection) -> anyhow::Result<Vec<String>> {
     let mut st = c.prepare(

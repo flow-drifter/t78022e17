@@ -240,9 +240,10 @@ pub struct Schema {
 /// `key_hit_seq`), and a build records the last one it saw (`bundle_builds.hits_read`).
 /// Version 96: `bundle_versions.superseded_at`, which decided nothing, is gone.
 /// Version 97: `bundle_versions.definition_json` is never null.
+/// Version 98: `feed_provider_state.down_since`, the streak the provider's alert waits on.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 97,
+    version: 98,
     sql: CORE_SQL,
 };
 
@@ -1923,7 +1924,9 @@ CREATE INDEX alerts_unsettled ON alerts(kind, edge_id) WHERE state = 'open' OR r
 -- last_nudge_at and last_nudge_message: the last SQS nudge and the id of the message that made
 -- it; k: the aggressiveness; source_gen as for
 -- feeds; last_check_at (min_interval), last_ok_at; failing_since: the current streak of checks
--- that failed as a whole or in every file (feed_provider_down); check_started_at: the running
+-- that failed as a whole or in every file; down_since: that streak without the checks whose
+-- feeds have alerts of their own, their files being over the download limit
+-- (feed_provider_down); check_started_at: the running
 -- check's start (a nudge after it makes the provider due again); skipped_json: selected files
 -- left without a feed past feeds.max_per_provider (feeds.md §1); capacity_skipped_json: how many
 -- selected files were left without a feed because the configuration holds as many feeds as it
@@ -1947,6 +1950,7 @@ CREATE TABLE feed_provider_state (
     last_check_at TEXT,
     last_ok_at TEXT,
     failing_since TEXT,
+    down_since TEXT,
     check_started_at TEXT,
     skipped_json TEXT,
     capacity_skipped_json TEXT,

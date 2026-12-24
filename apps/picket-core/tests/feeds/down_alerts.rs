@@ -259,7 +259,8 @@ async fn set_limit(c: &Core, mib: u32) {
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
 }
 
-/// The feed's alert is open for a file over the limit, raised once, and its provider has none.
+/// The feed's alert is open for a file over the limit, raised once, and its provider has none. The
+/// feed's status says why too.
 async fn over_limit(c: &Core, feed: &str) {
     let name = c.state.feeds.def(feed).unwrap().name;
     let provider = c.state.feeds.def(feed).and_then(|d| d.provider).unwrap();
@@ -270,6 +271,12 @@ async fn over_limit(c: &Core, feed: &str) {
         format!("Feed {name}: the list is over the download limit")
     );
     assert_eq!(a.details["last_error"], OVER, "{feed}");
+    let r = ui(c, Method::GET, &format!("/feeds/{feed}/status"))
+        .send()
+        .await
+        .unwrap();
+    let st: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(st["last_error"], OVER, "{st}");
     assert!(
         alert(c, &format!("feed_provider_down:{provider}"))
             .await
@@ -324,9 +331,10 @@ async fn a_feed_over_the_limit_alerts_at_once_and_loads_once_it_is_raised() {
     }
     over_limit(&c, "big").await;
 
-    // Those checks don't count towards the provider's threshold for another failure.
+    // Those checks don't count towards the provider's threshold for another failure, however long
+    // ago the last was.
     status.store(503, Ordering::SeqCst);
-    check_after(&c, &time, 5 * MINUTE, "big").await;
+    check_after(&c, &time, 90 * MINUTE, "big").await;
     assert!(alert(&c, "feed_provider_down:big").await.is_none());
     status.store(200, Ordering::SeqCst);
 
