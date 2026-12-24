@@ -1093,7 +1093,7 @@ async fn a_blob_goes_only_once_nothing_names_it() {
             )?;
             let download = put(&tx, jiff::Timestamp::now(), &dir, kind::DOWNLOAD, b"downloaded bytes a bundle version holds")?;
             tx.execute(
-                "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3) VALUES ('gone', 'h', ?1)",
+                "INSERT INTO bundle_version_blobs(blake3, bundle_id, first) VALUES (?1, 'gone', 1)",
                 [&download],
             )?;
             let blobs = vec![release, bundle, set, download];
@@ -1191,11 +1191,8 @@ async fn bundle_retention_follows_core_clock() {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let blobs = conn
-                .prepare("SELECT blake3 FROM bundle_version_blobs WHERE bundle_id = 'b' AND head_id = ?1")?
-                .query_map([&head], |r| r.get(0))?
-                .collect::<rusqlite::Result<BTreeSet<String>>>()?;
-            Ok::<_, anyhow::Error>((used, blobs))
+            let blobs = picket_core::compiler::store::version_blobs(conn, "b", &head)?;
+            Ok::<_, anyhow::Error>((used, blobs.into_iter().collect::<BTreeSet<String>>()))
         })
     };
     // The blob's row (kind, size, created_at) and whether its file is there.

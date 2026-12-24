@@ -16,4 +16,5 @@ mod rewrite_order;
 mod rich_limit;
 mod stale_alerts;
 mod tier_hold;
+mod version_blobs;
 mod warnings;

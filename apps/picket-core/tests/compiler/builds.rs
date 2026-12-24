@@ -3072,9 +3072,7 @@ async fn a_head_at_its_size_limit_still_builds() {
             let now = "2026-01-01T00:00:00.000000Z";
             picket_core::blobs::register_named(&tx, &new, "bundle", bytes.len() as u64, now)?;
             for sql in [
-                "INSERT INTO bundle_version_blobs(bundle_id, head_id, blake3)
-                 SELECT bundle_id, ?2, CASE blake3 WHEN ?1 THEN ?2 ELSE blake3 END
-                 FROM bundle_version_blobs WHERE head_id = ?1",
+                "UPDATE bundle_version_blobs SET blake3 = ?2 WHERE blake3 = ?1",
                 "UPDATE bundle_versions SET head_id = ?2 WHERE head_id = ?1",
                 "UPDATE bundle_builds SET head_id = ?2 WHERE head_id = ?1",
             ] {

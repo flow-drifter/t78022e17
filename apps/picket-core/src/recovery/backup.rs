@@ -223,7 +223,7 @@ fn blob_remedy(c: &rusqlite::Connection, path: &Path, b3: &str) -> Result<Option
              rebuild of the feed would still read it; deleting the feed removes it too"
         )
     } else if let Some(bundle) =
-        user("SELECT bundle_id FROM bundle_version_blobs WHERE blake3 = ?1 ORDER BY head_id LIMIT 1")?
+        user("SELECT bundle_id FROM bundle_version_blobs WHERE blake3 = ?1 ORDER BY bundle_id LIMIT 1")?
     {
         format!(
             "delete the file and build the bundle {bundle} again; an older version's file goes once no edge \

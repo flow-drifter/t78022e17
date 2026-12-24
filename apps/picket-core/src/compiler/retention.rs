@@ -6,12 +6,13 @@
 //! as active or previous (`edge_status`, short ids, any part of a head). Each run stamps the
 //! versions in use with `last_used_at`, which starts at the version's publication; a version not in
 //! use goes once `last_used_at` is older than `retention.short_term`.
-//! Its `bundle_version_blobs` rows go with it, and a bundle blob nothing names
-//! (`crate::blobs::unreferenced`: no retained version, nor a row of another kind) is deleted
-//! (its row, then its file) once it is an hour old and no build in progress names it
-//! (`bundle_build_blobs`: a build registers its blobs there before writing their files and marks
-//! the older ones its head reuses, so a build between writing its files and its commit never
-//! loses one; a failed or interrupted build's mark goes and its files are collected like any).
+//! The `bundle_version_blobs` rows that no other retained version lies in go with it, and a bundle
+//! blob nothing names (`crate::blobs::unreferenced`: no retained version, nor a row of another kind)
+//! is deleted (its row, then its file) once it is an hour old and no build in progress names it
+//! (`bundle_build_blobs`: a build registers its blobs there before writing their files, and marks the
+//! older ones its head reuses that its bundle's published version doesn't name. So a build between
+//! writing its files and its commit never loses one; a failed or interrupted build's mark goes and
+//! its files are collected like any).
 //! The files go in the same writer turn as their rows, right after the commit: a build that
 //! registers the same content meanwhile (its registration is a write) comes after the file is
 //! gone, so it writes the file again rather than finding it present and then losing it.
@@ -223,7 +224,7 @@ impl RetentionHook for BundleRetention {
                             .collect::<rusqlite::Result<_>>()?
                     };
                     gone.retain(|bh| !pinned.bundles.contains(bh));
-                    drop_versions(&tx, &gone)?;
+                    super::store::drop_versions(&tx, &gone)?;
                     // Bundle blobs nothing names: no retained version or build in progress, nor
                     // a row of another kind naming the same bytes (`crate::blobs` Collection).
                     let blobs = crate::blobs::unreferenced(
@@ -313,21 +314,6 @@ fn stamp_in_use(
     }
     for (b, h) in pinned {
         stamp.execute(params![b, h, now])?;
-    }
-    Ok(())
-}
-
-/// Deletes versions `gone`, with the rows that name their blobs.
-fn drop_versions(tx: &rusqlite::Transaction<'_>, gone: &[(String, String)]) -> Result<()> {
-    for (b, h) in gone {
-        tx.execute(
-            "DELETE FROM bundle_version_blobs WHERE bundle_id = ?1 AND head_id = ?2",
-            params![b, h],
-        )?;
-        tx.execute(
-            "DELETE FROM bundle_versions WHERE bundle_id = ?1 AND head_id = ?2",
-            params![b, h],
-        )?;
     }
     Ok(())
 }
