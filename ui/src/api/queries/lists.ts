@@ -30,7 +30,6 @@ import type {
   RunDetail,
   SaveResult,
   SkippedPage,
-  SuricataCoveragePage,
   TrialOutcome,
   TrialResults,
 } from "../types";
@@ -309,21 +308,6 @@ export function useBundleSafetyFindings(
     queryFn: ({ signal }): Promise<BundleSafetyFindings> =>
       unwrap(client.GET("/api/ui/v1/bundles/{id}/safety-findings", { params: { path: { id: id ?? "" }, query }, signal })),
     enabled: Boolean(id) && enabled,
-  });
-}
-
-export function useBundleSuricataCoverage(
-  id: string | undefined,
-  query: QueryParams<"listBundleSuricataCoverage"> = {},
-  enabled = true,
-) {
-  return useQuery({
-    queryKey: [...qk.bundle(id ?? "", "suricata-coverage"), query] as const,
-    queryFn: ({ signal }): Promise<SuricataCoveragePage> =>
-      unwrap(client.GET("/api/ui/v1/bundles/{id}/suricata-coverage", { params: { path: { id: id ?? "" }, query }, signal })),
-    enabled: Boolean(id) && enabled,
-    staleTime: 0,
-    retry: false,
   });
 }
 

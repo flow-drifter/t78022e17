@@ -1256,11 +1256,6 @@ export type BundleDef = {
      */
     revision?: string | null;
     /**
-     * Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
-     * archive at `/lists/<id>.suricata.tar.gz`.
-     */
-    suricata_rules?: boolean;
-    /**
      * System bundles can be edited but not deleted (read-only).
      */
     system?: boolean;
@@ -1393,20 +1388,6 @@ export type BundleDetail = {
      * `ok`, `failed`, or `never` (not built yet).
      */
     status: string;
-    /**
-     * The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the
-     * bundle opts into `suricata_rules`.
-     */
-    suricata_rules_file?: string | null;
-    /**
-     * Build state (`pending`, `building`, `ready`, `failed`) and revision of the generated
-     * Suricata ruleset archive, when `suricata_rules` is enabled.
-     */
-    suricata_rules_state?: SuricataBuildState | null;
-    /**
-     * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
-     */
-    suricata_rules_stats?: SuricataStats | null;
 };
 
 /**
@@ -1561,20 +1542,6 @@ export type BundleStatus = {
      * `ok`, `failed`, or `never` (not built yet).
      */
     status: string;
-    /**
-     * The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the
-     * bundle opts into `suricata_rules`.
-     */
-    suricata_rules_file?: string | null;
-    /**
-     * Build state (`pending`, `building`, `ready`, `failed`) and revision of the generated
-     * Suricata ruleset archive, when `suricata_rules` is enabled.
-     */
-    suricata_rules_state?: SuricataBuildState | null;
-    /**
-     * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
-     */
-    suricata_rules_stats?: SuricataStats | null;
 };
 
 export type BundleStatusList = Array<BundleStatus>;
@@ -10991,136 +10958,6 @@ export type Summary = {
 };
 
 /**
- * Build state of a bundle's generated Suricata ruleset archive (surfaced on `BundleStatus`).
- */
-export type SuricataBuildState = {
-    /**
-     * Last build error when `status == "failed"`. A previous published archive stays available.
-     */
-    error?: string | null;
-    /**
-     * Published bundle head id behind the archive, when built.
-     */
-    head_id?: string | null;
-    /**
-     * Published revision covering the archive and its coverage evidence, present once published.
-     */
-    revision?: string | null;
-    /**
-     * `pending`, `building`, `ready`, or `failed`.
-     */
-    status: string;
-    /**
-     * When the published archive was written.
-     */
-    written_at?: string | null;
-};
-
-/**
- * One omitted or narrowed rule item returned by `GET /api/ui/v1/bundles/{id}/suricata-coverage`.
- */
-export type SuricataCoverageItem = {
-    affected_subdomains?: string | null;
-    feed_id: string;
-    feed_name: string;
-    /**
-     * Stable 1-based ordinal within this coverage revision.
-     */
-    id: number;
-    /**
-     * `omitted` or `narrowed`.
-     */
-    kind: string;
-    narrowing_exception?: string | null;
-    narrowing_feed_id?: string | null;
-    narrowing_feed_name?: string | null;
-    reason: string;
-    remaining_scope?: string | null;
-    rule: string;
-};
-
-/**
- * Server-side filtered and paginated coverage report for one bundle's published Suricata archive.
- */
-export type SuricataCoveragePage = {
-    bundle_id: string;
-    head_id?: string | null;
-    items: Array<SuricataCoverageItem>;
-    next_cursor?: string | null;
-    purpose: string;
-    revision: string;
-    totals: SuricataCoverageTotals;
-    written_at: string;
-};
-
-/**
- * Server-side totals for a published Suricata archive's coverage details.
- */
-export type SuricataCoverageTotals = {
-    /**
-     * Uncapped counts grouped by reason code.
-     */
-    by_reason: {
-        [key: string]: number;
-    };
-    /**
-     * Maximum detail rows stored per revision.
-     */
-    detail_limit: number;
-    /**
-     * Matching stored detail rows for the current filter parameters.
-     */
-    filtered_total: number;
-    /**
-     * Uncapped narrowed rule count in this revision.
-     */
-    narrowed: number;
-    /**
-     * Uncapped omitted rule count in this revision.
-     */
-    omitted: number;
-    /**
-     * Number of stored detail rows retained for this revision (`<= detail_limit`).
-     */
-    stored_details: number;
-    /**
-     * Uncapped total of omitted and narrowed rules in this revision.
-     */
-    total: number;
-    /**
-     * True when the revision exceeded `detail_limit` and stored detail rows were capped.
-     */
-    truncated?: boolean;
-};
-
-/**
- * Statistics stored in `suricata_lists.stats_json` and surfaced via bundle status.
- */
-export type SuricataStats = {
-    base_sid: number;
-    end_sid: number;
-    exact_domains: number;
-    /**
-     * Emitted IPv4 CIDRs included in the generated rules (excluding CIDRs past the SID cap).
-     */
-    ipv4_cidrs: number;
-    /**
-     * Emitted IPv6 CIDRs included in the generated rules (excluding CIDRs past the SID cap).
-     */
-    ipv6_cidrs: number;
-    narrowed_subtrees: number;
-    omitted_by_pattern: number;
-    omitted_ip_cidrs: number;
-    omitted_ip_runs: number;
-    omitted_patterns: number;
-    omitted_rich: number;
-    omitted_rich_ips: number;
-    rules: number;
-    subs_domains: number;
-    subs_only_domains: number;
-};
-
-/**
  * A `temp_allow` event's data: temporary allows changed since the previous
  * `temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a
  * device's or profile's `query-summary`).
@@ -13694,70 +13531,6 @@ export type GetBundleStatusResponses = {
 };
 
 export type GetBundleStatusResponse = GetBundleStatusResponses[keyof GetBundleStatusResponses];
-
-export type ListBundleSuricataCoverageData = {
-    body?: never;
-    path: {
-        id: string;
-    };
-    query?: {
-        /**
-         * Opaque pagination cursor from the previous page's `next_cursor`.
-         */
-        cursor?: string;
-        /**
-         * Filter by source feed id.
-         */
-        feed?: string;
-        /**
-         * Filter by coverage kind: `omitted` or `narrowed`.
-         */
-        kind?: 'omitted' | 'narrowed';
-        /**
-         * Page size (default 50, 1 to 500; else 400).
-         */
-        limit?: number;
-        /**
-         * Case-insensitive substring filter over rule text, feed id/name, reason, exception, or subdomains.
-         */
-        q?: string;
-        /**
-         * Filter by exact reason code (e.g. `regex`, `rich_domain`, `descendant_exception`).
-         */
-        reason?: string;
-        /**
-         * Optional coverage revision to pin pagination against; returns `410` if replaced.
-         */
-        revision?: string;
-    };
-    url: '/api/ui/v1/bundles/{id}/suricata-coverage';
-};
-
-export type ListBundleSuricataCoverageErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * The requested archive revision was replaced (version_not_retained)
-     */
-    410: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type ListBundleSuricataCoverageError = ListBundleSuricataCoverageErrors[keyof ListBundleSuricataCoverageErrors];
-
-export type ListBundleSuricataCoverageResponses = {
-    /**
-     * Success
-     */
-    200: SuricataCoveragePage;
-};
-
-export type ListBundleSuricataCoverageResponse = ListBundleSuricataCoverageResponses[keyof ListBundleSuricataCoverageResponses];
 
 export type ListBundleVersionsData = {
     body?: never;
@@ -22911,11 +22684,6 @@ export interface components {
     StatusView: StatusView;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
-    SuricataBuildState: SuricataBuildState;
-    SuricataCoverageItem: SuricataCoverageItem;
-    SuricataCoveragePage: SuricataCoveragePage;
-    SuricataCoverageTotals: SuricataCoverageTotals;
-    SuricataStats: SuricataStats;
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
     TemporaryAllowEligibility: TemporaryAllowEligibility;
@@ -23017,7 +22785,6 @@ export interface operations {
   listBundlePublicSuffixRules: { method: "GET"; data: ListBundlePublicSuffixRulesData; response: ListBundlePublicSuffixRulesResponse };
   listBundleSafetyFindings: { method: "GET"; data: ListBundleSafetyFindingsData; response: ListBundleSafetyFindingsResponse };
   getBundleStatus: { method: "GET"; data: GetBundleStatusData; response: GetBundleStatusResponse };
-  listBundleSuricataCoverage: { method: "GET"; data: ListBundleSuricataCoverageData; response: ListBundleSuricataCoverageResponse };
   listBundleVersions: { method: "GET"; data: ListBundleVersionsData; response: ListBundleVersionsResponse };
   listConfigChanges: { method: "GET"; data: ListConfigChangesData; response: ListConfigChangesResponse };
   getConfigIssues: { method: "GET"; data: GetConfigIssuesData; response: GetConfigIssuesResponse };

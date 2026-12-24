@@ -1660,14 +1660,6 @@ mod tooltip_tests {
             times >= 44 && revisions >= 25,
             "{times} times, {revisions} revisions"
         );
-        let kind = &d["paths"]["/api/ui/v1/bundles/{id}/suricata-coverage"]["get"]["parameters"];
-        let kind = kind
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["name"] == "kind")
-            .unwrap();
-        assert_eq!(kind["schema"]["enum"], serde_json::json!(["omitted", "narrowed"]));
         let c = &d["components"]["schemas"]["ControllerBody"]["properties"];
         let bounds = |f: &str| (c[f]["minimum"].clone(), c[f]["maximum"].clone());
         assert_eq!(bounds("refresh_s"), (60.into(), 3600.into()));

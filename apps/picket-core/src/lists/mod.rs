@@ -1,16 +1,14 @@
 //! Published lists served under `/lists/*` on the downloads port and the plain-HTTP downloads
 //! port: browser subscription lists (one per bundle that takes `browser` rules, and two — pruned
 //! and full — automatically for each profile whose contributing allow or block bundles supply
-//! browser rules), Suricata original-signature feeds, and generated Suricata dataset ruleset
-//! archives.
+//! browser rules), and Suricata original-signature feeds.
 //!
 //! | Module | Job |
 //! |---|---|
 //! | this one | the runtime: rebuild triggers and debounce, the DNS-change tracking of pruned lists, the jobs that write the files, the DNS oracle over the bundles' compiled keys |
 //! | [`render`] | the list text: conversion, exact cancellation, pruning, warnings (pure) |
-//! | [`serve`] | `GET /lists/<bundle>.txt`, `/lists/profiles/<profile>.txt`, `…-all.txt`, `/lists/<bundle>.rules`, `/lists/<bundle>.suricata.tar.gz` |
+//! | [`serve`] | `GET /lists/<bundle>.txt`, `/lists/profiles/<profile>.txt`, `…-all.txt`, `/lists/<bundle>.rules` |
 //! | [`rules`] | `GET /lists/<bundle>.rules`: a bundle's raw Suricata rules, streamed from its feeds' downloads |
-//! | [`suricata`] | `GET /lists/<bundle>.suricata.tar.gz`: generated Suricata >= 8.0.7 dataset ruleset archive for opt-in block and allow bundles |
 //!
 //! **Builds** (heavy lane P0, debounced 10 s): a bundle list after a build that read changed
 //! `browser` entries; a profile's lists when one of its bundles' `browser` rules change, or its
@@ -34,16 +32,12 @@
 //! bundles hold is then unknown, so nothing is pruned on it.
 //!
 //! **Files:** `lists/<bundle>.txt`, `lists/profiles/<profile>.txt`, `lists/profiles/<profile>-all.txt`
-//! (each with a gzip copy, written atomically), and `lists/<bundle>.suricata.tar.gz` for opt-in
-//! bundles; `browser_lists` holds each served browser list's BLAKE3 (its ETag), time, counts, and
-//! (for profile full lists) `input_blake3`, and `suricata_lists` holds each generated Suricata
-//! archive's BLAKE3, time, head id, and counts.
+//! (each with a gzip copy, written atomically); `browser_lists` holds each served browser list's
+//! BLAKE3 (its ETag), time, counts, and (for profile full lists) `input_blake3`.
 
 pub mod render;
 pub mod rules;
 pub mod serve;
-pub mod suricata;
-pub mod suricata_coverage;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -135,8 +129,6 @@ pub struct Lists {
     profile_digests: Mutex<HashMap<String, String>>,
     /// Profile → last verified on-disk metadata for `lists/profiles/<profile>-all.txt`.
     verified_full: Mutex<HashMap<String, VerifiedFull>>,
-    /// Bundle → `(purpose, suricata_rules)` to notice Suricata ruleset toggle or purpose changes.
-    suricata_digests: Mutex<HashMap<String, (BundlePurpose, bool)>>,
     /// The original-signature files being served.
     rules_files: Arc<tokio::sync::Mutex<rules::RulesFiles>>,
 }
@@ -150,48 +142,22 @@ impl Lists {
         }
     }
 
-    /// After a bundle is retired (deleted), remove any published generated Suricata ruleset archive.
-    pub fn bundle_retired(&self, bundle: &str) {
-        self.trigger(format!("suricata:{bundle}"));
-    }
-
     /// After a bundle's build: rewrite its browser list if its `browser` rules changed, the lists
-    /// of the profiles using it, schedule DNS-change rebuilds of pruned lists whose names the
+    /// of the profiles using it, and schedule DNS-change rebuilds of pruned lists whose names the
     /// changed keys touch (`None`: too many keys to tell) or when `patterns.bin` / `rich.json`
-    /// changed (`segments_changed`), and rebuild its generated Suricata ruleset when enabled and
-    /// compiled content changed (or its stored archive lags the live head/incarnation/purpose).
+    /// changed (`segments_changed`).
     pub async fn bundle_built(
         &self,
         state: &SharedState,
         bundle: &str,
-        published: bool,
         browser_changed: bool,
         changed_keys: Option<&[String]>,
         segments_changed: bool,
     ) {
         let Ok(model) = state.config.model().await else {
             self.trigger(format!("bundle:{bundle}"));
-            self.trigger(format!("suricata:{bundle}"));
             return;
         };
-        if let Some(def) = model.bundles.get(bundle).filter(|d| suricata::enabled(d)) {
-            let compiled_changed =
-                published || segments_changed || changed_keys.as_ref().is_none_or(|k| !k.is_empty());
-            let out_of_sync = if compiled_changed {
-                true
-            } else {
-                let def = def.clone();
-                let dd = state.data_dir.clone();
-                state
-                    .db
-                    .read(move |c| suricata::needs_build(c, &dd, &def))
-                    .await
-                    .unwrap_or(true)
-            };
-            if out_of_sync {
-                self.trigger(format!("suricata:{bundle}"));
-            }
-        }
         let profiles: Vec<(String, bool)> = model
             .profiles
             .values()
@@ -361,44 +327,10 @@ pub async fn start(state: &SharedState) -> Result<()> {
     let _ = state.lists.debounce.set(d);
     let lists_dir = dir(&state.data_dir);
     crate::util::ensure_dir(&lists_dir.join("profiles"))?;
-    crate::util::ensure_dir(&suricata::archive_dir(&state.data_dir))?;
-    let referenced = state
-        .db
-        .read(suricata::referenced_paths)
-        .await
-        .unwrap_or_default();
-    suricata::cleanup_and_sweep(&lists_dir, &referenced);
-    // At start, rebuild browser lists once (fills the name sets), build any missing/stale Suricata
-    // archives (skipping already up-to-date ones), and clean up stale Suricata rows.
+    // At start, rebuild every list once (fills the name sets).
     let model = state.config.model().await?;
-    let enabled_defs: Vec<crate::config::model::BundleDef> = model
-        .bundles
-        .values()
-        .filter(|d| suricata::enabled(d))
-        .cloned()
-        .collect();
-    let dd = state.data_dir.clone();
-    let suricata_needed: Vec<String> = state
-        .db
-        .read(move |c| {
-            let mut out = Vec::new();
-            for def in &enabled_defs {
-                if suricata::needs_build(c, &dd, def).unwrap_or(true) {
-                    out.push(def.id.clone());
-                }
-            }
-            Ok::<_, anyhow::Error>(out)
-        })
-        .await
-        .unwrap_or_default();
     for id in model.bundles.keys() {
         submit(state, &format!("bundle:{id}"));
-    }
-    for id in suricata_needed {
-        submit(state, &format!("suricata:{id}"));
-    }
-    for id in suricata::stale_bundles(state, &model).await {
-        submit(state, &format!("suricata:{id}"));
     }
     for p in model.profiles.keys() {
         submit(state, &format!("profile:{p}"));
@@ -428,12 +360,6 @@ pub async fn start(state: &SharedState) -> Result<()> {
             // their build.
             for id in stale_bundle_lists(&st, &model).await {
                 st.lists.trigger(format!("bundle:{id}"));
-            }
-            for id in changed_suricata_bundles(&st, &model) {
-                st.lists.trigger(format!("suricata:{id}"));
-            }
-            for id in suricata::stale_bundles(&st, &model).await {
-                st.lists.trigger(format!("suricata:{id}"));
             }
         }
     });
@@ -484,39 +410,6 @@ fn remember_digests(state: &SharedState, model: &Model) {
             .map(|p| (p.id.clone(), profile_digest(model, p)))
             .collect();
     }
-    if let Ok(mut m) = state.lists.suricata_digests.lock() {
-        *m = model
-            .bundles
-            .values()
-            .map(|d| (d.id.clone(), (d.purpose, d.suricata_rules)))
-            .collect();
-    }
-}
-
-/// Bundles whose generated Suricata ruleset opt-in or purpose changed (or that were added/deleted).
-fn changed_suricata_bundles(state: &SharedState, model: &Model) -> Vec<String> {
-    let Ok(mut m) = state.lists.suricata_digests.lock() else {
-        return Vec::new();
-    };
-    let now: HashMap<String, (BundlePurpose, bool)> = model
-        .bundles
-        .values()
-        .map(|d| (d.id.clone(), (d.purpose, d.suricata_rules)))
-        .collect();
-    let mut out = Vec::new();
-    for (id, cur) in &now {
-        let prev = m.get(id).copied();
-        if prev != Some(*cur) && (cur.1 || prev.is_some_and(|p| p.1)) {
-            out.push(id.clone());
-        }
-    }
-    for (id, prev) in m.iter() {
-        if !now.contains_key(id) && prev.1 {
-            out.push(id.clone());
-        }
-    }
-    *m = now;
-    out
 }
 
 /// Profiles whose list inputs changed (or that were added or deleted) since the last look.
@@ -603,15 +496,8 @@ async fn stale_bundle_lists(state: &SharedState, model: &Model) -> Vec<String> {
         .collect()
 }
 
-/// Queues the job for `key` (`bundle:<id>`, `profile:<id>`, or `suricata:<id>`).
+/// Queues the job for `key` (`bundle:<id>` or `profile:<id>`).
 fn submit(state: &SharedState, key: &str) {
-    if let Some(bundle) = key.strip_prefix("suricata:") {
-        state.scheduler.heavy.submit(
-            Priority::P0,
-            Box::new(suricata::SuricataJob::new(state.clone(), bundle)),
-        );
-        return;
-    }
     state
         .scheduler
         .heavy
@@ -1532,12 +1418,6 @@ pub async fn build_bundle_list(state: &SharedState, bundle: &str) -> Result<()> 
 pub async fn build_profile_lists(state: &SharedState, profile: &str) -> Result<()> {
     let key = format!("profile:{profile}");
     run_in_lane(state, &key, ListJob::new(state.clone(), &key).run()).await
-}
-
-/// Writes (or removes) a bundle's generated Suricata ruleset archive now (every step of its job).
-pub async fn build_suricata_rules(state: &SharedState, bundle: &str) -> Result<()> {
-    let job = suricata::SuricataJob::new(state.clone(), bundle).run();
-    run_in_lane(state, &format!("suricata:{bundle}"), job).await
 }
 
 /// A name's verdict: the bundle blocking its whole scope, and the one blocking the name itself

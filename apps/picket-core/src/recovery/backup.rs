@@ -29,8 +29,8 @@ use super::ensure_private_dir;
 
 /// Tables the snapshot holds empty: they follow the query logs and `metrics.db`, which a backup
 /// leaves out (progress through hourly partitions by rowid, analysis waiting on records, the lookup
-/// waterfalls of query records, metric increments for `metrics.db`), and the generated browser and
-/// Suricata lists, rebuilt at start. A recovered instance starts with empty logs and metrics, as a
+/// waterfalls of query records, metric increments for `metrics.db`), and the generated browser
+/// lists, rebuilt at start. A recovered instance starts with empty logs and metrics, as a
 /// new one does.
 pub const CLEARED: &[&str] = &[
     "log_progress",
@@ -48,9 +48,6 @@ pub const CLEARED: &[&str] = &[
     "lookup_trace_queries",
     "lookup_trace_results",
     "browser_lists",
-    "suricata_lists",
-    "suricata_build_state",
-    "suricata_coverage",
     // A build's work table, emptied at start anyway: what it marks as pending goes below.
     "bundle_build_blobs",
 ];
@@ -67,7 +64,7 @@ const RESET: &[&str] = &[
 pub const EXCLUDED: &[&str] = &[
     "query logs (logs/) and the progress of the work that reads them",
     "metrics (metrics.db)",
-    "generated browser and Suricata lists (lists/), rebuilt at start",
+    "generated browser lists (lists/), rebuilt at start",
     "temporary and staged files (tmp/, staging/) and earlier recoveries (recovery/)",
     "the first admin password file (initial-password)",
 ];
@@ -631,20 +628,13 @@ mod tests {
     }
 
     #[test]
-    fn excluded_manifest_describes_browser_and_suricata_outputs() {
-        for table in [
-            "browser_lists",
-            "suricata_lists",
-            "suricata_build_state",
-            "suricata_coverage",
-        ] {
-            assert!(CLEARED.contains(&table), "CLEARED must include {table}");
-        }
+    fn excluded_manifest_describes_browser_lists() {
+        assert!(CLEARED.contains(&"browser_lists"));
         assert!(
-            EXCLUDED.iter().any(|line| {
-                line.contains("browser") && line.contains("Suricata") && line.contains("lists/")
-            }),
-            "EXCLUDED should describe both browser and Suricata generated outputs under lists/: {EXCLUDED:?}"
+            EXCLUDED
+                .iter()
+                .any(|line| line.contains("browser") && line.contains("lists/")),
+            "EXCLUDED should describe the generated browser lists under lists/: {EXCLUDED:?}"
         );
     }
 }

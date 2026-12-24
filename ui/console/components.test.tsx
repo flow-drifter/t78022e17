@@ -232,8 +232,8 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     expect(initial.adminUrl).toBe("https://picket.home.arpa:8443");
     expect(initial.gatewayUrl).toBe("https://picket.home.arpa:7443");
     expect(initial.browserLists(initial.profiles[0]!)?.not_covered_by_dns).toMatch(/^https:\/\/picket\.home\.arpa:8444\//);
-    expect(initial.bundles.find((b) => b.id === "block-common")?.archiveUrl).toBe(
-      "https://picket.home.arpa:8444/lists/block-common.suricata.tar.gz",
+    expect(initial.bundles.find((b) => b.id === "block-common")?.rulesUrl).toBe(
+      "https://picket.home.arpa:8444/lists/block-common.rules",
     );
 
     // Changing the first permitted zone to lab.arpa while Core names remain empty updates all example URLs and Administration validation together.
@@ -242,8 +242,8 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     expect(labData.adminUrl).toBe("https://picket.lab.arpa:8443");
     expect(labData.gatewayUrl).toBe("https://picket.lab.arpa:7443");
     expect(labData.browserLists(labData.profiles[0]!)?.not_covered_by_dns).toMatch(/^https:\/\/picket\.lab\.arpa:8444\//);
-    expect(labData.bundles.find((b) => b.id === "block-common")?.archiveUrl).toBe(
-      "https://picket.lab.arpa:8444/lists/block-common.suricata.tar.gz",
+    expect(labData.bundles.find((b) => b.id === "block-common")?.rulesUrl).toBe(
+      "https://picket.lab.arpa:8444/lists/block-common.rules",
     );
 
     const changed = vi.fn();
@@ -264,8 +264,8 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     expect(explicit.adminUrl).toBe("https://console.lab.arpa:8443");
     expect(explicit.gatewayUrl).toBe("https://console.lab.arpa:7443");
     expect(explicit.browserLists(explicit.profiles[0]!)?.not_covered_by_dns).toMatch(/^https:\/\/console\.lab\.arpa:8444\//);
-    expect(explicit.bundles.find((b) => b.id === "block-common")?.archiveUrl).toBe(
-      "https://console.lab.arpa:8444/lists/block-common.suricata.tar.gz",
+    expect(explicit.bundles.find((b) => b.id === "block-common")?.rulesUrl).toBe(
+      "https://console.lab.arpa:8444/lists/block-common.rules",
     );
   });
 

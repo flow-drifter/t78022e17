@@ -73,7 +73,7 @@ import {
   type FinderResult,
   type LiveSettingHit,
 } from "./finder-index";
-import { LiveIdsPage, LiveSuricataCoverage } from "./ids";
+import { LiveIdsPage } from "./ids";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
@@ -733,22 +733,6 @@ function LiveInspectorContent({
       return <LiveFeedInspector key={id} feedId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "providers":
       return <LiveProviderInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
-    case "ids":
-      return (
-        <>
-          <div className="panel-head">
-            <strong>Suricata coverage</strong>
-            <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-              <X />
-            </button>
-          </div>
-          <div className="panel-body">
-            <div className="tab-body">
-              <LiveSuricataCoverage key={id} bundleId={id} go={go} />
-            </div>
-          </div>
-        </>
-      );
     case "upstreams":
       return <LiveUpstreamInspector key={id} upstreamId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "groups":
@@ -1845,8 +1829,7 @@ function LiveAuthenticatedShell({
       page === "lookups" ||
       page === "secrets" ||
       page === "stores" ||
-      page === "queues" ||
-      (page === "ids" && tab === "Coverage"));
+      page === "queues");
 
   useEffect(() => {
     if (!active) return;

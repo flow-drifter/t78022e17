@@ -5,12 +5,9 @@
 //!   `GET /lists/profiles/<profile>-all.txt` (browser subscription lists, with `ETag` = BLAKE3,
 //!   `Last-Modified`, `304` on `If-None-Match`, and gzip when accepted)
 //! - `GET /lists/<bundle>.rules` (a bundle's raw Suricata feed downloads, [`super::rules`])
-//! - `GET /lists/<bundle>.suricata.tar.gz` (a bundle's generated Suricata >= 8.0.7 dataset ruleset
-//!   archive, [`super::suricata`])
 //!
-//! A list core doesn't serve (an unknown bundle or profile, a profile whose list is off, or a
-//! bundle without generated Suricata rules) returns `404`; one whose file is there but can't be opened,
-//! `503`.
+//! A list core doesn't serve (an unknown bundle or profile, or a profile whose list is off) returns
+//! `404`; one whose file is there but can't be opened, `503`.
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -74,9 +71,6 @@ async fn file_response(path: &std::path::Path) -> Option<Response> {
 pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: HeaderMap) -> Response {
     if let Some(bundle) = p.strip_suffix(".rules").filter(|b| segment_ok(b)) {
         return super::rules::get(&s, bundle, &headers).await;
-    }
-    if let Some(bundle) = p.strip_suffix(".suricata.tar.gz").filter(|b| segment_ok(b)) {
-        return get_suricata_archive(&s, bundle, &headers).await;
     }
     let Some(path) = list_path(&p) else {
         return not_found();
@@ -150,78 +144,6 @@ pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: H
         h.insert(header::LAST_MODIFIED, v);
     }
     r
-}
-
-async fn get_suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response {
-    // A rebuild deletes the archive it replaces, which can be the one whose row was just read. The
-    // row then names the new one.
-    match suricata_archive(s, bundle, headers).await {
-        Some(r) => r,
-        None => suricata_archive(s, bundle, headers)
-            .await
-            .unwrap_or_else(not_found),
-    }
-}
-
-/// The answer from the archive's row as it is now; `None` when the file it names is gone.
-async fn suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Option<Response> {
-    let b = bundle.to_string();
-    let row: Option<(String, String, String)> = match s
-        .db
-        .read(move |c| {
-            c.query_row(
-                "SELECT s.path, s.blake3, s.written_at
-                 FROM suricata_lists s
-                 JOIN bundles b ON b.id = s.bundle_id
-                 WHERE s.bundle_id = ?1
-                   AND b.incarnation = s.incarnation
-                   AND b.purpose = s.purpose
-                   AND b.suricata_rules != 0",
-                [&b],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(anyhow::Error::from)
-        })
-        .await
-    {
-        Ok(r) => r,
-        Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
-    };
-    let Some((path, etag, written)) = row else {
-        return Some(not_found());
-    };
-    let last_modified = crate::util::parse_ts(&written)
-        .map(|t| crate::util::http_date(&t))
-        .unwrap_or_default();
-    let quoted = format!("\"{etag}\"");
-    if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| crate::edge_api::objects::tag_matches(v, &etag))
-    {
-        let mut r = Response::new(Body::empty());
-        *r.status_mut() = StatusCode::NOT_MODIFIED;
-        if let Ok(v) = HeaderValue::from_str(&quoted) {
-            r.headers_mut().insert(header::ETAG, v);
-        }
-        return Some(r);
-    }
-    let file_path = s.data_dir.join(&path);
-    let mut r = file_response(&file_path).await?;
-    if r.status() != StatusCode::OK {
-        return Some(r);
-    }
-    let h = r.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(v) = HeaderValue::from_str(&quoted) {
-        h.insert(header::ETAG, v);
-    }
-    if let Ok(v) = HeaderValue::from_str(&last_modified) {
-        h.insert(header::LAST_MODIFIED, v);
-    }
-    Some(r)
 }
 
 #[cfg(test)]

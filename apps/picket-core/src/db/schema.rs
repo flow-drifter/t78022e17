@@ -244,9 +244,11 @@ pub struct Schema {
 /// Version 99: why and since when a file's format can't be detected
 /// (`feed_provider_file_formats.error`, `failed_since`, `over_limit`).
 /// Version 100: `feed_provider_state.failures`, for the backoff of a provider without feeds.
+/// Version 101: the generated Suricata archives are gone (`bundles.suricata_rules`,
+/// `suricata_sid_blocks`, `suricata_lists`, `suricata_build_state`, `suricata_coverage`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 100,
+    version: 101,
     sql: CORE_SQL,
 };
 
@@ -835,7 +837,6 @@ CREATE TABLE bundles (
     hot_max_mib INTEGER,
     pattern_budget_mib INTEGER NOT NULL DEFAULT 224 CHECK(pattern_budget_mib BETWEEN 1 AND 1024),
     description TEXT NOT NULL DEFAULT '',
-    suricata_rules INTEGER NOT NULL DEFAULT 0,
     incarnation INTEGER NOT NULL DEFAULT (random()),
     trial_profile TEXT,
     trial_start_revision BLOB
@@ -2276,13 +2277,6 @@ CREATE TABLE browser_lists (
     input_blake3 TEXT
 ) STRICT;
 
--- Persistent non-overlapping 1,000-SID blocks allocated per bundle for generated Suricata rulesets
--- in the local SID range (1,000,000–1,999,999). Retained across backups so SIDs stay stable.
-CREATE TABLE suricata_sid_blocks (
-    bundle_id TEXT PRIMARY KEY,
-    base_sid INTEGER NOT NULL UNIQUE
-) STRICT;
-
 -- Active original Suricata signatures per feed, keyed by `(feed_id, gid, sid)` for Replace,
 -- Aggregate (with revision comparison and expiry) and Ignore modes, kept distinct from extracted
 -- DNS and IP entries.
@@ -2302,52 +2296,6 @@ CREATE TABLE feed_suricata_signatures (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX feed_suricata_signatures_dropped ON feed_suricata_signatures(feed_id, dropped_at)
     WHERE dropped_at IS NOT NULL;
-
--- Generated Suricata 8.0.7+ dataset ruleset archives served at `/lists/<bundle>.suricata.tar.gz`.
-CREATE TABLE suricata_lists (
-    bundle_id TEXT PRIMARY KEY,
-    incarnation INTEGER NOT NULL,
-    path TEXT NOT NULL UNIQUE,
-    purpose TEXT NOT NULL,
-    head_id TEXT,
-    blake3 TEXT NOT NULL,
-    coverage_revision TEXT NOT NULL,
-    coverage_totals_json TEXT NOT NULL,
-    written_at TEXT NOT NULL,
-    stats_json TEXT NOT NULL
-) STRICT;
-
--- Build state of generated Suricata ruleset archives, separate from `suricata_lists` so a failed
--- rebuild preserves the last published archive and its coverage details intact.
-CREATE TABLE suricata_build_state (
-    bundle_id TEXT PRIMARY KEY,
-    incarnation INTEGER NOT NULL,
-    purpose TEXT NOT NULL,
-    status TEXT NOT NULL,
-    error TEXT,
-    updated_at TEXT NOT NULL
-) STRICT;
-
--- Omitted and narrowed rules published atomically with each generated Suricata archive revision.
-CREATE TABLE suricata_coverage (
-    bundle_id TEXT NOT NULL,
-    incarnation INTEGER NOT NULL,
-    coverage_revision TEXT NOT NULL,
-    ordinal INTEGER NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('omitted', 'narrowed')),
-    reason TEXT NOT NULL,
-    feed_id TEXT NOT NULL,
-    feed_name TEXT NOT NULL,
-    rule TEXT NOT NULL,
-    remaining_scope TEXT,
-    narrowing_exception TEXT,
-    narrowing_feed_id TEXT,
-    narrowing_feed_name TEXT,
-    affected_subdomains TEXT,
-    PRIMARY KEY (bundle_id, incarnation, coverage_revision, ordinal)
-) STRICT;
-CREATE INDEX suricata_coverage_filter
-    ON suricata_coverage(bundle_id, incarnation, coverage_revision, kind, reason, feed_id, ordinal);
 
 -- Async lookups (core.md §7) ------------------------------------------------------------------
 CREATE INDEX lookup_verdicts_changed ON lookup_verdicts(provider_id, changed_seq);
@@ -3105,10 +3053,6 @@ mod tests {
         "sqs_queue_state",
         "sqs_queues",
         "store_seq",
-        "suricata_build_state",
-        "suricata_coverage",
-        "suricata_lists",
-        "suricata_sid_blocks",
         "temp_allows",
         "tier_dry_runs",
         "trial_pending",

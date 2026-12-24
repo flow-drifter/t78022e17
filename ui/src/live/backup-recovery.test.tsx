@@ -137,7 +137,7 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText("logs/")).toBeInTheDocument();
     expect(screen.getByText("metrics.db")).toBeInTheDocument();
     expect(screen.getByText("lists/")).toBeInTheDocument();
-    expect(screen.getByText(/Suricata lists \(rebuilt automatically at start\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/rebuilt automatically at start/i)).toBeInTheDocument();
     expect(screen.getByText("initial-password")).toBeInTheDocument();
     expect(screen.getByText("unifi-icons/")).toBeInTheDocument();
     expect(screen.getByText("scripts/unifi-icons.py")).toBeInTheDocument();

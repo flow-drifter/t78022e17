@@ -812,7 +812,6 @@ impl crate::compiler::publication::Publication for CorePublication {
                 .bundle_built(
                     &state,
                     &c.bundle,
-                    c.published,
                     c.browser_changed,
                     c.changed_keys.as_deref(),
                     c.segments_changed,
@@ -827,11 +826,10 @@ impl crate::compiler::publication::Publication for CorePublication {
         })
     }
 
-    fn retired<'a>(&'a self, bundle: &'a str) -> crate::scheduler::BoxFuture<'a, ()> {
+    fn retired<'a>(&'a self, _bundle: &'a str) -> crate::scheduler::BoxFuture<'a, ()> {
         Box::pin(async move {
             let Some(state) = self.0.upgrade() else { return };
             state.edges.publisher.trigger(None);
-            state.lists.bundle_retired(bundle);
         })
     }
 

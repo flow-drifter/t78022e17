@@ -24,12 +24,11 @@ export function sameBundleFeeds(a: readonly BundleFeed[], b: readonly BundleFeed
   });
 }
 
-export function bundleChangedFields(base: BundleDef, mine: BundleDef, supportsMemoryCap: boolean, supportsSuricata: boolean): string[] {
+export function bundleChangedFields(base: BundleDef, mine: BundleDef, supportsMemoryCap: boolean): string[] {
   const changed: string[] = [];
   if ((mine.name ?? "").trim() !== (base.name ?? "").trim()) changed.push("name");
   if (supportsMemoryCap && (mine.hot_max_mib ?? null) !== (base.hot_max_mib ?? null)) changed.push("hot_max_mib");
   if (mine.pattern_budget_mib !== base.pattern_budget_mib) changed.push("pattern_budget_mib");
-  if (supportsSuricata && Boolean(mine.suricata_rules) !== Boolean(base.suricata_rules)) changed.push("suricata_rules");
   if (!sameBundleFeeds(mine.feeds ?? [], base.feeds ?? [])) changed.push("feeds");
   return changed;
 }
@@ -43,7 +42,6 @@ export function mergeBundleEdits(
   mine: BundleDef,
   current: BundleDef,
   supportsMemoryCap: boolean,
-  supportsSuricata: boolean,
 ): BundleDef {
   const next: BundleDef = { ...current };
   if (mine.pattern_budget_mib !== base.pattern_budget_mib) next.pattern_budget_mib = mine.pattern_budget_mib;
@@ -52,9 +50,6 @@ export function mergeBundleEdits(
   }
   if (supportsMemoryCap && (mine.hot_max_mib ?? null) !== (base.hot_max_mib ?? null)) {
     next.hot_max_mib = mine.hot_max_mib;
-  }
-  if (supportsSuricata && Boolean(mine.suricata_rules) !== Boolean(base.suricata_rules)) {
-    next.suricata_rules = mine.suricata_rules;
   }
   if (!sameBundleFeeds(mine.feeds ?? [], base.feeds ?? [])) {
     next.feeds = mine.feeds;
@@ -67,10 +62,9 @@ export function findBundleConflictFields(
   mine: BundleDef,
   current: BundleDef,
   supportsMemoryCap: boolean,
-  supportsSuricata: boolean,
 ): string[] {
-  const mineChanged = new Set(bundleChangedFields(base, mine, supportsMemoryCap, supportsSuricata));
-  const theirsChanged = new Set(bundleChangedFields(base, current, supportsMemoryCap, supportsSuricata));
+  const mineChanged = new Set(bundleChangedFields(base, mine, supportsMemoryCap));
+  const theirsChanged = new Set(bundleChangedFields(base, current, supportsMemoryCap));
   return [...mineChanged].filter((field) => theirsChanged.has(field));
 }
 

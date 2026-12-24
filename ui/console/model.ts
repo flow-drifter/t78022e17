@@ -317,10 +317,6 @@ function prepareSeedState(
   const state = seed(sample, now);
   const aggregate = required(state.feeds.find((f) => f.id === "hagezi-light"), "aggregate feed");
   aggregate.modes = { ...aggregate.modes, dns: { mode: "aggregate", expire_after: "7d" } };
-  // Existing demo bundles illustrate both kinds of download. New bundles start with generation off.
-  for (const { def } of state.bundles) {
-    if (def.purpose === "block" || def.purpose === "allow") def.suricata_rules = true;
-  }
   // The shared simulator seeds DNS counts only. Seed the demo's Suricata and browser baselines
   // in DemoState so feed status, history, and bundle builds share one source of truth.
   const communityTotals = sourceTotals(community.rules);
@@ -333,7 +329,6 @@ function prepareSeedState(
   }
   // The Block bundle also uses the extracted records. The simulator tracks built DNS counts.
   const common = required(state.bundles.find((b) => b.def.id === "block-common"), "block bundle");
-  const sampleArchiveHead = common.head;
   common.def.feeds ??= [];
   common.def.feeds.push({ feed: ids.id, rule_types: ["dns", "ip"] });
   common.built[ids.id] = sourceTotals(ids.rules).dns;
@@ -341,7 +336,7 @@ function prepareSeedState(
   for (const p of state.profiles) {
     if (p.temporary_allows?.self_service) p.temporary_allows.ips = true;
   }
-  return { state, sampleArchiveHead };
+  return state;
 }
 
 function seedSecurityEvidenceAndThreats(state: SeedState, investigation: Investigation) {
@@ -374,7 +369,7 @@ function seedSecurityEvidenceAndThreats(state: SeedState, investigation: Investi
   return { replies, threats };
 }
 
-function seedSampleRulesAndCoverage(
+function seedSampleRules(
   state: SeedState,
   investigation: Investigation,
   ids: ReturnType<typeof createDemoIdsFixtures>["ids"],
@@ -388,34 +383,18 @@ function seedSampleRulesAndCoverage(
     let line = investigation.rules.filter((r) => r.feed === feed).length;
     for (const name of names) investigation.rules.push({ feed, text: "||" + name + "^", line: ++line, name, does: "block" });
   }
-  // Model a report captured with the published archive. Later source edits
-  // must not change which rules or exceptions that build encountered.
-  const tracker = required(LISTED["tracker.example.com"], "tracker rule");
-  const sampleCoverage = {
-    omitted: [
-      {
-        reason: "Regex",
-        explanation: "Suricata’s generated domain lists can’t match regular expressions.",
-        feed: "hagezi-tif",
-        rules: [
-          String.raw`/^beacon[0-9]+\.example\.org$/`,
-          String.raw`/^track-[a-z]+\.example\.net$/`,
-          ...Array.from({ length: 51 }, (_, i) => String.raw`/^ad${i + 1}-[a-z]+\.example\.com$/`),
-        ],
-      },
-      {
-        reason: "DNS rewrite",
-        explanation: "This rule changes a DNS answer. The archive can’t reproduce that change.",
-        feed: "hagezi-light",
-        rules: ["||search.example.net^$dnsrewrite=NOERROR;CNAME;safe.example.net"],
-      },
-    ],
-    narrowed: [{
-      feed: tracker.feed, rule: tracker.rule,
-      explanation: "Only tracker.example.com is included. An exception for cdn.tracker.example.com prevents a match on all subdomains.",
-    }],
-  };
-  for (const { feed, rules } of sampleCoverage.omitted) {
+  // Rules of kinds the shared simulator doesn't seed.
+  for (const { feed, rules } of [
+    {
+      feed: "hagezi-tif",
+      rules: [
+        String.raw`/^beacon[0-9]+\.example\.org$/`,
+        String.raw`/^track-[a-z]+\.example\.net$/`,
+        ...Array.from({ length: 51 }, (_, i) => String.raw`/^ad${i + 1}-[a-z]+\.example\.com$/`),
+      ],
+    },
+    { feed: "hagezi-light", rules: ["||search.example.net^$dnsrewrite=NOERROR;CNAME;safe.example.net"] },
+  ]) {
     const parsed = parseList(rules.join("\n"), "adblock");
     parsed.forEach((rule, i) => investigation.rules.push({ ...rule, feed, line: 2100 + i }));
   }
@@ -425,7 +404,7 @@ function seedSampleRulesAndCoverage(
     const hours = r.name === "telemetry.badcdn.example" ? 1 : 72 + r.line % 360;
     seen.set(r, new Date(now - hours * 3600000).toISOString());
   }
-  return { sampleCoverage, seen };
+  return seen;
 }
 
 function seedGuardAlerts(state: SeedState, investigation: Investigation) {
@@ -925,7 +904,7 @@ export function session() {
   // The shared simulator only seeds adblock feeds, so include a small review example.
   const sample = structuredClone(fixtures);
   const { ids, community } = createDemoIdsFixtures();
-  const { state, sampleArchiveHead } = prepareSeedState(sample, ids, community);
+  const state = prepareSeedState(sample, ids, community);
   // The standalone build omits the Node certificate service in demo/network.ts.
   let pendingEdges = [
     {
@@ -958,7 +937,7 @@ export function session() {
   }
   let safety = defaultSafety;
   let graceSeconds: number | undefined;
-  const { sampleCoverage, seen } = seedSampleRulesAndCoverage(state, investigation, ids, community);
+  const seen = seedSampleRules(state, investigation, ids, community);
   seedGuardAlerts(state, investigation);
   const { queries, replay, retryAt } = buildSeededQueries(state, replies);
   const flushed = new Map<string, Set<string>>();
@@ -1693,15 +1672,13 @@ export function session() {
       const suricata = new Set(feeds.filter((f) => f.idsMode && f.idsMode !== "drop").map((f) => f.id));
       const builds = api("/bundle-status") as BundleStatus[];
       const bundles = state.bundles.map((source) => {
-        const { def: b, head, suricataPending } = source;
+        const { def: b } = source;
         // Stand in for Core's behind_feeds using the simulator's accepted runs.
         const behind = Object.entries(feedRuns(state, source)).some(([feed, run]) => run !== (source.runs[feed] ?? 0));
         const id = required(b.id, "bundle ID");
         const build = required(builds.find((x) => x.bundle === id), "bundle status");
         const path = downloads && downloads + "/lists/" + encodeURIComponent(id);
         const purpose = b.purpose ?? "block";
-        const generate = purpose === "block" || purpose === "allow" ? b.suricata_rules ?? false : undefined;
-        // Original signatures remain independent of generated datasets and extracted rule types.
         const idsFile = publishesIds(purpose) && b.feeds?.some((m) => m.feed && suricata.has(m.feed));
         const stats = build.stats as { hot_keys: number; cold_keys: number; edge_mem_bytes: number; cold_page_bytes: number };
         return {
@@ -1711,10 +1688,6 @@ export function session() {
           purpose,
           behind,
           build,
-          suricata_rules: generate,
-          suricataPending,
-          coverage: id === "block-common" && head === sampleArchiveHead && generate && !suricataPending ? sampleCoverage : undefined,
-          archiveUrl: path && generate && !suricataPending ? path + ".suricata.tar.gz" : null,
           rulesUrl: path && idsFile ? path + ".rules" : null,
           keys: stats.hot_keys + stats.cold_keys,
           ram: stats.edge_mem_bytes,
@@ -2034,7 +2007,7 @@ export function session() {
       refreshChecks();
       return id;
     },
-    editBundle(id: string, name: string, changes?: Pick<DemoBundle["def"], "feeds" | "hot_max_mib" | "suricata_rules">) {
+    editBundle(id: string, name: string, changes?: Pick<DemoBundle["def"], "feeds" | "hot_max_mib">) {
       checkName("bundles", name, id);
       const def = required(state.bundles.find((b) => b.def.id === id), "bundle").def;
       api("/bundles/" + id, "PUT", { ...def, ...changes, name });

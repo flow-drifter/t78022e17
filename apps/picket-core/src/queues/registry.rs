@@ -50,7 +50,6 @@ pub static ALL: &[Queue] = &[
     heavy("feed_import", "Feed imports"),
     heavy("feed_purge", "Feed purges"),
     heavy("browser_list", "Browser list builds"),
-    heavy("suricata_list", "Suricata ruleset builds"),
     heavy("tier_dry_run", "Tier dry runs"),
     heavy("cold_share", "Cold share checks"),
     heavy("warnings_recheck", "Warning checks"),

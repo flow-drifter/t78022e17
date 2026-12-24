@@ -110,8 +110,6 @@ function makeBundleBase(overrides: Partial<BundleDetail> = {}): BundleDetail {
     previous: "version",
     browser_list: null,
     rules_file: null,
-    suricata_rules_file: null,
-    suricata_rules_stats: null,
     open_alerts: 0,
     shards: [],
     ip_shards: [],

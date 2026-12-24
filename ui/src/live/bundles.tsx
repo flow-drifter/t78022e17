@@ -50,7 +50,6 @@ import {
   Section,
   SettingsGroup,
   State,
-  Toggle,
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
@@ -75,7 +74,6 @@ import {
   type BundleTier,
 } from "./bundle-helpers";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
-import { LiveSuricataCoverage } from "./ids";
 import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
 import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-rule";
 import { useLiveSession } from "./provider";
@@ -96,7 +94,6 @@ const PURPOSE_OPTIONS: { value: BundlePurpose; label: string }[] = [
 type MemberRuleType = "dns" | "ip" | "browser";
 
 const BUILD_POLL_MS = 3000;
-const MAX_SURICATA_BG_POLLS = 40;
 
 interface BundleBuildAsk {
   id: number;
@@ -149,35 +146,13 @@ function useBundleBuild(bundleId: string) {
   const [ask, setAsk] = useState<BundleBuildAsk | null>(null);
   const [error, setError] = useState("");
   const reqIdRef = useRef(0);
-  const suricataPollTrackerRef = useRef<{ bundleId: string; count: number; lastUpdatedAt: number } | null>(null);
 
   const report = useJobReports(ask?.id ?? null, (j) => j.kind === JOB_KIND.build && j.target === bundleId).at(-1);
   const detailQuery = useBundleDetail(bundleId, (query) => {
-    if (live) {
-      suricataPollTrackerRef.current = null;
-      return false;
-    }
+    if (live) return false;
     if (ask !== null && ask.answered !== null && !ask.ended && !bundleBuildOver(ask, query.state.data)) {
       return BUILD_POLL_MS;
     }
-    const suricataStatus = query.state.data?.suricata_rules_state?.status;
-    if (suricataStatus === "building" || suricataStatus === "pending") {
-      const updatedAt = query.state.dataUpdatedAt;
-      if (suricataPollTrackerRef.current?.bundleId !== bundleId) {
-        suricataPollTrackerRef.current = { bundleId, count: 0, lastUpdatedAt: updatedAt };
-      } else if (updatedAt !== suricataPollTrackerRef.current.lastUpdatedAt) {
-        suricataPollTrackerRef.current = {
-          bundleId,
-          count: suricataPollTrackerRef.current.count + 1,
-          lastUpdatedAt: updatedAt,
-        };
-      }
-      if (suricataPollTrackerRef.current.count >= MAX_SURICATA_BG_POLLS) {
-        return false;
-      }
-      return BUILD_POLL_MS;
-    }
-    suricataPollTrackerRef.current = null;
     return false;
   });
   const detail = detailQuery.data;
@@ -198,7 +173,6 @@ function useBundleBuild(bundleId: string) {
 
   async function requestBuild() {
     const reqId = ++reqIdRef.current;
-    suricataPollTrackerRef.current = null;
     setError("");
     setAsk({ id: reqId, answered: null, attempt: null });
     try {
@@ -312,9 +286,6 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
   const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [purpose, setPurpose] = useState<BundlePurpose>("block");
-  const [suricataRules, setSuricataRules] = useState(false);
-
-  const supportsSuricata = purpose === "block" || purpose === "allow";
 
   async function handleCreate() {
     const trimmedName = name.trim();
@@ -325,7 +296,6 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
           id: generatedId,
           name: trimmedName,
           purpose,
-          ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
           feeds: [],
         },
       });
@@ -349,7 +319,6 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
         setGeneratedId(generateEntityId());
         setName("");
         setPurpose("block");
-        setSuricataRules(false);
       }}
       apply={handleCreate}
     >
@@ -366,9 +335,6 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
           onChange={(v) => setPurpose(v as BundlePurpose)}
         />
       </div>
-      {supportsSuricata && (
-        <Toggle label="Generate Suricata rules archive" value={suricataRules} onChange={setSuricataRules} />
-      )}
     </PanelAction>
   );
 }
@@ -809,7 +775,6 @@ interface BundleSettingsDraft {
   name?: string;
   hotMaxMib?: string;
   patternBudget?: string;
-  suricataRules?: boolean;
   feeds?: BundleFeed[];
   rememberedMembers: Record<string, BundleFeed>;
 }
@@ -956,7 +921,6 @@ function BundleSettingsPanel({
   const name = draft?.name ?? base.name ?? "";
   const patternBudget = draft?.patternBudget ?? String(base.pattern_budget_mib ?? "");
   const hotMaxMib = draft?.hotMaxMib ?? (base.hot_max_mib == null ? "" : String(base.hot_max_mib));
-  const suricataRules = draft?.suricataRules ?? Boolean(base.suricata_rules);
   const currentFeeds = draft?.feeds ?? savedFeeds;
 
   const externallyChanged = Boolean(
@@ -967,13 +931,11 @@ function BundleSettingsPanel({
     (name.trim() !== (base.name ?? "").trim() ||
       patternBudget !== String(base.pattern_budget_mib ?? "") ||
       hotMaxMib !== (base.hot_max_mib == null ? "" : String(base.hot_max_mib)) ||
-      suricataRules !== Boolean(base.suricata_rules) ||
       !sameBundleFeeds(currentFeeds, savedFeeds));
 
   const compatibleFeeds = feeds.filter(
     (f): f is FeedDef & { id: string } => Boolean(f.id && bundleAcceptsFormat(bundle.purpose, f.format ?? "adblock")),
   );
-  const supportsSuricata = (bundle.purpose ?? "block") === "block" || bundle.purpose === "allow";
   const supportsMemoryCap = (bundle.purpose ?? "block") === "block";
 
   function resetDraft() {
@@ -1068,7 +1030,6 @@ function BundleSettingsPanel({
       name: name.trim(),
       ...(parsedBudget !== undefined ? { pattern_budget_mib: parsedBudget } : {}),
       ...(supportsMemoryCap ? { hot_max_mib: safeCap } : {}),
-      ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
       feeds: currentFeeds,
     };
   }
@@ -1077,7 +1038,7 @@ function BundleSettingsPanel({
   function composeSave(over: BundleConflictState | null) {
     const mine = buildDraftBody();
     const saveBase = over ? over.current : base;
-    const body = over ? mergeBundleEdits(base, mine, over.current, supportsMemoryCap, supportsSuricata) : mine;
+    const body = over ? mergeBundleEdits(base, mine, over.current, supportsMemoryCap) : mine;
     const reviewed = [saveBase.revision, JSON.stringify(body)];
     return { saveBase, body, reviewed, review: broad.reviewOf(reviewed) };
   }
@@ -1105,7 +1066,7 @@ function BundleSettingsPanel({
             ? (e.current as BundleDef)
             : await getEntity("bundles", bundle.id).catch(() => bundle);
         const latest: BundleDef & { id: string } = { ...latestRaw, id: bundle.id };
-        const fields = findBundleConflictFields(effectiveBase, body, latest, supportsMemoryCap, supportsSuricata);
+        const fields = findBundleConflictFields(effectiveBase, body, latest, supportsMemoryCap);
         setConflict((prev) => ({
           current: latest,
           fields,
@@ -1133,7 +1094,7 @@ function BundleSettingsPanel({
     (externallyChanged
       ? {
           current: bundle,
-          fields: findBundleConflictFields(base, buildDraftBody(), bundle, supportsMemoryCap, supportsSuricata),
+          fields: findBundleConflictFields(base, buildDraftBody(), bundle, supportsMemoryCap),
           count: 1,
         }
       : null);
@@ -1231,13 +1192,6 @@ function BundleSettingsPanel({
               of the cap, which leaves room for new names.
             </small>
           </label>
-        )}
-        {supportsSuricata && (
-          <Toggle
-            label="Generate Suricata rules archive"
-            value={suricataRules}
-            onChange={(v) => patchDraft((d) => ({ ...d, suricataRules: v }))}
-          />
         )}
         {bundle.purpose !== "ids" && (
           <details>
@@ -1349,21 +1303,6 @@ function buildBundleDetailRows(
   return rows;
 }
 
-function shouldShowSuricataLink(
-  bundle: BundleDef,
-  detail: BundleDetail | undefined,
-  isBlock: boolean,
-): boolean {
-  return Boolean(
-    bundle.suricata_rules ||
-      detail?.suricata_rules_file ||
-      detail?.rules_file ||
-      bundle.purpose === "ids" ||
-      isBlock ||
-      bundle.purpose === "allow",
-  );
-}
-
 function PatternNotice({
   bundle, notice, alertId, building, go,
 }: Readonly<{
@@ -1457,7 +1396,7 @@ function BundleOverviewTab({
   );
   const refSummary = isReference ? (refFindingsQuery.data ?? []).find((r) => r.bundle === bundle.id) : undefined;
   const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
-  const showSuricataLink = shouldShowSuricataLink(bundle, detail, isBlock);
+  const showSuricataLink = bundle.purpose === "ids" || Boolean(effectiveStatus?.rules_file);
   const detailRows = buildBundleDetailRows(bundle, effectiveStatus, storage, isBlock);
 
   return (
@@ -1647,89 +1586,6 @@ function BundleOverviewTab({
   );
 }
 
-function BundleCoverageTab({
-  bundleId,
-  detail,
-  detailPending,
-  detailError,
-  onRetryDetail,
-  go,
-}: Readonly<{
-  bundleId: string;
-  detail: BundleDetail | undefined;
-  detailPending: boolean;
-  detailError: unknown;
-  onRetryDetail: () => void;
-  go: Go;
-}>) {
-  const state = detail?.suricata_rules_state;
-  const hasPublished = Boolean(detail?.suricata_rules_file && (state?.status === "ready" || state?.written_at));
-  if (hasPublished) {
-    const rebuilding = state?.status === "building" || state?.status === "pending";
-    return (
-      <>
-        {detailError != null && (
-          <Note
-            severity="warning"
-            title="Could not refresh Suricata archive status"
-            action={
-              <button type="button" className="text-link" onClick={onRetryDetail}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(detailError)}</p>
-          </Note>
-        )}
-        {rebuilding && (
-          <Note title="Rebuilding Suricata archive…">
-            <p>Showing coverage for the previous published archive until the rebuild finishes.</p>
-          </Note>
-        )}
-        <LiveSuricataCoverage bundleId={bundleId} knownRevision={state?.revision ?? null} go={go} />
-      </>
-    );
-  }
-  if (detailPending && !detail) {
-    return <p>Loading Suricata archive status…</p>;
-  }
-  if (detailError != null && !detail) {
-    return (
-      <Note
-        severity="warning"
-        title="Could not load Suricata archive status"
-        action={
-          <button type="button" className="text-link" onClick={onRetryDetail}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(detailError)}</p>
-      </Note>
-    );
-  }
-  if (state?.status === "building" || state?.status === "pending") {
-    return (
-      <Note title="Building the first archive…">
-        <p>Coverage evidence will appear once the Suricata archive finishes building.</p>
-      </Note>
-    );
-  }
-  const failed = state?.status === "failed";
-  return (
-    <Note
-      severity={failed ? "warning" : undefined}
-      title={failed ? "Suricata build failed" : "Suricata archive not published yet"}
-    >
-      <p>
-        {state?.error
-          ? escapeControl(state.error)
-          : "Coverage evidence will appear once the Suricata archive finishes building."}
-      </p>
-    </Note>
-  );
-}
-
 export function LiveBundleInspector({
   bundleId,
   tab,
@@ -1810,23 +1666,6 @@ export function LiveBundleInspector({
           />
         ),
       },
-      ...(bundle.suricata_rules || detail?.suricata_rules_file
-        ? [
-            {
-              label: "Coverage" as const,
-              content: (
-                <BundleCoverageTab
-                  bundleId={bundle.id}
-                  detail={detail}
-                  detailPending={detailQuery.isPending}
-                  detailError={detailQuery.error}
-                  onRetryDetail={() => void detailQuery.refetch()}
-                  go={go}
-                />
-              ),
-            },
-          ]
-        : []),
       {
         label: "History",
         content: <BundleVersionsPanel bundleId={bundle.id} purpose={bundle.purpose} status={detail ?? status} />,

@@ -1369,16 +1369,6 @@ a:hover .profile {
   overflow: hidden;
   flex: 1;
 }
-/* Single-pane record views (such as IDS coverage) wrap .tab-body in .panel-body; let
-   .tab-body own scrolling and sticky positioning, matching .panel-body:has(.detail-tabs)
-   and the demo without altering padding on unrelated inspectors. */
-.panel-body:has(> .tab-body > .feed-records) {
-  display: flex;
-  flex-direction: column;
-  padding: 0;
-  overflow: hidden;
-  flex: 1;
-}
 .detail-tabs {
   height: 100%;
   display: flex;
@@ -4108,31 +4098,9 @@ input[type="number"]::-webkit-outer-spin-button {
   flex-wrap: wrap;
   margin-top: 16px;
 }
-.coverage-intro {padding: 0 5px 12px}
-.coverage-intro p {margin: 6px 0 0; font-size: 12px}
-.coverage .segments {margin-bottom: 8px; flex-wrap: wrap}
-.coverage .segments button {flex: 1; padding-inline: 4px}
-.coverage .grid.records td {padding-block: 10px; font-size: 12px}
-.coverage td code {display: block; margin-bottom: 4px; font: 11.5px/1.5 var(--font-mono); white-space: pre-wrap}
-.coverage td .text-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  white-space: normal;
-  text-align: left;
-  font-size: 11.5px;
-}
-.coverage td .text-link svg {flex: none}
-.coverage-reason {display: flex; align-items: center; justify-content: space-between; margin-right: -5px}
-.tab-body:has(> .coverage) {padding-bottom: 0}
 .system-settings .note {margin-top: 6px}
 .suricata-download {
   margin-top: 16px;
-}
-.suricata-download + .suricata-download {
-  border-top: 1px solid var(--line);
-  padding-top: 16px;
 }
 .suricata-download p {
   margin: 4px 0 10px;

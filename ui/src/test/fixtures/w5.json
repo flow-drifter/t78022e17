@@ -35,7 +35,6 @@
   "max_shard_keys": 1000000,
   "name": "b1",
   "purpose": "block",
-  "suricata_rules": false,
   "system": false
  },
  "/bundles/b1/status": {
@@ -104,8 +103,6 @@
   },
   "browser_list": "/lists/b1.txt",
   "rules_file": null,
-  "suricata_rules_file": null,
-  "suricata_rules_stats": null,
   "open_alerts": 1,
   "shards": [
    {

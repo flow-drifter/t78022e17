@@ -53,7 +53,6 @@ export const JOB_KIND = {
   build: "bundle_build",
   feedRun: "feed_ingest",
   browserList: "browser_list",
-  suricataList: "suricata_list",
 } as const;
 
 /** The event socket URL for the page's own origin. */
@@ -471,10 +470,6 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       if (j.kind === JOB_KIND.build) {
         inv(qk.bundleStatus);
         inv(qk.bundle(j.target, "status"));
-      } else if (j.kind === JOB_KIND.suricataList) {
-        inv(qk.bundleStatus);
-        inv(qk.bundle(j.target, "status"));
-        inv(["bundles", j.target, "suricata-coverage"]);
       } else if (j.kind === JOB_KIND.browserList) {
         inv(qk.browserLists);
         inv(qk.bundleStatus);
@@ -546,8 +541,8 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
 function missedByJobs(key: readonly unknown[]): boolean {
   if (key[0] === "browser-lists") return true;
   if (key[0] !== "bundles" && key[0] !== "feeds" && key[0] !== "feed-providers") return false;
-  // ["bundles", "status"] and its kin (every one's), or ["bundles", id, "status"|"suricata-coverage"].
-  return key[1] === "status" || key[2] === "status" || key[2] === "runs" || key[2] === "suricata-coverage";
+  // ["bundles", "status"] and its kin (every one's), or ["bundles", id, "status"].
+  return key[1] === "status" || key[2] === "status" || key[2] === "runs";
 }
 
 /** The lanes' state a `job` event carries (the fields of `GET jobs`). */

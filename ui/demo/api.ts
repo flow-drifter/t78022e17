@@ -381,10 +381,8 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   if (method === "PUT" && seg[0] === "bundles" && seg.length === 2) {
     const b = s.bundles.find((x) => x.def.id === seg[1]);
     if (!b) return notFound("bundle");
-    const generated = b.def.suricata_rules;
     b.def = { ...(body as BundleDef), id: b.def.id };
     startBuild(s, b, now);
-    if (b.def.suricata_rules !== generated) b.suricataPending = !!b.def.suricata_rules;
     return ok({ id: b.def.id, entity: b.def, warnings: [] });
   }
   return { status: 405, body: { error: { code: "demo", message: "The demo data does not support this change. Run against a core to make it." } } };

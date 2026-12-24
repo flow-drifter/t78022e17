@@ -1821,7 +1821,7 @@ function buildPortWarnings({
       {downloadsChanged && (
         <Note severity="warning" title="Update subscriptions after restart">
           <p>
-            Browser lists, Suricata archives and LAN CA download links use the downloads listeners. Update existing
+            Browser lists, Suricata rules files and LAN CA download links use the downloads listeners. Update existing
             subscriptions after Core restarts.
           </p>
           {downloadsHttpEnabled && (

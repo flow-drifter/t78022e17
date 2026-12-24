@@ -105,7 +105,6 @@ export type Go = Navigation<
     tab?:
       | "Settings"
       | "Files"
-      | "Coverage"
       | "Records"
       | "History"
       | "Recorded evidence"
@@ -163,7 +162,6 @@ export const routeModes = new Map<string, string>([
   ["activity", "Activity"],
   ["performance", "Performance"],
   ["records", "Records"],
-  ["coverage", "Coverage"],
   ["files", "Files"],
   ["timeline", "Timeline"],
   ["evidence", "Recorded evidence"],

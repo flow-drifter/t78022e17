@@ -4758,27 +4758,6 @@ test("exercises populated alerts, live updates, actions, auto-clear conflict, mu
   assert.deepEqual(unexpectedErrors, []);
 });
 
-async function waitForSuricataReady(page, adminUrl, bundleId, { notRevision, timeout = 25_000 } = {}) {
-  const deadline = Date.now() + timeout;
-  const statusUrl = `${adminUrl}/api/ui/v1/bundles/${encodeURIComponent(bundleId)}/status`;
-  while (Date.now() < deadline) {
-    const status = await apiJson(page, "GET", statusUrl);
-    const st = status.suricata_rules_state;
-    const rev = st?.revision;
-    if (
-      st?.status === "ready" &&
-      typeof rev === "string" &&
-      rev.length > 0 &&
-      (notRevision === undefined || rev !== notRevision) &&
-      typeof status.suricata_rules_file === "string"
-    ) {
-      return { status, revision: rev };
-    }
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  throw new Error(`Timed out waiting for Suricata archive ready on bundle ${bundleId}`);
-}
-
 async function waitForProfileBrowserLists(page, adminUrl, profileId, { timeout = 25_000 } = {}) {
   const deadline = Date.now() + timeout;
   const url = `${adminUrl}/api/ui/v1/browser-lists`;
@@ -4810,7 +4789,7 @@ async function fetchLocalDownload(page, advertisedUrl) {
   return page.request.get(localUrl);
 }
 
-test("publishes browser subscriptions, Suricata archives, original rules, refreshed coverage, and safety alert links against real picket-core", async (t) => {
+test("publishes browser subscriptions, original Suricata rules, and safety alert links against real picket-core", async (t) => {
   const { core, browser } = await startTestEnvironment(t, "live-core-publication-e2e-");
   const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
   t.after(async () => {
@@ -4849,10 +4828,6 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
     "||ads.example^",
     "||ads.example/ad.js",
     "||cdn.example/tracker.js",
-    "||parent.example^",
-    "@@||ok.parent.example^",
-    "/rx[0-9]+\\.example/",
-    "||*wild*.example^",
   ].join("\n") + "\n";
   const saveAdblock1 = await page.request.put(`${core.adminUrl}/api/ui/v1/feeds/pub-adblock/file`, {
     headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
@@ -4912,7 +4887,6 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
     id: "pub-block",
     name: "Pub Block",
     purpose: "block",
-    suricata_rules: true,
     feeds: [{ feed: "pub-adblock" }, { feed: "pub-suri" }],
   });
 
@@ -4942,7 +4916,6 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
   });
 
   await waitForSettledBundleHead(page, core.adminUrl, "pub-block");
-  const { revision: rev1 } = await waitForSuricataReady(page, core.adminUrl, "pub-block");
   await waitForProfileBrowserLists(page, core.adminUrl, "pub-profile");
 
   // 2. Browser subscriptions: verify DNS-pruned vs Full generation, actual downloads, and reload persistence.
@@ -4973,57 +4946,16 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
   const reloadedPrunedUrl = await copyValueText(page, "Copy subscription URL");
   assert.equal(reloadedPrunedUrl, prunedUrl);
 
-  // 3. Suricata publication: verify generated archive (.tar.gz) AND separate original signatures (.rules).
+  // 3. Suricata publication: the original signatures' .rules file.
   await page.goto(`${core.adminUrl}/ids/pub-block`);
-  await page.getByText("Archive ready").waitFor();
-  const archiveUrl = await copyValueText(page, "Copy Suricata archive URL");
   const rulesUrl = await copyValueText(page, "Copy Suricata rules URL");
-  assert.match(archiveUrl, /\/lists\/pub-block\.suricata\.tar\.gz$/);
   assert.match(rulesUrl, /\/lists\/pub-block\.rules$/);
-
-  const archiveRes = await fetchLocalDownload(page, archiveUrl);
-  assert.equal(archiveRes.status(), 200);
-  const archiveBytes = await archiveRes.body();
-  assert.ok(archiveBytes.length > 20, "Generated Suricata archive should be non-empty");
-  assert.equal(archiveBytes[0], 0x1f);
-  assert.equal(archiveBytes[1], 0x8b);
 
   const rulesRes = await fetchLocalDownload(page, rulesUrl);
   assert.equal(rulesRes.status(), 200);
   assert.match(await rulesRes.text(), /sid:9900001/);
 
-  // 4. Suricata coverage: search displayed reason labels ("Exact only" / "Wildcard pattern") and refresh on rebuild.
-  await page.goto(`${core.adminUrl}/ids/pub-block/coverage`);
-  const covTable = page.getByRole("table", { name: "Suricata coverage" });
-  await covTable.getByText("||parent.example^").waitFor();
-
-  const searchInput = page.getByLabel("Search coverage");
-  await searchInput.fill("Exact only");
-  await covTable.getByText("||parent.example^").waitFor();
-  assert.equal(await covTable.getByText("||*wild*.example^").count(), 0);
-
-  await searchInput.fill("Wildcard pattern");
-  await covTable.getByText("||*wild*.example^").waitFor();
-  assert.equal(await covTable.getByText("||parent.example^").count(), 0);
-
-  await searchInput.fill("");
-  await covTable.getByText("||parent.example^").waitFor();
-
-  // Trigger a new feed version and confirm the mounted coverage view updates to the new archive revision.
-  const saveAdblock2 = await page.request.put(
-    `${core.adminUrl}/api/ui/v1/feeds/pub-adblock/file?base_version=${encodeURIComponent(adblockV1.version)}`,
-    {
-      headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
-      data: `${initialAdblock}/v2only[0-9]+\\.example/\n`,
-    },
-  );
-  assert.equal(saveAdblock2.status(), 200);
-  const adblockV2 = await saveAdblock2.json();
-  await waitForAcceptedFeedVersion(page, core.adminUrl, "pub-adblock", adblockV2.version);
-  await waitForSuricataReady(page, core.adminUrl, "pub-block", { notRevision: rev1 });
-  await covTable.getByText("/v2only[0-9]+\\.example/").waitFor({ timeout: 20_000 });
-
-  // 5. Safety finding coordination: verify bidirectional links between Bundle Safety checks and Alerts.
+  // 4. Safety finding coordination: verify bidirectional links between Bundle Safety checks and Alerts.
   const safetyAlert = await waitForAlertKind(page, core.adminUrl, "safety_finding", { timeout: 20_000 });
   assert.equal(safetyAlert.feed, "pub-adblock");
   await page.goto(`${core.adminUrl}/bundles/pub-block`);

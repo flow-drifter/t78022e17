@@ -372,7 +372,7 @@ function BackupDownloadSection({
             value: (
               <>
                 Query logs (<code>logs/</code>) and log-progress tables, metrics (<code>metrics.db</code>), generated
-                browser lists (<code>lists/</code>) and Suricata lists (rebuilt automatically at start),
+                browser lists (<code>lists/</code>, rebuilt automatically at start),
                 temporary/staged/recovery files (<code>tmp/</code>, <code>staging/</code>, <code>recovery/</code>),{" "}
                 <code>initial-password</code>, and the separate local UniFi icon catalogue (<code>unifi-icons/</code>;
                 repopulate on a fresh host with <code>scripts/unifi-icons.py</code> per{" "}
@@ -624,7 +624,7 @@ function OfflineRecoverySection({
             value: (
               <>
                 Recovery replaces Core's database, instance identity, LAN CA, configuration, secrets, feeds, bundles,
-                alerts, and evidence, and starts with empty query logs, charts, and rebuilt browser and Suricata lists.
+                alerts, and evidence, and starts with empty query logs, charts, and rebuilt browser lists.
                 It preserves the current admin password (sign in again after restart) and, for matching gateways with
                 the same ID and key, their reported status, external guard health, keys and boot records, pending
                 requests, temporary allows, and allow grants.
