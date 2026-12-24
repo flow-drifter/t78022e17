@@ -1032,7 +1032,7 @@ async fn verify_live_authority_and_device(edge: &Edge, target: &ApGuardTarget) -
     if live_dev.adopted != Some(true) {
         bail!("controller reports AP {} is not adopted", target.mac);
     }
-    if live_dev.state != Some(1) {
+    if !crate::controller::read::is_online(live_dev.state) {
         bail!("controller reports AP {} is not connected", target.mac);
     }
     if live_dev.kind != "udm" || !TESTED_AP_GUARD_MODELS.contains(&live_dev.model.as_str()) {

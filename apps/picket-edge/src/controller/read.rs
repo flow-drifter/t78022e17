@@ -146,7 +146,7 @@ pub fn is_gateway(kind: &str) -> bool {
 
 /// Whether a device is online: `1` is connected, and `5` is provisioning, which every UniFi
 /// setting change causes for a few seconds while the device keeps working and reporting.
-fn is_online(state: Option<i64>) -> bool {
+pub(crate) fn is_online(state: Option<i64>) -> bool {
     matches!(state, Some(1 | 5))
 }
 
