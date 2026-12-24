@@ -2451,36 +2451,12 @@ function ProviderFilesTab({
     });
   }
 
-  function removeSelectedFile(filePath: string) {
-    onFilesStateChange((prev) => {
-      const nextMap = new Map(prev.selectedMap);
-      nextMap.delete(filePath);
-      const nextManual = new Map(prev.manualFormats);
-      nextManual.delete(filePath);
-      const nextMissing = new Set(prev.missingFiles);
-      nextMissing.delete(filePath);
-      return {
-        ...prev,
-        formatChoices: nextMap.size > 0 ? prev.formatChoices : {},
-        manualFormats: nextManual,
-        sourceVersion: sourceVersionForNextSelection(prev, nextMap),
-        selectedMap: nextMap,
-        missingFiles: nextMissing,
-        batchOpen: nextMap.size > 0 ? prev.batchOpen : false,
-        batchError: "",
-        probeNotice: "",
-        removeConfirmed: false,
-      };
-    });
-  }
-
-  function removeMissingFiles() {
-    if (effectiveMissingFiles.size === 0) return;
+  function dropSelected(paths: Iterable<string>) {
     onFilesStateChange((prev) => {
       const nextMap = new Map(prev.selectedMap);
       const nextManual = new Map(prev.manualFormats);
       const nextMissing = new Set(prev.missingFiles);
-      for (const path of effectiveMissingFiles) {
+      for (const path of paths) {
         nextMap.delete(path);
         nextManual.delete(path);
         nextMissing.delete(path);
@@ -2638,22 +2614,11 @@ function ProviderFilesTab({
     try {
       await applyFiles.mutateAsync({ id: provider.id, body });
       notify(`Updated ${fmt(chosen.length)} ${chosen.length === 1 ? "file" : "files"}`);
-      onFilesStateChange((prev) => {
-        const empty = new Map<string, ProviderFile>();
-        return {
-          ...prev,
-          sourceVersion: sourceVersionForNextSelection(prev, empty),
-          selectedMap: empty,
-          missingFiles: new Set(),
-          action: "add",
-          batchOpen: false,
-          removeConfirmed: false,
-          targetBundle: "",
-          manualFormats: new Map(),
-          formatChoices: {},
-          probeNotice: "",
-        };
-      });
+      // A file ticked while the apply ran stays ticked, with what was chosen for it.
+      dropSelected(chosen.map((f) => f.file));
+      onFilesStateChange((prev) =>
+        prev.selectedMap.size > 0 ? prev : { ...prev, action: "add", targetBundle: "", manualFormats: new Map() },
+      );
     } catch (e) {
       if (isSourceChangedError(e)) {
         onSourceConflict();
@@ -2937,8 +2902,8 @@ function ProviderFilesTab({
             error={batchError}
             busy={applyFiles.isPending}
             writesBlocked={writesBlocked}
-            onRemoveFile={removeSelectedFile}
-            onRemoveMissing={removeMissingFiles}
+            onRemoveFile={(path) => dropSelected([path])}
+            onRemoveMissing={() => dropSelected(effectiveMissingFiles)}
             onClear={() =>
               onFilesStateChange((prev) => {
                 const empty = new Map<string, ProviderFile>();
@@ -2966,7 +2931,7 @@ function ProviderFilesTab({
           severity="warning"
           title="Selected files no longer in listing"
           action={
-            <button type="button" className="text-link" onClick={removeMissingFiles}>
+            <button type="button" className="text-link" onClick={() => dropSelected(effectiveMissingFiles)}>
               Remove unavailable ({fmt(effectiveMissingFiles.size)})
             </button>
           }

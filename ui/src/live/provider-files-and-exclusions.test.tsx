@@ -858,4 +858,65 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       expect(applyCalls[1]?.body).toEqual({ source_version: "2", ignore: ["v2.txt"] });
     });
   });
+
+  it("keeps a file ticked while an apply runs, with its format, and unticks the applied one", async () => {
+    let releaseApply!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseApply = resolve;
+    });
+    const provider = makeHttpTarProvider("slow", "Slow Provider", "https://lists.example/slow.tar");
+    const api = mockApi([
+      ...baseHttpTarRoutes(provider),
+      { path: "/feed-providers/slow/status", body: makeProviderStatus({ provider: "slow", name: "Slow Provider", module: "http" }) },
+      {
+        path: "/feed-providers/slow/listing",
+        body: {
+          items: [
+            makeFile({ file: "first.txt", detect_outcome: "detected", detected_format: "adblock" }),
+            makeFile({ file: "second.txt" }),
+          ],
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 2, whole: true },
+          source_version: "1",
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/slow/files/apply",
+        body: async () => {
+          await held;
+          return {
+            added: [],
+            removed: [],
+            ignored: [],
+            unignored: [],
+            bundles_updated: [],
+            outcome: { revision: 2, warnings: [], effects: [] },
+          };
+        },
+      },
+    ]);
+    const applyCalls = () => api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/slow/files/apply");
+
+    window.history.replaceState(null, "", "/providers/slow/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select first.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    await waitFor(() => expect(applyCalls()).toHaveLength(1));
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select second.txt" }));
+    await choose("Format for second.txt", "Hosts");
+    releaseApply();
+
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select first.txt" })).not.toBeChecked());
+    expect(screen.getByRole("checkbox", { name: "Select second.txt" })).toBeChecked();
+    const apply = await screen.findByRole("button", { name: "Apply selection" });
+    await waitFor(() => expect(apply).toBeEnabled());
+    fireEvent.click(apply);
+    await waitFor(() => expect(applyCalls()).toHaveLength(2));
+    expect(applyCalls()[1]?.body).toEqual({ source_version: "1", add: [{ file: "second.txt", format: "hosts" }] });
+  });
 });
