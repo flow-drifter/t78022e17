@@ -300,7 +300,7 @@ pub struct Admit<'a> {
 /// Queue sizes, counted once per admission batch.
 #[derive(Clone, Debug, Default)]
 pub struct Sizes {
-    /// The queue's cap ([`QUEUE_CAP`]; tests lower it).
+    /// The queue's cap ([`QUEUE_CAP`]).
     pub cap: i64,
     pub capacity: crate::queues::Capacity,
 }

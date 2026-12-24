@@ -65,6 +65,7 @@ pub struct Runtime {
     /// stored last-seen time and earlier than this (core.md §9 `edge_offline`).
     started: tokio::time::Instant,
     /// Added to the time since start (tests stand for an older core process).
+    #[cfg(feature = "testkit")]
     backdate_ms: std::sync::atomic::AtomicU64,
 }
 
@@ -82,6 +83,7 @@ impl Runtime {
             fw_ack_late: Arc::new(status::FwAckLateTracker::default()),
             config_seen: crate::config::Seen::default(),
             started: clock.instant(),
+            #[cfg(feature = "testkit")]
             backdate_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -89,12 +91,16 @@ impl Runtime {
     /// When this core process started, as a wall time measured back from now on the monotonic
     /// clock: a step of the wall clock doesn't change how long core has run.
     pub fn core_started_at(&self, clock: &Clock) -> Timestamp {
-        let up = clock.instant().saturating_duration_since(self.started)
+        let up = clock.instant().saturating_duration_since(self.started);
+        #[cfg(feature = "testkit")]
+        let up = up
             + std::time::Duration::from_millis(self.backdate_ms.load(std::sync::atomic::Ordering::Relaxed));
         clock.now() - jiff::SignedDuration::try_from(up).unwrap_or(jiff::SignedDuration::ZERO)
     }
 
     /// Makes the process look `by` older (tests of `edge_offline` after a long uptime).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn backdate_start(&self, by: std::time::Duration) {
         self.backdate_ms.fetch_add(
             picket_api::duration::as_millis_u64(by),

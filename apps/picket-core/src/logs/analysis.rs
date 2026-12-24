@@ -141,11 +141,11 @@ pub struct Analysis {
     wake: tokio::sync::Notify,
     /// Records awaiting analysis, as last counted (`queue_depth{queue=attribution}`).
     backlog: AtomicU64,
-    /// Records analysed since start.
-    analysed: AtomicU64,
     /// Turns of the analysis loop since start (tests: an idle core waits, README §2 Bounded).
+    #[cfg(feature = "testkit")]
     turns: AtomicU64,
     /// Turned off by tests that drive batches themselves.
+    #[cfg(feature = "testkit")]
     paused: std::sync::atomic::AtomicBool,
     /// Failed attempts per record and work.
     attempts: Mutex<HashMap<Attempt, u32>>,
@@ -162,8 +162,10 @@ pub struct Analysis {
     #[cfg(feature = "testkit")]
     poison: Mutex<Option<String>>,
     /// Tests: retro-match's step sizes (records, values) in place of its defaults.
+    #[cfg(feature = "testkit")]
     retro_steps: Mutex<Option<(usize, usize)>>,
     /// Tests: retro-match's work per step in place of [`super::retro::STEP_WORK`].
+    #[cfg(feature = "testkit")]
     retro_work: Mutex<Option<usize>>,
     /// Failed attempts of retro-match and trial-retry items per partition: a retro record
     /// (`r:<rowid>`), an alert key's raise (`k:<key>`) or a record awaiting a trial head
@@ -203,8 +205,9 @@ impl Default for Analysis {
             pending: Mutex::new(BTreeSet::new()),
             wake: tokio::sync::Notify::new(),
             backlog: AtomicU64::new(0),
-            analysed: AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
             turns: AtomicU64::new(0),
+            #[cfg(feature = "testkit")]
             paused: std::sync::atomic::AtomicBool::new(false),
             attempts: Mutex::new(HashMap::new()),
             backoff: Backoff::default(),
@@ -214,7 +217,9 @@ impl Default for Analysis {
             fail: Mutex::new(None),
             #[cfg(feature = "testkit")]
             poison: Mutex::new(None),
+            #[cfg(feature = "testkit")]
             retro_steps: Mutex::new(None),
+            #[cfg(feature = "testkit")]
             retro_work: Mutex::new(None),
             item_attempts: Mutex::new(HashMap::new()),
             #[cfg(feature = "testkit")]
@@ -283,8 +288,17 @@ impl Analysis {
     /// Turns of the analysis loop since start. `SeqCst`, with the pause: a caller that pauses and
     /// then counts, and a turn that counts itself and then reads the pause, can't both miss the
     /// other, so a turn counted after the pause sees it (tests park the loop that way).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn turns(&self) -> u64 {
         self.turns.load(Ordering::SeqCst)
+    }
+
+    /// Counts a turn of the loop; true while a test pauses it.
+    #[cfg(feature = "testkit")]
+    fn turn_paused(&self) -> bool {
+        self.turns.fetch_add(1, Ordering::SeqCst);
+        self.paused.load(Ordering::SeqCst)
     }
 
     pub(crate) fn scan_counts(&self, retro: bool) -> crate::queues::report::Counts {
@@ -302,11 +316,9 @@ impl Analysis {
         self.backlog.load(Ordering::Relaxed)
     }
 
-    pub fn analysed(&self) -> u64 {
-        self.analysed.load(Ordering::Relaxed)
-    }
-
     /// Stops (or resumes) the background loop's batches (tests drive [`drain`] themselves).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::SeqCst);
         if !paused {
@@ -342,6 +354,7 @@ impl Analysis {
 
     /// Tests: retro-match's step sizes (records per close, late or record step; values per
     /// value step).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_retro_steps(&self, records: usize, values: usize) {
         if let Ok(mut s) = self.retro_steps.lock() {
@@ -349,11 +362,17 @@ impl Analysis {
         }
     }
 
-    pub(crate) fn retro_steps(&self) -> Option<(usize, usize)> {
-        self.retro_steps.lock().ok().and_then(|s| *s)
+    /// Retro-match's step sizes: (records, values).
+    pub(crate) fn retro_steps(&self) -> (usize, usize) {
+        #[cfg(feature = "testkit")]
+        if let Some(steps) = self.retro_steps.lock().ok().and_then(|s| *s) {
+            return steps;
+        }
+        (super::retro::STEP_RECORDS, super::retro::STEP_VALUES)
     }
 
     /// Tests: retro-match's work per step ([`super::retro::STEP_WORK`]).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_retro_work(&self, work: usize) {
         if let Ok(mut s) = self.retro_work.lock() {
@@ -361,8 +380,13 @@ impl Analysis {
         }
     }
 
-    pub(crate) fn retro_work(&self) -> Option<usize> {
-        self.retro_work.lock().ok().and_then(|s| *s)
+    /// Retro-match's work per step.
+    pub(crate) fn retro_work(&self) -> usize {
+        #[cfg(feature = "testkit")]
+        if let Some(work) = self.retro_work.lock().ok().and_then(|s| *s) {
+            return work;
+        }
+        super::retro::STEP_WORK
     }
 
     /// Tests: records whose query name is `qname` fail in `work` (`retro`: retro-match's
@@ -441,6 +465,7 @@ impl Analysis {
     }
 
     /// Tests: every partition's back-off ends, as if its wait had passed.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn end_backoffs(&self) {
         self.backoff.clear();
@@ -520,6 +545,7 @@ impl Backoff {
         }
     }
 
+    #[cfg(feature = "testkit")]
     fn clear(&self) {
         if let Ok(mut m) = self.0.lock() {
             m.clear();
@@ -668,8 +694,8 @@ pub fn start(state: &SharedState) {
                     () = st.clock.sleep_until(st.clock.instant() + TICK) => break false,
                 }
             };
-            an.turns.fetch_add(1, Ordering::SeqCst);
-            if an.paused.load(Ordering::SeqCst) {
+            #[cfg(feature = "testkit")]
+            if an.turn_paused() {
                 // Paused, nothing is ready: the loop waits (keeping `again` would spin it).
                 again = false;
                 continue;
@@ -1399,7 +1425,6 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     state.alerts.announce(ch);
     crate::dnssec::admitted(state, admission).await;
     let n = rows.len();
-    an.analysed.fetch_add(n as u64, Ordering::Relaxed);
     an.forget_attempts(hour, upto);
     #[cfg(feature = "testkit")]
     if an.failing(FailPoint::AnalysisAfterEffects) {

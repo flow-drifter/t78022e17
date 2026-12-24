@@ -711,6 +711,7 @@ pub struct PatternBudget {
     /// The search caches' growth past their fresh size, as last summed (approximate between
     /// trims, exact after one).
     growth: std::sync::atomic::AtomicUsize,
+    #[cfg(feature = "testkit")]
     builds: std::sync::atomic::AtomicU64,
 }
 
@@ -720,6 +721,7 @@ impl PatternBudget {
             cache: Mutex::new(Lru::new(1 << 20, Self::resident_limit(max))),
             max,
             growth: Default::default(),
+            #[cfg(feature = "testkit")]
             builds: Default::default(),
         }
     }
@@ -742,6 +744,7 @@ impl PatternBudget {
             return r;
         }
         let built = PatternRegex::build(source).map(Arc::new);
+        #[cfg(feature = "testkit")]
         self.builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let cost = built
             .as_ref()
@@ -850,6 +853,8 @@ impl PatternBudget {
     }
 
     /// Regexes built so far (a rebuild after an eviction counts again).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn builds(&self) -> u64 {
         self.builds.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -860,6 +865,8 @@ impl PatternBudget {
     }
 
     /// Drops every regex, giving back their charge.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn clear(&self) {
         if let Ok(mut c) = self.cache.lock() {
             c.clear();
@@ -1024,7 +1031,9 @@ pub struct ReplayCaches {
     /// Each regex's resident cost ([`picket_rules::matcher::regex_source_cost`]; `None`: it
     /// doesn't build), for the admissions.
     costs: Mutex<Lru<String, Option<usize>>>,
+    #[cfg(feature = "testkit")]
     hits: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "testkit")]
     misses: std::sync::atomic::AtomicU64,
 }
 
@@ -1057,18 +1066,24 @@ impl ReplayCaches {
             limits: Mutex::new(Lru::new(META_ENTRIES, usize::MAX)),
             orders: Mutex::new(Lru::new(META_ENTRIES, REWRITE_ORDER_BYTES)),
             costs: Mutex::new(Lru::new(COST_ENTRIES, COST_BYTES)),
+            #[cfg(feature = "testkit")]
             hits: Default::default(),
+            #[cfg(feature = "testkit")]
             misses: Default::default(),
         }
     }
 
     /// Candidate LRU hits and misses so far.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn candidate_stats(&self) -> (u64, u64) {
         use std::sync::atomic::Ordering::Relaxed;
         (self.hits.load(Relaxed), self.misses.load(Relaxed))
     }
 
     /// Forgets everything (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn clear(&self) {
         if let Ok(mut m) = self.configs.lock() {
             m.clear();
@@ -2359,15 +2374,16 @@ pub fn candidates(
     at: &BundleAt,
     mut key: CandKey,
 ) -> Result<Arc<Candidates>> {
-    use std::sync::atomic::Ordering::Relaxed;
     key.value.canonicalize();
     if let Ok(mut l) = caches.candidates.lock()
         && let Some(v) = l.get(&key)
     {
-        caches.hits.fetch_add(1, Relaxed);
+        #[cfg(feature = "testkit")]
+        caches.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok(v);
     }
-    caches.misses.fetch_add(1, Relaxed);
+    #[cfg(feature = "testkit")]
+    caches.misses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let g = gather(c, caches, at, &key.value)?;
     let mut rows: Vec<Row> = Vec::with_capacity(g.rows.len());
     let mut formats = Vec::with_capacity(g.rows.len());

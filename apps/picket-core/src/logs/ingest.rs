@@ -146,10 +146,12 @@ pub struct Ingest {
     per_edge: std::sync::Mutex<HashMap<String, Arc<Semaphore>>>,
     slots: Arc<Semaphore>,
     evidence_exports: Arc<Semaphore>,
-    admit_wait_ms: std::sync::atomic::AtomicU64,
-    /// Transition-only records kept per window
-    /// ([`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`]; lower in tests).
-    transition_only_cap: std::sync::atomic::AtomicI64,
+    /// What tests set in place of [`ADMIT_WAIT`].
+    #[cfg(feature = "testkit")]
+    admit_wait: std::sync::Mutex<Option<Duration>>,
+    /// What tests set in place of [`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`].
+    #[cfg(feature = "testkit")]
+    transition_only_cap: std::sync::Mutex<Option<i64>>,
     pub seams: IngestSeams,
 }
 
@@ -181,36 +183,49 @@ impl Ingest {
             per_edge: Default::default(),
             slots: Arc::new(Semaphore::new(SLOTS)),
             evidence_exports: Arc::new(Semaphore::new(EVIDENCE_EXPORT_SLOTS)),
-            admit_wait_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(ADMIT_WAIT)),
-            transition_only_cap: std::sync::atomic::AtomicI64::new(
-                super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW,
-            ),
+            #[cfg(feature = "testkit")]
+            admit_wait: std::sync::Mutex::default(),
+            #[cfg(feature = "testkit")]
+            transition_only_cap: std::sync::Mutex::default(),
             seams: IngestSeams::default(),
         }
     }
 
     /// Sets how long a batch waits for a slot (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_admit_wait(&self, d: Duration) {
-        self.admit_wait_ms.store(
-            picket_api::duration::as_millis_u64(d),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        *self.admit_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(d);
     }
 
     fn admit_wait(&self) -> Duration {
-        Duration::from_millis(self.admit_wait_ms.load(std::sync::atomic::Ordering::Relaxed))
+        #[cfg(feature = "testkit")]
+        if let Some(d) = *self.admit_wait.lock().unwrap_or_else(PoisonError::into_inner) {
+            return d;
+        }
+        ADMIT_WAIT
     }
 
     /// Sets how many transition-only records a window keeps (tests).
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn set_transition_only_cap(&self, n: i64) {
-        self.transition_only_cap
-            .store(n, std::sync::atomic::Ordering::Relaxed);
+        *self
+            .transition_only_cap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(n);
     }
 
     fn transition_only_cap(&self) -> i64 {
-        self.transition_only_cap
-            .load(std::sync::atomic::Ordering::Relaxed)
+        #[cfg(feature = "testkit")]
+        if let Some(n) = *self
+            .transition_only_cap
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            return n;
+        }
+        super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW
     }
 
     /// Takes `edge`'s one batch in progress, before its body is read (README §2, Bounded: one

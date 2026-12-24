@@ -436,6 +436,7 @@ impl Incarnations {
     }
 
     /// Tests: the registrations kept suspended.
+    #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn suspended(&self) -> usize {
         self.suspended.len()
@@ -589,12 +590,14 @@ pub struct Hub {
     registry_stale: AtomicBool,
     /// Each registration's incarnation, replaced whole by each refresh (lock-free to read).
     incarnations: ArcSwap<Incarnations>,
-    sessions_replaced: AtomicU64,
     /// Each edge's last stored heartbeat and early-store allowances within the current interval.
     stored_heartbeat: Mutex<HashMap<String, StoredHeartbeat>>,
-    heartbeat_every_ms: AtomicU64,
+    /// What tests set in place of [`HEARTBEAT_STORE_EVERY`].
+    #[cfg(feature = "testkit")]
+    heartbeat_every: Mutex<Option<std::time::Duration>>,
     /// Each edge's hello tokens and when they were last topped up.
     hellos: Mutex<HashMap<String, (tokio::time::Instant, f64)>>,
+    #[cfg(feature = "testkit")]
     hellos_refused: AtomicU64,
     /// [`DIAG_IN_FLIGHT`] permits.
     diag_slots: Arc<Semaphore>,
@@ -610,10 +613,11 @@ impl Default for Hub {
             registry_gen: Default::default(),
             registry_stale: AtomicBool::new(false),
             incarnations: Default::default(),
-            sessions_replaced: AtomicU64::new(0),
             stored_heartbeat: Default::default(),
-            heartbeat_every_ms: AtomicU64::new(picket_api::duration::as_millis_u64(HEARTBEAT_STORE_EVERY)),
+            #[cfg(feature = "testkit")]
+            heartbeat_every: Mutex::default(),
             hellos: Default::default(),
+            #[cfg(feature = "testkit")]
             hellos_refused: AtomicU64::new(0),
             diag_slots: Arc::new(Semaphore::new(DIAG_IN_FLIGHT)),
         }
@@ -943,7 +947,6 @@ impl Hub {
         };
         if let Some(old) = sessions.insert(edge.to_string(), slot) {
             old.close.cancel();
-            self.sessions_replaced.fetch_add(1, Ordering::Relaxed);
         }
         Ok(SessionHandle {
             id,
@@ -1015,16 +1018,27 @@ impl Hub {
         }
     }
 
-    /// How often an edge's heartbeats are stored ([`HEARTBEAT_STORE_EVERY`] unless a test set
-    /// another).
+    /// How often an edge's heartbeats are stored ([`HEARTBEAT_STORE_EVERY`]).
     pub fn heartbeat_interval(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.heartbeat_every_ms.load(Ordering::Relaxed))
+        #[cfg(feature = "testkit")]
+        if let Some(every) = *self
+            .heartbeat_every
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            return every;
+        }
+        HEARTBEAT_STORE_EVERY
     }
 
     /// Sets how often heartbeats are stored (tests send several in a row).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_heartbeat_interval(&self, every: std::time::Duration) {
-        self.heartbeat_every_ms
-            .store(picket_api::duration::as_millis_u64(every), Ordering::Relaxed);
+        *self
+            .heartbeat_every
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(every);
     }
 
     /// Takes one of `edge`'s hello tokens; false when it has none left (the session is refused
@@ -1046,6 +1060,7 @@ impl Hub {
             }
             Err(_) => false,
         };
+        #[cfg(feature = "testkit")]
         if !ok {
             self.hellos_refused.fetch_add(1, Ordering::Relaxed);
         }
@@ -1053,6 +1068,8 @@ impl Hub {
     }
 
     /// Hellos refused for their edge's rate since start.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn hellos_refused(&self) -> u64 {
         self.hellos_refused.load(Ordering::Relaxed)
     }
@@ -1244,11 +1261,6 @@ impl Hub {
     /// [`Hub::session`] does).
     pub fn connected(&self, edge: &str) -> bool {
         self.sessions.lock().is_ok_and(|s| s.contains_key(edge))
-    }
-
-    /// Sessions replaced by a newer one of the same edge since start.
-    pub fn sessions_replaced(&self) -> u64 {
-        self.sessions_replaced.load(Ordering::Relaxed)
     }
 
     // -- live state --------------------------------------------------------------------------

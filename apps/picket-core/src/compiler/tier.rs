@@ -608,6 +608,7 @@ pub async fn dry_runs_due(cx: &BuildCx) -> Result<Vec<Spec>> {
 /// inform, and asks for the build that applies a proposal whose dry run has reported or no longer
 /// holds it ([`DRY_RUN_HOLD`]).
 pub async fn submit_dry_runs(cx: &BuildCx) {
+    #[cfg(feature = "testkit")]
     if cx.compiler.dry_runs_paused() {
         return;
     }
@@ -618,6 +619,7 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
         // Paused while it read what's due (tests): nothing is registered, run or released. A
         // call already past the check above at the pause would otherwise act on rows written
         // after it.
+        #[cfg(feature = "testkit")]
         Ok(_) if cx.compiler.dry_runs_paused() => return,
         Ok(due) => {
             for spec in due {
@@ -626,15 +628,12 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
                     p.await;
                 }
                 // Seen now: the split's wait counts from here, not from when the lane gets to it.
-                match register(cx, &spec).await {
-                    Ok(true) => {}
-                    // Paused (tests): nothing more is registered or submitted.
-                    Ok(false) => return,
-                    Err(e) => {
-                        tracing::warn!(error = %format!("{e:#}"), bundle = %spec.id, "cannot record a proposed split");
-                        continue;
-                    }
+                if let Err(e) = register(cx, &spec).await {
+                    tracing::warn!(error = %format!("{e:#}"), bundle = %spec.id, "cannot record a proposed split");
+                    continue;
                 }
+                // Paused (tests): nothing more is registered or submitted.
+                #[cfg(feature = "testkit")]
                 if cx.compiler.dry_runs_paused() {
                     return;
                 }
@@ -646,6 +645,7 @@ pub async fn submit_dry_runs(cx: &BuildCx) {
         }
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "cannot check tiering dry runs"),
     }
+    #[cfg(feature = "testkit")]
     if cx.compiler.dry_runs_paused() {
         return;
     }
@@ -679,16 +679,17 @@ async fn forget_unconfigured(cx: &BuildCx) -> Result<()> {
 }
 
 /// Records `spec`'s proposal as seen (a `running` row from now, a new run), unless its dry run is
-/// already recorded; the split last applied stays, unless the row is another incarnation's. False,
-/// with nothing written, while dry runs are paused (checked on the writer, right before the
-/// write); nothing is written either for a bundle that is gone.
-async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
+/// already recorded; the split last applied stays, unless the row is another incarnation's. Nothing
+/// is written for a bundle that is gone, nor while a test pauses dry runs (checked on the writer,
+/// right before the write).
+async fn register(cx: &BuildCx, spec: &Spec) -> Result<()> {
     let (id, hash, p, now) = (
         spec.id.clone(),
         spec.def_hash.clone(),
         proposed(spec).to_string(),
         cx.clock.now_ts(),
     );
+    #[cfg(feature = "testkit")]
     let compiler = std::sync::Arc::clone(&cx.compiler);
     // The write may run after this future is gone (a stop): it holds the directory's lock.
     let lock = std::sync::Arc::clone(&cx.lock);
@@ -696,11 +697,12 @@ async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
         .db
         .write(move |c| {
             let _held = &lock;
+            #[cfg(feature = "testkit")]
             if compiler.dry_runs_paused() {
-                return Ok::<_, anyhow::Error>(false);
+                return Ok(());
             }
             let Some(inc) = super::store::incarnation(c, &id)? else {
-                return Ok(true);
+                return Ok::<_, anyhow::Error>(());
             };
             c.execute(
                 "INSERT INTO tier_dry_runs(bundle_id, incarnation, run_id, definition_hash, proposed_json, status,
@@ -717,7 +719,7 @@ async fn register(cx: &BuildCx, spec: &Spec) -> Result<bool> {
                     OR tier_dry_runs.incarnation <> excluded.incarnation",
                 params![id, hash, p, now, inc],
             )?;
-            Ok(true)
+            Ok(())
         })
         .await
 }
@@ -774,6 +776,7 @@ async fn needs_split(cx: &BuildCx, spec: &Spec) -> bool {
 /// hot part it pushes past `hot_max_mib` re-ranks, as any build's does).
 fn request_split(cx: &BuildCx, spec: &Spec) {
     // Paused (tests): no build is asked for, whichever caller got here.
+    #[cfg(feature = "testkit")]
     if cx.compiler.dry_runs_paused() {
         return;
     }

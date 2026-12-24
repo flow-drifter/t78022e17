@@ -92,9 +92,9 @@ use crate::state::AppState;
 /// the late path).
 pub const CLOSE_GRACE: SignedDuration = SignedDuration::from_mins(2);
 /// Records one close, late or record step reads.
-const STEP_RECORDS: usize = 5_000;
+pub(super) const STEP_RECORDS: usize = 5_000;
 /// Distinct answered values one step tests against a run's additions.
-const STEP_VALUES: usize = 20_000;
+pub(super) const STEP_VALUES: usize = 20_000;
 /// A run's added `dns` keys held in memory to test names against; past it each name's suffixes
 /// are looked up in the entry source (bounded per step by [`STEP_VALUES`]).
 pub const RUN_KEYS: usize = 100_000;
@@ -986,7 +986,7 @@ impl RunBlocks {
 /// attempts left ([`super::analysis::MAX_ATTEMPTS`], counted across steps), then is skipped and
 /// counted (`analysis_skipped{work="retro"}`), as is at once one that needs more than
 /// [`STEP_BYTES`]. Stops after the record whose counted matches bring theirs to that, and after the record that brings the work to
-/// [`STEP_WORK`] (the test's cap when set). Returns (the last rowid done, whether it stopped
+/// [`STEP_WORK`]. Returns (the last rowid done, whether it stopped
 /// early, records skipped).
 fn match_records(
     an: &super::analysis::Analysis,
@@ -995,7 +995,7 @@ fn match_records(
     recs: &[Arc<Rec>],
     want: &dyn Fn(&Rec, &Value) -> bool,
 ) -> anyhow::Result<(Option<i64>, bool, usize)> {
-    let cap = an.retro_work().unwrap_or(STEP_WORK);
+    let cap = an.retro_work();
     let mut last = None;
     let mut skipped = 0usize;
     for r in recs {
@@ -1185,7 +1185,7 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
     };
     let window = state.settings().retention.short_term.as_duration();
     let oldest = crate::util::window_start(now, window);
-    let (step_records, _) = step_sizes(state);
+    let (step_records, _) = state.analysis.retro_steps();
     // 1. Records not in the hour's tables yet: the close, or late records.
     let store = state.logs.writer().store().clone();
     let after = prog.seen;
@@ -1526,7 +1526,7 @@ async fn run_step(
     }
     let matcher = run_matcher(state, &run).await?;
     let an = state.analysis.clone();
-    let (step_records, step_values) = step_sizes(state);
+    let (step_records, step_values) = state.analysis.retro_steps();
     let store = state.logs.writer().store().clone();
     let phase = prog.phase.clone().unwrap_or_else(|| "names".to_string());
     let cursor = prog.cursor.clone().unwrap_or(RunCursor {
@@ -1558,7 +1558,7 @@ async fn run_step(
             };
             let col = if phase == "names" { "qname" } else { "ip" };
             let after = cursor.after.clone();
-            let cap = an.retro_work().unwrap_or(STEP_WORK);
+            let cap = an.retro_work();
             // A value that misses costs a probe of every pattern, so no more values are read than
             // the cap can take that way.
             let limit = (cap / matcher.patterns.len().max(1)).clamp(1, step_values.max(1));
@@ -1760,14 +1760,6 @@ async fn run_step(
             })
         }
     }
-}
-
-/// The step sizes: (records, values).
-fn step_sizes(state: &AppState) -> (usize, usize) {
-    state
-        .analysis
-        .retro_steps()
-        .unwrap_or((STEP_RECORDS, STEP_VALUES))
 }
 
 /// The compiled matcher of run `run`, kept while its partitions are stepped through.

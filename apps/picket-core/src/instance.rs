@@ -110,6 +110,21 @@ pub struct InitOptions {
     pub metrics_port: Option<u16>,
     pub edge_port: Option<u16>,
     pub lanca_zones: Option<Vec<String>>,
+    /// Tests: stop `init` after this step, as a crash would (nothing is cleaned up).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub stop_after: Option<InitStep>,
+}
+
+#[cfg(feature = "testkit")]
+impl InitOptions {
+    /// The error that stops `init` after `step`, if a test asked for it.
+    fn stop_at(&self, step: InitStep) -> Result<(), ExitError> {
+        if self.stop_after == Some(step) {
+            return Err(fail(format!("init stopped after {step:?} (test)")));
+        }
+        Ok(())
+    }
 }
 
 /// What `init` made.
@@ -125,6 +140,8 @@ pub struct InitOutcome {
 }
 
 /// `init`'s steps, for tests that cut it off part-way.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitStep {
     InitFileWritten,
@@ -137,6 +154,9 @@ pub enum InitStep {
     MarkerWritten,
 }
 
+/// Every [`InitStep`], in order.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
 pub const INIT_STEPS: &[InitStep] = &[
     InitStep::InitFileWritten,
     InitStep::DirsCreated,
@@ -150,11 +170,6 @@ pub const INIT_STEPS: &[InitStep] = &[
 
 fn fail(msg: impl Into<String>) -> ExitError {
     ExitError::new(1, msg)
-}
-
-/// Creates an instance.
-pub fn init(opts: &InitOptions) -> Result<InitOutcome, ExitError> {
-    init_with_hook(opts, &mut |_| Ok(()))
 }
 
 fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Settings, ExitError> {
@@ -306,12 +321,8 @@ fn prepare_init_contents(dir: &Path) -> Result<PreparedInitDir, ExitError> {
     })
 }
 
-/// [`init`] with a hook called after each step; a hook error stops `init` there, as a crash
-/// would (nothing is cleaned up).
-pub fn init_with_hook(
-    opts: &InitOptions,
-    hook: &mut dyn FnMut(InitStep) -> Result<()>,
-) -> Result<InitOutcome, ExitError> {
+/// Creates an instance.
+pub fn init(opts: &InitOptions) -> Result<InitOutcome, ExitError> {
     let dir = &opts.data_dir;
     // Arguments first, so a bad one changes nothing.
     let settings = validate_init_settings(opts)?;
@@ -323,9 +334,6 @@ pub fn init_with_hook(
         id_dir,
     } = prepare_init_contents(dir)?;
 
-    let step = |hook: &mut dyn FnMut(InitStep) -> Result<()>, s: InitStep| -> Result<(), ExitError> {
-        hook(s).map_err(|e| fail(format!("init stopped after {s:?}: {e:#}")))
-    };
     let io = |e: anyhow::Error| fail(format!("init failed: {e:#}"));
 
     // 1. The init file, first.
@@ -339,19 +347,22 @@ pub fn init_with_hook(
         &serde_json::to_vec(&state).map_err(|e| io(e.into()))?,
     )
     .map_err(io)?;
-    step(hook, InitStep::InitFileWritten)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::InitFileWritten)?;
 
     // 2. Directories.
     for d in DIRS {
         crate::util::ensure_dir(&dir.join(d)).map_err(io)?;
     }
-    step(hook, InitStep::DirsCreated)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::DirsCreated)?;
 
     // 3. Databases: schema, settings, system objects, the starter profile, the admin account.
     let password = crate::util::random_password(PASSWORD_LEN);
     let hash = crate::web::auth::hash_password(&password).map_err(io)?;
     create_databases(dir, &settings, &hash).map_err(io)?;
-    step(hook, InitStep::DatabasesCreated)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::DatabasesCreated)?;
 
     // 4. Identity (kept if pre-placed).
     let identity = if preplaced {
@@ -362,16 +373,19 @@ pub fn init_with_hook(
     } else {
         Identity::create(&id_dir).map_err(io)?
     };
-    step(hook, InitStep::IdentityWritten)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::IdentityWritten)?;
 
     // 5. LAN CA.
     let instance_id = crate::util::random_hex(16);
     LanCa::create(&lanca::lanca_dir(dir), &settings.lanca.zones, &instance_id).map_err(io)?;
-    step(hook, InitStep::LanCaWritten)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::LanCaWritten)?;
 
     // 6. The secrets key (secrets are encrypted at rest by default).
     crate::config::secrets::SecretsKey::create(dir).map_err(io)?;
-    step(hook, InitStep::SecretsKeyWritten)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::SecretsKeyWritten)?;
 
     // 7. The first password's file (0600).
     crate::util::write_atomic(
@@ -380,7 +394,8 @@ pub fn init_with_hook(
         0o600,
     )
     .map_err(io)?;
-    step(hook, InitStep::PasswordWritten)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::PasswordWritten)?;
 
     // 8. The marker: temporary name, fsync, rename.
     let marker = Marker {
@@ -396,7 +411,8 @@ pub fn init_with_hook(
         0o640,
     )
     .map_err(io)?;
-    step(hook, InitStep::MarkerWritten)?;
+    #[cfg(feature = "testkit")]
+    opts.stop_at(InitStep::MarkerWritten)?;
 
     // 9. Done: the init file goes.
     fs::remove_file(dir.join(INIT_FILE)).map_err(|e| io(e.into()))?;

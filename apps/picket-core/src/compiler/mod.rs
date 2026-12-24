@@ -239,13 +239,17 @@ pub struct Compiler {
     /// What publishes a committed build ([`publication`]), set at start.
     publication: std::sync::RwLock<Option<Arc<dyn publication::Publication>>>,
     /// A fixed `issued_at` / `created_at` (tests of byte-identical output).
+    #[cfg(feature = "testkit")]
     fixed_time: Mutex<Option<String>>,
     /// Rows per step of urlfilter's exact filing, when not the default (tests of paging).
+    #[cfg(feature = "testkit")]
     order_rows: Mutex<Option<usize>>,
     /// Rows (or work) per step of the IP pass, the re-rank, the bundle-wide inputs and the
     /// pattern admission, when not the defaults (tests: many steps on a small bundle).
+    #[cfg(feature = "testkit")]
     step_rows: Mutex<Option<usize>>,
     /// Cap on `Phase::Keys`'s ancestor cache, when not the default (tests of cache clear parity).
+    #[cfg(feature = "testkit")]
     ancestor_cache_cap: Mutex<Option<usize>>,
     /// The last global safety-check / profile pairing digest seen ([`warn::pairing_digest`]).
     pairing: Mutex<Option<String>>,
@@ -255,6 +259,7 @@ pub struct Compiler {
     /// Per reference or allow bundle, how many names it held when a warning check last counted them.
     names: Mutex<HashMap<String, (warn::Source, u64)>>,
     /// Tiering dry runs aren't submitted (tests watching a split held for its dry run).
+    #[cfg(feature = "testkit")]
     dry_runs_paused: std::sync::atomic::AtomicBool,
     /// Per bundle, the lock one tiering dry-run step holds ([`tier::DryRunJob`]).
     dry_run_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -267,6 +272,7 @@ pub struct Compiler {
     #[cfg(feature = "testkit")]
     dry_run_register_pause: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     /// Per bundle, an error its next build fails with right after it starts (tests).
+    #[cfg(feature = "testkit")]
     inject_failure: Mutex<HashMap<String, String>>,
     signals: Signals,
 }
@@ -296,12 +302,18 @@ impl Compiler {
     }
 
     pub(crate) fn ancestor_cache_cap(&self) -> usize {
-        self.ancestor_cache_cap
+        #[cfg(feature = "testkit")]
+        if let Some(cap) = *self
+            .ancestor_cache_cap
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .unwrap_or(build::ANCESTOR_CACHE_CAP)
+        {
+            return cap;
+        }
+        build::ANCESTOR_CACHE_CAP
     }
 
+    #[cfg(feature = "testkit")]
     pub(crate) fn take_injected_failure(&self, bundle: &str) -> Option<String> {
         self.inject_failure
             .lock()
@@ -422,11 +434,15 @@ impl Compiler {
     /// call is in flight: each checks the pause right before each of those side effects (a
     /// registration checks on the writer). SeqCst: a call that reads rows written after the pause
     /// sees it.
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_dry_runs_paused(&self, paused: bool) {
         self.dry_runs_paused
             .store(paused, std::sync::atomic::Ordering::SeqCst);
     }
 
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn dry_runs_paused(&self) -> bool {
         self.dry_runs_paused.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -470,22 +486,28 @@ impl Compiler {
 }
 
 impl Compiler {
-    /// The time a build stamps on its head and deltas: the fixed time a test set, else `clock`'s.
+    /// The time a build stamps on its head and deltas: `clock`'s.
     pub fn now(&self, clock: &crate::clock::Clock) -> String {
-        self.fixed_time
-            .lock()
-            .ok()
-            .and_then(|g| g.clone())
-            .unwrap_or_else(|| clock.now_ts())
+        #[cfg(feature = "testkit")]
+        if let Some(t) = self.fixed_time.lock().ok().and_then(|g| g.clone()) {
+            return t;
+        }
+        clock.now_ts()
     }
 
-    /// Rows per step of urlfilter's exact filing set by [`Self::set_order_rows`].
-    pub fn order_rows(&self) -> Option<usize> {
-        self.order_rows.lock().ok().and_then(|g| *g)
+    /// The rows per step of urlfilter's exact filing.
+    pub(crate) fn order_rows(&self) -> usize {
+        #[cfg(feature = "testkit")]
+        if let Some(n) = self.order_rows.lock().ok().and_then(|g| *g) {
+            return n;
+        }
+        build::ORDER_ROWS_PER_STEP
     }
 
     /// Sets the rows per step of urlfilter's exact filing (tests: several pages on a small
     /// bundle; `None`: the default).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_order_rows(&self, n: Option<usize>) {
         if let Ok(mut g) = self.order_rows.lock() {
             *g = n.map(|n| n.max(1));
@@ -494,11 +516,17 @@ impl Compiler {
 
     /// The rows (or work) per step for a bounded phase whose default is `default`.
     pub fn step_rows(&self, default: usize) -> usize {
-        self.step_rows.lock().ok().and_then(|g| *g).unwrap_or(default)
+        #[cfg(feature = "testkit")]
+        if let Some(n) = self.step_rows.lock().ok().and_then(|g| *g) {
+            return n;
+        }
+        default
     }
 
     /// Sets the rows (or work) per step of the IP pass, the re-rank, the bundle-wide inputs and
     /// the pattern admission (tests: many steps on a small bundle; `None`: the defaults).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_step_rows(&self, n: Option<usize>) {
         if let Ok(mut g) = self.step_rows.lock() {
             *g = n.map(|n| n.max(1));
@@ -506,6 +534,8 @@ impl Compiler {
     }
 
     /// Makes every build stamp `t` (tests: identical inputs give byte-identical blobs).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
     pub fn set_fixed_time(&self, t: Option<String>) {
         if let Ok(mut g) = self.fixed_time.lock() {
             *g = t;
