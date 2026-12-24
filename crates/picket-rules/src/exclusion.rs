@@ -386,7 +386,15 @@ fn is_pattern_exception(rule: &Rule) -> bool {
 /// True when exception `e` has the text of `b`, a wildcard or regular expression: one matches
 /// whatever the other does.
 pub fn same_pattern(e: &Rule, b: &Rule) -> bool {
-    e.kind == b.kind && e.key == b.key && is_pattern_exception(e)
+    is_pattern_exception(e) && lifted_patterns(e).any(|(kind, key)| kind == b.kind && key == b.key)
+}
+
+/// The kinds and keys of the patterns that exception `e` has the text of. `@@ads*.example.com` is an
+/// exception of a hostname glob, and the same text with options (`ads*.example.com$dnstype=A`) is AdGuard's
+/// wildcard.
+pub(crate) fn lifted_patterns(e: &Rule) -> impl Iterator<Item = (Kind, &str)> {
+    let wildcard = e.spec.glob.as_ref().and(e.spec.pattern.as_deref());
+    std::iter::once((e.kind, e.key.as_str())).chain(wildcard.map(|text| (Kind::Pattern, text)))
 }
 
 /// Why exception `e` leaves a block of its feed whole, for a report on one that does.
@@ -494,8 +502,10 @@ impl LocalExceptions {
                 addresses.push((range, level));
             }
             if is_pattern_exception(r) {
-                let at = out.patterns.entry((r.kind, r.key.clone())).or_insert(level);
-                *at = level.min(*at);
+                for (kind, key) in lifted_patterns(r) {
+                    let at = out.patterns.entry((kind, key.to_string())).or_insert(level);
+                    *at = level.min(*at);
+                }
             }
         }
         // Wider scopes first, so what they cover isn't kept twice.
@@ -1303,6 +1313,7 @@ mod tests {
                 ("a.*.example.com", "@@a.*.example.com", true),
                 (r"/^ads[^\\.]*\.example\.com$/", "@@ads*.example.com", exact),
                 ("ads*.example.com", r"@@/^ads[^\\.]*\.example\.com$/", exact),
+                ("ads*.example.com$dnstype=A", "@@ads*.example.com", true),
                 ("ads*.example.com", "@@ad*.example.com", false),
                 ("ads*.example.com", "@@||ads*.example.com^", false),
                 ("||ads*.example.com^", "@@ads*.example.com", false),

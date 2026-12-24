@@ -99,8 +99,8 @@ and are no parse errors, however many there are.
 - Such a rule is stored and matched as an anchored regex, so it counts against a bundle's pattern
   budget. Rules past the budget are reported there, not as parse errors. The regex runs only on names that
   hold the longest text between the stars (`.bigmir.net`). A regex written in a list keeps AdGuard's shortcut.
-- `@@ad*.bigmir.net` is an exception of that wildcard, and lifts `ad*.bigmir.net` of the same list. For
-  browsers it stays AdGuard's wildcard.
+- `@@ad*.bigmir.net` is an exception of that wildcard. It lifts `ad*.bigmir.net` of the same list, also with
+  options such as `$dnstype=A`. For browsers it stays AdGuard's wildcard.
 
 **A regex for a domain** (`(^|\.)gvgmall\.com$`) is that name and everything below it, like
 `||gvgmall.com^`. `(?:^|\.)`, `(\.|^)`, `^(.*\.)?` and `^(.+\.)?` at the start mean the same. Every dot

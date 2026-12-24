@@ -27,7 +27,7 @@ export function cancelledLabel(item: Pick<CancellerItem, "cancelled" | "proven" 
 export const CAUSES: Record<NonNullable<CancellerItem["cause"]>, string> = {
   conditional: "It applies only to some query types, clients or tags, or names $denyallow exceptions",
   regex: "It is a regular expression",
-  wildcard: "Its wildcard doesn't end with a fixed name of at least two labels",
+  wildcard: "Its wildcard isn't written like @@||ads*.example.com^, with a fixed name of at least two labels at its end",
   pattern_block: "The block is a wildcard or a regular expression",
   address_text: "It matches part of an address's text",
   too_many: "The block has too many exceptions",
