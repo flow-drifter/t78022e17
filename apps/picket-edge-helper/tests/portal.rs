@@ -320,6 +320,96 @@ fn the_guest_state_needs_the_marked_queries_to_reach_unifis_resolver() {
     }
 }
 
+/// `nat` with the rules of UniFi's chain for guests who haven't signed in cut to those `keep` picks.
+fn nat_portal_chain(f: Family, port: u16, keep: impl Fn(&str) -> bool) -> String {
+    nat(f, RULE, port)
+        .lines()
+        .filter(|l| !l.starts_with("-A UBIOS_REDIRECTOR") || keep(l))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// What br10 reports in one family.
+fn guest_state(c: &Conditions, family: &str) -> String {
+    let mut found = c
+        .dns_coverage
+        .iter()
+        .filter(|d| d.interface == "br10" && d.family == family);
+    let state = found.next().unwrap().coverage.clone();
+    assert!(found.next().is_none(), "{c:?}");
+    state
+}
+
+/// UniFi's IPv6 chain for guests who haven't signed in is empty (issue #2123): their queries go on
+/// to Picket's redirect, so IPv6 is redirected for everyone, and a port change is confirmed.
+#[test]
+fn an_empty_portal_chain_leaves_the_guest_network_redirected() {
+    let mut g = gateway(RULE);
+    let v6 = |port| nat_portal_chain(Family::V6, port, |_| false);
+    g.b.set_table(Family::V6, TableName::Nat, &v6(5335));
+    let c = g.apply(&check(&["br0", "br10"], 5335)).conditions;
+    assert_eq!(coverage(&c, "br0"), ("redirect".into(), None));
+    assert_eq!(guest_state(&c, "ipv4"), AFTER_SIGN_IN);
+    assert_eq!(guest_state(&c, "ipv6"), "redirect");
+    assert!(c.redirect_missing.is_empty(), "{c:?}");
+
+    // The rules still lead to the old port: nothing is confirmed.
+    let c = g.apply(&check(&["br0", "br10"], 5336)).conditions;
+    assert_eq!(guest_state(&c, "ipv6"), "missing");
+    assert_eq!(c.redirect_missing, ["ipv4", "ipv6"]);
+    g.b.set_table(Family::V4, TableName::Nat, &nat(Family::V4, RULE, 5336));
+    g.b.set_table(Family::V6, TableName::Nat, &v6(5336));
+    g.b.st().conntrack_flushes.clear();
+    let c = g.e.pass(Mode::Reassert).conditions;
+    assert_eq!(guest_state(&c, "ipv4"), AFTER_SIGN_IN);
+    assert_eq!(guest_state(&c, "ipv6"), "redirect");
+    assert!(c.redirect_missing.is_empty(), "{c:?}");
+    assert!(
+        c.dns_coverage
+            .iter()
+            .all(|d| d.listener.is_some_and(|l| l.port == 5336) && !d.conntrack_pending),
+        "{c:?}"
+    );
+    assert_eq!(g.b.st().conntrack_flushes.len(), 4);
+
+    // UniFi's resolver takes the marked queries once the chain has its rules: flows are flushed.
+    g.b.st().conntrack_flushes.clear();
+    g.b.set_table(Family::V6, TableName::Nat, &nat(Family::V6, RULE, 5336));
+    let c = g.e.pass(Mode::Reassert).conditions;
+    assert_eq!(guest_state(&c, "ipv6"), AFTER_SIGN_IN);
+    assert_eq!(g.b.st().conntrack_flushes.len(), 1);
+}
+
+/// Marked queries that go to UniFi over one protocol and to Picket over the other are in neither
+/// state.
+#[test]
+fn a_portal_chain_for_one_protocol_leaves_the_guest_network_unproven() {
+    for proto in ["udp", "tcp"] {
+        let mut g = gateway(RULE);
+        for f in Family::BOTH {
+            let t = nat_portal_chain(f, 5335, |l| l.contains(proto));
+            g.b.set_table(f, TableName::Nat, &t);
+        }
+        let c = g.apply(&check(&["br0", "br10"], 5335)).conditions;
+        assert_eq!(coverage(&c, "br0"), ("redirect".into(), None), "{proto}");
+        let (state, reason) = coverage(&c, "br10");
+        assert_eq!(state, "missing", "{proto}");
+        assert!(reason.unwrap().contains("Picket's port 5335"), "{proto}");
+        assert_eq!(c.redirect_missing, ["ipv4", "ipv6"], "{proto}");
+    }
+}
+
+/// With Picket's listener on port 53 too, a rule to that port may mean UniFi's resolver.
+#[test]
+fn a_listener_on_port_53_is_not_told_from_unifis_resolver() {
+    let mut g = gateway(RULE);
+    for f in Family::BOTH {
+        g.b.set_table(f, TableName::Nat, &nat(f, RULE, 53));
+    }
+    let c = g.apply(&check(&["br0", "br10"], 53)).conditions;
+    assert_eq!(coverage(&c, "br10").0, AFTER_SIGN_IN);
+}
+
 /// A rule that takes the mark off again ends what is known of the marked queries.
 #[test]
 fn the_guest_state_needs_the_mark_to_stay_on() {
