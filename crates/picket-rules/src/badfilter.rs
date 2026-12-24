@@ -35,7 +35,7 @@ use crate::matcher::IpIndex;
 use crate::modifiers::{ClientCond, DnsTypeCond, TagCond};
 use crate::rewrite::{RewriteCandidate, exception_cancels};
 use crate::rrtype::TypeSet;
-use crate::rule::{Kind, PatternSpec, Rule, SourceOption, Suppressor};
+use crate::rule::{Kind, PatternForm, PatternSpec, Rule, SourceOption, Suppressor};
 
 /// What `$badfilter` does to one rule. The lists are shared by every target of one identity
 /// group, so resolving costs the rules' count, not targets × `$badfilter` rules.
@@ -264,12 +264,20 @@ pub const DEFAULT_SCAN_WORK: u64 = 2_000_000_000;
 /// The default bytes of pattern automata a scan keeps at once.
 pub const DEFAULT_KEPT_BYTES: usize = 32 * 1024 * 1024;
 
+/// The default of [`ScanLimits::own_names`].
+pub const DEFAULT_OWN_NAMES: u64 = 40_000_000;
+
 /// Bounds of one cross-feed scan (README §2 "Bounded"; review round 2, CC3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanLimits {
     /// Work for the whole scan; past it the scan stops and reports what it couldn't check. The names
     /// the rules themselves give are looked at even then, so with no work the scan does only that.
     pub work: u64,
+    /// The steps that look may take for the blocks with a wildcard or a regular expression: one for each
+    /// pair of an exception's name and such a block, unless the matcher's index tells that they don't
+    /// match, and for each regular expression built 500 and one for each hundred bytes of it. All else it
+    /// does is in proportion to the rules.
+    pub own_names: u64,
     /// Bytes of pattern automata (lazy DFAs, each at most its NFA plus
     /// [`crate::analysis::OVERLAP_CACHE_BYTES`]) kept at once; patterns past it are taken in
     /// further passes.
@@ -280,6 +288,7 @@ impl Default for ScanLimits {
     fn default() -> Self {
         ScanLimits {
             work: DEFAULT_SCAN_WORK,
+            own_names: DEFAULT_OWN_NAMES,
             kept_bytes: DEFAULT_KEPT_BYTES,
         }
     }
@@ -307,6 +316,15 @@ pub struct CancellerReport {
     pub proven: bool,
 }
 
+/// What the look at own names had too much of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnNamesCut {
+    /// The exceptions among the rules.
+    pub exceptions: usize,
+    /// The blocks with a wildcard or a regular expression, or a name open at an end.
+    pub patterns: usize,
+}
+
 /// What [`cross_feed_cancellations`] found: at most one entry per exception or `$badfilter` rule.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CrossFeedReport {
@@ -315,6 +333,11 @@ pub struct CrossFeedReport {
     /// The work cap stopped the scan: counts may be low, and the exceptions and `$badfilter`
     /// rules it didn't get to are listed unproven.
     pub capped: bool,
+    /// Set when a `capped` scan also came to the end of [`ScanLimits::own_names`]: an exception listed
+    /// unproven can then be one whose own name stays blocked.
+    pub own_names_cut: Option<OwnNamesCut>,
+    /// The steps taken of [`ScanLimits::own_names`].
+    pub own_names_steps: u64,
     /// Work spent.
     pub work: u64,
 }
@@ -700,10 +723,25 @@ impl<F: PartialEq> Pairs<'_, F> {
         (self.feeds.get(a) == self.feeds.get(b)) == matches!(self.relation, Relation::LeftOut)
     }
 
+    /// True when block `b` has a lower level than exception `e`.
+    fn is_lower(&self, e: usize, b: usize) -> bool {
+        let level = |i: usize| self.rules.get(i).and_then(Rule::level);
+        level(e).zip(level(b)).is_some_and(|(e, b)| b > e)
+    }
+
     /// True when exception `e` cancelling block `b`, of a lower level, counts.
     fn meets(&self, e: usize, b: usize) -> bool {
-        let level = |i: usize| self.rules.get(i).and_then(Rule::level);
-        level(e).zip(level(b)).is_some_and(|(e, b)| b > e) && self.counts(e, b, false)
+        self.is_lower(e, b) && self.counts(e, b, false)
+    }
+
+    /// False when exception `e` meets none of these blocks, whatever names both match.
+    fn may_meet(&self, e: usize, alike: &Alike) -> bool {
+        let types = self.rules.get(e).map(|r| self.types_of(r));
+        types.is_some_and(|types| types_meet(types, alike.types))
+            && alike
+                .kept
+                .first()
+                .is_some_and(|&(b, _)| self.feeds_count(e, b) && self.is_lower(e, b))
     }
 
     /// True when `a`, an exception or a `$badfilter` rule, cancelling `b` counts; `by_address`: `b`
@@ -755,9 +793,11 @@ fn scan_within<F: PartialEq>(
     let mut budget = Budget::new(limits.work);
     let mut done = Done::default();
     let capped = scan(&pairs, &limits, &mut c, &mut budget, &mut done).is_err();
+    let mut own_names_cut = None;
+    let mut steps = Budget::new(limits.own_names);
     if capped {
         if !matches!(relation, Relation::Rewrites(_)) {
-            own_names(&pairs, &mut c);
+            own_names_cut = own_names(&pairs, &mut steps, &mut c).err();
         }
         let any_pair = match relation {
             Relation::OtherFeeds | Relation::Rewrites(_) => {
@@ -797,6 +837,8 @@ fn scan_within<F: PartialEq>(
     CrossFeedReport {
         cancellers: c.by.into_values().collect(),
         capped,
+        own_names_cut,
+        own_names_steps: steps.spent(),
         work: budget.spent(),
     }
 }
@@ -821,6 +863,15 @@ struct Form {
     exact: bool,
     subs: bool,
     keyed: bool,
+}
+
+impl Form {
+    /// Where the forms make no difference.
+    const ANY: Form = Form {
+        exact: true,
+        subs: true,
+        keyed: true,
+    };
 }
 
 /// Blocks at one place that are alike in feed, kind, level and [`Form`]. Whether an exception meets one of
@@ -917,15 +968,10 @@ impl<F: PartialEq> BlocksByName<'_, F> {
     fn below(&self, key: &str) -> Vec<Alike> {
         let prefix = format!("{key}.");
         let mut found = Vec::new();
-        let anyhow = Form {
-            exact: true,
-            subs: true,
-            keyed: true,
-        };
         let names = self.named.range(prefix.clone()..);
         for (_, at) in names.take_while(|(name, _)| name.starts_with(&prefix)) {
             for &(b, _) in at.iter().flat_map(|a| &a.kept) {
-                keep(self.pairs, &mut found, b, anyhow);
+                keep(self.pairs, &mut found, b, Form::ANY);
             }
         }
         found
@@ -958,9 +1004,14 @@ fn keep<F: PartialEq>(pairs: &Pairs<'_, F>, place: &mut Vec<Alike>, b: usize, fo
 /// Finds, for each exception the scan has not met with a block at an own name
 /// ([`CancellerReport::own_name`]), one such block: a keyed one at the exception's name or above it,
 /// a pattern that matches its name, or one with a name of its own that the exception covers. A few
-/// lookups for each rule, one pass over the blocks below each exception's name and one over the block
-/// patterns, so it runs in full when the scan's work runs out.
-fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
+/// lookups for each rule and one pass over the blocks below each exception's name, so it runs in full when
+/// the scan's work runs out. Only what it does for patterns has a limit, `steps`
+/// ([`ScanLimits::own_names`]).
+fn own_names<F: PartialEq>(
+    pairs: &Pairs<'_, F>,
+    steps: &mut Budget,
+    c: &mut Collector,
+) -> Result<(), OwnNamesCut> {
     let rules = pairs.rules;
     let mut exceptions: Vec<usize> = Vec::new();
     let mut blocks = BlocksByName {
@@ -969,7 +1020,7 @@ fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
         patterns: Vec::new(),
     };
     for (i, r) in rules.iter().enumerate() {
-        if r.is_badfilter() || r.is_rewrite() || r.kind.is_browser() {
+        if r.is_badfilter() || r.is_rewrite() || r.kind.is_browser() || r.spec.matches_nothing {
             continue;
         }
         if !r.is_exception() {
@@ -1005,8 +1056,11 @@ fn own_names<F: PartialEq>(pairs: &Pairs<'_, F>, c: &mut Collector) {
             None => {}
         }
     }
-    let meets = |e: usize, b: usize| pairs.meets(e, b);
-    own_name_patterns(rules, blocks.patterns, left, meets, c);
+    let cut = OwnNamesCut {
+        exceptions: rules.iter().filter(|r| is_local_exception(r)).count(),
+        patterns: blocks.patterns.len(),
+    };
+    own_name_patterns(pairs, blocks.patterns, left, steps, c).map_err(|Exhausted| cut)
 }
 
 /// An exception [`own_names`] has found no block for, with the name and the address it gives.
@@ -1016,46 +1070,115 @@ struct Unmet {
     address: Option<IpAddr>,
 }
 
+/// The wildcards and the regexes [`own_name_patterns`] gives one matcher: all of the wildcards fit in it,
+/// and several of the largest regexes, so that few are built before they are charged, and few wait for the
+/// next matcher.
+const WILDCARDS_TOGETHER: usize = 1_024;
+const REGEXES_TOGETHER: usize = 32;
+/// The steps of looking up one name or address in a matcher's index.
+const LOOKUP_STEPS: usize = 10;
+
 /// Finds a block among `patterns` that matches what each exception of `left` gives, of those it
-/// `meets`. The patterns past one matcher's budget go into the next, so one is in memory at a time.
-fn own_name_patterns(
-    rules: &[Rule],
-    mut patterns: Vec<usize>,
+/// [`Pairs::meets`]. The patterns past one matcher's budget go into the next, so one is in memory at a
+/// time. The exceptions that `steps` don't last for stay unchecked.
+fn own_name_patterns<F: PartialEq>(
+    pairs: &Pairs<'_, F>,
+    patterns: Vec<usize>,
     mut left: Vec<Unmet>,
-    meets: impl Fn(usize, usize) -> bool,
+    steps: &mut Budget,
     c: &mut Collector,
-) {
-    while !left.is_empty() && !patterns.is_empty() {
-        let matcher = crate::matcher::BundleMatcher::new(
-            crate::matcher::BundlePurpose::Block,
-            patterns
-                .iter()
-                .filter_map(|&i| rules.get(i))
-                .map(unconditional)
-                .collect(),
-        );
-        let ctx = crate::modifiers::QueryCtx::default();
-        left.retain(|u| {
-            let by_name = u.name.iter().flat_map(|n| matcher.match_key_any(n).matches);
-            let by_address = u
-                .address
-                .iter()
-                .flat_map(|ip| matcher.match_ip(*ip, &ctx).matches);
-            let mut blocks = by_name
-                .chain(by_address)
-                .filter_map(|h| patterns.get(h.rule).copied());
-            let found = blocks.find(|&b| meets(u.exception, b));
-            if let Some(b) = found {
-                c.add(CancelKind::Exception, u.exception, b, true);
-            }
-            found.is_none()
-        });
-        let over = matcher.patterns_over_budget();
-        if over.len() >= patterns.len() {
-            break;
-        }
-        patterns = over.iter().filter_map(|&i| patterns.get(i).copied()).collect();
+) -> Result<(), Exhausted> {
+    let rules = pairs.rules;
+    // Patterns of one text match the same names, and exceptions that none of them all can count for need
+    // no look.
+    let mut texts: HashMap<(Kind, &str), Vec<Alike>> = HashMap::new();
+    let mut sorts = Vec::new();
+    for p in patterns {
+        let Some(r) = rules.get(p) else { continue };
+        let same_text = texts.entry((r.kind, r.key.as_str())).or_default();
+        keep(pairs, same_text, p, Form::ANY);
+        keep(pairs, &mut sorts, p, Form::ANY);
     }
+    let kept = texts.into_values().flatten().flat_map(|a| a.kept);
+    let mut patterns: Vec<usize> = kept.map(|(p, _)| p).collect();
+    patterns.sort_unstable();
+    left.retain(|u| sorts.iter().any(|a| pairs.may_meet(u.exception, a)));
+    // Some hostname globs are matched by a regex too.
+    let is_regex = |p: &usize| {
+        let spec = rules.get(*p).and_then(Rule::pattern_spec);
+        spec.is_some_and(|s| matches!(s.form, PatternForm::Regex(_)))
+    };
+    let (regexes, wildcards): (Vec<usize>, Vec<usize>) = patterns.into_iter().partition(is_regex);
+    let groups = wildcards
+        .chunks(WILDCARDS_TOGETHER)
+        .chain(regexes.chunks(REGEXES_TOGETHER));
+    for group in groups {
+        let mut together = group.to_vec();
+        while !left.is_empty() && !together.is_empty() {
+            steps.spend(1)?;
+            let matcher = crate::matcher::BundleMatcher::new(
+                crate::matcher::BundlePurpose::Block,
+                together
+                    .iter()
+                    .filter_map(|&i| rules.get(i))
+                    .map(unconditional)
+                    .collect(),
+            );
+            steps.spend(building_steps(matcher.built()))?;
+            let later: HashSet<usize> = matcher.patterns_over_budget().into_iter().collect();
+            left = own_names_among(pairs, &matcher, (&together, &later), left, steps, c)?;
+            // One that has no room in a matcher of its own matches nothing.
+            if later.len() >= together.len() {
+                break;
+            }
+            let waits = together.iter().enumerate().filter(|(i, _)| later.contains(i));
+            together = waits.map(|(_, p)| *p).collect();
+        }
+    }
+    Ok(())
+}
+
+/// The steps that building these regexes took. One that is too large takes as long as the largest.
+fn building_steps(built: crate::matcher::Built) -> u64 {
+    let too_large = built.too_large.saturating_mul(crate::analysis::NFA_SIZE_LIMIT);
+    let bytes = built.bytes.saturating_add(too_large);
+    let each = built.regexes.saturating_add(built.too_large).saturating_mul(500);
+    u64::try_from(each.saturating_add(bytes / 100)).unwrap_or(u64::MAX)
+}
+
+/// [`own_name_patterns`] for the `patterns` of one matcher, but for those `later` ones that had no room in
+/// it. Returns the exceptions that meet none.
+fn own_names_among<F: PartialEq>(
+    pairs: &Pairs<'_, F>,
+    matcher: &crate::matcher::BundleMatcher,
+    (patterns, later): (&[usize], &HashSet<usize>),
+    exceptions: Vec<Unmet>,
+    steps: &mut Budget,
+    c: &mut Collector,
+) -> Result<Vec<Unmet>, Exhausted> {
+    let ctx = crate::modifiers::QueryCtx::default();
+    let mut left = Vec::new();
+    for u in exceptions {
+        let name = u.name.as_ref().map(|n| n.as_str().to_string());
+        let address = u.address.map(go_ip_string);
+        for text in name.iter().chain(&address) {
+            let looks = matcher.looked_at(text).filter(|i| !later.contains(i)).count();
+            steps.spend(u64::try_from(looks.saturating_add(LOOKUP_STEPS)).unwrap_or(u64::MAX))?;
+        }
+        let by_name = u.name.iter().flat_map(|n| matcher.match_key_any(n).matches);
+        let by_address = u
+            .address
+            .iter()
+            .flat_map(|ip| matcher.match_ip(*ip, &ctx).matches);
+        let mut blocks = by_name
+            .chain(by_address)
+            .filter_map(|h| patterns.get(h.rule).copied());
+        match blocks.find(|&b| pairs.meets(u.exception, b)) {
+            Some(b) => c.add(CancelKind::Exception, u.exception, b, true),
+            None => left.push(u),
+        }
+    }
+    Ok(left)
 }
 
 /// The names above `key` (a reversed name).
@@ -3102,6 +3225,138 @@ mod tests {
         }
     }
 
+    /// What the look at own names finds with `most` steps and no work: the exceptions met, what it had too
+    /// much of, and the steps it took.
+    fn own_names_with(lines: &[String], most: u64) -> (Vec<usize>, Option<OwnNamesCut>, u64) {
+        let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(r.len(), lines.len());
+        let limits = ScanLimits {
+            work: 0,
+            own_names: most,
+            ..ScanLimits::default()
+        };
+        let c = left_out_exceptions_within(&r, &vec![(); r.len()], limits);
+        let exceptions = r.iter().filter(|r| r.is_exception()).count();
+        assert!(c.capped);
+        assert_eq!(c.cancellers.len(), exceptions, "each is listed");
+        assert!(c.cancellers.iter().all(|c| c.proven == c.own_name));
+        let own = c.cancellers.iter().filter(|c| c.own_name);
+        assert!(c.own_names_steps <= most);
+        (
+            own.map(|c| c.canceller).collect(),
+            c.own_names_cut,
+            c.own_names_steps,
+        )
+    }
+
+    fn steps_for(lines: &[String]) -> u64 {
+        let (_, cut, steps) = own_names_with(lines, DEFAULT_OWN_NAMES);
+        assert_eq!(cut, None);
+        steps
+    }
+
+    #[test]
+    fn the_look_at_patterns_has_a_limit() {
+        let mut lines: Vec<String> = (0..200).map(|i| format!("||a{i}*.example.com^")).collect();
+        lines.extend((0..10).map(|i| format!("@@||n{i}.example.com^$dnstype=A")));
+        lines.push("@@||z.corp.lan^".to_string());
+        lines.extend(["||corp.lan^|".to_string(), "@@||a1x.example.com^".to_string()]);
+        let steps = steps_for(&lines);
+        // 11 names, each on 200 patterns, and a few lookups.
+        assert!((11 * 200..13 * 200).contains(&steps), "{steps}");
+        let cut = OwnNamesCut {
+            exceptions: 12,
+            patterns: 200,
+        };
+        assert_eq!(own_names_with(&lines, steps), (vec![210, 212], None, steps));
+        assert_eq!(own_names_with(&lines, steps - 1).1, Some(cut));
+        // What needs no pattern is found without a step.
+        assert_eq!(own_names_with(&lines, 0), (vec![210], Some(cut), 0));
+
+        // Neither a text that is there already nor one that holds another name takes a step for each name.
+        let mut more = lines.clone();
+        more.extend((0..200).map(|i| format!("||a{i}*.example.com^$client=kid")));
+        more.extend((0..200).map(|i| format!("||a{i}*.example.org^")));
+        assert!(steps_for(&more) < steps + 500);
+        // One that differs from the names only where the index doesn't look does.
+        let long = "a".repeat(40);
+        let mut same_start: Vec<String> = (0..200).map(|i| format!("||{long}{i}*.example.com^")).collect();
+        same_start.extend((0..10).map(|i| format!("@@||{long}-{i}.example.com^")));
+        assert!(steps_for(&same_start) >= 10 * 200);
+        // So does building a regular expression: by its size, and most for one that is too large.
+        let regex = |n: usize| {
+            let block = format!("/x[a-z]{{0,{n}}}y/");
+            steps_for(&[block, "@@||n.example.com^".to_string()])
+        };
+        let (small, large) = (regex(1), regex(1_000));
+        assert!(small > 500 && large > 5 * small, "{small} {large}");
+        let too_large = steps_for(&[r"/^z\pL{1000}$/".to_string(), "@@||n.example.com^".to_string()]);
+        assert!(too_large > 20_000, "{too_large}");
+        // Not a wildcard, which has nothing to build, long or not.
+        let long = format!("||z*{}.net^", "x".repeat(1_100));
+        assert!(steps_for(&[long, "@@||n.example.com^".to_string()]) < 100);
+        // And an address.
+        let mut addresses: Vec<String> = (0..200).map(|i| format!("/^2001:dc?{i}:/")).collect();
+        let few = steps_for(&[&addresses[..], &["@@||n.example.com^".into()]].concat());
+        addresses.extend((1..=10).map(|i| format!("@@2001:db8::{i:x}")));
+        let more = steps_for(&addresses);
+        assert!(more >= few + 9 * 200, "{few} {more}");
+    }
+
+    /// Patterns that need more than one matcher are looked at once each, and all of them.
+    #[test]
+    fn a_pattern_that_waits_for_the_next_matcher_is_looked_at_once() {
+        let mut lines: Vec<String> = (0..60)
+            .map(|i| format!("/x?[ab]{{900}}[a-z0-9]{{0,900}}{i}y/"))
+            .collect();
+        let r = rules(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let m = crate::matcher::BundleMatcher::new(crate::matcher::BundlePurpose::Block, r);
+        assert!(!m.patterns_over_budget().is_empty());
+        lines.extend((0..5).map(|i| format!("@@||n{i}.example.com^")));
+        let five = steps_for(&lines);
+        lines.extend((5..25).map(|i| format!("@@||n{i}.example.com^")));
+        let more = steps_for(&lines) - five;
+        assert!((20 * 60..20 * 60 + 20 * 100).contains(&more), "{more}");
+        // The last pattern is met too.
+        lines.extend(["/^last/".to_string(), "@@||last.example.com^".to_string()]);
+        assert_eq!(own_names_with(&lines, DEFAULT_OWN_NAMES).0, [86]);
+    }
+
+    /// No exception takes a step that no pattern can count for.
+    #[test]
+    fn a_look_that_finds_nothing_is_spared() {
+        let r = rules(&["||n*.example.com^$dnstype=AAAA", "@@||n1.example.com^$dnstype=A"]);
+        let none = ScanLimits {
+            work: 0,
+            own_names: 0,
+            ..ScanLimits::default()
+        };
+        let feeds = |feeds: [u8; 2]| cross_feed_cancellations_within(&r, &feeds, none).own_names_cut;
+        assert_eq!(
+            left_out_exceptions_within(&r, &[(), ()], none).own_names_cut,
+            None
+        );
+        assert!(feeds([1, 2]).is_some());
+        assert_eq!(feeds([1, 1]), None);
+        // Nor does a scan with work enough.
+        let r = rules(&["||n*.example.com^", "@@||n1.example.com^"]);
+        let full = ScanLimits {
+            own_names: 0,
+            ..ScanLimits::default()
+        };
+        assert_eq!(
+            left_out_exceptions_within(&r, &[(), ()], full).own_names_cut,
+            None
+        );
+    }
+
+    /// `/*` is kept as the text `^`, but matches every name, and `^` none.
+    #[test]
+    fn a_pattern_that_matches_nothing_stands_for_no_other() {
+        let lines = ["^$dnstype=A", "/*$dnstype=A", "@@||n.example.com^$client=kid"].map(String::from);
+        assert_eq!(own_names_with(&lines, DEFAULT_OWN_NAMES).0, [2]);
+    }
+
     /// However many blocks one name has, an exception is compared with a few.
     #[test]
     fn few_blocks_are_kept_at_a_name() {
@@ -3123,13 +3378,8 @@ mod tests {
             relation: Relation::LeftOut,
         };
         let mut place = Vec::new();
-        let form = Form {
-            exact: true,
-            subs: true,
-            keyed: true,
-        };
         for i in 0..r.len() {
-            keep(&pairs, &mut place, i, form);
+            keep(&pairs, &mut place, i, Form::ANY);
         }
         assert_eq!(place.len(), 1);
         assert_eq!(place[0].kept.len(), names.len());

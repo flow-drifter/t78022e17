@@ -11,14 +11,16 @@
 //!
 //! The check reads the file as its run would, for each block bundle that lists the feed, with the
 //! rule types that bundle takes. It refuses what the scan proves, and a file with exceptions too
-//! large to check. Left to the build's report: what a scan its work limit stops did not get to (it
-//! still checks each exception's own name), and the rules an aggregating feed keeps from earlier
-//! files.
+//! large to check. Left to the build's report: what a scan its work limit stops did not get to, and the
+//! rules an aggregating feed keeps from earlier files. Such a scan still checks each exception's own
+//! name; a file with too many exceptions and wildcard blocks for that is refused.
 
 use std::collections::HashSet;
 use std::io::BufRead;
 
-use picket_rules::badfilter::{BadfilterEffect, ScanLimits, left_out_exceptions_within, resolve};
+use picket_rules::badfilter::{
+    BadfilterEffect, DEFAULT_KEPT_BYTES, DEFAULT_OWN_NAMES, ScanLimits, left_out_exceptions_within, resolve,
+};
 use picket_rules::exclusion::{
     LocalExceptions, Reach, Unsupported, exempt_addresses, is_local_exception, unsupported_cause,
 };
@@ -34,6 +36,11 @@ use crate::config::validate::{Issue, Severity};
 pub const MAX_CHECKED_RULES: usize = 500_000;
 /// Work of one scan (one to two seconds of CPU). A list of 208,624 lines needs 234 million.
 const WORK: u64 = 500_000_000;
+const LIMITS: ScanLimits = ScanLimits {
+    work: WORK,
+    own_names: DEFAULT_OWN_NAMES,
+    kept_bytes: DEFAULT_KEPT_BYTES,
+};
 /// Exceptions one refusal names.
 const NAMED: usize = 5;
 /// Bytes of a rule's text a refusal shows.
@@ -77,15 +84,15 @@ pub fn left_out<R: BufRead>(
     params: &IngestParams,
     types: &[RuleType],
 ) -> std::io::Result<Result<Vec<LeftOut>, String>> {
-    left_out_within(open, params, types, WORK)
+    left_out_within(open, params, types, LIMITS)
 }
 
-/// [`left_out`], its scan within `work`.
+/// [`left_out`], its scan within `limits`.
 fn left_out_within<R: BufRead>(
     open: impl Fn() -> std::io::Result<R>,
     params: &IngestParams,
     types: &[RuleType],
-    work: u64,
+    limits: ScanLimits,
 ) -> std::io::Result<Result<Vec<LeftOut>, String>> {
     let cfg = super::ingest::parse_config(params, jiff::Timestamp::UNIX_EPOCH);
     let policy = params.policy();
@@ -134,12 +141,12 @@ fn left_out_within<R: BufRead>(
             "the file has more than {MAX_LOCAL_EXCEPTIONS} exceptions, so none would apply. Put them in an allow bundle"
         )));
     }
-    Ok(Ok(find(rules, &lines, work)))
+    Ok(find(rules, &lines, limits))
 }
 
-/// The refusals among `rules`, each at its place in `lines`. The rules are moved, never copied: a
-/// large list's take hundreds of bytes each.
-fn find(rules: Vec<Rule>, lines: &[(u64, String)], work: u64) -> Vec<LeftOut> {
+/// The refusals among `rules`, each at its place in `lines`, or why the rules can't be checked. The rules
+/// are moved, never copied: a large list's take hundreds of bytes each.
+fn find(rules: Vec<Rule>, lines: &[(u64, String)], limits: ScanLimits) -> Result<Vec<LeftOut>, String> {
     let effects = resolve(&rules);
     let index = LocalExceptions::of(rules.iter().zip(&effects));
     // The rules no `$badfilter` cancels, and the line of each.
@@ -168,14 +175,7 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)], work: u64) -> Vec<LeftOut> {
             block,
         })
     };
-    let report = left_out_exceptions_within(
-        &kept,
-        &vec![(); kept.len()],
-        ScanLimits {
-            work,
-            ..ScanLimits::default()
-        },
-    );
+    let report = left_out_exceptions_within(&kept, &vec![(); kept.len()], limits);
     let mut out: Vec<LeftOut> = report
         .cancellers
         .iter()
@@ -205,9 +205,15 @@ fn find(rules: Vec<Rule>, lines: &[(u64, String)], work: u64) -> Vec<LeftOut> {
             out.extend(pair(e, b, Unsupported::TooMany));
         }
     }
+    if let Some(cut) = report.own_names_cut.filter(|_| out.is_empty()) {
+        return Err(format!(
+            "the file has {} exceptions and {} blocks with a wildcard, a regular expression or an open end, too many to check them against each other. Split the file, or use fewer of either",
+            cut.exceptions, cut.patterns
+        ));
+    }
     out.sort_by_key(|l| l.line);
     out.truncate(NAMED);
-    out
+    Ok(out)
 }
 
 /// The rule types each block bundle takes from `feed`, once per different set.
@@ -314,13 +320,17 @@ mod tests {
     }
 
     fn checked_within(text: &str, work: u64) -> Result<Vec<LeftOut>, String> {
+        checked_with(text, ScanLimits { work, ..LIMITS })
+    }
+
+    fn checked_with(text: &str, limits: ScanLimits) -> Result<Vec<LeftOut>, String> {
         let def = FeedDef {
             format: FeedFormat::Adblock,
             ..FeedDef::default()
         };
         let params = IngestParams::of(&def);
         let types = [RuleType::Dns, RuleType::Ip];
-        left_out_within(|| Ok(text.as_bytes()), &params, &types, work).unwrap()
+        left_out_within(|| Ok(text.as_bytes()), &params, &types, limits).unwrap()
     }
 
     #[test]
@@ -415,6 +425,49 @@ mod tests {
                 assert_eq!(found, want, "{work}: {text}");
             }
         }
+    }
+
+    /// A file is refused as too large to check only where the look at own names can't finish.
+    #[test]
+    fn refuses_more_names_and_wildcards_than_it_can_look_at() {
+        let mut text = String::from("||own.lan^|\n");
+        for i in 0..200 {
+            text.push_str(&format!("||a{i}*.example.com^\n"));
+        }
+        for i in 0..10 {
+            text.push_str(&format!("@@||n{i}.example.com^\n"));
+        }
+        let within = |text: &str, work, own_names| {
+            let limits = ScanLimits {
+                work,
+                own_names,
+                ..LIMITS
+            };
+            checked_with(text, limits)
+        };
+        // The fewest steps that are enough for it.
+        let (mut few, mut enough) = (0, 100_000);
+        while few < enough {
+            let most = u64::midpoint(few, enough);
+            if within(&text, 0, most).is_err() {
+                few = most + 1;
+            } else {
+                enough = most;
+            }
+        }
+        assert!((2_000..4_000).contains(&enough), "{enough}");
+        assert_eq!(within(&text, 0, enough), Ok(Vec::new()));
+        let refused = within(&text, 0, enough - 1).unwrap_err();
+        assert!(
+            refused.contains("10 exceptions and 200 blocks") && refused.contains("Split the file"),
+            "{refused}"
+        );
+        // The scan itself has no such limit.
+        assert_eq!(within(&text, WORK, 0), Ok(Vec::new()));
+        // What it did find is said, not that it couldn't look at all.
+        let blocked = format!("{text}@@||a.own.lan^\n");
+        let l = within(&blocked, 0, 0).unwrap();
+        assert_eq!((l[0].line, l[0].block_line), (212, 1), "{l:?}");
     }
 
     #[test]
