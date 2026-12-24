@@ -620,7 +620,7 @@ export function withSystem(inner: Inner): Inner {
               const parsed = hasOverride ? parseCoreDuration(delays[entry.kind] ?? "") : null;
               let effective_s: number | null = null;
               if (entry.delay.applicable) {
-                effective_s = parsed !== null ? parsed : (entry.delay.default_s ?? null);
+                effective_s = parsed ?? entry.delay.default_s ?? null;
               }
               let boundary = entry.boundary;
               if (entry.kind === "core_disk_low" && boundary) {

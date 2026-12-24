@@ -16,6 +16,7 @@
 //! It deletes only fixed names and what the edge's settings name, and there only a directory that
 //! belongs to Picket's account and holds no mount.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::accounts::{self, HELPER_GID, HELPER_UID, PICKET, PICKET_GID, PICKET_HELPER, PICKET_UID};
@@ -219,8 +220,7 @@ impl Found {
         let settings = load_settings(root, &LAYOUT, sys, Purpose::Units, None)?;
         let mounts = hostinfo::parse_mountinfo(&sys.mountinfo().context("can't read the mount table")?);
         let mut tree = |path: &Path, uid: u32| -> Result<Option<Tree>> {
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
-            else {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(OsStr::to_str)) else {
                 return Ok(None);
             };
             let parent = match fsx::resolve_dir(root, parent) {

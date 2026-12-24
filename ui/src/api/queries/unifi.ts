@@ -18,6 +18,9 @@ import { hasPendingUnifiWrites, isWritePendingCompleteRead } from "@/features/un
 import { grantAllow, revokeAllow } from "./edges";
 import { qk } from "./keys";
 
+type TempAllowsState = "active" | "all" | "recent";
+type AllowGrantState = "requested" | "made" | "refused" | "expired" | "revoked";
+
 export interface UnifiStatusView {
   edges: UnifiEdgeStatus[];
 }
@@ -280,7 +283,7 @@ export function useUnifiProfileUsage(
 }
 
 function tempAllowsPageQuery(
-  state: "active" | "all" | "recent" | undefined,
+  state: TempAllowsState | undefined,
   edge: string | undefined,
   device: string | undefined,
   cursor?: string,
@@ -295,7 +298,7 @@ function tempAllowsPageQuery(
 }
 
 function tempAllowsOptions(
-  params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
+  params: { state?: TempAllowsState; edge?: string; device?: string } = {},
   opts: { enabled?: boolean } = {},
 ) {
   const { state, edge, device } = params;
@@ -315,14 +318,14 @@ function tempAllowsOptions(
 }
 
 export function useTempAllowsResult(
-  params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
+  params: { state?: TempAllowsState; edge?: string; device?: string } = {},
   opts: { enabled?: boolean } = {},
 ) {
   return useQuery(tempAllowsOptions(params, opts));
 }
 
 export function useTempAllows(
-  params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
+  params: { state?: TempAllowsState; edge?: string; device?: string } = {},
   opts: { enabled?: boolean } = {},
 ) {
   return useQuery({ ...tempAllowsOptions(params, opts), select: (result) => result.items });
@@ -331,7 +334,7 @@ export function useTempAllows(
 function allowGrantsPageQuery(
   edge: string | undefined,
   record: string | undefined,
-  state: "requested" | "made" | "refused" | "expired" | "revoked" | undefined,
+  state: AllowGrantState | undefined,
   cursor?: string,
 ) {
   return {
@@ -346,7 +349,7 @@ function allowGrantsPageQuery(
 function allowGrantsQueryKey(
   edge: string | undefined,
   record: string | undefined,
-  state: "requested" | "made" | "refused" | "expired" | "revoked" | undefined,
+  state: AllowGrantState | undefined,
 ) {
   return qk.allowGrants(
     record
@@ -359,7 +362,7 @@ function allowGrantsOptions(
   params: {
     edge?: string;
     record?: string;
-    state?: "requested" | "made" | "refused" | "expired" | "revoked";
+    state?: AllowGrantState;
   } = {},
   opts: { enabled?: boolean } = {},
 ) {
@@ -383,7 +386,7 @@ export function useAllowGrantsResult(
   params: {
     edge?: string;
     record?: string;
-    state?: "requested" | "made" | "refused" | "expired" | "revoked";
+    state?: AllowGrantState;
   } = {},
   opts: { enabled?: boolean } = {},
 ) {
@@ -394,7 +397,7 @@ export function useAllowGrants(
   params: {
     edge?: string;
     record?: string;
-    state?: "requested" | "made" | "refused" | "expired" | "revoked";
+    state?: AllowGrantState;
   } = {},
   opts: { enabled?: boolean } = {},
 ) {

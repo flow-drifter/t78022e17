@@ -191,10 +191,10 @@ async function poll<R>(what: string, fn: () => Promise<R>, timeoutMs: number): P
 }
 
 /** Installs the observer's listeners (runs in the observer page). */
-function observe(): boolean {
+function observe(): void {
   const g = globalThis as unknown as ExtGlobal;
   if (g.picketNav !== undefined) {
-    return true;
+    return;
   }
   const nav: NavEvent[] = [];
   g.picketNav = nav;
@@ -213,7 +213,6 @@ function observe(): boolean {
       { urls: ['<all_urls>'] },
     );
   }
-  return true;
 }
 
 function navLog(): NavEvent[] {
@@ -360,7 +359,7 @@ class ChromiumSession implements Session {
       // The full version (the user agent string gives only the major one).
       const version = await worker.evaluate(async () => {
         const ua = (navigator as unknown as { userAgentData?: { getHighEntropyValues(h: string[]): Promise<{ uaFullVersion?: string }> } }).userAgentData;
-        return (await ua?.getHighEntropyValues(['uaFullVersion']))?.uaFullVersion ?? navigator.userAgent.replace(/^.*Chrome\/(\S+).*$/, '$1');
+        return (await ua?.getHighEntropyValues(['uaFullVersion']))?.uaFullVersion ?? /Chrome\/(\S+)/.exec(navigator.userAgent)?.[1] ?? navigator.userAgent;
       });
       return { ctx, id, version };
     } catch (e) {
