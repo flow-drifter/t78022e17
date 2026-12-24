@@ -57,74 +57,188 @@ fn exact_bytes_determine_the_offer_across_signing_keys() {
     }
 }
 
+/// One manifest format, so that every check runs against both.
+struct Kind {
+    doc: Vec<u8>,
+    comment: &'static str,
+    /// JSON pointer and name of each file entry.
+    files: &'static [(&'static str, &'static str)],
+    verify: fn(&[u8], &[u8], &[String], &str, &str) -> io::Result<blake3::Hash>,
+}
+
+fn kinds() -> [Kind; 2] {
+    [
+        Kind {
+            doc: generate(VERSION, ARCH, payload).unwrap(),
+            comment: COMMENT,
+            files: &[
+                ("/binaries/0", "picket-edge"),
+                ("/binaries/1", "picket-edge-helper"),
+                ("/binaries/2", "picket-edge-update"),
+            ],
+            verify: |doc, sig, keys, version, arch| {
+                Manifest::verify(doc, sig, keys, version, arch).map(|m| m.id())
+            },
+        },
+        Kind {
+            doc: generate_guard(VERSION, ARCH, || payload(GUARD_BINARY)).unwrap(),
+            comment: "picket-unifi-guard-manifest 1.2.3 aarch64",
+            files: &[("/binary", "picket-unifi-guard")],
+            verify: |doc, sig, keys, version, arch| {
+                GuardManifest::verify(doc, sig, keys, version, arch).map(|m| m.id())
+            },
+        },
+    ]
+}
+
+fn keypair() -> KeyPair {
+    KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap()
+}
+
 #[test]
 fn verify_bytes_and_signature_before_parsing_or_trusting_target() {
-    let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
-    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
-    let doc = generate(VERSION, ARCH, payload).unwrap();
-    let sig = sign(&keys, &doc, COMMENT);
-    let check = |doc: &[u8], sig: &str, keys: &[String], version: &str, arch: &str| {
-        assert!(Manifest::verify(doc, sig.as_bytes(), keys, version, arch).is_err());
-    };
-    check(&doc, &sig, &[], VERSION, ARCH);
-    check(&doc, &sig, &[other.pk.to_base64()], VERSION, ARCH);
+    let (keys, other) = (keypair(), keypair());
     let trusted = [keys.pk.to_base64()];
-    let mut modified = doc.clone();
-    modified.push(b' ');
-    check(&modified, &sig, &trusted, VERSION, ARCH);
-    check(&doc, "bad signature", &trusted, VERSION, ARCH);
-    check(&doc, &sig, &trusted, "1.2.4", ARCH);
-    check(&doc, &sig, &trusted, VERSION, "x86_64");
-    for comment in ["picket-edge 1.2.3 aarch64", "picket-edge-manifest 1.2.4 aarch64"] {
-        check(&doc, &sign(&keys, &doc, comment), &trusted, VERSION, ARCH);
-    }
-    let err = Manifest::verify(&b"{"[..], sig.as_bytes(), &trusted, VERSION, ARCH)
-        .err()
+    for kind in kinds() {
+        let doc = &kind.doc;
+        let sig = sign(&keys, doc, kind.comment);
+        let verify = |doc: &[u8], sig: &str, keys: &[String], version: &str, arch: &str| {
+            (kind.verify)(doc, sig.as_bytes(), keys, version, arch)
+        };
+        assert_eq!(
+            verify(doc, &sig, &trusted, VERSION, ARCH).unwrap(),
+            blake3::hash(doc)
+        );
+        let reject = |doc: &[u8], sig: &str, keys: &[String], version: &str, arch: &str| {
+            assert!(verify(doc, sig, keys, version, arch).is_err(), "{}", kind.comment);
+        };
+        reject(doc, &sig, &[], VERSION, ARCH);
+        reject(doc, &sig, &[other.pk.to_base64()], VERSION, ARCH);
+        let mut modified = doc.clone();
+        modified.push(b' ');
+        reject(&modified, &sig, &trusted, VERSION, ARCH);
+        reject(doc, "bad signature", &trusted, VERSION, ARCH);
+        assert!((kind.verify)(doc, &[0xff], &trusted, VERSION, ARCH).is_err());
+        for version in ["1.2.4", "1.2", "../1.2.3", "1.2.99999999999999999999"] {
+            reject(doc, &sig, &trusted, version, ARCH);
+        }
+        for arch in ["x86_64", "arm64"] {
+            reject(doc, &sig, &trusted, VERSION, arch);
+        }
+        // Each format has its own trusted comment, and the archive another.
+        for comment in [
+            "picket-edge-manifest 1.2.3 aarch64",
+            "picket-unifi-guard-manifest 1.2.3 aarch64",
+            "picket-edge 1.2.3 aarch64",
+            "picket-edge-manifest 1.2.4 aarch64",
+            "picket-unifi-guard-manifest 1.2.4 aarch64",
+            "picket-edge-manifest 1.2.3 x86_64",
+            "picket-unifi-guard-manifest 1.2.3 x86_64",
+        ] {
+            let result = verify(doc, &sign(&keys, doc, comment), &trusted, VERSION, ARCH);
+            assert_eq!(result.is_ok(), comment == kind.comment, "{comment}");
+        }
+        let err = verify(b"{", &sig, &trusted, VERSION, ARCH).unwrap_err();
+        assert!(err.to_string().contains("signature"));
+
+        // Oversized input is refused even when the signature covers it.
+        let mut padded = doc.clone();
+        padded.resize(usize::try_from(MAX_MANIFEST).unwrap(), b' ');
+        verify(
+            &padded,
+            &sign(&keys, &padded, kind.comment),
+            &trusted,
+            VERSION,
+            ARCH,
+        )
         .unwrap();
-    assert!(err.to_string().contains("signature"));
+        padded.push(b' ');
+        reject(
+            &padded,
+            &sign(&keys, &padded, kind.comment),
+            &trusted,
+            VERSION,
+            ARCH,
+        );
+        let mut long = sig.clone();
+        long.push_str(&"\n".repeat(usize::try_from(MAX_SIGNATURE).unwrap()));
+        let err = verify(doc, &long, &trusted, VERSION, ARCH).unwrap_err();
+        assert!(err.to_string().contains("oversized"), "{err}");
+    }
+}
+
+#[test]
+fn a_manifest_of_the_other_format_is_rejected_under_either_comment() {
+    let keys = keypair();
+    let trusted = [keys.pk.to_base64()];
+    let [edge, guard] = kinds();
+    for (kind, doc) in [(&edge, &guard.doc), (&guard, &edge.doc)] {
+        for comment in [edge.comment, guard.comment] {
+            let sig = sign(&keys, doc, comment);
+            assert!((kind.verify)(doc, sig.as_bytes(), &trusted, VERSION, ARCH).is_err());
+        }
+    }
 }
 
 #[test]
 fn signed_but_invalid_documents_are_rejected() {
-    let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
-    let doc = generate(VERSION, ARCH, payload).unwrap();
-    let original: Value = serde_json::from_slice(&doc).unwrap();
-    let reject = |doc: Value| {
-        assert!(
-            signed(&keys, &serde_json::to_vec(&doc).unwrap()).is_err(),
-            "{doc}"
-        );
-    };
-    for (path, bad) in [
-        ("/format", json!(2)),
-        ("/version", json!("1.2.4")),
-        ("/arch", json!("x86_64")),
-        ("/binaries/0/name", json!("../picket-edge")),
-        ("/binaries/2/name", json!("picket-edge-helper")),
-        ("/binaries/2/size", json!(0)),
-        ("/binaries/0/size", json!(MAX_BINARY + 1)),
-        ("/binaries/1/blake3", json!("z".repeat(64))),
-        ("/binaries/0/blake3", json!("00")),
-    ] {
-        let mut changed = original.clone();
-        *changed.pointer_mut(path).unwrap() = bad;
-        reject(changed);
+    let keys = keypair();
+    let trusted = [keys.pk.to_base64()];
+    for kind in kinds() {
+        let accepted = |bytes: &[u8]| {
+            let sig = sign(&keys, bytes, kind.comment);
+            (kind.verify)(bytes, sig.as_bytes(), &trusted, VERSION, ARCH).is_ok()
+        };
+        let original: Value = serde_json::from_slice(&kind.doc).unwrap();
+        assert!(accepted(&serde_json::to_vec(&original).unwrap()));
+        let reject = |path: &str, bad: Value| {
+            let mut changed = original.clone();
+            *changed.pointer_mut(path).unwrap() = bad;
+            assert!(!accepted(&serde_json::to_vec(&changed).unwrap()), "{changed}");
+        };
+        reject("/format", json!(2));
+        reject("/version", json!("1.2.4"));
+        reject("/arch", json!("x86_64"));
+        for (entry, name) in kind.files {
+            assert_eq!(original.pointer(entry).unwrap()["name"], *name);
+            for other in [
+                "picket-edge",
+                "picket-edge-helper",
+                "picket-edge-update",
+                "picket-unifi-guard",
+            ] {
+                if other != *name {
+                    reject(&format!("{entry}/name"), json!(other));
+                }
+            }
+            reject(&format!("{entry}/name"), json!(format!("../{name}")));
+            for size in [json!(0), json!(MAX_BINARY + 1), json!(-1)] {
+                reject(&format!("{entry}/size"), size);
+            }
+            for hash in ["z".repeat(64), "A".repeat(64), "0".repeat(63), "0".repeat(65)] {
+                reject(&format!("{entry}/blake3"), json!(hash));
+            }
+            let mut extra = original.pointer(entry).unwrap().clone();
+            extra["unexpected"] = json!(1);
+            reject(entry, extra);
+        }
+        let mut extra = original.clone();
+        extra["unexpected"] = json!(1);
+        assert!(!accepted(&serde_json::to_vec(&extra).unwrap()));
+        let duplicate = String::from_utf8(kind.doc.clone())
+            .unwrap()
+            .replacen('{', r#"{"format":1,"#, 1);
+        assert!(!accepted(duplicate.as_bytes()));
     }
-    let mut changed = original.clone();
-    changed["binaries"][0]["unexpected"] = json!(1);
-    reject(changed);
+    let original: Value = serde_json::from_slice(&generate(VERSION, ARCH, payload).unwrap()).unwrap();
     for count in [2, 4] {
         let mut changed = original.clone();
         changed["binaries"]
             .as_array_mut()
             .unwrap()
             .resize(count, original["binaries"][0].clone());
-        reject(changed);
+        assert!(signed(&keys, &serde_json::to_vec(&changed).unwrap()).is_err());
     }
-    let duplicate = String::from_utf8(doc)
-        .unwrap()
-        .replacen('{', r#"{"format":1,"#, 1);
-    assert!(signed(&keys, duplicate.as_bytes()).is_err());
 }
 
 #[test]
