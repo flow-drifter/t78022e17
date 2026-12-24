@@ -439,6 +439,16 @@ pub async fn reference_head(c: &Core, bundle: &str) -> Head {
     .head
 }
 
+/// Every rule of a view in bundle order. Each feed is one page, so it is read once: smaller pages read
+/// the whole feed again for each.
+pub fn rows_in_order(view: &View<'_>, db: &rusqlite::Connection) -> picket_core::entries::Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    for (feed, _) in view.feeds() {
+        rows.extend(view.order_page(db, feed, None, usize::MAX, &mut 0)?.0);
+    }
+    Ok(rows)
+}
+
 /// The bundle and its rules as its feeds stand now, in bundle order.
 pub async fn reference_rows(c: &Core, bundle: &str) -> (Spec, Vec<Row>) {
     let model = c.state.config.model().await.unwrap();
@@ -450,9 +460,7 @@ pub async fn reference_rows(c: &Core, bundle: &str) -> (Spec, Vec<Row>) {
         .read(move |db| {
             let snapshot = spec::snapshot(&entries, &spec);
             let view = View::new(&entries, &spec, &snapshot.runs);
-            let mut out = Vec::new();
-            let mut bad = 0u64;
-            view.for_each_in_order(db, &mut bad, |r| out.push(r.clone()))?;
+            let out = rows_in_order(&view, db)?;
             drop(view);
             Ok::<_, anyhow::Error>((spec, out))
         })
