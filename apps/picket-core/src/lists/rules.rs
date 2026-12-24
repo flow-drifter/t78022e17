@@ -203,15 +203,24 @@ fn not_modified_if_matched(headers: &HeaderMap, quoted: &str) -> Option<Response
 /// which is written once per version: how fast a client reads never holds a blocking thread, a
 /// database connection or its snapshot.
 pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response {
-    let Ok(model) = s.config.model().await else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    // Only the feeds are kept: a request may wait below, and each loads a model of its own.
+    let feeds = match s.config.model().await {
+        Ok(model) => model
+            .bundles
+            .get(bundle)
+            .map_or_else(Vec::new, |def| rules_feeds(def, &model)),
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };
-    let feeds = model
-        .bundles
-        .get(bundle)
-        .map_or_else(Vec::new, |def| rules_feeds(def, &model));
+    let nothing_to_serve = || {
+        // The file of a bundle that no longer has rules. While another is being written it stays,
+        // for a later request to remove.
+        if let Ok(mut files) = s.lists.rules_files.try_lock() {
+            files.remove(bundle);
+        }
+        StatusCode::NOT_FOUND.into_response()
+    };
     if feeds.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
+        return nothing_to_serve();
     }
 
     // Fast path: check O(feeds) cached signature metadata for 404 / 304 without reading rows.
@@ -223,7 +232,7 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     if metas.is_empty() {
-        return StatusCode::NOT_FOUND.into_response();
+        return nothing_to_serve();
     }
     let fast_etag = bundle_rules_etag(&metas);
     if let Some(r) = not_modified_if_matched(headers, &fast_etag) {
@@ -232,12 +241,6 @@ pub async fn get(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response
 
     // Waiting for another file to be written holds no thread or database connection.
     let mut files = s.lists.rules_files.clone().lock_owned().await;
-    files.retain(|b, _| {
-        model
-            .bundles
-            .get(b)
-            .is_some_and(|def| !rules_feeds(def, &model).is_empty())
-    });
     let staging = s.data_dir.join("staging");
     let id = bundle.to_string();
     // The read owns the lock: a client that goes away can't start a second write beside it.
