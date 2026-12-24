@@ -1971,7 +1971,8 @@ pub struct TopList {
 fn agg_table() -> Result<Connection> {
     let tmp = Connection::open("")?;
     tmp.execute_batch(
-        "CREATE TEMP TABLE agg(key TEXT PRIMARY KEY, n INTEGER NOT NULL, bundle TEXT, bn INTEGER NOT NULL DEFAULT 0);",
+        "CREATE TEMP TABLE agg(key TEXT NOT NULL, bundle TEXT NOT NULL, n INTEGER NOT NULL, blocks INTEGER NOT NULL,
+           PRIMARY KEY (key, bundle)) WITHOUT ROWID;",
     )?;
     Ok(tmp)
 }
@@ -2005,8 +2006,8 @@ fn aggregate_into(
     count_into(tmp, p, &clause, &args, key_expr)
 }
 
-/// Counts the records of one partition that `clause` keeps by `key_expr`, each with the bundle
-/// that decided most of them, and merges the counts into `tmp`'s `agg`.
+/// Counts the records of one partition that `clause` keeps, and the blocks among them, by
+/// `key_expr` and bundle (empty: none), and adds the counts to `tmp`'s `agg`.
 fn count_into(
     tmp: &Connection,
     p: &Partition,
@@ -2015,35 +2016,38 @@ fn count_into(
     key_expr: &str,
 ) -> Result<()> {
     let bundle_col = if p.has_column("events", "bundle") {
-        "bundle"
+        "coalesce(bundle, '')"
     } else {
-        "NULL"
+        "''"
     };
     let sql = format!(
-        "SELECT {key_expr} AS k, count(*), {bundle_col}, count({bundle_col}) FROM events e {clause} GROUP BY k, {bundle_col}"
+        "SELECT {key_expr} AS k, {bundle_col} AS b, count(*), sum(decision IS 'block') FROM events e {clause} GROUP BY k, b"
     );
     let mut st = p.conn.prepare(&sql)?;
     let mut rows = st.query(args)?;
     let mut ins = tmp.prepare_cached(
-        "INSERT INTO agg(key, n, bundle, bn) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(key) DO UPDATE SET n = n + excluded.n,
-           bundle = CASE WHEN excluded.bn > bn THEN excluded.bundle ELSE bundle END,
-           bn = max(bn, excluded.bn)",
+        "INSERT INTO agg(key, bundle, n, blocks) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(key, bundle) DO UPDATE SET n = n + excluded.n, blocks = blocks + excluded.blocks",
     )?;
     while let Some(r) = rows.next()? {
         let k: Option<String> = r.get(0)?;
         let Some(k) = k else { continue };
-        let n: i64 = r.get(1)?;
-        let b: Option<String> = r.get(2)?;
-        let bn: i64 = r.get(3)?;
-        ins.execute(params![k, n, b, bn])?;
+        let b: String = r.get(1)?;
+        let n: i64 = r.get(2)?;
+        let blocks: i64 = r.get(3)?;
+        ins.execute(params![k, b, n, blocks])?;
     }
     Ok(())
 }
 
-/// The top `limit` of `tmp`'s `agg`.
+/// The top `limit` of `tmp`'s `agg`, each with the bundle that decided most of its blocks.
 fn agg_top(tmp: &Connection, limit: usize) -> Result<Vec<TopItem>> {
-    let mut st = tmp.prepare("SELECT key, n, bundle FROM agg ORDER BY n DESC, key LIMIT ?1")?;
+    let mut st = tmp.prepare(
+        "SELECT key, total, (SELECT bundle FROM agg a WHERE a.key = t.key AND bundle <> '' AND blocks > 0
+                             ORDER BY blocks DESC, bundle LIMIT 1)
+         FROM (SELECT key, sum(n) AS total FROM agg GROUP BY key ORDER BY total DESC, key LIMIT ?1) t
+         ORDER BY total DESC, key",
+    )?;
     let v = st
         .query_map([limit], |r| {
             Ok(TopItem {
@@ -3874,6 +3878,48 @@ mod summary_tests {
         assert_eq!((s.queries, s.blocked), (1, 1));
         assert_eq!(line(&s, "block"), [(b + 60, 1.0)]);
         assert_eq!(top_blocked(&store, &sc), ["n6.example"]);
+    }
+
+    /// The bundle of a top item decided most of its blocks over the whole range, not in one hour.
+    #[test]
+    fn a_top_items_bundle_has_the_most_blocks_of_all_hours() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let base = hour_start(&Timestamp::from_second(1_800_000_000).unwrap());
+        for h in 0..6 {
+            let hour = base + SignedDuration::from_hours(h);
+            let p = store.open(&hour, true).unwrap().unwrap();
+            // `steady` blocks 10 an hour, `burst` 50 in one; `pass` allows more than either blocks.
+            let burst = if h == 3 { 50 } else { 0 };
+            for (bundle, decision, n) in [
+                (Some("steady"), "block", 10),
+                (Some("burst"), "block", burst),
+                (Some("pass"), "allow", 20),
+                (None, "allow", 30),
+            ] {
+                for i in 0..n {
+                    p.conn
+                        .execute(
+                            "INSERT INTO events(edge_id, boot, seq, ts, profile, qname, decision, bundle) VALUES ('e', ?1, ?2, ?3, 'p', 'a.example', ?4, ?5)",
+                            params![format!("{bundle:?}"), i, crate::util::ts(&hour), decision, bundle],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        let scope = Scope {
+            from: base,
+            to: base + SignedDuration::from_hours(6),
+            step_s: 3600,
+            edge: None,
+        };
+        let s = summary(&store, &Subject::Profile("p".into()), &scope, Vec::new())
+            .unwrap()
+            .0;
+        for (top, count) in [(&s.top, 410), (&s.top_blocked, 110)] {
+            assert_eq!(top.len(), 1);
+            assert_eq!((top[0].count, top[0].bundle.as_deref()), (count, Some("steady")));
+        }
     }
 
     /// The names `GET top?kind=blocked` lists for `sc`.

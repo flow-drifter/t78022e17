@@ -380,13 +380,16 @@ async fn each_answer_counts_once_across_block_rows() {
 /// another provider has stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_providers_newer_blocks_hide_no_other_providers_block() {
-    let s = Setup::with(
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(
         vec![named_provider("q9", json!({})), named_provider("q8", json!({}))],
         json!({"id": "kids", "name": "Kids", "traffic_alerts": {"lookup_providers": ["q9", "q8"]}}),
         by_name(),
+        Some(&time),
+        true,
     )
     .await;
-    let now = Timestamp::now();
+    let now = time.now();
     let at = |mins: i64| ts_at(now - jiff::SignedDuration::from_mins(mins));
     let mut blocks = vec![s.late("q8", "bad.hidden.example", "block", &at(60))];
     blocks.extend((1..=20).map(|m| s.late("q9", "bad.hidden.example", "block", &at(m))));

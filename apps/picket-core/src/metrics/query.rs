@@ -409,6 +409,31 @@ fn next_point_after(c: &Connection, id: i64, to_ms: i64) -> rusqlite::Result<Opt
         .optional()
 }
 
+/// The first value heartbeat series `id` of `edge` has after `to_ms`, from `table` (`columns` after
+/// its `ts`, read by `row`), with that heartbeat's boot and the time it covers from ([`covered`]).
+/// Heartbeats in between may lack the series.
+fn next_value_after<T>(
+    c: &Connection,
+    (table, columns): (&str, &str),
+    id: i64,
+    edge: &str,
+    to_ms: i64,
+    row: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<(i64, T)>,
+) -> rusqlite::Result<Option<(i64, T, String, i64)>> {
+    c.prepare_cached(&format!(
+        "SELECT v.ts, {columns}, s.boot, coalesce(
+           (SELECT b.ts FROM samples b WHERE b.edge_id = s.edge_id AND b.boot = s.boot AND b.ts < s.ts
+            ORDER BY b.ts DESC LIMIT 1), s.ts - s.up_ms) AS covers
+         FROM {table} v JOIN samples s ON s.edge_id = ?2 AND s.ts = v.ts
+         WHERE v.series_id = ?1 AND v.ts > ?3 ORDER BY v.ts LIMIT 1"
+    ))?
+    .query_row(params![id, edge, to_ms], |r| {
+        let (ts, v) = row(r)?;
+        Ok((ts, v, r.get("boot")?, r.get("covers")?))
+    })
+    .optional()
+}
+
 /// The time a sample value at `ts` covers: from the previous strictly earlier sample of the same
 /// boot, or from the process start for a boot's first sample.
 fn covered(samples: &[(i64, String, i64)], ts: i64) -> Option<(i64, String)> {
@@ -463,7 +488,8 @@ fn core_cpu_spans(c: &Connection, kind: Kind, id: i64, grid: Grid) -> rusqlite::
 /// The spans one heartbeat series of one edge adds. A running total's count is its difference
 /// from the series' previous value of the same boot (its own baseline before the window),
 /// covering the time since that value; with none in the boot it counts from 0 over the time the
-/// heartbeat covers (api.md §3 Running totals).
+/// heartbeat covers. The value that covers the window's end comes after it: a gauge's from the edge's
+/// next heartbeat, a total's the series' own next one.
 fn heartbeat_spans(
     c: &Connection,
     kind: Kind,
@@ -473,11 +499,16 @@ fn heartbeat_spans(
 ) -> rusqlite::Result<Vec<Span>> {
     let from = grid.start_ms;
     let to = grid.end_ms();
-    let smp = samples(c, edge, from, to)?;
+    let mut smp = samples(c, edge, from, to)?;
     let mut spans = Vec::new();
     match kind {
         Kind::Gauge => {
-            for (ts, v) in in_window_points(c, id, from, to)? {
+            let mut pts = in_window_points(c, id, from, to)?;
+            if let Some(after) = next_sample_after(c, edge, to)? {
+                pts.extend(next_point_after(c, id, to)?.filter(|p| p.0 == after.0));
+                smp.push(after);
+            }
+            for (ts, v) in pts {
                 let Some((start, _)) = covered(&smp, ts) else {
                     continue;
                 };
@@ -490,10 +521,14 @@ fn heartbeat_spans(
         }
         Kind::Counter => {
             let mut prev: Option<(i64, f64, String)> = baseline_point(c, id, edge, from)?;
-            for (ts, v) in in_window_points(c, id, from, to)? {
-                let Some((covers, boot)) = covered(&smp, ts) else {
-                    continue;
-                };
+            let mut vals: Vec<(i64, f64, String, i64)> = in_window_points(c, id, from, to)?
+                .into_iter()
+                .filter_map(|(ts, v)| covered(&smp, ts).map(|(covers, boot)| (ts, v, boot, covers)))
+                .collect();
+            vals.extend(next_value_after(c, ("points", "v.value"), id, edge, to, |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?);
+            for (ts, v, boot, covers) in vals {
                 let (start, count) = match prev.as_ref().filter(|p| p.2 == boot) {
                     Some((pts, pv, _)) => (*pts, (v - pv).max(0.0)),
                     None => (covers, v),
@@ -508,10 +543,19 @@ fn heartbeat_spans(
         }
         Kind::Histogram => {
             let mut prev: Option<(i64, Histogram, String)> = baseline_hist(c, id, edge, from)?;
-            for (ts, h) in in_window_hists(c, id, from, to)? {
-                let Some((covers, boot)) = covered(&smp, ts) else {
-                    continue;
-                };
+            let mut vals: Vec<(i64, Histogram, String, i64)> = in_window_hists(c, id, from, to)?
+                .into_iter()
+                .filter_map(|(ts, h)| covered(&smp, ts).map(|(covers, boot)| (ts, h, boot, covers)))
+                .collect();
+            vals.extend(next_value_after(
+                c,
+                ("histograms", "v.buckets, v.sum, v.count"),
+                id,
+                edge,
+                to,
+                hist_row,
+            )?);
+            for (ts, h, boot, covers) in vals {
                 let (start, d) = match prev.as_ref().filter(|p| p.2 == boot) {
                     Some((pts, ph, _)) => (*pts, h.delta(ph)),
                     None => (covers, h.clone()),
@@ -965,6 +1009,7 @@ pub fn edge_upstream_window_totals(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn series_names() {
@@ -1115,6 +1160,121 @@ mod tests {
         assert!((1150.0..=1210.0).contains(&queries), "queries {queries}");
         let rejects = total(&chart("fw.rejects"));
         assert!((1150.0..=1210.0).contains(&rejects), "fw.rejects {rejects}");
+    }
+
+    /// A chart of a past range counts up to its end: the value covering the end is in a heartbeat
+    /// after it, which may lack the series.
+    #[test]
+    fn a_past_range_reads_the_values_that_cover_its_end() {
+        let (_d, c) = metrics_db();
+        let t0 = 1_799_999_940_000i64;
+        let beat = |edge: &str, s: i64, boot: &str, up_s: i64| {
+            c.execute(
+                "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![edge, t0 + s * 1000, boot, up_s * 1000],
+            )
+            .unwrap();
+        };
+        let new_series = |edge: &str, name: &str| {
+            c.execute(
+                "INSERT INTO series(name, labels_json) VALUES (?1, ?2)",
+                params![name, json!({ "edge": edge }).to_string()],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let point = |id: i64, s: i64, v: f64| {
+            c.execute(
+                "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                params![id, t0 + s * 1000, v],
+            )
+            .unwrap();
+        };
+        let hist = |id: i64, s: i64, n: u64| {
+            let mut buckets = vec![0u64; picket_api::histogram::BUCKETS];
+            buckets[3] = n;
+            c.execute(
+                "INSERT INTO histograms(series_id, ts, buckets, sum, count) VALUES (?1, ?2, ?3, 0, ?4)",
+                params![
+                    id,
+                    t0 + s * 1000,
+                    serde_json::to_string(&buckets).unwrap(),
+                    crate::util::sat_i64(n)
+                ],
+            )
+            .unwrap();
+        };
+        let points = |edge: &str, name: &str| -> Vec<Option<f64>> {
+            let kind = kind_of(name).unwrap();
+            let id = find_series_id(&c, name, &Labels::from([("edge".into(), edge.into())]))
+                .unwrap()
+                .unwrap();
+            let grid = Grid::of(ChartSpan::range(t0, t0 + 120_000, 60));
+            let mut acc = Acc::new(grid.n);
+            for s in heartbeat_spans(&c, kind, id, edge, grid).unwrap() {
+                acc.add(&grid, &s);
+            }
+            match kind {
+                Kind::Gauge => acc.gauge_values(),
+                Kind::Histogram => acc
+                    .hists
+                    .iter()
+                    .map(|h| h.as_ref().map(|h| h.iter().sum()))
+                    .collect(),
+                _ => acc.counts,
+            }
+        };
+
+        // The range is 0 s to 120 s in two steps. e1's heartbeat at 150 s has only the gauge, the
+        // one at 180 s all three.
+        for s in [0, 60, 90, 150, 180] {
+            beat("e1", s, "b1", 1000 + s);
+        }
+        let (q, l, g) = (
+            new_series("e1", "queries"),
+            new_series("e1", "latency_us"),
+            new_series("e1", "rss"),
+        );
+        for (s, v) in [(0, 0), (60, 60), (90, 90), (180, 180)] {
+            point(q, s, v as f64);
+            hist(l, s, v);
+        }
+        for (s, v) in [(0, 5.0), (60, 5.0), (90, 5.0), (150, 7.0), (180, 100.0)] {
+            point(g, s, v);
+        }
+        assert_eq!(points("e1", "queries"), [Some(60.0), Some(60.0)]);
+        assert_eq!(points("e1", "latency_us"), [Some(60.0), Some(60.0)]);
+        assert_eq!(points("e1", "rss"), [Some(5.0), Some(6.0)]);
+
+        // A gauge the next heartbeat lacks says nothing of the end; a later one's isn't it.
+        let g = new_series("e1", "cgroup_mem.helper_rss");
+        point(g, 60, 5.0);
+        point(g, 180, 9.0);
+        assert_eq!(points("e1", "cgroup_mem.helper_rss"), [Some(5.0), None]);
+
+        // e2 is cut off from 60 s to 240 s: its counts are spread over that time.
+        beat("e2", 0, "b1", 1000);
+        beat("e2", 60, "b1", 1060);
+        beat("e2", 240, "b1", 1240);
+        let q = new_series("e2", "queries");
+        for (s, v) in [(0, 0.0), (60, 60.0), (240, 240.0)] {
+            point(q, s, v);
+        }
+        assert_eq!(points("e2", "queries"), [Some(60.0), Some(60.0)]);
+
+        // e3 restarted at 90 s: its next value counts from the new boot's start. A series that is
+        // new only after the range adds nothing to it.
+        beat("e3", 0, "b1", 1000);
+        beat("e3", 60, "b1", 1060);
+        beat("e3", 150, "b2", 60);
+        beat("e3", 180, "b2", 90);
+        let (q, r) = (new_series("e3", "queries"), new_series("e3", "fw.rejects"));
+        for (s, v) in [(0, 0.0), (60, 60.0), (150, 60.0)] {
+            point(q, s, v);
+        }
+        point(r, 180, 50.0);
+        assert_eq!(points("e3", "queries"), [Some(60.0), Some(30.0)]);
+        assert_eq!(points("e3", "fw.rejects"), [None, None]);
     }
 
     #[test]

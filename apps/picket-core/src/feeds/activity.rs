@@ -9,7 +9,8 @@
 //!   `feeds_at.membership_complete` is false when one of the provider's feeds was deleted since
 //!   `from` (the journal says so).
 //! - **States:** `disabled` and `not_created` from the provider's change journal, `paused`
-//!   (reason `rate_limited`) from the checks a rate limit ended, to the instant it named.
+//!   (reason `rate_limited`) from the end of a check a rate limit ended, to the instant it
+//!   named or the next check.
 //!
 //! Every bucket of the range is listed, empty ones included; each drills down to
 //! `GET feed-providers/{id}/checks?from&to` and `GET feeds/{feed}/runs?from&to`.
@@ -166,11 +167,6 @@ async fn activity(
     let step = step_for(r.secs(), 60);
     let n = usize::try_from((r.secs() + step - 1) / step).unwrap_or(0).max(1);
     let (from_s, to_s) = (crate::util::ts(&r.from), crate::util::ts(&r.to));
-    // A rate limit that began before the range can still cover its start.
-    let pause_from = crate::util::ts(&crate::util::window_start(
-        r.from,
-        std::time::Duration::from_secs(24 * 3600),
-    ));
     let i = id.clone();
     type Rows = (
         Vec<(String, Option<i64>, bool, Option<String>)>,
@@ -183,12 +179,15 @@ async fn activity(
     let (checks, runs, journal, deleted, feeds, oldest): Rows = s
         .db
         .read(move |c| {
+            // The last check before the range too: a pause it began can cover the range's start.
             let mut st = c.prepare(
                 "SELECT t, duration_ms, ok, error FROM feed_provider_checks
-                 WHERE provider_id = ?1 AND t >= ?2 AND t < ?3 ORDER BY t LIMIT ?4",
+                 WHERE provider_id = ?1 AND t < ?3 AND t >= coalesce(
+                   (SELECT max(t) FROM feed_provider_checks WHERE provider_id = ?1 AND t < ?2), ?2)
+                 ORDER BY t LIMIT ?4",
             )?;
             let checks = st
-                .query_map(params![i, pause_from, to_s, crate::util::sat_i64(MAX_ROWS) + 1], |r| {
+                .query_map(params![i, from_s, to_s, crate::util::sat_i64(MAX_ROWS) + 1], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -247,7 +246,7 @@ async fn activity(
         .collect();
     let mut durations: Vec<Vec<u64>> = vec![Vec::new(); n];
     let mut states: Vec<StateSpan> = Vec::new();
-    for (t, ms, ok, error) in checks.iter().take(MAX_ROWS) {
+    for (i, (t, ms, ok, error)) in checks.iter().enumerate().take(MAX_ROWS) {
         let Some(at) = crate::util::parse_ts(t) else {
             continue;
         };
@@ -256,7 +255,12 @@ async fn activity(
             .and_then(|e| e.strip_prefix("rate limited until "))
             .and_then(crate::util::parse_ts)
         {
-            let (a, b) = (at.max(r.from), until.min(r.to));
+            // The pause runs from the check's end. No check runs in one: a later check means it no
+            // longer applied (the provider has another source).
+            let took = jiff::SignedDuration::from_millis(ms.unwrap_or(0));
+            let next = checks.get(i + 1).and_then(|c| crate::util::parse_ts(&c.0));
+            let a = picket_api::time::saturating_add(at, took).max(r.from);
+            let b = until.min(next.unwrap_or(until)).min(r.to);
             if a < b {
                 states.push(StateSpan {
                     state: "paused".into(),

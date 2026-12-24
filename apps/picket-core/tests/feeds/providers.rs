@@ -3506,6 +3506,43 @@ async fn provider_activity_buckets_checks_updates_and_states() {
         .collect();
     assert_eq!(states, vec!["not_created", "disabled"], "{a}");
     assert_eq!(a["feeds_at"], json!({"count": 2, "membership_complete": true}));
+    // A pause of nearly the longest cooldown, from a check days before the range. The provider is
+    // off: nothing else writes its checks. The pause ends early, at the next check that ran.
+    let at = |h: i64| picket_api::time::format_micros(&(now + jiff::SignedDuration::from_hours(h)));
+    let (began, error) = (at(-6 * 24), format!("rate limited until {}", at(12)));
+    let next: String = c
+        .state
+        .db
+        .write(move |db| {
+            let next = db.query_row(
+                "SELECT min(t) FROM feed_provider_checks WHERE provider_id = 'hz'",
+                [],
+                |r| r.get(0),
+            )?;
+            db.execute(
+                "INSERT INTO feed_provider_checks(provider_id, t, cause, ok, error) VALUES ('hz', ?1, 'schedule', 0, ?2)",
+                [began, error],
+            )?;
+            Ok::<_, anyhow::Error>(next)
+        })
+        .await
+        .unwrap();
+    let a = get_json(
+        &c,
+        &format!("/feed-providers/hz/activity?from={}&to={}", enc(&from), enc(&to)),
+    )
+    .await;
+    let paused: Vec<&Value> = a["states"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["state"] == "paused")
+        .collect();
+    assert_eq!(
+        paused,
+        [&json!({"state": "paused", "reason": "rate_limited", "from": from, "to": next})],
+        "{a}"
+    );
     // A range at the start of time, less than a day after the earliest timestamp.
     let path = "/feed-providers/hz/activity?from=-009999-01-02T02:00:00Z&to=-009999-01-03T00:00:00Z";
     let first = get_json(&c, path).await;
