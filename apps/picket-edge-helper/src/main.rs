@@ -281,8 +281,10 @@ fn control(socket: &Path, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How long to wait for UniFi to take deleted redirects out of the kernel.
-const REDIRECTS_GONE: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long to wait for UniFi to take deleted redirects out of the kernel. It sends the gateway no
+/// new configuration while its requests to its cloud wait for an answer, which took 160 s where a
+/// firewall drops them (#2193).
+const REDIRECTS_GONE: std::time::Duration = std::time::Duration::from_secs(240);
 
 fn wait_redirects_gone(state_dir: &Path) -> anyhow::Result<()> {
     let b = Arc::new(RealBackend::new(state_dir.to_path_buf()));

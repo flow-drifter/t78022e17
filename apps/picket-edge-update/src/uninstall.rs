@@ -39,6 +39,8 @@ pub struct UninstallOptions {
     pub ignore_unifi_errors: bool,
     /// Go on when an access point can't be cleaned.
     pub ignore_ap_errors: bool,
+    /// Remove the DNS bypass although a redirect is still in the gateway's firewall.
+    pub ignore_redirects: bool,
     /// Go on although the gateway's own guard will block the resolver clients are left with.
     pub ignore_gateway_guard: bool,
 }
@@ -60,6 +62,11 @@ const NO_HELPER: &str = "picket-edge-helper.service is missing or masked, and wi
      the edge. Unmask it or run `picket-edge-update install`, then uninstall again";
 const LEFT_RULES: &str = "A PicketEdge: NAT rule left in UniFi stops DNS on its network once the edge is \
      removed, until it is deleted there.";
+const REDIRECTS_LEFT: &str = "UniFi may not have applied the deletion yet, which can take several minutes. \
+     Picket's units and data were kept. The edge is stopped, and clients' DNS goes to the gateway's own \
+     resolver, unfiltered. Wait a few minutes and run the same command again; it finishes the job. If the \
+     rule stays, look for it in UniFi: a PicketEdge: NAT rule must be deleted there first, or DNS stops on \
+     its network. Only if the rule belongs to another DNS server on this gateway, add --ignore-redirects";
 const KEEP_PICKET: &str = "To keep Picket instead, run `/data/picket/bin/current/picket-edge-update install`, \
      then `/data/picket/bin/current/picket-edge-helper dns-bypass off`";
 
@@ -472,10 +479,17 @@ impl Run<'_> {
 
         if has(HELPER) {
             // With the helper still running: it keeps the bypass in place.
-            say("Waiting for UniFi to drop the redirects");
+            say("Waiting for UniFi to drop the redirects, for up to 4 minutes");
             let args = ["wait-redirects-gone", "--state-dir", LAYOUT.helper_dir];
-            let done = self.release("picket-edge-helper", &args, None, say);
-            self.go_on(done, self.opts.ignore_unifi_errors, "--ignore-unifi-errors", say)?;
+            if let Err(e) = self.release("picket-edge-helper", &args, None, say) {
+                // Without the bypass, a redirect to the edge would lead nowhere.
+                if !self.opts.ignore_redirects {
+                    crate::bail!("{e}. {REDIRECTS_LEFT}. {KEEP_PICKET}");
+                }
+                say(&format!(
+                    "WARNING: {e}; going on because of --ignore-redirects. {LEFT_RULES}"
+                ));
+            }
             sd.disable_now(HELPER)?;
         }
         if self.can_run("picket-edge-helper") {
