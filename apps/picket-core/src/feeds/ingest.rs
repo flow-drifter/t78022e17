@@ -2196,23 +2196,25 @@ impl IngestJob {
         if matches!(self.work, Work::Import { .. }) {
             parse.import_skipped = Some(counts_of(changes.import_skipped));
         }
-        // An empty or wholly skipped import changes no stored entries, so preserve the
-        // existing open view's format, MISP list type, and mixed-setting metadata instead of
-        // marking it mixed.
-        if applied
-            && matches!(self.work, Work::Import { .. })
-            && changes.records == 0
-            && run.live_open_before > 0
-            && let Some(prev) = &run.prev_params
-        {
-            run.params.format = prev.format;
-            run.params.format_options = prev.format_options;
-            run.params.mixed_hostname_policies = prev.mixed_hostname_policies;
-            run.params.mixed_format_settings = prev.mixed_format_settings;
-            if parse.misp_type.is_none() {
-                parse.misp_type = run.prev_misp_type.clone();
+        // An import that changes no stored entries and, as its transaction finds, takes no signatures
+        // preserves the format, MISP list type, and mixed-setting metadata of the entries or
+        // signatures the feed has instead of marking them mixed.
+        let has_open = run.live_open_before > 0;
+        let no_op_json = match &run.prev_params {
+            Some(prev) if applied && matches!(self.work, Work::Import { .. }) && changes.records == 0 => {
+                let mut params = run.params.clone();
+                params.format = prev.format;
+                params.format_options = prev.format_options;
+                params.mixed_hostname_policies = prev.mixed_hostname_policies;
+                params.mixed_format_settings = prev.mixed_format_settings;
+                let mut parse = parse.clone();
+                if parse.misp_type.is_none() {
+                    parse.misp_type = run.prev_misp_type.clone();
+                }
+                Some((serde_json::to_string(&params)?, serde_json::to_string(&parse)?))
             }
-        }
+            _ => None,
+        };
         let source_run = !matches!(self.work, Work::Import { .. } | Work::Expire);
         let unaccounted = counts_of(changes.unaccounted);
         let unaccounted_samples = changes.unaccounted_samples.clone();
@@ -2434,6 +2436,13 @@ impl IngestJob {
                     }
                 } else {
                     (run_sig_diff.added, run_sig_diff.removed, staged_sigs.len() as u64, false)
+                };
+                let takes_signatures = suricata_format
+                    && effective_suricata_mode == Mode::Aggregate
+                    && !staged_sigs.is_empty();
+                let (params_json, parse_json) = match &no_op_json {
+                    Some((params, parse)) if !takes_signatures && (has_open || sig_total > 0) => (params, parse),
+                    _ => (&params_json, &parse_json),
                 };
                 let mut head = base_head;
                 head.changed |= sig_changed;
