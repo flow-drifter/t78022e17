@@ -123,6 +123,8 @@ pub struct Neighbours {
     departed: std::sync::Mutex<Departed>,
     /// A re-read asked for ([`Self::nudge`]).
     reread: tokio::sync::Notify,
+    /// The addresses the kernel was asked to resolve ([`crate::neighbour_resolve`]).
+    pub(crate) resolving: crate::neighbour_resolve::Resolving,
 }
 
 /// The owners of addresses that left the table, each with the order it left in, bounded as the
@@ -193,6 +195,7 @@ impl Neighbours {
             available: AtomicBool::new(false),
             departed: std::sync::Mutex::new(Departed::default()),
             reread: tokio::sync::Notify::new(),
+            resolving: Default::default(),
         })
     }
 

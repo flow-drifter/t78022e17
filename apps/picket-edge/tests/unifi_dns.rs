@@ -33,8 +33,9 @@ use crate::helperkit;
 use crate::support::{Dirs, Lines, MockCore, dirs, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(10);
-const LAN: u32 = 10;
-const IOT: u32 = 20;
+// Links no host has: a query without a MAC sends on its link (`picket_edge::neighbour_resolve`).
+const LAN: u32 = 1_000_010;
+const IOT: u32 = 1_000_020;
 const CONFLICT: &str = "unifi_assignment_conflict";
 
 fn mac(n: u8) -> Mac {
@@ -586,6 +587,75 @@ async fn start_at(extra: Value, helper: Option<&std::path::Path>) -> Env {
         up_on("192.168.10.9", 53, IOT),
     ]);
     Env { core, up, _d: d, r }
+}
+
+/// The first query from an address the neighbour table lacks waits for its MAC and is answered by the
+/// profile chosen then. The new MAC gives nothing by itself: pending infrastructure stays refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_query_from_a_new_address_waits_for_its_mac() {
+    use futures_util::FutureExt as _;
+    let env = start().await;
+    env.assign(&assignment(), 3600).await;
+    // The kernel must have the link to send on it: lan is on the loopback one here.
+    let lo = 1;
+    let on_lo = || {
+        let mut t = table();
+        t.names.insert(lo, "lo".into());
+        t.addrs.insert("192.168.10.1".parse().unwrap(), lo);
+        t.nets[0].1 = lo;
+        t
+    };
+    for (from, device, name, expected) in [
+        ("192.168.10.80", 1, "first.example", Heard::Answered),
+        ("192.168.10.81", 13, "first-pending.example", Heard::Refused),
+    ] {
+        env.edge().dns.interfaces.set(on_lo());
+        let ip: IpAddr = from.parse().unwrap();
+        let client = SocketAddr::new(ip, 53_000);
+        let mut asked = std::pin::pin!(serve_raw(
+            env.edge(),
+            client,
+            None,
+            Some(lo),
+            Proto::Udp,
+            None,
+            name,
+            1,
+            false
+        ));
+        // Nothing polls the query until its MAC is in: however late that is, it is looked up again.
+        assert!(asked.as_mut().now_or_never().is_none(), "{name} waits");
+        env.edge()
+            .neighbours
+            .apply_on(&[(Change::Upsert { ip, mac: mac(device) }, lo)]);
+        assert_eq!(classify_heard(asked.await, Proto::Udp, name), expected, "{name}");
+        assert_eq!(env.record("q", name).await["mac"], mac_text(device));
+    }
+    assert_eq!(env.record("q", "first.example").await["profile"], "kids");
+    assert_eq!(
+        env.record("q", "first-pending.example").await["refusal"],
+        "pending_adoption"
+    );
+    // No MAC comes: refused as before.
+    env.edge().dns.interfaces.set(on_lo());
+    let client = "192.168.10.82:53000".parse().unwrap();
+    let out = serve_raw(
+        env.edge(),
+        client,
+        None,
+        Some(lo),
+        Proto::Udp,
+        None,
+        "never.example",
+        1,
+        false,
+    )
+    .await;
+    assert_eq!(classify_heard(out, Proto::Udp, "never.example"), Heard::Refused);
+    assert_eq!(
+        env.record("q", "never.example").await["refusal"],
+        "unresolved_identity"
+    );
 }
 
 /// Every row of the assignment matrix through the pipeline, with its record: network and group
@@ -3062,7 +3132,7 @@ async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
     assert_eq!(rec["profile"], "home");
     assert_eq!(rec["network"], "iot");
 
-    // Scoped stream peer [fe80::1%20]:53000 extracts ingress via peer_ingress and also succeeds.
+    // Scoped stream peer (fe80::1 on br20) extracts ingress via peer_ingress and also succeeds.
     let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(v6_ll, 53_000, 0, IOT));
     assert_eq!(picket_edge::dns::assigned::peer_ingress(&scoped), Some(IOT));
     assert_eq!(
@@ -3091,7 +3161,7 @@ async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
         "gateway_unverified"
     );
 
-    // `explain` without ingress fails closed; with %br20, %20, or interface: "br20" it resolves.
+    // `explain` without ingress fails closed; with %br20, its index, or interface: "br20" it resolves.
     let unscoped = picket_edge::dns::explain::explain(
         Arc::clone(&edge),
         json!({"name": "example.com", "client": "fe80::1"}),
@@ -3103,9 +3173,9 @@ async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
 
     for args in [
         json!({"name": "example.com", "client": "fe80::1%br20"}),
-        json!({"name": "example.com", "client": "fe80::1%20"}),
+        json!({"name": "example.com", "client": format!("fe80::1%{IOT}")}),
         json!({"name": "example.com", "client": "fe80::1", "interface": "br20"}),
-        json!({"name": "example.com", "client": "fe80::1", "interface": "20"}),
+        json!({"name": "example.com", "client": "fe80::1", "interface": IOT.to_string()}),
         json!({"name": "example.com", "client": "fe80::1%br20", "interface": "br20"}),
     ] {
         let ex = picket_edge::dns::explain::explain(Arc::clone(&edge), args.clone())

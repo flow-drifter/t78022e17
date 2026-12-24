@@ -33,7 +33,8 @@
 //! An unresolved identity asks the neighbour watch for a re-read (and an unknown link the
 //! interface reader), rate-limited there; an unknown network or adoption asks for a controller
 //! read ([`crate::controller::Controller::note_unresolved`]). The query itself is refused, never
-//! given broader permissions while it waits.
+//! given broader permissions while it waits. A UDP query whose on-link source only lacks a MAC
+//! ([`Resolved::unresolved_on`]) first has the kernel resolve it ([`crate::neighbour_resolve`]).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -438,6 +439,15 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// The link to resolve the source on: it is an address of that link's network, refused only
+    /// because the neighbour table has no MAC for it there.
+    pub fn unresolved_on(&self) -> Option<u32> {
+        (self.refusal == Some(Refusal::UnresolvedIdentity)
+            && self.device.mac.is_none()
+            && self.network.is_some())
+        .then_some(self.link)?
+    }
+
     /// The network's id.
     pub fn network(&self) -> Option<&str> {
         let a = &self.held.as_ref()?.assignment;
