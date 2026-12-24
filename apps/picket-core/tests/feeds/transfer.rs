@@ -35,7 +35,7 @@ async fn core_with(srv: Option<&TestServer>) -> Core {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_export_gives_up_its_slot_and_fails() {
     let c = core_with(None).await;
-    create_feed(&c, json!({"id": "src", "format": "domains"})).await;
+    create_feed(&c, json!({"id": "src", "format": "plain"})).await;
     // Well past the 64 KiB chunks and the queue a response could hide in.
     let pad = "x".repeat(60);
     let text: String = (0..20_000).map(|n| format!("{pad}.n{n}.example\n")).collect();
