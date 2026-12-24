@@ -3,14 +3,15 @@
 //! - **Placement** ([`place`]): only plain block keys (`B_EXACT` and/or `B_SUBS` alone, no rich
 //!   rules) may go cold; the key takes the hottest tier of the feeds whose rules stand there
 //!   once `$badfilter` is resolved ([`super::compile::standing`]; hot > auto > cold). An auto key is hot without `hot_max_mib`;
-//!   with it, the last re-rank's cutoffs decide: a cold key becomes hot when it ranks within
-//!   `hot_max_mib` less 5 % (`enter`), a hot one stays while it ranks within `hot_max_mib`
-//!   (`stay`). Until the first re-rank every auto key is hot.
+//!   with it, it is hot when it ranks within the last re-rank's cutoff. Until the first re-rank
+//!   every auto key is hot.
 //! - **Rank:** the later of the key's `last_hit_at` (`bundle_key_hits`, keyed by the key's
 //!   128-bit hash, big-endian, as the key set keeps it) and its `first_seen` (the earliest
 //!   `first_seen_at` among its auto feeds), most recent first; ties by hash.
 //! - **Re-rank** ([`Rerank`], bounded steps): the hot-tier keys (and the keys that always stay hot) count first,
-//!   then auto keys fill the hot part in rank order up to `hot_max_mib`; if the
+//!   then the auto keys: all of them are hot when they fit within `hot_max_mib`. Otherwise they fill
+//!   the hot part in rank order up to 5 % less, so that a few new names don't push it past the limit
+//!   and ask for the next re-rank ([`hot_budget`]); if the
 //!   hot-tier keys alone exceed it every auto key goes cold and
 //!   `bundle_over_budget` reports it (the version is still published). The build that applies new
 //!   cutoffs recomputes every auto key, so moves (both sides in one head) and their
@@ -56,7 +57,7 @@ use picket_rules::compile::{KeyValue, Part};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::BuildCx;
-use super::keyset::{KeySet, KeyState};
+use super::keyset::KeySet;
 use super::source::Row;
 use super::spec::Spec;
 use super::store::{BuildState, Rank, TierCutoffs};
@@ -93,7 +94,6 @@ pub fn place(
     rows: &[Row],
     tiers: &HashMap<&str, Tier>,
     local: Option<&super::source::LocalByFeed>,
-    old: Option<&KeyState>,
     hash: KeyHash,
 ) -> Result<(Part, Option<String>, Option<String>)> {
     if !spec.cold_capable() || !kv.flags.is_plain_block() || !kv.rich.is_empty() {
@@ -140,11 +140,7 @@ pub fn place(
                 at,
                 hash: hash_hex(hash),
             };
-            let within = |r: &Option<Rank>| r.as_ref().is_some_and(|cut| rank.at_or_above(cut));
-            let hot = match old {
-                Some(o) if o.part == Part::Hot => within(&cut.stay),
-                _ => within(&cut.enter),
-            };
+            let hot = cut.last_hot.as_ref().is_some_and(|last| rank.at_or_above(last));
             Ok((if hot { Part::Hot } else { Part::Cold }, name, rank_at))
         }
     }
@@ -160,10 +156,17 @@ pub async fn pending_promotions(cx: &BuildCx, bundle: &str, st: &BuildState) -> 
 /// Keys one re-rank step reads (core.md §3: bounded steps).
 pub const RANK_ROWS_PER_STEP: usize = 50_000;
 
+/// The bytes of the hot part under a limit of `mib`, and those a re-rank fills when the keys don't all
+/// fit: 5 % less, which leaves room for new names.
+pub fn hot_budget(mib: u32) -> (u64, u64) {
+    let max = u64::from(mib).saturating_mul(1024 * 1024);
+    (max, max.saturating_sub(max / 20))
+}
+
 /// The re-rank (bundles.md §2 Tiering) in bounded steps: a pass over the bundle's keys counts the
 /// keys that are always hot and files each auto key in `bundle_build_rank` (the build's work file) by its
 /// rank (most recent first, ties by hash), a page per step; then a walk in rank order fills the
-/// hot part up to `hot_max_mib`, a page per step. The cutoffs equal a sort of every key at once.
+/// hot part, a page per step. The cutoffs equal a sort of every key at once.
 pub struct Rerank {
     hot_max_mib: u32,
     tiers: BTreeMap<String, Tier>,
@@ -174,8 +177,9 @@ pub struct Rerank {
     filled: bool,
     after: Option<(Vec<u8>, Vec<u8>)>,
     bytes: u64,
-    enter: Option<Rank>,
-    stay: Option<Rank>,
+    /// The last key within the share a re-rank fills, and within the whole limit.
+    filled_to: Option<Rank>,
+    fits_to: Option<Rank>,
     ranked: u64,
 }
 
@@ -187,14 +191,14 @@ impl Rerank {
         Some(Rerank {
             hot_max_mib: mib,
             tiers,
-            budget: u64::from(mib).saturating_mul(1024 * 1024),
+            budget: hot_budget(mib).0,
             cursor: String::new(),
             base: 0,
             filled: false,
             after: None,
             bytes: 0,
-            enter: None,
-            stay: None,
+            filled_to: None,
+            fits_to: None,
             ranked: 0,
         })
     }
@@ -268,8 +272,7 @@ async fn rerank_fill(
                 return Ok(Some(Some(TierCutoffs {
                     hot_max_mib: rr.hot_max_mib,
                     tiers: std::mem::take(&mut rr.tiers),
-                    enter: None,
-                    stay: None,
+                    last_hot: None,
                     hot_tier_over: true,
                 })));
             }
@@ -303,7 +306,7 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
             Ok::<_, anyhow::Error>(v)
         })
         .await?;
-    let enter_budget = rr.budget.saturating_sub(rr.budget / 20);
+    let fill = hot_budget(rr.hot_max_mib).1;
     let n = rows.len();
     let mut over = false;
     for (k, h, at) in rows {
@@ -321,10 +324,10 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
                     .unwrap_or(0),
             )),
         };
-        if rr.bytes <= enter_budget {
-            rr.enter = Some(rank.clone());
+        if rr.bytes <= fill {
+            rr.filled_to = Some(rank.clone());
         }
-        rr.stay = Some(rank);
+        rr.fits_to = Some(rank);
         rr.after = Some((k, h));
     }
     if !over && n >= per_step {
@@ -337,8 +340,13 @@ pub async fn rerank_step(cx: &BuildCx, bundle: &str, rr: &mut Rerank) -> Result<
     Ok(Some(Some(TierCutoffs {
         hot_max_mib: rr.hot_max_mib,
         tiers: std::mem::take(&mut rr.tiers),
-        enter: rr.enter.take(),
-        stay: rr.stay.take(),
+        // Also when they all fit, the last one ranked: the version leaves out cold names below a
+        // cold parent, so there can be more than were counted.
+        last_hot: if over {
+            rr.filled_to.take()
+        } else {
+            rr.fits_to.take()
+        },
         hot_tier_over: false,
     })))
 }
@@ -773,9 +781,9 @@ fn request_split(cx: &BuildCx, spec: &Spec) {
     );
 }
 
-/// Bytes a 1 MiB of `hot_max_mib` holds in hot keys.
-fn hot_keys_for(mib: u32) -> i64 {
-    i64::try_from(u64::from(mib).saturating_mul(1024 * 1024) / HOT_BYTES_PER_KEY).unwrap_or(i64::MAX)
+/// The hot keys that fit in `bytes`.
+fn hot_keys_in(bytes: u64) -> i64 {
+    i64::try_from(bytes / HOT_BYTES_PER_KEY).unwrap_or(i64::MAX)
 }
 
 /// Where an auto key goes under a proposed `hot_max_mib`.
@@ -808,20 +816,22 @@ impl Cutoff {
 
 /// The auto cutoff of a bundle (its head's keys, `head`) under `hot_max_mib`, by
 /// rank as of `from` (hits inside the dry run's window don't count for the key itself): after the
-/// keys that always stay hot (the bundle's current hot keys of other tiers), as many keys as fit,
-/// in the re-rank's order (most recent first, ties by hash).
+/// keys that always stay hot (the bundle's current hot keys of other tiers), as many keys as a
+/// re-rank makes hot ([`hot_budget`]), in its order (most recent first, ties by hash).
 pub fn it_cutoff(head: &impl KeySet, hot_max_mib: Option<u32>, from: &str) -> Result<Cutoff> {
     let Some(mib) = hot_max_mib else {
         return Ok(Cutoff::AllHot);
     };
-    let base = head.fixed_hot()?;
-    let room = hot_keys_for(mib).saturating_sub(base);
+    let (fixed, auto) = head.fixed_hot_and_auto()?;
+    let (max, fill) = hot_budget(mib);
+    if fixed.saturating_add(auto) <= hot_keys_in(max) {
+        return Ok(Cutoff::AllHot);
+    }
+    let room = hot_keys_in(fill).saturating_sub(fixed);
     if room <= 0 {
         return Ok(Cutoff::AllCold);
     }
-    let last = head.ranked_at(from, room - 1)?;
-    // Fewer keys than fit: every one is hot.
-    let Some((at, h)) = last else {
+    let Some((at, h)) = head.ranked_at(from, room - 1)? else {
         return Ok(Cutoff::AllHot);
     };
     let hash = KeyHash(
@@ -1410,7 +1420,7 @@ mod tests {
     #[test]
     fn the_dry_run_cutoff_breaks_rank_ties_by_hash() {
         let mut c = keys_db();
-        let room_for_one = hot_keys_for(1) - 1;
+        let room_for_one = hot_keys_in(hot_budget(1).1) - 1;
         let tx = c.transaction().unwrap();
         for i in 0..room_for_one {
             tx.execute(
@@ -1420,7 +1430,9 @@ mod tests {
             .unwrap();
         }
         let at = "2026-11-01T00:00:00.000000Z";
-        for h in [3u128, 1, 2] {
+        // Enough older ones that they don't all fit in the limit.
+        let older = (10..5_000u128).map(|h| (h, "2026-10-01T00:00:00.000000Z"));
+        for (h, at) in [3u128, 1, 2].map(|h| (h, at)).into_iter().chain(older) {
             tx.execute(
                 "INSERT INTO bundle_keys VALUES ('b', 'hot', 0, ?1, ?2, 1, 'auto', ?3)",
                 params![&h.to_be_bytes()[..], format!("it{h}"), at],
@@ -1448,7 +1460,7 @@ mod tests {
             "more recent"
         );
         assert!(cut.cold("2026-10-31T00:00:00.000000Z", KeyHash(0)), "older");
-        // Room for all three: every one is hot; none at all: every one is cold.
+        // Room for all of them: every one is hot; none at all: every one is cold.
         assert_eq!(it_cutoff(&head(&c), Some(2), "z").unwrap(), Cutoff::AllHot);
         assert_eq!(it_cutoff(&head(&c), None, "z").unwrap(), Cutoff::AllHot);
         c.execute(

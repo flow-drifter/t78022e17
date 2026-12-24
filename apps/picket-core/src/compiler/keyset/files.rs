@@ -237,15 +237,17 @@ impl KeySet for KvHead<'_> {
         Ok(out)
     }
 
-    fn fixed_hot(&self) -> Result<i64> {
-        let mut n = 0i64;
+    fn fixed_hot_and_auto(&self) -> Result<(i64, i64)> {
+        let (mut fixed, mut auto) = (0i64, 0i64);
         let mut w = self.r(self.view.walk(""))?;
         while let Some((_, rec)) = self.r(w.pull())? {
-            if rec.part == Part::Hot && rec.tier.as_deref() != Some(IT) {
-                n += 1;
+            if rec.tier.as_deref() == Some(IT) {
+                auto += 1;
+            } else if rec.part == Part::Hot {
+                fixed += 1;
             }
         }
-        Ok(n)
+        Ok((fixed, auto))
     }
 
     fn ranked_at(&self, before: &str, offset: i64) -> Result<Option<(String, Vec<u8>)>> {

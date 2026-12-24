@@ -976,11 +976,7 @@ async fn tiny_steps_give_the_same_head() {
     // The same cutoff keys (the rank times are each core's ingest times).
     let tier = |s: &str| {
         let t = serde_json::from_str::<Value>(s).unwrap()["tier"].clone();
-        (
-            t["enter"]["hash"].clone(),
-            t["stay"]["hash"].clone(),
-            t["hot_tier_over"].clone(),
-        )
+        (t["last_hot"]["hash"].clone(), t["hot_tier_over"].clone())
     };
     assert_eq!(tier(&ta), tier(&tb), "the same cutoffs");
     assert!(tier(&ta).0.is_string(), "{ta}");
