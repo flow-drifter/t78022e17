@@ -79,11 +79,6 @@ impl ZoneTrie {
         }
         best
     }
-
-    /// True when some zone holds `name`.
-    pub fn covers(&self, name: NameRef<'_>) -> bool {
-        self.longest_match(name).is_some()
-    }
 }
 
 #[cfg(test)]

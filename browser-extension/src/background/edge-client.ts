@@ -400,13 +400,10 @@ export class EdgeClient {
     return ok(this.clock.nowS());
   }
 
-  /** `PATCH /v1/temporary-allows`: creates or re-times the entries given; a past `expires_at` revokes. */
-  async patch(entries: readonly AllowEntry[]): Promise<Result<AllowView[]>> {
-    const r = await this.patchPage(entries);
-    return r.ok ? ok(r.value.allows) : r;
-  }
-
-  /** `PATCH /v1/temporary-allows`, also reporting pagination and truncation headers. */
+  /**
+   * `PATCH /v1/temporary-allows`: creates or re-times the entries given; a past `expires_at` revokes.
+   * Also reports pagination and truncation headers.
+   */
   patchPage(entries: readonly AllowEntry[]): Promise<Result<AllowPage>> {
     const bad = checkEntries(entries);
     return bad === null ? this.apiPage('PATCH', entries, '') : Promise.resolve(fail(bad));

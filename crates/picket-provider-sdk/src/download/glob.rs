@@ -239,21 +239,6 @@ impl<'a> Set<'a> {
     }
 }
 
-/// The directory prefix a pattern can reach: the leading segments without a wildcard (`""` for
-/// a pattern that starts with one). A walk descends only into directories on such a prefix, or
-/// below one whose rest may hold `**`.
-pub fn literal_prefix(pattern: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let segs: Vec<&str> = pattern.split('/').collect();
-    for (i, seg) in segs.iter().enumerate() {
-        if i + 1 == segs.len() || seg.contains('*') {
-            break;
-        }
-        out.push(*seg);
-    }
-    out
-}
-
 /// True when a directory `dir` (segments) may hold a file `pattern` matches: the pattern's
 /// directory part can match `dir` itself or something below it.
 pub fn may_reach(pattern: &str, dir: &[&str]) -> bool {
@@ -321,9 +306,6 @@ mod tests {
         assert!(check("a/**/b").is_ok());
         assert!(check("a/x**/b").is_err());
         assert!(is_glob("a/*.txt") && !is_glob("a/b.txt"));
-        assert_eq!(literal_prefix("adblock/*.txt"), vec!["adblock"]);
-        assert_eq!(literal_prefix("lists/x/list.json"), vec!["lists", "x"]);
-        assert!(literal_prefix("*.txt").is_empty());
         assert!(may_reach("adblock/*.txt", &["adblock"]));
         assert!(!may_reach("adblock/*.txt", &["hosts"]));
         assert!(!may_reach("adblock/*.txt", &["adblock", "sub"]));

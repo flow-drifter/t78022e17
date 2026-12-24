@@ -7,8 +7,11 @@
 //! figures are running totals in clock ticks since the host started; whoever charts them takes
 //! the busy share from the difference of two readings (core does, per edge), so a process
 //! restart changes nothing and a host restart shows as totals that went down.
+//!
+//! Also whether the host's clock is synchronised ([`clock_synced`]), for both.
 
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use crate::session::HostInfo;
 
@@ -294,6 +297,60 @@ pub fn busy_ratio(prev: (u64, u64), now: (u64, u64)) -> Option<f64> {
     #[allow(clippy::cast_precision_loss, reason = "a share of tick counts")]
     let r = db as f64 / dt as f64;
     Some(r.clamp(0.0, 1.0))
+}
+
+/// systemd-timesyncd's flag: it exists once the clock has been synchronised since boot.
+pub const TIMESYNCD_FLAG: &str = "/run/systemd/timesync/synchronized";
+/// How long `timedatectl` gets to answer before it is killed.
+const TIMEDATECTL_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often to look whether `timedatectl` has ended.
+const TIMEDATECTL_POLL: Duration = Duration::from_millis(50);
+
+/// Whether systemd-timesyncd's flag says it has synchronised the clock since boot.
+pub fn timesyncd_flag_present() -> bool {
+    matches!(Path::new(TIMESYNCD_FLAG).try_exists(), Ok(true))
+}
+
+/// Whether the host's clock is synchronised: [`TIMESYNCD_FLAG`], else `timedatectl`'s
+/// `NTPSynchronized`, which reports the kernel's state whatever NTP client sets it. Unknown counts
+/// as not synchronised. Blocks for up to [`TIMEDATECTL_TIMEOUT`].
+pub fn clock_synced() -> bool {
+    timesyncd_flag_present() || timedatectl()
+}
+
+fn timedatectl() -> bool {
+    use std::process::{Command, Stdio};
+    let child = Command::new("timedatectl")
+        .args(["show", "-p", "NTPSynchronized", "--value"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return false };
+    let deadline = std::time::Instant::now() + TIMEDATECTL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(TIMEDATECTL_POLL),
+            _ => {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
+                let _ = child.kill();
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort child process cleanup")]
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut so) = child.stdout.take() {
+        use std::io::Read;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort bounded read; empty/partial result is handled"
+        )]
+        let _ = (&mut so).take(64).read_to_string(&mut out);
+    }
+    out.trim() == "yes"
 }
 
 #[cfg(test)]

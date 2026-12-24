@@ -258,13 +258,6 @@ impl NetlinkIpset {
             .unwrap_or(Err(IpsetError::Timeout))
     }
 
-    pub fn flush(&mut self, name: &str) -> Result<(), IpsetError> {
-        let req = proto::req_flush(self.protocol, name);
-        self.acked(std::slice::from_ref(&req))
-            .pop()
-            .unwrap_or(Err(IpsetError::Timeout))
-    }
-
     pub fn add(&mut self, ops: &[(&str, Elem, Option<u32>)]) -> Vec<Result<(), IpsetError>> {
         let reqs: Vec<Request> = ops
             .iter()

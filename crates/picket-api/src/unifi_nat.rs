@@ -46,9 +46,6 @@ pub const MAX_NAT_RULES: usize = 512;
 pub const MAX_NAT_CONFLICTS: usize = 16;
 /// The port DNS clients send to; the only destination port the managed rule matches.
 pub const DNS_PORT: u16 = 53;
-/// The description prefix of a NAT rule Picket creates (`PicketEdge:DNS:<name>:IPv4` / `:IPv6`,
-/// fitting UniFi's 32-character UI limit without random markers).
-pub const NAT_DESCRIPTION_PREFIX: &str = "PicketEdge:DNS";
 /// Colon-terminated prefix carried by every Edge-owned DNS redirect rule description.
 pub const NAT_DESCRIPTION_PREFIX_COLON: &str = "PicketEdge:DNS:";
 

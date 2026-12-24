@@ -61,8 +61,11 @@ describe('requests', () => {
       { ip: '100.100.100.100', expires_at: 1_900_000_000 },
       { allow_id: 'a-2', expires_at: 0 },
     ];
-    const r = await c.patch(entries);
-    expect(r).toEqual({ ok: true, value: [{ ...allow, retry_after_s: 42 }] });
+    const r = await c.patchPage(entries);
+    expect(r).toEqual({
+      ok: true,
+      value: { allows: [{ ...allow, retry_after_s: 42 }], nextCursor: null, truncated: false },
+    });
     const { init, headers } = sent(fetch);
     expect(init.method).toBe('PATCH');
     expect(headers.get('x-picket-client')).toBe('extension');
@@ -90,7 +93,7 @@ describe('limits', () => {
       [[{ ip: '1.2.3.4', block_id: 'abcdefgh', expires_at: 1 }], 0],
     ];
     for (const [entries, index] of cases) {
-      const r = await c.patch(entries);
+      const r = await c.patchPage(entries);
       expect(r.ok).toBe(false);
       if (!r.ok) {
         expect(r.error.kind).toBe('request');
@@ -98,13 +101,13 @@ describe('limits', () => {
       }
     }
     // 256 entries is the edge's MAX_ENTRIES: allowed.
-    expect((await c.patch(Array.from({ length: 256 }, (_, i) => e(i)))).ok).toBe(true);
+    expect((await c.patchPage(Array.from({ length: 256 }, (_, i) => e(i)))).ok).toBe(true);
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('counts identifier length in bytes, as the edge does', async () => {
     const { c, fetch } = client(() => json([]));
-    expect((await c.patch([{ block_id: 'é'.repeat(33), expires_at: 1 }])).ok).toBe(false);
+    expect((await c.patchPage([{ block_id: 'é'.repeat(33), expires_at: 1 }])).ok).toBe(false);
     expect(fetch).not.toHaveBeenCalled();
   });
 });
@@ -112,7 +115,7 @@ describe('limits', () => {
 describe('errors', () => {
   const failWith = async (res: Response, entries = 1) => {
     const { c } = client(() => res);
-    const r = await c.patch(Array.from({ length: entries }, () => ({ allow_id: 'a-1', expires_at: 5 })));
+    const r = await c.patchPage(Array.from({ length: entries }, () => ({ allow_id: 'a-1', expires_at: 5 })));
     if (r.ok) {
       throw new Error('expected an error');
     }

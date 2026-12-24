@@ -428,8 +428,6 @@ fn value_accessors() {
     assert_eq!(v.wire(), &wire[..]);
     assert_eq!(v.answer_id, None);
     assert_eq!(v.age_s(now + std::time::Duration::from_millis(2500)), 2);
-    assert!(!v.is_expired(now + std::time::Duration::from_secs(99)));
-    assert!(v.is_expired(now + std::time::Duration::from_secs(100)));
     assert!(v.weight() > wire.len());
     assert_eq!(v.received_at(), SystemTime::UNIX_EPOCH);
 }

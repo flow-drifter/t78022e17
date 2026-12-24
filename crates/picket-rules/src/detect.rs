@@ -49,10 +49,6 @@ impl Detection {
         }
     }
 
-    pub fn is_ambiguous(&self) -> bool {
-        matches!(self.outcome, DetectOutcome::Ambiguous)
-    }
-
     /// Narrows a content-based detection result to formats supported by the source module.
     ///
     /// Empty and unrecognized files stay unchanged. The detected format stays when it is `allowed`;

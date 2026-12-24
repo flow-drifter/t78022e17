@@ -2937,12 +2937,12 @@ async fn warm_start(
     tracing::info!(feed = %feed, changes = exact.len(), "warm-started the feed's schedule from its history");
 }
 
-/// Picks each `dynamic` provider's `k` once a week (feed-scheduling.md §5): each feed replays its
-/// last 28 days alone with simulated checks, from no earlier than its own checks
+/// Picks each `dynamic` provider's `k` once a week: each feed replays its last
+/// 28 days alone with simulated checks, from no earlier than its own checks
 /// ([`schedule::learner::k_replay_starts`]), and the provider takes the most aggressive of the
 /// feeds' choices that keeps the provider's own replay within the budget
-/// ([`schedule::learner::provider_k`]). A feed without a successful check, or with less than a
-/// day of them, sits the choice out; with no feed left, the provider keeps its `k` and tries
+/// ([`schedule::learner::provider_k_choice`]). A feed without a successful check, or with less than
+/// a day of them, sits the choice out; with no feed left, the provider keeps its `k` and tries
 /// again at the next daily run. The choice is recorded with what the planning budget did to it
 /// ([`schedule::KChoiceRecord`], the provider status's `k_choice`): a slowdown it forced, or no
 /// `k` fitting, is logged at warn with each feed's estimated cost

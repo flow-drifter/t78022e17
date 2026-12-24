@@ -5356,7 +5356,7 @@ export type JobsView = {
 };
 
 /**
- * The weekly `k` choice of a provider with the planning budget's part in it (`provider_k`).
+ * The weekly `k` choice of a provider with the planning budget's part in it.
  */
 export type KChoice = {
     budget: BudgetFit;
@@ -10686,7 +10686,7 @@ export type SimResult = {
     checks_per_day: number;
     /**
      * A provider replay's result per feed, in the order of its feeds, so an aggregate never
-     * hides one feed's losses (empty for a single-feed simulation, `simulate`).
+     * hides one feed's losses.
      */
     feeds: Array<FeedSim>;
     k: number;

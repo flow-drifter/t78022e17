@@ -152,11 +152,6 @@ impl CacheValue {
         u32::try_from(now.saturating_duration_since(self.received_mono).as_secs()).unwrap_or(u32::MAX)
     }
 
-    /// True once the entry is older than its TTL (or was never cacheable).
-    pub fn is_expired(&self, now: Instant) -> bool {
-        self.ttl().is_none_or(|t| self.age_s(now) >= t)
-    }
-
     /// Bytes the value holds, for the cache's byte weigher.
     pub fn weight(&self) -> usize {
         std::mem::size_of::<Self>()

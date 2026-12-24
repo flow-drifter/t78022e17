@@ -1102,7 +1102,10 @@ async fn check_verdict_base_and_delta(read_fault: Option<rustix::io::Errno>) {
     let client = r.edge.dns.lookups.get("vp").unwrap();
     assert!(
         matches!(
-            client.lookup_queued("unknown.example", false).await.result,
+            client
+                .lookup_queued_for_generation("unknown.example", false, &client.generation())
+                .await
+                .result,
             picket_lookup::AsyncResult::Cached {
                 verdict: picket_lookup::StoredVerdict::Clean,
                 source: picket_lookup::Source::Ram,

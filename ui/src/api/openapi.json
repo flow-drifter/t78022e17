@@ -10519,7 +10519,7 @@
         "type": "object"
       },
       "KChoice": {
-        "description": "The weekly `k` choice of a provider with the planning budget's part in it (`provider_k`).",
+        "description": "The weekly `k` choice of a provider with the planning budget's part in it.",
         "properties": {
           "budget": {
             "$ref": "#/components/schemas/BudgetFit"
@@ -23268,7 +23268,7 @@
             "type": "number"
           },
           "feeds": {
-            "description": "A provider replay's result per feed, in the order of its feeds, so an aggregate never\nhides one feed's losses (empty for a single-feed simulation, `simulate`).",
+            "description": "A provider replay's result per feed, in the order of its feeds, so an aggregate never\nhides one feed's losses.",
             "items": {
               "$ref": "#/components/schemas/FeedSim"
             },

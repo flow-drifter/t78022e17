@@ -19,7 +19,6 @@ use std::io::BufReader;
 use jiff::{Timestamp, civil, tz::Offset};
 use picket_rules::browser::{AllowConversion, allow_conversion, parse_browser, redirect_rule_to_redirect};
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, ParseStats, parse_feed};
-use picket_rules::ip::IpRange;
 use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
 use picket_rules::policy::{Choice, PolicyOption, RulePolicy};
 use picket_rules::{Entry, Flags, Kind, QueryCtx, Rule, RuleName, RuleType};
@@ -507,7 +506,7 @@ fn rule_policy_each_option() {
 
 #[test]
 fn warn_bundle_matching() {
-    // A warn bundle matches a key as a query for the key's name, and an IP rule by overlap.
+    // A warn bundle matches a key as a query for the key's name, and an address by range.
     let (m, _) = parse("misp-list.json", Format::MispWarninglist, DomainsAs::Exact);
     let (c, _) = parse("misp-cidr.json", Format::MispWarninglist, DomainsAs::Exact);
     let rules: Vec<_> = m.iter().chain(&c).map(|x| x.rule.clone()).collect();
@@ -516,15 +515,10 @@ fn warn_bundle_matching() {
     assert_eq!(key("dns.google"), Outcome::Allow);
     assert_eq!(key("x.dns.quad9.net"), Outcome::Allow);
     assert_eq!(key("google"), Outcome::None);
-    assert_eq!(
-        warn.overlapping_ip_rules(&IpRange::parse("8.8.0.0/16").unwrap())
-            .len(),
-        2
-    );
-    assert!(
-        warn.overlapping_ip_rules(&IpRange::parse("9.9.9.9").unwrap())
-            .is_empty()
-    );
+    let ip = |a: &str| warn.match_ip(a.parse().unwrap(), &A).outcome;
+    assert_eq!(ip("8.8.8.200"), Outcome::Allow);
+    assert_eq!(ip("8.8.4.4"), Outcome::Allow);
+    assert_eq!(ip("9.9.9.9"), Outcome::None);
     // "As it would a query for the key's name": any type, any client (bundles.md §3).
     let (d, _) = parse("adguard-dns-sample.txt", Format::Adblock, DomainsAs::Exact);
     let allow = BundleMatcher::new(BundlePurpose::Allow, d.iter().map(|x| x.rule.clone()).collect());

@@ -15,7 +15,7 @@
 //!   generation is no longer current: it starts again under the new one.
 //! - **Settings** (edge.md §13): a call starts under the settings current when it is admitted
 //!   (limits, config, connections), not those of when its lookup began.
-//! - **Verdict-set activation** (edge.md §10, [`LookupClient::activate_set_delta`],
+//! - **Verdict-set activation** ([`LookupClient::activate_set_delta_by_name`],
 //!   [`LookupClient::activate_set_base`]): superseded RAM-tier entries are dropped, checked with no
 //!   RAM-tier lock held, before the set is swapped in; a call in flight across an activation
 //!   doesn't fill the RAM tier, so nothing older than the new set can appear behind it.
@@ -521,10 +521,6 @@ impl LookupClient {
         &self.inner.id
     }
 
-    pub fn role(&self) -> Role {
-        self.inner.role
-    }
-
     /// The current `cache_generation`.
     pub fn generation(&self) -> Arc<str> {
         self.inner.spec.load().generation.clone()
@@ -544,11 +540,6 @@ impl LookupClient {
     /// The current settings.
     pub fn settings(&self) -> LookupSettings {
         self.inner.spec.load().settings.clone()
-    }
-
-    /// The module id.
-    pub fn module_id(&self) -> String {
-        self.inner.spec.load().module_id.clone()
     }
 
     /// The reply's deadline for a query that started at `query_start` (edge.md §10
@@ -624,7 +615,7 @@ impl LookupClient {
     }
 
     /// Sets (or removes) the verdict-set tier, leaving the RAM tier as it is. A new head is
-    /// activated with [`Self::activate_set_delta`] or [`Self::activate_set_base`].
+    /// activated with [`Self::activate_set_delta_by_name`] or [`Self::activate_set_base`].
     pub fn set_verdict_set(&self, set: Option<Arc<dyn VerdictSet>>) {
         self.inner.set.store(set.map(|s| Arc::new(SetHook(s))));
     }
@@ -644,24 +635,10 @@ impl LookupClient {
         }
     }
 
-    /// Activates a verdict-set head that is a delta (edge.md §10): drops the RAM-tier entries
-    /// the delta supersedes, then swaps the set in, so no query sees the new set behind an older
-    /// RAM entry. `changed` holds each record the delta adds or replaces, by full name and acquisition time. A RAM entry obtained after the
-    /// record stays. Returns how many entries were dropped.
-    pub fn activate_set_delta(
-        &self,
-        set: Arc<dyn VerdictSet>,
-        changed: impl IntoIterator<Item = (String, Timestamp)>,
-    ) -> usize {
-        let mut records: HashMap<String, Timestamp> = HashMap::new();
-        for (h, at) in changed {
-            let e = records.entry(h).or_insert(at);
-            *e = (*e).max(at);
-        }
-        self.activate_set_delta_by_name(set, records)
-    }
-
-    /// Activates a delta whose replay has already collected the newest timestamp for each name.
+    /// Activates a verdict-set head that is a delta: drops the RAM-tier entries the delta
+    /// supersedes, then swaps the set in, so no query sees the new set behind an older RAM entry.
+    /// `records` holds the newest acquisition time of each name the delta adds or replaces. A RAM
+    /// entry obtained after the record stays. Returns how many entries were dropped.
     pub fn activate_set_delta_by_name(
         &self,
         set: Arc<dyn VerdictSet>,
@@ -752,11 +729,6 @@ impl LookupClient {
         snapshot
             .try_admit(Instant::now(), &self.inner.spec.load().settings)
             .err()
-    }
-
-    /// Whether a new call currently has to wait for a provider slot.
-    pub fn at_capacity(&self) -> bool {
-        lock(&self.inner.adm).at_capacity(&self.inner.spec.load().settings.limits)
     }
 
     /// Provider calls in flight now.
@@ -1111,13 +1083,8 @@ impl LookupClient {
     }
 
     /// Run a durable queue claim. Return the next capacity deadline to the dispatcher
-    /// immediately when a token or provider slot is unavailable.
-    pub async fn lookup_queued(&self, name: &str, skip_cache: bool) -> AsyncOutcome {
-        self.lookup_queued_for_generation(name, skip_cache, &self.generation())
-            .await
-    }
-
-    /// A durable claim may use only the generation it observed on the database writer.
+    /// immediately when a token or provider slot is unavailable. A durable claim may use only the
+    /// generation it observed on the database writer.
     pub async fn lookup_queued_for_generation(
         &self,
         name: &str,

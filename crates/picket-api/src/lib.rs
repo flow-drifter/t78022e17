@@ -50,9 +50,6 @@ pub use picket_helper_api::{VERSION, release_version};
 #[doc(hidden)]
 pub use picket_helper_api::socket_test_base;
 
-/// The edge port's API major version, used in paths (`/v1/...`).
-pub const API_VERSION: &str = "v1";
-
 pub use picket_provider_sdk::upstream::is_unspecified;
 
 #[cfg(test)]

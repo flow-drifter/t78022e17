@@ -73,7 +73,7 @@ pub async fn run(clock: Arc<Clock>, runtime_dir: PathBuf) -> anyhow::Result<()> 
         // A default route that came up before the monitor started. The clock reads unsynchronised
         // until [`Clock::run`]'s first probe, so check timesyncd's flag too (read only: that task
         // alone sets the clock): a restart of this process on a synchronised gateway asks nothing.
-        if has_default_route().await && !clock.synced() && !crate::clock::timesyncd_flag_present() {
+        if has_default_route().await && !clock.synced() && !picket_api::host::timesyncd_flag_present() {
             request_restart(&request);
         }
         let ended = follow(BufReader::new(stdout), &clock, &mut changes, &request).await;

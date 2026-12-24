@@ -16,8 +16,7 @@
 //! **Serving.** A read holds for [`MAX_MAPPING_AGE`], and while a refresh runs only until that
 //! refresh's deadline, so a blocked syscall can't keep old mappings alive. Once it is over, or a
 //! refresh fails, no client's network is known and queries are refused until a refresh succeeds.
-//! The last table is kept for what must stay excluded (`is_local`, `is_local_broadcast`) and for
-//! `interface_for_client`. More than [`MAX_ENTRIES`] local addresses leave it uncertain whether
+//! The last table is kept for what must stay excluded (`is_local`, `is_local_broadcast`). More than [`MAX_ENTRIES`] local addresses leave it uncertain whether
 //! an address is local ([`LocalMembership::Uncertain`]); temporary allows are then refused.
 //! Everything is in one `RwLock<State>`, and the clock is always read while it is held: a reader
 //! that saw the deadline pass is never followed by that refresh's publication.
@@ -936,22 +935,6 @@ impl Interfaces {
     /// truncated local tables fail closed.
     pub fn is_local(&self, ip: IpAddr) -> bool {
         self.local_membership(ip) == LocalMembership::Local
-    }
-
-    /// The interface a client address is on: the most specific local network holding it. `None`
-    /// for an address beyond another hop (or before the first successful read). Preserves the
-    /// last-known table across a failed refresh so firewall confirmation retains baseline known
-    /// interface classification (including non-enforcing interfaces) without weakening the
-    /// unknown-client fallback.
-    pub fn interface_for_client(&self, ip: IpAddr) -> Option<Arc<str>> {
-        let table = Arc::clone(&self.read().table);
-        let ip = ip.to_canonical();
-        table
-            .nets
-            .iter()
-            .filter(|(n, _)| n.contains(&ip) && n.prefix_len() > 0)
-            .max_by_key(|(n, _)| n.prefix_len())
-            .and_then(|(_, i)| table.names.get(i).cloned())
     }
 
     /// True when `ip` is the directed broadcast address of an IPv4 subnet configured on any
@@ -2259,6 +2242,26 @@ mod tests {
         fn apply_refresh(&self, dump: Dump) {
             self.publish(dump, u64::MAX).unwrap();
         }
+
+        /// The networks clients can be on, each with its interface's name, in order; the last
+        /// known ones when no read is fresh.
+        fn networks(&self) -> Vec<(String, Option<String>)> {
+            let table = Arc::clone(&self.read().table);
+            let mut nets: Vec<_> = table
+                .nets
+                .iter()
+                .map(|(n, i)| (n.to_string(), table.names.get(i).map(ToString::to_string)))
+                .collect();
+            nets.sort_unstable();
+            nets
+        }
+    }
+
+    /// What [`Interfaces::networks`] gives for these networks and interfaces.
+    fn on(nets: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        nets.iter()
+            .map(|&(n, i)| (n.to_owned(), Some(i.to_owned())))
+            .collect()
     }
 
     #[test]
@@ -2774,14 +2777,18 @@ mod tests {
             assert_eq!(ifs.interface_of(ip(own)).as_deref(), Some(name), "{own}");
             assert!(!allowable_ip(ip(own), &ifs), "{own}");
         }
-        for (client, name) in [("fd00::42", "br0"), ("2001:db8:1::2", "ppp0")] {
+        for client in ["fd00::42", "2001:db8:1::2"] {
             assert!(allowable_ip(ip(client), &ifs), "{client}");
-            assert_eq!(
-                ifs.interface_for_client(ip(client)).as_deref(),
-                Some(name),
-                "{client}"
-            );
         }
+        assert_eq!(
+            ifs.networks(),
+            on(&[
+                ("10.0.0.2/32", "ppp0"),
+                ("192.168.1.0/24", "br0"),
+                ("2001:db8:1::2/128", "ppp0"),
+                ("fd00::/64", "br0"),
+            ])
+        );
         let report = ifs.report().unwrap();
         assert_eq!(report.items[0].addresses, ["192.168.1.1/24", "fd00::1/64"]);
         assert_eq!(report.items[1].addresses, ["10.0.0.1/32", "2001:db8:1::1/128"]);
@@ -2833,17 +2840,16 @@ mod tests {
             assert!(allowable_ip(ip(peer), &ifs), "{peer}");
         }
         // Clients come from the peer's network; none is made up around the local address.
-        for (client, name) in [
-            ("10.0.0.2", Some("ppp0")),
-            ("10.0.0.3", None),
-            ("198.51.100.50", Some("tun0")),
-            ("10.1.0.50", None),
-            ("fd00:2::99", Some("tun0")),
-            ("fd00:1::99", None),
-            ("192.168.1.20", Some("br0")),
-        ] {
-            assert_eq!(ifs.interface_for_client(ip(client)).as_deref(), name, "{client}");
-        }
+        assert_eq!(
+            ifs.networks(),
+            on(&[
+                ("10.0.0.2/32", "ppp0"),
+                ("192.168.1.0/24", "br0"),
+                ("198.51.100.0/24", "tun0"),
+                ("fd00:2::/64", "tun0"),
+                ("fd00::/64", "br0"),
+            ])
+        );
         assert_eq!(check_source("10.1.0.255:53000".parse().unwrap(), &ifs), Ok(()));
         assert_eq!(
             check_source("198.51.100.255:53000".parse().unwrap(), &ifs),
@@ -3315,7 +3321,7 @@ mod tests {
         assert_eq!(ifs.interface_of(ip("10.99.2.2")).as_deref(), Some("br0"));
         // The link without a usable name matches no policy, but its addresses stay excluded.
         assert_eq!(ifs.interface_of(ip("10.99.9.1")), None);
-        assert_eq!(ifs.interface_for_client(ip("10.99.9.42")), None);
+        assert!(ifs.networks().contains(&("10.99.9.0/24".into(), None)));
         assert!(ifs.is_local(ip("10.99.9.1")) && ifs.is_local(ip("fd99::1")));
         assert!(ifs.is_local_broadcast(v4("10.99.9.255")));
         let report = ifs.report().unwrap();
@@ -3617,9 +3623,9 @@ mod tests {
         assert!(dump.report_truncated && dump.local_addrs_truncated);
         let ifs = Interfaces::new();
         ifs.apply_refresh(dump);
-        assert_eq!(
-            ifs.interface_for_client(ip("192.168.9.42")).as_deref(),
-            Some("ppp0")
+        assert!(
+            ifs.networks()
+                .contains(&("192.168.9.0/24".into(), Some("ppp0".into())))
         );
         assert!(ifs.is_local_broadcast(v4("192.168.9.255")));
     }
@@ -3741,7 +3747,7 @@ mod tests {
         );
         let ifs = d.ifs.clone();
         let (old_own, new_own) = (ip("192.168.1.1"), ip("192.168.2.1"));
-        let (old_client, new_client) = (ip("192.168.1.20"), ip("192.168.2.20"));
+        let old_client = ip("192.168.1.20");
 
         d.ended().await;
         assert!(ifs.available());
@@ -3758,8 +3764,10 @@ mod tests {
         assert!(!ifs.available());
         assert_eq!(ifs.name_of(2), None);
         assert_eq!(ifs.interface_of(old_own), None);
-        assert_eq!(ifs.interface_for_client(old_client).as_deref(), Some("br0"));
-        assert_eq!(ifs.interface_for_client(ip("10.9.9.9")), None);
+        assert_eq!(
+            ifs.networks(),
+            on(&[("10.10.0.0/24", "wg0"), ("192.168.1.0/24", "br0")])
+        );
         for own in [old_own, ip("10.10.0.1"), ip("127.0.0.1")] {
             assert!(ifs.is_local(own));
             assert!(!allowable_ip(own, &ifs));
@@ -3782,8 +3790,10 @@ mod tests {
         assert!(ifs.available());
         assert_eq!(ifs.name_of(2).as_deref(), Some("wan0"));
         assert_eq!(ifs.interface_of(new_own).as_deref(), Some("br0"));
-        assert_eq!(ifs.interface_for_client(old_client), None);
-        assert_eq!(ifs.interface_for_client(new_client).as_deref(), Some("br0"));
+        assert_eq!(
+            ifs.networks(),
+            on(&[("192.168.2.0/24", "br0"), ("203.0.113.0/24", "wan0")])
+        );
         assert!(allowable_ip(old_own, &ifs) && !allowable_ip(new_own, &ifs));
         assert!(!ifs.is_local_broadcast(v4("192.168.1.255")));
         assert!(ifs.is_local_broadcast(v4("192.168.2.255")));
@@ -3842,10 +3852,7 @@ mod tests {
             assert_eq!(report.items[0].name, "br0");
             assert!(ifs.is_local(own));
             assert!(ifs.is_local_broadcast(v4("192.168.1.255")));
-            assert_eq!(
-                ifs.interface_for_client(ip("192.168.1.20")).as_deref(),
-                Some("br0")
-            );
+            assert_eq!(ifs.networks(), on(&[("192.168.1.0/24", "br0")]));
         };
 
         // Without another refresh, they hold for `MAX_MAPPING_AGE`.
