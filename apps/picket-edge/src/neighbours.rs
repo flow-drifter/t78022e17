@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use netlink_packet_route::RouteNetlinkMessage;
 use netlink_packet_route::neighbour::{
     NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourMessage, NeighbourState,
@@ -29,7 +29,7 @@ pub const MAX_ADDRESSES: usize = 65_536;
 const RESYNC: Duration = Duration::from_secs(300);
 /// How long a full dump may take.
 const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
-/// Fewest seconds between re-reads asked for by [`Neighbours::nudge`].
+/// Fewest seconds between re-reads asked for by [`Neighbours::nudge`] or made up for lost messages.
 pub const REREAD_EVERY: Duration = Duration::from_secs(2);
 
 /// `aa:bb:cc:dd:ee:ff`.
@@ -363,40 +363,69 @@ impl Neighbours {
 
     async fn watch(&self) -> anyhow::Result<()> {
         use rtnetlink::MulticastGroup;
-        let (conn, handle, mut messages) = rtnetlink::new_multicast_connection(&[MulticastGroup::Neigh])?;
+        let (conn, handle, messages) = rtnetlink::new_multicast_connection(&[MulticastGroup::Neigh])?;
         let conn_task = tokio::spawn(conn);
         let _guard = AbortOnDrop(conn_task);
         self.dump(&handle).await?;
         self.available.store(true, Relaxed);
+        self.follow(messages.map(|(m, _)| m.payload), || self.dump(&handle))
+            .await
+    }
+
+    /// Applies `messages` as they come, and calls `dump` for a full read every [`RESYNC`], and
+    /// within [`REREAD_EVERY`] of a [`Self::nudge`]. When the kernel drops messages because the
+    /// socket is full, the read comes that long after it says so, which is before the older
+    /// messages still in the socket: applied after the read, they would undo it, as the ones that
+    /// replaced them are lost. Further losses until then don't put it off, but lead to
+    /// another.
+    async fn follow<D, F>(
+        &self,
+        mut messages: impl Stream<Item = NetlinkPayload<RouteNetlinkMessage>> + Unpin,
+        dump: D,
+    ) -> anyhow::Result<()>
+    where
+        D: Fn() -> F,
+        F: Future<Output = anyhow::Result<()>>,
+    {
         let mut resync = tokio::time::interval_at(tokio::time::Instant::now() + RESYNC, RESYNC);
-        let mut last_dump = tokio::time::Instant::now();
+        let mut next_read = tokio::time::Instant::now() + REREAD_EVERY;
         let mut pending = false;
+        let mut lost: Option<tokio::time::Instant> = None;
         loop {
             tokio::select! {
                 // Rate-limit full dumps without delaying multicast updates.
                 () = self.reread.notified(), if !pending => pending = true,
-                () = tokio::time::sleep_until(last_dump + REREAD_EVERY), if pending => {
-                    pending = false;
-                    self.dump(&handle).await?;
-                    last_dump = tokio::time::Instant::now();
+                () = tokio::time::sleep_until(next_read), if pending => {
+                    // One that came too soon after the last loss is followed by another.
+                    lost = lost.filter(|at| at.elapsed() < REREAD_EVERY);
+                    pending = lost.is_some();
+                    dump().await?;
+                    next_read = tokio::time::Instant::now() + REREAD_EVERY;
                 }
                 m = messages.next() => {
-                    let Some((msg, _)) = m else { anyhow::bail!("netlink connection closed") };
+                    let Some(msg) = m else { anyhow::bail!("netlink connection closed") };
                     let mut changes: Vec<(Change, u32)> = vec![];
-                    push_change(&mut changes, msg.payload);
+                    let mut dropped = push_change(&mut changes, msg);
                     // Batch whatever else is queued, then swap once.
                     while changes.len() < 4096 {
                         match tokio::time::timeout(Duration::ZERO, messages.next()).await {
-                            Ok(Some((msg, _))) => push_change(&mut changes, msg.payload),
+                            Ok(Some(msg)) => dropped |= push_change(&mut changes, msg),
                             _ => break,
                         }
                     }
                     self.apply_on(&changes);
+                    if dropped {
+                        let now = tokio::time::Instant::now();
+                        if lost.replace(now).is_none() {
+                            pending = true;
+                            next_read = now + REREAD_EVERY;
+                        }
+                    }
                 }
                 _ = resync.tick() => {
-                    pending = false;
-                    self.dump(&handle).await?;
-                    last_dump = tokio::time::Instant::now();
+                    pending = lost.is_some();
+                    dump().await?;
+                    next_read = tokio::time::Instant::now() + REREAD_EVERY;
                 }
             }
         }
@@ -431,8 +460,10 @@ impl Drop for AbortOnDrop {
     }
 }
 
-fn push_change(out: &mut Vec<(Change, u32)>, payload: NetlinkPayload<RouteNetlinkMessage>) {
+/// Adds a message's change to `out`. True when it says that messages were lost instead.
+fn push_change(out: &mut Vec<(Change, u32)>, payload: NetlinkPayload<RouteNetlinkMessage>) -> bool {
     match payload {
+        NetlinkPayload::Overrun(_) => return true,
         NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(m)) => {
             out.extend(parse_link(&m, true))
         }
@@ -441,6 +472,7 @@ fn push_change(out: &mut Vec<(Change, u32)>, payload: NetlinkPayload<RouteNetlin
         }
         _ => {}
     }
+    false
 }
 
 /// A neighbour message as a change: an on-link entry with a unicast MAC in a usable state is an
@@ -803,6 +835,86 @@ mod tests {
                 .push(NeighbourAttribute::LinkLayerAddress(mac.to_vec()));
         }
         m
+    }
+
+    /// Messages the kernel dropped are made up for by one full read, whether the loss is the first
+    /// message of a batch or a later one, and however often it is reported.
+    #[tokio::test(start_paused = true)]
+    async fn lost_messages_are_made_up_for_by_one_full_read() {
+        let (moved, other): (IpAddr, IpAddr) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        let (a, b): (Mac, Mac) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let lost = || NetlinkPayload::Overrun(vec![]);
+        let news = || {
+            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(msg(
+                other,
+                Some(a),
+                NeighbourState::Reachable,
+            )))
+        };
+        for (what, messages, reads) in [
+            ("first", vec![lost()], 1),
+            ("in the queue", vec![news(), lost(), lost()], 1),
+            ("both", vec![lost(), news(), lost()], 1),
+            ("none", vec![news()], 0),
+        ] {
+            let n = Neighbours::new();
+            n.replace_on(&[(moved, a, 0)]);
+            let dumps = std::cell::Cell::new(0);
+            let dump = || {
+                dumps.set(dumps.get() + 1);
+                n.replace_on(&[(moved, b, 0), (other, a, 0)]);
+                std::future::ready(Ok(()))
+            };
+            let messages = futures_util::stream::iter(messages).chain(futures_util::stream::pending());
+            let followed = tokio::time::timeout(RESYNC / 2, n.follow(messages, dump)).await;
+            assert!(followed.is_err(), "{what}: the watch goes on");
+            assert_eq!(dumps.get(), reads, "{what}");
+            assert_eq!(n.mac_of(&moved), Some(if reads == 0 { a } else { b }), "{what}");
+        }
+    }
+
+    /// The kernel reports a loss before the older messages still queued, whose replacements are
+    /// gone: one that arrives late doesn't undo the full read, and repeated losses don't put
+    /// the read off, but lead to another.
+    #[tokio::test(start_paused = true)]
+    async fn an_older_message_after_a_loss_does_not_outlive_the_full_read() {
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let (a, b): (Mac, Mac) = ([2, 0, 0, 0, 0, 1], [2, 0, 0, 0, 0, 2]);
+        let second = Duration::from_secs(1);
+        for losses in [1, 3] {
+            let n = Neighbours::new();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let messages = futures_util::stream::poll_fn({
+                let mut rx = rx;
+                move |cx| rx.poll_recv(cx)
+            });
+            let reads = std::cell::Cell::new(0);
+            let dump = || {
+                reads.set(reads.get() + 1);
+                n.replace_on(&[(ip, b, 0)]);
+                std::future::ready(Ok(()))
+            };
+            let kernel = async {
+                // Long after the last read, so that another is allowed at once.
+                tokio::time::sleep(10 * second).await; // flaky-ok: the paused clock
+                for _ in 0..losses {
+                    tx.send(NetlinkPayload::Overrun(vec![])).unwrap();
+                    tokio::time::sleep(second * 9 / 10).await; // flaky-ok: the paused clock
+                }
+                let old = msg(ip, Some(a), NeighbourState::Reachable);
+                tx.send(NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(
+                    old,
+                )))
+                .unwrap();
+                tokio::time::sleep(10 * second).await; // flaky-ok: the paused clock
+            };
+            tokio::select! {
+                r = n.follow(messages, dump) => panic!("the watch ended: {r:?}"),
+                () = kernel => {}
+            }
+            assert_eq!(n.mac_of(&ip), Some(b), "{losses} losses");
+            assert_eq!(reads.get(), if losses == 1 { 1 } else { 2 }, "{losses} losses");
+        }
     }
 
     #[test]
