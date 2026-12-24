@@ -166,10 +166,13 @@ export function ProviderDiscoveryReviewSection({
       });
       const failed = result.results.filter((r) => !r.ok);
       const succeeded = result.results.length - failed.length;
+      // A feed ticked while the review ran stays ticked.
+      const withoutReviewed = (selected: ReadonlySet<string>) =>
+        [...selected].filter((feed) => !targetIds.includes(feed));
       if (failed.length > 0) {
         onStateChange((prev) => ({
           ...prev,
-          selected: new Set(failed.map((r) => r.feed)),
+          selected: new Set([...withoutReviewed(prev.selected), ...failed.map((r) => r.feed)]),
           deleteConfirmed: false,
           failures: failed,
           error: reviewFailureMessage(succeeded, failed.length),
@@ -177,7 +180,7 @@ export function ProviderDiscoveryReviewSection({
       } else {
         onStateChange((prev) => ({
           ...prev,
-          selected: new Set(),
+          selected: new Set(withoutReviewed(prev.selected)),
           deleteConfirmed: false,
           error: "",
           failures: [],

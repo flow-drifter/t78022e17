@@ -240,6 +240,92 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
     });
     provView.unmount();
   });
+
+  it.each([
+    ["is reviewed", true],
+    ["fails", false],
+  ])("keeps a feed ticked while a review runs, when the first %s", async (_, ok) => {
+    let releaseReview!: () => void;
+    const held = new Promise<void>((resolve) => {
+      releaseReview = resolve;
+    });
+    const provider: FeedProviderDef = {
+      id: "gh",
+      name: "GitHub Feeds",
+      module: "github",
+      enabled: true,
+      config: { owner: "o", repo: "r" },
+      files: [{ match: "lists/*.txt" }],
+      exclude: [],
+    };
+    const skipped = { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 };
+    const feeds: FeedDef[] = ["first", "second"].map((id) => ({
+      id,
+      name: id,
+      provider: "gh",
+      file: `lists/${id}.txt`,
+      format: "adblock",
+      enabled: true,
+    }));
+    const pending = feeds.map((f) => ({
+      feed: f.id!,
+      file: f.file!,
+      name: f.name,
+      discovered_at: "2026-12-19T05:00:00Z",
+      reopened: false,
+      alert: null,
+    }));
+    const api = mockApi([
+      { path: "/download-modules", body: [{ id: "github", lists_files: true, formats: ["adblock", "plain"] }] },
+      { path: "/feed-providers", body: { items: [provider] } },
+      {
+        path: "/feed-providers/gh/status",
+        body: makeProviderStatus({ provider: "gh", name: "GitHub Feeds", feeds: ["first", "second"], pending_review: 2 }),
+      },
+      // The answer to the review comes before the list without the reviewed feed.
+      { path: "/feed-providers/gh/discoveries", body: { pending, skipped, reviewed: 0 } },
+      {
+        path: "/feed-providers/gh/listing",
+        body: {
+          items: feeds.map((f) => makeFile({ file: f.file!, selected: true, feed: f.id })),
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 2, whole: true },
+          source_version: "1",
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/gh/discoveries/review",
+        body: async () => {
+          await held;
+          return {
+            results: [{ feed: "first", ok, code: ok ? null : "conflict", message: ok ? null : "bundle busy, retry" }],
+          };
+        },
+      },
+      { path: "/feeds", body: { items: feeds } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+    const box = (name: string) => screen.getByRole("checkbox", { name: `Select discovered feed ${name}` });
+
+    window.history.replaceState(null, "", "/providers/gh/files");
+    render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
+
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select discovered feed first" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply review" }));
+    await waitFor(() => expect(api.calls.filter((c) => c.path.endsWith("/discoveries/review"))).toHaveLength(1));
+    fireEvent.click(box("second"));
+    releaseReview();
+
+    if (ok) {
+      await waitFor(() => expect(box("first")).not.toBeChecked());
+    } else {
+      expect(await screen.findByText(/bundle busy, retry/)).toBeVisible();
+      expect(box("first")).toBeChecked();
+    }
+    expect(box("second")).toBeChecked();
+  });
 });
 
 describe("Provider Files & Settings draft preservation and write guard (Checklists A & E)", () => {
