@@ -8486,7 +8486,8 @@ export type ProviderStatus = {
     checks_24h: number;
     enabled: boolean;
     /**
-     * The current streak of checks that failed as a whole or in every file.
+     * The current streak of checks that failed as a whole or in every file. It starts again with
+     * each check whose files were all over the download limit: their feeds have alerts of their own.
      */
     failing_since?: string | null;
     failures_24h: number;

@@ -1223,7 +1223,9 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         }
         e @ E::EditWaits => ApiError::new(StatusCode::CONFLICT, "edit_waits", e.to_string()),
         E::Broad(found) => ApiError::broad_blocks(&found),
-        e @ E::TooLarge(_) => ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e.to_string()),
+        e @ (E::TooLarge(_) | E::LineTooLong(_)) => {
+            ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", e.to_string())
+        }
         e @ E::Encoding(_) => ApiError::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_encoding",
@@ -2061,7 +2063,8 @@ pub struct ProviderStatus {
     pub next_check: Option<String>,
     pub last_check: Option<String>,
     pub last_ok: Option<String>,
-    /// The current streak of checks that failed as a whole or in every file.
+    /// The current streak of checks that failed as a whole or in every file. It starts again with
+    /// each check whose files were all over the download limit: their feeds have alerts of their own.
     pub failing_since: Option<String>,
     /// The rate-limit pause of the provider's scope (a server cooldown: `github`'s rate limit,
     /// or an `http` origin's `Retry-After`): no check, "Check now" included, starts before it.

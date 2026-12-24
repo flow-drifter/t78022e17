@@ -3094,7 +3094,12 @@ async fn imports_are_told_apart_by_media_type() {
             415,
             "application/json",
         ),
-        ("text/plain", big.clone().into_bytes(), 413, "cap"),
+        (
+            "text/plain",
+            big.clone().into_bytes(),
+            413,
+            "raise feeds.max_download_mib",
+        ),
     ] {
         let (st, v) = import_as(&c, "/feeds/import?id=refused&format=plain", ct, body).await;
         assert_eq!(st.as_u16(), status, "{ct}: {v}");
