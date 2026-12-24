@@ -665,6 +665,8 @@ struct ReconcileBatch {
     removed_ledger_paths: Vec<String>,
     refused_errors: Vec<String>,
     nginx_config_changed: bool,
+    /// Drop-in directories to remove again on rollback.
+    created_dirs: Vec<PathBuf>,
 }
 
 impl ReconcileBatch {
@@ -677,41 +679,42 @@ impl ReconcileBatch {
             removed_ledger_paths: Vec::new(),
             refused_errors: Vec::new(),
             nginx_config_changed: false,
+            created_dirs: Vec::new(),
         }
     }
 }
 
-struct NginxFileSpec<'a> {
-    logical_key: &'static str,
+#[derive(Clone, Copy)]
+enum HostFileKind<'a> {
+    /// A file in a directory that the caller created or that UniFi OS provides.
+    Plain,
+    /// An nginx config, or (`is_config: false`) the badge script that one serves.
+    Nginx {
+        http_config_dir: &'a Path,
+        skip_writes_not_running: bool,
+        is_config: bool,
+    },
+    /// A drop-in in a unit's own `<unit>.d` directory, which comes and goes with it.
+    SystemdDropin,
+}
+
+struct HostFileSpec<'a> {
+    logical_key: &'a str,
     target: &'a Path,
     desired: Option<&'a str>,
     label: &'static str,
-    is_nginx_config: bool,
+    lifecycle: FileLifecycle,
+    kind: HostFileKind<'a>,
 }
 
-fn apply_nginx_file(
-    http_config_dir: &Path,
-    spec: &NginxFileSpec<'_>,
-    skip_writes_not_running: bool,
-    ledger: Option<&StateLedger>,
-    batch: &mut ReconcileBatch,
-) -> Result<()> {
-    let prev = read_existing_file(spec.target)?;
-    match spec.desired {
-        Some(content) => {
-            if skip_writes_not_running {
-                return Ok(());
-            }
-            if prev.as_deref() == Some(content) {
-                batch.upserts.push(make_tracked_host_file(
-                    spec.logical_key,
-                    spec.target,
-                    content,
-                    FileLifecycle::Persistent,
-                ));
-                return Ok(());
-            }
-            ensure_safe_to_overwrite(spec.target, prev.as_deref(), spec.label, ledger)?;
+fn prepare_parent_dir(target: &Path, kind: HostFileKind<'_>, created_dirs: &mut Vec<PathBuf>) -> Result<()> {
+    match kind {
+        HostFileKind::Plain => {}
+        HostFileKind::Nginx {
+            http_config_dir,
+            is_config,
+            ..
+        } => {
             if !path_is_dir(http_config_dir) {
                 bail!(
                     "UniFi nginx HTTP config directory does not exist: {} \
@@ -719,66 +722,106 @@ fn apply_nginx_file(
                     http_config_dir.display()
                 );
             }
-            if !spec.is_nginx_config
-                && let Some(parent) = spec.target.parent()
+            if !is_config
+                && let Some(parent) = target.parent()
                 && !parent.as_os_str().is_empty()
             {
                 ensure_dir_0755(parent)?;
             }
-            atomic_write_0644(spec.target, content)?;
-            batch.backups.push(FileBackup {
-                path: spec.target.to_path_buf(),
-                prev,
-                label: spec.label,
-            });
-            batch.written.push(spec.target.to_path_buf());
-            batch.upserts.push(make_tracked_host_file(
-                spec.logical_key,
-                spec.target,
-                content,
-                FileLifecycle::Persistent,
-            ));
-            if spec.is_nginx_config {
-                batch.nginx_config_changed = true;
+        }
+        HostFileKind::SystemdDropin => {
+            let dropin_dir = target
+                .parent()
+                .with_context(|| format!("path has no parent directory: {}", target.display()))?;
+            let dir_existed = dropin_dir
+                .try_exists()
+                .with_context(|| format!("cannot stat {}", dropin_dir.display()))?;
+            ensure_dir_0755(dropin_dir)?;
+            if !dir_existed {
+                created_dirs.push(dropin_dir.to_path_buf());
             }
         }
-        None => match check_remove_tracked_file(spec.target, ledger)? {
-            TrackedRemoveAction::Delete => {
-                let Some(old) = prev else {
-                    batch
-                        .removed_ledger_paths
-                        .push(spec.target.to_string_lossy().into_owned());
-                    return Ok(());
-                };
-                fs::remove_file(spec.target)
-                    .with_context(|| format!("failed removing {} {}", spec.label, spec.target.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes or removes one tracked file and records it in `batch`. On an error the caller rolls back
+/// what `batch` already holds.
+fn apply_host_file(
+    spec: &HostFileSpec<'_>,
+    ledger: Option<&StateLedger>,
+    batch: &mut ReconcileBatch,
+) -> Result<()> {
+    let &HostFileSpec {
+        target, label, kind, ..
+    } = spec;
+    let is_nginx_config = matches!(kind, HostFileKind::Nginx { is_config: true, .. });
+    let prev = read_existing_file(target)?;
+
+    if let Some(content) = spec.desired {
+        if let HostFileKind::Nginx {
+            skip_writes_not_running: true,
+            ..
+        } = kind
+        {
+            return Ok(());
+        }
+        if prev.as_deref() != Some(content) {
+            ensure_safe_to_overwrite(target, prev.as_deref(), label, ledger)?;
+            prepare_parent_dir(target, kind, &mut batch.created_dirs)?;
+            atomic_write_0644(target, content)?;
+            batch.backups.push(FileBackup {
+                path: target.to_path_buf(),
+                prev,
+                label,
+            });
+            batch.written.push(target.to_path_buf());
+            batch.nginx_config_changed |= is_nginx_config;
+        }
+        batch.upserts.push(make_tracked_host_file(
+            spec.logical_key,
+            target,
+            content,
+            spec.lifecycle,
+        ));
+        return Ok(());
+    }
+
+    match check_remove_tracked_file(target, ledger)? {
+        TrackedRemoveAction::Delete => {
+            if let Some(old) = prev {
+                fs::remove_file(target)
+                    .with_context(|| format!("failed removing {label} {}", target.display()))?;
                 batch.backups.push(FileBackup {
-                    path: spec.target.to_path_buf(),
+                    path: target.to_path_buf(),
                     prev: Some(old),
-                    label: spec.label,
+                    label,
                 });
-                batch.removed.push(spec.target.to_path_buf());
-                batch
-                    .removed_ledger_paths
-                    .push(spec.target.to_string_lossy().into_owned());
-                if spec.is_nginx_config {
-                    batch.nginx_config_changed = true;
+                if matches!(kind, HostFileKind::SystemdDropin)
+                    && let Some(dropin_dir) = target.parent()
+                {
+                    remove_empty_dir_best_effort(dropin_dir)?;
                 }
+                batch.removed.push(target.to_path_buf());
+                batch.nginx_config_changed |= is_nginx_config;
             }
-            TrackedRemoveAction::DropMissing => {
-                batch
-                    .removed_ledger_paths
-                    .push(spec.target.to_string_lossy().into_owned());
-            }
-            TrackedRemoveAction::RefuseModified => {
-                batch.refused_errors.push(format!(
-                    "refusing to delete externally modified tracked {} {} (SHA-256 differs from state ledger)",
-                    spec.label,
-                    spec.target.display()
-                ));
-            }
-            TrackedRemoveAction::Untracked => {}
-        },
+            batch
+                .removed_ledger_paths
+                .push(target.to_string_lossy().into_owned());
+        }
+        TrackedRemoveAction::DropMissing => {
+            batch
+                .removed_ledger_paths
+                .push(target.to_string_lossy().into_owned());
+        }
+        TrackedRemoveAction::RefuseModified => {
+            batch.refused_errors.push(format!(
+                "refusing to delete externally modified tracked {label} {} \
+                 (SHA-256 differs from state ledger)",
+                target.display()
+            ));
+        }
+        TrackedRemoveAction::Untracked => {}
     }
     Ok(())
 }
@@ -859,20 +902,19 @@ fn reconcile_badge_script(
     ledger: Option<&StateLedger>,
     batch: &mut ReconcileBatch,
 ) -> Result<bool> {
-    let badge_js_spec = NginxFileSpec {
+    let badge_js_spec = HostFileSpec {
         logical_key: KEY_SCRIPT_CONSOLE_BADGE,
         target: paths.badge_js_path,
         desired: desired_badge_js,
         label: "console badge script",
-        is_nginx_config: false,
+        lifecycle: FileLifecycle::Persistent,
+        kind: HostFileKind::Nginx {
+            http_config_dir: paths.csp.http_config_dir,
+            skip_writes_not_running,
+            is_config: false,
+        },
     };
-    match apply_nginx_file(
-        paths.csp.http_config_dir,
-        &badge_js_spec,
-        skip_writes_not_running,
-        ledger,
-        batch,
-    ) {
+    match apply_host_file(&badge_js_spec, ledger, batch) {
         Ok(()) => Ok(true),
         Err(err) if desired_badge_js.is_some() && !path_is_dir(paths.csp.http_config_dir) => Err(err),
         Err(err) => {
@@ -931,38 +973,40 @@ fn reconcile_nginx_files(
         summary.nginx_skipped_not_running = true;
     }
 
+    let kind = HostFileKind::Nginx {
+        http_config_dir: paths.csp.http_config_dir,
+        skip_writes_not_running,
+        is_config: true,
+    };
     let specs = [
-        NginxFileSpec {
+        HostFileSpec {
             logical_key: KEY_NGINX_CSP,
             target: &csp_path,
             desired: desired_csp.as_deref(),
             label: "console CSP nginx config",
-            is_nginx_config: true,
+            lifecycle: FileLifecycle::Persistent,
+            kind,
         },
-        NginxFileSpec {
+        HostFileSpec {
             logical_key: KEY_NGINX_CONSOLE_UI,
             target: &ui_nginx_path,
             desired: desired_ui_nginx.as_deref(),
             label: "console badge nginx config",
-            is_nginx_config: true,
+            lifecycle: FileLifecycle::Persistent,
+            kind,
         },
-        NginxFileSpec {
+        HostFileSpec {
             logical_key: KEY_NGINX_UIDB,
             target: &uidb_path,
             desired: desired_uidb.as_deref(),
             label: "uidb loopback nginx config",
-            is_nginx_config: true,
+            lifecycle: FileLifecycle::Persistent,
+            kind,
         },
     ];
 
     for spec in &specs {
-        if let Err(err) = apply_nginx_file(
-            paths.csp.http_config_dir,
-            spec,
-            skip_writes_not_running,
-            ledger,
-            &mut batch,
-        ) {
+        if let Err(err) = apply_host_file(spec, ledger, &mut batch) {
             rollback_all(&batch.backups);
             return Err(err);
         }
@@ -1102,8 +1146,8 @@ fn reconcile_uidb_override(
     Ok(())
 }
 
-fn rollback_systemd_dropins(backups: &[FileBackup], created_dirs: &[PathBuf]) {
-    for b in backups.iter().rev() {
+fn rollback_systemd_dropins(batch: &ReconcileBatch) {
+    for b in batch.backups.iter().rev() {
         if b.prev.is_some()
             && let Some(parent) = b.path.parent()
         {
@@ -1111,108 +1155,15 @@ fn rollback_systemd_dropins(backups: &[FileBackup], created_dirs: &[PathBuf]) {
         }
         rollback_file(&b.path, b.prev.as_deref(), b.label);
     }
-    for d in created_dirs.iter().rev() {
+    for d in batch.created_dirs.iter().rev() {
         drop(remove_empty_dir_best_effort(d));
     }
-}
-
-/// A managed drop-in in a unit's own `<unit>.d` directory, which comes and goes with it.
-struct SystemdDropin<'a> {
-    logical_key: String,
-    target: &'a Path,
-    desired: Option<&'a str>,
-    label: &'static str,
-    lifecycle: FileLifecycle,
-}
-
-fn apply_systemd_dropin(
-    spec: SystemdDropin<'_>,
-    ledger: Option<&StateLedger>,
-    batch: &mut ReconcileBatch,
-    created_dirs: &mut Vec<PathBuf>,
-) -> Result<()> {
-    let SystemdDropin {
-        logical_key,
-        target,
-        desired,
-        label,
-        lifecycle,
-    } = spec;
-    let dropin_dir = target
-        .parent()
-        .with_context(|| format!("path has no parent directory: {}", target.display()))?;
-    let prev = read_existing_file(target)?;
-
-    if let Some(content) = desired {
-        if prev.as_deref() == Some(content) {
-            batch
-                .upserts
-                .push(make_tracked_host_file(logical_key, target, content, lifecycle));
-            return Ok(());
-        }
-        ensure_safe_to_overwrite(target, prev.as_deref(), label, ledger)?;
-        let dir_existed = dropin_dir
-            .try_exists()
-            .with_context(|| format!("cannot stat {}", dropin_dir.display()))?;
-        ensure_dir_0755(dropin_dir)?;
-        if !dir_existed {
-            created_dirs.push(dropin_dir.to_path_buf());
-        }
-        atomic_write_0644(target, content)?;
-        batch.backups.push(FileBackup {
-            path: target.to_path_buf(),
-            prev,
-            label,
-        });
-        batch
-            .upserts
-            .push(make_tracked_host_file(logical_key, target, content, lifecycle));
-        batch.written.push(target.to_path_buf());
-    } else {
-        match check_remove_tracked_file(target, ledger)? {
-            TrackedRemoveAction::Delete => {
-                let Some(old) = prev else {
-                    batch
-                        .removed_ledger_paths
-                        .push(target.to_string_lossy().into_owned());
-                    return Ok(());
-                };
-                fs::remove_file(target)
-                    .with_context(|| format!("failed removing {label} {}", target.display()))?;
-                batch.backups.push(FileBackup {
-                    path: target.to_path_buf(),
-                    prev: Some(old),
-                    label,
-                });
-                remove_empty_dir_best_effort(dropin_dir)?;
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-                batch.removed.push(target.to_path_buf());
-            }
-            TrackedRemoveAction::DropMissing => {
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-            }
-            TrackedRemoveAction::RefuseModified => {
-                batch.refused_errors.push(format!(
-                    "refusing to delete externally modified tracked {label} {} \
-                     (SHA-256 differs from state ledger)",
-                    target.display()
-                ));
-            }
-            TrackedRemoveAction::Untracked => {}
-        }
-    }
-    Ok(())
 }
 
 fn retire_obsolete_systemd_log_filters(
     ledger: &StateLedger,
     known_paths: &BTreeSet<String>,
     batch: &mut ReconcileBatch,
-    created_dirs: &[PathBuf],
 ) -> Result<()> {
     for entry in ledger.obsolete_host_files(&["systemd_logfilter:"], known_paths) {
         let target = Path::new(&entry.path);
@@ -1220,7 +1171,7 @@ fn retire_obsolete_systemd_log_filters(
             Ok(TrackedFileStatus::Matches) => {
                 let old = read_existing_file(target).ok().flatten();
                 if let Err(err) = fs::remove_file(target) {
-                    rollback_systemd_dropins(&batch.backups, created_dirs);
+                    rollback_systemd_dropins(batch);
                     return Err(err).with_context(|| {
                         format!("failed removing retired systemd drop-in {}", target.display())
                     });
@@ -1249,7 +1200,7 @@ fn retire_obsolete_systemd_log_filters(
                 ));
             }
             Err(err) => {
-                rollback_systemd_dropins(&batch.backups, created_dirs);
+                rollback_systemd_dropins(batch);
                 return Err(err.into());
             }
         }
@@ -1284,32 +1235,33 @@ fn reconcile_systemd_log_filters(
     };
 
     let mut batch = ReconcileBatch::new();
-    let mut created_dirs: Vec<PathBuf> = Vec::new();
     let mut known_paths = BTreeSet::new();
 
     for (unit, template) in SYSTEMD_LOGFILTER_UNITS {
         let target = systemd_logfilter_path(runtime_dir, unit);
         known_paths.insert(target.to_string_lossy().into_owned());
-        let spec = SystemdDropin {
-            logical_key: systemd_logfilter_key(unit),
+        let logical_key = systemd_logfilter_key(unit);
+        let spec = HostFileSpec {
+            logical_key: &logical_key,
             target: &target,
             desired: should_install.then_some(template),
             label: "systemd log-filter drop-in",
             lifecycle: FileLifecycle::Runtime,
+            kind: HostFileKind::SystemdDropin,
         };
-        if let Err(err) = apply_systemd_dropin(spec, locked.ledger.as_ref(), &mut batch, &mut created_dirs) {
-            rollback_systemd_dropins(&batch.backups, &created_dirs);
+        if let Err(err) = apply_host_file(&spec, locked.ledger.as_ref(), &mut batch) {
+            rollback_systemd_dropins(&batch);
             return Err(err);
         }
     }
 
     if let Some(ledger) = locked.ledger.as_ref() {
-        retire_obsolete_systemd_log_filters(ledger, &known_paths, &mut batch, &created_dirs)?;
+        retire_obsolete_systemd_log_filters(ledger, &known_paths, &mut batch)?;
     }
 
     if !batch.backups.is_empty() && reload {
         if let Err(err) = systemd.daemon_reload() {
-            rollback_systemd_dropins(&batch.backups, &created_dirs);
+            rollback_systemd_dropins(&batch);
             return Err(
                 err.context("systemctl daemon-reload failed after updating log-filter drop-ins; rolled back")
             );
@@ -1386,11 +1338,15 @@ fn reconcile_syslog_ng_filter(
     let desired = enabled.then(render_syslog_ng_filter_conf);
 
     let mut batch = ReconcileBatch::new();
-    apply_persistent_host_file(
-        &target,
-        KEY_SYSLOG_NG_FILTER,
-        desired,
-        "syslog-ng filter",
+    apply_host_file(
+        &HostFileSpec {
+            logical_key: KEY_SYSLOG_NG_FILTER,
+            target: &target,
+            desired,
+            label: "syslog-ng filter",
+            lifecycle: FileLifecycle::Persistent,
+            kind: HostFileKind::Plain,
+        },
         locked.ledger.as_ref(),
         &mut batch,
     )?;
@@ -1429,68 +1385,6 @@ fn reconcile_syslog_ng_filter(
     Ok(())
 }
 
-fn apply_persistent_host_file(
-    target: &Path,
-    logical_key: &str,
-    desired: Option<&str>,
-    label: &'static str,
-    ledger: Option<&StateLedger>,
-    batch: &mut ReconcileBatch,
-) -> Result<()> {
-    let prev = read_existing_file(target)?;
-    match desired {
-        Some(content) => {
-            if prev.as_deref() != Some(content) {
-                ensure_safe_to_overwrite(target, prev.as_deref(), label, ledger)?;
-                atomic_write_0644(target, content)?;
-                batch.backups.push(FileBackup {
-                    path: target.to_path_buf(),
-                    prev,
-                    label,
-                });
-                batch.written.push(target.to_path_buf());
-            }
-            batch.upserts.push(make_tracked_host_file(
-                logical_key,
-                target,
-                content,
-                FileLifecycle::Persistent,
-            ));
-        }
-        None => match check_remove_tracked_file(target, ledger)? {
-            TrackedRemoveAction::Delete => {
-                if let Some(old) = prev {
-                    fs::remove_file(target)
-                        .with_context(|| format!("failed removing {label} {}", target.display()))?;
-                    batch.backups.push(FileBackup {
-                        path: target.to_path_buf(),
-                        prev: Some(old),
-                        label,
-                    });
-                    batch.removed.push(target.to_path_buf());
-                }
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-            }
-            TrackedRemoveAction::DropMissing => {
-                batch
-                    .removed_ledger_paths
-                    .push(target.to_string_lossy().into_owned());
-            }
-            TrackedRemoveAction::RefuseModified => {
-                batch.refused_errors.push(format!(
-                    "refusing to delete externally modified tracked {label} {} \
-                     (SHA-256 differs from state ledger)",
-                    target.display()
-                ));
-            }
-            TrackedRemoveAction::Untracked => {}
-        },
-    }
-    Ok(())
-}
-
 fn reconcile_bluetooth_modprobe(
     enabled: bool,
     modprobe_dir: &Path,
@@ -1508,11 +1402,15 @@ fn reconcile_bluetooth_modprobe(
     let desired = enabled.then(render_modprobe_bluetooth_conf);
 
     let mut batch = ReconcileBatch::new();
-    apply_persistent_host_file(
-        &target,
-        KEY_BLUETOOTH_MODPROBE,
-        desired.as_deref(),
-        "Bluetooth modprobe blacklist",
+    apply_host_file(
+        &HostFileSpec {
+            logical_key: KEY_BLUETOOTH_MODPROBE,
+            target: &target,
+            desired: desired.as_deref(),
+            label: "Bluetooth modprobe blacklist",
+            lifecycle: FileLifecycle::Persistent,
+            kind: HostFileKind::Plain,
+        },
         locked.ledger.as_ref(),
         &mut batch,
     )?;
@@ -1548,11 +1446,15 @@ fn reconcile_bluetooth_udev(
     let desired = enabled.then(render_udev_bluetooth_rules);
 
     let mut batch = ReconcileBatch::new();
-    apply_persistent_host_file(
-        &target,
-        KEY_BLUETOOTH_UDEV,
-        desired,
-        "Bluetooth udev rules",
+    apply_host_file(
+        &HostFileSpec {
+            logical_key: KEY_BLUETOOTH_UDEV,
+            target: &target,
+            desired,
+            label: "Bluetooth udev rules",
+            lifecycle: FileLifecycle::Persistent,
+            kind: HostFileKind::Plain,
+        },
         locked.ledger.as_ref(),
         &mut batch,
     )?;
@@ -1596,27 +1498,28 @@ fn reconcile_bluetooth_systemd_dropins(
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
 
     let mut batch = ReconcileBatch::new();
-    let mut created_dirs: Vec<PathBuf> = Vec::new();
 
     for unit in BLUETOOTH_SYSTEMD_UNITS {
         let target = bluetooth_systemd_dropin_path(&abs_systemd, unit);
         let desired = enabled.then(|| render_bluetooth_systemd_dropin(&target));
-        let spec = SystemdDropin {
-            logical_key: bluetooth_systemd_key(unit),
+        let logical_key = bluetooth_systemd_key(unit);
+        let spec = HostFileSpec {
+            logical_key: &logical_key,
             target: &target,
             desired: desired.as_deref(),
             label: "Bluetooth systemd drop-in",
             lifecycle: FileLifecycle::Persistent,
+            kind: HostFileKind::SystemdDropin,
         };
-        if let Err(err) = apply_systemd_dropin(spec, locked.ledger.as_ref(), &mut batch, &mut created_dirs) {
-            rollback_systemd_dropins(&batch.backups, &created_dirs);
+        if let Err(err) = apply_host_file(&spec, locked.ledger.as_ref(), &mut batch) {
+            rollback_systemd_dropins(&batch);
             return Err(err);
         }
     }
 
     if !batch.backups.is_empty() && reload && path_is_dir(systemd_runtime_dir) {
         if let Err(err) = systemd.daemon_reload() {
-            rollback_systemd_dropins(&batch.backups, &created_dirs);
+            rollback_systemd_dropins(&batch);
             return Err(err.context(
                 "systemctl daemon-reload failed after updating Bluetooth systemd drop-ins; rolled back",
             ));
@@ -3897,6 +3800,157 @@ mod tests {
         );
         assert!(!env.systemd_dir.join("mcagent.service.d").try_exists().unwrap());
         assert!(!env.systemd_dir.join("linkcheck.service.d").try_exists().unwrap());
+    }
+
+    #[test]
+    fn every_kind_of_host_file_is_written_tracked_kept_when_edited_and_removed() {
+        let env = TestEnv::new();
+        let content = format!("{MANAGED_HEADER}\nmanaged\n");
+        let nginx = |is_config| HostFileKind::Nginx {
+            http_config_dir: &env.http_dir,
+            skip_writes_not_running: false,
+            is_config,
+        };
+        let dropin = env.systemd_dir.join("kind.service.d/kind.conf");
+        let script = env.http_dir.join("new-dir/kind.js");
+        for (target, kind, lifecycle) in [
+            (
+                env.syslog_dir.join("kind.conf"),
+                HostFileKind::Plain,
+                FileLifecycle::Persistent,
+            ),
+            (
+                env.http_dir.join("kind.conf"),
+                nginx(true),
+                FileLifecycle::Persistent,
+            ),
+            (script.clone(), nginx(false), FileLifecycle::Persistent),
+            (
+                dropin.clone(),
+                HostFileKind::SystemdDropin,
+                FileLifecycle::Runtime,
+            ),
+            (
+                dropin.clone(),
+                HostFileKind::SystemdDropin,
+                FileLifecycle::Persistent,
+            ),
+        ] {
+            let is_nginx_config = matches!(kind, HostFileKind::Nginx { is_config: true, .. });
+            let apply = |desired, ledger: &StateLedger| {
+                let mut batch = ReconcileBatch::new();
+                let spec = HostFileSpec {
+                    logical_key: "test:kind",
+                    target: &target,
+                    desired,
+                    label: "test file",
+                    lifecycle,
+                    kind,
+                };
+                apply_host_file(&spec, Some(ledger), &mut batch).map(|()| batch)
+            };
+            let mut ledger = StateLedger::new(ManagedOwner::Guard);
+
+            let written = apply(Some(&content), &ledger).unwrap();
+            assert_eq!(fs::read_to_string(&target).unwrap(), content);
+            assert_eq!(written.written, std::slice::from_ref(&target));
+            assert_eq!(written.nginx_config_changed, is_nginx_config);
+            assert_eq!(written.upserts[0].lifecycle, lifecycle);
+            let created: &[_] = if target == dropin {
+                &[dropin.parent().unwrap().to_path_buf()]
+            } else {
+                &[]
+            };
+            assert_eq!(written.created_dirs, created);
+            ledger.record_host_file(written.upserts[0].clone());
+
+            let unchanged = apply(Some(&content), &ledger).unwrap();
+            assert!(unchanged.backups.is_empty() && unchanged.written.is_empty());
+            assert!(!unchanged.nginx_config_changed);
+            assert_eq!(unchanged.upserts, written.upserts);
+
+            // An edited file is neither deleted while tracked nor overwritten once untracked.
+            fs::write(&target, "# admin\n").unwrap();
+            let refused = apply(None, &ledger).unwrap();
+            assert!(refused.removed.is_empty() && refused.removed_ledger_paths.is_empty());
+            assert!(refused.refused_errors[0].contains("externally modified tracked test file"));
+            let err = apply(Some(&content), &StateLedger::new(ManagedOwner::Guard))
+                .err()
+                .unwrap();
+            assert!(format!("{err:#}").contains("unmanaged test file"), "{err:#}");
+            assert_eq!(fs::read_to_string(&target).unwrap(), "# admin\n");
+
+            fs::write(&target, &content).unwrap();
+            let removed = apply(None, &ledger).unwrap();
+            assert!(!target.try_exists().unwrap());
+            assert_eq!(removed.removed, std::slice::from_ref(&target));
+            assert_eq!(removed.backups[0].prev.as_deref(), Some(content.as_str()));
+            assert_eq!(removed.nginx_config_changed, is_nginx_config);
+            // Only a drop-in's directory goes with it.
+            assert_eq!(target.parent().unwrap().try_exists().unwrap(), target != dropin);
+
+            let missing = apply(None, &ledger).unwrap();
+            assert!(missing.backups.is_empty() && missing.removed.is_empty());
+            assert_eq!(missing.removed_ledger_paths, removed.removed_ledger_paths);
+        }
+    }
+
+    #[test]
+    fn nginx_files_are_not_written_while_nginx_is_stopped_or_without_its_config_directory() {
+        let env = TestEnv::new();
+        let absent = env.http_dir.join("absent");
+        for (is_config, target) in [(true, absent.join("a.conf")), (false, absent.join("js/a.js"))] {
+            for skip_writes_not_running in [true, false] {
+                let mut batch = ReconcileBatch::new();
+                let spec = HostFileSpec {
+                    logical_key: "test:nginx",
+                    target: &target,
+                    desired: Some("new"),
+                    label: "test file",
+                    lifecycle: FileLifecycle::Persistent,
+                    kind: HostFileKind::Nginx {
+                        http_config_dir: &absent,
+                        skip_writes_not_running,
+                        is_config,
+                    },
+                };
+                match apply_host_file(&spec, None, &mut batch) {
+                    Ok(()) => assert!(skip_writes_not_running),
+                    Err(err) => {
+                        assert!(!skip_writes_not_running);
+                        assert!(format!("{err:#}").contains("HTTP config directory does not exist"));
+                    }
+                }
+                assert!(batch.upserts.is_empty() && batch.backups.is_empty());
+                assert!(!absent.try_exists().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn dropin_rollback_restores_removed_files_and_keeps_directories_it_did_not_create() {
+        let env = TestEnv::new();
+        let state = &env.state_path;
+        let reconcile = |enabled, systemd: &FakeSystemd| {
+            let mut summary = ApplyFilesSummary::default();
+            reconcile_systemd_log_filters(enabled, &env.systemd_dir, systemd, true, state, &mut summary)
+        };
+        let ok = FakeSystemd::healthy(257);
+        let mut bad = FakeSystemd::healthy(257);
+        bad.reload_ok = false;
+        let existing_dir = env.systemd_dir.join("mcagent.service.d");
+        fs::create_dir(&existing_dir).unwrap();
+
+        reconcile(true, &bad).unwrap_err();
+        assert!(existing_dir.try_exists().unwrap());
+        assert!(!env.systemd_dir.join("linkcheck.service.d").try_exists().unwrap());
+
+        reconcile(true, &ok).unwrap();
+        reconcile(false, &bad).unwrap_err();
+        for (unit, content) in SYSTEMD_LOGFILTER_UNITS {
+            let target = systemd_logfilter_path(&env.systemd_dir, unit);
+            assert_eq!(fs::read_to_string(target).unwrap(), content);
+        }
     }
 
     #[test]
