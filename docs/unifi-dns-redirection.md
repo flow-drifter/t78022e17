@@ -83,6 +83,37 @@ administrator took over its policy and none of theirs allows the port, even in a
 opens by default. The edge doesn't recognise every block: one that matches single addresses or
 devices, names a port list or runs on a schedule raises no alert.
 
+**Known limitation: IPv6 clients that ask the gateway's link-local address.** In a zone that drops
+by default (`Dmz` and `Hotspot`), or that has a `Block All`, they get no answer on a network whose
+IPv6 DNS is redirected. UniFi turns the networks in `PicketEdge:DNS-Allow6:<zone>` into their IPv6
+prefixes. Such a client sends from its own link-local address (`fe80::…`), which is in none of them,
+so the policy doesn't match. Picket raises no alert for it, and the network still reports
+`redirect`: that proof reads the NAT rules only.
+
+Few clients do this, because the gateway advertises its address on the network as DNS server. What
+is left is a link-local DNS server entered by hand or advertised by something else. Give those
+clients the gateway's address on the network, or add this policy in UniFi for each such zone. It may
+not help guests, whose IPv6 UniFi can drop before the firewall (see [Guest networks](#guest-networks)).
+
+| Field | Value |
+| --- | --- |
+| Action | `ALLOW` |
+| Source zone and address | The network's zone, `fe80::/10` |
+| Destination zone and port | `Gateway`, `edge_dns.port` (5335 by default) |
+| Protocol | TCP and UDP |
+| IP version | IPv6 |
+| Position | Above any enabled `Block All` for the zone or for one of its networks |
+
+Picket doesn't change this policy: when `edge_dns.port` changes, allow the new port too before the
+change, and remove the old one once the redirects have moved. A rule like it was tried on a gateway
+by hand, but not yet as a UniFi policy.
+
+The policy opens the port to every network of the zone, also to those without a profile or with
+IPv6 DNS set to `reject`. That gives no one unfiltered DNS. The edge finds the network by the
+interface the query came in on and applies the same rules as for any other address: it answers a
+client with the profile of its group or network and a UniFi device with that of its tag, and
+refuses one that has none.
+
 ### Administrator DoH/DoT bypass rules
 
 To permit direct DoH or DoT to a specific resolver for a client or network (for example, during
