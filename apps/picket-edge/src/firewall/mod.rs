@@ -12958,11 +12958,8 @@ mod tests {
             tbl
         };
         edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
-        edge.neighbours.replace_on(&crate::bypass::tests::on_br0(&[
-            (src_a1, mac_a),
-            (src_a2, mac_a),
-            (src_b, mac_b),
-        ]));
+        edge.neighbours
+            .replace_on(&crate::bypass::tests::on_br0(&[(src_a1, mac_a), (src_b, mac_b)]));
         let mut stored = crate::allows::tests::allow("a-share-rec", picket_api::logs::AllowKind::Ip, 1800);
         stored.device = dev_a.clone();
         stored.source_addr = src_a1.to_string();
@@ -12971,10 +12968,25 @@ mod tests {
         edge.allows.upsert(stored).unwrap();
         edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
         edge.fw.config_active(&cfg, &edge.assignment);
-        edge.dns.interfaces.mark_unavailable();
 
-        // Fill device A's exact per-device share (SHARE = 4096) in shadow, including `(src_a1, dst)`
-        // so only `src_a2` is an expansion candidate; total fill = 4096 << 75%.
+        let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
+        let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        assert!(
+            until(Duration::from_secs(3), || {
+                edge.fw.seeded.load(Relaxed)
+                    && edge.fw.helper_grant_ready()
+                    && edge.fw.state.load().rules_ok
+                    && !edge.fw.replay_due.load(Relaxed)
+                    && !edge.fw.reconcile_due()
+            })
+            .await
+        );
+        // Fill device A's exact per-device share ([`SHARE`]) in shadow, including `(src_a1, dst)`
+        // so only `src_a2` is an expansion candidate; the total fill stays well below 75%. Only now
+        // that the replay of the stored allows and the comparisons after startup have run: the
+        // helper holds none of these, so a comparison would send them all again, and the
+        // expansion's grant would time out behind them.
         let mut filler_to_free = None;
         {
             let now = edge.fw.now_s();
@@ -13006,26 +13018,23 @@ mod tests {
         }
         let first_filler = filler_to_free.unwrap();
 
-        let ctl = tokio::spawn(Arc::clone(&edge.fw).run_control());
-        let fast = tokio::spawn(Arc::clone(&edge.fw).run_fast());
-        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        // Device A gains an address: its share is full, so the expansion to it is deferred.
+        let catchups = bypass.catchups_completed_for_test();
+        edge.neighbours.replace_on(&crate::bypass::tests::on_br0(&[
+            (src_a1, mac_a),
+            (src_a2, mac_a),
+            (src_b, mac_b),
+        ]));
         assert!(
             until(Duration::from_secs(3), || {
-                edge.fw.seeded.load(Relaxed) && edge.fw.helper_grant_ready() && edge.fw.state.load().rules_ok
+                edge.fw.has_share_blocked.load(Relaxed) && bypass.deferred_helper_epoch_for_test().is_some()
             })
             .await
         );
-        edge.dns.interfaces.set_with_local_uncertainty(make_tbl(), false);
-        assert!(
-            until(Duration::from_secs(3), || bypass.catchups_completed_for_test()
-                == 1)
-            .await
-        );
-        assert!(bypass.deferred_helper_epoch_for_test().is_some());
         assert!(!edge.allows.list()[0].addresses.contains(&src_a2.to_string()));
 
-        // Device B adds 1 slot while Device A revokes 1 slot -> total set fill is IDENTICAL (4096),
-        // yet Device A's share drops 4096 -> 4095, waking deferred expansion ONCE!
+        // Device B adds 1 slot while Device A revokes 1 slot -> total set fill is IDENTICAL,
+        // yet Device A's share drops by one, waking deferred expansion ONCE!
         {
             let now = edge.fw.now_s();
             let mut sh = edge.fw.shadow();
@@ -13040,7 +13049,7 @@ mod tests {
         edge.fw.revoke_allow(&dev_a, &[first_filler]);
         assert!(
             until(Duration::from_secs(3), || {
-                bypass.catchups_completed_for_test() == 2
+                bypass.catchups_completed_for_test() == catchups + 1
                     && edge.allows.list()[0].addresses.contains(&src_a2.to_string())
                     && edge
                         .fw
