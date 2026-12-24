@@ -2323,6 +2323,67 @@ async fn a_planned_certificate_retry_ends_when_none_is_needed() {
     env.shutdown().await;
 }
 
+/// A failed certificate request's error is in the status while the request is retried, also while
+/// the clock isn't synchronised, and goes once no new certificate is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_certificate_error_leaves_the_status_when_no_new_one_is_needed() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+    ]);
+    // From yesterday: the edge goes by the real clock, and a fixed date would be due for renewal
+    // 265 days later.
+    let now = Timestamp::now(); // flaky-ok: a day old and good for 264 more, at any time of day
+    let day = jiff::tz::Offset::UTC.to_datetime(now).date().yesterday().unwrap();
+    let from = (i32::from(day.year()), day.month() as u8, day.day() as u8);
+    let core = MockCore::start().await;
+    core.with(|s| {
+        s.csr_signer = Some(support::CsrSigner::new(
+            &["dns.home.arpa", "*.dns.home.arpa"],
+            from,
+        ));
+    });
+    let env = start_with_core(core, cfg.clone(), |_| {}).await;
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || edge.dns.certs.slot("lan-dot").is_some_and(|s| s.has_cert())).await);
+    let error = || picket_edge::commands::status(&edge)["listeners"][1]["tls"]["last_error"].clone();
+    assert_eq!(error(), Value::Null);
+    // Another name needs another certificate, which core refuses.
+    env.core.with(|s| s.csr_fail = u32::MAX);
+    let mut other = cfg.clone();
+    other["listeners"][1]["name"] = "other.home.arpa".into();
+    env.set_config(&other).await;
+    assert!(
+        wait_until(T, || error().is_string()).await,
+        "the failure is reported"
+    );
+    let asked = env.core.with(|s| s.csrs.len());
+    assert!(
+        wait_until(T, || env.core.with(|s| s.csrs.len()) >= asked + 2).await,
+        "asked again"
+    );
+    assert!(error().is_string(), "reported while it is retried");
+    // The old name again: the certificate served is right, but its dates can't be judged yet.
+    edge.clock.set(false);
+    env.set_config(&cfg).await;
+    let active = edge.active();
+    let root = active.config.as_ref().and_then(|c| c.lanca_root.as_deref());
+    // As the listener task does soon after the config goes live.
+    edge.dns.certs.sync(&active.dns.as_ref().unwrap().listeners, root);
+    edge.dns.certs.check_all(&edge, None).await;
+    assert!(error().is_string(), "kept without a synchronised clock");
+    edge.clock.set(true);
+    edge.dns.certs.wake.notify_one();
+    assert!(
+        wait_until(T, || error().is_null()).await,
+        "still reported: {}",
+        error()
+    );
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn managed_certificates_renew_and_survive_restarts() {
     let up = FakeUpstream::plain(ok_upstream()).await;

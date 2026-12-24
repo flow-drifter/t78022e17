@@ -173,6 +173,14 @@ impl CertSlot {
         });
     }
 
+    fn clear_error(&self) {
+        self.served.rcu(|old| {
+            let mut new = Served::clone(old);
+            Arc::make_mut(&mut new.info).last_error = None;
+            new
+        });
+    }
+
     /// The rustls server config for a listener served by this slot: TLS 1.3 only (api.md: every
     /// interface speaks TLS 1.3). A client that offers no TLS 1.3 is refused and reported
     /// (`super::listeners::handshake`).
@@ -464,16 +472,22 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
         .unwrap_or_else(PoisonError::into_inner)
         .as_ref()
         == Some(&current);
+    let clock_synced = edge.clock.synced();
     if !needs_renewal(
         &info,
         s.has_cert(),
         &current,
         issued_for_current,
-        edge.clock.synced(),
+        clock_synced,
         now,
     ) {
         // A retry planned while one was needed would otherwise keep [`run`] polling once it is due.
         s.retry.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        // The last request's error is over too. Without a synchronised clock, that isn't known: the
+        // certificate may still be too old or not valid yet.
+        if clock_synced && info.last_error.is_some() {
+            s.clear_error();
+        }
         return;
     }
     let Some(core) = core else {
