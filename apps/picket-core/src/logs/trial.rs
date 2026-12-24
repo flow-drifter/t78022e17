@@ -47,7 +47,8 @@
 use std::collections::BTreeMap;
 
 use picket_api::logs::{MatchKind, Stage};
-use picket_rules::matcher::{MatchHow, Outcome, Role};
+use picket_rules::Rule;
+use picket_rules::matcher::{MatchHow, MatchResult, Outcome, Role, RuleMatch};
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 
@@ -428,6 +429,47 @@ pub fn current_head(c: &rusqlite::Connection, bundle: &str) -> rusqlite::Result<
     .optional()
 }
 
+/// Whether a trial bundle's outcome for a value at `stage` would block it. A host-IP mapping on the
+/// query name rewrites the answer; on a response value the edge's response check blocks on it, as
+/// on a hosts block line, while a `$dnsrewrite` there is ignored.
+fn blocks(outcome: &Outcome, stage: Stage) -> bool {
+    match outcome {
+        Outcome::Block | Outcome::HostMapping(_) => true,
+        Outcome::Rewrite(_) => stage == Stage::Query,
+        _ => false,
+    }
+}
+
+/// What one matching rule did for a value checked at `stage` against a trial bundle. The rule that
+/// decided a block is `Decisive` here, which ranks above its matches of the value at other stages
+/// until they are deduplicated; it is then stored as `WouldBlock`.
+fn trial_role(res: &MatchResult, m: &RuleMatch, rule: &Rule, stage: Stage) -> MatchRole {
+    let hit = blocks(&res.outcome, stage);
+    match m.role {
+        Role::Overridden(_) => MatchRole::Overridden,
+        Role::Decisive if hit => MatchRole::Decisive,
+        Role::Decisive if rule.is_exception() => MatchRole::LetThrough,
+        // A rewrite exception never decides: it let the name through by cancelling its rewrite.
+        Role::AlsoMatched
+            if !hit
+                && stage == Stage::Query
+                && rule.is_exception()
+                && res.matches.iter().any(|o| o.by == Some(m.rule)) =>
+        {
+            MatchRole::LetThrough
+        }
+        // Another rule that blocks the value too. A rewrite only does where one is applied.
+        Role::AlsoMatched
+            if hit
+                && !rule.is_exception()
+                && (!rule.is_rewrite() || matches!(res.outcome, Outcome::Rewrite(_))) =>
+        {
+            MatchRole::WouldBlock
+        }
+        Role::Decisive | Role::AlsoMatched => MatchRole::AlsoMatched,
+    }
+}
+
 /// The key a decisive rule shows: a keyed rule's name, a pattern's source, an IP rule's text.
 fn shown_key(row: &crate::compiler::source::Row) -> String {
     match row.rule.key_kind() {
@@ -611,14 +653,7 @@ pub fn check_bundles(
                 continue;
             }
             let res = client.eval(&cands, v, *vt);
-            // A host-IP mapping on the query name rewrites the answer (api.md §5 `rewrite`); on a
-            // response value the edge's response check blocks on it, as on a hosts block line
-            // (rules.md §3, §5), while a `$dnsrewrite` there is ignored.
-            let hit = match &res.outcome {
-                Outcome::Block | Outcome::HostMapping(_) => true,
-                Outcome::Rewrite(_) => *stage == Stage::Query,
-                _ => false,
-            };
+            let hit = blocks(&res.outcome, *stage);
             if hit && first.as_ref().is_none_or(|(i, _, _)| vi < *i) {
                 let k = res
                     .decisive()
@@ -644,20 +679,7 @@ pub fn check_bundles(
                 &res,
                 *stage,
                 v,
-                |role, rule| match role {
-                    Role::Overridden(_) => MatchRole::Overridden,
-                    // Ranks above the rule's other matches of the value until they are
-                    // deduplicated, so the match kept is one that would block.
-                    Role::Decisive if hit => MatchRole::Decisive,
-                    Role::Decisive if rule.is_exception() => MatchRole::LetThrough,
-                    // Another rule that blocks the value too; a response check ignores rewrites.
-                    Role::AlsoMatched
-                        if hit && !rule.is_exception() && (*stage == Stage::Query || !rule.is_rewrite()) =>
-                    {
-                        MatchRole::WouldBlock
-                    }
-                    Role::Decisive | Role::AlsoMatched => MatchRole::AlsoMatched,
-                },
+                |m, rule| trial_role(&res, m, rule, *stage),
                 if hit { &mut matches } else { &mut passed },
             );
         }
@@ -1058,6 +1080,76 @@ async fn retry_hour(
 mod tests {
     use super::*;
     use picket_api::logs::Reason;
+    use picket_rules::classify::{Item, Line, classify_adblock_line};
+    use picket_rules::{BundleMatcher, BundlePurpose, QueryCtx};
+
+    #[test]
+    fn a_trial_match_says_what_its_rule_did() {
+        // Each rule's role for `name` checked at `stage`, in the order of `lines`.
+        let roles = |lines: &[&str], name: &str, stage: Stage| -> Vec<&'static str> {
+            let rules: Vec<Rule> = lines
+                .iter()
+                .flat_map(|l| match classify_adblock_line(l, false) {
+                    Line::Items(items) => items,
+                    Line::Skipped => panic!("{l} is no rule"),
+                })
+                .filter_map(|i| if let Item::Rule(r) = i { Some(r) } else { None })
+                .collect();
+            assert_eq!(rules.len(), lines.len());
+            let matcher = BundleMatcher::new(BundlePurpose::Block, rules.clone());
+            let ctx = QueryCtx {
+                qtype: 1,
+                ..Default::default()
+            };
+            let res = matcher.match_dotted(name, &ctx);
+            rules
+                .iter()
+                .enumerate()
+                .map(|(i, rule)| {
+                    let m = res
+                        .matches
+                        .iter()
+                        .find(|m| m.rule == i)
+                        .expect("every rule matches");
+                    trial_role(&res, m, rule, stage).as_str()
+                })
+                .collect()
+        };
+        let (block, sub, allow) = ("||x.example^", "||a.x.example^", "@@||a.x.example^");
+        let (rewrite, unrewrite) = ("||x.example^$dnsrewrite=192.0.2.1", "@@||a.x.example^$dnsrewrite");
+        let name = "a.x.example";
+        for stage in [Stage::Query, Stage::Cname] {
+            // Two rules that block: either would have.
+            let mut both = roles(&[block, sub], name, stage);
+            both.sort_unstable();
+            assert_eq!(both, ["decisive", "would_block"]);
+            assert_eq!(roles(&[block, allow], name, stage), ["overridden", "let_through"]);
+        }
+        assert_eq!(roles(&[rewrite], name, Stage::Query), ["decisive"]);
+        assert_eq!(
+            roles(&[rewrite], name, Stage::Cname),
+            ["also_matched"],
+            "a response check ignores rewrites"
+        );
+        assert_eq!(
+            roles(&[rewrite, unrewrite], name, Stage::Query),
+            ["overridden", "let_through"]
+        );
+        // The exception to the rewrite doesn't stop the block.
+        assert_eq!(
+            roles(&[rewrite, unrewrite, block], name, Stage::Query),
+            ["overridden", "also_matched", "decisive"]
+        );
+        // A rewrite of a name to itself is skipped: only the other rule blocks.
+        assert_eq!(
+            roles(
+                &["||a.x.example^$dnsrewrite=a.x.example", block],
+                name,
+                Stage::Query
+            ),
+            ["also_matched", "decisive"]
+        );
+    }
 
     #[test]
     fn eligibility_follows_the_ladder_step() {
