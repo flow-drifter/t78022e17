@@ -24,6 +24,8 @@
 
 use std::sync::Arc;
 
+use futures_util::stream::{FuturesOrdered, StreamExt};
+
 use crate::desired::Desired;
 use picket_api::edge_api::keys;
 use picket_bundle::alloc::{Allowance, Held, tolerance};
@@ -186,6 +188,48 @@ fn check_manifest(
         ));
     }
     Ok(())
+}
+
+/// The most shards of a start loaded at the same time.
+const SHARDS_AT_ONCE: usize = 3;
+
+/// How many shards of a whole head load at the same time: one while a config runs, which leaves
+/// the other cores to DNS. Before that nothing is served until the load is done, so every core
+/// but one, which the rest of the start keeps.
+fn shards_at_once(edge: &Edge) -> usize {
+    if edge.active().config.is_some() {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .saturating_sub(1)
+        .clamp(1, SHARDS_AT_ONCE)
+}
+
+/// One shard a head names.
+#[derive(Clone, Copy)]
+enum Shard<'h> {
+    Hot(&'h ShardRef),
+    Ip(&'h IpShardRef),
+    Cold(&'h ShardRef),
+}
+
+impl Shard<'_> {
+    /// The most its load holds at once, from its hints: what admission counts for it.
+    fn claim(self) -> u64 {
+        let (ram, scratch) = match self {
+            Shard::Hot(r) | Shard::Cold(r) => (r.ram, r.scratch),
+            Shard::Ip(r) => (r.ram, r.scratch),
+        };
+        ram.saturating_add(scratch).saturating_add(tolerance(ram))
+    }
+}
+
+/// One shard built.
+enum Built {
+    Hot(Arc<HotShard>),
+    Ip(Arc<IpShard>),
+    Cold(Arc<ColdShard>),
 }
 
 impl Loader<'_> {
@@ -1036,6 +1080,86 @@ impl Loader<'_> {
         }
     }
 
+    /// Shard `s` as a part of this head, built from its files.
+    async fn shard(&self, s: Shard<'_>, rich: &Arc<RichSegment>) -> Result<Built, StepError> {
+        match s {
+            Shard::Hot(r) => self.hot(r, None, rich).await.map(Built::Hot),
+            Shard::Ip(r) => self.ip(r, None, rich).await.map(Built::Ip),
+            Shard::Cold(r) => self.cold(r, None).await.map(Built::Cold),
+        }
+    }
+
+    /// [`Self::shard`] beside other shards, within its [`Shard::claim`], which the caller has
+    /// charged to this step's allowance: what it builds stays charged (returned with it), the rest
+    /// goes back. A shard that takes more than its hints say can't take it from another one.
+    async fn shard_beside(&self, s: Shard<'_>, rich: &Arc<RichSegment>) -> (Result<Built, StepError>, u64) {
+        let own = Loader {
+            allowance: Allowance::new(s.claim()),
+            ..*self
+        };
+        let r = own.shard(s, rich).await;
+        let used = if r.is_ok() { own.allowance.used() } else { 0 };
+        self.allowance.refund(s.claim().saturating_sub(used));
+        (r, used)
+    }
+
+    /// Loads `shards`, up to `at_once` of them at a time, and hands each to `take` in their order.
+    /// The outcome is the one of loading them one by one, whichever finishes first:
+    /// - A shard starts beside others only while its hints fit what the allowance has left.
+    /// - A shard that failed beside others for any reason but a fetch is loaded again alone, with
+    ///   all the allowance has left, and that result counts: its hints may have been too low, which
+    ///   alone may not matter.
+    /// - After an error no other shard starts, and the ones that run are waited for, so nothing of
+    ///   this load still runs or holds memory when it returns.
+    async fn in_order(
+        &self,
+        shards: &[Shard<'_>],
+        rich: &Arc<RichSegment>,
+        at_once: usize,
+        mut take: impl FnMut(Built) -> Result<(), StepError>,
+    ) -> Result<(), StepError> {
+        // The shards before `done` are taken; the ones from there to `started` run.
+        let (mut done, mut started) = (0usize, 0usize);
+        let mut running = FuturesOrdered::new();
+        while let Some(&s) = shards.get(done) {
+            while at_once > 1
+                && running.len() < at_once
+                && let Some(&n) = shards.get(started)
+                && self.allowance.charge(n.claim(), "a shard").is_ok()
+            {
+                running.push_back(self.shard_beside(n, rich));
+                started = started.saturating_add(1);
+            }
+            let built = match running.next().await {
+                Some((Ok(b), _)) => Ok(b),
+                Some((Err(e), _)) => {
+                    // What the ones after it built goes, as if they had not started.
+                    while let Some((built, used)) = running.next().await {
+                        drop(built);
+                        self.allowance.refund(used);
+                    }
+                    started = done.saturating_add(1);
+                    if e.stage == "fetch" {
+                        Err(e)
+                    } else {
+                        self.shard(s, rich).await
+                    }
+                }
+                // One at a time, or no room for the shard by its hints: with all that is left.
+                None => {
+                    started = done.saturating_add(1);
+                    self.shard(s, rich).await
+                }
+            };
+            if let Err(e) = built.and_then(&mut take) {
+                while running.next().await.is_some() {}
+                return Err(e);
+            }
+            done = done.saturating_add(1);
+        }
+        Ok(())
+    }
+
     /// Every cold shard of this head, as a cold part (no previous half).
     pub async fn cold_part(&self) -> Result<Cold, StepError> {
         let h = &self.head.head;
@@ -1055,7 +1179,8 @@ impl Loader<'_> {
     /// format changed), within the allowance [`admit_whole`] gave. The cold part only when `cold`
     /// (a usable SSD). Each part is held to its `ram` hint, and the overlays built so far to
     /// `overlay_room` (what `overlay_budget_mib` leaves the bundle): a head past it stops at the
-    /// part that passes it, before the rest is fetched. The caller's check on the assembled
+    /// part that passes it, before the rest is fetched (but for the shards loading beside it at a
+    /// start, [`shards_at_once`]). The caller's check on the assembled
     /// bundle's actual size is the guard.
     pub async fn whole(&self, cold: bool, overlay_room: usize) -> Result<Bundle, StepError> {
         self.keep_overrides().await;
@@ -1076,26 +1201,33 @@ impl Loader<'_> {
             }
             Ok(())
         };
-        let mut hot = Vec::with_capacity(h.shards.len());
-        for r in &h.shards {
-            let s = self.hot(r, None, &rich).await?;
-            count(format!("shards/{}", r.shard), s.overlay_bytes())?;
-            hot.push(s);
+        let with_cold = cold && h.has_cold();
+        let mut shards: Vec<Shard<'_>> = h.shards.iter().map(Shard::Hot).collect();
+        shards.extend(h.ip_shards.iter().map(Shard::Ip));
+        if with_cold {
+            shards.extend(h.cold_shards.iter().map(Shard::Cold));
         }
-        let mut ip = Vec::with_capacity(h.ip_shards.len());
-        for r in &h.ip_shards {
-            let s = self.ip(r, None, &rich).await?;
-            count(format!("ip_shards/{}", r.ip_shard), s.overlay_bytes())?;
-            ip.push(s);
-        }
-        let cold = if cold && h.has_cold() {
-            let mut shards = Vec::with_capacity(h.cold_shards.len());
-            for r in &h.cold_shards {
-                let s = self.cold(r, None).await?;
-                count(format!("cold_shards/{}", r.shard), s.overlay_bytes())?;
-                shards.push(s);
+        let (mut hot, mut ip, mut cold) = (Vec::new(), Vec::new(), Vec::new());
+        self.in_order(&shards, &rich, shards_at_once(self.edge), |b| {
+            match b {
+                Built::Hot(s) => {
+                    count(format!("shards/{}", s.number), s.overlay_bytes())?;
+                    hot.push(s);
+                }
+                Built::Ip(s) => {
+                    count(format!("ip_shards/{}", s.id), s.overlay_bytes())?;
+                    ip.push(s);
+                }
+                Built::Cold(s) => {
+                    count(format!("cold_shards/{}", s.number), s.overlay_bytes())?;
+                    cold.push(s);
+                }
             }
-            let part = ColdPart::new(&h.cold_shard_dir, shards, None)
+            Ok(())
+        })
+        .await?;
+        let cold = if with_cold {
+            let part = ColdPart::new(&h.cold_shard_dir, cold, None)
                 .map_err(|e| StepError::retry("verify", format!("cold part: {e}")))?;
             Cold::Loaded(Arc::new(part))
         } else {
