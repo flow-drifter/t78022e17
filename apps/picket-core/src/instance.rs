@@ -305,11 +305,13 @@ fn prepare_init_contents(dir: &Path) -> Result<PreparedInitDir, ExitError> {
     if interrupted {
         for e in &entries {
             if INIT_CREATES.contains(&e.as_str()) || is_init_temp(e) {
-                remove_any(&dir.join(e)).map_err(|err| fail(format!("cannot clean up {e}: {err:#}")))?;
+                crate::recovery::remove_any(&dir.join(e))
+                    .map_err(|err| fail(format!("cannot clean up {e}: {err:#}")))?;
             }
         }
         if id_present && !preplaced {
-            remove_any(&id_dir).map_err(|err| fail(format!("cannot clean up identity/: {err:#}")))?;
+            crate::recovery::remove_any(&id_dir)
+                .map_err(|err| fail(format!("cannot clean up identity/: {err:#}")))?;
         }
         #[expect(clippy::let_underscore_must_use, reason = "best-effort directory fsync")]
         let _ = crate::util::fsync_dir(dir);
@@ -496,19 +498,6 @@ fn is_init_temp(name: &str) -> bool {
     false
 }
 
-fn remove_any(p: &Path) -> Result<()> {
-    let md = match fs::symlink_metadata(p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    if md.is_dir() {
-        fs::remove_dir_all(p).with_context(|| format!("remove {}", p.display()))
-    } else {
-        fs::remove_file(p).with_context(|| format!("remove {}", p.display()))
-    }
-}
-
 /// Creates a file with `bytes` and makes it durable (file and directory fsync).
 fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
     #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
@@ -600,7 +589,7 @@ pub fn clean_at_start(dir: &Path) -> Result<()> {
             Ok(m) if m.is_dir() => {
                 for e in fs::read_dir(&p)?.flatten() {
                     #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                    let _ = remove_any(&e.path());
+                    let _ = crate::recovery::remove_any(&e.path());
                 }
             }
             Ok(_) => anyhow::bail!("{} exists and is not a directory", p.display()),
