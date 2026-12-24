@@ -26,6 +26,17 @@ build of about 2 minutes, and a changed tier a full build and a re-rank.
 The process peaked at 1,093 MiB before and 883 MiB now, 728 MiB of it in the first split. That includes
 the test harness, which keeps the feeds' texts.
 
+**These peaks overstate Core.** The harness ran without `MALLOC_ARENA_MAX=2`, which the service units and the
+Docker image set and Core sets itself when it is missing. A later check on `main` at `3e8f7492c` shows how much
+that matters. It is another workload, a first build with its split and re-rank, so don't compare it with the
+figures above. Its peaks include the test server and the feeds' texts too:
+
+| names | without the setting | with it |
+|---|---:|---:|
+| 5 million | 703 MiB | 394 MiB |
+| 10 million | not measured | 616 MiB |
+| 20 million | not measured | 920 MiB |
+
 ## Method
 
 - **Workload:** 10 feeds of 500,000 `||name^` lines, no name twice, all `auto`.
