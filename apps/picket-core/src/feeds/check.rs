@@ -1084,14 +1084,6 @@ async fn finish_feeds(
             && results
                 .iter()
                 .all(|r| r.is_err() && !matches!(r, Err(CheckError::RouteUnavailable(_)))));
-    let error_text = match (&whole, all_failed) {
-        (Some(w), _) => Some(crate::util::sanitize_for_message(&w.msg, MAX_ERROR)),
-        (None, true) => results
-            .iter()
-            .find_map(|r| r.as_ref().err())
-            .map(|e| crate::util::sanitize_for_message(&format!("every file failed: {e}"), MAX_ERROR)),
-        _ => None,
-    };
     // A rate limit or server cooldown anywhere pauses the provider's scope (providers.md §2):
     // the latest deadline, kept whole however long past an hour, held to `MAX_COOLDOWN` from now
     // (not from the check's start, which would cut a long cooldown received later short).
@@ -1111,6 +1103,20 @@ async fn finish_feeds(
     if let Some(u) = pause {
         state.feeds.set_pause(&scope, u);
     }
+    let all_rate_limited = !results.is_empty()
+        && results
+            .iter()
+            .all(|r| matches!(r, Err(CheckError::RateLimited { .. })));
+    let error_text = match (&whole, all_failed, pause) {
+        // The pause's own deadline, in the form the provider's activity reads (`super::activity`).
+        (_, true, Some(until)) if all_rate_limited => Some(CheckError::RateLimited { until }.to_string()),
+        (Some(w), ..) => Some(crate::util::sanitize_for_message(&w.msg, MAX_ERROR)),
+        (None, true, _) => results
+            .iter()
+            .find_map(|r| r.as_ref().err())
+            .map(|e| crate::util::sanitize_for_message(&format!("every file failed: {e}"), MAX_ERROR)),
+        _ => None,
+    };
     // 1. The provider's record, state, listing and alerts.
     let threshold = state
         .settings()

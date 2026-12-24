@@ -255,6 +255,31 @@ async fn an_http_cooldown_holds_its_origin_and_spares_other_hosts() {
         .await
         .unwrap();
     assert!(err.contains("rate limited until"), "{err}");
+    // The provider's activity shows the pause, to the range's end.
+    let enc = |t: Timestamp| picket_api::time::format_micros(&t).replace(':', "%3A");
+    let to = t0 + jiff::SignedDuration::from_mins(90);
+    let a = get_json(
+        &c,
+        &format!(
+            "/feed-providers/lim/activity?from={}&to={}",
+            enc(t0 - jiff::SignedDuration::from_hours(1)),
+            enc(to)
+        ),
+    )
+    .await;
+    let paused: Vec<&Value> = a["states"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["state"] == "paused")
+        .collect();
+    assert_eq!(paused.len(), 1, "{a}");
+    assert_eq!(paused[0]["reason"], "rate_limited", "{a}");
+    assert_eq!(
+        paused[0]["to"],
+        json!(picket_api::time::format_micros(&to)),
+        "{a}"
+    );
 
     // "Check now" on the paused provider and on its sibling on the same origin: scheduled at the
     // pause's end, no request.
