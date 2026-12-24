@@ -16,7 +16,7 @@
 #   docker run -d -v provider-data:/data -e PICKET_SECRET_API_KEY=... picket-provider-run \
 #       collect --module http --config /data/cfg.json --db /data/example.sqlite --every 1h
 
-FROM docker.io/library/rust:1.100.1-slim-trixie@sha256:996ea1f6b13cbc7c6af06cca5e109a178aadc9717bfcd58ca64240f9bbc15e7c AS build
+FROM docker.io/library/rust:1.100.1-slim-trixie@sha256:bdf548b9314415469f081d13981d641e7720fb716ca288af2006993cdf8fd819 AS build
 WORKDIR /src
 COPY . .
 ARG MANIFEST=apps/picket-provider-run/Cargo.toml
@@ -25,7 +25,7 @@ ENV CARGO_TARGET_DIR=/target
 RUN cargo build --release --locked --manifest-path "${MANIFEST}" --bin "${BIN}" \
  && install -D -m 0755 "/target/release/${BIN}" /out/picket-provider-run
 
-FROM docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 # The security fixes released since the base image was built.
 RUN apt-get update \
  && apt-get upgrade -y \

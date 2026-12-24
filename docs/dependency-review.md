@@ -126,8 +126,8 @@ build and test dependencies. Review the final live bundle under #1006.
 
 ### `browser-extension/package.json` & `tools/dependency-health/package.json`
 
-- **`browser-extension` (14 dev-only, 0 runtime):** `vite`, `typescript`, `typescript-native`, `eslint`, `@eslint/js`, `typescript-eslint`, `globals`, `@types/node`, `@types/webextension-polyfill`, `vitest`, `@vitest/coverage-v8`, `jsdom`, `@playwright/test` `1.66.0` (coupled to Playwright container image in `scripts/ci-versions.env` via Renovate), `addons-linter` `10.18.0` (Firefox AMO static checks; introduces accepted deprecated dev transitives `eslint 9.39.4` and `whatwg-encoding 3.1.1` plus `cheerio` overrides for `css-what` and `parse5*`) — **keep / monitor** overrides when `addons-linter` updates.
-- **`tools/dependency-health` (1 dev-only):** `knip` `6.55.0` — **keep** (dead-code and unused-dependency analysis for JS/TS).
+- **`browser-extension` (14 dev-only, 0 runtime):** `vite`, `typescript`, `typescript-native`, `eslint`, `@eslint/js`, `typescript-eslint`, `globals`, `@types/node`, `@types/webextension-polyfill`, `vitest`, `@vitest/coverage-v8`, `jsdom`, `@playwright/test` `1.66.1` (coupled to Playwright container image in `scripts/ci-versions.env` via Renovate), `addons-linter` `10.18.0` (Firefox AMO static checks; introduces accepted deprecated dev transitives `eslint 9.39.4` and `whatwg-encoding 3.1.1` plus `cheerio` overrides for `css-what` and `parse5*`) — **keep / monitor** overrides when `addons-linter` updates.
+- **`tools/dependency-health` (1 dev-only):** `knip` `6.58.0` — **keep** (dead-code and unused-dependency analysis for JS/TS).
 
 ### Go parity oracle (`tools/urlfilter-oracle/go.mod`, test-only, never shipped)
 
@@ -140,13 +140,13 @@ build and test dependencies. Review the final live bundle under #1006.
 ## 4. Toolchains, CI Tools, GitHub Actions, and Container Images
 
 - **Toolchains:** Rust `1.100.1` (`rust-toolchain.toml`, synced with provider-run Dockerfile), Node `26.15.1` (`.node-version`), Go `1.27.5` (`tools/urlfilter-oracle/go.mod`), Zig `0.17.1` (`scripts/ci-versions.env`, SHA-256 pinned), `cargo-deb` `3.8.0` (`scripts/ci-versions.env`, cached in `packages.yml`) — **keep**; monitored daily by `dependency-health.yml`.
-- **Pinned CI binaries (`scripts/install-ci-tool.sh`, SHA-256 verified, updated by Renovate except `cargo-deny`):** `cargo-machete`, `cargo-deny`, `cargo-zigbuild`, `cargo-nextest`, `cargo-llvm-cov`, `typos`, `zizmor`, `shellcheck`, `actionlint`, `osv-scanner` — **keep**; added checksum-pinned `hadolint` (`v2.16.1`), `cargo-auditable` (`v0.7.8` x86_64 + aarch64), and `uv` (`0.13.15`).
+- **Pinned CI binaries (`scripts/install-ci-tool.sh`, SHA-256 verified, updated by Renovate except `cargo-deny`):** `cargo-machete`, `cargo-deny`, `cargo-zigbuild`, `cargo-nextest`, `cargo-llvm-cov`, `typos`, `zizmor`, `shellcheck`, `actionlint`, `osv-scanner` — **keep**; added checksum-pinned `hadolint` (`v2.17.0`), `cargo-auditable` (`v0.7.8` x86_64 + aarch64), and `uv` (`0.14.0`).
 - **GitHub Actions (all commit-SHA pinned, updated by Dependabot):** `actions/checkout`, `actions/setup-node`, `actions/cache` (`/restore`, `/save`), `actions/upload-artifact`, `actions/download-artifact`, `actions/dependency-review-action`, `actions/upload-code-coverage`, `github/codeql-action/{init,analyze,upload-sarif}`, `Swatinem/rust-cache`, `dorny/paths-filter` — **keep**. Pinned remaining `ubuntu-latest` runners in `ci.yml` and `coverage.yml` to `ubuntu-26.04`.
 - **Container base images (all `@sha256:` digest pinned, verified by `report.docker_digests()`):**
-  - `docker.io/library/debian:13-slim@sha256:8aa5a7...` (`packaging/docker/Dockerfile`, `packaging/docker/provider-run/Dockerfile`) — **pinned (done)**, updated by Dependabot (`docker`).
-  - `docker.io/library/rust:1.100.1-slim-trixie@sha256:996ea1...` (`packaging/docker/provider-run/Dockerfile`) — **pinned (done)**, synced with `rust-toolchain.toml`.
-  - `docker.io/library/python:3.13-slim@sha256:168d3a...` (`packaging/docker/provider-run/compose.proxy-test.yml`) — **pinned (done)**, updated by Dependabot (`docker-compose`).
-  - `mcr.microsoft.com/playwright:v1.66.0-noble@sha256:34fd38...` (`scripts/ci-versions.env`) and `renovate/renovate:45.32.2@sha256:4947fc...` (`scripts/renovate-image.env`) — **keep**, updated by Renovate.
+  - `docker.io/library/debian:13-slim@sha256:faa19a...` (`packaging/docker/Dockerfile`, `packaging/docker/provider-run/Dockerfile`) — **pinned (done)**, updated by Dependabot (`docker`).
+  - `docker.io/library/rust:1.100.1-slim-trixie@sha256:bdf548...` (`packaging/docker/provider-run/Dockerfile`) — **pinned (done)**, synced with `rust-toolchain.toml`.
+  - `docker.io/library/python:3.15-slim@sha256:0f67aa...` (`packaging/docker/provider-run/compose.proxy-test.yml`) — **pinned (done)**, updated by Dependabot (`docker-compose`).
+  - `mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ec...` (`scripts/ci-versions.env`) and `renovate/renovate:45.50.1@sha256:80fc80...` (`scripts/renovate-image.env`) — **keep**, updated by Renovate.
 
 ## 5. Material Transitive Findings, Alternatives, and Evidence Gaps
 
