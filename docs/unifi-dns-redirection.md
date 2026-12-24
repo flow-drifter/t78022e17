@@ -211,18 +211,28 @@ resolver for packets with the firewall mark `0x80000000`. `ebtables` sets that m
 haven't signed in at the hotspot portal. For IPv6 the rule is there too, but the chain it leads to
 is empty, so marked queries go on to the NAT rules like any others.
 
+**Known limitation: the hotspot portal's sign-in page doesn't open by itself.** The zone's
+`PicketEdge:DNS-GW` policy also rejects the queries UniFi sends to its own resolver, because it stands
+above UniFi's rule that would accept them. A guest who hasn't signed in gets no DNS answer. Phones and
+laptops look for a portal by requesting a plain HTTP page by name, so they never reach the sign-in
+page and can't sign in. This affects every guest network with a portal, whether it has a profile or
+not, and Picket raises no alert for it. For guests, use a network with a profile and a Wi-Fi password
+instead of the portal. Letting guests who haven't signed in through would give them UniFi's resolver,
+which Picket doesn't filter (#2096).
+
 - **Other networks** stay `redirect` as long as the helper can show that their packets can't carry
   the mark. While the rule is there, each pass also reads `ebtables` (`broute`, `nat`, `filter`)
   and iptables (`raw`, `mangle`). Every rule that could set the bit must be limited to other
   bridges, and the `ebtables` rule that sets it must be found. If a table can't be read, or some
   other rule may set the bit, the network is `missing` and the reason names the table or rule.
   The same goes for an interface that sits on another device, such as a VLAN on a bridge.
-- **The guest network**, with a profile, reports `redirect_after_sign_in` for IPv4: UniFi answers
-  guests who haven't signed in, Picket everyone else. The helper checks that the marked queries go
-  to the gateway's port 53. It can't check that UniFi marks only guests who haven't signed in. The
-  state raises no alert, because it is how UniFi's portal works and stays for as long as the
-  network has one. It doesn't delay a port change either: the marked queries never reach a Picket port. If the
-  network's own redirect is missing, it is `missing` and raises the usual alert.
+- **The guest network**, with a profile, reports `redirect_after_sign_in` for IPv4: UniFi's rule takes
+  the queries of guests who haven't signed in, and Picket answers everyone else. The helper checks
+  that the marked queries go to the gateway's port 53. It can't check that UniFi marks only guests
+  who haven't signed in, nor that they get an answer (see the limitation above). The state raises no
+  alert, because it is how UniFi's portal works and stays for as long as the network has one. It
+  doesn't delay a port change either: the marked queries never reach a Picket port. If the network's own
+  redirect is missing, it is `missing` and raises the usual alert.
 - **IPv6 on the guest network**, set to `redirect`, reports `redirect` once the marked queries are
   proven to reach Picket's current port over both UDP and TCP. If UniFi's chain sends both to its
   own resolver, it reports `redirect_after_sign_in`, as for IPv4. If only one goes there, or they may
