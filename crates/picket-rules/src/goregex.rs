@@ -2708,6 +2708,10 @@ mod tests {
             (r"\p{LC}", "a", "1"),
             (r"[^\x{80}-\x{10FFFF}]", "a", "é"),
             ("a{0,0}b", "b", "ab"),
+            (r"\a", "\u{7}", "a"),
+            (r"\f", "\u{c}", "f"),
+            ("a{1,3}", "aaa", "aaaa"),
+            ("[a-a]", "a", "b"),
         ] {
             let whole = format!("^(?:{class})$");
             assert!(m(&whole, inside), "{class} matches {inside:?}");
@@ -2741,8 +2745,59 @@ mod tests {
             ("^(?:(?i:a)|A)$", "a", true),
             ("(?i)^ab[Cc]$", "abc", true),
             ("^ab[Cc]$", "abc", true),
+            ("(?i)^(?:[ab]{2}x|[cd]{2}y)$", "ccy", true),
+            ("(?i)^(?:[ac]x|[a-c]y)$", "by", true),
+            ("(?i)^(?:[^1-42]x|[^12])$", "3", true),
+            (r"(?i)^[\pL-]$", "a", true),
+            ("(?i)^(?-i:[Ab])$", "b", true),
+            ("(?i)^(?-i:A|(?i:a))$", "a", true),
+            ("(?i)^(?-i:A|(?s:A))$", "a", false),
         ] {
             assert_eq!(m(go, text), want, "{go} on {text:?}");
         }
+    }
+
+    /// Verdicts from Go's `regexp`: an empty branch, branches that begin with a Unicode class, runs of
+    /// one-rune branches from nested groups, and repeats without an upper bound.
+    #[test]
+    fn grouped_branches_match_as_go() {
+        for (go, text, want) in [
+            (r"(?i)^(?:www\.|)ads$", "www.ads", true),
+            (r"(?i)^(?:\pLx|\pNy)$", "1y", true),
+            (r"(?i)^(?:\pLx|\pNy)$", "ay", false),
+            ("(?i)^(?:(?:(?:xy|a)|[b-d])|(?:a|(?:[e-g]|zz)))$", "f", true),
+            ("(?i)^(?:(?:xy|[b-d])|(?:.|(?:[b-d]|zz)))$", "q", true),
+            ("(?i)^((ab{2}){0,}){2}$", "abb", true),
+        ] {
+            assert_eq!(m(go, text), want, "{go} on {text:?}");
+        }
+    }
+
+    /// Go refuses these too, so in AdGuard the rule matches nothing.
+    #[test]
+    fn bad_repeats_and_groups_are_refused_as_in_go() {
+        for bad in [
+            "(a{501}){0,2}",
+            "a{1000000000}",
+            "a{2,1000000000}",
+            "(?P=n>a)",
+            "(?i<n>a)",
+        ] {
+            assert!(translate(bad).is_err(), "Go refuses {bad}");
+        }
+        let nested = |n: usize| translate(&format!("{}a{}", "(".repeat(n), ")".repeat(n)));
+        assert!(nested(999).is_ok());
+        assert_eq!(nested(1000), Err(GoRegexError::NestingDepth));
+        // Factoring out `a` and then `b` takes the height from 1000 to 1003 between two checks.
+        let tall = |c: char| format!("ab{}{c}{}", "(".repeat(998), ")".repeat(998));
+        let factored = format!("{}|{}|ac", tall('x'), tall('y'));
+        assert_eq!(translate(&factored), Err(GoRegexError::NestingDepth));
+    }
+
+    #[test]
+    fn regexes_over_the_length_limit_are_refused() {
+        let long = "a".repeat(MAX_GO_REGEX_LEN + 1);
+        // Not `assert_eq!`, which would print the whole regex.
+        assert!(translate(&long) == Err(GoRegexError::Large));
     }
 }
