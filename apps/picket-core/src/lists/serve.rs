@@ -9,7 +9,8 @@
 //!   archive, [`super::suricata`])
 //!
 //! A list core doesn't serve (an unknown bundle or profile, a profile whose list is off, or a
-//! bundle without generated Suricata rules) returns `404`.
+//! bundle without generated Suricata rules) returns `404`; one whose file is there but can't be opened,
+//! `503`.
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -48,10 +49,21 @@ fn not_found() -> Response {
     StatusCode::NOT_FOUND.into_response()
 }
 
-/// The file at `path`, streamed with its `Content-Length`; `None` when it can't be opened.
+/// The file at `path`, streamed with its `Content-Length`: `None` when it is gone, `503` when it
+/// can't be opened for another reason (no free file descriptor, say).
 async fn file_response(path: &std::path::Path) -> Option<Response> {
-    let file = tokio::fs::File::open(path).await.ok()?;
-    let (body, len) = crate::web::download::file_body(file.into_std().await, None).ok()?;
+    let opened = async {
+        let file = tokio::fs::File::open(path).await?;
+        crate::web::download::file_body(file.into_std().await, None)
+    };
+    let (body, len) = match opened.await {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot open a published list");
+            return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
+        }
+    };
     let mut r = Response::new(body);
     r.headers_mut()
         .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
@@ -118,6 +130,9 @@ pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: H
     let Some(mut r) = file_response(&file).await else {
         return not_found();
     };
+    if r.status() != StatusCode::OK {
+        return r;
+    }
     let h = r.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -138,6 +153,18 @@ pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: H
 }
 
 async fn get_suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response {
+    // A rebuild deletes the archive it replaces, which can be the one whose row was just read. The
+    // row then names the new one.
+    match suricata_archive(s, bundle, headers).await {
+        Some(r) => r,
+        None => suricata_archive(s, bundle, headers)
+            .await
+            .unwrap_or_else(not_found),
+    }
+}
+
+/// The answer from the archive's row as it is now; `None` when the file it names is gone.
+async fn suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Option<Response> {
     let b = bundle.to_string();
     let row: Option<(String, String, String)> = match s
         .db
@@ -159,10 +186,10 @@ async fn get_suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap
         .await
     {
         Ok(r) => r,
-        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(_) => return Some(StatusCode::SERVICE_UNAVAILABLE.into_response()),
     };
     let Some((path, etag, written)) = row else {
-        return not_found();
+        return Some(not_found());
     };
     let last_modified = crate::util::parse_ts(&written)
         .map(|t| crate::util::http_date(&t))
@@ -178,12 +205,13 @@ async fn get_suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap
         if let Ok(v) = HeaderValue::from_str(&quoted) {
             r.headers_mut().insert(header::ETAG, v);
         }
-        return r;
+        return Some(r);
     }
     let file_path = s.data_dir.join(&path);
-    let Some(mut r) = file_response(&file_path).await else {
-        return not_found();
-    };
+    let mut r = file_response(&file_path).await?;
+    if r.status() != StatusCode::OK {
+        return Some(r);
+    }
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -193,12 +221,27 @@ async fn get_suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap
     if let Ok(v) = HeaderValue::from_str(&last_modified) {
         h.insert(header::LAST_MODIFIED, v);
     }
-    r
+    Some(r)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a file that is gone reads as missing. A link to itself stands for every other reason
+    /// that a file can't be opened.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_opened_is_not_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.txt");
+        assert!(file_response(&path).await.is_none());
+        std::os::unix::fs::symlink(&path, &path).unwrap();
+        let r = file_response(&path).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "||ads.example^\n").unwrap();
+        assert_eq!(file_response(&path).await.unwrap().status(), StatusCode::OK);
+    }
 
     #[test]
     fn list_paths() {
