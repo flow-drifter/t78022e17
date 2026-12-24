@@ -2997,6 +2997,9 @@ fn trial_results_capped(
             if e.2.len() < TRIAL_RULES_PER_NAME {
                 let ms: Vec<Match> = mj.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
                 for m in ms {
+                    if e.2.len() == TRIAL_RULES_PER_NAME {
+                        break;
+                    }
                     e.2.insert(TrialRule {
                         feed: m.feed,
                         rule: m.text,

@@ -440,31 +440,46 @@ fn blocks(outcome: &Outcome, stage: Stage) -> bool {
     }
 }
 
-/// What one matching rule did for a value checked at `stage` against a trial bundle. The rule that
-/// decided a block is `Decisive` here, which ranks above its matches of the value at other stages
-/// until they are deduplicated; it is then stored as `WouldBlock`.
-fn trial_role(res: &MatchResult, m: &RuleMatch, rule: &Rule, stage: Stage) -> MatchRole {
+/// Whether `rule` alone would block `value` at `stage`. A rewrite only answers a query, and one of a
+/// name to itself is skipped.
+fn blocks_alone(rule: &Rule, value: &str, stage: Stage) -> bool {
+    !rule.is_exception()
+        && match &rule.spec.dnsrewrite {
+            None => true,
+            Some(rewrite) => stage == Stage::Query && rewrite.cname.as_deref() != Some(value),
+        }
+}
+
+/// What one matching rule did for `value`, checked at `stage` against a trial bundle whose rules
+/// `rule` gives by index. The rule that decided a block is `Decisive` here, which ranks above its
+/// matches of the value at other stages until they are deduplicated; it is then stored as
+/// `WouldBlock`.
+fn trial_role<'a>(
+    res: &MatchResult,
+    m: &RuleMatch,
+    stage: Stage,
+    value: &str,
+    rule: impl Fn(usize) -> Option<&'a Rule>,
+) -> MatchRole {
     let hit = blocks(&res.outcome, stage);
+    let blocking = |i: usize| rule(i).is_some_and(|r| blocks_alone(r, value, stage));
+    let exception = rule(m.rule).is_some_and(Rule::is_exception);
     match m.role {
         Role::Overridden(_) => MatchRole::Overridden,
         Role::Decisive if hit => MatchRole::Decisive,
-        Role::Decisive if rule.is_exception() => MatchRole::LetThrough,
-        // A rewrite exception never decides: it let the name through by cancelling its rewrite.
+        Role::Decisive if exception => MatchRole::LetThrough,
+        Role::AlsoMatched if hit && blocking(m.rule) => MatchRole::WouldBlock,
+        // Only one exception decides, and a rewrite exception never does: each that cancelled a
+        // rule that would have blocked let the value through too.
         Role::AlsoMatched
             if !hit
-                && stage == Stage::Query
-                && rule.is_exception()
-                && res.matches.iter().any(|o| o.by == Some(m.rule)) =>
+                && exception
+                && res
+                    .matches
+                    .iter()
+                    .any(|o| o.by == Some(m.rule) && blocking(o.rule)) =>
         {
             MatchRole::LetThrough
-        }
-        // Another rule that blocks the value too. A rewrite only does where one is applied.
-        Role::AlsoMatched
-            if hit
-                && !rule.is_exception()
-                && (!rule.is_rewrite() || matches!(res.outcome, Outcome::Rewrite(_))) =>
-        {
-            MatchRole::WouldBlock
         }
         Role::Decisive | Role::AlsoMatched => MatchRole::AlsoMatched,
     }
@@ -679,7 +694,11 @@ pub fn check_bundles(
                 &res,
                 *stage,
                 v,
-                |m, rule| trial_role(&res, m, rule, *stage),
+                |m| {
+                    trial_role(&res, m, *stage, &v.text(), |i| {
+                        cands.rows.get(i).map(|row| &row.rule)
+                    })
+                },
                 if hit { &mut matches } else { &mut passed },
             );
         }
@@ -1085,36 +1104,40 @@ mod tests {
 
     #[test]
     fn a_trial_match_says_what_its_rule_did() {
-        // Each rule's role for `name` checked at `stage`, in the order of `lines`.
-        let roles = |lines: &[&str], name: &str, stage: Stage| -> Vec<&'static str> {
-            let rules: Vec<Rule> = lines
-                .iter()
-                .flat_map(|l| match classify_adblock_line(l, false) {
-                    Line::Items(items) => items,
-                    Line::Skipped => panic!("{l} is no rule"),
-                })
-                .filter_map(|i| if let Item::Rule(r) = i { Some(r) } else { None })
-                .collect();
-            assert_eq!(rules.len(), lines.len());
-            let matcher = BundleMatcher::new(BundlePurpose::Block, rules.clone());
-            let ctx = QueryCtx {
-                qtype: 1,
-                ..Default::default()
+        // Each rule's role for `name` checked at `stage`, in the order of `lines`: the rules of one
+        // feed, or each of the feed `feeds` names, which keeps its exceptions to itself.
+        let roles_by =
+            |lines: &[&str], feeds: Option<&[&str]>, name: &str, stage: Stage| -> Vec<&'static str> {
+                let rules: Vec<Rule> = lines
+                    .iter()
+                    .flat_map(|l| match classify_adblock_line(l, false) {
+                        Line::Items(items) => items,
+                        Line::Skipped => panic!("{l} is no rule"),
+                    })
+                    .filter_map(|i| if let Item::Rule(r) = i { Some(r) } else { None })
+                    .collect();
+                assert_eq!(rules.len(), lines.len());
+                let matcher = match feeds {
+                    Some(feeds) => BundleMatcher::by_feed(BundlePurpose::Block, rules.clone(), feeds),
+                    None => BundleMatcher::new(BundlePurpose::Block, rules.clone()),
+                };
+                let ctx = QueryCtx {
+                    qtype: 1,
+                    ..Default::default()
+                };
+                let res = matcher.match_dotted(name, &ctx);
+                (0..rules.len())
+                    .map(|i| {
+                        let m = res
+                            .matches
+                            .iter()
+                            .find(|m| m.rule == i)
+                            .expect("every rule matches");
+                        trial_role(&res, m, stage, name, |i| rules.get(i)).as_str()
+                    })
+                    .collect()
             };
-            let res = matcher.match_dotted(name, &ctx);
-            rules
-                .iter()
-                .enumerate()
-                .map(|(i, rule)| {
-                    let m = res
-                        .matches
-                        .iter()
-                        .find(|m| m.rule == i)
-                        .expect("every rule matches");
-                    trial_role(&res, m, rule, stage).as_str()
-                })
-                .collect()
-        };
+        let roles = |lines: &[&str], name: &str, stage: Stage| roles_by(lines, None, name, stage);
         let (block, sub, allow) = ("||x.example^", "||a.x.example^", "@@||a.x.example^");
         let (rewrite, unrewrite) = ("||x.example^$dnsrewrite=192.0.2.1", "@@||a.x.example^$dnsrewrite");
         let name = "a.x.example";
@@ -1149,6 +1172,35 @@ mod tests {
             ),
             ["also_matched", "decisive"]
         );
+        let (to, to_itself) = (
+            "||a.x.example^$dnsrewrite=b.example",
+            "||a.x.example^$dnsrewrite=a.x.example",
+        );
+        assert_eq!(
+            roles(&[to, to_itself], name, Stage::Query),
+            ["decisive", "also_matched"]
+        );
+        // An exception that cancels only another exception let nothing through.
+        assert_eq!(
+            roles(
+                &["@@||a.x.example^$dnsrewrite=192.0.2.9", unrewrite],
+                name,
+                Stage::Query
+            )[1],
+            "also_matched"
+        );
+        // Two feeds that each block the name and exempt it: it passes because of both exceptions.
+        for stage in [Stage::Query, Stage::Cname] {
+            assert_eq!(
+                roles_by(
+                    &[block, allow, sub, allow],
+                    Some(&["a", "a", "b", "b"]),
+                    name,
+                    stage
+                ),
+                ["overridden", "let_through", "overridden", "let_through"]
+            );
+        }
     }
 
     #[test]
