@@ -39,11 +39,12 @@ use picket_rules::compile::{KeyValue, Part, can_match_ip_text, covering_subs, is
 use picket_rules::entity::{EntityExpander, EntityTable, MAX_ENTITIES_PER_BUNDLE};
 use picket_rules::exclusion::{LocalExceptions, is_local_exception, next_left};
 use picket_rules::flags::Level;
+pub use picket_rules::matcher::takes_part;
 use picket_rules::matcher::{BundlePurpose, PatternAdmission, pattern_admission_of};
 use picket_rules::name::reverse_dotted;
 use picket_rules::order::{MatchOrder, urlfilter_order};
 use picket_rules::psl::PublicSuffixList;
-use picket_rules::rule::{Folded, Kind, PatternSpec, RichRule, Rule, RuleType};
+use picket_rules::rule::{Folded, Kind, PatternSpec, RichRule, Rule};
 
 use crate::FORMAT;
 use crate::hash::{KeyHash, bundle_hash_seed};
@@ -153,17 +154,6 @@ fn class_of(r: &Rule) -> IpPatternClass {
         Some(Level::Allow) => IpPatternClass::Allow,
         _ => IpPatternClass::Block,
     }
-}
-
-/// True for a rule of a `purpose` bundle that compiles to something of its own. A feed-local exception
-/// acts through the blocks of its feed, and a `$badfilter` rule takes part only as a rewrite (AdGuard
-/// computes rewrites without it).
-pub fn takes_part(purpose: BundlePurpose, isolate_feeds: bool, r: &Rule) -> bool {
-    !r.kind.is_browser()
-        && r.rule_type != RuleType::Browser
-        && (purpose != BundlePurpose::LookupScope || r.rule_type == RuleType::Dns)
-        && !(isolate_feeds && is_local_exception(r))
-        && (!r.is_badfilter() || r.is_rewrite())
 }
 
 /// What `effect` leaves of the conditions of `r`, a rule that [`takes_part`]: `None` when nothing is

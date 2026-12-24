@@ -23,7 +23,6 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(rule) = Rule::from_stored(t, k, key, flags, json) {
         let _ = rule.fold();
         let _ = rule.pattern_spec();
-        let _ = rule.ip_spec();
         let _ = rule.name();
     }
 });
