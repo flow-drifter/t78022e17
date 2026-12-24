@@ -1360,6 +1360,7 @@ mod tests {
                             addresses_only: false,
                             previews: vec![],
                             error: None,
+                            over_limit: false,
                         };
                         crate::feeds::store::upsert_provider_file_probe(&tx, provider, &probe, "")?;
                     }

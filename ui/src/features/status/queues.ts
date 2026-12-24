@@ -77,7 +77,7 @@ export const QUEUE_RELATED_ALERT_KINDS: Record<string, readonly string[]> = {
   dnssec: ["dnssec_unavailable"],
   crosscheck: ["crosscheck_paused"],
   lookup: ["lookup_provider_down", "lookup_provider_auth_failed", "lookup_self_test_failed"],
-  feed_check: ["feed_down", "feed_provider_down", "sqs_queue_down"],
+  feed_check: ["feed_down", "feed_provider_down", "feed_files_failing", "sqs_queue_down"],
   feed_ingest: ["feed_down", "feed_provider_down"],
   feed_reingest: ["feed_down", "feed_provider_down"],
   bundle_build: ["bundle_build_failed", "bundle_over_budget"],

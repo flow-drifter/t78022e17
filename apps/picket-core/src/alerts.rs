@@ -27,7 +27,7 @@
 //!
 //! The edge kinds' raise and resolve rules live with what feeds them (`edges::status`,
 //! `logs::ingest`, `edges::releases`); the feed kinds (`feed_down`, `feed_provider_down`,
-//! `feed_stale`, `feed_added`, `feed_limit_reached`, `sqs_queue_down`,
+//! `feed_files_failing`, `feed_stale`, `feed_added`, `feed_limit_reached`, `sqs_queue_down`,
 //! `feed_provider_listing_incomplete`, `feed_held`, `feed_rules_dropped`, `feed_redirect_added`,
 //! `feed_rebuilt`, `feed_parser_replay`) with `feeds::check`, `feeds::sqs`,
 //! `feeds::select`, `feeds::stale`, `feeds::ingest` and `feeds::rebuild`.

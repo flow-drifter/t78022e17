@@ -3,7 +3,8 @@
 //! before. Its title names no duration, so it is right whatever the delay. While checks keep
 //! failing it stays one alert, and the next good check resolves it. A file over the download limit
 //! raises `feed_down` at the first failed check instead, for each such feed and not once more for
-//! the provider.
+//! the provider. Selected files that have no feed, because they can't be read to detect their
+//! format, share one `feed_files_failing` for their provider.
 
 use crate::common;
 
@@ -536,4 +537,260 @@ async fn a_cron_feed_over_the_limit_is_checked_before_its_list_expires() {
         alert(&c, "feed_down:cron").await.unwrap().state,
         AlertState::Resolved
     );
+}
+
+async fn provider_checks(c: &Core, provider: &str) -> i64 {
+    let p = provider.to_string();
+    c.state
+        .db
+        .read(move |c| {
+            Ok::<_, anyhow::Error>(c.query_row(
+                "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1",
+                [p],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+/// Moves the clock on by `by` and checks `provider`, which may have no feed.
+async fn check_provider_after(c: &Core, time: &ManualTime, by: Duration, provider: &str) {
+    let free = || async { !c.state.feeds.is_checking(provider) };
+    wait_until("the provider to be free", free).await;
+    let before = provider_checks(c, provider).await;
+    time.advance(by);
+    check_provider(c, provider).await;
+    wait_until("the check", || async {
+        provider_checks(c, provider).await > before && free().await
+    })
+    .await;
+}
+
+/// A provider whose files are all to be detected, added and checked once.
+async fn undetected(c: &Core, module: &str, config: serde_json::Value, pattern: &str) {
+    let r = ui(c, Method::POST, "/feed-providers")
+        .json(&json!({"id": "p", "name": "P", "module": module, "config": config, "files": [{"match": pattern}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    settled(c).await;
+}
+
+/// Waits until the provider was checked, with each feed that check added, and nothing runs.
+async fn settled(c: &Core) {
+    wait_until("the provider and its feeds to be checked", || async {
+        for f in c.state.feeds.provider_feeds("p") {
+            if checks(c, &f.id).await == 0 || c.state.feeds.is_busy(&f.id) {
+                return false;
+            }
+        }
+        provider_checks(c, "p").await >= 1 && !c.state.feeds.is_checking("p")
+    })
+    .await;
+}
+
+fn files_of(c: &Core) -> Vec<String> {
+    let mut f: Vec<String> = c
+        .state
+        .feeds
+        .provider_feeds("p")
+        .into_iter()
+        .filter_map(|f| f.file)
+        .collect();
+    f.sort();
+    f
+}
+
+/// A file over the limit gets no feed while its format can't be detected: the provider's alert
+/// names it at once, and the raised limit gives it its feed without the hour a retry waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undetected_file_over_the_limit_alerts_at_once() {
+    let (srv, repo) = common::github::fake().await;
+    let list = big_list();
+    repo.lock()
+        .unwrap()
+        .set(1, &[("big.txt", list.as_str()), ("ok.txt", "b.example\n")]);
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    undetected(&c, "github", json!({"owner": "o", "repo": "r"}), "*.txt").await;
+    assert_eq!(files_of(&c), ["ok.txt"]);
+    let a = alert(&c, "feed_files_failing:p").await.expect("raised at once");
+    assert_eq!((a.state, a.count), (AlertState::Open, 1));
+    assert_eq!(
+        a.title,
+        "Feed provider P: the selected file big.txt can't be read"
+    );
+    assert_eq!(a.details["files"], json!(["big.txt"]));
+    assert_eq!(a.details["last_error"], OVER);
+    assert!(alert(&c, "feed_provider_down:p").await.is_none());
+
+    c.state.feeds.clear_last_check("p");
+    set_limit(&c, 2).await;
+    wait_until("the big file's feed", || async {
+        files_of(&c) == ["big.txt", "ok.txt"] && !c.state.feeds.is_checking("p")
+    })
+    .await;
+    let a = alert(&c, "feed_files_failing:p").await.unwrap();
+    assert_eq!(a.state, AlertState::Resolved);
+}
+
+/// One member over the limit fails the reading of its whole archive: one alert names every file
+/// that got no feed for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undetected_archive_over_the_limit_alerts_once() {
+    let archive = |big: &[u8]| {
+        gzip(&picket_provider_sdk::testkit::tar(&[
+            (b"lists/big", b'0', big),
+            (b"lists/ok", b'0', b"b.example\n"),
+        ]))
+    };
+    // Over the limit, then one with a member that is itself an archive, then a good one.
+    let archives = [
+        archive(big_list().as_bytes()),
+        archive(&gzip(b"a.example\n")),
+        archive(b"a.example\n"),
+    ];
+    let served = Arc::new(AtomicUsize::new(0));
+    let n = served.clone();
+    let srv = TestServer::start(&[HOST], move |_: &Seen| {
+        Reply::ok(archives[n.load(Ordering::SeqCst)].clone())
+    })
+    .await;
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    let config = json!({"url": format!("https://{HOST}/l.tar.gz"), "archive": "tar"});
+    undetected(&c, "http", config, "lists/*").await;
+    assert!(files_of(&c).is_empty());
+    let a = alert(&c, "feed_files_failing:p").await.expect("raised at once");
+    assert_eq!(a.title, "Feed provider P: 2 selected files can't be read");
+    assert_eq!(a.details["files"], json!(["lists/big", "lists/ok"]));
+    assert_eq!(a.details["last_error"], OVER);
+
+    // The try after the raise fails for another reason: still unreadable, so still open.
+    served.store(1, Ordering::SeqCst);
+    let before = provider_checks(&c, "p").await;
+    c.state.feeds.clear_last_check("p");
+    set_limit(&c, 2).await;
+    wait_until("the check the raised limit starts", || async {
+        provider_checks(&c, "p").await > before && !c.state.feeds.is_checking("p")
+    })
+    .await;
+    let a = alert(&c, "feed_files_failing:p").await.unwrap();
+    assert_eq!((a.state, a.count), (AlertState::Open, 1));
+    let error = a.details["last_error"].as_str().unwrap();
+    assert!(error.contains("nested archive"), "{error}");
+
+    served.store(2, Ordering::SeqCst);
+    check_provider_after(&c, &time, 61 * MINUTE, "p").await;
+    assert_eq!(files_of(&c), ["lists/big", "lists/ok"]);
+    let a = alert(&c, "feed_files_failing:p").await.unwrap();
+    assert_eq!(a.state, AlertState::Resolved);
+}
+
+/// Another failure is reported once a try fails after the delay, not for one failure alone however
+/// short the delay, and a file that can be read again resolves the alert.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undetected_file_that_keeps_failing_alerts_after_the_delay() {
+    let fixed = Arc::new(AtomicBool::new(false));
+    let f = fixed.clone();
+    // A member that is itself an archive is refused once it is read, not when it is listed.
+    let nested = picket_provider_sdk::testkit::tar(&[(b"list", b'0', &gzip(b"a.example\n"))]);
+    let good = picket_provider_sdk::testkit::tar(&[(b"list", b'0', b"a.example\n")]);
+    let srv = TestServer::start(&[HOST], move |_: &Seen| {
+        Reply::ok(if f.load(Ordering::SeqCst) {
+            good.clone()
+        } else {
+            nested.clone()
+        })
+    })
+    .await;
+    let time = ManualTime::new();
+    let c = core_at(&srv, &time, "feed_files_failing", Some("5m")).await;
+    let config = json!({"url": format!("https://{HOST}/l.tar"), "archive": "tar"});
+    undetected(&c, "http", config, "*").await;
+    check_provider_after(&c, &time, 59 * MINUTE, "p").await;
+    assert!(alert(&c, "feed_files_failing:p").await.is_none());
+
+    check_provider_after(&c, &time, 2 * MINUTE, "p").await;
+    let a = alert(&c, "feed_files_failing:p")
+        .await
+        .expect("raised after its delay");
+    assert_eq!(a.title, "Feed provider P: the selected file list can't be read");
+    let error = a.details["last_error"].as_str().unwrap();
+    assert!(error.contains("nested archive"), "{error}");
+    assert!(!error.contains("max_download_mib"), "{error}");
+    assert!(alert(&c, "feed_provider_down:p").await.is_none());
+
+    fixed.store(true, Ordering::SeqCst);
+    check_provider_after(&c, &time, 61 * MINUTE, "p").await;
+    assert_eq!(files_of(&c), ["list"]);
+    let a = alert(&c, "feed_files_failing:p").await.unwrap();
+    assert_eq!(a.state, AlertState::Resolved);
+}
+
+/// While the provider itself fails, its own alert is the only one: a file whose format wasn't
+/// recognized isn't tried, so it isn't reported as unreadable for the provider's failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_provider_raises_no_alert_for_its_undetected_files() {
+    let down = Arc::new(AtomicBool::new(false));
+    let d = down.clone();
+    let tar = picket_provider_sdk::testkit::tar(&[
+        (b"ok", b'0', b"a.example\nb.example\n"),
+        (b"readme", b'0', b"These are my lists. Please enjoy them!\n"),
+    ]);
+    let srv = TestServer::start(&[HOST], move |_: &Seen| {
+        if d.load(Ordering::SeqCst) {
+            Reply::status(503)
+        } else {
+            Reply::ok(tar.clone())
+        }
+    })
+    .await;
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({})).await;
+    let config = json!({"url": format!("https://{HOST}/l.tar"), "archive": "tar"});
+    undetected(&c, "http", config, "*").await;
+    assert_eq!(files_of(&c), ["ok"]);
+
+    down.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        check_provider_after(&c, &time, 61 * MINUTE, "p").await;
+    }
+    let a = alert(&c, "feed_provider_down:p")
+        .await
+        .expect("the provider's alert");
+    assert_eq!(a.state, AlertState::Open);
+    assert!(alert(&c, "feed_files_failing:p").await.is_none());
+}
+
+/// An unreadable file that leaves the listing resolves the alert, also while the provider's own
+/// is open because its feeds fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undetected_file_that_is_gone_resolves_the_alert_while_the_provider_fails() {
+    let (srv, repo) = common::github::fake().await;
+    let list = big_list();
+    repo.lock()
+        .unwrap()
+        .set(1, &[("big.txt", list.as_str()), ("ok.txt", "b.example\n")]);
+    let time = ManualTime::new();
+    let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
+    undetected(&c, "github", json!({"owner": "o", "repo": "r"}), "*.txt").await;
+    assert_eq!(files_of(&c), ["ok.txt"]);
+
+    repo.lock().unwrap().set(2, &[("big.txt", list.as_str())]);
+    for _ in 0..2 {
+        check_provider_after(&c, &time, 61 * MINUTE, "p").await;
+    }
+    for key in ["feed_provider_down:p", "feed_files_failing:p"] {
+        assert_eq!(alert(&c, key).await.expect(key).state, AlertState::Open, "{key}");
+    }
+
+    repo.lock().unwrap().set(3, &[("README", "gone")]);
+    check_provider_after(&c, &time, 5 * MINUTE, "p").await;
+    let files = alert(&c, "feed_files_failing:p").await.unwrap();
+    assert_eq!(files.state, AlertState::Resolved);
+    let provider = alert(&c, "feed_provider_down:p").await.unwrap();
+    assert_eq!(provider.state, AlertState::Open);
 }

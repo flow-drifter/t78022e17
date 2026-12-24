@@ -20,7 +20,8 @@
 //!    own (step 4), or the provider's comes at once while it has no feed. A walk the module
 //!    couldn't finish raises
 //!    `feed_provider_listing_incomplete` for a provider whose `files` holds globs, until a
-//!    listing succeeds. A listing adds feeds for newly selected files ([`super::select`]). The
+//!    listing succeeds. Selected files that can't be read to detect their format, and so have no
+//!    feed, raise one `feed_files_failing` for the provider. A listing adds feeds for newly selected files ([`super::select`]). The
 //!    first check of a provider of one file whose format is to be detected asks for that file:
 //!    the feed it adds takes the same download (step 4).
 //! 4. **Each feed:** `Unchanged` → recorded, `confirmed_at` set on the run that read what the
@@ -882,8 +883,9 @@ async fn finish(
                     e,
                     CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_)
                 ) {
-                    let probe = FileFormatProbe::failed(&file, e.to_string());
-                    store_probe(state, pdef, probe, provider_gen).await?;
+                    let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
+                    let probe = FileFormatProbe::failed(&file, e.to_string(), over_limit);
+                    store_probes(state, pdef, vec![probe], provider_gen).await?;
                 }
                 (Err(e), None)
             }
@@ -1165,9 +1167,11 @@ async fn finish_feeds(
     let mut probed_detected = false;
     if let (Some(m), Some(f)) = (&module, &fetched) {
         let probe = classify_outcome(pdef, &f.file, &f.outcome, m, now_done).await?;
-        store_probe(state, pdef, probe, provider_gen).await?;
+        store_probes(state, pdef, vec![probe], provider_gen).await?;
     }
+    let whole_failed = whole.is_some();
     if let Some(m) = &module
+        && !whole_failed
         && super::select::entries(pdef, m.as_ref())
             .iter()
             .any(|(_, t)| t.as_ref().and_then(|t| t.get("format")).is_none())
@@ -1226,13 +1230,16 @@ async fn finish_feeds(
                                 .and_then(crate::util::parse_ts)
                                 .is_none_or(|t| t <= retry_before) =>
                     {
-                        retry_probe.push(s.file);
+                        retry_probe.push((prev.probed_at.clone(), s.file));
                     }
                     Some(_) => {}
                 }
             }
             // Probe never-probed files before retrying older failures so repeated failures in the
-            // first batch can never starve later files in the listing.
+            // first batch can never starve later files in the listing; of those, the longest untried
+            // first, and before them the ones a raised download limit made due.
+            retry_probe.sort();
+            let retry_probe = retry_probe.into_iter().map(|(_, file)| file);
             let to_probe: Vec<String> = fresh_probe.into_iter().chain(retry_probe).take(cap).collect();
             if !to_probe.is_empty() {
                 match probe_files(state, pdef, &to_probe, provider_gen).await {
@@ -1241,11 +1248,23 @@ async fn finish_feeds(
                     }
                     Err(e) => {
                         tracing::warn!(provider = %provider, error = %format!("{e:#}"), "auto-probing discovered files failed");
+                        if let Some(f) = e.downcast_ref::<ProbeFailed>() {
+                            let probes = to_probe
+                                .iter()
+                                .map(|file| FileFormatProbe::failed(file, f.error.clone(), f.over_limit))
+                                .collect();
+                            store_probes(state, pdef, probes, provider_gen).await?;
+                        }
                     }
                 }
             }
         }
     }
+    let files_delay = state
+        .settings()
+        .alerts
+        .threshold(crate::alerts::delayed::FEED_FILES_FAILING);
+    let (pdef2, module2) = (pdef.clone(), module.clone());
     let pstate_json = pstate_new.as_ref().map(Value::to_string);
     let alerts = state.alerts.clone();
     let p = provider.clone();
@@ -1342,6 +1361,24 @@ async fn finish_feeds(
                 let provider_down = alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
                 if provider_down {
                     alerts.refresh_open_in(tx, &spec, &mut ch)?;
+                }
+                if selection_ok && !whole_failed {
+                    let spec = files_failing_spec(tx, &pdef2, module2.as_deref(), files_delay)?;
+                    let key = format!("feed_files_failing:{p}");
+                    match spec {
+                        Some(spec) if crate::alerts::Alerts::is_open_in(tx, &key)? => {
+                            alerts.refresh_open_in(tx, &spec, &mut ch)?;
+                        }
+                        // The provider's own alert covers a new failure.
+                        Some(_) if provider_down => {}
+                        Some(spec) => {
+                            alerts.raise_in(tx, &spec, &mut ch)?;
+                        }
+                        None => {
+                            let by = json!({"by": "no selected file is unreadable"});
+                            alerts.resolve_in(tx, &key, Some(&by), &mut ch)?;
+                        }
+                    }
                 }
                 // A walk the module couldn't finish (providers.md §3).
                 let key = format!("feed_provider_listing_incomplete:{p}");
@@ -1692,6 +1729,81 @@ async fn finish_feeds(
     Ok(())
 }
 
+/// The most files a `feed_files_failing` alert names.
+const MAX_FAILING_FILES: usize = 10;
+
+/// The alert for the provider's selected files that have no feed because they couldn't be read to
+/// detect their format: at once for a file over the download limit, else once a try fails `delay`
+/// or more after the first that did.
+fn files_failing_spec(
+    tx: &rusqlite::Transaction<'_>,
+    pdef: &FeedProviderDef,
+    module: Option<&dyn crate::modules::download::DownloadModule>,
+    delay: Duration,
+) -> Result<Option<RaiseSpec>> {
+    let Some(m) = module else { return Ok(None) };
+    let formats = store::load_provider_file_formats(tx, &pdef.id)?;
+    if formats.values().all(|f| f.error.is_none()) {
+        return Ok(None);
+    }
+    let listing = store::load_provider_state(tx, &pdef.id)?.listing;
+    let with_feed: BTreeSet<String> = tx
+        .prepare("SELECT file FROM feeds WHERE provider_id = ?1 AND file IS NOT NULL")?
+        .query_map([&pdef.id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut failing: Vec<(String, &store::ProviderFileFormat)> =
+        super::select::selected(pdef, m, listing.as_ref())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| {
+                let format = s.template.as_ref().and_then(|t| t.get("format"));
+                format.and_then(Value::as_str).is_none() && !with_feed.contains(&s.file)
+            })
+            .filter_map(|s| Some((formats.get(&s.file)?, s.file)))
+            .filter(|(f, _)| {
+                let at = |t: &Option<String>| t.as_deref().and_then(crate::util::parse_ts);
+                let kept_failing = at(&f.probed_at)
+                    .zip(at(&f.failed_since))
+                    .is_some_and(|(last, first)| {
+                        Duration::try_from(last - first).unwrap_or_default() >= delay
+                    });
+                f.error.is_some() && f.confirmed_format.is_none() && (f.over_limit || kept_failing)
+            })
+            .map(|(f, file)| (file, f))
+            .collect();
+    // The files a setting helps first: the alert gives the first one's error.
+    failing.sort_by_key(|(_, f)| !f.over_limit);
+    let Some((first, why)) = failing.first() else {
+        return Ok(None);
+    };
+    let what = match failing.len() {
+        1 => format!("the selected file {first} can't be read"),
+        n => format!("{n} selected files can't be read"),
+    };
+    let since = failing
+        .iter()
+        .filter_map(|(_, f)| f.failed_since.as_deref())
+        .min();
+    let files: Vec<&str> = failing
+        .iter()
+        .take(MAX_FAILING_FILES)
+        .map(|(f, _)| f.as_str())
+        .collect();
+    let spec = RaiseSpec::new(
+        "feed_files_failing",
+        Severity::Warning,
+        format!("feed_files_failing:{}", pdef.id),
+        format!("Feed provider {}: {what}", pdef.name),
+        json!({
+            "since": since,
+            "last_error": why.error.as_deref().map(|e| crate::util::sanitize_for_message(e, MAX_ERROR)),
+            "files": files,
+            "count": failing.len(),
+        }),
+    );
+    Ok(Some(spec.feed_provider(pdef.id.clone())))
+}
+
 /// A feed a check added, held busy, and what is stored of it.
 struct AddedFeed {
     def: FeedDef,
@@ -1756,6 +1868,9 @@ pub struct FileFormatProbe {
     /// What each candidate makes of the whole file, the detected format first.
     pub previews: Vec<FormatPreview>,
     pub error: Option<String>,
+    /// The file is over the download limit.
+    #[serde(skip)]
+    pub over_limit: bool,
 }
 
 /// The parse errors a preview quotes.
@@ -1770,7 +1885,7 @@ pub struct FormatPreview {
 }
 
 impl FileFormatProbe {
-    fn failed(file: &str, error: String) -> Self {
+    fn failed(file: &str, error: String, over_limit: bool) -> Self {
         Self {
             file: file.to_owned(),
             outcome: "error".into(),
@@ -1779,8 +1894,17 @@ impl FileFormatProbe {
             addresses_only: false,
             previews: Vec::new(),
             error: Some(error),
+            over_limit,
         }
     }
+}
+
+/// A probe that failed for all its files alike, such as an archive that can't be read.
+#[derive(Debug, thiserror::Error)]
+#[error("probing provider files failed: {error}")]
+struct ProbeFailed {
+    error: String,
+    over_limit: bool,
 }
 
 /// Cooldown before auto-probing retries a file whose previous probe returned `error`, `empty`, or
@@ -1918,7 +2042,15 @@ pub async fn probe_files(
                 persist_probe_pause(state, &scope, u).await;
             }
             let msg = redact_text(&e.to_string());
-            anyhow::bail!("probing provider files failed: {msg}");
+            if matches!(e, CheckError::RouteUnavailable(_)) {
+                anyhow::bail!("probing provider files failed: {msg}");
+            }
+            let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
+            return Err(ProbeFailed {
+                error: msg,
+                over_limit,
+            }
+            .into());
         }
     };
 
@@ -1957,11 +2089,11 @@ pub async fn probe_files(
     Ok(results)
 }
 
-/// Stores what a check showed of a file's format, like [`probe_files`].
-async fn store_probe(
+/// Stores what a check showed of files' formats, like [`probe_files`].
+async fn store_probes(
     state: &SharedState,
     pdef: &FeedProviderDef,
-    probe: FileFormatProbe,
+    to_save: Vec<FileFormatProbe>,
     source_gen: Option<i64>,
 ) -> Result<()> {
     persist_probe_results(
@@ -1971,7 +2103,7 @@ async fn store_probe(
             scope: state.feeds.registry().pause_scope(&pdef.module, &pdef.config),
             source_gen,
             pause_until: None,
-            to_save: vec![probe],
+            to_save,
             now_ts: state.clock.now_ts(),
         },
     )
@@ -2033,12 +2165,16 @@ async fn classify_probed_file(
     match outcome {
         Some(Ok(outcome)) => Ok((classify_outcome(pdef, file, &outcome, module, now).await?, true)),
         Some(Err(CheckError::RouteUnavailable(why))) => {
-            Ok((FileFormatProbe::failed(file, redact_text(&why)), false))
+            Ok((FileFormatProbe::failed(file, redact_text(&why), false), false))
         }
-        Some(Err(e)) => Ok((FileFormatProbe::failed(file, redact_text(&e.to_string())), true)),
+        Some(Err(e)) => {
+            let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
+            let probe = FileFormatProbe::failed(file, redact_text(&e.to_string()), over_limit);
+            Ok((probe, true))
+        }
         None => {
             let why = "file not returned by provider".into();
-            Ok((FileFormatProbe::failed(file, why), true))
+            Ok((FileFormatProbe::failed(file, why, false), true))
         }
     }
 }
@@ -2098,11 +2234,12 @@ async fn classify_outcome(
                 addresses_only: det.addresses_only,
                 previews,
                 error: None,
+                over_limit: false,
             })
         }
         CheckOutcome::Unchanged { .. } => {
             let why = "provider returned unchanged without file content".into();
-            Ok(FileFormatProbe::failed(file, why))
+            Ok(FileFormatProbe::failed(file, why, false))
         }
     }
 }

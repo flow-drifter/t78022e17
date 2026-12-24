@@ -53,7 +53,7 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
         : [];
     const fixtureKinds = alertKindsFixture.map((k) => k.kind).sort((a, b) => a.localeCompare(b));
     expect(fixtureKinds).toEqual(enumKinds);
-    expect(fixtureKinds).toHaveLength(95);
+    expect(fixtureKinds).toHaveLength(96);
     for (const expected of [
       "guard_missing",
       "network_cleanup_failed",
