@@ -60,7 +60,7 @@ use serde_json::{Value, json};
 use self::candidate::{Class, PartsCache};
 use self::queue::{Admit, Admitted, Context, Item, Kind, RecRef};
 use self::validator::{ChainCache, ChainResolver, CryptoMemo, Limiter, Outcome, Shared, Subject, Verdict};
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Changes, MAX_DETAILS, RaiseSpec, Severity};
 use crate::logs::record::Rec;
 use crate::state::{AppState, SharedState};
 // Changes to the queues, for the coalesced `dnssec_queued` UI event (api.md §7).
@@ -1226,20 +1226,16 @@ pub fn ede_text(code: u16) -> &'static str {
 
 /// Adds what `ctx` gathered to the alert's entry for (`qname`, `qtype`), or a new entry while
 /// the alert lists fewer than [`MAX_ALERT_NAMES`]: its edges, clients and groups, and who
-/// resolved it (each edge and client with its own group). Returns true when anything changed.
-fn merge_name(names: &mut Vec<Value>, qname: &str, qtype: &str, kind: Kind, ctx: &Context) -> bool {
+/// resolved it (each edge and client with its own group).
+fn merge_name(names: &mut Vec<Value>, qname: &str, qtype: &str, kind: Kind, ctx: &Context) {
     let uses: Vec<Value> = ctx
         .records
         .iter()
         .map(|r| json!({"edge": r.edge, "client": r.client, "group": r.group}))
         .collect();
-    let at = names.iter().position(|n| {
-        n.get("name").and_then(Value::as_str) == Some(qname)
-            && n.get("qtype").and_then(Value::as_str) == Some(qtype)
-    });
-    let Some(i) = at else {
+    let Some(i) = position_of(names, qname, qtype) else {
         if names.len() >= MAX_ALERT_NAMES {
-            return false;
+            return;
         }
         names.push(json!({
             "name": qname,
@@ -1250,12 +1246,11 @@ fn merge_name(names: &mut Vec<Value>, qname: &str, qtype: &str, kind: Kind, ctx:
             "groups": ctx.groups,
             "resolved_by": uses,
         }));
-        return true;
+        return;
     };
     let Some(o) = names.get_mut(i).and_then(Value::as_object_mut) else {
-        return false;
+        return;
     };
-    let mut changed = false;
     for (field, add) in [
         ("edges", &ctx.edges),
         ("clients", &ctx.clients),
@@ -1269,7 +1264,6 @@ fn merge_name(names: &mut Vec<Value>, qname: &str, qtype: &str, kind: Kind, ctx:
             let a = Value::String(a.clone());
             if list.len() < queue::MAX_NAMED && !list.contains(&a) {
                 list.push(a);
-                changed = true;
             }
         }
         o.insert(field.into(), Value::Array(list));
@@ -1281,27 +1275,82 @@ fn merge_name(names: &mut Vec<Value>, qname: &str, qtype: &str, kind: Kind, ctx:
     for u in uses {
         if list.len() < 50 && !list.contains(&u) {
             list.push(u);
-            changed = true;
         }
     }
     o.insert("resolved_by".into(), Value::Array(list));
-    changed
 }
 
-/// Every edge the alert's names list, sorted.
-fn name_edges(names: &[Value]) -> Vec<String> {
-    let mut e: Vec<String> = names
+/// Where the alert's names list (`qname`, `qtype`).
+fn position_of(names: &[Value], qname: &str, qtype: &str) -> Option<usize> {
+    names.iter().position(|n| {
+        n.get("name").and_then(Value::as_str) == Some(qname)
+            && n.get("qtype").and_then(Value::as_str) == Some(qtype)
+    })
+}
+
+/// Fills in what a `dnssec_bogus` alert's details `d` list: the names and edges of `old`, its details
+/// so far, with what `ctx` gathered for (`qname`, `qtype`) added ([`merge_name`]). The names stay
+/// within the size of an alert's details ([`MAX_DETAILS`]), which would replace them all past it: a
+/// name whose addition doesn't fit keeps what it had, marked `incomplete`, and a new one is left out.
+/// `names_left_out` counts the times a name was left out: for each result (`new_result`: this is one)
+/// it wasn't listed for, and when it had to go for the rest of the details to fit. A name listed after
+/// that is `incomplete` too, since it may be one of them. The edges are all named, those
+/// of names left out too. Returns the edges.
+fn list_name(
+    d: &mut serde_json::Map<String, Value>,
+    old: &Value,
+    (qname, qtype, kind): (&str, &str, Kind),
+    ctx: &Context,
+    new_result: bool,
+) -> Vec<String> {
+    let listed = |field: &str| {
+        old.get(field)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut edges: Vec<String> = listed("edges")
         .iter()
-        .flat_map(|n| {
-            n.get("edges")
-                .and_then(|x| x.as_array().cloned())
-                .unwrap_or_default()
-        })
-        .filter_map(|x| x.as_str().map(str::to_string))
+        .filter_map(|e| e.as_str().map(str::to_string))
+        .chain(ctx.edges.iter().cloned())
         .collect();
-    e.sort();
-    e.dedup();
-    e
+    edges.sort();
+    edges.dedup();
+    d.insert("edges".into(), json!(edges));
+    let mut left_out = old.get("names_left_out").and_then(Value::as_u64).unwrap_or(0);
+    let mut fits = |names: &[Value], left_out: u64| {
+        d.insert("names".into(), json!(names));
+        if left_out > 0 {
+            d.insert("names_left_out".into(), json!(left_out));
+        }
+        serde_json::to_string(&*d).is_ok_and(|s| s.len() <= MAX_DETAILS)
+    };
+    let before = listed("names");
+    let mut names = before.clone();
+    merge_name(&mut names, qname, qtype, kind, ctx);
+    if left_out > 0
+        && names.len() > before.len()
+        && let Some(o) = names.last_mut().and_then(Value::as_object_mut)
+    {
+        o.insert("incomplete".into(), json!(true));
+    }
+    if !fits(&names, left_out) {
+        names = before;
+        if let Some(o) = position_of(&names, qname, qtype)
+            .and_then(|i| names.get_mut(i))
+            .and_then(Value::as_object_mut)
+        {
+            o.insert("incomplete".into(), json!(true));
+        }
+    }
+    if new_result && position_of(&names, qname, qtype).is_none() {
+        left_out += 1;
+    }
+    // The rest of the details can take more than it did.
+    while !fits(&names, left_out) && names.pop().is_some() {
+        left_out += 1;
+    }
+    edges
 }
 
 /// A record that takes a known Bogus result (core.md §8: "a record that shares another's check
@@ -1342,21 +1391,17 @@ fn join_bogus_in(
     ctx.join(rec, 0);
     match old {
         Some((details, state)) if state == "open" => {
-            let Ok(mut details) = serde_json::from_str::<Value>(&details) else {
+            let Ok(old) = serde_json::from_str::<Value>(&details) else {
                 return Ok(None);
             };
-            let Some(mut names) = details.get("names").and_then(|n| n.as_array().cloned()) else {
+            let mut details = old.clone();
+            let Some(d) = details.as_object_mut().filter(|d| d.contains_key("names")) else {
                 return Ok(None); // a truncated alert keeps what it has
             };
-            if !merge_name(&mut names, qname, qtype, kind, &ctx) {
-                return Ok(None);
+            let edges = list_name(d, &old, (qname, qtype, kind), &ctx, false);
+            if details != old {
+                alerts.update_details_in(tx, &key, &details, &edges, ch)?;
             }
-            let edges = name_edges(&names);
-            if let Some(o) = details.as_object_mut() {
-                o.insert("names".into(), Value::Array(names));
-                o.insert("edges".into(), json!(edges));
-            }
-            alerts.update_details_in(tx, &key, &details, &edges, ch)?;
             Ok(None)
         }
         _ => {
@@ -1444,14 +1489,10 @@ fn raise_bogus_with(
             |r| r.get(0),
         )
         .optional()?;
-    let mut names: Vec<Value> = old
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .and_then(|d| d.get("names").and_then(|n| n.as_array().cloned()))
+    let old: Value = old
+        .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    merge_name(&mut names, b.qname, b.qtype, b.kind, ctx);
-    let edges = name_edges(&names);
-    let details = json!({
+    let mut details = json!({
         "zone": zone,
         "ede": b.ede,
         "ede_text": b.ede.map(ede_text),
@@ -1461,9 +1502,11 @@ fn raise_bogus_with(
         // used, each with its route (#72).
         "validator_answered_by": by.answered,
         "check": if b.kind == Kind::Answer { "logged answer, with the chain from the validator group's view" } else { "the validator group's view (core's own query)" },
-        "names": names,
-        "edges": edges,
     });
+    let edges = details
+        .as_object_mut()
+        .map(|d| list_name(d, &old, (b.qname, b.qtype, b.kind), ctx, true))
+        .unwrap_or_default();
     let title = format!(
         "DNSSEC validation failed for {}{}",
         crate::util::sanitize_for_message(&zone, 128),
@@ -1684,6 +1727,113 @@ mod tests {
     fn ede_texts() {
         assert_eq!(ede_text(7), "Signature Expired");
         assert_eq!(ede_text(9), "DNSKEY Missing");
+    }
+
+    /// What a zone's alert says after `raise`, and the edge it is about.
+    fn bogus_alert(c: &rusqlite::Connection) -> (Value, Option<String>) {
+        let (details, edge): (String, _) = c
+            .query_row(
+                "SELECT details_json, edge_id FROM alerts WHERE dedupe_key = 'dnssec_bogus:test'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(details.len() <= MAX_DETAILS, "{}", details.len());
+        (serde_json::from_str(&details).unwrap(), edge)
+    }
+
+    /// An alert about more names and clients than its details hold keeps its main facts and what fits,
+    /// and counts the results left out. A record of a listed name whose client doesn't fit changes the
+    /// alert once.
+    #[tokio::test]
+    async fn an_alert_about_many_names_keeps_its_details() {
+        let mut c = crate::store::control::tests::db();
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let me = crate::alerts::Alerts::new(db, crate::state::UiEvents::new(), Arc::default());
+        let tx = c.transaction().unwrap();
+        let mut ch = Changes::default();
+        let rec = |edge: &str, client: String, seq: i64| RecRef {
+            edge: edge.into(),
+            client,
+            seq,
+            group: Some("cloudflare".into()),
+            ..Default::default()
+        };
+        let edge = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let raise = |edge: &str, n: usize, ch: &mut Changes| {
+            let mut ctx = Context::default();
+            for i in 0..8 {
+                ctx.join(&rec(edge, format!("client-{i}.lan"), i), 0);
+            }
+            let qname = format!("host-{n}.some-longer-domain-name.test");
+            let b = Bogus {
+                zone: "test".into(),
+                ede: Some(7),
+                proof: Some("the DNSKEY's signature expired".into()),
+                kind: Kind::Answer,
+                qname: &qname,
+                qtype: "A",
+            };
+            let by = Validator {
+                group: Some("cloudflare"),
+                answered: &[],
+            };
+            raise_bogus_with(&me, &tx, &b, &ctx, &by, ch).unwrap();
+        };
+        for n in 0..99 {
+            raise(edge, n, &mut ch);
+        }
+        let (d, on) = bogus_alert(&tx);
+        assert_eq!(on.as_deref(), Some(edge));
+        raise("another-edge", 99, &mut ch);
+        let (d2, on) = bogus_alert(&tx);
+        assert_eq!((&d["zone"], &d["ede"]), (&json!("test"), &json!(7)));
+        let names = d2["names"].as_array().unwrap();
+        assert!((50..100).contains(&names.len()), "{}", names.len());
+        assert_eq!(names[0]["clients"].as_array().unwrap().len(), 8);
+        assert_eq!(d2["names_left_out"], json!(100 - names.len()));
+        assert_eq!(
+            d2["edges"],
+            json!([edge, "another-edge"]),
+            "a left-out name's too"
+        );
+        assert_eq!(on, None, "seen on two edges");
+
+        // A name left out is listed once it fits, without what was left out with it.
+        let later = Context {
+            clients: vec!["c".into()],
+            ..Default::default()
+        };
+        let mut d3 = d2.clone();
+        let last = ("host-99.some-longer-domain-name.test", "A", Kind::Answer);
+        list_name(d3.as_object_mut().unwrap(), &d2, last, &later, false);
+        let listed = d3["names"].as_array().unwrap();
+        assert_eq!(listed.len(), names.len() + 1);
+        assert_eq!(listed[names.len()]["incomplete"], json!(true));
+
+        // A record of a listed name, whose client may be longer than the room left.
+        let detail = json!({"zone": "test"}).to_string();
+        tx.execute(
+            "INSERT INTO dnssec_results(at, qname, qtype, outcome, detail) VALUES ('', ?1, 'A', 'bogus', ?2)",
+            [names[0]["name"].as_str().unwrap(), &detail],
+        )
+        .unwrap();
+        let result = tx.last_insert_rowid();
+        let join = |seq| {
+            let mut ch = Changes::default();
+            let r = rec(edge, "c".repeat(900), seq);
+            let qname = names[0]["name"].as_str().unwrap();
+            join_bogus_in(&me, &tx, result, qname, "A", Kind::Answer, &r, None, &mut ch).unwrap();
+            ch.is_empty()
+        };
+        assert!(!join(100));
+        assert!(join(101), "nothing new to say");
+        let (d3, _) = bogus_alert(&tx);
+        assert_eq!(d3["names"][0]["incomplete"], json!(true));
+        assert_eq!(d3["names"][0]["clients"], names[0]["clients"]);
     }
 
     /// The report's wait is the batch's lane wait; running items and their keys are the items'.
