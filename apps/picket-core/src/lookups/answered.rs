@@ -1066,8 +1066,8 @@ pub fn scan_answers(
     Ok(out)
 }
 
-/// Blocks of the providers `alerting` already claimed or checked for `name` in the window, of
-/// each provider's current generation, for an answer that just arrived (module docs).
+/// The newest Block of each of the providers `alerting` already claimed or checked for `name` in the
+/// window, of the provider's current generation, for an answer that just arrived (module docs).
 pub fn blocks_for_answer(
     c: &rusqlite::Connection,
     name: &str,
@@ -1080,36 +1080,31 @@ pub fn blocks_for_answer(
     let ids = serde_json::to_string(alerting).unwrap_or_else(|_| "[]".into());
     let mut st = c.prepare_cached(
         "SELECT b.id, b.provider_id, b.name, b.obtained_at, b.source, b.score, b.reason, b.detail_json
-         FROM lookup_blocks b JOIN lookup_providers p ON p.id = b.provider_id AND p.cache_generation = b.generation
-         WHERE b.name = ?1 AND b.answers_checked <> 0 AND b.obtained_at >= ?2
-           AND b.provider_id IN (SELECT value FROM json_each(?3))
-         ORDER BY b.obtained_at DESC LIMIT 16",
+         FROM lookup_providers p JOIN lookup_blocks b ON b.id =
+           (SELECT n.id FROM lookup_blocks n
+            WHERE n.provider_id = p.id AND n.name = ?1 AND n.generation = p.cache_generation
+              AND n.answers_checked <> 0 AND n.obtained_at >= ?2
+            ORDER BY n.obtained_at DESC LIMIT 1)
+         WHERE p.id IN (SELECT value FROM json_each(?3))",
     )?;
-    let rows = st
-        .query_map(params![name, since, ids], |r| {
-            Ok(BlockInfo {
-                id: r.get(0)?,
-                provider: r.get(1)?,
-                name: r.get(2)?,
-                obtained_at: r.get(3)?,
-                source: r.get(4)?,
-                score: r
-                    .get::<_, Option<f64>>(5)?
-                    .map(f64_to_score)
-                    .filter(|s| s.is_finite()),
-                reason: r.get(6)?,
-                detail: r
-                    .get::<_, Option<String>>(7)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    // One per provider: the latest Block names the alert.
-    let mut seen = std::collections::HashSet::new();
-    Ok(rows
-        .into_iter()
-        .filter(|b| seen.insert(b.provider.clone()))
-        .collect())
+    st.query_map(params![name, since, ids], |r| {
+        Ok(BlockInfo {
+            id: r.get(0)?,
+            provider: r.get(1)?,
+            name: r.get(2)?,
+            obtained_at: r.get(3)?,
+            source: r.get(4)?,
+            score: r
+                .get::<_, Option<f64>>(5)?
+                .map(f64_to_score)
+                .filter(|s| s.is_finite()),
+            reason: r.get(6)?,
+            detail: r
+                .get::<_, Option<String>>(7)?
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        })
+    })?
+    .collect()
 }
 
 #[cfg(test)]

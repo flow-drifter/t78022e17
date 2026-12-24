@@ -2314,6 +2314,95 @@ async fn trial_only_records_stay_out_of_ordinary_pipeline_and_profile_trials_is_
         ordinary_tbls, 0,
         "trial_only record must not populate lookup_q or q_meta"
     );
+
+    // 7. Retro-match and evidence leave them out, a late one too, beside ordinary records of the
+    //    same names. The profile logs again, so its ordinary matches alert.
+    let (_, mut p1) = get(&s.c, "/profiles/p1").await;
+    p1["query_log"] = json!("blocked_and_problems");
+    put_entity(&s.c, "profiles", "p1", p1).await;
+    let then = now - jiff::SignedDuration::from_mins(150);
+    let kept_for_trial = |seq: u64, qname: &str| {
+        let mut r = s.q("b-rt", seq, then, qname, "allow", Value::Null);
+        r["answers"] = json!(["203.0.113.77"]);
+        r["trial_only"] = json!(true);
+        r["trials"] = json!([{"bundle": "trial-b", "head": tb_head, "stage": "query", "key": qname}]);
+        r
+    };
+    let retro = || async {
+        s.drain().await;
+        picket_core::logs::analysis::drain_retro(&s.c.state)
+            .await
+            .unwrap()
+    };
+    s.post(vec![
+        kept_for_trial(1, "retro.example"),
+        s.q("b-rt", 2, then, "retro.example", "allow", Value::Null),
+        kept_for_trial(3, "only-trial.example"),
+    ])
+    .await;
+    assert_eq!(retro().await, 0);
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||retro.example^\n||only-trial.example^\n||203.0.113.77^\n",
+    )
+    .await;
+    assert_eq!(retro().await, 1, "the ordinary record alone");
+    s.post(vec![
+        kept_for_trial(4, "retro.example"),
+        kept_for_trial(5, "only-trial.example"),
+    ])
+    .await;
+    assert_eq!(retro().await, 0, "late records kept for a trial");
+    s.post(vec![s.q("b-rt", 6, then, "retro.example", "allow", Value::Null)])
+        .await;
+    assert_eq!(retro().await, 1, "the late ordinary record");
+    let key = |domain: &str| {
+        picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Feed("f-sec"),
+            Some((&s.edge.id, "tablet")),
+            domain,
+        )
+    };
+    let a = s.alert(&key("retro.example")).await.expect("category_answered");
+    assert_eq!(a["count"], 2);
+    assert!(s.alert(&key("only-trial.example")).await.is_none());
+    // Backfills by name and by answer copy the ordinary records alone.
+    let id = a["id"].as_i64().unwrap();
+    let copied = || async {
+        s.scalar_core::<String>(&format!(
+            "SELECT coalesce(group_concat(seq), '') FROM
+             (SELECT seq FROM alert_evidence WHERE alert_id = {id} ORDER BY seq)"
+        ))
+        .await
+    };
+    for ips in [vec![], vec!["203.0.113.77".to_string()]] {
+        let rule = picket_core::logs::evidence::EvidenceRule {
+            domain: "retro.example".into(),
+            answers: !ips.is_empty(),
+            ips,
+            ..Default::default()
+        };
+        s.c.state
+            .db
+            .write(move |db| {
+                db.execute("DELETE FROM alert_evidence WHERE alert_id = ?1", [id])?;
+                db.execute("DELETE FROM alert_evidence_rules WHERE alert_id = ?1", [id])?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        picket_core::logs::evidence::start(&s.c.state, id, rule)
+            .await
+            .unwrap();
+        wait("the backfill", || async {
+            s.scalar_core::<i64>("SELECT count(*) FROM alert_evidence_rules WHERE backfill_json IS NOT NULL")
+                .await
+                == 0
+        })
+        .await;
+        assert_eq!(copied().await, "2,6");
+    }
 }
 
 /// Real trial lifecycle writes (start, stop, keep, promote, restart, and profile creation/deletion)

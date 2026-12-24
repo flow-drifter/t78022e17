@@ -376,6 +376,44 @@ async fn each_answer_counts_once_across_block_rows() {
     .await;
 }
 
+/// An answer raises the alert of every provider that blocked its name, however many newer Blocks
+/// another provider has stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_providers_newer_blocks_hide_no_other_providers_block() {
+    let s = Setup::with(
+        vec![named_provider("q9", json!({})), named_provider("q8", json!({}))],
+        json!({"id": "kids", "name": "Kids", "traffic_alerts": {"lookup_providers": ["q9", "q8"]}}),
+        by_name(),
+    )
+    .await;
+    let now = Timestamp::now();
+    let at = |mins: i64| ts_at(now - jiff::SignedDuration::from_mins(mins));
+    let mut blocks = vec![s.late("q8", "bad.hidden.example", "block", &at(60))];
+    blocks.extend((1..=20).map(|m| s.late("q9", "bad.hidden.example", "block", &at(m))));
+    s.post(blocks).await;
+    blocks_checked(&s.c).await;
+    let mut answer = s.query("bad.hidden.example");
+    answer["profile"] = json!("kids");
+    s.post(vec![answer]).await;
+    let q9 = s.ans_key("hidden.example");
+    let q8 = q9.replace(":q9:", ":q8:");
+    for (key, obtained) in [(q9, at(1)), (q8, at(60))] {
+        let a =
+            s.c.state
+                .alerts
+                .get_by_key(&key)
+                .await
+                .unwrap()
+                .expect("its alert");
+        assert_eq!(a.count, 1, "{key}");
+        assert_eq!(
+            a.details["obtained_at"],
+            json!(obtained),
+            "{key}: its newest Block"
+        );
+    }
+}
+
 /// W3 — core.md §7 `category_answered`, §9 Dedupe: an answer the Block's scan counted, whose own
 /// lookup step runs after the scan, counts once; so does one the ingest counted while the scan,
 /// which had read it, was still running.
