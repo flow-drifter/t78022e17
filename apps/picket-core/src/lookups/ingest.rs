@@ -596,7 +596,7 @@ async fn apply_batch(
         .iter()
         .any(|a| a.trace_query.is_some())
         .then(|| super::waterfall::Writer::get(state).clone());
-    let Some((applied, ch, admitted, blocks_changed, new_rules, dropped, receipts, publish_timings)) = state
+    let Some((applied, ch, admitted, block_changed, new_rules, dropped, receipts, publish_timings)) = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -610,7 +610,7 @@ async fn apply_batch(
             // Read on the writer, so no other admission commits until this one has moved the
             // depths (super::queue: a batch counts its new rows against what is left).
             let mut room = lookups.queue.room();
-            let mut blocks_changed: BTreeSet<String> = BTreeSet::new();
+            let mut block_changed = false;
             // Which records' once-only effects to apply now: the first of their (boot, seq) in the
             // batch, not applied by an earlier attempt (module docs).
             let boots: BTreeSet<&str> = seqs.keys().map(String::as_str).collect();
@@ -661,7 +661,7 @@ async fn apply_batch(
                     out.blocks += 1;
                 }
                 if r.changed && v.verdict == VerdictKind::Block {
-                    blocks_changed.insert(v.provider.clone());
+                    block_changed = true;
                 }
                 if r.new_block {
                     // The name's answers no query record holds (module docs).
@@ -885,7 +885,7 @@ async fn apply_batch(
                 out,
                 ch,
                 admitted,
-                blocks_changed,
+                block_changed,
                 new_rules,
                 dropped,
                 receipts,
@@ -942,8 +942,8 @@ async fn apply_batch(
     if applied.blocks > 0 {
         state.lookups.blocks_wake.notify_one();
     }
-    for p in blocks_changed {
-        state.lookups.sets.block_recorded(&p);
+    if block_changed {
+        state.lookups.sets.wake.notify_one();
     }
     if let Some(publish) = publish_timings {
         publish.send_replace(true);

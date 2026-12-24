@@ -10,7 +10,8 @@
 //! (one whose failures since the last pass include a wrong verdict offers **Flush cached
 //! verdicts**, a wrong verdict then a failed call too); the next passing test resolves it.
 //! A test that got nothing it could judge (a rate-limit rejection, a pause, an open breaker,
-//! exhausted limits) is `inconclusive`, not failed. A failed test changes nothing else.
+//! exhausted limits) is `inconclusive`, not failed; a save's is run again 5 min later. A failed
+//! test changes nothing else.
 //!
 //! The last result is kept in `lookup_providers.last_self_test_json` (time, name, expectation,
 //! result, verdict, detail, why, state); its state survives restarts, so a retest due 5 min
@@ -66,11 +67,14 @@ pub struct SelfTestView {
     pub trigger: String,
 }
 
+/// When a provider's next test is due, and its trigger.
+type Request = (Timestamp, &'static str);
+
 /// The scheduler's state.
 #[derive(Default)]
 pub struct SelfTests {
     pub wake: Notify,
-    next: std::sync::Mutex<HashMap<String, (Timestamp, &'static str)>>,
+    next: std::sync::Mutex<HashMap<String, Request>>,
     running: std::sync::Mutex<HashSet<String>>,
 }
 
@@ -102,18 +106,41 @@ impl SelfTests {
             )),
             _ => next_scheduled(state, provider, state.clock.now()),
         };
-        if let (Some(when), Ok(mut n)) = (when, self.next.lock()) {
-            n.insert(provider.to_string(), (when, "schedule"));
+        if let Some(when) = when {
+            self.set_next(provider, Some((when, "schedule")));
         }
     }
 
-    fn set_next(&self, provider: &str, at: Timestamp, trigger: &'static str) {
+    /// Sets the provider's next test, or none. A save's request stays: its test runs first and then
+    /// sets the next one.
+    fn set_next(&self, provider: &str, next: Option<Request>) {
+        if let Ok(mut n) = self.next.lock()
+            && !matches!(n.get(provider), Some((_, "save")))
+        {
+            match next {
+                Some(r) => n.insert(provider.to_string(), r),
+                None => n.remove(provider),
+            };
+        }
+    }
+
+    /// [`SelfTests::set_next`], but only when nothing is set: a test that ended meanwhile knows
+    /// better when the next one is due.
+    fn set_if_none(&self, provider: &str, next: Request) {
         if let Ok(mut n) = self.next.lock() {
-            n.insert(provider.to_string(), (at, trigger));
+            n.entry(provider.to_string()).or_insert(next);
         }
     }
 
-    fn next_of(&self, provider: &str) -> Option<(Timestamp, &'static str)> {
+    /// Takes the provider's request, if it is due by `by`, as its test starts: what is there when
+    /// the test ends came after it.
+    fn take(&self, provider: &str, by: Timestamp) -> Option<Request> {
+        let mut n = self.next.lock().ok()?;
+        n.get(provider).filter(|(t, _)| *t <= by)?;
+        n.remove(provider)
+    }
+
+    fn next_of(&self, provider: &str) -> Option<Request> {
         self.next.lock().ok().and_then(|n| n.get(provider).copied())
     }
 }
@@ -158,7 +185,7 @@ pub async fn run(state: SharedState) {
             let model = state.lookups.model();
             for id in model.lookup_providers.keys() {
                 match state.lookups.selftests.next_of(id) {
-                    Some((_, "save")) => state.lookups.selftests.set_next(id, state.clock.now(), "save"),
+                    Some((_, "save")) => state.lookups.selftests.due_now(id, state.clock.now()),
                     _ => state.lookups.selftests.schedule_initial(&state, id),
                 }
             }
@@ -168,11 +195,11 @@ pub async fn run(state: SharedState) {
         let model = state.lookups.model();
         for id in model.lookup_providers.keys().filter(|_| synced) {
             let next = state.lookups.selftests.next_of(id);
-            let (due, trigger) = match next {
-                Some((t, trig)) => (t <= now, trig),
+            let due = match next {
+                Some((t, _)) => t <= now,
                 None => {
                     if let Some(t) = next_scheduled(&state, id, now) {
-                        state.lookups.selftests.set_next(id, t, "schedule");
+                        state.lookups.selftests.set_if_none(id, (t, "schedule"));
                     }
                     continue;
                 }
@@ -193,11 +220,18 @@ pub async fn run(state: SharedState) {
             let st = state.clone();
             let pid = id.clone();
             let spawned = state.scheduler.light.spawn(Some(&super::lane_key(id)), async move {
-                if let Err(e) = run_one(&st, &pid, trigger).await {
-                    tracing::warn!(provider = %pid, error = %format!("{e:#}"), "a lookup self-test failed to run");
-                }
+                let result = run_due(&st, &pid).await;
                 if let Ok(mut r) = st.lookups.selftests.running.lock() {
                     r.remove(&pid);
+                }
+                match result {
+                    // A save while the test ran is due now.
+                    Ok(Some(_)) => st.lookups.selftests.wake.notify_one(),
+                    Ok(None) => {}
+                    // Tried again at the next tick, not at once.
+                    Err(e) => {
+                        tracing::warn!(provider = %pid, error = %format!("{e:#}"), "a lookup self-test failed to run");
+                    }
                 }
             });
             if spawned.is_none()
@@ -246,21 +280,50 @@ fn retain_flush_action(
     Ok(())
 }
 
-/// Runs a provider's self-test once and records it; `None` when its module names no test for
-/// its config.
-pub async fn run_one(
+/// [`SelfTests::take`]; none without a synchronised clock: nothing is called then, so a request
+/// stays.
+fn take_request(state: &AppState, provider: &str, by: Timestamp) -> Option<Request> {
+    state
+        .clock
+        .synced()
+        .then(|| state.lookups.selftests.take(provider, by))
+        .flatten()
+}
+
+/// Runs the provider's test that is due, if one still is: **Test now** may have run while this one
+/// waited for the lane.
+async fn run_due(state: &AppState, provider: &str) -> anyhow::Result<Option<SelfTestView>> {
+    match take_request(state, provider, state.clock.now()) {
+        Some(taken) => run_test(state, provider, taken.1, Some(taken)).await,
+        None => Ok(None),
+    }
+}
+
+/// Runs a provider's self-test now (**Test now**) and records it; `None` when its module names no
+/// test for its config.
+pub async fn run_now(state: &AppState, provider: &str) -> anyhow::Result<Option<SelfTestView>> {
+    let taken = take_request(state, provider, Timestamp::MAX);
+    run_test(state, provider, "manual", taken).await
+}
+
+/// Runs a provider's self-test and records it. The caller took `taken` off the schedule before the
+/// client is read here, so a save after that is a newer request.
+async fn run_test(
     state: &AppState,
     provider: &str,
     trigger: &str,
+    taken: Option<Request>,
 ) -> anyhow::Result<Option<SelfTestView>> {
+    let selftests = &state.lookups.selftests;
     let Some(client) = state.lookups.client(provider) else {
+        if taken.is_some() {
+            selftests.set_next(provider, taken);
+        }
         return Ok(None);
     };
     let Some(run) = client.run_self_test().await else {
         // No test for this config: nothing scheduled.
-        if let Ok(mut n) = state.lookups.selftests.next.lock() {
-            n.remove(provider);
-        }
+        selftests.set_next(provider, None);
         return Ok(None);
     };
     let model = state.lookups.model();
@@ -281,24 +344,26 @@ pub async fn run_one(
                         .unwrap_or_default(),
                 )
             })
-            .await?
+            .await
+            .inspect_err(|_| {
+                if taken.is_some() {
+                    selftests.set_next(provider, taken);
+                }
+            })?
     };
     let (next_state, action) = picket_lookup::selftest::next_state(prior, &run.result);
     let now = state.clock.now();
+    // A save whose test had nothing to judge (a pause, an open breaker) still waits for one.
+    let retry_save =
+        matches!(taken, Some((_, "save"))) && matches!(run.result, SelfTestResult::Inconclusive { .. });
     let next_at = match action {
-        SelfTestAction::RetestIn(d) => {
-            Some(now + jiff::SignedDuration::try_from(d).unwrap_or(jiff::SignedDuration::from_mins(5)))
-        }
-        _ => next_scheduled(state, provider, now),
-    };
-    match next_at {
-        Some(t) => state.lookups.selftests.set_next(provider, t, "schedule"),
-        None => {
-            if let Ok(mut n) = state.lookups.selftests.next.lock() {
-                n.remove(provider);
-            }
-        }
+        SelfTestAction::RetestIn(d) => Some(d),
+        _ => retry_save.then_some(picket_lookup::selftest::RETEST_AFTER),
     }
+    .map(|d| now + jiff::SignedDuration::try_from(d).unwrap_or(jiff::SignedDuration::from_mins(5)))
+    .or_else(|| next_scheduled(state, provider, now));
+    let next_trigger = if retry_save { "save" } else { "schedule" };
+    selftests.set_next(provider, next_at.map(|t| (t, next_trigger)));
     let expect = match run.test.expect {
         Expect::Block => "block",
         Expect::Clean => "clean",

@@ -363,7 +363,7 @@ async fn test_now(
         .scheduler
         .light
         .spawn(Some(&super::lane_key(&id)), async move {
-            super::selftest::run_one(&st, &pid, "manual").await
+            super::selftest::run_now(&st, &pid).await
         })
         .ok_or_else(|| {
             ApiError::new(
