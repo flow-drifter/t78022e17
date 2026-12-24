@@ -71,6 +71,7 @@ pub mod discovery;
 pub mod exceptions;
 pub mod gates;
 pub mod ingest;
+mod json;
 pub mod maintain;
 pub mod manual;
 pub mod metrics;

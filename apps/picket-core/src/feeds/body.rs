@@ -6,8 +6,8 @@
 //!   BOM and checks that the rest is UTF-8 (else `422` naming the first line that isn't) as it
 //!   hands them on. No JSON is involved.
 //! - **JSON**: `POST feeds/{id}/file/lines` with `{lines}`, and an import of a feed export
-//!   (`application/json`, first key `picket_feed_export`). A small pull parser walks the JSON
-//!   byte by byte and hands each decoded line or entry to a sink as it goes.
+//!   (`application/json`, first key `picket_feed_export`). [`super::json`] walks it and hands each
+//!   decoded line or entry to a sink as it goes.
 //!
 //! The body is untrusted input: it is bounded (by the caller's counting reader and the sinks'
 //! caps), strict JSON where JSON (one object, known value types, escapes per RFC 8259 with
@@ -18,19 +18,16 @@ use std::io::{self, Read};
 
 use picket_rules::formats::Gives;
 
-/// The deepest nesting skipped inside an unknown member.
-const MAX_DEPTH: usize = 32;
-/// Decoded bytes buffered before a sink call.
-const FLUSH: usize = 16 * 1024;
+use super::json::{JsonError, Limits, Reader};
 
-fn check_utf8(buf: &[u8], checked: &mut usize) -> Result<(), BodyError> {
-    if *checked < buf.len() {
-        std::str::from_utf8(&buf[*checked..])
-            .map_err(|_| BodyError::Syntax("a string in the JSON body isn't UTF-8".into()))?;
-        *checked = buf.len();
-    }
-    Ok(())
-}
+const LIMITS: Limits = Limits {
+    depth: 32,
+    key: 256,
+    value_string: 4096,
+    // The body has a size cap, and nothing of these is kept.
+    skipped_string: usize::MAX,
+    skipped_number: usize::MAX,
+};
 
 /// Why a body can't be used.
 #[derive(Debug, thiserror::Error)]
@@ -61,292 +58,13 @@ impl From<io::Error> for BodyError {
     }
 }
 
-/// A byte reader with one byte of lookahead.
-struct Bytes<R: Read> {
-    r: io::BufReader<R>,
-    peeked: Option<u8>,
-}
-
-impl<R: Read> Bytes<R> {
-    fn new(r: R) -> Self {
-        Self {
-            r: io::BufReader::with_capacity(64 * 1024, r),
-            peeked: None,
+impl From<JsonError> for BodyError {
+    fn from(e: JsonError) -> Self {
+        match e {
+            JsonError::Syntax(m) => BodyError::Syntax(m),
+            JsonError::ValueTooLarge(m) => BodyError::Invalid(m.into()),
+            JsonError::Io(e) => e.into(),
         }
-    }
-
-    fn next(&mut self) -> Result<Option<u8>, BodyError> {
-        if let Some(b) = self.peeked.take() {
-            return Ok(Some(b));
-        }
-        let mut b = [0u8; 1];
-        loop {
-            match self.r.read(&mut b) {
-                Ok(0) => return Ok(None),
-                Ok(_) => return Ok(Some(b[0])),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-    }
-
-    fn peek(&mut self) -> Result<Option<u8>, BodyError> {
-        if self.peeked.is_none() {
-            self.peeked = self.next()?;
-        }
-        Ok(self.peeked)
-    }
-
-    fn must(&mut self) -> Result<u8, BodyError> {
-        self.next()?
-            .ok_or_else(|| BodyError::Syntax("the JSON body ends too soon".into()))
-    }
-
-    fn skip_ws(&mut self) -> Result<(), BodyError> {
-        while let Some(b) = self.peek()? {
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
-                self.peeked = None;
-            } else {
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn expect(&mut self, want: u8) -> Result<(), BodyError> {
-        self.skip_ws()?;
-        match self.must()? {
-            b if b == want => Ok(()),
-            b => Err(BodyError::Syntax(format!(
-                "expected {:?} in the JSON body, found {:?}",
-                want as char,
-                char::from(b).escape_default().to_string()
-            ))),
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32, BodyError> {
-        let mut v = 0u32;
-        for _ in 0..4 {
-            let b = self.must()?;
-            let d = (b as char)
-                .to_digit(16)
-                .ok_or_else(|| BodyError::Syntax("a bad \\u escape in the JSON body".into()))?;
-            v = v * 16 + d;
-        }
-        Ok(v)
-    }
-
-    /// Reads a string (after its opening quote), giving decoded UTF-8 bytes to `out` in chunks.
-    fn string(&mut self, out: &mut dyn FnMut(&[u8]) -> Result<(), BodyError>) -> Result<(), BodyError> {
-        let mut buf: Vec<u8> = Vec::with_capacity(256);
-        let mut checked = 0usize;
-        loop {
-            let b = self.must()?;
-            match b {
-                b'"' => {
-                    check_utf8(&buf, &mut checked)?;
-                    break;
-                }
-                b'\\' => {
-                    check_utf8(&buf, &mut checked)?;
-                    let e = self.must()?;
-                    let c: u32 = match e {
-                        b'"' => '"' as u32,
-                        b'\\' => '\\' as u32,
-                        b'/' => '/' as u32,
-                        b'b' => 8,
-                        b'f' => 12,
-                        b'n' => '\n' as u32,
-                        b'r' => '\r' as u32,
-                        b't' => '\t' as u32,
-                        b'u' => {
-                            let hi = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&hi) {
-                                if self.must()? != b'\\' || self.must()? != b'u' {
-                                    return Err(BodyError::Syntax(
-                                        "a lone surrogate in the JSON body".into(),
-                                    ));
-                                }
-                                let lo = self.hex4()?;
-                                if !(0xDC00..0xE000).contains(&lo) {
-                                    return Err(BodyError::Syntax(
-                                        "a lone surrogate in the JSON body".into(),
-                                    ));
-                                }
-                                0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
-                            } else if (0xDC00..0xE000).contains(&hi) {
-                                return Err(BodyError::Syntax("a lone surrogate in the JSON body".into()));
-                            } else {
-                                hi
-                            }
-                        }
-                        _ => return Err(BodyError::Syntax("a bad escape in the JSON body".into())),
-                    };
-                    let ch = char::from_u32(c)
-                        .ok_or_else(|| BodyError::Syntax("a bad \\u escape in the JSON body".into()))?;
-                    let mut tmp = [0u8; 4];
-                    buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-                    checked = buf.len();
-                }
-                0x00..=0x1f => {
-                    return Err(BodyError::Syntax(
-                        "a control character inside a JSON string".into(),
-                    ));
-                }
-                _ => {
-                    if b < 0x80 && checked == buf.len() {
-                        buf.push(b);
-                        checked = buf.len();
-                    } else {
-                        buf.push(b);
-                    }
-                }
-            }
-            if buf.len() >= FLUSH {
-                let valid = if checked == buf.len() {
-                    buf.len()
-                } else {
-                    match std::str::from_utf8(&buf[checked..]) {
-                        Ok(_) => buf.len(),
-                        // A character the next bytes may complete.
-                        Err(e) if e.error_len().is_none() => checked + e.valid_up_to(),
-                        Err(_) => {
-                            return Err(BodyError::Syntax("a string in the JSON body isn't UTF-8".into()));
-                        }
-                    }
-                };
-                if valid > 0 {
-                    out(&buf[..valid])?;
-                }
-                buf.copy_within(valid.., 0);
-                buf.truncate(buf.len() - valid);
-                checked = 0;
-            }
-        }
-        if !buf.is_empty() {
-            out(&buf)?;
-        }
-        Ok(())
-    }
-
-    /// Skips any JSON value.
-    fn skip_value(&mut self, depth: usize) -> Result<(), BodyError> {
-        if depth > MAX_DEPTH {
-            return Err(BodyError::Syntax("the JSON body nests too deeply".into()));
-        }
-        self.skip_ws()?;
-        match self.must()? {
-            b'"' => self.string(&mut |_| Ok(())),
-            b'{' => {
-                self.skip_ws()?;
-                if self.peek()? == Some(b'}') {
-                    self.peeked = None;
-                    return Ok(());
-                }
-                loop {
-                    self.expect(b'"')?;
-                    self.string(&mut |_| Ok(()))?;
-                    self.expect(b':')?;
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws()?;
-                    match self.must()? {
-                        b',' => continue,
-                        b'}' => return Ok(()),
-                        _ => return Err(BodyError::Syntax("expected , or } in the JSON body".into())),
-                    }
-                }
-            }
-            b'[' => {
-                self.skip_ws()?;
-                if self.peek()? == Some(b']') {
-                    self.peeked = None;
-                    return Ok(());
-                }
-                loop {
-                    self.skip_value(depth + 1)?;
-                    self.skip_ws()?;
-                    match self.must()? {
-                        b',' => continue,
-                        b']' => return Ok(()),
-                        _ => return Err(BodyError::Syntax("expected , or ] in the JSON body".into())),
-                    }
-                }
-            }
-            b't' => self.literal(b"rue"),
-            b'f' => self.literal(b"alse"),
-            b'n' => self.literal(b"ull"),
-            b'-' | b'0'..=b'9' => {
-                while let Some(b) = self.peek()? {
-                    if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
-                        self.peeked = None;
-                    } else {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            _ => Err(BodyError::Syntax(
-                "an unexpected character in the JSON body".into(),
-            )),
-        }
-    }
-
-    fn literal(&mut self, rest: &[u8]) -> Result<(), BodyError> {
-        for want in rest {
-            if self.must()? != *want {
-                return Err(BodyError::Syntax("a bad literal in the JSON body".into()));
-            }
-        }
-        Ok(())
-    }
-
-    /// Reads a member name.
-    fn key(&mut self) -> Result<String, BodyError> {
-        self.expect(b'"')?;
-        let mut k = Vec::new();
-        self.string(&mut |b| {
-            if k.len().saturating_add(b.len()) > 256 {
-                return Err(BodyError::Syntax("a member name is too long".into()));
-            }
-            k.extend_from_slice(b);
-            Ok(())
-        })?;
-        String::from_utf8(k).map_err(|_| BodyError::Syntax("a string in the JSON body isn't UTF-8".into()))
-    }
-
-    fn end(&mut self) -> Result<(), BodyError> {
-        self.skip_ws()?;
-        match self.next()? {
-            None => Ok(()),
-            Some(_) => Err(BodyError::Syntax("data after the JSON object".into())),
-        }
-    }
-
-    /// Walks the top-level object, calling `member` for each name (which must consume its
-    /// value).
-    fn object(
-        &mut self,
-        mut member: impl FnMut(&mut Self, &str) -> Result<(), BodyError>,
-    ) -> Result<(), BodyError> {
-        self.expect(b'{')?;
-        self.skip_ws()?;
-        if self.peek()? == Some(b'}') {
-            self.peeked = None;
-            return self.end();
-        }
-        loop {
-            let k = self.key()?;
-            self.expect(b':')?;
-            member(self, &k)?;
-            self.skip_ws()?;
-            match self.must()? {
-                b',' => continue,
-                b'}' => break,
-                _ => return Err(BodyError::Syntax("expected , or } in the JSON body".into())),
-            }
-        }
-        self.end()
     }
 }
 
@@ -435,141 +153,38 @@ pub fn parse_lines<R: Read>(
     max_line: usize,
     line: &mut dyn FnMut(&[u8]) -> Result<(), BodyError>,
 ) -> Result<u64, BodyError> {
-    let mut p = Bytes::new(r);
+    let mut p = Reader::new(r, LIMITS);
     let mut seen = false;
     let mut n = 0u64;
-    p.object(|p, k| match k {
-        "lines" => {
-            if seen {
-                return Err(BodyError::Syntax("lines appears twice".into()));
-            }
-            seen = true;
-            p.expect(b'[')?;
-            p.skip_ws()?;
-            if p.peek()? == Some(b']') {
-                p.peeked = None;
-                return Ok(());
-            }
-            loop {
-                p.expect(b'"')?;
-                let mut buf = Vec::new();
-                p.string(&mut |b| {
-                    if b.contains(&b'\n') || b.contains(&b'\r') {
-                        return Err(BodyError::Invalid("a line holds a line break".into()));
-                    }
-                    if buf.len().saturating_add(b.len()) > max_line {
-                        return Err(BodyError::LineTooLong(max_line));
-                    }
-                    buf.extend_from_slice(b);
-                    Ok(())
-                })?;
-                line(&buf)?;
-                n += 1;
-                p.skip_ws()?;
-                match p.must()? {
-                    b',' => continue,
-                    b']' => return Ok(()),
-                    _ => return Err(BodyError::Syntax("expected , or ] in lines".into())),
-                }
-            }
+    p.document(|p, k| {
+        if k != "lines" {
+            return Ok(p.skip(0)?);
         }
-        _ => p.skip_value(0),
+        if seen {
+            return Err(BodyError::Syntax("lines appears twice".into()));
+        }
+        seen = true;
+        p.array(|p| {
+            let mut buf = Vec::new();
+            p.string(&mut |b| {
+                if b.contains(&b'\n') || b.contains(&b'\r') {
+                    return Err(BodyError::Invalid("a line holds a line break".into()));
+                }
+                if buf.len().saturating_add(b.len()) > max_line {
+                    return Err(BodyError::LineTooLong(max_line));
+                }
+                buf.extend_from_slice(b);
+                Ok(())
+            })?;
+            line(&buf)?;
+            n += 1;
+            Ok(())
+        })
     })?;
     if !seen {
         return Err(BodyError::Invalid("the body has no lines".into()));
     }
     Ok(n)
-}
-
-/// A small JSON value read whole (an import's `feed` settings): at most `budget` strings,
-/// numbers and containers in all, each string at most 4 KiB.
-fn small_value<R: Read>(
-    p: &mut Bytes<R>,
-    depth: usize,
-    budget: &mut u32,
-) -> Result<serde_json::Value, BodyError> {
-    use serde_json::Value;
-    if depth > MAX_DEPTH {
-        return Err(BodyError::Syntax("the JSON body nests too deeply".into()));
-    }
-    *budget = budget
-        .checked_sub(1)
-        .ok_or_else(|| BodyError::Invalid("the feed settings are too large".into()))?;
-    p.skip_ws()?;
-    match p.must()? {
-        b'"' => {
-            let mut v = Vec::new();
-            p.string(&mut |b| {
-                if v.len().saturating_add(b.len()) > 4096 {
-                    return Err(BodyError::Invalid("a feed setting is too long".into()));
-                }
-                v.extend_from_slice(b);
-                Ok(())
-            })?;
-            Ok(Value::String(String::from_utf8(v).map_err(|_| {
-                BodyError::Syntax("a string in the JSON body isn't UTF-8".into())
-            })?))
-        }
-        b'{' => {
-            let mut m = serde_json::Map::new();
-            p.skip_ws()?;
-            if p.peek()? == Some(b'}') {
-                p.peeked = None;
-                return Ok(Value::Object(m));
-            }
-            loop {
-                let k = p.key()?;
-                p.expect(b':')?;
-                let v = small_value(p, depth + 1, budget)?;
-                m.insert(k, v);
-                p.skip_ws()?;
-                match p.must()? {
-                    b',' => continue,
-                    b'}' => return Ok(Value::Object(m)),
-                    _ => return Err(BodyError::Syntax("expected , or } in the JSON body".into())),
-                }
-            }
-        }
-        b'[' => {
-            let mut a = Vec::new();
-            p.skip_ws()?;
-            if p.peek()? == Some(b']') {
-                p.peeked = None;
-                return Ok(Value::Array(a));
-            }
-            loop {
-                a.push(small_value(p, depth + 1, budget)?);
-                p.skip_ws()?;
-                match p.must()? {
-                    b',' => continue,
-                    b']' => return Ok(Value::Array(a)),
-                    _ => return Err(BodyError::Syntax("expected , or ] in the JSON body".into())),
-                }
-            }
-        }
-        b't' => p.literal(b"rue").map(|_| Value::Bool(true)),
-        b'f' => p.literal(b"alse").map(|_| Value::Bool(false)),
-        b'n' => p.literal(b"ull").map(|_| Value::Null),
-        b @ (b'-' | b'0'..=b'9') => {
-            let mut t = vec![b];
-            while let Some(c) = p.peek()? {
-                if c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'+' | b'-') {
-                    p.peeked = None;
-                    t.push(c);
-                    if t.len() > 64 {
-                        return Err(BodyError::Syntax("a number is too long".into()));
-                    }
-                } else {
-                    break;
-                }
-            }
-            serde_json::from_slice::<Value>(&t)
-                .map_err(|_| BodyError::Syntax("a bad number in the JSON body".into()))
-        }
-        _ => Err(BodyError::Syntax(
-            "an unexpected character in the JSON body".into(),
-        )),
-    }
 }
 
 /// A JSON export as read: its `feed` settings and how many entries it had.
@@ -605,26 +220,24 @@ pub fn parse_export<R: Read>(
         Unknown,
         Export,
     }
-    let mut p = Bytes::new(r);
+    let mut p = Reader::new(r, LIMITS);
     let mut kind = Kind::Unknown;
     let mut first = true;
     let mut feed: Option<serde_json::Value> = None;
     let mut entries_seen = false;
     let mut n = 0u64;
-    p.object(|p, k| {
+    p.document(|p, k| {
         let was_first = std::mem::replace(&mut first, false);
-        match (k, &kind) {
+        match (k.as_str(), &kind) {
             ("picket_feed_export", Kind::Unknown) if was_first => {
                 kind = Kind::Export;
-                p.skip_ws()?;
-                p.skip_value(0)
+                Ok(p.skip(0)?)
             }
             ("feed", Kind::Export) => {
                 if feed.is_some() {
                     return Err(BodyError::Syntax("feed appears twice".into()));
                 }
-                let mut budget = 4096u32;
-                let v = small_value(p, 0, &mut budget)?;
+                let v = p.value(0, &mut 4096)?;
                 if !v.is_object() {
                     return Err(BodyError::Invalid("an export's feed is an object".into()));
                 }
@@ -642,144 +255,14 @@ pub fn parse_export<R: Read>(
                     return Err(BodyError::Syntax("entries appears twice".into()));
                 }
                 entries_seen = true;
-                p.expect(b'[')?;
-                p.skip_ws()?;
-                if p.peek()? == Some(b']') {
-                    p.peeked = None;
-                    return Ok(());
-                }
-                loop {
-                    p.expect(b'{')?;
-                    let mut raw: Option<Vec<u8>> = None;
-                    let mut fs: Option<Vec<u8>> = None;
-                    let mut conditional = false;
-                    // `Some(true)`: a row of an original signature. `Some(false)`: of an entry.
-                    let mut signature_row = None;
-                    let mut signature = false;
-                    p.skip_ws()?;
-                    if p.peek()? == Some(b'}') {
-                        p.peeked = None;
-                    } else {
-                        loop {
-                            let key = p.key()?;
-                            p.expect(b':')?;
-                            match key.as_str() {
-                                "raw" => {
-                                    p.expect(b'"')?;
-                                    let mut v = Vec::new();
-                                    p.string(&mut |b| {
-                                        // A carriage return inside a line doesn't end it.
-                                        if b.contains(&b'\n') {
-                                            return Err(BodyError::Invalid(
-                                                "an entry's raw line holds a line feed".into(),
-                                            ));
-                                        }
-                                        if v.len().saturating_add(b.len()) > max_line {
-                                            return Err(BodyError::LineTooLong(max_line));
-                                        }
-                                        v.extend_from_slice(b);
-                                        Ok(())
-                                    })?;
-                                    raw = Some(v);
-                                }
-                                "first_seen_at" => {
-                                    p.skip_ws()?;
-                                    if p.peek()? == Some(b'"') {
-                                        p.peeked = None;
-                                        let mut v = Vec::new();
-                                        p.string(&mut |b| {
-                                            if v.len().saturating_add(b.len()) > 64 {
-                                                return Err(BodyError::Invalid(
-                                                    "an entry's first_seen_at is too long".into(),
-                                                ));
-                                            }
-                                            v.extend_from_slice(b);
-                                            Ok(())
-                                        })?;
-                                        fs = Some(v);
-                                    } else {
-                                        p.skip_value(0)?;
-                                    }
-                                }
-                                "rule_type" => {
-                                    p.skip_ws()?;
-                                    if p.peek()? == Some(b'"') {
-                                        p.peeked = None;
-                                        let mut v = Vec::new();
-                                        p.string(&mut |b| {
-                                            // Enough to tell it from the others.
-                                            if v.len() < 16 {
-                                                v.extend_from_slice(b);
-                                            }
-                                            Ok(())
-                                        })?;
-                                        signature_row = Some(v == b"suricata");
-                                    } else {
-                                        p.skip_value(0)?;
-                                    }
-                                }
-                                "signature" => {
-                                    p.skip_ws()?;
-                                    signature = p.peek()? == Some(b't');
-                                    p.skip_value(0)?;
-                                }
-                                "conditional" => {
-                                    p.skip_ws()?;
-                                    conditional = p.peek()? == Some(b't');
-                                    p.skip_value(0)?;
-                                }
-                                _ => p.skip_value(0)?,
-                            }
-                            p.skip_ws()?;
-                            match p.must()? {
-                                b',' => continue,
-                                b'}' => break,
-                                _ => return Err(BodyError::Syntax("expected , or } in an entry".into())),
-                            }
-                        }
-                    }
-                    let Some(raw) = raw else {
-                        return Err(BodyError::Invalid("an export entry has no raw line".into()));
-                    };
-                    let raw = String::from_utf8(raw)
-                        .map_err(|_| BodyError::Syntax("a string in the JSON body isn't UTF-8".into()))?;
-                    let fs = fs
-                        .map(|f| {
-                            String::from_utf8(f).map_err(|_| {
-                                BodyError::Syntax("a string in the JSON body isn't UTF-8".into())
-                            })
-                        })
-                        .transpose()?;
-                    if let Some(f) = &fs
-                        && !first_seen_ok(f)
-                    {
-                        // It goes into a `picket-first-seen` directive line (README §2 untrusted
-                        // input: a line break would add a rule).
-                        return Err(BodyError::Invalid(
-                            "an entry's first_seen_at isn't an RFC 3339 date or date-time (or none)".into(),
-                        ));
-                    }
-                    on_entry(ExportEntry {
-                        raw: &raw,
-                        first_seen_at: fs.as_deref(),
-                        conditional,
-                        gives: match signature_row {
-                            Some(true) => Gives::Signature,
-                            Some(false) if !signature => Gives::Rules,
-                            _ => Gives::Both,
-                        },
-                    })?;
+                p.array(|p| {
+                    export_entry(p, max_line, on_entry)?;
                     n += 1;
-                    p.skip_ws()?;
-                    match p.must()? {
-                        b',' => continue,
-                        b']' => return Ok(()),
-                        _ => return Err(BodyError::Syntax("expected , or ] in entries".into())),
-                    }
-                }
+                    Ok(())
+                })
             }
             (_, Kind::Unknown) if was_first => Err(BodyError::Invalid(NOT_AN_EXPORT.into())),
-            _ => p.skip_value(0),
+            _ => Ok(p.skip(0)?),
         }
     })?;
     match kind {
@@ -789,6 +272,80 @@ pub fn parse_export<R: Read>(
         }),
         Kind::Unknown => Err(BodyError::Invalid(NOT_AN_EXPORT.into())),
     }
+}
+
+/// Reads one of an export's `entries` and hands it to `on_entry`.
+fn export_entry<R: Read>(
+    p: &mut Reader<R>,
+    max_line: usize,
+    on_entry: &mut dyn FnMut(ExportEntry<'_>) -> Result<(), BodyError>,
+) -> Result<(), BodyError> {
+    let mut raw: Option<String> = None;
+    let mut fs: Option<String> = None;
+    let mut conditional = false;
+    // `Some(true)`: a row of an original signature. `Some(false)`: of an entry.
+    let mut signature_row = None;
+    let mut signature = false;
+    p.members(|p, key| {
+        match key.as_str() {
+            "raw" => {
+                let v = p.text(max_line, || BodyError::LineTooLong(max_line))?;
+                // A carriage return inside a line doesn't end it.
+                if v.contains('\n') {
+                    return Err(BodyError::Invalid("an entry's raw line holds a line feed".into()));
+                }
+                raw = Some(v);
+            }
+            "first_seen_at" if p.at(b'"')? => {
+                fs = Some(p.text(64, || {
+                    BodyError::Invalid("an entry's first_seen_at is too long".into())
+                })?);
+            }
+            "rule_type" if p.at(b'"')? => {
+                let mut v = Vec::new();
+                p.string(&mut |b| {
+                    // Enough to tell it from the others.
+                    if v.len() < 16 {
+                        v.extend_from_slice(b);
+                    }
+                    Ok::<_, JsonError>(())
+                })?;
+                signature_row = Some(v == b"suricata");
+            }
+            "signature" => {
+                signature = p.at(b't')?;
+                p.skip(0)?;
+            }
+            "conditional" => {
+                conditional = p.at(b't')?;
+                p.skip(0)?;
+            }
+            _ => p.skip(0)?,
+        }
+        Ok::<_, BodyError>(())
+    })?;
+    let Some(raw) = raw else {
+        return Err(BodyError::Invalid("an export entry has no raw line".into()));
+    };
+    if let Some(f) = &fs
+        && !first_seen_ok(f)
+    {
+        // It goes into a `picket-first-seen` directive line of untrusted input: a line break
+        // would add a rule.
+        return Err(BodyError::Invalid(
+            "an entry's first_seen_at isn't an RFC 3339 date or date-time (or none)".into(),
+        ));
+    }
+    on_entry(ExportEntry {
+        raw: &raw,
+        first_seen_at: fs.as_deref(),
+        conditional,
+        gives: match signature_row {
+            Some(true) => Gives::Signature,
+            Some(false) if !signature => Gives::Rules,
+            _ => Gives::Both,
+        },
+    })
 }
 
 /// Why a JSON import body that isn't a feed export is refused.
@@ -838,6 +395,7 @@ impl<R: Read> Read for Capped<R> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::json::FLUSH;
     use super::*;
 
     fn text(body: &[u8]) -> Result<Vec<u8>, BodyError> {
