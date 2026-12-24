@@ -1132,8 +1132,12 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
             "must be at least web.session_idle and at most 30d".into(),
         );
     }
-    if s.lists.profile_recheck_interval.as_secs() < 60 {
-        err("lists.profile_recheck_interval", "must be at least 1m".into());
+    // The limit keeps the interval small enough to add to a clock's time.
+    if !(60..=7 * 86_400).contains(&s.lists.profile_recheck_interval.as_secs()) {
+        err(
+            "lists.profile_recheck_interval",
+            "must be between 1m and 7d".into(),
+        );
     }
     match crate::lanca::normalize_zones(&s.lanca.zones) {
         Ok(z) => {
@@ -1556,6 +1560,21 @@ mod tests {
                 .is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn the_recheck_interval_is_bounded() {
+        for (interval, valid) in [
+            (DurationStr(59), false),
+            (DurationStr::minutes(1), true),
+            (DurationStr::days(7), true),
+            (DurationStr::days(8), false),
+            (DurationStr(u64::MAX), false),
+        ] {
+            let mut s = Settings::default();
+            s.lists.profile_recheck_interval = interval;
+            assert_eq!(validate(&s).is_empty(), valid, "{interval:?}");
         }
     }
 
