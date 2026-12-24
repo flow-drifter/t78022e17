@@ -1373,14 +1373,22 @@ fn active_group_resources(site: &str, groups: &ManagedGroupIds) -> Vec<TrackedRe
     active
 }
 
+/// Deletes tracked objects that are no longer needed. A group that another rule in `nat_list` still
+/// names stays, and is no longer tracked.
 fn delete_obsolete_nat_and_groups(
     site: &str,
     obsolete: &[TrackedResource],
+    nat_list: &[Value],
     dry_run: bool,
     ledger: &mut StateLedger,
     state_path: Option<&Path>,
     client: &mut dyn UnifiTransport,
 ) -> Result<()> {
+    let in_use = groups_in_use(nat_list, |id| {
+        obsolete
+            .iter()
+            .any(|r| r.kind == ResourceKind::NatRule && r.unifi_id == id)
+    });
     for res in obsolete {
         match res.kind {
             ResourceKind::NatRule => {
@@ -1394,10 +1402,16 @@ fn delete_obsolete_nat_and_groups(
             }
             ResourceKind::FirewallGroup => {
                 let label = res.name.as_deref().unwrap_or(&res.logical_key);
+                let keep = in_use.contains(&res.unifi_id);
+                if keep {
+                    warn_group_kept(label, &res.unifi_id);
+                }
                 if dry_run {
-                    println!("[dry-run] DELETE firewallgroup/{} ('{label}')", res.unifi_id);
+                    if !keep {
+                        println!("[dry-run] DELETE firewallgroup/{} ('{label}')", res.unifi_id);
+                    }
                 } else {
-                    if delete_firewall_group_by_id(client, site, &res.unifi_id)? {
+                    if !keep && delete_firewall_group_by_id(client, site, &res.unifi_id)? {
                         println!("Deleted UniFi Firewall Group '{label}' ({}).", res.unifi_id);
                     }
                     let _ = ledger.remove_resource(ResourceKind::FirewallGroup, &res.unifi_id);
@@ -1408,6 +1422,13 @@ fn delete_obsolete_nat_and_groups(
         }
     }
     Ok(())
+}
+
+fn warn_group_kept(label: &str, id: &str) {
+    eprintln!(
+        "WARNING: keeping UniFi Firewall Group '{label}' ({id}) because a remaining NAT rule uses it; \
+         rename it in UniFi before the guard needs this group again, or delete it once no rule uses it"
+    );
 }
 
 /// The firewall groups that the rules in `nat_list` other than the `deleted` ones name, as source or
@@ -1532,7 +1553,15 @@ fn reconcile_nat_backstop(
         } else if opts.dry_run {
             println!("[dry-run] Backstop disabled; would delete {nat_count} tracked UniFi SNAT rule(s).");
         }
-        delete_obsolete_nat_and_groups(site, &obsolete, opts.dry_run, ledger, state_path, client)?;
+        delete_obsolete_nat_and_groups(
+            site,
+            &obsolete,
+            nat_list,
+            opts.dry_run,
+            ledger,
+            state_path,
+            client,
+        )?;
         if !opts.dry_run && nat_count > 0 {
             println!("Backstop disabled; deleted {nat_count} tracked UniFi SNAT rule(s).");
         }
@@ -1587,7 +1616,15 @@ fn reconcile_nat_backstop(
                 .cloned(),
         );
         let obsolete = ledger.obsolete_resources(&keep);
-        delete_obsolete_nat_and_groups(site, &obsolete, opts.dry_run, ledger, state_path, client)?;
+        delete_obsolete_nat_and_groups(
+            site,
+            &obsolete,
+            nat_list,
+            opts.dry_run,
+            ledger,
+            state_path,
+            client,
+        )?;
         return Ok(());
     }
 
@@ -1606,7 +1643,7 @@ fn reconcile_nat_backstop(
             println!("  {}", r.body);
         }
         let obsolete = ledger.obsolete_resources(&keep_non_nat);
-        delete_obsolete_nat_and_groups(site, &obsolete, true, ledger, state_path, client)?;
+        delete_obsolete_nat_and_groups(site, &obsolete, nat_list, true, ledger, state_path, client)?;
         return Ok(());
     }
 
@@ -1646,7 +1683,7 @@ fn reconcile_nat_backstop(
         .iter()
         .filter(|r| r.kind == ResourceKind::NatRule)
         .count();
-    delete_obsolete_nat_and_groups(site, &obsolete, false, ledger, state_path, client)?;
+    delete_obsolete_nat_and_groups(site, &obsolete, nat_list, false, ledger, state_path, client)?;
     println!(
         "Provisioned {} UniFi SNAT backstop rules (replaced {} previous).",
         desired_create.len(),
@@ -2009,11 +2046,7 @@ fn unprovision_one_resource(
                     res.unifi_id
                 );
             } else if snap.groups_in_use.contains(&res.unifi_id) {
-                eprintln!(
-                    "WARNING: keeping UniFi Firewall Group '{label}' ({}) because a remaining NAT rule uses it; \
-                     rename it in UniFi before provisioning again, or delete it once no rule uses it",
-                    res.unifi_id
-                );
+                warn_group_kept(label, &res.unifi_id);
             } else if delete_firewall_group_by_id(client, site, &res.unifi_id)? {
                 println!("Deleted UniFi Firewall Group '{label}' ({}).", res.unifi_id);
             }
@@ -3125,6 +3158,62 @@ mod tests {
         assert!(fake.firewall_groups.is_empty());
         assert!(fake.wan_slas.is_empty());
         assert_eq!(fake.networks[0]["wan_sla"], "");
+    }
+
+    #[test]
+    fn provisioning_keeps_an_obsolete_group_that_another_rule_names() {
+        let no_ntp = r#"{"unifi":{"ntp_servers":[]}}"#;
+        let disabled = r#"{"backstop":{"enabled":false}}"#;
+        for (config, left) in [
+            (
+                no_ntp,
+                &[
+                    "PicketGuard:Gateway IPs",
+                    "PicketGuard:NTP Servers",
+                    "PicketGuard:WAN SLA IPs",
+                ][..],
+            ),
+            (disabled, &["PicketGuard:NTP Servers"][..]),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_path = tmp.path().join("unifi-state.json");
+            let (mut fake, local_ips) = backstop_fixture();
+            let cfg = parse_config_str("{}").unwrap();
+            provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+            let group = fake
+                .firewall_groups
+                .iter()
+                .find(|g| g["name"] == "PicketGuard:NTP Servers")
+                .unwrap()["_id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            fake.nat.as_mut().unwrap().push(json!({
+                "_id": "admin-rule",
+                "description": "Administrator's rule",
+                "rule_index": 50,
+                "source_filter": {"filter_type": "NONE"},
+                "destination_filter": {"filter_type": "FIREWALL_GROUPS", "firewall_group_ids": [&group]},
+            }));
+
+            let cfg = parse_config_str(config).unwrap();
+            provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+            let mut names = group_names(&fake);
+            names.sort_unstable();
+            assert_eq!(names, left, "{config}");
+            assert!(fake.nat_rules().iter().any(|r| r["_id"] == "admin-rule"));
+            let ledger = load_ledger(&state_path).unwrap();
+            let tracked = ledger.find_resource_by_id(ResourceKind::FirewallGroup, &group);
+            assert!(tracked.is_none(), "{config}");
+
+            // Another run changes nothing, and the kept group isn't reported as an orphan.
+            fake.0.requests.clear();
+            provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+            assert!(fake.0.requests.iter().all(|(m, _)| m == "GET"), "{config}");
+            let ledger = load_ledger(&state_path).unwrap();
+            let untracked = scan_untracked_unifi_resources(&cfg, &mut fake, &ledger).unwrap();
+            assert!(untracked.is_empty(), "{config}: {untracked:?}");
+        }
     }
 
     #[test]
