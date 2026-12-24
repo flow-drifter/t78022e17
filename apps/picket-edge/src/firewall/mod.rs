@@ -1192,6 +1192,10 @@ pub struct FwClient {
     /// A config without the helper is taking over ([`ReleaseHold`]): the running config's rules
     /// don't go to the helper again.
     releasing: AtomicBool,
+    /// The helper was sent an `apply` with no interfaces ([`Self::prepare`]), which removes the
+    /// per-device sets: if running rules come back, on this connection or the next, their sets
+    /// start empty.
+    pair_sets_gone: AtomicBool,
     /// When the helper became unreachable (while needed), ms since `base`; 0: reachable.
     down_since: AtomicU64,
     full_event: Mutex<HashMap<SetId, Instant>>,
@@ -1417,6 +1421,7 @@ impl FwClient {
             apply_now: Notify::new(),
             apply_seq: AtomicU64::new(0),
             releasing: AtomicBool::new(false),
+            pair_sets_gone: AtomicBool::new(false),
             down_since: AtomicU64::new(0),
             full_event: Mutex::new(HashMap::new()),
             addr_owner: Mutex::new(OwnerRecords::default()),
@@ -5042,24 +5047,6 @@ impl FwClient {
                 if recreated.is_empty() {
                     return;
                 }
-                // Every live key of a recreated set counts as absent until its own re-send is
-                // acked (edge-firewall.md §3 "Set being refilled"); each re-send takes the key's
-                // expiry when its chunk goes out ([`Self::send_bulk`]).
-                let ops: Vec<BulkOp> = {
-                    let mut sh = self.shadow();
-                    let now = self.now_s();
-                    let mut v = Vec::new();
-                    for s in &recreated {
-                        // Under the map's lock, as an ack is taken ([`Self::complete`]): an
-                        // `ensure` queued before this may have gone into the set that is gone.
-                        self.repairs[s.index()].fetch_add(1, Relaxed);
-                        for (k, _) in sh.live_keys(*s, now) {
-                            sh.unconfirm(&k);
-                            v.push(BulkOp::Ensure(k));
-                        }
-                    }
-                    v
-                };
                 {
                     let mut caps = self.set_capacity();
                     for s in &recreated {
@@ -5068,26 +5055,49 @@ impl FwClient {
                         caps[s.index()].recovered_at_used = None;
                     }
                 }
+                self.resend_recreated(&recreated);
                 // A connected helper that returned `no_set` and then recreated the timed set
                 // without reconnecting does not restore rolled-back deferred allow grants via
                 // `send_bulk`; wake deferred retries once here.
                 if self.helper_grant_ready() {
                     self.bump_helper_ready();
                 }
-                let me = Arc::clone(self);
-                tokio::spawn(async move {
-                    let n = ops.len();
-                    let failed = me.send_bulk(ops).await;
-                    if failed > 0 {
-                        // Those stay unconfirmed: answers send them again and wait.
-                        tracing::warn!(
-                            "re-sending a recreated firewall set: {failed} of {n} entries not acked"
-                        );
-                    }
-                });
             }
             _ => {}
         }
+    }
+
+    /// Sends every live key of sets the helper made anew, empty. Each counts as absent until its
+    /// own re-send is acked; the re-send takes the key's expiry when its chunk goes out
+    /// ([`Self::send_bulk`]).
+    fn resend_recreated(self: &Arc<Self>, recreated: &[SetId]) {
+        let ops: Vec<BulkOp> = {
+            let mut sh = self.shadow();
+            let now = self.now_s();
+            let mut v = Vec::new();
+            for s in recreated {
+                // Under the map's lock, as an ack is taken ([`Self::complete`]): an
+                // `ensure` queued before this may have gone into the set that is gone.
+                self.repairs[s.index()].fetch_add(1, Relaxed);
+                for (k, _) in sh.live_keys(*s, now) {
+                    sh.unconfirm(&k);
+                    v.push(BulkOp::Ensure(k));
+                }
+            }
+            v
+        };
+        if ops.is_empty() {
+            return;
+        }
+        let me = Arc::clone(self);
+        tokio::spawn(async move {
+            let n = ops.len();
+            let failed = me.send_bulk(ops).await;
+            if failed > 0 {
+                // Those stay unconfirmed: answers send them again and wait.
+                tracing::warn!("re-sending a recreated firewall set: {failed} of {n} entries not acked");
+            }
+        });
     }
 
     fn note_reachable(&self, ok: bool) {
@@ -5506,6 +5516,9 @@ impl FwClient {
                     self.apply_conditions(&r.conditions);
                     self.finish_applied_policy(&v, &mut protected, had_apply);
                     had_apply = true;
+                    if self.pair_sets_gone.swap(false, Relaxed) {
+                        self.resend_recreated(&[SetId::P4, SetId::P6]);
+                    }
                 }
                 if superseded {
                     applied = false;
@@ -5537,6 +5550,12 @@ impl FwClient {
             tokio::select! {
                 req = rx.recv() => {
                     let Some(req) = req else { return Ok(()) };
+                    if req.kind == kind::APPLY {
+                        // Only `prepare` sends one here, and always the empty one. Whatever the
+                        // answer, the helper may have taken it: one it is slow over ends in an error.
+                        protected.clear();
+                        self.pair_sets_gone.store(true, Relaxed);
+                    }
                     let r: Result<serde_json::Value, ConnError> =
                         c.request(req.kind, &req.data, req.timeout, &mut on_event).await;
                     let io = matches!(r, Err(ConnError::Io(_)));
@@ -5967,7 +5986,6 @@ struct Diff {
     missing: u64,
     unknown: u64,
     longer: u64,
-    ensures: Vec<(FwKey, u32)>,
     deletes: Vec<FwKey>,
     /// The keys counted in `missing`.
     short: Vec<FwKey>,
@@ -6003,7 +6021,6 @@ fn reconcile_diff(
                     let k_exp = now + u64::from(*t);
                     if *t != 0 && k_exp > e.exp() + RECONCILE_SLACK {
                         d.longer += 1;
-                        d.ensures.push((*k, timeout_s((e.exp() - now).max(1))));
                         d.shortenings.push((*k, e.exp()));
                     }
                 }
@@ -6030,7 +6047,6 @@ fn reconcile_diff(
             };
             if missing {
                 d.missing += 1;
-                d.ensures.push((k, timeout_s((exp - now).max(1))));
                 d.short.push(k);
             }
         }
@@ -7386,7 +7402,7 @@ mod tests {
         let now = c.now_s();
         assert!(
             !reconcile_diff(&c.shadow(), &[(k.set, vec![])], now, now, &Default::default())
-                .ensures
+                .short
                 .is_empty(),
             "an unchanged key missing from the kernel still needs repair"
         );
@@ -7713,7 +7729,7 @@ mod tests {
         let d = reconcile_diff(&sh, &kernel, now, now, &Default::default());
         assert_eq!((d.missing, d.unknown, d.longer), (0, 1, 1), "{d:?}");
         assert_eq!(d.deletes, vec![gone]);
-        assert_eq!(d.ensures, vec![(seeded, 420)]);
+        assert_eq!(d.shortenings, vec![(seeded, now + 420)]);
         // Missing and well short of its expiry: ensured.
         let kernel = vec![(
             SetId::P4,
@@ -7722,7 +7738,7 @@ mod tests {
         sh.upsert(ending, now + 60, None, 1, 900);
         let d = reconcile_diff(&sh, &kernel, now, now, &Default::default());
         assert_eq!((d.missing, d.unknown, d.longer), (1, 1, 0), "{d:?}");
-        assert_eq!(d.ensures, vec![(ending, 60)]);
+        assert_eq!(d.short, vec![ending]);
     }
 
     #[tokio::test]
@@ -10179,6 +10195,64 @@ mod tests {
                 .map(|a| a.interfaces.len())
                 .collect::<Vec<_>>()
         );
+    }
+
+    /// The helper takes the empty `apply`, dropping the per-device sets, but the switch fails (it
+    /// couldn't save the empty policy). The running rules come back with empty sets, which the
+    /// helper doesn't report as recreated: the entries go in again at once, a DNS answer's and an
+    /// IP allow's, and count as missing until they are acked.
+    #[tokio::test]
+    async fn a_switch_that_fails_after_the_empty_apply_puts_the_entries_back() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        let fw = ProfileFirewall::default();
+        assert!(!ensure(&c, &fw, "2.2.2.2", 300).await.late);
+        let (dns, allow) = (pkey("192.168.1.10", "2.2.2.2"), pkey("192.168.1.10", "3.3.3.3"));
+        let from = [allow.src.unwrap()];
+        let granted = c.grant_allow("02:00:00:00:00:01", &from, allow.dst, 600).await;
+        assert_eq!(granted, Ok(vec![allow]));
+        let confirmed = |k: &FwKey| c.shadow().get(k).is_some_and(|e| e.held(c.now_s() + 60));
+        assert!(until(Duration::from_secs(5), || confirmed(&dns) && confirmed(&allow)).await);
+        // The passes asked for by the seed and the first `apply` have run: none is due that could
+        // put the entries back instead.
+        assert!(
+            until(Duration::from_secs(5), || {
+                c.state.load().rules_ok && !c.reconcile_due()
+            })
+            .await
+        );
+        let dumps = f.st().dumps;
+
+        let hold = Arc::new(Notify::new());
+        {
+            let mut st = f.st();
+            st.log.clear();
+            st.pause_ensure = Some(Arc::clone(&hold));
+            st.apply_responses.push_back(ApplyResponse {
+                ok: true,
+                rules_ok: true,
+                pending: vec!["persist".into()],
+                ..Default::default()
+            });
+        }
+        let none: EdgeConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+        c.prepare(&none).await.unwrap_err();
+        assert!(until(Duration::from_secs(5), || !f.st().log.is_empty()).await);
+        assert!(!confirmed(&dns) && !confirmed(&allow), "missing until acked");
+        hold.notify_one();
+        assert!(until(Duration::from_secs(5), || confirmed(&dns) && confirmed(&allow)).await);
+        for k in [&dns, &allow] {
+            assert!(
+                matches!(ops_on(&f, k)[..], [(true, _)]),
+                "sent once: {:?}",
+                ops_on(&f, k)
+            );
+        }
+        assert_eq!(f.st().dumps, dumps, "without a comparison");
+        let st = f.st();
+        let last = st.applies.last().unwrap();
+        assert!(!last.interfaces.is_empty(), "the running rules are back");
     }
 
     #[tokio::test]

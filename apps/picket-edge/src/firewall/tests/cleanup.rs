@@ -566,9 +566,8 @@ async fn a_change_lost_with_the_backfill_it_replaced_is_what_a_reconcile_sends()
         m.lose();
         let d = m.diff(start, 720);
         assert_eq!((d.longer, d.missing, d.unknown), (longer, 1 - longer, 0), "{d:?}");
-        let sent: Vec<FwKey> = d.ensures.iter().map(|(k, _)| *k).collect();
-        assert_eq!(sent, [m.k]);
-        assert!(u64::from(d.ensures[0].1) > secs - 30, "{secs}: {d:?}");
+        let shortened: Vec<FwKey> = d.shortenings.iter().map(|(k, _)| *k).collect();
+        assert_eq!([d.short, shortened].concat(), [m.k]);
         assert_eq!(m.c.live_exp(&m.k), Some(exp));
     }
 }
