@@ -1,6 +1,6 @@
 # AdGuard parity harness
 
-`dns` and `ip` rules must decide as AdGuard Home v1.0.0 decides with urlfilter v0.23.x
+`dns` and `ip` rules must decide as AdGuard Home v1.0.3 decides with urlfilter v0.23.x
 (rules.md §3; README §2 "AdGuard parity"). This crate checks that in these layers.
 
 Picket reads an adblock network rule that ends with a comment (whitespace, `#`, then the rest of
@@ -264,7 +264,7 @@ AdGuard rules.
 
 build-and-test.md §5: response-phase decisions replayed on recorded upstream answers
 (`fixtures/rules/recorded-answers.txt`: CNAME chains, A/AAAA, HTTPS/SVCB with hints and target names,
-MX, unusual target names), compared with AdGuard Home v1.0.0's `filterDNSResponse`, which the
+MX, unusual target names), compared with AdGuard Home v1.0.3's `filterDNSResponse`, which the
 oracle ports: only when the query has no result; CNAME targets as type CNAME, answer IPs as A/AAAA,
 HTTPS hints as HTTPS; a rewrite on an item is ignored, an exception passes it, a block or any hosts
 line blocks the response. Picket's side applies rules.md §5 step 5 and §6 with the reference matcher;
@@ -322,6 +322,8 @@ the same version lines with `urlfilter-oracle -version`.
   comment, and urlfilter is still v0.23.4, so no code changed; the live run below was repeated with
   the rebuilt oracle. The oracle's own modules stay as Dependabot keeps them (golibs v0.35.20 where
   v1.0.0 pins v0.35.18): urlfilter is the behaviour compared, and golibs only supplies helpers.
+  It moved to v1.0.3 on 2026-12-24 for the same reasons: again only one comment differs in those
+  files.
 
 ## Results (2026-11-21, urlfilter v0.23.4, Go 1.27.4; review round 2)
 
@@ -349,6 +351,12 @@ On 2026-12-04, `live-parity.sh` with golibs v0.35.21 matched all 92,213 decision
 metric. The response comparison passed and the 40,000 Go regexes produced zero mismatches.
 All 55,852 queries across the five lists in snapshot `d4f2d526833303df` agreed. Regenerating
 all three expectation tables produced the same SHA-256 digests.
+
+Live run on 2026-12-24 (parser version 10, baseline AdGuard Home v1.0.3 with x/net v0.65.0 and x/text
+v0.45.0, top-lists snapshot `03d87149439caf3c`): main 92,131 / 92,131, normalisation 91 of 153 with
+exactly the listed deviations, the response phase and the Go regexes without a mismatch, and every top
+list at 100.0000 % (55,202 queries). The regenerated tables did not change, except for the release named
+in the response table's header.
 
 Run of `urlfilter_parity` and `response_parity` with the oracle on 2026-12-23 (parser version 5): main
 92,220 / 92,220, normalisation 84 of 141 with exactly the listed deviations, and the response phase

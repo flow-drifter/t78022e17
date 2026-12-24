@@ -1,5 +1,5 @@
 // Command urlfilter-oracle prints AdGuard Home's DNS decision for names against rule lists, as
-// AdGuard Home v1.0.0 calls urlfilter v0.23's DNS engine (internal/filtering/filtering.go
+// AdGuard Home v1.0.3 calls urlfilter v0.23's DNS engine (internal/filtering/filtering.go
 // matchHost, processDNSResultRewrites, processDNSRewrites). It is the oracle of picket-rules'
 // differential parity test (crates/picket-rules/PARITY.md).
 //
@@ -74,7 +74,7 @@ type query struct {
 
 // adGuardHome is the AdGuard Home release whose internal/filtering this oracle ports. Raise it only
 // together with a review of that package's changes and a new baseline (decision 0013).
-const adGuardHome = "v1.0.0"
+const adGuardHome = "v1.0.3"
 
 func main() {
 	if len(os.Args) == 2 && os.Args[1] == "-version" {
