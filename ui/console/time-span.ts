@@ -74,11 +74,6 @@ export function parseRangeSearchOptional(params: URLSearchParams, now = Date.now
   return undefined;
 }
 
-/** Reads a `TimeSpan` from URL query params (`window=1h|6h|24h|48h|72h` or `from`/`to` RFC 3339). */
-export function parseRangeSearch(params: URLSearchParams, now = Date.now()): TimeSpan {
-  return parseRangeSearchOptional(params, now) ?? presetRange(DEFAULT_PRESET_HOURS, now);
-}
-
 /** Writes a non-default `TimeSpan` into URL query params, leaving default 24h URLs clean. */
 export function writeRangeSearch(params: URLSearchParams, range: TimeSpan | undefined): void {
   if (!range) return;

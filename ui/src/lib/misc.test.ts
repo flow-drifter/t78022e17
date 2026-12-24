@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { nextRuns, parseCron } from "./cron";
 import { formatBytes, formatSeconds, parseDuration } from "./format";
 import { ruleFor, ruleSafe } from "@/features/bundles/rule";
-import { importBody, inspectFile, inspectImport, readHeader, topLevelKeys } from "./import-file";
+import { importBody, inspectFile, inspectImport, topLevelKeys } from "./import-file";
 import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
 
 describe("cron (self-test schedules)", () => {
@@ -85,8 +85,8 @@ describe("feed imports (api.md §7, feeds.md §4)", () => {
     expect(inspectImport('{"picket_feed_export":1,"exported_at":"t","feed":{"id":"f","format":"hosts","category":"security"},"entries":[{"raw":"x"').declared).toMatchObject({ id: "f", format: "hosts", category: "security" });
     const header = "! picket-feed-export: 1\n! feed: sec-a\n! name: Sec A\n! format: adblock\n! format_options: {}\n! category: security\n! picket-first-seen: 2026-11-23\n||x^\n";
     expect(inspectImport(header)).toMatchObject({ kind: "file-export", declared: { id: "sec-a", name: "Sec A", format: "adblock", category: "security" } });
-    expect(readHeader("# picket-feed-export: 1\n# format: hosts\n0.0.0.0 x\n")).toMatchObject({ format: "hosts" });
-    expect(readHeader("! Title: some list\n||x^\n")).toBeNull();
+    expect(inspectImport("# picket-feed-export: 1\n# format: hosts\n0.0.0.0 x\n").declared).toMatchObject({ format: "hosts" });
+    expect(inspectImport("! Title: some list\n||x^\n")).toMatchObject({ kind: "list", declared: null });
     expect(inspectImport('{"name":"n","type":"string","picket_feed":{"id":"w","category":"mixed"},"list":["a","b"')).toMatchObject({
       kind: "misp-export",
       declared: { id: "w", format: "misp-warninglist", category: "mixed" },

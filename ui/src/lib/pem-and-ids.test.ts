@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { derFingerprint, MAX_PEM_BYTES, pemProblem, rootCertificate } from "./pem";
-import { generateEntityId, idFromName, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
+import { generateEntityId, isDnsLabel, isProfileId, isSlug, profileIdFromName, slugFromName } from "./ids";
 import { isIpAddress, isIpv4Address, isIpv6Address } from "./ip";
 import { componentSchema, fieldDescription, queryEnum } from "./openapi";
 
@@ -45,8 +45,8 @@ describe("entity IDs, DNS labels, IP addresses, and OpenAPI schema lookups", () 
     expect(slugFromName("  Home & Guest Wi-Fi!  ")).toBe("home-guest-wi-fi");
     expect(profileIdFromName("Kids All")).toBe("kids");
     expect(profileIdFromName("Kids-All-All")).toBe("kids");
-    expect(idFromName("profiles", "Family All")).toBe("family");
-    expect(idFromName("feeds", "Family All")).toBe("family-all");
+    expect(profileIdFromName("Family All")).toBe("family");
+    expect(slugFromName("Family All")).toBe("family-all");
 
     expect(isSlug("hagezi_pro-1")).toBe(true);
     expect(isSlug("-bad")).toBe(false);

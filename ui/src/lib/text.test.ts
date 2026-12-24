@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { displayValue, escapeControl, escapeControlKeepLines, prettyJson, hostOf } from "./text";
+import { displayValue, escapeControl, escapeControlKeepLines } from "./text";
 
 describe("escapeControl (core.md §12: control characters shown escaped)", () => {
   it("escapes C0, DEL, C1 and bidi/zero-width characters", () => {
@@ -16,12 +16,5 @@ describe("escapeControl (core.md §12: control characters shown escaped)", () =>
   });
   it("renders JSON values escaped", () => {
     expect(displayValue({ a: "\u202e" })).toBe('{"a":"\\u{202e}"}');
-    expect(prettyJson({ a: 1 })).toBe('{\n  "a": 1\n}');
   });
-});
-
-it("names the host of an address, never the credentials in it", () => {
-  expect(hostOf("https://user:pa@ss@api.example.com:8443/v1?q={name}")).toBe("api.example.com:8443");
-  expect(hostOf("https://{zone}.example.com/x")).toBe("{zone}.example.com");
-  expect(hostOf("not an address")).toBe("not an address");
 });

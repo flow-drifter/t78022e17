@@ -37,11 +37,6 @@ function strList(obj: Record<string, unknown>, key: string): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
 }
 
-export function isPublicSuffixGuardrail(alert: Alert): boolean {
-  if (alert.kind !== "bundle_guardrail") return false;
-  return strVal(asDetails(alert.details), "warning") === "public_suffix";
-}
-
 function resolvePslSection(d: Record<string, unknown>): PslSection {
   return typeof d.section === "string" && d.section.toLowerCase() === "private" ? "private" : "icann";
 }

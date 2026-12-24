@@ -39,16 +39,6 @@ export function displayValue(v: unknown): string {
   }
 }
 
-/** Pretty JSON for detail views, escaped for display (still rendered as React text). */
-export function prettyJson(v: unknown): string {
-  try {
-    const raw: unknown = JSON.stringify(v, null, 2);
-    return typeof raw === "string" ? escapeControlKeepLines(raw) : "";
-  } catch {
-    return "";
-  }
-}
-
 /** The UTF-8 size of a string, without encoding it (a manual feed's file can be at the download cap). */
 export function utf8Length(s: string): number {
   let n = 0;
@@ -62,10 +52,4 @@ export function utf8Length(s: string): number {
     } else n += 3;
   }
   return n;
-}
-
-/** The host an address or an address template names, without the user and password it may carry; the text itself where it names none. */
-export function hostOf(url: string): string {
-  const authority = /^[a-z]+:\/\/([^/?#]+)/i.exec(url)?.[1];
-  return authority?.slice(authority.lastIndexOf("@") + 1) ?? url;
 }

@@ -891,18 +891,6 @@ export function buildOverviewRecordChangesSummary(
   };
 }
 
-/**
- * Maps Core's `feed_records_added` and `feed_records_deleted` metrics across all feeds
- * into aligned Overview buckets, preserving `null` when Core had no sample for a step.
- */
-export function buildOverviewRecordChanges(
-  chart: Pick<Chart, "step_s" | "series"> & { range?: Partial<Chart["range"]> },
-  fallbackRange?: { from: number; to: number },
-  opts: { completedOnly?: boolean; now?: number } = {},
-): RecordChangeBucket[] {
-  return buildOverviewRecordChangesSummary(chart, fallbackRange, opts).points;
-}
-
 function sumStrict(values: readonly (number | null)[]): number | null {
   let total = 0;
   for (const v of values) {

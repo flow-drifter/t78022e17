@@ -372,6 +372,30 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(screen.getByRole("button", { name: "Download logs" })).toBeEnabled();
   });
 
+  it.each([
+    ["window=15m", { minutes: 15, severity: null, process: "edge", q: null }],
+    ["window=1h", { minutes: 60, severity: null, process: "edge", q: null }],
+    ["window=6h", { minutes: 360, severity: null, process: "edge", q: null }],
+    ["window=24h", { minutes: 1440, severity: null, process: "edge", q: null }],
+    ["window=72h&severity=warn&process=helper&q=timeout", { minutes: 4320, severity: "warn", process: "helper", q: "timeout" }],
+    ["window=all", { minutes: null, severity: null, process: "edge", q: null }],
+    ["window=99d&severity=__proto__&process=constructor", { minutes: 1440, severity: null, process: "edge", q: null }],
+  ])("reads a link's filters, and takes the defaults for values it doesn't know: %s", async (search, want) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-19T12:00:00.000Z"));
+    const api = setupDiagApi([
+      { method: "GET", path: "/diagnostics/sources", body: [coreSource(), edgeSource("e-home", "Home gateway")] },
+      { method: "GET", path: "/diagnostics/edges/e-home", body: { items: [diagRow("r1", "2026-12-19T11:55:00Z", "newest row")], next_cursor: null, gaps: [] } },
+    ]);
+    renderLive(`/diagnostics/edges/e-home?${search}`);
+    expect(await screen.findByText("newest row")).toBeInTheDocument();
+    const { query } = api.calls.find((c) => c.path === "/diagnostics/edges/e-home")!;
+    // The clock runs on from noon while the page loads: whole minutes are exact enough.
+    const from = query.get("from");
+    expect(from && Math.round((Date.parse("2026-12-19T12:00:00Z") - Date.parse(from)) / 60_000)).toBe(want.minutes);
+    expect([query.get("severity"), query.get("process") ?? "edge", query.get("q")]).toEqual([want.severity, want.process, want.q]);
+  });
+
   it("supports All kept and 72h, preserves loaded history and scroll when pausing Follow, and recalculates relative bounds on filter changes (#1176)", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(new Date("2026-12-19T12:00:00.000Z"));

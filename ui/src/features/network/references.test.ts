@@ -1,4 +1,4 @@
-// Network reference checks, address validation, proxy endpoints, and UniFi assignment reasons.
+// Network reference checks, address validation, proxy protocols, and UniFi assignment reasons.
 import { describe, expect, it } from "vitest";
 import {
   crosscheckConflicts,
@@ -14,9 +14,9 @@ import {
   zoneUsers,
 } from "./references";
 import { canonicalIp } from "./addresses";
-import { isProtocol, protocolLabel, PROTOCOLS, proxyEndpoint } from "@/features/proxies/proxy-endpoint";
+import { isProtocol, protocolLabel, PROTOCOLS } from "@/features/proxies/proxy-endpoint";
 import { assignmentReason, keyRefused, NEW_KEY } from "@/features/unifi/reasons";
-import type { ForwardZoneDef, LookupProviderDef, ProfileDef, ProxyDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
+import type { ForwardZoneDef, LookupProviderDef, ProfileDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
 
 const dot = (id: string, ip: string, operator = "cloudflare", name = id): UpstreamDef => ({
   id,
@@ -102,7 +102,7 @@ describe("network references", () => {
   });
 });
 
-describe("network address helpers, proxy endpoints, and UniFi assignment reasons", () => {
+describe("network address helpers, proxy protocols, and UniFi assignment reasons", () => {
   it("canonicalizes IPs", () => {
     expect(canonicalIp("192.0.2.1")).toBe("192.0.2.1");
     expect(canonicalIp("2001:0db8::0001")).toBe("2001:db8::1");
@@ -110,14 +110,12 @@ describe("network address helpers, proxy endpoints, and UniFi assignment reasons
     expect(canonicalIp("not-an-ip")).toBeNull();
   });
 
-  it("formats proxy protocols and endpoints safely", () => {
+  it("names the proxy protocols", () => {
     expect(PROTOCOLS.map((p) => p.value)).toEqual(["socks5", "http", "https", "mtls_tunnel"]);
     expect(isProtocol("socks5")).toBe(true);
     expect(isProtocol("ftp")).toBe(false);
     expect(protocolLabel(undefined)).toBe("SOCKS5");
     expect(protocolLabel("mtls_tunnel")).toBe("mTLS tunnel");
-    expect(proxyEndpoint({ address: "proxy.local:1080" } as ProxyDef)).toBe("socks5://proxy.local:1080");
-    expect(proxyEndpoint({ protocol: "https", address: "proxy.local:443" } as ProxyDef)).toBe("https://proxy.local:443");
   });
 
   it("maps known UniFi assignment reasons without matching Object.prototype keys and identifies key refusals", () => {

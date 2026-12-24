@@ -1,7 +1,6 @@
-// Bounded URL search parsing for diagnostics, plus resolver race waterfall outcomes.
+// Resolver race waterfall outcomes.
 import { describe, expect, it } from "vitest";
 import { resolverRaces, rowOutcome, words, type Span } from "./waterfall-outcomes";
-import { parseDiagnosticsSearch, WINDOW_SECONDS } from "@/features/diagnostics/search";
 import type { LogDetail } from "@/api/types";
 
 type Trace = NonNullable<LogDetail["trace"]>;
@@ -14,29 +13,6 @@ const span = (overrides: Partial<Span> & Pick<Span, "id" | "operation" | "outcom
   role: null,
   cached: null,
   ...overrides,
-});
-
-describe("diagnostics URL search parameters", () => {
-  it("accepts known severities, processes, and windows while ignoring invalid or prototype keys", () => {
-    expect(parseDiagnosticsSearch({ edge: "e-home", process: "helper", severity: "warn", window: "all", q: "timeout", follow: "false" })).toEqual({
-      edge: "e-home",
-      process: "helper",
-      severity: "warn",
-      window: "all",
-      q: "timeout",
-      follow: false,
-    });
-    expect(parseDiagnosticsSearch({ window: "72h" }).window).toBe("72h");
-    expect(parseDiagnosticsSearch({ process: "constructor", severity: "__proto__", window: "99d", q: "", follow: "true" })).toEqual({
-      edge: undefined,
-      process: undefined,
-      severity: undefined,
-      window: undefined,
-      q: undefined,
-      follow: undefined,
-    });
-    expect(WINDOW_SECONDS).toEqual({ "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "72h": 259200 });
-  });
 });
 
 describe("waterfall resolver races and span outcome labels", () => {

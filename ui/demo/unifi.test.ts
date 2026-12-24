@@ -127,7 +127,8 @@ describe("UniFi demo", () => {
     expect(context.port).toBe(7);
     expect(context.neighbours.map(d => d.name)).toContain("Build VM");
     expect(device.uplink?.port).toBe(5);
-    expect(request("GET", "/logs/" + context.record).body).toMatchObject({ device_context: context });
+    expect(state.unifi.contexts.get(context.record!)).toEqual(context);
+    expect(state.logs.some(r => r.id === context.record)).toBe(true);
     const write = { generation: home().controller.generation, edge: device.edge, op: { rename_client: { mac: device.mac, name: "Moved console" } } };
     expect(request("POST", "/unifi/writes", write)).toMatchObject({ status: 202, body: { state: "verified" } });
     expect(clients().find(d => d.mac === device.mac)?.name).toBe("Moved console");

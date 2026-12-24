@@ -892,22 +892,6 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
   return ok({ version: (s.manualRuns.get(feed)?.[0] ?? capturedStatus(s, feed)?.latest_run)?.version, changed: added > 0 });
 }
 
-/** A record's detail with what the Investigate pages read beside it: every bundle version the profile used, and when a cached answer was received. */
-function withContext(s: DemoState, detail: Rec): Rec {
-  const profile = s.profiles.find((p) => p.id === detail.profile);
-  const used = [...(profile?.allow ?? []), ...(profile?.block ?? [])];
-  const bundles = Object.fromEntries(used.map((b) => [b, hex(`bundle:${b}:1`).slice(0, 16)]));
-  const upstream = detail.upstream as { cached?: boolean } | null | undefined;
-  const cached = upstream?.cached === true;
-  const ts = Date.parse(String(detail.ts));
-  return {
-    ...detail,
-    versions: { ...(detail.versions as Rec | undefined), bundles: { ...(detail.versions as { bundles?: Rec } | undefined)?.bundles, ...bundles } },
-    received_at: cached ? iso(ts - 95 * SEC) : null,
-    age_s: cached ? 95 : null,
-  };
-}
-
 /**
  * Answers the Investigate pages' requests, and passes everything else to `inner`. It comes before
  * the other areas' modules (DESIGN §10), so it answers the DNSSEC queue with its own items.
@@ -1014,10 +998,6 @@ export function withInvestigate(inner: Inner): Inner {
     }
     if (method === "POST" && seg[0] === "feeds" && seg[2] === "file" && seg[3] === "lines") return appendLines(s, inv, seg[1] ?? "", body, now);
 
-    if (method === "GET" && seg[0] === "logs" && seg.length === 2) {
-      const a = pass();
-      return a.status === 200 ? ok(withContext(s, a.body as Rec)) : a;
-    }
     return pass();
   };
 }

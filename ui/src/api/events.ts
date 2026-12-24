@@ -8,20 +8,10 @@ import * as React from "react";
 import { useQueryClient, type Query, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 import { API_BASE, ApiError, request } from "./http";
 import { isPagedList, pagesLoaded, qk, refreshPagedLists, resetPagedLists } from "./queries";
-import { nextOrder } from "./order";
 import { WS_SESSION_ENDED, session, withDeadline, type Confirmation, type SessionView } from "./session";
 import type { AlertEvent, AlertEventItem, DnssecEvent, FeedRunEvent, FeedRunItem, JobEvent, JobsView, LancaEvent, TempAllowEvent, UiEventFrame } from "./types";
 import { timeOrder } from "@/lib/format";
 import { advanceJobsResyncFence, applyJobsEvent, prepareJobsReplacement, reconcileJobsQuery } from "./jobs-order";
-
-/**
- * The UI events core sends (its OpenAPI `UiEventFrame`: api.md §7's five, and core's
- * `temp_allow`, `dnssec`, `dnssec_queued`, `lanca` and `lanca_served`, which the spec doesn't name
- * yet), `lagged` (core dropped events for this socket), and `resync`, which the UI itself gives its
- * listeners after a reconnect or once an instance recovery replaced core's data (events may have
- * been missed, or everything changed).
- */
-export type UiEventType = UiEventFrame["type"] | "resync";
 
 export interface UiEvent {
   type: string;
@@ -57,9 +47,6 @@ export function feedRunsOf(data: unknown): { runs: FeedRunItem[]; truncated: boo
   const runs = list.filter((r): r is FeedRunItem => !!r && typeof r === "object" && typeof (r as FeedRunItem).feed === "string");
   return { runs, truncated: d.runs_truncated !== false || !Array.isArray(d.runs) };
 }
-
-/** A heavy job's id as `heavy_running` and `JobEvent.job` name it (`kind:target`). */
-export const jobId = (kind: string, target: string) => `${kind}:${target}`;
 
 /** The heavy-job kinds the UI follows (scheduler kinds in core: compiler, feeds/ingest, lists). */
 export const JOB_KIND = {
@@ -248,9 +235,6 @@ export function feedRunsChanged(key: readonly unknown[], runs: FeedRunItem[], tr
   if (truncated || typeof feed !== "string" || !isRunPart(part)) return true;
   return runs.some((r) => r.feed === feed);
 }
-
-/** The `edge_status` events that change an edge's online state (EdgeStatusEvent.event: its session started or ended; not `heartbeat`). */
-export const isSessionChange = (event: string | undefined) => event === "hello" || event === "session_ended";
 
 /** A `lanca` event's data as core sends it (LancaEvent), or null when it isn't one. */
 export function lancaEventOf(data: unknown): LancaEvent | null {
@@ -600,20 +584,8 @@ export function useConnection(): ConnectionState {
 
 const JOB_REPORTS = 50;
 
-/** A `job` event a view holds, with when it arrived in the page's order of reports and reads (api/order.ts). */
-export interface JobReport extends JobEvent {
-  seen: number;
-}
-
-/**
- * True when a held report of a running job is over: a status read sent after it arrived says the
- * job no longer runs (`running` false). A report can be missed (a reconnect, `lagged`, a `job`
- * event's `dropped`: api.md §7), and those re-read the statuses, so a lost end can't leave a view
- * running; an end report is final.
- */
-export function reportOver(r: JobReport, readAt: number, running: boolean | undefined): boolean {
-  return r.phase === "start" && running === false && readAt > r.seen;
-}
+/** A `job` event a view holds. */
+export type JobReport = JobEvent;
 
 /**
  * The heavy jobs a view follows, from `job` events since `since` (e.g. the time of Build now; null:
@@ -631,12 +603,11 @@ export function useJobReports(since: number | null, match: (j: JobEvent) => bool
     if (since === null || ev.type !== "job") return;
     const j = ev.data as JobEvent | null;
     if (!j || typeof j.job !== "string" || !match(j)) return;
-    const report: JobReport = { ...j, seen: nextOrder() };
     setReports((m) => {
       // Newest report last; at most JOB_REPORTS jobs kept.
       const next = new Map(m);
       next.delete(j.job);
-      next.set(j.job, report);
+      next.set(j.job, j);
       for (const k of next.keys()) {
         if (next.size <= JOB_REPORTS) break;
         next.delete(k);

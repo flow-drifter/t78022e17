@@ -121,21 +121,6 @@ export function proxyReachabilityProblem(
   return null;
 }
 
-export function isProxyReachableFromCore(
-  proxyId: string | null | undefined,
-  proxies: readonly ProxyDef[],
-): boolean {
-  return proxyReachabilityProblem(proxyId, proxies, { core: true }) === null;
-}
-
-export function isProxyReachableFromEdges(
-  proxyId: string | null | undefined,
-  proxies: readonly ProxyDef[],
-  edges: readonly EdgeView[],
-): boolean {
-  return proxyReachabilityProblem(proxyId, proxies, { edges }) === null;
-}
-
 /**
  * True when any profile attaches `providerId` before answering (so every registered gateway runs
  * the provider, matching `apps/picket-core/src/lookups/mod.rs::sync_providers`).

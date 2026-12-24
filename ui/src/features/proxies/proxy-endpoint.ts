@@ -17,7 +17,3 @@ export function isProtocol(v: string): v is Protocol {
 export function protocolLabel(protocol: ProxyDef["protocol"]): string {
   return PROTOCOLS.find((p) => p.value === (protocol ?? "socks5"))?.label ?? String(protocol);
 }
-
-export function proxyEndpoint(proxy: ProxyDef) {
-  return (proxy.protocol ?? "socks5") + "://" + proxy.address;
-}

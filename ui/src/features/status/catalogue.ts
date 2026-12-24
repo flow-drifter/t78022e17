@@ -2,8 +2,6 @@ import type { components } from "@/api/schema";
 import type { AlertKindView, Chart } from "@/api/types";
 import { formatSeconds } from "@/lib/format";
 
-export type Boundary = components["schemas"]["Boundary"];
-
 export interface AlertSummaryRef {
   id: number | string;
   kind: string;

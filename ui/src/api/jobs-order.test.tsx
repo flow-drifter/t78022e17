@@ -4,7 +4,7 @@ import * as React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { applyEvent, reportOver, useEventStream, useJobReports } from "@/api/events";
+import { applyEvent, useEventStream, useJobReports } from "@/api/events";
 import {
   acceptJobsHttpRead,
   advanceJobsResyncFence,
@@ -98,38 +98,6 @@ describe("job event invalidation and report retention", () => {
     expect(jobIds.filter((j) => j === "bundle_build:b-30")).toHaveLength(1);
     expect(result.current.at(-1)?.job).toBe("bundle_build:b-30");
     expect(result.current.at(-1)?.phase).toBe("end");
-    unmount();
-  });
-
-  it("reportOver ends a running report only after a subsequent non-busy status read", () => {
-    mockApi();
-    const qc = new QueryClient();
-    const wrapper = ({ children }: { children: React.ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>;
-    const since = nextOrder();
-    const { result, unmount } = renderHook(
-      () => {
-        useEventStream(true);
-        return useJobReports(since, (j) => j.target === "b1");
-      },
-      { wrapper },
-    );
-    openSocket();
-
-    const beforeStart = nextOrder();
-    act(() => {
-      socket().emit(jobFrame("bundle_build", "b1", "start"));
-    });
-    const running = result.current[0]!;
-    const afterStart = nextOrder();
-    expect(reportOver(running, beforeStart, false)).toBe(false);
-    expect(reportOver(running, afterStart, true)).toBe(false);
-    expect(reportOver(running, afterStart, false)).toBe(true);
-
-    act(() => {
-      socket().emit(jobFrame("bundle_build", "b1", "end"));
-    });
-    // End reports are already final and not flagged as stale running reports.
-    expect(reportOver(result.current[0]!, afterStart, false)).toBe(false);
     unmount();
   });
 });
