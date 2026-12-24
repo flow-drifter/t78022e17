@@ -599,11 +599,15 @@ pub async fn held_lease(
     if usable { Some(previous) } else { now }
 }
 
-/// Builds [`Inputs`] from rows already read from the database.
-pub(crate) fn inputs_from_rows(state: &AppState, rows: store::InputRows) -> Inputs {
+/// The edges' snapshots from their rows, each inventory parsed by `parse`. One that doesn't parse
+/// is left out.
+fn snapshots_of(
+    rows: Vec<store::SnapshotRow>,
+    parse: impl Fn(&store::SnapshotRow) -> Option<Arc<SiteInventory>>,
+) -> BTreeMap<String, Snapshot> {
     let mut snapshots = BTreeMap::new();
-    for r in rows.snapshots {
-        let Some(inventory) = state.unifi.parse(&r.edge, &r.read_id, &r.body) else {
+    for r in rows {
+        let Some(inventory) = parse(&r) else {
             tracing::warn!(edge = %r.edge, "a stored UniFi snapshot doesn't parse");
             continue;
         };
@@ -619,42 +623,15 @@ pub(crate) fn inputs_from_rows(state: &AppState, rows: store::InputRows) -> Inpu
             },
         );
     }
-    Inputs {
-        now: state.clock.now(),
-        controllers: rows
-            .controllers
-            .into_iter()
-            .map(|c| (c.edge.clone(), c))
-            .collect(),
-        snapshots,
-        bindings: rows.bindings,
-        nat_targets: rows.nat_targets,
-        nat_rules: rows.nat_rules,
-        approvals: rows.approvals,
-    }
+    snapshots
 }
 
-/// Builds [`Inputs`] from raw database rows at `now` without needing [`AppState`]'s parse cache
-/// (used inside writer transactions such as `grants::recheck_pending_in`).
-pub(crate) fn inputs_from_raw(rows: store::InputRows, now: jiff::Timestamp) -> Inputs {
-    let mut snapshots = BTreeMap::new();
-    for r in rows.snapshots {
-        let Ok(inventory) = serde_json::from_str::<picket_api::unifi::SiteInventory>(&r.body) else {
-            tracing::warn!(edge = %r.edge, "a stored UniFi snapshot doesn't parse");
-            continue;
-        };
-        snapshots.insert(
-            r.edge,
-            Snapshot {
-                site: r.site,
-                read_id: r.read_id,
-                observed_at: r.observed_at,
-                adoption: r.adoption,
-                max_age_s: r.max_age_s,
-                inventory: Arc::new(inventory),
-            },
-        );
-    }
+/// A snapshot row's inventory, read from its body.
+fn parse_body(r: &store::SnapshotRow) -> Option<Arc<SiteInventory>> {
+    serde_json::from_str(&r.body).ok().map(Arc::new)
+}
+
+fn inputs_of(rows: store::InputRows, snapshots: BTreeMap<String, Snapshot>, now: jiff::Timestamp) -> Inputs {
     Inputs {
         now,
         controllers: rows
@@ -668,6 +645,22 @@ pub(crate) fn inputs_from_raw(rows: store::InputRows, now: jiff::Timestamp) -> I
         nat_rules: rows.nat_rules,
         approvals: rows.approvals,
     }
+}
+
+/// Builds [`Inputs`] from rows already read from the database, through [`AppState`]'s parse cache.
+pub(crate) fn inputs_from_rows(state: &AppState, mut rows: store::InputRows) -> Inputs {
+    let snapshots = snapshots_of(std::mem::take(&mut rows.snapshots), |r| {
+        state.unifi.parse(&r.edge, &r.read_id, &r.body)
+    });
+    // After parsing, so no snapshot's age is understated.
+    inputs_of(rows, snapshots, state.clock.now())
+}
+
+/// Builds [`Inputs`] from raw database rows at `now` without needing [`AppState`]'s parse cache
+/// (used inside writer transactions such as `grants::recheck_pending_in`).
+pub(crate) fn inputs_from_raw(mut rows: store::InputRows, now: jiff::Timestamp) -> Inputs {
+    let snapshots = snapshots_of(std::mem::take(&mut rows.snapshots), parse_body);
+    inputs_of(rows, snapshots, now)
 }
 
 /// Loads what a render pass needs.
@@ -856,9 +849,8 @@ pub fn known_devices_in(state: &AppState, c: &rusqlite::Connection) -> CoreResul
     {
         return Ok(k.clone());
     }
-    let mut snapshots = BTreeMap::new();
-    for r in store::snapshots(c)? {
-        let inventory = state
+    let snapshots = snapshots_of(store::snapshots(c)?, |r| {
+        state
             .unifi
             .parsed
             .lock()
@@ -868,23 +860,8 @@ pub fn known_devices_in(state: &AppState, c: &rusqlite::Connection) -> CoreResul
                     .filter(|(id, _)| id == &r.read_id)
                     .map(|(_, inv)| inv.clone())
             })
-            .or_else(|| serde_json::from_str::<SiteInventory>(&r.body).ok().map(Arc::new));
-        let Some(inventory) = inventory else {
-            tracing::warn!(edge = %r.edge, "a stored UniFi snapshot doesn't parse");
-            continue;
-        };
-        snapshots.insert(
-            r.edge,
-            Snapshot {
-                site: r.site,
-                read_id: r.read_id,
-                observed_at: r.observed_at,
-                adoption: r.adoption,
-                max_age_s: r.max_age_s,
-                inventory,
-            },
-        );
-    }
+            .or_else(|| parse_body(r))
+    });
     Ok(Arc::new(KnownDevices::of(&snapshots)))
 }
 
