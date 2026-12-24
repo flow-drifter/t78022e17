@@ -515,6 +515,7 @@ fn sanitize_update(u: &mut Option<UpdateOutcome>) {
         result_id,
         outcome: _,
         version,
+        stage,
         at: _,
     }) = u
     {
@@ -523,6 +524,9 @@ fn sanitize_update(u: &mut Option<UpdateOutcome>) {
             return;
         }
         cut(version, 64);
+        if let Some(stage) = stage {
+            cut(stage, 64);
+        }
     }
 }
 

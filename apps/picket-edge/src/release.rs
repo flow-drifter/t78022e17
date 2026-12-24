@@ -547,7 +547,10 @@ pub async fn update_command(edge: &Arc<Edge>, install: bool) -> Result<serde_jso
     } else if offer.version == picket_api::release_version() {
         Some("already running the offered release")
     } else if blocked {
-        Some("the offered release was rolled back from")
+        Some(
+            "the offered release failed here and was rolled back; it is not tried again until core offers \
+             another one (to install it anyway, run that release's `picket-edge-update install` by hand)",
+        )
     } else if compare_versions(&offer.version, picket_api::release_version())
         != Some(std::cmp::Ordering::Greater)
     {

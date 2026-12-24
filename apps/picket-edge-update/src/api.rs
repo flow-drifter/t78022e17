@@ -63,23 +63,23 @@ pub mod stage {
     pub const UNITS: &str = "units";
     pub const READINESS: &str = "readiness";
     pub const ROLLBACK: &str = "rollback";
-    pub const LOCKED: &str = "locked";
+    pub const INTERRUPTED: &str = "interrupted";
     pub const SUPERSEDED: &str = "superseded";
     pub const PENDING: &str = "pending";
 }
 
 /// No durable handoff took place. The same request may try again.
 pub fn retryable(stage: Option<&str>) -> bool {
-    matches!(stage, Some(stage::STAGE | stage::LOCKED))
+    stage == Some(stage::STAGE)
 }
 
-/// Block repeated attempts after rollback or failed manifest authentication.
+/// Block repeated attempts after rollback, repeated interruption or failed manifest authentication.
 /// Transport and storage failures can succeed on a later attempt.
 pub fn blocks_reinstall(outcome: Outcome, stage: Option<&str>, version: &str) -> bool {
     outcome == Outcome::Failed
         && matches!(
             stage,
-            Some(stage::READINESS | stage::UNITS | stage::ROLLBACK | stage::VERIFY)
+            Some(stage::READINESS | stage::UNITS | stage::ROLLBACK | stage::VERIFY | stage::INTERRUPTED)
         )
         && is_release_version(version)
 }
@@ -339,7 +339,7 @@ mod tests {
                 Some(stage::UNITS),
                 Some(stage::READINESS),
                 Some(stage::ROLLBACK),
-                Some(stage::LOCKED),
+                Some(stage::INTERRUPTED),
                 Some(stage::SUPERSEDED),
                 Some(stage::PENDING),
             ] {
@@ -379,7 +379,7 @@ mod tests {
                 (stage::UNITS, api::stage::UNITS),
                 (stage::READINESS, api::stage::READINESS),
                 (stage::ROLLBACK, api::stage::ROLLBACK),
-                (stage::LOCKED, api::stage::LOCKED),
+                (stage::INTERRUPTED, api::stage::INTERRUPTED),
                 (stage::SUPERSEDED, api::stage::SUPERSEDED),
                 (stage::PENDING, api::stage::PENDING),
             ] {

@@ -406,6 +406,9 @@ export function eventWords(kind: string, detail: unknown): { title: string; text
       return { title, text: d.version ? `Now running ${detailText(d.version)}.` : null };
     case "update_failed": {
       const what = d.version ? `Version ${detailText(d.version)}` : "The update";
+      if (d.stage === "interrupted") {
+        return { title, text: `${what} was interrupted twice and is now blocked. The edge keeps its previous software.` };
+      }
       const step = d.stage ? ` at the step "${detailText(d.stage)}"` : "";
       const reason = d.reason ? `: ${detailText(d.reason)}` : "";
       return { title, text: `${what} failed${step}${reason}. The edge keeps its previous software.` };
