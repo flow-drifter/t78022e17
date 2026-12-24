@@ -4,6 +4,7 @@ import { qk } from "@/api/queries/keys";
 import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api/types";
 import { parseCoreDuration } from "@/lib/duration";
 import { makeQueryClient } from "@/lib/query-client";
+import { manualCore } from "@/test/manual-core";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import {
@@ -1508,6 +1509,53 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       expect(puts).toHaveLength(3);
       expect((puts[2]?.body as Record<string, unknown>).format).toBe("hosts");
     });
+  });
+
+  it("asks before a format change that removes the line view drops unsaved line edits (#2006)", async () => {
+    let stored: FeedDef = { id: "manual-format", name: "Manual format", format: "plain", category: "mixed", enabled: true };
+    const core = manualCore("manual-format", { content: "a.example\nb.example\n" });
+    const api = mockApi([
+      { method: "GET", path: "/feeds", body: () => ({ items: [stored], next_cursor: null }) },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-format/resolved", pure: true, body: () => makeResolvedView(stored, { ...stored, update_gates: { ...CORE_UPDATE_GATE_DEFAULTS }, modes: { ...CORE_MODE_DEFAULTS } }) },
+      { method: "GET", path: "/feeds/manual-format/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-format/summaries", body: [] },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "PUT",
+        path: "/feeds/manual-format",
+        body: (call: Call) => {
+          stored = call.body as FeedDef;
+          return { id: "manual-format", entity: stored, warnings: [] };
+        },
+      },
+      ...core.routes,
+    ]);
+    const puts = () => api.calls.filter((c) => c.method === "PUT");
+    renderLive("/feeds/manual-format/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit line 1" }));
+    fireEvent.change(screen.getByLabelText("Line 1 text"), { target: { value: "edited.example" } });
+
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("combobox", { name: "Format" }));
+    const misp = await screen.findByRole("option", { name: /MISP/ });
+    fireEvent.pointerDown(misp);
+    fireEvent.mouseUp(misp);
+    fireEvent.click(misp);
+
+    const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(screen.getByDisplayValue("edited.example")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Apply Changes" })).toBeEnabled());
+    expect(puts()).toHaveLength(0);
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(screen.queryByDisplayValue("edited.example")).not.toBeInTheDocument());
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(puts().map((c) => (c.body as FeedDef).format)).toEqual(["misp-warninglist"]);
   });
 
   it("shows feed delete cascade preview with bundles/profiles/provider exclusion and enforces LiveDeleteSection on providers and bundles (#1302)", async () => {

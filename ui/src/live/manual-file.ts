@@ -22,6 +22,11 @@ export interface TrackedManualSave {
   feedEnabled: boolean;
 }
 
+/** Asks before something removes the line view while it holds unsaved edits. */
+export function confirmDiscardLineEdits(): boolean {
+  return window.confirm("Discard unsaved inline line edits?");
+}
+
 export function isMissingManualFileError(error: unknown): boolean {
   return (
     error instanceof ApiError &&

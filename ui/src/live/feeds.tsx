@@ -93,7 +93,7 @@ import {
 import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
 import { asRecord } from "./helpers";
-import type { TrackedManualSave } from "./manual-file";
+import { confirmDiscardLineEdits, type TrackedManualSave } from "./manual-file";
 import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
@@ -1742,6 +1742,8 @@ function FeedRecordsTab({
   onSaved,
   onClearSaved,
   onInspectRun,
+  linesDirty,
+  setLinesDirty,
   go,
 }: Readonly<{
   active: boolean;
@@ -1753,13 +1755,14 @@ function FeedRecordsTab({
   onSaved: (saved: TrackedManualSave) => void;
   onClearSaved: () => void;
   onInspectRun: (runId: number) => void;
+  linesDirty: boolean;
+  setLinesDirty: (dirty: boolean) => void;
   go: Go;
 }>) {
   const [search, setSearch] = useState("");
   const [pickedRuleType, setPickedRuleType] = useState<FeedRecordRuleType | null>(null);
   const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: "", stack: [] });
   const [viewMode, setViewMode] = useState<"records" | "lines">("records");
-  const [linesDirty, setLinesDirty] = useState(false);
 
   const isSuricata = feed.format === "suricata";
   const extractedCount = sum(status?.totals);
@@ -1800,7 +1803,7 @@ function FeedRecordsTab({
 
   function handleToggleViewMode() {
     if (effectiveViewMode === "lines") {
-      if (linesDirty && !window.confirm("Discard unsaved inline line edits?")) return;
+      if (linesDirty && !confirmDiscardLineEdits()) return;
       setLinesDirty(false);
       setViewMode("records");
     } else {
@@ -1981,6 +1984,7 @@ export function LiveFeedInspector({
   const statusQuery = useFeedStatus(feedId);
   const [selectedRun, setSelectedRun] = useState<{ feedId: string; runId: number } | null>(null);
   const [trackedSave, setTrackedSave] = useState<{ feedId: string; save: TrackedManualSave } | null>(null);
+  const [linesDirty, setLinesDirty] = useState(false);
 
   const feed = feedsQuery.data?.find((f): f is FeedDef & { id: string } => f.id === feedId);
   const selectedRunId = selectedRun?.feedId === feedId ? selectedRun.runId : null;
@@ -2036,6 +2040,8 @@ export function LiveFeedInspector({
             trackedSave={activeTrackedSave}
             onSaved={(save) => setTrackedSave({ feedId: feed.id, save })}
             onClearSaved={() => setTrackedSave(null)}
+            linesDirty={linesDirty}
+            setLinesDirty={setLinesDirty}
             onInspectRun={(runId) => {
               setSelectedRun({ feedId: feed.id, runId });
               setTab("History");
@@ -2063,6 +2069,7 @@ export function LiveFeedInspector({
             feed={feed}
             status={statusQuery.data}
             active={tab === "Settings"}
+            linesDirty={linesDirty}
             go={go}
           />
         ),

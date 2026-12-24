@@ -51,6 +51,7 @@ import {
   type IntentConflict,
 } from "./intent-conflict";
 import { FeedUsesSummary } from "./feed-uses";
+import { confirmDiscardLineEdits } from "./manual-file";
 import { useLiveSession } from "./provider";
 import { EntityConflictBanner } from "./references";
 import { mapWriteError } from "./write-feedback";
@@ -1183,11 +1184,13 @@ function FeedSettingsForm({
   feed,
   status,
   resolved,
+  linesDirty,
   onReload,
 }: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   resolved: ResolvedView;
+  linesDirty: boolean;
   onReload: () => Promise<unknown>;
 }>) {
   const idPrefix = useId();
@@ -1383,6 +1386,8 @@ function FeedSettingsForm({
     setSaveError("");
     const base = editSnapshot?.base ?? { stored: liveLayers.stored, revision: resolved.revision ?? null };
     const mine = applyFeedSettingsDraft(base.stored, draft, validationOptions);
+    // A MISP warning list has no line view.
+    if (linesDirty && mine.format === "misp-warninglist" && !confirmDiscardLineEdits()) return;
     try {
       await saveFeed.mutateAsync({
         id: feed.id,
@@ -1829,11 +1834,14 @@ export function FeedSettingsTab({
   feed,
   status,
   active,
+  linesDirty,
   go,
 }: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   active: boolean;
+  /** The feed's line view holds unsaved edits. */
+  linesDirty: boolean;
   go: Go;
 }>) {
   const resolvedQuery = useFeedResolved(feed.id, active);
@@ -1860,6 +1868,7 @@ export function FeedSettingsTab({
           feed={feed}
           status={status}
           resolved={resolvedQuery.data}
+          linesDirty={linesDirty}
           onReload={() => resolvedQuery.refetch()}
         />
       )}
