@@ -560,12 +560,16 @@ fn held_by_other(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, ip: Ip
 }
 
 /// An address with the link it is the device's on, where known.
-type Scoped = (IpAddr, Option<u32>);
+pub(crate) type Scoped = (IpAddr, Option<u32>);
 
 /// The addresses a device's profiles are judged at: each its MAC holds, on every link the
 /// neighbour table holds it there (an address can be another device on another link, and a
 /// link-local one is on every link), plus the source on the link it came in on.
-fn policy_addrs(snap: &crate::neighbours::NeighbourMap, key: &DeviceKey, src: Option<Scoped>) -> Vec<Scoped> {
+pub(crate) fn policy_addrs(
+    snap: &crate::neighbours::NeighbourMap,
+    key: &DeviceKey,
+    src: Option<Scoped>,
+) -> Vec<Scoped> {
     let mut v: Vec<Scoped> = Vec::new();
     if let DeviceKey::Mac(m) = key
         && let Some(ips) = snap.by_mac.get(m)

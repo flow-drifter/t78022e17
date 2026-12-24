@@ -15,6 +15,7 @@ use picket_wire::types::rtype;
 
 use super::filter::Who;
 use super::profiles::Choice;
+use super::reached::{Reached, reached};
 use super::runtime::NameRoute;
 use crate::admin::AdminError;
 use crate::edge::Edge;
@@ -197,6 +198,19 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             out["interface"] = json!(&**iface);
         }
     }
+    // What a connection to the name, seen by a sensor, counts as. The `profile` argument doesn't
+    // apply: nobody can see which profile a connection's client asked under.
+    out["connection"] = match reached(&edge, src, ingress, None, &qn).await {
+        Reached::NotBlocked => json!({"result": "not_blocked"}),
+        Reached::Blocked { profile, hit } => json!({
+            "result": "blocked",
+            "profile": &*profile,
+            "bundle": &*hit.bundle,
+            "head": hit.short_head(),
+            "key": hit.key(),
+        }),
+        Reached::Uncertain(why) => json!({"result": "uncertain", "why": why.as_str()}),
+    };
     let pid = match r.choice.clone() {
         Choice::Profile(p) => p,
         Choice::Refused | Choice::NamedRefused => {
