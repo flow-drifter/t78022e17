@@ -259,7 +259,7 @@ pub trait DownloadModule: Send + Sync {
     /// Checks a feed's `file` (or a `files` entry's `match`) in the module's terms. `pattern`:
     /// a `files` entry, which may be a glob for a module that lists files.
     fn check_file(&self, _cfg: &Value, file: &str, _pattern: bool) -> Result<(), String> {
-        if file.chars().any(char::is_control) || file.len() > 1024 {
+        if file.chars().any(char::is_control) || file.len() > glob::MAX_LITERAL {
             Err("a file is at most 1024 bytes, without control characters".into())
         } else {
             Ok(())

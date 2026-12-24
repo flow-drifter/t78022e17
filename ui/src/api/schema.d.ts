@@ -4251,7 +4251,10 @@ export type FeedProviderDef = {
     config?: unknown;
     enabled?: boolean;
     /**
-     * Globs of files never to make feeds of (a deleted provider feed's file goes here).
+     * Files never to make feeds of: exact names and patterns. An entry with an unescaped `*` is a
+     * pattern: at most 256 of them, of up to 512 bytes each. Any other entry is an exact name,
+     * where `\*` stands for a `*` in it (and `\\` for a `\` beside one); their number isn't
+     * limited. A deleted provider feed's file goes here as an exact name.
      */
     exclude?: Array<string>;
     /**

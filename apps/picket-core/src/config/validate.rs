@@ -2504,7 +2504,9 @@ fn zone_rules(m: &Model, o: &mut Out) {
     }
 }
 
-/// The most `files` and `exclude` entries a provider may have.
+/// The most `files` entries, and `exclude` patterns with a wildcard, a provider may have. Exact
+/// names in `exclude` don't count: deleting a feed adds one, and must not be refused for it. Only
+/// [`MAX_CONFIG_BYTES`] bounds them.
 const MAX_FILE_ENTRIES: usize = 256;
 
 /// `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>` (feed-scheduling.md §7):
@@ -2805,13 +2807,26 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
             }
         }
         // `files` and `exclude` (feeds.md §1).
-        if p.files.len() > MAX_FILE_ENTRIES || p.exclude.len() > MAX_FILE_ENTRIES {
+        if p.files.len() > MAX_FILE_ENTRIES {
             o.err(
                 e,
                 id,
                 Some("files"),
                 "too_many",
-                format!("at most {MAX_FILE_ENTRIES} files and exclude entries"),
+                format!("at most {MAX_FILE_ENTRIES} files entries"),
+            );
+        }
+        let patterns = p
+            .exclude
+            .iter()
+            .filter(|x| crate::modules::download::glob::is_glob(x));
+        if patterns.count() > MAX_FILE_ENTRIES {
+            o.err(
+                e,
+                id,
+                Some("exclude"),
+                "too_many",
+                format!("at most {MAX_FILE_ENTRIES} exclude patterns with *"),
             );
         }
         // Auto-detected sources start as their historic single file. Explicit

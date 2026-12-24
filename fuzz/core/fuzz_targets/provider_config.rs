@@ -36,9 +36,7 @@ fuzz_target!(|data: &[u8]| {
                 let lit = literal(pattern);
                 assert_eq!(m, path == lit, "{pattern:?} selects {lit:?}");
                 let escaped = glob::escape(&lit);
-                if escaped.len() <= glob::MAX_PATTERN {
-                    assert!(glob::matches(&escaped, &lit), "{lit:?}");
-                }
+                assert!(glob::matches(&escaped, &lit), "{lit:?}");
             }
             let _ = glob::literal_prefix(pattern);
             let segs: Vec<&str> = path.split('/').collect();
