@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { describe, expect, it, vi } from "vitest";
 import { resync } from "@/api/events";
 import { qk } from "@/api/queries/keys";
+import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
 import { makeQueryClient } from "@/lib/query-client";
 import { feedRunFrame } from "@/test/events";
 import fixtures from "@/test/fixtures/core.json";
@@ -192,6 +193,19 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
 
     expect(await screen.findByText(/core takes at most/i)).toBeInTheDocument();
     expect(textarea.value).toBe("");
+    expect(submitImportButton()).toBeDisabled();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import")).toHaveLength(0);
+  });
+
+  it("holds a file to core's default size limit, and says so, when the settings can't be read", async () => {
+    const { api, fileInput } = await openNewFeedImport("imported", [
+      { method: "GET", path: "/settings", status: 503, body: { error: { code: "unavailable", message: "core is busy" } } },
+    ]);
+    const huge = new File(["||a.example^\n"], "huge.txt", { type: "text/plain" });
+    Object.defineProperty(huge, "size", { value: DEFAULT_DOWNLOAD_MIB * 1024 * 1024 + 1 });
+    fireEvent.change(fileInput, { target: { files: [huge] } });
+
+    expect(await screen.findByText(/core's default for feeds\.max_download_mib: the settings couldn't be read/)).toBeInTheDocument();
     expect(submitImportButton()).toBeDisabled();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import")).toHaveLength(0);
   });

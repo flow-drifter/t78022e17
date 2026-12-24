@@ -14,19 +14,18 @@ describe("live events (temp_allow, dnssec) and what still polls", () => {
     expect(checkSchema(frame, { type: "dnssec", data: { results: 2, outcomes: { bogus: 1, secure: 1 } } })).toEqual([]);
   });
 
-  it("reads again only the allows lists the event's edges concern, and the device and profile views (unit)", () => {
+  it("reads again only the allows lists the event's edges concern (unit)", () => {
     const qc = new QueryClient();
     const keys = [
       [...qk.tempAllows, "active", "e-1", "c-tablet"],
       [...qk.tempAllows, "recent", "e-2", "c-tablet"],
-      [...qk.querySummary, { device: "tablet" }, "24h", "all"],
       [...qk.dnssecResults, "bogus"],
     ];
     for (const k of keys) qc.setQueryData(k, { pages: [], pageParams: [] });
-    const stale = () => keys.filter((k) => qc.getQueryCache().find({ queryKey: k, exact: true })?.state.isInvalidated).map((k) => k.slice(1).map((x) => (typeof x === "string" ? x : JSON.stringify(x))).join("/"));
+    const stale = () => keys.filter((k) => qc.getQueryCache().find({ queryKey: k, exact: true })?.state.isInvalidated).map((k) => k.slice(1).join("/"));
     const data = { edges: ["e-1"], edges_truncated: false, ingested: 1, expired: 0, revoke_requested: 0, revoke_acked: 0 };
     applyEvent(qc, { type: "temp_allow", data });
-    expect(stale()).toEqual(["active/e-1/c-tablet", '{"device":"tablet"}/24h/all']);
+    expect(stale()).toEqual(["active/e-1/c-tablet"]);
     expect(tempAllowsChanged([...qk.tempAllows, "recent", "e-2", "c-tablet"], { ...data, edges_truncated: true })).toBe(true);
     expect(tempAllowsChanged([...qk.tempAllows, "recent", "e-2", "c-tablet"], data)).toBe(false);
     expect(tempAllowsChanged([...qk.tempAllows, "recent", "e-2", "c-tablet"], {})).toBe(true);

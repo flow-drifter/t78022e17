@@ -106,11 +106,7 @@ interaction checks.
   lockfile. Retained overrides have separate owners (#675, #676, #215, #527).
   Core's schema equality test in `web/openapi.rs` is separate from generating
   types from the checked-in document.
-- The former page modules are absent. The old query and UniFi search parsers,
-  `src/lib/time-range.ts` and `src/lib/if-mounted.ts` remain reachable only
-  through tests. Their assertions do not verify current navigation. The API
-  exports `useReviewQueue` and `saveEdge` have no live callers. Keep these
-  leftovers visible under #1006 when reviewing the historical inventory.
+- The former page modules are absent, and so are the helpers only they used.
 - [UI checks on #1380](https://github.com/flow-drifter/t78022e17/actions/runs/50590790018)
   used the same UI and Core trees as the audit revision. Lint, type checking,
   builds, both unit shards, 24 layout checks and 14 offline verification

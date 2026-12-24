@@ -4775,11 +4775,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   padding: 10px 12px;
   margin-top: 8px;
 }
-.live-settings-stack {
-  display: grid;
-  gap: 14px;
-  max-width: 780px;
-}
 .live-chip-row {
   display: flex;
   flex-wrap: wrap;
@@ -4806,9 +4801,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 }
 .settings-toolbar {
   margin-bottom: 14px;
-}
-.enrolment-bar {
-  padding: 0 var(--pad) 12px;
 }
 .nested-create-scrim {
   z-index: 60;

@@ -33,35 +33,6 @@ export interface EntityTypes {
 
 export type EntityKind = keyof EntityTypes;
 
-/** The OpenAPI component of each entity, for schema-driven forms. */
-export const ENTITY_SCHEMA: Record<EntityKind, string> = {
-  profiles: "ProfileDef",
-  proxies: "ProxyDef",
-  "sqs-queues": "SqsQueueDef",
-  "trust-stores": "TrustStoreDef",
-  upstreams: "UpstreamDef",
-  "upstream-groups": "UpstreamGroupDef",
-  "forward-zones": "ForwardZoneDef",
-  "feed-providers": "FeedProviderDef",
-  feeds: "FeedDef",
-  bundles: "BundleDef",
-  "lookup-providers": "LookupProviderDef",
-};
-
-export const ENTITY_LABEL: Record<EntityKind, string> = {
-  profiles: "profile",
-  proxies: "proxy",
-  "sqs-queues": "SQS queue",
-  "trust-stores": "trust store",
-  upstreams: "upstream",
-  "upstream-groups": "upstream group",
-  "forward-zones": "forward zone",
-  "feed-providers": "feed provider",
-  feeds: "feed",
-  bundles: "bundle",
-  "lookup-providers": "lookup provider",
-};
-
 /** The key an entity is addressed by in `/{kind}/{id}`. */
 export const entityId = (e: EntityTypes[EntityKind]): string => e.id ?? "";
 

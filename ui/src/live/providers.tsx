@@ -448,7 +448,6 @@ function invalidateProviderAfterCheck(qc: ReturnType<typeof useQueryClient>, pro
   void qc.invalidateQueries({ queryKey: qk.provider(providerId, "discoveries") });
   void qc.invalidateQueries({ queryKey: ["feeds"] });
   void qc.invalidateQueries({ queryKey: qk.config("feeds") });
-  void qc.invalidateQueries({ queryKey: qk.review });
 }
 
 function matchedProviderCheck(

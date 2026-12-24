@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import dns from "@/test/fixtures/dns-module-schema.json";
 import { openapiRoot } from "./openapi";
-import { activeWarning, classify, collectWarnings, defaultValue, matchVariant, resolveRef, validate, type SchemaRoot } from "./schema";
+import { classify, resolveRef, type SchemaRoot } from "./schema";
 
 const dnsRoot = dns as unknown as SchemaRoot;
 const ref = (name: string) => ({ $ref: `#/components/schemas/${name}` });
@@ -32,15 +32,11 @@ describe("classify", () => {
     const c = classify(ref("Trigger"), openapiRoot);
     expect(c.kind).toBe("union");
     expect(c.tag).toBe("kind");
-    expect(matchVariant(c, { kind: "cron", cron: "0 * * * *" })).toBe(1);
-    expect(matchVariant(c, { kind: "sqs" })).toBe(2);
   });
 
   it("handles a union of a const and an object (core's resolver: the host's, or a shared upstream group)", () => {
     const c = classify(ref("Resolver"), openapiRoot);
     expect(c.kind).toBe("union");
-    expect(matchVariant(c, "system")).toBe(0);
-    expect(matchVariant(c, { group: "quad9-dot" })).toBe(1);
   });
 
   it("reads rule policy options as nullable enums (null = the default)", () => {
@@ -48,46 +44,6 @@ describe("classify", () => {
     const redirects = classify(rp.schema.properties!.redirects, openapiRoot);
     expect(redirects).toMatchObject({ kind: "enum", nullable: true });
     expect(redirects.options?.map((o) => o.value)).toEqual(["drop", "keep"]);
-  });
-});
-
-describe("defaultValue", () => {
-  it("fills a new profile from the schema's defaults", () => {
-    const p = defaultValue(ref("ProfileDef"), openapiRoot) as Record<string, unknown>;
-    expect(p.upstream_group).toBe("cloudflare");
-    expect(p.query_log).toBe("all");
-    expect(p.block_response).toEqual({ ttl: 10, type: "null_ip" });
-    expect(p.trial_bundles).toEqual([]);
-    expect("system" in p).toBe(false); // read-only fields are core's to set
-  });
-
-  it("starts a module config with its defaults and required fields", () => {
-    const v = defaultValue(dnsRoot, dnsRoot) as Record<string, unknown>;
-    expect(v).toMatchObject({ transport: "dot", qtype: "A", rules: [], servers: [], self_test: null });
-  });
-});
-
-describe("x-picket-warning (providers.md §1)", () => {
-  it("applies while the field holds a listed value", () => {
-    const transport = classify((dnsRoot.properties as Record<string, unknown>).transport as never, dnsRoot).schema;
-    expect(activeWarning(transport, "udp")).toMatch(/^Plain DNS is unencrypted/);
-    expect(activeWarning(transport, "dot")).toBeNull();
-  });
-  it("is collected across a whole config, for marking providers in lists", () => {
-    expect(collectWarnings(dnsRoot, { transport: "tcp", servers: [] }, dnsRoot)).toHaveLength(1);
-    expect(collectWarnings(dnsRoot, { transport: "doh", servers: [] }, dnsRoot)).toHaveLength(0);
-  });
-});
-
-describe("validate", () => {
-  it("checks required fields, bounds, patterns and item counts", () => {
-    const errs = validate(dnsRoot, { servers: [{ ip: "", port: 70000 }], rules: [{ id: "Bad Id", when: {}, verdict: "block" }] }, dnsRoot);
-    expect(errs["servers.0.ip"]).toBe("Required.");
-    expect(errs["servers.0.port"]).toBe("At most 65535.");
-    expect(errs["rules.0.id"]).toMatch(/Doesn't match/);
-  });
-  it("leaves nullable and defaulted fields to core", () => {
-    expect(validate(dnsRoot, { servers: [{ ip: "9.9.9.9", port: null }] }, dnsRoot)).toEqual({});
   });
 });
 

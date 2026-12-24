@@ -31,7 +31,7 @@ const ok = (body: unknown): Answer => ({ status: 200, body });
 
 type Rec = Record<string, unknown>;
 
-/** A lookup provider's managed fields (features/lists/inherit.ts `LOOKUP_LAYERS`): never a layer. */
+/** A lookup provider's managed fields: never a layer. */
 const LOOKUP_MANAGED = new Set(["id", "name", "module", "preset", "cache_generation", "last_self_test"]);
 
 /**

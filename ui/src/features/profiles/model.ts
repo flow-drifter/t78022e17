@@ -1,6 +1,6 @@
 import type { SchemaProvenance as Provenance } from "@/lib/provenance";
 export type { Provenance };
-import type { BundleDef, BundleStatus, ConfigChange, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
+import type { BundleDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
@@ -62,7 +62,6 @@ export const PROFILE_LAYERS = {
   sent: PROFILE_MANAGED,
   together: ["block", "trial_bundles", "lookup_providers"],
   leaves: ["block_response", "ttl"],
-  presetGives: () => false,
 } as const;
 
 /** A stored intent without `system`, which core sets and a save never sends. */
@@ -130,17 +129,6 @@ export function withOverride(v: ProfileValues, path: string, set: boolean): Prof
   const rest = v.$overrides.filter((o) => o !== key && !o.startsWith(`${key}.`));
   const next = set ? [...rest, key].sort((a, b) => a.localeCompare(b)) : rest;
   return deepEqual(next, v.$overrides) ? v : { ...v, $overrides: next };
-}
-
-/**
- * A whole profile as its intent (#71): its identity and relationships from `p`, and only the
- * behaviour its stored intent (core's `stored`) sets, so a change that moves a bundle (a trial
- * enforced or stopped) never turns what the profile inherits into an override.
- */
-export function intentOf(p: ProfileDef, stored: unknown): ProfileDef {
-  const out: Record<string, unknown> = isPlainObject(stored) ? { ...stored } : {};
-  for (const k of PROFILE_MANAGED) if (p[k] !== undefined) out[k] = p[k];
-  return out;
 }
 
 /** What a profile inherits (core's `inherited`, or the release's defaults for a new one), as the form holds it. */
@@ -300,13 +288,8 @@ export function fieldOf(path: string): ProfileField | null {
   }
 }
 
-/** The fields whose value differs between two versions of the profile. */
-export function changedFields(a: ProfileValues, b: ProfileValues): ProfileField[] {
-  return (Object.keys(FIELDS) as ProfileField[]).filter((f) => !deepEqual(valueAt(a, f), valueAt(b, f)));
-}
-
 // ---------------------------------------------------------------------------------------------
-// Provenance (DESIGN §6.3): one function, so no field decides it for itself.
+// Values in words, and what a profile inherits.
 
 const seconds = (n: number) => `${formatNumber(n)} ${n === 1 ? "second" : "seconds"}`;
 const onOff = (b: boolean) => (b ? "On" : "Off");
@@ -338,20 +321,6 @@ export function durationWords(d: string | null | undefined): string {
   return `${formatNumber(n)} ${unit}${n === 1 ? "" : "s"}`;
 }
 
-/**
- * Where a field's value comes from, for `SettingField` (#71): an override when the profile's intent
- * sets it (core's `stored`, kept in `$overrides`), with what Reset brings back, even when that
- * equals the inherited value; Default otherwise. Identity and relationships (the upstream group,
- * the bundles) have no provenance: undefined, and the field shows no tag.
- * `inherited` is what the profile inherits (core's `inherited`).
- */
-export function provenanceOf(path: string, v: ProfileValues, inherited: ProfileValues = INHERITED_DEFAULTS): Provenance | undefined {
-  const say = SAY[path];
-  if (!say || overrideKey(path) === null) return undefined;
-  if (!isSet(path, v)) return { source: "default" };
-  return { source: "override", inherited: (say as (def: unknown) => string)(valueAt(inherited, path)) };
-}
-
 /** What a new profile inherits: the release's defaults, as core's document states them. */
 const INHERITED_DEFAULTS = valuesOf(undefined);
 
@@ -373,15 +342,6 @@ const LEAF: Record<(typeof PROFILE_LEAVES)[number], { label: string; say: (v: Pr
   block_response: { label: "Blocked replies", say: (v) => `${valueWords("block_response.type", v)}, kept ${valueWords("block_response.ttl", v)}` },
   ttl: { label: "Answer lifetimes", say: (v) => `${valueWords("ttl.min", v)} to ${valueWords("ttl.max", v)}` },
 };
-
-/** The settings the draft overrides, each with its value and what it would inherit. */
-export function overriddenSettings(v: ProfileValues, inherited: ProfileValues) {
-  return v.$overrides.map((path) => {
-    const leaf = Object.hasOwn(LEAF, path) ? LEAF[path as keyof typeof LEAF] : undefined;
-    const say = leaf?.say ?? ((x: ProfileValues) => valueWords(path, x));
-    return { key: path, label: leaf?.label ?? (isField(path) ? FIELDS[path].label : path), now: say(v), provenance: { source: "override" as const, inherited: say(inherited) } };
-  });
-}
 
 /** The value Reset writes back: what the profile inherits (the release's default). */
 export function defaultOf(path: string, inherited: ProfileValues = INHERITED_DEFAULTS): unknown {
@@ -682,126 +642,7 @@ export function effectiveScope(a: Attachment, provider: LookupProviderDef | unde
 }
 
 // ---------------------------------------------------------------------------------------------
-// What a staged change does (DESIGN §6.9)
-
-/**
- * The staged changes to a profile as sentences. The wording stays the same while a list is only
- * being reordered further, so a screen reader hears each change once.
- */
-export function changeLines(saved: ProfileValues, draft: ProfileValues): string[] {
-  const out: string[] = [];
-  if (saved.colour !== draft.colour) out.push(`Shown in ${label(PROFILE_COLOUR, draft.colour)} instead of ${label(PROFILE_COLOUR, saved.colour)}. No reply changes.`);
-  const names = (ids: string[]) => ids.map(escapeControl).join(", ");
-  const added = (a: string[], b: string[]) => b.filter((x) => !a.includes(x));
-  const enforced = added(saved.block, draft.block).filter((b) => saved.trial_bundles.includes(b));
-  const startsBlocking = added(saved.block, draft.block).filter((b) => !enforced.includes(b));
-  const stopsBlocking = added(draft.block, saved.block);
-  const trialStarts = added(saved.trial_bundles, draft.trial_bundles);
-  const trialStops = added(draft.trial_bundles, saved.trial_bundles).filter((b) => !enforced.includes(b));
-  if (enforced.length) out.push(`${names(enforced)}: from trial to enforcing. Names it matches are blocked for every device that gets this profile.`);
-  if (startsBlocking.length) out.push(`Starts blocking with ${names(startsBlocking)}, with no trial first.`);
-  if (stopsBlocking.length) out.push(`Stops blocking with ${names(stopsBlocking)}: names only it matched are answered again.`);
-  if (trialStarts.length) out.push(`Starts a trial of ${names(trialStarts)}: core counts what it would have blocked from then on. No reply changes.`);
-  if (trialStops.length) out.push(`Stops the trial of ${names(trialStops)}. No reply changes; its results stay until the query log's retention removes them.`);
-  const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
-  if (sameSet(saved.block, draft.block) && !deepEqual(saved.block, draft.block))
-    out.push("Block bundles are checked in a new order. The first that blocks or rewrites a name decides the reply, so this matters only for names several of them match.");
-  const allowAdded = added(saved.allow, draft.allow);
-  const allowRemoved = added(draft.allow, saved.allow);
-  if (allowAdded.length) out.push(`Starts allowing with ${names(allowAdded)}: names it matches are answered even when a block bundle lists them.`);
-  if (allowRemoved.length) out.push(`Stops allowing with ${names(allowRemoved)}: names it let through can be blocked again.`);
-  if (sameSet(saved.allow, draft.allow) && !deepEqual(saved.allow, draft.allow)) out.push("Allow bundles are checked in a new order. Any of them that matches allows the name, so no reply changes.");
-  const timing = (v: ProfileValues) => new Map(v.lookup_providers.map((a) => [a.provider, a]));
-  const was = timing(saved);
-  const now = timing(draft);
-  for (const [id, a] of now) {
-    const before = was.get(id);
-    if (!before) out.push(a.timing === "before_answer" ? `Asks ${escapeControl(id)} before answering: it can block.` : `Asks ${escapeControl(id)} after answering: it can raise an alert, not block.`);
-    else if (before.timing !== a.timing) out.push(a.timing === "before_answer" ? `${escapeControl(id)} moves to before answering: from observing to enforcing.` : `${escapeControl(id)} moves to after answering: it stops blocking and only observes.`);
-    else if (!deepEqual(before, a)) out.push(`${escapeControl(id)} is asked about a different set of names.`);
-  }
-  for (const id of was.keys()) if (!now.has(id)) out.push(`Stops asking ${escapeControl(id)}.`);
-  const order = (v: ProfileValues) => v.lookup_providers.map((a) => a.provider);
-  if (sameSet(order(saved), order(draft)) && !deepEqual(order(saved), order(draft))) out.push(`Lookup providers are asked in a new order: ${order(draft).map((id) => escapeControl(id)).join(", ")}.`);
-  if (saved.query_log !== draft.query_log) out.push(`Query log goes from ${label(QUERY_LOG, saved.query_log)} to ${label(QUERY_LOG, draft.query_log)}: this decides which of this profile's queries the query log, device views, traffic alerts and trials can see from now on. Lookups and the check of rule updates take its queries either way.`);
-  if (saved.upstream_group !== draft.upstream_group) out.push(`Queries are resolved by the upstream group ${escapeControl(draft.upstream_group)} instead of ${escapeControl(saved.upstream_group)}.`);
-  const covered = new Set(["name", "id", "dns_name", "block", "allow", "trial_bundles", "lookup_providers", "query_log", "upstream_group"]);
-  const rest = changedFields(saved, draft).filter((f) => !covered.has(f));
-  if (rest.length) out.push(`Changes ${rest.map((f) => FIELDS[f].label.toLowerCase()).join(", ")}.`);
-  if (saved.dns_name !== draft.dns_name && saved.dns_name !== "")
-    out.push(`DNS name changes from ${escapeControl(saved.dns_name)} to ${escapeControl(draft.dns_name)}. Clients still set up with the old DoH URL or DoT name will be refused once edges apply this change. Its internal id and UniFi groups and tags stay.`);
-  if (saved.name.trim() !== draft.name.trim() && saved.name !== "")
-    out.push(saved.dns_name !== draft.dns_name ? "The name changes." : "The name changes. The id and DNS name stay.");
-  return out;
-}
-
-// ---------------------------------------------------------------------------------------------
-// Trials: what the figures cover (apps/picket-core/src/logs/query.rs `trial_results`, logs/trial.rs)
-
-const count = (n: number, one: string, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one : many}`;
-
-/**
- * The limits core's trial results are cut at. Until core reports completeness itself (API-NEEDS
- * A-19), the total and the lists' lengths are the only signals, read by how core collects
- * (`trial_results`): it reads at most `perHour` matches of each hour of the query log. Of those it
- * counts per name for the first `names` different names, and a match of a further name is in the
- * total and under no name and no device. It counts per device for the first `devices` different
- * devices. It answers with the `rows` names and the `rows` devices that have the most. So a list
- * shorter than `rows` holds everything core collected, and the limit on different names or
- * devices can have been reached only where the list is full.
- */
-export const TRIAL_CAPS = { perHour: 200_000, names: 10_000, devices: 5_000, rows: 100 } as const;
-
-const TRIAL_UNREAD = `With ${formatNumber(TRIAL_CAPS.perHour)} matches or more, core may not have read them all: it reads at most ${formatNumber(TRIAL_CAPS.perHour)} per hour of the log.`;
-
-/** The total as far as it can be trusted: exact below the per-hour read limit, else a lower bound. */
-export function trialTotal(total: number) {
-  if (total < TRIAL_CAPS.perHour) return { state: "ok" as const, value: total };
-  return { state: "partial" as const, value: total, why: `Core reads at most ${formatNumber(TRIAL_CAPS.perHour)} matches per hour of the log, so with this many the real figure may be higher.` };
-}
-
-export interface TrialTable {
-  /** Every row that exists is in the list, with its full count. */
-  complete: boolean;
-  /** What the list is, in a sentence. */
-  note: string;
-}
-
-/** What the names table holds: all names, the 100 with the most, or an incomplete picture. */
-export function trialNames(total: number, rows: number): TrialTable {
-  if (total >= TRIAL_CAPS.perHour) return { complete: false, note: `${TRIAL_UNREAD} Names can be missing from this list and its counts can be too low.` };
-  if (rows >= TRIAL_CAPS.rows) {
-    const later = total > TRIAL_CAPS.names ? ` Core collects at most ${formatNumber(TRIAL_CAPS.names)} different names: with more matches than that, a name it met after those is missing however often it matched.` : "";
-    return { complete: false, note: `The ${TRIAL_CAPS.rows} names with the most matches. There are ${TRIAL_CAPS.rows} or more.${later}` };
-  }
-  return { complete: true, note: `Every name it would have blocked in this time range: ${count(rows, "name")}.` };
-}
-
-/** What a row of the devices table is: core keys a match by the record's device, else by its source address (`coalesce(device, client_ip)`). */
-export const TRIAL_DEVICE_ROWS =
-  "A row is a device the edges identified, by its MAC address. Queries they could not tie to a device are listed under the source address they came from, each address as a device of its own.";
-
-/**
- * What the devices table holds, given the names table's length too (a match core left out for
- * its name is under no device either). A count of devices is stated only when the list is whole.
- * Every match has a row, since every record carries a source address: only a match whose record
- * has neither is in the total and in no row.
- */
-export function trialDevices(total: number, rows: number, nameRows: number): TrialTable {
-  const unknown = "How many devices are affected is not known.";
-  if (total >= TRIAL_CAPS.perHour) return { complete: false, note: `${TRIAL_UNREAD} Devices can be missing from this list and its counts can be too low. ${unknown} ${TRIAL_DEVICE_ROWS}` };
-  if (nameRows >= TRIAL_CAPS.rows && total > TRIAL_CAPS.names)
-    return {
-      complete: false,
-      note: `Core collects at most ${formatNumber(TRIAL_CAPS.names)} different names, and with this many matches it may have met more: a match of a further name is counted under no device, so devices can be missing from this list and its counts can be too low. ${unknown} ${TRIAL_DEVICE_ROWS}`,
-    };
-  if (rows >= TRIAL_CAPS.rows) {
-    const later = total > TRIAL_CAPS.devices ? ` Core collects at most ${formatNumber(TRIAL_CAPS.devices)} different devices: with more matches than that, one it met after those is missing however often it matched.` : "";
-    return { complete: false, note: `The ${TRIAL_CAPS.rows} devices with the most matches. There are ${TRIAL_CAPS.rows} or more.${later} ${TRIAL_DEVICE_ROWS}` };
-  }
-  if (rows === 0) return { complete: true, note: total > 0 ? "The matching records carry no device and no source address, so no device is listed." : "No device would have been affected in this time range." };
-  return { complete: true, note: `${count(rows, "device")} would have been affected in this time range. ${TRIAL_DEVICE_ROWS}` };
-}
+// Trials (apps/picket-core/src/logs/trial.rs)
 
 /** What a trial records for a profile's queries under its current query log setting. */
 export function trialCoverage(query_log: string): { tone: "ok" | "attention" | "critical"; text: string } {
@@ -815,51 +656,4 @@ export function trialCoverage(query_log: string): { tone: "ok" | "attention" | "
     tone: "attention",
     text: "This profile logs no ordinary queries. Active trials still collect matching queries from gateways while running; extra collection stops as soon as the trial ends.",
   };
-}
-
-/** What a trial checks and what it leaves out, in the UI's words (logs/trial.rs). */
-export const TRIAL_FACTS = [
-  "A trial changes no reply. Core checks each query the profile logs against the bundle and counts the ones it would have blocked.",
-  "Queries that were already blocked, or that an allow bundle or a temporary allow let through, are not checked: enforcing would not change them.",
-  "Each query is checked once, against the trial list as it stood then. A trial does not look back at queries from before it started.",
-  "Results follow the query log by a short delay, and are kept as long as the query log is.",
-  "It is an estimate: the bundle is checked by itself, so a name the profile's answer checks would still let through is counted too, and before-answering lookups are taken from the logged verdicts.",
-];
-
-/** Core's own limit sentences this UI already says in its words (trial-results `limits`). Others are shown as core words them. */
-const KNOWN_LIMITS = [/^Query log is /, /^Results arrive after ingest/, /^The ladder isn't replayed/];
-export const unknownLimits = (limits: string[]) => limits.filter((l) => !KNOWN_LIMITS.some((k) => k.test(l)));
-
-export type TrialStart =
-  /** The journal row that put the bundle on trial. */
-  | { known: true; at: string }
-  /** Not among the changes read (the journal has no filter by object: API-NEEDS). */
-  | { known: false; read: number; complete: boolean };
-
-/**
- * When the bundle went on trial in the profile, from the configuration journal's newest rows
- * (newest first). The journal is read without a filter, so a start older than the rows read is
- * not known.
- */
-export function trialStart(changes: ConfigChange[], profileId: string, bundle: string, complete: boolean): TrialStart {
-  for (const c of changes) {
-    if (c.entity !== "profile" || c.entity_id !== profileId) continue;
-    const diff = c.diff as { op?: string; after?: { trial_bundles?: unknown }; changes?: { trial_bundles?: { before?: unknown; after?: unknown } } } | null;
-    const has = (v: unknown) => Array.isArray(v) && v.includes(bundle);
-    if (diff?.op === "create" && has(diff.after?.trial_bundles)) return { known: true, at: c.at };
-    const t = diff?.op === "update" ? diff.changes?.trial_bundles : undefined;
-    if (!t) continue;
-    if (has(t.after) && !has(t.before)) return { known: true, at: c.at };
-    // It left the list here, so the trial running now began later than this row: the journal contradicts itself.
-    if (!has(t.after)) break;
-  }
-  return { known: false, read: changes.length, complete };
-}
-
-/** Whether a trial has anything to check against: a bundle with no built version leaves every record waiting. */
-export function awaitingFirstBuild(bundle: string, statuses: BundleStatus[] | undefined): boolean | null {
-  if (!statuses) return null;
-  const s = statuses.find((x) => x.bundle === bundle);
-  if (!s) return null;
-  return s.head === null || s.head === undefined;
 }

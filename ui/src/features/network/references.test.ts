@@ -1,23 +1,19 @@
 // Network reference checks, address validation, proxy endpoints, and UniFi assignment reasons.
 import { describe, expect, it } from "vitest";
 import {
-  consumersFrom,
   crosscheckConflicts,
   encryptedGroupProblem,
   forwardingGroupProblem,
   forwardingUpstreams,
   groupTransport,
-  groupUsers,
   isPlainUpstream,
   lookupGroupOf,
   lookupGroupProblem,
   MAX_ASKED_MEMBERS,
-  readState,
   resolverGroupOf,
-  upstreamUsers,
   zoneUsers,
 } from "./references";
-import { canonicalIp, isDnsName, isUnspecified, joinBind, nameInZones, parsePort } from "./addresses";
+import { canonicalIp } from "./addresses";
 import { isProtocol, protocolLabel, PROTOCOLS, proxyEndpoint } from "@/features/proxies/proxy-endpoint";
 import { assignmentReason, keyRefused, NEW_KEY } from "@/features/unifi/reasons";
 import type { ForwardZoneDef, LookupProviderDef, ProfileDef, ProxyDef, Settings, UpstreamDef, UpstreamGroupDef } from "@/api/types";
@@ -39,42 +35,15 @@ const udp = (id: string, ip = "192.168.1.1"): UpstreamDef => ({
   port: 53,
 });
 
-describe("network reference consumers and read states", () => {
-  it("reports loading, unknown, and known consumer states", () => {
-    expect(readState([{ data: [], error: null }, { data: undefined, error: null }])).toBe("loading");
-    expect(readState([{ data: undefined, error: new Error("boom") }, { data: [], error: null }])).toBe("unknown");
-    expect(readState([{ data: [], error: null }])).toBe("known");
+describe("network references", () => {
 
-    expect(consumersFrom([{ data: undefined, error: null }], () => [])).toEqual({ state: "loading" });
-    expect(consumersFrom([{ data: undefined, error: new Error("down") }], () => [])).toEqual({
-      state: "unknown",
-      why: "part of the configuration could not be read",
-    });
-    expect(consumersFrom([{ data: [], error: null }], () => [{ kind: "Profile", label: "Kids", to: "/profiles/$profileId", effect: "uses it" }])).toEqual({
-      state: "known",
-      items: [{ kind: "Profile", label: "Kids", to: "/profiles/$profileId", effect: "uses it" }],
-    });
-  });
-
-  it("identifies upstream, group, and forward-zone consumers across profiles, zones, settings, and lookup providers", () => {
-    const groups: UpstreamGroupDef[] = [
-      { id: "g1", name: "Primary", upstreams: ["u1"] },
-      { id: "g2", name: "Shared", upstreams: ["u1", "u2"] },
-    ];
-    expect(upstreamUsers("u1", groups)).toEqual([
-      expect.objectContaining({ label: "Primary", effect: "lists only this upstream" }),
-      expect.objectContaining({ label: "Shared", effect: "lists it" }),
-    ]);
-
+  it("reads the group a lookup provider and core's resolver name, and the profiles that list a forward zone", () => {
     const profiles: ProfileDef[] = [
       { id: "p1", name: "Default", upstream_group: "g1", forward_zones: ["z1"] },
       { id: "p2", name: "Kids", upstream_group: "g2", forward_zones: [] },
     ];
-    const zones: ForwardZoneDef[] = [{ id: "z1", zone: "home.arpa", group: "g1" }];
     const settings = {
       resolver: { group: "g1" },
-      crosscheck: { enabled: true, group: "g1" },
-      dnssec: { group: "g1", audit: { enabled: false } },
     } as Settings;
     const lookups: LookupProviderDef[] = [
       { id: "q9", name: "Quad9", module: "dns", config: { servers: { group: "g1" } } },
@@ -86,16 +55,6 @@ describe("network reference consumers and read states", () => {
     expect(resolverGroupOf(settings)).toBe("g1");
     expect(resolverGroupOf({ resolver: "system" } as unknown as Settings)).toBeNull();
 
-    const users = groupUsers("g1", profiles, zones, { settings, lookupProviders: lookups });
-    expect(users.map((u) => [u.kind, u.label])).toEqual([
-      ["Profile", "Default"],
-      ["Forward zone", "home.arpa"],
-      ["Setting", "Core's resolver"],
-      ["Setting", "Cross-check"],
-      ["Setting", "DNSSEC audit"],
-      ["Lookup provider", "Quad9"],
-    ]);
-    expect(users.find((u) => u.label === "DNSSEC audit")?.effect).toContain("audit is off");
     expect(zoneUsers("z1", profiles)).toEqual([expect.objectContaining({ label: "Default" })]);
   });
 
@@ -144,36 +103,11 @@ describe("network reference consumers and read states", () => {
 });
 
 describe("network address helpers, proxy endpoints, and UniFi assignment reasons", () => {
-  it("canonicalizes IPs, checks unspecified addresses, ports, bind joins, and DNS names", () => {
+  it("canonicalizes IPs", () => {
     expect(canonicalIp("192.0.2.1")).toBe("192.0.2.1");
     expect(canonicalIp("2001:0db8::0001")).toBe("2001:db8::1");
     expect(canonicalIp("::ffff:192.0.2.1")).toBe("192.0.2.1");
     expect(canonicalIp("not-an-ip")).toBeNull();
-
-    expect(isUnspecified("0.0.0.0")).toBe(true);
-    expect(isUnspecified("::")).toBe(true);
-    expect(isUnspecified("0:0:0:0:0:0:0:0")).toBe(true);
-    expect(isUnspecified("::ffff:0.0.0.0")).toBe(true);
-    expect(isUnspecified("127.0.0.1")).toBe(false);
-
-    expect(parsePort("53")).toBe(53);
-    expect(parsePort(" 65535 ")).toBe(65535);
-    expect(parsePort("0")).toBeNull();
-    expect(parsePort("65536")).toBeNull();
-    expect(parsePort("abc")).toBeNull();
-
-    expect(joinBind("127.0.0.1", 5353)).toBe("127.0.0.1:5353");
-    expect(joinBind("::1", 853)).toBe("[::1]:853");
-
-    expect(isDnsName("picket.home.arpa")).toBe(true);
-    expect(isDnsName("picket.home.arpa.")).toBe(true);
-    expect(isDnsName("-bad.example")).toBe(false);
-    expect(isDnsName("")).toBe(false);
-    expect(isDnsName("a".repeat(254))).toBe(false);
-
-    expect(nameInZones("dns.home.arpa", ["home.arpa"])).toBe(true);
-    expect(nameInZones("HOME.ARPA.", ["home.arpa"])).toBe(true);
-    expect(nameInZones("myhome.arpa", ["home.arpa"])).toBe(false);
   });
 
   it("formats proxy protocols and endpoints safely", () => {

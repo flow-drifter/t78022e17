@@ -7,38 +7,7 @@ import { canonicalIp } from "./addresses";
 // the object is and says "can't delete while used" instead of asking and then failing.
 
 export type Consumer = { kind: string; label: string; to: string; params?: Record<string, string>; search?: Record<string, string>; effect: string };
-export type Consumers = { state: "known"; items: Consumer[] } | { state: "loading" } | { state: "unknown"; why: string };
-
-type Query<T> = { data: T | undefined; error: unknown };
-
-/** Whether every list is read ("known"), one is not and failed ("unknown"), or one is still being read. */
-export function readState(queries: Query<unknown>[]): Consumers["state"] {
-  if (queries.every((q) => q.data !== undefined)) return "known";
-  return queries.some((q) => q.data === undefined && q.error) ? "unknown" : "loading";
-}
-
-/** The consumers once every list they are worked out from is read; loading or unknown until then. */
-export function consumersFrom(queries: Query<unknown>[], make: () => Consumer[]): Consumers {
-  const state = readState(queries);
-  if (state === "known") return { state, items: make() };
-  return state === "unknown" ? { state, why: "part of the configuration could not be read" } : { state };
-}
-
-const groupLabel = (g: UpstreamGroupDef) => g.name || g.id || "";
 const profileLabel = (p: ProfileDef) => p.name || p.id || "";
-
-/** The upstream groups that list an upstream. A group needs at least one upstream, so its last one cannot go either. */
-export function upstreamUsers(id: string, groups: UpstreamGroupDef[]): Consumer[] {
-  return groups
-    .filter((g) => (g.upstreams ?? []).includes(id))
-    .map((g) => ({
-      kind: "Upstream group",
-      label: groupLabel(g),
-      to: "/upstream-groups/$groupId" as const,
-      params: { groupId: g.id ?? "" },
-      effect: (g.upstreams ?? []).length === 1 ? "lists only this upstream" : "lists it",
-    }));
-}
 
 /** The shared upstream group a `dns` lookup provider's servers come from (`config.servers: {"group": …}`, #11), if they do. */
 export function lookupGroupOf(p: Pick<LookupProviderDef, "config">): string | null {
@@ -52,39 +21,6 @@ export function lookupGroupOf(p: Pick<LookupProviderDef, "config">): string | nu
 export function resolverGroupOf(settings: Settings | undefined): string | null {
   const r = settings?.resolver;
   return r && typeof r === "object" ? r.group : null;
-}
-
-/** What else names an upstream group (#11, #72): core's resolver, the cross-check, the DNSSEC audit and `dns` lookup providers. Read with the profiles and forward zones. */
-export interface GroupNamers {
-  settings?: Settings;
-  lookupProviders?: LookupProviderDef[];
-}
-
-/**
- * What names an upstream group: the profiles that resolve through it, the forward zones that send
- * their names to it, core's own resolver, the cross-check, the DNSSEC audit, and the `dns` lookup
- * providers whose verdict queries go to its members. Core refuses to delete a group any of these
- * names.
- */
-export function groupUsers(id: string, profiles: ProfileDef[], zones: ForwardZoneDef[], more: GroupNamers = {}): Consumer[] {
-  const cc = more.settings?.crosscheck;
-  const audit = more.settings?.dnssec;
-  return [
-    ...profiles
-      .filter((p) => p.upstream_group === id)
-      .map((p) => ({ kind: "Profile", label: profileLabel(p), to: "/profiles/$profileId" as const, params: { profileId: p.id ?? "" }, effect: "resolves through it" })),
-    ...zones
-      .filter((z) => z.group === id)
-      .map((z) => ({ kind: "Forward zone", label: z.zone || z.id || "", to: "/forward-zones/$zoneId" as const, params: { zoneId: z.id ?? "" }, effect: "sends its names to it" })),
-    ...(resolverGroupOf(more.settings) === id ? [{ kind: "Setting", label: "Core's resolver", to: "/settings" as const, search: { tab: "feeds" }, effect: "looks up the servers of feeds and lookup providers through it" }] : []),
-    ...(cc?.group === id ? [{ kind: "Setting", label: "Cross-check", to: "/settings" as const, search: { tab: "dnssec" }, effect: cc.enabled ? "asks it for a second opinion on answers" : "names it (the cross-check is off)" }] : []),
-    ...(audit?.group === id
-      ? [{ kind: "Setting", label: "DNSSEC audit", to: "/settings" as const, search: { tab: "dnssec" }, effect: audit.audit?.enabled === false ? "names it (the audit is off)" : "asks it for the keys that sign audited answers" }]
-      : []),
-    ...(more.lookupProviders ?? [])
-      .filter((p) => lookupGroupOf(p) === id)
-      .map((p) => ({ kind: "Lookup provider", label: p.name || p.id || "", to: "/lookup-providers/$providerId" as const, params: { providerId: p.id ?? "" }, effect: "sends its verdict queries to it" })),
-  ];
 }
 
 /** The most members a group core's resolver, the cross-check, the DNSSEC audit or a `dns` lookup provider takes: each is tried in turn before a name fails (decision record 0220). */

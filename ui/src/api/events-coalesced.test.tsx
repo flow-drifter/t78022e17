@@ -132,7 +132,7 @@ describe("coalesced alert events", () => {
   });
 
   it("marks alert views and dependent lists stale without invalidating the DNSSEC queue", () => {
-    const keys = [["alerts", "list"], qk.review, qk.providerStatus, qk.feedStatus, qk.config("feeds"), qk.config("feed-providers"), qk.dnssecQueue];
+    const keys = [["alerts", "list"], qk.providerStatus, qk.feedStatus, qk.config("feeds"), qk.config("feed-providers"), qk.dnssecQueue];
     for (const frame of [
       alertFrame([
         { id: 1, kind: "dnssec_bogus" },

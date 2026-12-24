@@ -50,21 +50,6 @@ export function useFeedStatuses(refetchInterval?: number, opts: { enabled?: bool
   });
 }
 
-/**
- * Every feed's status, as `useFeedStatuses` gives it, with when each read was sent (api/order.ts):
- * for a view that ends a held run report by it (a feed isn't `busy` once its run ended). Its own
- * query, since its answers are never replaced by an equal earlier one (`structuralSharing: false`).
- */
-export function useFeedStatusesRead() {
-  return useQuery({
-    queryKey: qk.feedStatusRead,
-    queryFn: ordered((signal) =>
-      fetchAllPages<FeedStatus>((cursor) => unwrap(client.GET("/api/ui/v1/feed-status", { params: { query: { cursor, limit: 500 } }, signal }))),
-    ),
-    structuralSharing: false,
-  });
-}
-
 export function useFeedStatus(id: string | undefined, opts?: { enabled?: boolean; refetchInterval?: number | false }) {
   return useQuery({
     queryKey: qk.feed(id ?? "", "status"),
@@ -262,13 +247,6 @@ export function useProviderDiscoveries(id: string | undefined, enabled = true) {
     queryFn: ({ signal }): Promise<Discoveries> =>
       unwrap(client.GET("/api/ui/v1/feed-providers/{id}/discoveries", { params: { path: { id: id ?? "" } }, signal })),
     enabled: Boolean(id) && enabled,
-  });
-}
-
-export function useReviewQueue() {
-  return useQuery({
-    queryKey: qk.review,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feed-providers-review", { signal })),
   });
 }
 
@@ -502,7 +480,6 @@ export function useApplyProviderFiles() {
       invalidateConfig(qc, "feeds");
       invalidateConfig(qc, "bundles");
       void qc.invalidateQueries({ queryKey: qk.provider(vars.id, "discoveries") });
-      void qc.invalidateQueries({ queryKey: qk.review });
       void qc.invalidateQueries({ queryKey: ["alerts"] });
       await refreshConfig(qc, "feed-providers");
     },
@@ -528,7 +505,6 @@ export function useReviewProviderDiscoveries() {
       void qc.invalidateQueries({ queryKey: qk.provider(vars.id, "listing") });
       void qc.invalidateQueries({ queryKey: qk.provider(vars.id, "skipped") });
       void qc.invalidateQueries({ queryKey: qk.providerStatus });
-      void qc.invalidateQueries({ queryKey: qk.review });
       void qc.invalidateQueries({ queryKey: ["alerts"] });
       await refreshConfig(qc, "feed-providers");
     },

@@ -8,7 +8,7 @@ import { W5, capturedEvent } from "@/test/core-w5";
 import { alertFrame, feedRunFrame, jobFrame, truncatedAlertFrame, truncatedRunFrame, type AlertLike } from "@/test/events";
 import { applyEvent, invalidateAll, invalidateFresh, keptByEvents, lancaEventOf, sessionCheck, useConnection, useEventStream, type UiEvent } from "@/api/events";
 import { client, unwrap } from "@/api/http";
-import { qk, useAlertMutation, useAlerts, useAttention, useEntities, useEntity, useFeedStatuses, useIdentity, useOpenAlerts } from "@/api/queries";
+import { qk, useAlertMutation, useAlerts, useAttention, useEntities, useFeedResolved, useFeedStatuses, useIdentity, useOpenAlerts } from "@/api/queries";
 import { session, WS_SESSION_ENDED } from "@/api/session";
 import { makeQueryClient } from "@/lib/query-client";
 import { openSocket, reconnect, socket, sockets } from "@/test/sockets";
@@ -135,7 +135,7 @@ describe("first-open refresh and kept-fresh event map", () => {
         useOpenAlerts();
         useAlerts({ state: "resolved" });
         useFeedStatuses();
-        useEntity("feeds", "manual-block");
+        useFeedResolved("manual-block");
         useQuery({
           queryKey: qk.feed("manual-block", "export-size"),
           queryFn: ({ signal }) =>
@@ -154,7 +154,7 @@ describe("first-open refresh and kept-fresh event map", () => {
     const list = () => gets(calls, "/alerts", "100").length;
     const identity = () => gets(calls, "/identity").length;
     const feedStatus = () => gets(calls, "/feed-status").length;
-    const feedDef = () => gets(calls, "/feeds/manual-block").length;
+    const feedDef = () => gets(calls, "/feeds/manual-block/resolved").length;
     const exportSize = () => gets(calls, "/feeds/manual-block/export-size").length;
     const manualFile = () => gets(calls, "/feeds/manual-block/file").length;
 
@@ -203,10 +203,9 @@ describe("first-open refresh and kept-fresh event map", () => {
       qk.alertEvidence(7),
       qk.queues("2026-12-19T00:00:00Z", "2026-12-19T01:00:00Z"),
       [...qk.tempAllows, "active", "e1"],
-      [...qk.querySummary, "device", "24h", "all"],
       [...qk.dnssecResults, "all"],
       qk.dnssecQueue,
-      qk.metrics(["queries"], "24h", "all"),
+      qk.metricsRange(["queries"], "2026-11-24T00:00:00Z", "2026-11-24T01:00:00Z", "all"),
       qk.jobs,
       qk.browserLists,
       qk.bundleStatus,
@@ -220,9 +219,7 @@ describe("first-open refresh and kept-fresh event map", () => {
       [...qk.provider("hagezi", "listing"), "prefix", "adblock/"],
       [...qk.provider("hagezi", "listing"), "q", "tif"],
       qk.provider("hagezi", "backtest"),
-      qk.review,
       qk.feedStatus,
-      qk.feedStatusRead,
       qk.feed("manual-block", "runs"),
       qk.feed("manual-block", "export-size"),
       qk.manualFile("manual-block"),
@@ -396,7 +393,7 @@ describe("in-flight reads under event bursts and invalidateFresh", () => {
   it("reads each matched query once per event even when several invalidation filters overlap", async () => {
     const cases: [UiEventFrame, (readonly unknown[])[]][] = [
       [{ type: "edge_status", data: { edge: "e1", event: "heartbeat" } }, [qk.edges, qk.edgeStatus("e1")]],
-      [capturedEvent("feed_run"), [qk.review, qk.providerStatus, qk.config("feed-providers")]],
+      [capturedEvent("feed_run"), [qk.providerStatus, qk.config("feed-providers")]],
     ];
     for (const [frame, keys] of cases) {
       const qc = clientWithCache();

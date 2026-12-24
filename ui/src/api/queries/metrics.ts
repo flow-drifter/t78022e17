@@ -1,48 +1,13 @@
 // Metric charts, retention coverage, and background queues.
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { client, unwrap } from "../http";
-import { ApiError } from "../errors";
-import { isNotBuiltSeries, unknownSeriesOf } from "../availability";
-import type { Chart, Window } from "../types";
+import type { Chart } from "../types";
 import { qk } from "./keys";
 
 /** Explicit half-open `[from, to)` RFC 3339 time range for Core metrics and queues. */
 export interface MetricsTimeRange {
   from: string;
   to: string;
-}
-
-/** A chart, and the series asked for that this core doesn't record yet. */
-export type ChartData = Chart & { unavailable: string[] };
-
-async function fetchMetricsWithUnavailable(
-  series: readonly string[],
-  queryOf: (seriesParam: string) => { series: string; window?: Window; from?: string; to?: string; edge: string },
-  signal?: AbortSignal,
-): Promise<ChartData> {
-  let ask = [...series];
-  const unavailable: string[] = [];
-  for (;;) {
-    try {
-      const chart = await unwrap(
-        client.GET("/api/ui/v1/metrics", { params: { query: queryOf(ask.join(",")) }, signal }),
-      );
-      return { ...chart, unavailable };
-    } catch (e) {
-      const name = e instanceof ApiError && e.status === 422 ? unknownSeriesOf(e.message) : null;
-      if (name === null || !isNotBuiltSeries(name) || !ask.includes(name)) throw e;
-      unavailable.push(name);
-      ask = ask.filter((s) => s !== name);
-      if (ask.length === 0) throw e;
-    }
-  }
-}
-
-/**
- * Asks for a chart's series (`GET /api/ui/v1/metrics`) over a preset window.
- */
-export async function fetchChart(series: string[], window: Window, edge: string, signal?: AbortSignal): Promise<ChartData> {
-  return fetchMetricsWithUnavailable(series, (seriesParam) => ({ series: seriesParam, window, edge }), signal);
 }
 
 /**
@@ -53,28 +18,10 @@ export async function fetchChartRange(
   range: MetricsTimeRange,
   edge: string,
   signal?: AbortSignal,
-): Promise<ChartData> {
-  return fetchMetricsWithUnavailable(
-    series,
-    (seriesParam) => ({ series: seriesParam, from: range.from, to: range.to, edge }),
-    signal,
+): Promise<Chart> {
+  return unwrap(
+    client.GET("/api/ui/v1/metrics", { params: { query: { series: series.join(","), from: range.from, to: range.to, edge } }, signal }),
   );
-}
-
-/** One chart's series over a preset window; each chart asks separately. */
-export function useMetrics(
-  series: string[],
-  window: Window,
-  edge: string,
-  opts: { enabled?: boolean; refetchInterval?: number } = {},
-) {
-  return useQuery({
-    queryKey: qk.metrics(series, window, edge),
-    queryFn: ({ signal }) => fetchChart(series, window, edge, signal),
-    enabled: (opts.enabled ?? true) && series.length > 0,
-    refetchInterval: opts.refetchInterval,
-    placeholderData: keepPreviousData,
-  });
 }
 
 /**

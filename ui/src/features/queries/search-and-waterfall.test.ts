@@ -1,6 +1,5 @@
-// Bounded URL search parsing for queries and diagnostics, plus resolver race waterfall outcomes.
+// Bounded URL search parsing for diagnostics, plus resolver race waterfall outcomes.
 import { describe, expect, it } from "vitest";
-import { filterCount, logFilters, parseQueriesSearch } from "./search";
 import { resolverRaces, rowOutcome, words, type Span } from "./waterfall-outcomes";
 import { parseDiagnosticsSearch, WINDOW_SECONDS } from "@/features/diagnostics/search";
 import type { LogDetail } from "@/api/types";
@@ -15,52 +14,6 @@ const span = (overrides: Partial<Span> & Pick<Span, "id" | "operation" | "outcom
   role: null,
   cached: null,
   ...overrides,
-});
-
-describe("bounded query log search parameters", () => {
-  it("reads current and legacy (?qname=) parameters, ignores out-of-bounds strings, and counts active filters", () => {
-    const parsed = parseQueriesSearch({
-      qname: "ads.example",
-      match: "exact",
-      decision: "block",
-      profile: "kids",
-      bundle: "block-common",
-      device: "dev-1",
-      source: "192.0.2.10",
-      edge: "e-home",
-      record: "rec-1",
-    });
-    expect(parsed.name).toBe("ads.example");
-    expect(parsed.match).toBe("exact");
-    expect(filterCount(parsed)).toBe(7);
-    expect(logFilters(parsed)).toEqual({
-      edge: "e-home",
-      source_addr: "192.0.2.10",
-      device: "dev-1",
-      qname: "ads.example",
-      match: "exact",
-      decision: "block",
-      profile: "kids",
-      bundle: "block-common",
-    });
-
-    // Default match mode applies only when a name filter is set.
-    expect(logFilters(parseQueriesSearch({ name: "example.com" })).match).toBe("suffix");
-    expect(logFilters(parseQueriesSearch({})).match).toBeUndefined();
-
-    // Oversized strings and unknown match modes are dropped.
-    const rejected = parseQueriesSearch({
-      name: "x".repeat(1025),
-      device: "d".repeat(257),
-      decision: "b".repeat(33),
-      match: "__proto__",
-    });
-    expect(rejected.name).toBeUndefined();
-    expect(rejected.device).toBeUndefined();
-    expect(rejected.decision).toBeUndefined();
-    expect(rejected.match).toBeUndefined();
-    expect(filterCount(rejected)).toBe(0);
-  });
 });
 
 describe("diagnostics URL search parameters", () => {

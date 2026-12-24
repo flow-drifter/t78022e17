@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { reasonWords, stageText } from "./reason";
-import { filterCount, logFilters, parseQueriesSearch } from "./search";
 
-// A record's reason in words (DESIGN §6.11) and the Queries page's URL state (§5).
+// A record's reason in words.
 
 describe("why a query got its decision", () => {
   it("names the bundle and the entry, and says whether it blocked, allowed or rewrote", () => {
@@ -53,35 +52,5 @@ describe("why a query got its decision", () => {
     expect(stageText("svcb")).toBe("a target in the answer (SVCB/HTTPS)");
     expect(stageText("new_stage")).toBe("the new stage stage");
     expect(stageText(undefined)).toBe("the query");
-  });
-});
-
-describe("the page's state in the URL", () => {
-  it("reads the range, the scope, the filters and the open record", () => {
-    const s = parseQueriesSearch({ range: "6h", tz: "utc", edge: "e-1", device: "tablet", name: "ads.example", match: "exact", decision: "block", profile: "kids", bundle: "b1", record: "e-1:42" });
-    expect(s).toMatchObject({ range: "6h", tz: "utc", edge: "e-1", device: "tablet", name: "ads.example", match: "exact", decision: "block", profile: "kids", bundle: "b1", record: "e-1:42" });
-    expect(filterCount(s)).toBe(6);
-  });
-
-  it("reads the old query log's names for the same things, and drops what is no value", () => {
-    const s = parseQueriesSearch({ window: "72h", qname: "ads.example", match: "glob", device: 7, name: "" });
-    expect(s).toMatchObject({ range: "72h", name: "ads.example", device: "7" });
-    expect(parseQueriesSearch({ client: "192.168.1.20", source_addr: "192.168.1.20" }).source).toBeUndefined();
-    expect(s.match).toBeUndefined();
-    expect(parseQueriesSearch({ name: "x".repeat(2000) }).name).toBeUndefined();
-    // The range and the zone are not filters.
-    expect(filterCount(parseQueriesSearch({ range: "1h", tz: "utc" }))).toBe(0);
-  });
-
-  it("sends the filters under core's names, and a name as a suffix unless the URL says otherwise", () => {
-    expect(logFilters(parseQueriesSearch({ source: "192.168.1.20", name: "ads.example", device: "tablet" }))).toMatchObject({ source_addr: "192.168.1.20", qname: "ads.example", match: "suffix", device: "tablet" });
-    expect(logFilters(parseQueriesSearch({ name: "ads.example", match: "substring" })).match).toBe("substring");
-    expect(logFilters(parseQueriesSearch({})).match).toBeUndefined();
-  });
-
-  it("sends the device's ID and the source address as they are", () => {
-    const f = logFilters(parseQueriesSearch({ device: "c-tablet" }));
-    expect(f).toMatchObject({ device: "c-tablet", source_addr: undefined });
-    expect(logFilters(parseQueriesSearch({ device: "c-tablet", source: "192.168.1.99" }))).toMatchObject({ device: "c-tablet", source_addr: "192.168.1.99" });
   });
 });

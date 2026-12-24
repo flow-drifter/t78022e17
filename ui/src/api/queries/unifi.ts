@@ -173,11 +173,6 @@ export function useControllerStatus(refetchInterval = 30_000) {
   });
 }
 
-/** One edge's entry of the UniFi status: its controller, reads, snapshot and lease. */
-export function useEdgeUnifi(edge?: string): UnifiEdgeStatus | undefined {
-  return useControllerStatus().data?.edges.find((e) => e.edge === edge);
-}
-
 /** Every edge's controller. Secret and trust store references change only when one is edited. */
 export function useControllers() {
   return useQuery({
@@ -510,7 +505,6 @@ export function useGrantTempAllow() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: qk.tempAllows });
       void qc.invalidateQueries({ queryKey: ["allow-grants"] });
-      void qc.invalidateQueries({ queryKey: qk.querySummary });
       void qc.invalidateQueries({ queryKey: ["logs", "item"] });
     },
   });
@@ -523,7 +517,6 @@ export function useRevokeTempAllow() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: qk.tempAllows });
       void qc.invalidateQueries({ queryKey: ["allow-grants"] });
-      void qc.invalidateQueries({ queryKey: qk.querySummary });
       void qc.invalidateQueries({ queryKey: ["logs", "item"] });
     },
   });

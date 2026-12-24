@@ -2,7 +2,6 @@
 // by prefix (api/events.ts). Every area's hooks take their keys from here.
 import type { QueryMeta } from "@tanstack/react-query";
 import type { EntityKind } from "../entities";
-import type { Window } from "../types";
 
 export const qk = {
   config: (kind: EntityKind) => ["config", kind] as const,
@@ -44,12 +43,9 @@ export const qk = {
   alertEvidenceCopy: (id: number | string, record: string) => ["alert-evidence", String(id), "copy", record] as const,
   /** `GET temp-allows` per state, edge and device: `[…, state, edge, device]` (features/temporary-allows). */
   tempAllows: ["temp-allows"] as const,
-  /** `GET query-summary`, a device's or a profile's view: `[…, subject, window, edge]` (features/devices/activity.tsx). */
-  querySummary: ["query-summary"] as const,
   /** `GET dnssec/results` per outcome, and `GET dnssec/queue` (features/dnssec). */
   dnssecResults: ["dnssec-results"] as const,
   dnssecQueue: ["dnssec-queue"] as const,
-  metrics: (series: string[], window: Window, edge: string) => ["metrics", series.join(","), window, edge] as const,
   metricsRange: (series: readonly string[], from: string, to: string, edge: string) =>
     ["metrics", "range", series.join(","), from, to, edge] as const,
   coverage: ["coverage"] as const,
@@ -87,10 +83,7 @@ export const qk = {
   providerResolved: (id: string) => ["config", "feed-providers", "resolved", id] as const,
   providerStatus: ["feed-providers", "status"] as const,
   provider: (id: string, part: string) => ["feed-providers", id, part] as const,
-  review: ["feed-providers", "review"] as const,
   feedStatus: ["feeds", "status"] as const,
-  /** Every feed's status with when each read was sent (`useFeedStatusesRead`): under `feedStatus`, so it refreshes with it. */
-  feedStatusRead: ["feeds", "status", "read"] as const,
   feedFormats: ["feeds", "formats"] as const,
   feedResolved: (id: string) => ["config", "feeds", "resolved", id] as const,
   feed: (id: string, part: string) => ["feeds", id, part] as const,

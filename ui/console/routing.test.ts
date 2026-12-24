@@ -16,7 +16,7 @@ import {
   readLiveRoute,
   routeModes,
 } from "./routes";
-import { presetRange } from "./time-span";
+import { parseRangeSearchOptional, presetRange } from "./time-span";
 import { fieldPath, settingIndex } from "./setting-search";
 import { settingsSections } from "./settings";
 
@@ -237,6 +237,14 @@ describe("retained time windows in URL hash", () => {
   afterEach(() => {
     vi.useRealTimers();
     window.location.hash = "";
+  });
+
+  it("reads bounds written with an offset as the instants they are", () => {
+    const params = new URLSearchParams({ from: "2026-11-29T07:36:52+01:00", to: "2026-11-29T01:41:10-05:00" });
+    expect(parseRangeSearchOptional(params, Date.parse("2026-11-29T10:00:00Z"))).toEqual({
+      from: Date.parse("2026-11-29T06:36:52Z"),
+      to: Date.parse("2026-11-29T06:41:10Z"),
+    });
   });
 
   it("round-trips preset windows, custom ranges, and zoomed parent intervals", () => {

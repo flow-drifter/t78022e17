@@ -10,7 +10,7 @@
 // `preset_problem`, as core reports one it cannot build.
 import { W5 } from "./core-w5";
 import { reply, type Call, type Route } from "./mock-api";
-import { LOOKUP_LAYERS, isPlain } from "@/features/lists/inherit";
+import { isPlain } from "@/features/lists/inherit";
 import { presetLayerOf, resolveLayers } from "./layers";
 import { deepEqual } from "@/lib/merge";
 
@@ -21,7 +21,9 @@ const DEFAULTS = (W5["POST /lookup-providers/resolve (dns)"] as { body: { inheri
 /** What the quad9 preset gives with no parameters. */
 const QUAD9 = presetLayerOf((W5["POST /lookup-providers/resolve (quad9)"] as { body: Parameters<typeof presetLayerOf>[0] }).body);
 
-const isManaged = (k: string) => LOOKUP_LAYERS.managed.includes(k);
+/** Fields core manages: never inherited, never an override. `trust_store` names a shared trust store: a relationship. */
+const MANAGED = ["id", "name", "module", "preset", "cache_generation", "last_self_test", "trust_store"];
+const isManaged = (k: string) => MANAGED.includes(k);
 
 /** The preset layer a reference gives, or why it gives none. */
 function presetOf(ref: unknown): { layer: Rec | null; problem: string | null; id: string | null } {
