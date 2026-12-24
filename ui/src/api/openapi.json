@@ -16150,7 +16150,7 @@
             ]
           },
           "warning_samples": {
-            "description": "The first few rules dropped on purpose: line, reason, text (cut).",
+            "description": "The first few rules dropped on purpose for each reason: line, reason, text (cut).",
             "items": {
               "$ref": "#/components/schemas/ErrorSample"
             },

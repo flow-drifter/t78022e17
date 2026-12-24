@@ -37,6 +37,9 @@ pub enum WarnReason {
     /// A Suricata rule with conditions a name or address rule can't express: it stays in the
     /// bundle's rules file only ([`crate::suricata`]).
     Unconverted,
+    /// A Suricata rule for a name with an empty label (`content:"..name"` after `dotprefix`). No query
+    /// has such a name, so the rule never matches as written.
+    NeverMatches,
     /// A line that is only an address or a CIDR block, in a feed that ignores those
     /// ([`BareIps::Ignore`]).
     BareIp,
