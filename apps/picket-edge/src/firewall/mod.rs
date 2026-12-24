@@ -1738,7 +1738,8 @@ impl FwClient {
     fn note_share_capacity_blocked(&self, owner: u64, set: SetId, share_used: u32) {
         let mut g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(prev) = g.get_mut(&(owner, set)) {
-            *prev = (*prev).min(share_used);
+            // The latest one counts: an earlier one may be lower ([`Self::lower_share_blocked`]).
+            *prev = share_used;
         } else if g.len() < MAX_SHARE_BLOCKED {
             g.insert((owner, set), share_used);
         }
@@ -1746,43 +1747,35 @@ impl FwClient {
             .store(!g.is_empty(), std::sync::atomic::Ordering::Release);
     }
 
+    /// Counts `owner`'s share as it is now as the one that was too full, if one was: for a grant
+    /// undone under the shadow lock `sh` that will be tried again. The addresses refused beside it
+    /// are tried with it, so the places it gives back don't wake them; one that opens later does.
+    fn lower_share_blocked(&self, owner: u64, set: SetId, sh: &Shadow) {
+        let used = sh.share_of(owner, set).saturating_add(sh.pending_of(owner, set));
+        let mut g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(blocked) = g.get_mut(&(owner, set)) {
+            *blocked = (*blocked).min(used);
+        }
+    }
+
     fn check_share_recovery(&self) {
         if !self.has_share_blocked.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
-        let tracked: Vec<(u64, SetId, u32)> = {
-            let g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
-            if g.is_empty() {
-                self.has_share_blocked
-                    .store(false, std::sync::atomic::Ordering::Release);
-                return;
-            }
-            g.iter()
-                .map(|(&(owner, set), &used)| (owner, set, used))
-                .collect()
-        };
-        let opened: Vec<(u64, SetId)> = {
-            let sh = self.shadow();
-            tracked
-                .into_iter()
-                .filter_map(|(owner, set, blocked_used)| {
-                    let cur = sh.share_of(owner, set).saturating_add(sh.pending_of(owner, set));
-                    (cur < blocked_used).then_some((owner, set))
-                })
-                .collect()
-        };
-        if opened.is_empty() {
-            return;
-        }
         let recovered = {
+            let sh = self.shadow();
             let mut g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut any = false;
-            for key in opened {
-                any |= g.remove(&key).is_some();
-            }
+            let before = g.len();
+            g.retain(|&(owner, set), blocked| {
+                let used = sh.share_of(owner, set).saturating_add(sh.pending_of(owner, set));
+                let opened = used < *blocked;
+                // A place taken since counts as one that can open.
+                *blocked = used.max(*blocked);
+                !opened
+            });
             self.has_share_blocked
                 .store(!g.is_empty(), std::sync::atomic::Ordering::Release);
-            any
+            g.len() < before
         };
         if recovered && self.helper_grant_ready() {
             self.bump_helper_ready();
@@ -3285,6 +3278,8 @@ impl FwClient {
             .map_err(AllowGrantError::into_message)
     }
 
+    /// Expands a stored IP allow to `addrs`. If the helper doesn't take it, the caller tries again:
+    /// the places given back then are no room that opened ([`Self::lower_share_blocked`]).
     pub(crate) async fn grant_allow_checked(
         &self,
         owner_text: &str,
@@ -3292,7 +3287,7 @@ impl FwClient {
         ip: IpAddr,
         secs: u64,
     ) -> Result<Vec<FwKey>, AllowGrantError> {
-        self.grant_allow_checked_with_undo(owner_text, addrs, ip, secs)
+        self.grant_allow_inner(owner_text, addrs, ip, secs, true)
             .await
             .map(|u| u.keys)
     }
@@ -3348,6 +3343,17 @@ impl FwClient {
         addrs: &[IpAddr],
         ip: IpAddr,
         secs: u64,
+    ) -> Result<AllowGrantUndo, AllowGrantError> {
+        self.grant_allow_inner(owner_text, addrs, ip, secs, false).await
+    }
+
+    async fn grant_allow_inner(
+        &self,
+        owner_text: &str,
+        addrs: &[IpAddr],
+        ip: IpAddr,
+        secs: u64,
+        tried_again: bool,
     ) -> Result<AllowGrantUndo, AllowGrantError> {
         if !self.needed() {
             return Err(AllowGrantError::Permanent("the firewall isn't in use".into()));
@@ -3447,7 +3453,7 @@ impl FwClient {
         let deadline = tokio::time::Instant::now() + self.tuning.allow_ack;
         let results = Self::wait_acks(rxs, deadline).await;
         if let Some(reason) = Self::classify_allow_ack_error(&results) {
-            self.undo_allow(&keys, &prev, owner, allow_exp);
+            self.undo_allow(&keys, &prev, owner, allow_exp, tried_again);
             return Err(reason);
         }
         // Recheck ownership on each granted link after the ack wait: any key whose address moved
@@ -3471,7 +3477,7 @@ impl FwClient {
             (kk, kp, mk, mp)
         };
         if !moved_keys.is_empty() {
-            self.undo_allow(&moved_keys, &moved_prev, owner, allow_exp);
+            self.undo_allow(&moved_keys, &moved_prev, owner, allow_exp, false);
         }
         if let Some(first) = kept_keys.first() {
             self.note_set_grant_succeeded(first.set);
@@ -3513,7 +3519,7 @@ impl FwClient {
     /// exact pre-grant shadow state and monotonic clock, without disturbing superseding revokes,
     /// newer grants, confirmed ownership moves, or live DNS permissions.
     pub(crate) fn undo_granted_allow(&self, undo: &AllowGrantUndo) {
-        self.undo_allow(&undo.keys, &undo.prev, undo.owner, undo.attempted_exp);
+        self.undo_allow(&undo.keys, &undo.prev, undo.owner, undo.attempted_exp, false);
     }
 
     /// Lowers the allow expiry a [`Self::grant_allow_checked_with_undo`] already acknowledged to
@@ -4170,7 +4176,14 @@ impl FwClient {
     /// the kernel gets the expiry that results, sent after the grant's own `ensure`, so a
     /// success, a refusal and a late ack all end there. A key whose expiry has passed is deleted.
     /// The key stays unconfirmed until the restoring `ensure` is acked.
-    fn undo_allow(&self, keys: &[FwKey], prev: &[Option<shadow::Entry>], owner: u64, attempted_exp: u64) {
+    fn undo_allow(
+        &self,
+        keys: &[FwKey],
+        prev: &[Option<shadow::Entry>],
+        owner: u64,
+        attempted_exp: u64,
+        tried_again: bool,
+    ) {
         let mut out = Outbox::new(self);
         {
             let now = self.now_s();
@@ -4224,6 +4237,14 @@ impl FwClient {
                         out.ensure(&mut sh, *k, exp, now);
                     }
                 }
+            }
+            // Only places this grant took, for addresses that are still the device's.
+            let own = |(k, old): (&FwKey, &Option<shadow::Entry>)| old.is_none() && self.holds(owner, k);
+            if tried_again
+                && let Some(k) = keys.first()
+                && keys.iter().zip(prev).all(own)
+            {
+                self.lower_share_blocked(owner, k.set, &sh);
             }
         }
         out.finish();
@@ -5295,6 +5316,7 @@ impl FwClient {
             self.prune_locked(&mut sh, now);
             d
         };
+        self.check_share_recovery();
         // The ops carry no expiry: each takes the key's when its chunk goes out, preserving
         // shortening intent so expired reconcile shortenings convert to deletes.
         let mut ops: Vec<BulkOp> = d.deletes.iter().copied().map(BulkOp::Delete).collect();
@@ -13062,6 +13084,190 @@ mod tests {
         rechecks.abort();
         ctl.abort();
         fast.abort();
+    }
+
+    /// Undoing an expansion the helper didn't take gives back the place it took in the device's
+    /// share. That is no room that opened for the address refused beside it: a catch-up would begin
+    /// again, without a limit. Room that opens for another reason does start one.
+    #[tokio::test(start_paused = true)]
+    async fn undoing_an_expansion_is_no_room_for_the_address_refused_beside_it() {
+        // The device is re-checked once for each address it gains. A timeout is retried 4 times; a
+        // refusal waits for the helper.
+        undone_expansion(None, usize::MAX, 2 + 4).await;
+        undone_expansion(Some("no_set"), usize::MAX, 2).await;
+        // The helper takes the first address on the second retry: the other still waits for room.
+        undone_expansion(None, 3, 4).await;
+    }
+
+    /// A device with one place left in its share gains two addresses, and the helper answers each
+    /// of the first `untaken` `ensure`s with `refusal`, or not at all: `expected` are sent. Both
+    /// addresses are added once another entry of the device ends.
+    async fn undone_expansion(refusal: Option<&'static str>, untaken: usize, expected: usize) {
+        let mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x34];
+        let dev = crate::neighbours::format_mac(&mac);
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let (src, new_a, new_b) = (ip("192.168.1.71"), ip("192.168.1.72"), ip("192.168.1.73"));
+        let dst = ip("93.184.216.143");
+        let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
+            "edge": {"id": "e-01", "name": "test-edge"},
+            "unifi": {
+                "controller": {"generation": crate::testkit::GENERATION},
+                "networks": [{"network": "lan", "destination": "enforce"}],
+            },
+            "profiles": {"lan": {
+                "upstream_group": "g",
+                "temporary_allows": {"self_service": true, "ips": true, "max_duration": "1h"},
+            }},
+            "upstreams": {"up1": {"addr": "1.1.1.1:53", "proto": "udp"}},
+            "upstream_groups": {"g": {"upstreams": ["up1"], "strategy": "failover"}},
+        }))
+        .unwrap();
+        let (_dir, edge, bypass, rt) =
+            crate::bypass::tests::build_offline_test_edge_with_fw_tuning(&cfg, FwTuning::default());
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &lan_ingress(&cfg))
+            .unwrap();
+        edge.active.store(Arc::new(crate::bypass::tests::active(rt)));
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours
+            .replace_on(&crate::bypass::tests::on_br0(&[(src, mac)]));
+        let mut stored = crate::allows::tests::allow("a-one-place", picket_api::logs::AllowKind::Ip, 1800);
+        stored.device = dev.clone();
+        stored.source_addr = src.to_string();
+        stored.target = dst.to_string();
+        stored.addresses = vec![src.to_string()];
+        edge.allows.upsert(stored).unwrap();
+        // The device's share has one place left.
+        let key = |src: IpAddr, dst: IpAddr| FwKey {
+            set: SetId::P4,
+            ingress: IfName::new("br0"),
+            src: Some(src),
+            dst,
+        };
+        let filler = |i: u32| key(src, IpAddr::from((0xc633_0000 | i).to_be_bytes()));
+        {
+            let now = edge.fw.now_s();
+            let mut sh = edge.fw.shadow();
+            sh.upsert(key(src, dst), 0, Some(now + 1800), owner_of(&dev), now);
+            for i in 0..SHARE - 2 {
+                sh.upsert(filler(i), 0, Some(now + 1800), owner_of(&dev), now);
+            }
+        }
+
+        let untaken = Arc::new(AtomicUsize::new(untaken));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let helper = tokio::spawn({
+            let (untaken, asked) = (Arc::clone(&untaken), Arc::clone(&asked));
+            async move {
+                let mut unanswered = Vec::new();
+                while let Some(op) = backend.recv().await {
+                    if op.is_ensure() {
+                        asked.fetch_add(1, Relaxed);
+                    }
+                    if op.is_delete() || asked.load(Relaxed) > untaken.load(Relaxed) {
+                        op.ack_ok();
+                    } else if let Some(reason) = refusal {
+                        op.ack_failed(reason);
+                    } else {
+                        unanswered.push(op);
+                    }
+                }
+            }
+        });
+        let rechecks = tokio::spawn(Arc::clone(&bypass).run_rechecks(Arc::clone(&edge)));
+        tokio::time::sleep(Duration::from_secs(1)).await; // flaky-ok: paused clock
+        let catchups = bypass.catchups_completed_for_test();
+        assert_eq!(asked.load(Relaxed), 0, "nothing to add yet");
+
+        edge.neighbours.replace_on(&crate::bypass::tests::on_br0(&[
+            (src, mac),
+            (new_a, mac),
+            (new_b, mac),
+        ]));
+        // Long past the last retry. On a paused clock this takes no time.
+        tokio::time::sleep(Duration::from_secs(300)).await; // flaky-ok: paused clock
+        assert_eq!(asked.load(Relaxed), expected, "{refusal:?}");
+        assert_eq!(bypass.catchups_completed_for_test(), catchups);
+
+        // An entry of the device ends, which makes room for both addresses.
+        untaken.store(0, Relaxed);
+        edge.fw.revoke_allow(&dev, &[filler(0)]);
+        tokio::time::sleep(Duration::from_secs(1)).await; // flaky-ok: paused clock
+        assert_eq!(bypass.catchups_completed_for_test(), catchups + 1);
+        let addresses = &edge.allows.list()[0].addresses;
+        assert!(addresses.contains(&new_a.to_string()) && addresses.contains(&new_b.to_string()));
+
+        rechecks.abort();
+        helper.abort();
+    }
+
+    /// Beside a refused address, an undone expansion hides only the place it took itself: room that
+    /// opens in any other way is seen.
+    #[tokio::test]
+    async fn an_undone_expansion_hides_no_other_room() {
+        use futures_util::FutureExt as _;
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            Nothing,
+            /// Another grant takes the place given back, and an entry ends after that.
+            Taken,
+            /// The undone key had a DNS answer's entry already, which lapses meanwhile.
+            Lapses,
+            /// The undone key's address moves to another device meanwhile.
+            Moves,
+        }
+        for then in [Then::Nothing, Then::Taken, Then::Lapses, Then::Moves] {
+            let (c, mut rx, _d) = confirm::manual();
+            let (mac, other) = ([0x02, 0, 0, 0, 0, 0x35], [0x02, 0, 0, 0, 0, 0x36]);
+            let dev = crate::neighbours::format_mac(&mac);
+            let owner = owner_of(&dev);
+            let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+            let (a, b) = (ip("192.168.1.81"), ip("192.168.1.82"));
+            let dst = "93.184.216.144";
+            c.neighbours.replace(&[(a, mac), (b, mac)]);
+            let filler = |i: u32| FwKey {
+                dst: IpAddr::from((0xc633_0000 | i).to_be_bytes()),
+                ..pkey("192.168.1.81", dst)
+            };
+            {
+                let now = c.now_s();
+                let mut sh = c.shadow();
+                for i in 0..SHARE - 1 {
+                    sh.upsert(filler(i), 0, Some(now + 1800), owner, now);
+                }
+                if then == Then::Lapses {
+                    sh.upsert(pkey("192.168.1.81", dst), now + 5, None, owner, now);
+                }
+            }
+            // `a` has the last place, and `b` is refused.
+            let addrs = [a];
+            let mut grant = Box::pin(c.grant_allow_checked(&dev, &addrs, ip(dst), 600));
+            assert!((&mut grant).now_or_never().is_none());
+            let op = rx.try_recv().unwrap();
+            assert!(c.grant_allow_checked(&dev, &[b], ip(dst), 600).await.is_err());
+            match then {
+                Then::Nothing | Then::Taken => {}
+                Then::Lapses => _ = c.skew_s.fetch_add(10, Relaxed),
+                Then::Moves => c.neighbours.replace(&[(a, other), (b, mac)]),
+            }
+            let epoch = c.helper_ready_epoch();
+            c.complete(op, &OpResult::Failed("no_set".into()));
+            assert!(grant.await.is_err());
+            let woke = c.helper_ready_epoch() != epoch;
+            assert_eq!(woke, matches!(then, Then::Lapses | Then::Moves), "{then:?}");
+            if then == Then::Taken {
+                while rx.try_recv().is_ok() {}
+                let mut grant = Box::pin(c.grant_allow_checked(&dev, &addrs, ip("93.184.216.145"), 600));
+                assert!((&mut grant).now_or_never().is_none());
+                c.complete(rx.try_recv().unwrap(), &OpResult::Ok);
+                assert!(grant.await.is_ok());
+                assert_eq!(c.helper_ready_epoch(), epoch, "the share is full again");
+                c.revoke_allow(&dev, &[filler(0)]);
+                assert_ne!(c.helper_ready_epoch(), epoch, "room for `b`");
+            }
+        }
     }
 
     /// A connected helper returning `no_set` and then reporting `RULES_REPAIRED` with the
