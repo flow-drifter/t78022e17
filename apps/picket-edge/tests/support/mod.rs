@@ -876,15 +876,20 @@ async fn session(
 
 /// Takes a test config's `lan` out: the profile the simulated LAN's clients get
 /// (`picket_edge::testkit`), or `{"profile", "additional": […], "clients": {"127.0.0.2":
-/// {"profiles": […]}}}`. The config gets a controller, and a lease on the assignment this
-/// returns with its id.
+/// {"profiles": […]}}}`. A null `profile` gives them none, and null instead of the whole object
+/// leaves the LAN out of the assignment, so it knows no network. The config gets a controller,
+/// and a lease on the assignment this returns with its id.
 pub fn lan_assignment(v: &mut serde_json::Value) -> Option<(String, Vec<u8>)> {
     static NOW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     let lan = v.as_object_mut()?.remove("lan")?;
     let texts =
         |v: &serde_json::Value| -> Vec<String> { serde_json::from_value(v.clone()).unwrap_or_default() };
-    let profile = lan.as_str().or_else(|| lan["profile"].as_str()).unwrap();
-    let mut a = picket_edge::testkit::assignment(profile, texts(&lan["additional"]));
+    let profile: Option<String> = serde_json::from_value(lan.get("profile").unwrap_or(&lan).clone()).unwrap();
+    let mut a = picket_edge::testkit::assignment("", texts(&lan["additional"]));
+    a.networks[0].profile = profile;
+    if lan.is_null() {
+        a.networks.clear();
+    }
     for (ip, c) in lan["clients"].as_object().into_iter().flatten() {
         a.clients.push(picket_api::unifi::ClientAssignment {
             mac: picket_edge::neighbours::format_mac(&picket_edge::testkit::mac(ip.parse().unwrap())),

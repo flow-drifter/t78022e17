@@ -137,7 +137,15 @@ impl Setup {
         ]
     }
 
+    /// Posts a batch. It holds each answer its records name, as the edge's batches do: core keeps
+    /// an answer per hour of the log, so one from an earlier batch is missing in the next hour.
     async fn post(&self, lines: Vec<Value>) {
+        for id in lines.iter().filter_map(|l| l.get("answer_id")) {
+            assert!(
+                lines.iter().any(|l| l["t"] == "answer" && l["id"] == *id),
+                "the batch leaves out the answer {id}"
+            );
+        }
         let r = self.edge.post_logs(&lines).await;
         let st = r.status();
         assert_eq!(st, 200, "{}", r.text().await.unwrap());
@@ -407,7 +415,7 @@ async fn validation_is_as_of_the_receive_time() {
     let late = Timestamp::now() - jiff::SignedDuration::from_mins(10);
     let earlier = Timestamp::now() - jiff::SignedDuration::from_mins(170);
     s.post(vec![
-        a,
+        a.clone(),
         s.q(
             "www.past.test",
             "A",
@@ -438,15 +446,18 @@ async fn validation_is_as_of_the_receive_time() {
     );
     // Another receive time in the same validity cell reuses the crypto work.
     let asked = w.total_asked();
-    s.post(vec![s.q(
-        "www.past.test",
-        "A",
-        "NOERROR",
-        "allow",
-        Some((&id, earlier)),
-        &["192.0.2.6"],
-        json!({}),
-    )])
+    s.post(vec![
+        a,
+        s.q(
+            "www.past.test",
+            "A",
+            "NOERROR",
+            "allow",
+            Some((&id, earlier)),
+            &["192.0.2.6"],
+            json!({}),
+        ),
+    ])
     .await;
     s.run().await;
     let r = s.results("www.past.test").await;
@@ -462,26 +473,29 @@ async fn answers_core_does_not_hold_take_the_fallback_query() {
     let w = s.world.clone();
     // Over 4 KiB: no answer_id, truncated. Then a record whose answer the batch lacks
     // (answer_missing), for the same name: one fallback query per dedupe window.
-    s.post(vec![
-        s.q(
-            "www.test",
-            "A",
-            "NOERROR",
-            "allow",
-            None,
-            &["192.0.2.1"],
-            json!({"truncated": true}),
-        ),
-        s.q(
-            "www.test",
-            "A",
-            "NOERROR",
-            "allow",
-            Some(("0123456789abcdef", Timestamp::now())),
-            &["192.0.2.1"],
-            json!({}),
-        ),
-    ])
+    post_from(
+        &s.edge,
+        vec![
+            s.q(
+                "www.test",
+                "A",
+                "NOERROR",
+                "allow",
+                None,
+                &["192.0.2.1"],
+                json!({"truncated": true}),
+            ),
+            s.q(
+                "www.test",
+                "A",
+                "NOERROR",
+                "allow",
+                Some(("0123456789abcdef", Timestamp::now())),
+                &["192.0.2.1"],
+                json!({}),
+            ),
+        ],
+    )
     .await;
     s.run().await;
     let r = s.results("www.test").await;
@@ -1623,7 +1637,7 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
             json!({}),
         )
     };
-    s.post(vec![a, q(received(60))]).await;
+    s.post(vec![a.clone(), q(received(60))]).await;
     s.run().await;
     let r = s.results("www.test").await;
     assert_eq!(r.len(), 1, "{r:?}");
@@ -1631,7 +1645,7 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     // Two hours on by core's clock (the host's hasn't moved): the DS's signature expired.
     time.step_wall(jiff::SignedDuration::from_hours(2));
     let asked = w.total_asked();
-    s.post(vec![q(received(7200 + 30))]).await;
+    s.post(vec![a, q(received(7200 + 30))]).await;
     s.run().await;
     let r = s.results("www.test").await;
     assert_eq!(r.len(), 2, "{r:?}");
@@ -2127,7 +2141,7 @@ async fn a_later_client_joins_a_known_bogus_alert() {
     let (a, id) = s.answer(&wire);
     let at = Timestamp::now();
     s.post(vec![
-        a,
+        a.clone(),
         s.q(
             "www.expired.test",
             "A",
@@ -2140,15 +2154,18 @@ async fn a_later_client_joins_a_known_bogus_alert() {
     ])
     .await;
     s.run().await;
-    s.post(vec![s.q(
-        "www.expired.test",
-        "A",
-        "NOERROR",
-        "allow",
-        Some((&id, at)),
-        &["192.0.2.4"],
-        json!({"device": "second-client", "source_addr": "192.168.1.141"}),
-    )])
+    s.post(vec![
+        a,
+        s.q(
+            "www.expired.test",
+            "A",
+            "NOERROR",
+            "allow",
+            Some((&id, at)),
+            &["192.0.2.4"],
+            json!({"device": "second-client", "source_addr": "192.168.1.141"}),
+        ),
+    ])
     .await;
     s.run().await;
     assert_eq!(
@@ -2351,7 +2368,7 @@ async fn a_known_bogus_result_reopens_a_resolved_alert() {
     let (a, id) = s.answer(&wire);
     let at = Timestamp::now();
     s.post(vec![
-        a,
+        a.clone(),
         s.q(
             "www.expired.test",
             "A",
@@ -2368,15 +2385,18 @@ async fn a_known_bogus_result_reopens_a_resolved_alert() {
         .sql("SELECT dedupe_key FROM alerts WHERE kind = 'dnssec_bogus'")
         .await;
     s.c.state.alerts.resolve(&key, None).await.unwrap();
-    s.post(vec![s.q(
-        "www.expired.test",
-        "A",
-        "NOERROR",
-        "allow",
-        Some((&id, at)),
-        &["192.0.2.4"],
-        json!({"device": "second-client", "source_addr": "192.168.1.141"}),
-    )])
+    s.post(vec![
+        a.clone(),
+        s.q(
+            "www.expired.test",
+            "A",
+            "NOERROR",
+            "allow",
+            Some((&id, at)),
+            &["192.0.2.4"],
+            json!({"device": "second-client", "source_addr": "192.168.1.141"}),
+        ),
+    ])
     .await;
     s.run().await;
     assert_eq!(
@@ -2407,15 +2427,18 @@ async fn a_known_bogus_result_reopens_a_resolved_alert() {
         })
         .await
         .unwrap();
-    s.post(vec![s.q(
-        "www.expired.test",
-        "A",
-        "NOERROR",
-        "allow",
-        Some((&id, at)),
-        &["192.0.2.4"],
-        json!({"device": "third-client", "source_addr": "192.168.1.142"}),
-    )])
+    s.post(vec![
+        a,
+        s.q(
+            "www.expired.test",
+            "A",
+            "NOERROR",
+            "allow",
+            Some((&id, at)),
+            &["192.0.2.4"],
+            json!({"device": "third-client", "source_addr": "192.168.1.142"}),
+        ),
+    ])
     .await;
     s.run().await;
     let d = s
@@ -3520,11 +3543,11 @@ async fn aliased_denials_are_judged_as_of_their_receive_time() {
             json!({}),
         )
     };
-    s.post(vec![a, q(ago(120))]).await;
+    s.post(vec![a.clone(), q(ago(120))]).await;
     s.run().await;
-    s.post(vec![q(ago(118))]).await;
+    s.post(vec![a.clone(), q(ago(118))]).await;
     s.run().await;
-    s.post(vec![q(ago(1))]).await;
+    s.post(vec![a, q(ago(1))]).await;
     s.run().await;
     let r = s.results("alias.past.test").await;
     assert_eq!(r.len(), 3, "{r:?}");

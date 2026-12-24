@@ -518,6 +518,26 @@ pub async fn start_real(
     (r, approved.id)
 }
 
+/// The reply the DNS listener at `addr` sends to `q`, within five seconds. A datagram from anyone
+/// else is passed over: it may be a late reply to the port's last owner.
+pub async fn udp(addr: std::net::SocketAddr, q: &[u8]) -> Option<Vec<u8>> {
+    let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    s.send_to(q, addr).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let reply = async {
+        loop {
+            let (n, from) = s.recv_from(&mut buf).await.ok()?;
+            if from == addr {
+                return Some(n);
+            }
+        }
+    };
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), reply)
+        .await
+        .ok()??;
+    Some(buf[..n].to_vec())
+}
+
 /// An `answer` record and its id.
 pub fn answer(boot: &str, seq: u64, ts: &str, wire: &[u8]) -> (Value, String) {
     use base64::Engine as _;
