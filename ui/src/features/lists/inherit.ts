@@ -107,8 +107,8 @@ export interface Layers {
    * `modes.dns`). An edit inside one sets it all here; Inherit brings it all back.
    */
   leaves?: readonly string[];
-  /** Overrides that fit one preset only: `overIntent` keeps them with the preset they were set for. */
-  ofPreset?: readonly string[];
+  /** Choices, by path, with the fields that depend on each: `overIntent` keeps them on one side once the choice changed. */
+  switches?: Readonly<Record<string, readonly string[]>>;
 }
 
 /**
@@ -139,21 +139,24 @@ export const FEED_LAYERS: Layers = {
 export const UPSTREAM_LAYERS: Layers = {
   managed: ["id", "name", "preset", "owner"],
   sent: ["id", "name", "preset"],
-  ofPreset: ["operator", "protocol", "ip", "port", "tls_host", "path", "trust_store", "block_page_ips"],
+  switches: {
+    "preset.id": ["preset", "operator", "protocol", "ip", "port", "tls_host", "path", "trust_store", "block_page_ips"],
+    protocol: ["protocol", "port", "tls_host", "path", "trust_store"],
+  },
 };
 
 /** An upstream group's. `exclude` names members of its preset. */
 export const UPSTREAM_GROUP_LAYERS: Layers = {
   managed: ["id", "name", "preset", "members", "system"],
   sent: ["id", "name", "preset"],
-  ofPreset: ["exclude"],
+  switches: { "preset.id": ["preset", "exclude"] },
 };
 
 /** A lookup provider's. Its rules read the answers of its preset's service. */
 export const LOOKUP_PROVIDER_LAYERS: Layers = {
   managed: ["id", "name", "module", "preset", "cache_generation", "last_self_test"],
   sent: ["id", "name", "module", "preset"],
-  ofPreset: ["config.rules"],
+  switches: { "preset.id": ["preset", "config.rules"] },
 };
 
 /** A stored intent without what core sets on its own (a self-test's result, the cache generation): what a save's check compares. */
@@ -232,14 +235,16 @@ export function mergeIntents(base: unknown, mine: unknown, theirs: unknown, laye
 }
 
 /**
- * `mergeIntents` for a form whose preset can be switched. Once either side switched it, the preset
- * and the overrides that fit only that preset are one choice, so one service's address never ends
- * up on another's preset.
+ * `mergeIntents` for a form with choices other fields depend on (`Layers.switches`). Once either
+ * side changed such a choice, it and those fields come from one side, so one service's address
+ * never ends up on another's preset. While the preset stays, its parameters merge one by one.
  */
 export function overIntent(base: unknown, mine: unknown, theirs: unknown, layers: Layers): Record<string, unknown> {
-  const preset = at(base, "preset.id");
-  const switched = [mine, theirs].some((side) => at(side, "preset.id") !== preset);
-  return mergeIntents(base, mine, theirs, switched ? { ...layers, together: ["preset", ...(layers.ofPreset ?? [])] } : layers);
+  const together = Object.entries(layers.switches ?? {})
+    .filter(([choice]) => [mine, theirs].some((side) => !sameJson(at(side, choice), at(base, choice))))
+    .flatMap(([, fields]) => fields);
+  const notPreset = (k: string) => k !== "preset";
+  return mergeIntents(base, mine, theirs, { ...layers, managed: layers.managed.filter(notPreset), sent: layers.sent.filter(notPreset), together });
 }
 
 /**

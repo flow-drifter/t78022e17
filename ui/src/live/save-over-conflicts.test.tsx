@@ -74,6 +74,13 @@ describe("Save mine over it (#2138)", () => {
     expect(core.saved).toEqual({ ...PROXY, ...elsewhere, name: "Renamed here" });
   });
 
+  it("keeps a proxy's own protocol fields when the protocol changed elsewhere", async () => {
+    const core = serve("proxies", { ...PROXY, tls_server_name: "proxy.example" });
+    const elsewhere: Partial<ProxyDef> = { protocol: "socks5", tls_server_name: null };
+    await renameThenSaveOver("/proxies/egress/settings", core, elsewhere, "Proxy changed elsewhere");
+    expect(core.saved).toEqual({ ...PROXY, ...elsewhere, name: "Renamed here", trust_store: undefined });
+  });
+
   it("keeps a trust store's root setting saved elsewhere", async () => {
     const pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
     const store: TrustStoreDef = { id: "lan-ca", name: "LAN CA", mozilla_roots: true, pem };

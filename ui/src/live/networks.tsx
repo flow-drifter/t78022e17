@@ -1320,11 +1320,11 @@ function NetworkAssignmentEditor({
   /**
    * An assignment changed back to the saved one is no draft: it follows what is saved from then on.
    * Any other draft starts again from what is saved now, which it was shown over, but for a default
-   * profile both people changed: that conflict stays until it is resolved.
+   * profile both people changed: that conflict stays until a default is chosen again.
    */
   function editDraft(primaryProfile: string, additional: string[]) {
     const unchanged = primaryProfile === savedPrimary && sameSortedStrings(additional, savedAdditional);
-    const basePrimary = primaryConflict && primaryProfile !== savedPrimary ? draft.base.primary : savedPrimary;
+    const basePrimary = primaryConflict && primaryProfile === draft.primary ? draft.base.primary : savedPrimary;
     setDraft(unchanged ? null : { base: { ...saved, primary: basePrimary }, primary: primaryProfile, additional });
     invalidatePreview();
   }
@@ -1515,6 +1515,11 @@ function NetworkAssignmentEditor({
               </div>
             </Note>
           </div>
+        )}
+        {!primary && !draftPrimary && draftAdditional.some((p) => !savedAdditional.includes(p)) && (
+          <p role="alert">
+            This network no longer has a default profile. Choose one to save the additional profiles you picked, or cancel.
+          </p>
         )}
         {!upsertsBlocked && missingUpsert && (
           <p role="alert">Replace or remove missing profiles before previewing this assignment.</p>

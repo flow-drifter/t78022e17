@@ -7,7 +7,7 @@ import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entit
 import { useProviderStatuses } from "@/api/queries/lists";
 import type { Alert, FeedProviderDef, ProviderStatus, ProxyDef, QueueStatus, SecretView, SqsQueueDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
-import { merge3 } from "@/lib/merge";
+import { merge3Together } from "@/lib/merge";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import {
@@ -577,7 +577,10 @@ export function QueueForm({
         id: existing?.id,
         body: mine,
         base: baseQueue,
-        over: overwrite ? (current) => merge3(baseQueue ?? current, mine, current) : undefined,
+        // An access key ID and its secret are one login.
+        over: overwrite
+          ? (current) => merge3Together(baseQueue ?? current, mine, current, ["access_key_id", "secret_access_key"])
+          : undefined,
       });
       if (!stillActive()) return;
       setEditState(EMPTY_QUEUE_EDIT);
